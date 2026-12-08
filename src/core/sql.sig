@@ -19834,7 +19834,8 @@ pub fn Database(comptime config: Config) type {
             // CREATE INDEX over existing rows: every entry within
             // index_key_bytes (PostgreSQL's index row size limit, 54000).
             if (alter.command == .create_index and alter.extras.index_count != 0) {
-                if (!S.keysFit(source, &alter.extras.indexes[alter.extras.index_count - 1])) return error.IndexCapacity;
+                const created = &alter.extras.indexes[alter.extras.index_count - 1];
+                if (!S.keysFit(source, created)) return if (S.oversizedKey(source, created)) |bytes| self.indexRowSize(created, bytes) else error.IndexCapacity;
             }
             try S.prepareTypedRows(copy, alter.columns[0..alter.count]);
             S.reset(copy, source.oid, alter.name, alter.columns[0..alter.count]);
@@ -19861,7 +19862,7 @@ pub fn Database(comptime config: Config) type {
                 // So does a unique partial index's predicate (B11 wave 7).
                 if (created.unique and created.predicate.len != 0 and !created.program.has_predicate) return error.UnsupportedStatement;
             }
-            if (alter.command == .create_index and copy.index_count != 0) try S.keysAdmit(source, &copy.indexes[copy.index_count - 1]);
+            if (alter.command == .create_index and copy.index_count != 0) try self.keysAdmit(source, &copy.indexes[copy.index_count - 1]);
             if (S.keyed(copy)) copy.primary_index_oid = source.primary_index_oid;
             try self.assignConstraintOids(copy, source);
             try C.assignDefaultOids(copy.columns[0..copy.column_count], source.columns[0..source.column_count], alter.sources[0..alter.count], &self.next_default_oid);
@@ -19877,7 +19878,7 @@ pub fn Database(comptime config: Config) type {
                 try self.rewriteRows(slot, copy, source, alter, snap);
                 // Every ordered index entry of the rewritten rows within
                 // index_key_bytes (54000) before the trees are rebuilt.
-                for (copy.indexes[0..copy.index_count]) |*ordered| try S.keysAdmit(copy, ordered);
+                for (copy.indexes[0..copy.index_count]) |*ordered| try self.keysAdmit(copy, ordered);
                 S.finishRelayout(copy);
             } else S.copyRelayout(copy, source, alter.sources[0..alter.count], fills[0..alter.count]);
             // USING and DEFAULT expressions (and domain defaults) ran above
@@ -20555,6 +20556,32 @@ pub fn Database(comptime config: Config) type {
             report.append(.detail, ")");
         }
 
+        /// PostgreSQL's 54000 for an ordered index entry beyond
+        /// index_key_bytes: `index row size N exceeds btree version 4
+        /// maximum 2704 for index "name"`.
+        fn indexRowSize(self: *Self, index: *const S.Index, bytes: usize) Error {
+            _ = self.raiseWith(error.IndexCapacity).message("index row size {d} exceeds btree version 4 maximum {d} for index \"{s}\"", .{ bytes, config.index_key_bytes, index.name.slice() })
+                .hint("Values larger than 1/3 of a buffer page cannot be indexed.\nConsider a function index of an MD5 hash of the value, or use full text indexing.", .{});
+            return error.IndexCapacity;
+        }
+
+        /// Index admission of a new version, its size refusal described.
+        fn admitVersion(self: *Self, table: *const S.Table, cells: []const V.Cell) Error!void {
+            S.admitVersion(table, cells) catch |err| {
+                if (err == error.IndexCapacity) if (S.oversizedEntry(table, cells)) |over| return self.indexRowSize(&table.indexes[over.index], over.bytes);
+                return err;
+            };
+        }
+
+        /// Index entries of existing rows (CREATE INDEX, ALTER COLUMN TYPE),
+        /// their size refusal described as PostgreSQL's index build does.
+        fn keysAdmit(self: *Self, table: *const S.Table, index: *const S.Index) Error!void {
+            S.keysAdmit(table, index) catch |err| {
+                if (err == error.IndexCapacity) if (S.oversizedKey(table, index)) |bytes| return self.indexRowSize(index, bytes);
+                return err;
+            };
+        }
+
         /// _bt_check_unique's 23505: the constraint (or unique index) the
         /// new key collides with, and `Key (a)=(1) already exists.`
         noinline fn uniqueViolation(self: *Self, table_index: usize, hit: UniqueHit, cells: *const E.Row) Error {
@@ -21107,7 +21134,7 @@ pub fn Database(comptime config: Config) type {
             try checkPendingLatePrimary(table);
             try self.reserveWrites(slot, 1);
             try self.ensureTableVersions(table, 1);
-            try S.admitVersion(table, cells[0..]);
+            try self.admitVersion(table, cells[0..]);
             const stored = try VS.ownedRow(self, cells);
             const version = S.createVersion(table, .{ .row = row, .xmin = tx.ref(slot), .cid = snap.cid, .older = old + 1 }, stored);
             table.versions[old].markDeletion(tx.ref(slot), snap.cid);
@@ -21470,7 +21497,7 @@ pub fn Database(comptime config: Config) type {
             try checkPendingLatePrimary(table);
             try self.reserveWrites(slot, 1);
             try self.ensureTableVersions(table, 1);
-            try S.admitVersion(table, cells[0..]);
+            try self.admitVersion(table, cells[0..]);
             // A statement suspended under a nested one may be scanning this
             // table: its row slots must not move (B11 wave 4).
             if (self.nested_depth != 0 and table.row_high >= table.rows.len and self.suspendedTable(table_index)) return error.RowCapacity;

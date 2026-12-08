@@ -1457,6 +1457,33 @@ pub fn Storage(comptime config: types.Config) type {
             }
         }
 
+        /// The first ordered index whose entry for `cells` is beyond
+        /// index_key_bytes, and the entry's size (PostgreSQL's "index row
+        /// size N exceeds btree version 4 maximum 2704" message).
+        pub const OversizedEntry = struct { index: usize, bytes: usize };
+        pub fn oversizedEntry(table: *const Table, cells: []const V.Cell) ?OversizedEntry {
+            if (comptime !index_storage) return null;
+            for (table.indexes[0..table.index_count], 0..) |*index, at| {
+                if (index.hash or index.catalogOnly()) continue;
+                const bytes = keyBytes(index, cells) catch continue;
+                if (bytes > config.index_key_bytes) return .{ .index = at, .bytes = bytes };
+            }
+            return null;
+        }
+
+        /// The size of the first live entry of ordered index `index` beyond
+        /// index_key_bytes (keysAdmit's refusal, described by the caller).
+        pub fn oversizedKey(table: *const Table, index: *const Index) ?usize {
+            var row_scratch: VersionRowScratch = undefined;
+            for (0..table.version_high) |version| {
+                if (table.versions[version].rowLink() == 0) continue;
+                const cells = versionValues(table, version, &row_scratch);
+                const bytes = keyBytes(index, cells) catch continue;
+                if (bytes > config.index_key_bytes) return bytes;
+            }
+            return null;
+        }
+
         fn sameColumns(columns: []const u8, left: *const [config.columns]V.Cell, right: *const [config.columns]V.Cell) bool {
             for (columns) |column| {
                 if (column == expression_key) continue;

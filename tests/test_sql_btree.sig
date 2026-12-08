@@ -703,8 +703,10 @@ fn capacity() !void {
     try run(&narrow_db, "CREATE INDEX k_t ON k (t)");
     try run(&narrow_db, "INSERT INTO k VALUES (1, '0123456789abcdef', 1), (2, 'short', 2)");
     try rejects(&narrow_db, "INSERT INTO k VALUES (3, '0123456789abcdefg', 3)", error.IndexCapacity);
+    try check(std.mem.indexOf(u8, narrow_db.messages.text(.message), "exceeds btree version 4 maximum 16 for index \"k_t\"") != null);
     try rejects(&narrow_db, "UPDATE k SET t = t || 'x' WHERE id = 1", error.IndexCapacity);
     try rejects(&narrow_db, "CREATE INDEX k_ta ON k (t, a)", error.IndexCapacity);
+    try check(std.mem.indexOf(u8, narrow_db.messages.text(.message), "exceeds btree version 4 maximum 16 for index \"k_ta\"") != null);
     try rejects(&narrow_db, "CREATE INDEX k_ai ON k (a) INCLUDE (t)", error.IndexCapacity);
     try expect(&narrow_db, "SELECT count(*) FROM pg_indexes WHERE tablename = 'k'", "2");
     try run(&narrow_db, "CREATE TABLE kh (id INT PRIMARY KEY, t TEXT)");
