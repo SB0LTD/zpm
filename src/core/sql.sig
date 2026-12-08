@@ -4104,6 +4104,13 @@ pub fn Database(comptime config: Config) type {
             self.family_returning = .none;
             self.conflict_routed = false;
             self.cursor_capture = null;
+            // Result scans belong to the source's callers; a copy binds
+            // its own order memory.
+            self.result_scan_capture = null;
+            self.result_scan_resume = null;
+            self.result_scan_maximum = 0;
+            self.result_scan_resumed = false;
+            self.result_order_memory = null;
             self.rule_active_len = 0;
             self.nested_tables = @splat(0);
             self.scan_tables = @splat(0);
