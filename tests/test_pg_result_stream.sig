@@ -264,6 +264,18 @@ fn statementScans() !void {
     try execute(0); try sync();
     row_order = .any;
     try check(errors==0 and rows==128 and completed("FETCH 121"));
+    // A prepared FETCH (psycopg prepares a statement it ran five times):
+    // its Describe reports the cursor's columns.
+    resetCounters();
+    try query("DECLARE c4 NO SCROLL CURSOR FOR SELECT id,grp,val,name FROM t WHERE id > 100");
+    begin('P'); string("pf"); string("FETCH 2 FROM c4"); number(0,2); try send();
+    begin('D'); bytes("S"); string("pf"); try send(); try sync();
+    try check(errors==0);
+    for (0..3) |_| {
+        begin('B'); string(""); string("pf"); number(0,2); number(0,2); number(1,2); number(@intFromBool(binary),2); try send();
+        try execute(0); try sync();
+    }
+    try check(errors==0 and rows==6 and completed("FETCH 2"));
     try query("COMMIT");
     try check(grants.charged == 0);
 }

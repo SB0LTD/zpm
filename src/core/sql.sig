@@ -25359,7 +25359,11 @@ pub fn Database(comptime config: Config) type {
             const position = cursor.position;
             const unknown: usize = std.math.maxInt(usize) / 4;
             var step = try cursorStepIn(cursor.scroll, position, stream.total orelse unknown, fetch.direction, fetch.count, fetch.all);
-            if (stream.total == null and (step.backward or step.position < position or (step.rows != 0 and step.first <= position))) {
+            // ABSOLUTE -n counts from the end; anything that looks back
+            // needs the row count too.
+            if (stream.total == null and (step.backward or step.position < position or (step.rows != 0 and step.first <= position) or
+                (fetch.direction == .absolute and fetch.count < 0)))
+            {
                 try self.seekStream(slot, index, stream, unknown, result);
                 step = try cursorStepIn(cursor.scroll, position, stream.total.?, fetch.direction, fetch.count, fetch.all);
             }
@@ -32663,6 +32667,20 @@ pub fn Database(comptime config: Config) type {
                 try self.describeBody(slot, source[query_start..], result);
                 result.clear(0);
                 result.command = .declare_cursor;
+                return;
+            }
+            // FETCH returns its cursor's columns and MOVE no rows (drivers
+            // prepare a FETCH they repeat: psycopg after five runs).
+            if (parsed.* == .session and parsed.session == .fetch and top.explain == null) {
+                const fetch = &parsed.session.fetch;
+                if (fetch.move) {
+                    result.clear(0);
+                    result.command = .move;
+                    return;
+                }
+                var name: ControlText = .{};
+                try decodeIdent(source, fetch.name, &name);
+                if (!try self.describeCursor(name.slice(), result)) return error.PortalNotFound;
                 return;
             }
             // A described CREATE TEMP binds in the session's temporary

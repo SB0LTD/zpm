@@ -275,6 +275,21 @@ pub fn main() !void {
             try both(try std.fmt.bufPrint(&buffer, form, .{name}));
         }
     }
+    // First steps that need the row count before the scan reached its end.
+    try both("DECLARE f1 SCROLL CURSOR FOR SELECT id FROM q WHERE k <> 2");
+    try both("FETCH LAST FROM f1");
+    try both("FETCH PRIOR FROM f1");
+    try both("DECLARE f2 CURSOR FOR SELECT id, name FROM q ORDER BY name, id");
+    try both("FETCH ABSOLUTE -7 FROM f2");
+    try both("FETCH NEXT FROM f2");
+    try both("DECLARE f3 SCROLL CURSOR FOR SELECT id FROM q WHERE id > 3");
+    try both("MOVE ABSOLUTE -1 FROM f3");
+    try both("FETCH NEXT FROM f3");
+    try both("DECLARE f4 SCROLL CURSOR FOR SELECT id FROM q WHERE id < 100");
+    try both("FETCH BACKWARD 2 FROM f4");
+    try both("MOVE ABSOLUTE 98 FROM f4");
+    try both("FETCH NEXT FROM f4");
+    try both("FETCH NEXT FROM f4");
     rollback();
     try check(streamed() == 0 and grants.charged == 0);
 
