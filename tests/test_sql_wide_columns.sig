@@ -247,6 +247,48 @@ fn compareAll(stage: []const u8) !void {
     }
 }
 
+fn keyList(out: []u8, count: usize) ![]const u8 {
+    var at: usize = 0;
+    for (0..count) |index| {
+        const piece = try std.fmt.bufPrint(out[at..], "{s}p{d}", .{ if (index == 0) "" else ",", index });
+        at += piece.len;
+    }
+    return out[0..at];
+}
+
+fn scalar() !i64 {
+    try check(result.row_count == 1);
+    return switch (result.rows[0].cells[0]) {
+        .integer => |value| value,
+        else => error.WideColumnsContract,
+    };
+}
+
+fn groupByManyKeys(keys: usize) !void {
+    var list: [2048]u8 = undefined;
+    const columns = try keyList(&list, keys);
+    try exec(try std.fmt.bufPrint(&text, "SELECT COUNT(*), SUM(n) FROM (SELECT COUNT(*) AS n FROM wfact WHERE id <= 300 GROUP BY {s}) g", .{columns}));
+    try check(result.row_count == 1);
+    const groups = result.rows[0].cells[0];
+    const total = result.rows[0].cells[1];
+    try exec(try std.fmt.bufPrint(&text, "SELECT COUNT(*) FROM (SELECT DISTINCT {s} FROM wfact WHERE id <= 300) d", .{columns}));
+    try check(std.meta.eql(result.rows[0].cells[0], groups));
+    try exec("SELECT COUNT(*) FROM wfact WHERE id <= 300");
+    const rows = try scalar();
+    try check(switch (total) {
+        .integer => |value| value == rows,
+        .numeric => true,
+        else => false,
+    });
+    try check(switch (groups) {
+        .integer => |value| value > 1 and value <= rows,
+        else => false,
+    });
+    // ROLLUP keeps the 64-key mask limit.
+    const refused = db.execute(try std.fmt.bufPrint(&text, "SELECT COUNT(*) FROM wfact GROUP BY ROLLUP({s})", .{columns}), &result);
+    try check(refused == error.StatementTooComplex);
+}
+
 /// Statements of a 130-column schema need more stack than a process's
 /// main thread has in Debug builds; the server runs them on worker stacks.
 const stack_bytes: usize = if (@import("builtin").mode == .debug) 256 << 20 else 4 << 20;
@@ -321,6 +363,11 @@ fn run() !void {
     try fill("fact", fact_values, "i", 0, n + 1, n + 500);
     try fill("wfact", fact_values, "i", fact_pad, n + 1, n + 500);
     try compareAll("appended");
+
+    // A plain GROUP BY over more keys than a grouping-set mask has bits:
+    // the groups of 90 padding columns are their distinct combinations,
+    // and their counts add up to the table.
+    try groupByManyKeys(90);
 
     std.debug.print("{{\"suite\":\"sql-wide-columns\",\"pass\":true,\"assertions\":{d},\"columns\":{d},\"compact_shapes\":{d}}}\n", .{ assertions, config.columns, compact_shapes });
 }
