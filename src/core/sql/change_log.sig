@@ -445,6 +445,18 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     .bpchar => 12,
                     .bytea => 14,
                     .xml => 27,
+                    // A long numeric: inner tag 6, dscale and sign first.
+                    .numeric => {
+                        const number = &cell.numeric;
+                        if (bytes.len > 0xffff_ffff) return error.TransactionLogCapacity;
+                        try writer.int(u8, 51);
+                        try writer.int(u8, 6);
+                        try writer.int(u16, number.dscale);
+                        try writer.int(u8, @intFromBool(number.negative));
+                        try writer.int(u32, @intCast(bytes.len));
+                        try writer.bytes(bytes);
+                        return;
+                    },
                     // Arrays and records longer than a cell keep their
                     // element-wise tags (21, 57, 49): replay rebuilds them.
                     .array, .record => 0,
@@ -1809,6 +1821,19 @@ pub fn ChangeLog(comptime config: types.Config) type {
         /// build keeps inline: it is copied into the cell.
         fn decodeOutOfLine(reader: *Reader) Error!V.Cell {
             const inner = try reader.int(u8);
+            if (inner == 6) {
+                // A long numeric: dscale, sign, then base-10^9 limbs.
+                const dscale = try reader.int(u16);
+                const negative = try reader.int(u8);
+                const size: usize = try reader.int(u32);
+                const limbs = try reader.take(size);
+                if (negative > 1 or !numeric.validLong(limbs, dscale)) return error.InvalidChangeRecord;
+                const out = numeric.fromLong(limbs, dscale, negative == 1);
+                // The canonical form: a value that fits a cell is inline.
+                if (dscale <= numeric.max_scale and numeric.coefficientDigits(&out) <= config.numeric_digits) return error.InvalidChangeRecord;
+                if (negative == 1 and limbs.len == 0) return error.InvalidChangeRecord;
+                return .{ .numeric = out };
+            }
             const len: usize = try reader.int(u32);
             if (inner != 3 and inner != 11 and inner != 12 and inner != 14 and inner != 27) return error.InvalidChangeRecord;
             const bytes = try reader.take(len);

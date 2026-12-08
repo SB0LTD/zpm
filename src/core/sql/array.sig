@@ -413,6 +413,15 @@ pub fn Arrays(comptime V: type) type {
                 .float4 => |value| try putInt(out, u32, @bitCast(value)),
                 .float8 => |value| try putInt(out, u64, @bitCast(value)),
                 .numeric => |*value| {
+                    if (value.long) {
+                        // A long element: limb count 0xff, u32 length, limbs.
+                        const bytes = value.longBytes();
+                        try put(out, &.{ @intFromEnum(value.special), @intFromBool(value.negative), 0xff });
+                        try putInt(out, u16, value.dscale);
+                        try putInt(out, u32, @intCast(bytes.len));
+                        try put(out, bytes);
+                        return;
+                    }
                     var limbs: usize = value.limbs.len;
                     while (limbs != 0 and value.limbs[limbs - 1] == 0) limbs -= 1;
                     try put(out, &.{ @intFromEnum(value.special), @intFromBool(value.negative), @intCast(limbs) });
@@ -501,6 +510,12 @@ pub fn Arrays(comptime V: type) type {
                     const limbs = bytes[at.* + 2];
                     at.* += 3;
                     value.dscale = getInt(u16, bytes, at);
+                    if (limbs == 0xff) {
+                        const size = getInt(u32, bytes, at);
+                        const long = numeric.fromLong(bytes[at.*..][0..size], value.dscale, value.negative);
+                        at.* += size;
+                        break :blk .{ .numeric = long };
+                    }
                     for (0..limbs) |index| value.limbs[index] = getInt(u64, bytes, at);
                     break :blk .{ .numeric = value };
                 },

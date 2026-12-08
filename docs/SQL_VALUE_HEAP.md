@@ -146,6 +146,7 @@ milliseconds, run only when the heap is full. Sweeping is O(blocks).
 | Tag | Layout |
 |---|---|
 | 51 | out-of-line value: inner tag u8 (3 text/varchar/json, 11 jsonb, 12 bpchar, 14 bytea, 27 xml), length u32 (> the writer's `text_bytes`), bytes |
+| 51 | long numeric: inner tag 6, dscale u16, negative u8, length u32, then base-10^9 u32 limbs (little-endian, least significant first, no high zero limb); a value that fits the inline coefficient is InvalidChangeRecord |
 
 - A value of at most `text_bytes` bytes encodes exactly as before (tags 3,
   11, 12, 14, 27), so every existing record and checkpoint image stays byte
