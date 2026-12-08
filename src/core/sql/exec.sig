@@ -8308,6 +8308,18 @@ pub fn Exec(comptime config: types.Config) type {
                     programs.count+=1;
                     return programs.count-1;
                 }
+                /// Program `index` for one row, or null when a column it reads is NULL.
+                fn row(programs:*const FoldPrograms,t:*const S.Table,slot:usize,index:u8) ?i64 {
+                    const program=&programs.items[index];
+                    var inputs:[scan_expr.max_columns]i64=undefined;
+                    var need:u64=0;
+                    for(program.columns[0..program.column_count],0..) |column,position| {
+                        need|=@as(u64,1)<<@intCast(column);
+                        inputs[position]=S.scanValue(t,column,slot);
+                    }
+                    if(t.scan_nonnull[slot]&need!=need) return null;
+                    return program.evalRow(&inputs);
+                }
                 fn evaluate(programs:*const FoldPrograms,t:*const S.Table,start:usize,count:usize,
                     values:*[capacity][scan_expr.block]i64,valid:*[capacity]u64) void {
                     for(programs.items[0..programs.count],0..) |*program,index| {
@@ -9044,7 +9056,9 @@ pub fn Exec(comptime config: types.Config) type {
                             }
                             var values: [FoldPrograms.capacity][scan_expr.block]i64 = undefined;
                             var valid: [FoldPrograms.capacity]u64 = undefined;
-                            if (scan.programs.count != 0) {
+                            // Few rows left after the maps: their programs row by row.
+                            const sparse = scan.programs.count != 0 and scan.programs.comparison_count == 0 and @popCount(mask) <= 12;
+                            if (scan.programs.count != 0 and !sparse) {
                                 scan.programs.evaluate(t, block, count, &values, &valid);
                                 for (scan.programs.comparisons[0..scan.programs.comparison_count]) |comparison| {
                                     mask &= valid[comparison.program] & compareBlock(&values[comparison.program], count, comparison.op, comparison.value);
@@ -9086,6 +9100,10 @@ pub fn Exec(comptime config: types.Config) type {
                                         continue;
                                     }
                                     if (item.program != FoldItem.no_program) {
+                                        if (sparse) {
+                                            foldValue(item.kind, channel, scan.programs.row(t, slot, item.program) orelse continue);
+                                            continue;
+                                        }
                                         if ((valid[item.program] >> @intCast(bit)) & 1 == 0) continue;
                                         foldValue(item.kind, channel, values[item.program][bit]);
                                         continue;

@@ -148,6 +148,14 @@ fn shapes(comptime facts: []const u8, r: std.Random, dense: bool) !void {
         " s JOIN stores st ON st.id = s.store_id JOIN customers cu ON cu.id = s.customer_id" ++
         " WHERE s.customer_id BETWEEN {d} AND {d} AND cu.segment = 'Small Business'{s} GROUP BY st.region_id ORDER BY 1",
         "cu.id", .{ customer, customer + 8000 }, dense);
+    // Linear-program aggregates (NULL columns in nsales), on a narrow key
+    // range (few survivors per block: row-by-row programs) and a wide one.
+    inline for (.{ 60, 9000 }) |width| {
+        try pair("SELECT st.region_id, COUNT(*), SUM(s.amount_cents - s.quantity * 7), SUM(s.quantity * s.discount_pct), MAX(-s.amount_cents + 3) FROM " ++ facts ++
+            " s JOIN stores st ON st.id = s.store_id JOIN customers cu ON cu.id = s.customer_id" ++
+            " WHERE s.customer_id BETWEEN {d} AND {d} AND cu.segment <> 'Nobody'{s} GROUP BY st.region_id ORDER BY 1",
+            "cu.id", .{ customer, customer + width }, dense);
+    }
     // An empty dimension.
     try pair("SELECT r.name, COUNT(*), SUM(s.amount_cents) FROM " ++ facts ++
         " s JOIN stores st ON st.id = s.store_id JOIN regions r ON r.id = st.region_id JOIN customers cu ON cu.id = s.customer_id" ++
