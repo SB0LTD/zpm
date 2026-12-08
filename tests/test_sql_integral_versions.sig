@@ -568,6 +568,9 @@ fn typedSlots() !void {
         try check(row[0].boolean);
         try execute(store, "SELECT length(ROW(a, tags)::text) FROM arrs WHERE id = 3");
         try check(row[0].integer == 130);
+        // Whole-row text and a long bytea inside JSON.
+        try execute(store, "SELECT arrs::text LIKE '(1,' || repeat('a', 300) || ',%' , length(to_json(decode(repeat('ab', 200), 'hex'))::text) FROM arrs WHERE id = 1");
+        try check(row[0].boolean and row[1].integer == 405);
         try execute(store, "SELECT length(ARRAY(SELECT a FROM arrs ORDER BY id)::text)");
         try check(row[0].integer == 307);
     }

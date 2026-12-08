@@ -15,6 +15,7 @@
 //! Output goes to a caller-owned bounded buffer (TextCapacity, 54000,
 //! beyond it). Nothing recurses on the data except arrays, whose nesting
 //! is at most array.max_dims (6) levels.
+const std = @import("std");
 const types = @import("types.sig");
 const ast = @import("ast.sig");
 const value_module = @import("value.sig");
@@ -149,6 +150,17 @@ pub fn JsonBuild(comptime config: types.Config) type {
                 .other => {
                     // Text (of any length: out of line too) escapes as is.
                     if (cell.* == .text) return escaped(out, cell.text.slice());
+                    if (V.outOfLine(cell) != null) {
+                        // A long value (bytea's hex) formats into the free
+                        // end of the output and escapes below it.
+                        const whole = out.bytes;
+                        const text = Io.format(cell, false, session, whole[out.len..]) catch return out.overflow();
+                        const tail = whole[whole.len - text.len ..];
+                        std.mem.copyBackwards(u8, tail, text);
+                        out.bytes = whole[0 .. whole.len - text.len];
+                        defer out.bytes = whole;
+                        return escaped(out, tail);
+                    }
                     var buffer: [Io.format_bytes]u8 = undefined;
                     try escaped(out, try Io.format(cell, false, session, &buffer));
                 },

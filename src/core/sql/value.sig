@@ -8,6 +8,7 @@
 //! the transaction: the TimeZone (output and local-time input of
 //! TIMESTAMPTZ), a zone-name resolver, transaction/statement start times and
 //! the wall clock. Without a clock, now() and friends fail with 0A000.
+const std = @import("std");
 const types = @import("types.sig");
 const strings = @import("functions_string.sig");
 const numeric = @import("numeric.sig");
@@ -909,9 +910,23 @@ pub fn Io(comptime config: types.Config) type {
         /// One non-record field's output text, quoted as record_out does,
         /// after buffer[0..used]; its own frame holds the field text.
         noinline fn appendFieldText(cell: *const V.Cell, session: *const Session, buffer: []u8, used: usize) Error!usize {
+            var at = used;
+            // Text of any length (out of line too) quotes as it is.
+            if (cell.* == .text) {
+                try record_module.appendQuoted(buffer, &at, cell.text.slice());
+                return at;
+            }
+            // A long value formats into the free end of the output and is
+            // quoted below it.
+            if (V.outOfLine(cell) != null) {
+                const text = try format(cell, false, session, buffer[used..]);
+                const tail = buffer[buffer.len - text.len ..];
+                std.mem.copyBackwards(u8, tail, text);
+                try record_module.appendQuoted(buffer[0 .. buffer.len - text.len], &at, tail);
+                return at;
+            }
             var field_text: [format_bytes]u8 = undefined;
             const text = try format(cell, false, session, &field_text);
-            var at = used;
             try record_module.appendQuoted(buffer, &at, text);
             return at;
         }
