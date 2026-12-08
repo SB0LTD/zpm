@@ -2513,6 +2513,14 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                             try self.description(w, null);
                         } else try w.empty('n');
                     } else if (kind == 'P') {
+                        // A DECLAREd SQL cursor is a portal too (drivers'
+                        // server-side cursors describe it after DECLARE).
+                        if (comptime @hasDecl(DB, "describeCursor")) if (self.findPortal(name) == null) {
+                            if (try db.describeCursor(name, &self.result)) {
+                                try self.description(w, null);
+                                return false;
+                            }
+                        };
                         const p = try self.portal(name);
                         if (comptime @hasDecl(DB, "largeObject")) {
                             if (try LargeObject.parseSql(self.portalSource(p))) |call| {

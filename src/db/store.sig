@@ -3000,6 +3000,14 @@ pub fn Store(comptime Raw: type) type {
                 self.terminal(implicit);
             }
 
+            /// Row description of a DECLAREd cursor of this session (a
+            /// protocol Describe of it as a portal); false when none.
+            pub fn describeCursor(self: *Connection, name: []const u8, result: *Result) !bool {
+                if (comptime !@hasDecl(Raw, "describeCursor")) return false;
+                if (self.id == 0) return error.InvalidConnection;
+                return self.db().describeCursor(name, result);
+            }
+
             pub fn nextResultBatch(self: *Connection, result: *Result, maximum: usize) !bool {
                 return self.nextResultBatchIn(null, result, maximum);
             }

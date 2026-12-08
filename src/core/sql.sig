@@ -2344,7 +2344,8 @@ pub fn Database(comptime config: Config) type {
                 const prepared = self.prepared orelse return false;
                 const database = self.database orelse return false;
                 return switch (prepared) {
-                    .simple => |*select| streamableSelect(&database.tables, &self.workspace.nodes, select, capacity),
+                    .simple => |*select| streamableSelect(&database.tables, &self.workspace.nodes, select, capacity) or
+                        queryStreamable(&database.tables, select, capacity),
                     else => false,
                 };
             }
@@ -25052,6 +25053,24 @@ pub fn Database(comptime config: Config) type {
         /// FETCH / MOVE (PostgreSQL's cursor positions: 0 before the first
         /// row, count + 1 after the last). A NO SCROLL cursor never moves
         /// backward (55000, "cursor can only scan forward").
+        /// The row description of this session's SQL cursor `name` (a
+        /// protocol-level Describe of a DECLAREd cursor, as PostgreSQL
+        /// exposes it as a portal). False: no such cursor.
+        pub fn describeCursor(self: *Self, name: []const u8, result: *Result) Error!bool {
+            const state = self.sessionState();
+            const index = self.cursors.find(state.id, name) orelse return false;
+            const cursor = &self.cursors.slots[index];
+            const columns = cursor.column_count;
+            result.clear(0);
+            result.command = .fetch;
+            result.column_count = columns;
+            @memcpy(result.column_names[0..columns], cursor.names[0..columns]);
+            @memcpy(result.column_types[0..columns], cursor.column_types[0..columns]);
+            @memcpy(result.column_typmods[0..columns], cursor.typmods[0..columns]);
+            if (cursor.has_nominal_types) result.setNominalTypes(cursor.nominal_types[0..columns]);
+            return true;
+        }
+
         fn fetchCursor(self: *Self, source: []const u8, fetch: anytype, result: *Result) Error!void {
             const state = self.sessionState();
             var name: ControlText = .{};
@@ -32151,6 +32170,17 @@ pub fn Database(comptime config: Config) type {
             // Catalog-object statements return no rows (B11 wave 3).
             if (parsed.* == .catalog_object) {
                 result.clear(0);
+                return;
+            }
+            // DECLARE returns no rows; its query gives the parameters their
+            // types (an extended-protocol DECLARE ... FOR SELECT ... $1, as
+            // drivers send for server-side cursors).
+            if (parsed.* == .session and parsed.session == .declare and top.explain == null) {
+                const query_start = parsed.session.declare.body;
+                if (query_start == 0 or query_start > source.len) return error.Syntax;
+                try self.describeBody(slot, source[query_start..], result);
+                result.clear(0);
+                result.command = .declare_cursor;
                 return;
             }
             // A described CREATE TEMP binds in the session's temporary

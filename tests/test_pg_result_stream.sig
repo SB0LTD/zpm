@@ -228,6 +228,20 @@ fn statementScans() !void {
     try check(errors==0 and copy_rows==128 and copy_done==1 and completed("COPY 128") and connection.transactionStatus()=='I');
     copy_ordered = false;
     try check(grants.charged == 0);
+    // A driver's server-side cursor: DECLARE with a parameter over the
+    // extended protocol (Parse describes the DECLARE's query).
+    resetCounters();
+    try query("BEGIN");
+    begin('P'); string(""); string("DECLARE \"c1\" NO SCROLL CURSOR WITHOUT HOLD FOR SELECT id,grp,val,name FROM t WHERE id > $1"); number(0,2); try send();
+    begin('B'); string(""); string(""); number(0,2); number(1,2); number(3,4); bytes("125"); number(0,2); try send();
+    try execute(0); try sync();
+    try check(errors==0 and completed("DECLARE CURSOR"));
+    // Describe of the cursor as a portal, as psycopg does after DECLARE.
+    begin('D'); bytes("P"); string("c1"); try send();
+    try check(errors==0);
+    try query("FETCH FORWARD 100 FROM \"c1\"");
+    try check(errors==0 and rows==3 and completed("FETCH 3"));
+    try query("COMMIT");
 }
 
 pub fn runTests() !void {
