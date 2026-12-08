@@ -253,6 +253,14 @@ fn peerClosedBehindInput(listener: tcp.Socket, port: u16) !void {
     try check(!tcp.peerClosed(accepted));
     var buf: [8]u8 = undefined;
     try check((try tcp.recv(accepted, &buf)) == 3 and std.mem.eql(u8, buf[0..3], "abc"));
+    // The close travels behind the data and can land after the read (seen
+    // on macOS runners): wait for the socket to turn readable again first.
+    var waits: usize = 0;
+    while (!tcp.peerClosed(accepted) and waits < 5) : (waits += 1) {
+        read[0] = true;
+        write[0] = false;
+        _ = try ready(listener, &.{accepted}, &read, &write);
+    }
     try check(tcp.peerClosed(accepted));
 }
 
