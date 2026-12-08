@@ -583,7 +583,7 @@ pub fn Eval(comptime config: types.Config) type {
                 'f' => "X",
                 'T', 'l' => "U",
                 'n' => "UC",
-                'r' => "arwdDxt",
+                'r' => if (ctx.session.postgres_version_num >= 170000) "arwdDxtm" else "arwdDxt",
                 's' => "rwU",
                 't' => "C",
                 'F', 'S' => "U",
@@ -884,6 +884,15 @@ pub fn Eval(comptime config: types.Config) type {
                 if (cells[count] == .null_value) return .null_value;
                 count += 1;
             }
+            if (n.func == .row_security_active) {
+                const request: value_module.PrivilegeRequest = .{
+                    .inquiry = .row_security,
+                    .object = if (n.integer & 1 != 0) .{ .oid = cells[0].integer } else .{ .name = cells[0].text.slice() },
+                    .privileges = "",
+                };
+                const verdict = (try check(hook.ptr, &request)) orelse return .null_value;
+                return .{ .boolean = verdict };
+            }
             const base: usize = if (n.func == .has_column_privilege) 3 else 2;
             if (count < base) return error.UndefinedFunction;
             const first: usize = count - base;
@@ -918,6 +927,47 @@ pub fn Eval(comptime config: types.Config) type {
             if (n.func == .has_column_privilege) request.column = subject.of(&cells[first + 1], numbers & (@as(u64, 1) << @intCast(first + 1)) != 0);
             const verdict = (try check(hook.ptr, &request)) orelse return .null_value;
             return .{ .boolean = verdict };
+        }
+
+        /// makeaclitem(grantee, grantor, privileges, is_grantable): the
+        /// aclitem text aclitemout writes (grantee 0 is PUBLIC; a role
+        /// with no name prints as its OID). 22023 for an unknown privilege.
+        fn makeAclItem(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
+            const CatalogAcl = @import("catalog_acl.sig");
+            var cells: [4]V.Cell = undefined;
+            var count: usize = 0;
+            var item = n.b;
+            while (item != none and count < cells.len) : (item = node(ctx, item).next) {
+                cells[count] = try eval(ctx, item);
+                if (cells[count] == .null_value) return .null_value;
+                count += 1;
+            }
+            var bad: []const u8 = "";
+            const mask = CatalogAcl.privilegeMask(cells[2].text.slice(), &bad) orelse {
+                if (ctx.session.report) |report| _ = report.begin(error.InvalidParameterValue).message("unrecognized privilege type: \"{s}\"", .{bad});
+                return error.InvalidParameterValue;
+            };
+            var letters: [2 * CatalogAcl.letters.len]u8 = undefined;
+            var used: usize = 0;
+            for (CatalogAcl.letters, 0..) |letter, bit| {
+                if (mask & (@as(u32, 1) << @intCast(bit)) == 0) continue;
+                letters[used] = letter;
+                used += 1;
+                if (cells[3].boolean) {
+                    letters[used] = '*';
+                    used += 1;
+                }
+            }
+            const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+            const get_name = hook.catalog_text orelse return error.UnsupportedStatement;
+            var grantee_buffer: [64]u8 = undefined;
+            var grantor_buffer: [64]u8 = undefined;
+            const grantee_oid: u32 = @intCast(cells[0].integer & 0xffff_ffff);
+            const grantor_oid: u32 = @intCast(cells[1].integer & 0xffff_ffff);
+            const grantee: []const u8 = if (grantee_oid == 0) "" else if (try get_name(hook.ptr, .role_name, grantee_oid, 0, 0, &grantee_buffer)) |len| grantee_buffer[0..len] else @import("std").fmt.bufPrint(&grantee_buffer, "{d}", .{grantee_oid}) catch unreachable;
+            const grantor: []const u8 = if (try get_name(hook.ptr, .role_name, grantor_oid, 0, 0, &grantor_buffer)) |len| grantor_buffer[0..len] else @import("std").fmt.bufPrint(&grantor_buffer, "{d}", .{grantor_oid}) catch unreachable;
+            var out: [256]u8 = undefined;
+            return textCell(try CatalogAcl.itemText(&out, grantee, letters[0..used], grantor));
         }
 
         /// The catalog OID named by obj_description's second argument.
@@ -2038,7 +2088,8 @@ pub fn Eval(comptime config: types.Config) type {
                 .has_table_privilege, .has_column_privilege, .has_any_column_privilege, .has_schema_privilege,
                 .has_sequence_privilege, .has_type_privilege, .pg_has_role, .has_database_privilege, .has_function_privilege,
                 .has_language_privilege, .has_foreign_data_wrapper_privilege, .has_server_privilege, .has_tablespace_privilege,
-                .has_parameter_privilege, .has_largeobject_privilege => return privilegeInquiry(ctx, n),
+                .has_parameter_privilege, .has_largeobject_privilege, .row_security_active => return privilegeInquiry(ctx, n),
+                .makeaclitem => return makeAclItem(ctx, n),
                 .to_tsvector, .to_tsquery, .plainto_tsquery, .phraseto_tsquery => {
                     const TS = Io.TextSearch;
                     // One argument: default_text_search_config.
@@ -2379,7 +2430,8 @@ pub fn Eval(comptime config: types.Config) type {
                 .has_table_privilege, .has_column_privilege, .has_any_column_privilege, .has_schema_privilege,
                 .has_sequence_privilege, .has_type_privilege, .pg_has_role, .has_database_privilege, .has_function_privilege,
                 .has_language_privilege, .has_foreign_data_wrapper_privilege, .has_server_privilege, .has_tablespace_privilege,
-                .has_parameter_privilege, .has_largeobject_privilege => &privilegeInquiry,
+                .has_parameter_privilege, .has_largeobject_privilege, .row_security_active => &privilegeInquiry,
+                .makeaclitem => &makeAclItem,
                 .json_build_object, .jsonb_build_object, .json_build_array, .jsonb_build_array => &jsonBuild,
                 else => &evalFunction,
             };

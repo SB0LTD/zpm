@@ -828,6 +828,7 @@ pub fn Exec(comptime config: types.Config) type {
                 if (p.series == .xml_table) return self.xmlTableRows(p, outer);
                 if (p.series == .partition_ancestors) return self.partitionAncestorRows(p, &ctx);
                 if (p.series == .options_to_table) return self.optionRows(p, &ctx);
+                if (p.series == .acl_explode) return self.aclRows(p, &ctx);
                 if (p.series == .unnest) return self.unnestRows(p, &ctx);
                 if (p.series == .routine) return self.routineRows(p, &ctx);
                 if (p.series == .subscripts) return self.subscriptRows(p, &ctx);
@@ -870,7 +871,7 @@ pub fn Exec(comptime config: types.Config) type {
                         const zero: V.Cell = .{ .interval = .{} };
                         direction = V.compare(&step, &zero);
                     },
-                    .none, .json_table, .partition_ancestors, .options_to_table, .unnest, .routine, .subscripts, .set_function, .xml_table, .transition, .json_set => unreachable,
+                    .none, .json_table, .partition_ancestors, .options_to_table, .acl_explode, .unnest, .routine, .subscripts, .set_function, .xml_table, .transition, .json_set => unreachable,
                 }
                 if (direction == 0) return error.InvalidParameterValue;
                 var current = args[0];
@@ -926,6 +927,48 @@ pub fn Exec(comptime config: types.Config) type {
                     try self.push(&rows, at);
                 }
                 return self.finish(p, rows);
+            }
+
+            /// aclexplode: one row per privilege of each aclitem, in
+            /// AclMode bit order (role names read back to OIDs).
+            fn aclRows(self: *Query, p: *const B.Plan, ctx: *const E.Context) Error!List {
+                const CatalogAcl = @import("catalog_acl.sig");
+                var rows: List = .{ .start = @intCast(self.work.ref_low) };
+                const acl = try E.eval(ctx, self.pool.nodes[p.function].b);
+                if (acl == .null_value) return rows;
+                const hook = self.session.sequences orelse return error.UnsupportedStatement;
+                const lookup = hook.role_oid orelse return error.UnsupportedStatement;
+                var reader = V.Arrays.Reader.init(acl.array.slice());
+                var entry: V.Cell = undefined;
+                while (reader.next(&entry)) {
+                    try self.session.checkpoint();
+                    if (entry == .null_value) return error.NullValueNotAllowed;
+                    const item = CatalogAcl.splitItem(entry.text.slice()) orelse return error.InvalidTextRepresentation;
+                    const grantee = try aclRole(lookup, hook.ptr, item.grantee);
+                    const grantor = try aclRole(lookup, hook.ptr, item.grantor);
+                    for (CatalogAcl.letters, CatalogAcl.letter_names) |letter, word| {
+                        const at_letter = @import("std").mem.indexOfScalar(u8, item.privileges, letter) orelse continue;
+                        const grantable = at_letter + 1 < item.privileges.len and item.privileges[at_letter + 1] == '*';
+                        const at = try self.cells(p.width);
+                        const row_cells = self.work.cells[at..][0..p.width];
+                        row_cells[0] = .{ .integer = grantor };
+                        row_cells[1] = .{ .integer = grantee };
+                        row_cells[2] = try E.textCell(word);
+                        row_cells[3] = .{ .boolean = grantable };
+                        if (p.ordinality) row_cells[4] = .{ .integer = @as(i64, rows.count) + 1 };
+                        try self.push(&rows, at);
+                    }
+                }
+                return self.finish(p, rows);
+            }
+
+            fn aclRole(lookup: *const fn (ptr: *anyopaque, name: []const u8) ?u32, ptr: *anyopaque, raw: []const u8) Error!u32 {
+                if (raw.len == 0) return 0;
+                var buffer: [128]u8 = undefined;
+                const name = @import("catalog_acl.sig").roleName(raw, &buffer) orelse return error.InvalidTextRepresentation;
+                if (lookup(ptr, name)) |oid| return oid;
+                // aclitemout writes an unknown role as its OID.
+                return @import("std").fmt.parseInt(u32, name, 10) catch error.UndefinedObject;
             }
 
             fn optionRows(self: *Query, p: *const B.Plan, ctx: *const E.Context) Error!List {

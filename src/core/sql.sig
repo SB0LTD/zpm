@@ -1674,7 +1674,10 @@ pub fn Database(comptime config: Config) type {
                     }
                     const schema_name = if (item.schema) |qualifier| identName(text, qualifier) else Name{};
                     if (catalog.findSystemView(if (item.schema != null) schema_name.slice() else null, name.slice())) |view| {
-                        if ((view == .pg_authid or view == .pg_shadow) and !privileged) return error.InsufficientPrivilege;
+                        if ((view == .pg_authid or view == .pg_shadow) and !privileged) {
+                            if (session.report) |report| _ = report.begin(error.InsufficientPrivilege).message("permission denied for {s} {s}", .{ if (view == .pg_shadow) "view" else "table", name.slice() });
+                            return error.InsufficientPrivilege;
+                        }
                         continue;
                     }
                     const qualified = if (item.schema != null) schema_name.slice() else null;
@@ -11878,7 +11881,10 @@ pub fn Database(comptime config: Config) type {
             var text: [128]u8 = undefined;
             if (quoted.len > text.len) return error.InvalidDatetimeFormat;
             lexer.decodeQuoted(source, quoted, text[0..quoted.len]);
-            return try temporal_module.parseTimestamp(text[0..quoted.len], .timestamptz, &self.session.zone, self.session.resolver);
+            return temporal_module.parseTimestamp(text[0..quoted.len], .timestamptz, &self.session.zone, self.session.resolver) catch |err| {
+                if (err == error.InvalidDatetimeFormat) return self.raiseWith(err).message("invalid input syntax for type timestamp with time zone: \"{s}\"", .{text[0..quoted.len]}).raise();
+                return err;
+            };
         }
 
         /// A role row's text: rolpassword, then rolvaliduntil.
@@ -12383,22 +12389,38 @@ pub fn Database(comptime config: Config) type {
         /// REASSIGN OWNED (shdepReassignOwned): every object of the
         /// database the roles own changes owner as ALTER ... OWNER TO does
         /// (their ACLs move with them); default privileges stay.
+        /// A role of REASSIGN OWNED (get_rolespec_oid: 42704 by name;
+        /// PUBLIC names no role).
+        fn reassignRoleNamed(self: *Self, source: []const u8, grantee: CO.Grantee, snap: Snapshot) Error!u32 {
+            if (grantee.kind == .public) return self.raiseWith(error.UndefinedObject).message("role \"public\" does not exist", .{}).raise();
+            if (grantee.kind != .name) return self.objectRole(source, grantee, snap);
+            const name = objectName(source, grantee.name);
+            return self.catalog_objects.roleByName(name.slice(), snap) orelse
+                self.raiseWith(error.UndefinedObject).message("role \"{s}\" does not exist", .{name.slice()}).raise();
+        }
+
+        noinline fn reassignDenied(self: *Self, role: u32, what: []const u8, snap: Snapshot) Error {
+            const name = self.catalog_objects.roleName(role, snap) orelse "";
+            return self.raiseWith(error.InsufficientPrivilege).message("permission denied to reassign objects", .{})
+                .detail("Only roles with privileges of role \"{s}\" may reassign objects {s}.", .{ name, what }).raise();
+        }
+
         noinline fn reassignOwned(self: *Self, slot: u16, source: []const u8, spec: *const CO.Owned, snap: Snapshot) Error!void {
             var buffer: [CO.list_capacity]u32 = undefined;
             var latest = snap;
             latest.csn = self.csn;
             var roles_count: usize = 0;
             for (spec.roles[0..spec.count]) |name| {
-                const role = try self.objectRole(source, name, latest);
-                if (role == CO.public_role) return error.UndefinedObject;
-                if (!self.privilegedRole(latest) and !self.catalog_objects.memberOf(self.session.role, role, true, latest)) return error.InsufficientPrivilege;
+                const role = try self.reassignRoleNamed(source, name, latest);
+                if (!self.privilegedRole(latest) and !self.catalog_objects.memberOf(self.session.role, role, true, latest))
+                    return self.reassignDenied(role, "owned by it", latest);
                 if (std.mem.indexOfScalar(u32, buffer[0..roles_count], role) != null) continue;
                 buffer[roles_count] = role;
                 roles_count += 1;
             }
-            const new_owner = try self.objectRole(source, spec.new_owner, latest);
-            if (new_owner == CO.public_role) return error.UndefinedObject;
-            if (!self.privilegedRole(latest) and !self.catalog_objects.memberOf(self.session.role, new_owner, true, latest)) return error.InsufficientPrivilege;
+            const new_owner = try self.reassignRoleNamed(source, spec.new_owner, latest);
+            if (!self.privilegedRole(latest) and !self.catalog_objects.memberOf(self.session.role, new_owner, true, latest))
+                return self.reassignDenied(new_owner, "to it", latest);
             for (buffer[0..roles_count]) |role| if (role == CO.bootstrap_role or CO.predefinedRole(role)) return error.DependentObjects;
             for (buffer[0..roles_count]) |role| try self.checkLargeAclRole(slot, role, snap);
             try self.checkLargeAclRole(slot, new_owner, snap);
@@ -15303,8 +15325,33 @@ pub fn Database(comptime config: Config) type {
                     for (catalog_module.access_methods) |am| if (am.handler == oid) return .{ .builtin = oid };
                     return null;
                 },
-                .name => |text| return try self.signatureFunction(text, snap, true),
+                .name => |text| return self.signatureFunction(text, snap, false) catch |err| {
+                    // A built-in without a pg_proc row (now(), lower(text),
+                    // ...) is PUBLIC-executable like its PostgreSQL row.
+                    if (err == error.UndefinedFunction and builtinSignature(text)) return .{ .builtin = 0 };
+                    return try self.signatureFunction(text, snap, true);
+                },
             }
+        }
+
+        /// `[pg_catalog.]name(...)` naming a function the binder knows.
+        fn builtinSignature(text: []const u8) bool {
+            const open = std.mem.indexOfScalar(u8, text, '(') orelse return false;
+            var name = std.mem.trim(u8, text[0..open], " \t\n\r");
+            if (regclassSeparator(name)) |dot| {
+                if (!types.same(std.mem.trim(u8, name[0..dot], " \t\n\r"), "pg_catalog")) return false;
+                name = std.mem.trim(u8, name[dot + 1 ..], " \t\n\r");
+            }
+            var buffer: [64]u8 = undefined;
+            if (name.len == 0 or name.len > buffer.len) return false;
+            if (name[0] == '"') {
+                if (name.len < 2 or name[name.len - 1] != '"') return false;
+                name = name[1 .. name.len - 1];
+            } else {
+                for (name, 0..) |byte, at| buffer[at] = std.ascii.toLower(byte);
+                name = buffer[0..name.len];
+            }
+            return binder_module.builtinFunction(name) != .none;
         }
 
         /// regprocedurein's `[schema.]name(type, ...)` (B11 wave 6): the
@@ -15585,16 +15632,38 @@ pub fn Database(comptime config: Config) type {
         /// has_*_privilege and pg_has_role (ACLMASK_ANY over the listed
         /// privileges): 42704 / 42P01 / 3F000 for unknown names, NULL for an
         /// OID naming nothing, 22023 for an unknown privilege.
+        fn roleOidHook(ptr: *anyopaque, name: []const u8) ?u32 {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            return self.catalog_objects.roleByName(name, self.seq_snap);
+        }
+
+        /// A role named in a privilege inquiry (get_role_oid: 42704).
+        fn inquiryRole(self: *Self, name: []const u8) Error!u32 {
+            return self.catalog_objects.roleByName(name, self.seq_snap) orelse
+                self.raiseWith(error.UndefinedObject).message("role \"{s}\" does not exist", .{name}).raise();
+        }
+
         fn privilegeInquiry(ptr: *anyopaque, request: *const value_module.PrivilegeRequest) Error!?bool {
             const self: *Self = @ptrCast(@alignCast(ptr));
             const snap = self.seq_snap;
             const role: u32 = switch (request.user) {
                 .none => self.session.role,
                 .oid => |value| if (value < 0 or value > 0xffff_ffff) return null else @intCast(value),
-                .name => |name| self.catalog_objects.roleByName(name, snap) orelse return error.UndefinedObject,
+                // PostgreSQL's get_role_oid_or_public: the name "public" is PUBLIC.
+                .name => |name| if (std.mem.eql(u8, name, "public")) CO.public_role else try self.inquiryRole(name),
             };
             const superuser = self.catalog_objects.superuser(role, snap);
             switch (request.inquiry) {
+                .row_security => {
+                    // check_enable_rls with noError: an OID naming no
+                    // relation reads false; a bad name is 42P01.
+                    const relation: u32 = switch (request.object) {
+                        .none => return null,
+                        .oid => |value| if (value < 0 or value > 0xffff_ffff) return false else @intCast(value),
+                        .name => |name| @intCast(try self.regclassOid(name, true)),
+                    };
+                    return self.catalog_objects.rowSecurity(role, relation, snap);
+                },
                 .table, .column, .any_column => {
                     const relation = (try self.inquiryRelation(request.object)) orelse return null;
                     if (request.inquiry == .table) {
@@ -15709,7 +15778,7 @@ pub fn Database(comptime config: Config) type {
                     const group: u32 = switch (request.object) {
                         .none => return null,
                         .oid => |value| if (value < 0 or value > 0xffff_ffff) return null else @intCast(value),
-                        .name => |name| self.catalog_objects.roleByName(name, snap) orelse return error.UndefinedObject,
+                        .name => |name| try self.inquiryRole(name),
                     };
                     if (self.catalog_objects.roleFlags(group, snap) == null) return null;
                     var held: u32 = 0;
@@ -22680,7 +22749,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn statementHooks(self: *Self, slot: u16, snap: Snapshot) void {
-            self.seq_hook = .{ .ptr = self, .call = &sequenceCall, .large_object = &largeObjectCall, .large_object_data = &largeObjectDataCall, .large_object_truncate = &truncateLargeObject, .large_object_file = .{ .authorize = &authorizeLargeObjectFile, .call = &largeObjectFileCall }, .relation_name = &relationName, .relation_display_name = &relationDisplayName, .catalog_text = &catalogText, .schema_path = &catalogSchemaPath, .serial_sequence = &serialSequence, .relation_visible = &relationVisible, .function_visible = &functionVisible, .type_visible = &typeVisible, .index_definition = &postgresIndexDefinition, .constraint_definition = &postgresConstraintDefinition, .view_definition = &postgresViewDefinition, .expression_text = &postgresExpressionText, .trigger_definition = &postgresTriggerDefinition, .rule_definition = &postgresRuleDefinition, .statistics_columns = &postgresStatisticsColumns, .relation_publishable = &relationPublishable, .partition_key_definition = &postgresPartitionKey, .partition_ancestors = &postgresPartitionAncestors, .namespace_lookup = &postgresNamespaceLookup, .namespace_name = &postgresNamespaceName, .routine_lookup = &postgresRoutineLookup, .routine_name = &postgresRoutineName, .privilege = &privilegeInquiry, .xml_query = &xmlQuery, .xml_cursor = &xmlCursor, .type_name = &postgresTypeName, .composite_layout = &compositeLayoutHook, .type_oid = &postgresTypeOid, .procedure_lookup = &postgresProcedureLookup, .procedure_name = &postgresProcedureName, .sequence_data = &sequenceData };
+            self.seq_hook = .{ .ptr = self, .call = &sequenceCall, .large_object = &largeObjectCall, .large_object_data = &largeObjectDataCall, .large_object_truncate = &truncateLargeObject, .large_object_file = .{ .authorize = &authorizeLargeObjectFile, .call = &largeObjectFileCall }, .relation_name = &relationName, .relation_display_name = &relationDisplayName, .catalog_text = &catalogText, .schema_path = &catalogSchemaPath, .serial_sequence = &serialSequence, .relation_visible = &relationVisible, .function_visible = &functionVisible, .type_visible = &typeVisible, .index_definition = &postgresIndexDefinition, .constraint_definition = &postgresConstraintDefinition, .view_definition = &postgresViewDefinition, .expression_text = &postgresExpressionText, .trigger_definition = &postgresTriggerDefinition, .rule_definition = &postgresRuleDefinition, .statistics_columns = &postgresStatisticsColumns, .relation_publishable = &relationPublishable, .partition_key_definition = &postgresPartitionKey, .partition_ancestors = &postgresPartitionAncestors, .namespace_lookup = &postgresNamespaceLookup, .namespace_name = &postgresNamespaceName, .routine_lookup = &postgresRoutineLookup, .routine_name = &postgresRoutineName, .privilege = &privilegeInquiry, .role_oid = &roleOidHook, .xml_query = &xmlQuery, .xml_cursor = &xmlCursor, .type_name = &postgresTypeName, .composite_layout = &compositeLayoutHook, .type_oid = &postgresTypeOid, .procedure_lookup = &postgresProcedureLookup, .procedure_name = &postgresProcedureName, .sequence_data = &sequenceData };
             self.session.sequences = &self.seq_hook;
             // Evaluation describes its errors here (messages lane).
             self.messageStorage();

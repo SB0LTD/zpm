@@ -246,6 +246,10 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     // The rest of the family (privileges lane, B11 wave 6).
     has_database_privilege, has_function_privilege, has_language_privilege, has_foreign_data_wrapper_privilege,
     has_server_privilege, has_tablespace_privilege, has_parameter_privilege, has_largeobject_privilege,
+    // row_security_active(table): row security applies to the current user.
+    row_security_active,
+    // makeaclitem(grantee, grantor, privileges, is_grantable).
+    makeaclitem,
     // Temporary schemas (B11 wave 5, F531; Database session hook).
     pg_my_temp_schema, pg_is_other_temp_schema,
     // pg_type_is_visible(oid) and pg_get_functiondef(oid) (B11 wave 6,

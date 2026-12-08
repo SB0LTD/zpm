@@ -384,6 +384,13 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
         importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
         importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
     });
+    // Roles and authentication (RamSQL 0.5.0): passwords, VALID UNTIL,
+    // ALTER ROLE SET, pg_user / pg_shadow / pg_group, inquiry functions,
+    // the login API.
+    _ = try addContract(ctx, test_sql, "contract-sql-roles-auth", "tests/test_sql_roles_auth.sig", &.{
+        importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
+        importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
+    });
     // Messages lane (B11 wave 6): ErrorResponse / NoticeResponse fields
     // recorded from native PostgreSQL 18.7, checked as wire bytes.
     _ = try addContract(ctx, test_sql, "contract-sql-messages", "tests/test_sql_messages.sig", &.{

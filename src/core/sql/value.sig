@@ -270,6 +270,9 @@ pub const SequenceHook = struct {
     /// has_*_privilege / pg_has_role (privileges lane): null is SQL NULL
     /// (an OID naming nothing).
     privilege: ?*const fn (ptr: *anyopaque, request: *const PrivilegeRequest) Error!?bool = null,
+    /// A role's OID by name (aclexplode reads aclitem text), null when
+    /// there is no such role.
+    role_oid: ?*const fn (ptr: *anyopaque, name: []const u8) ?u32 = null,
     /// pg_get_sequence_data (PostgreSQL 18, sequence_data.sig): the state
     /// of sequence `oid`, null when it reads as NULLs (no such visible
     /// sequence, no SELECT on it, another session's temporary sequence).
@@ -387,7 +390,9 @@ pub const CatalogText = enum { description, shared_description, role_name, funct
 /// Access privilege inquiry (privileges lane, B11 wave 5).
 pub const PrivilegeInquiry = enum(u8) { table, column, any_column, schema, sequence, type_usage, role,
     // B11 wave 6.
-    database, function, language, foreign_data_wrapper, server, tablespace, parameter, large_object };
+    database, function, language, foreign_data_wrapper, server, tablespace, parameter, large_object,
+    // row_security_active (no privilege text).
+    row_security };
 
 /// A name or OID argument of a privilege inquiry (none: the current user).
 pub const PrivilegeSubject = union(enum) { none, oid: i64, name: []const u8 };
