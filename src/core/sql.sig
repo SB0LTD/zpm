@@ -29476,7 +29476,7 @@ pub fn Database(comptime config: Config) type {
                 .statement_parameters => report.message("PREPARE declares more than {d} parameters (the statement_parameters limit, a build option)", .{config.statement_parameters}),
                 .predicates => report.message("a WHERE clause has more than {d} leaf predicates (the predicates limit, a build option)", .{config.predicates}),
                 .windows => report.message("the statement has more than {d} window definitions (the columns limit times the subqueries limit, build options)", .{config.columns * config.subqueries}),
-                .group_keys => report.message("GROUP BY has more than 64 keys (a limit of the engine with no option of its own)", .{}),
+                .group_keys => report.message("GROUPING SETS, ROLLUP or CUBE over more than 64 keys (a limit of the engine with no option of its own)", .{}),
                 .grouping_sets => report.message("GROUP BY expands to more than 4096 grouping sets (a limit of the engine with no option of its own)", .{}),
                 .fixed => report.message("the statement has more than {d} {s} (a limit of the engine with no option of its own)", .{ pool.limit_max, pool.limit_what }),
                 .work_cells => report.message("the statement needs more than the {d} value cells of the query workspace{s} (the work_rows limit, the --work-rows server option)", .{ work.cells.len, held }),

@@ -1585,7 +1585,9 @@ pub fn Ast(comptime config: types.Config) type {
             set_not_null: Ident,
             drop_not_null: Ident,
             legacy_attribute_options: Ident,
-            add_constraint: ConstraintDef,
+            /// Index into AlterTable.constraints: a definition carries two
+            /// column lists, too large to repeat in every action slot.
+            add_constraint: u8,
             drop_constraint: struct { name: Ident, if_exists: bool = false },
             rename_table: Ident,
             // ddl-dml (wave 4): ALTER TABLE parent ATTACH / DETACH PARTITION.
@@ -1632,6 +1634,8 @@ pub fn Ast(comptime config: types.Config) type {
             table: TableRef = .{},
             actions: [config.columns]AlterAction = undefined,
             count: usize = 0,
+            constraints: [config.table_constraints]ConstraintDef = undefined,
+            constraint_count: usize = 0,
             /// ALTER TABLE ONLY (wave 6 planner: ALTER COLUMN TYPE checks it).
             only: bool = false,
         };

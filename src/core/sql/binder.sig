@@ -16973,7 +16973,8 @@ pub fn Binder(comptime config: types.Config) type {
                     out.check_not_null[position] = false;
                 },
                 .legacy_attribute_options => {},
-                .add_constraint => |*definition| {
+                .add_constraint => |constraint_index| {
+                    const definition = &alter.constraints[constraint_index];
                     if (definition.kind == .primary) {
                         if (context.dialect != .postgres or alter.count != 1 or
                             entry.parent != 0 or hasChildren(context, entry.oid)) return error.UnsupportedStatement;

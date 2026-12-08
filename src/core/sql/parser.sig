@@ -1490,6 +1490,13 @@ pub fn Parser(comptime config: types.Config) type {
             return true;
         }
 
+        fn pushAlterConstraint(self: *Self, out: *Ast.AlterTable, constraint: Ast.ConstraintDef) Error!void {
+            if (out.constraint_count == out.constraints.len) return self.over(.table_constraints, error.ColumnCapacity);
+            out.constraints[out.constraint_count] = constraint;
+            try self.pushAction(out, .{ .add_constraint = @intCast(out.constraint_count) });
+            out.constraint_count += 1;
+        }
+
         fn pushAction(self: *Self, out: *Ast.AlterTable, action: Ast.AlterAction) Error!void {
             if (out.count == out.actions.len) return self.over(.columns, error.ColumnCapacity);
             out.actions[out.count] = action;
@@ -1647,7 +1654,7 @@ pub fn Parser(comptime config: types.Config) type {
             while (true) {
                 if (try self.takeRaw("add")) {
                     if (try self.tableConstraint()) |constraint| {
-                        try self.pushAction(&out, .{ .add_constraint = constraint });
+                        try self.pushAlterConstraint(&out, constraint);
                     } else {
                         _ = try self.takeRaw("column");
                         const conditional = try self.ifNotExists();
@@ -1657,7 +1664,7 @@ pub fn Parser(comptime config: types.Config) type {
                         var has_primary = false;
                         const column = try self.columnDef(false, &invalid, &has_primary, .{ .items = constraints[0..], .count = &constraint_count });
                         try self.pushAction(&out, .{ .add_column = .{ .column = column, .if_not_exists = conditional } });
-                        for (constraints[0..constraint_count]) |constraint| try self.pushAction(&out, .{ .add_constraint = constraint });
+                        for (constraints[0..constraint_count]) |constraint| try self.pushAlterConstraint(&out, constraint);
                     }
                 } else if (self.mode == .standard and self.rawWord("alter") and (try self.peek()).isWord("CONSTRAINT")) {
                     try self.advance();
@@ -4486,6 +4493,7 @@ pub fn Parser(comptime config: types.Config) type {
                 if (!try self.takeSymbol(.comma)) break;
             }
             if (plain) return;
+            if (out.group_count > 64) return self.over(.group_keys, error.StatementTooComplex);
             if (elements == 1 and (lone == .empty or (lone == .rollup and lone_simple))) {
                 out.rollup = true;
                 return;
@@ -4516,10 +4524,13 @@ pub fn Parser(comptime config: types.Config) type {
         /// Appends `id` as a grouping key and returns its bit.
         fn groupBit(self: *Self, out: *Ast.Select, id: u16) Error!u64 {
             if (out.group_count == config.columns) return self.over(.columns, error.ColumnCapacity);
-            if (out.group_count == 64) return self.over(.group_keys, error.StatementTooComplex);
             self.pool.nodes[id].next = none;
             out.group[out.group_count] = id;
             out.group_count += 1;
+            // Set masks cover the first 64 keys: a plain GROUP BY may have
+            // more (up to the columns limit) and uses no mask; grouping
+            // sets, ROLLUP and CUBE beyond 64 keys are refused below.
+            if (out.group_count > 64) return 0;
             return @as(u64, 1) << @intCast(out.group_count - 1);
         }
 
