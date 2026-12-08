@@ -332,11 +332,16 @@ fn poolQuotas() !void {
     try QD.commit(t);
     try check(quota_db.sessionUsage().advisory_locks == 0);
     // Cursor rows (64, 16 kept): a 40-row cursor leaves room for others.
+    // (Sorted without order memory, these cursors keep their rows; a
+    // query a scan reads streams instead once its share is spent.)
     const ca = try quota_db.begin();
     const cb = try quota_db.begin();
-    try sessionRun(&quota_a, ca, "DECLARE c1 CURSOR FOR SELECT id FROM q WHERE id <= 40");
-    try sessionFails(&quota_a, ca, "DECLARE c2 CURSOR FOR SELECT id FROM q WHERE id <= 10", error.SessionCapacity);
-    try sessionRun(&quota_b, cb, "DECLARE d1 CURSOR FOR SELECT id FROM q WHERE id <= 16");
+    try sessionRun(&quota_a, ca, "DECLARE c1 CURSOR FOR SELECT id FROM q WHERE id <= 40 ORDER BY id");
+    try sessionFails(&quota_a, ca, "DECLARE c2 CURSOR FOR SELECT id FROM q WHERE id <= 10 ORDER BY id", error.SessionCapacity);
+    try sessionRun(&quota_a, ca, "DECLARE c3 CURSOR FOR SELECT id FROM q WHERE id <= 10");
+    try check(quota_db.sessionUsage().cursor_rows == 40);
+    try sessionRun(&quota_a, ca, "CLOSE c3");
+    try sessionRun(&quota_b, cb, "DECLARE d1 CURSOR FOR SELECT id FROM q WHERE id <= 16 ORDER BY id");
     try sessionRun(&quota_a, ca, "CLOSE c1");
     quota_db.abort(cb);
     // Cursor slots (8, 2 kept): one session opens 6.
