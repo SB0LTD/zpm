@@ -36,6 +36,17 @@ pub const default_limits: Limits = .{};
 pub const statement_capacity: usize = default_limits.statements;
 pub const portal_capacity: usize = default_limits.portals;
 pub const parameter_capacity: usize = default_limits.parameters;
+/// Memory for COPY FROM rows longer than the session's inline line
+/// buffers (Config.copy_line_bytes). The session asks for a block of
+/// 3 x the line length (the row and its decoded fields) when a row needs
+/// it, doubling as rows grow, and returns it when the COPY ends. A refusal
+/// fails the COPY with 53200; without this, a longer row is 54000.
+pub const CopyLines = struct {
+    context: *anyopaque,
+    acquire: *const fn (context: *anyopaque, bytes: usize) ?[]u8,
+    release: *const fn (context: *anyopaque, bytes: []u8) void,
+};
+
 /// A CancelRequest's key; the caller looks it up (the codec never does).
 pub const Cancel = struct { pid: u32, secret: u32 };
 
@@ -436,11 +447,13 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             sql: [sql_capacity]u8 = undefined,
             sql_start: usize = 0,
             sql_len: usize = 0,
+            /// Inline row buffers; `grown` replaces both (CopyLines).
             carry: [line_bytes]u8 = undefined,
             carry_len: usize = 0,
             /// The carry may hold complete rows (left by a parked row).
             carry_rows: bool = false,
             scratch: [2 * line_bytes]u8 = undefined,
+            grown: ?[]u8 = null,
             header_pending: bool = false,
             binary_header: bool = false,
             ended: bool = false,
@@ -847,6 +860,8 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         backend_pid: u32 = 1,
         backend_secret: u32 = 0,
         copy: CopyState = .{},
+        /// Embedder memory for COPY FROM rows longer than copy_line_bytes.
+        copy_lines: ?CopyLines = null,
         simple_batch: SimpleBatch = .{},
         /// One pending frontend frame, drained in caller-sized result batches.
         /// The frame stays buffered until completion; a limited Execute can
@@ -2746,6 +2761,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             self.copy.sql_len = source.len;
             self.copy.carry_len = 0;
             self.copy.carry_rows = false;
+            self.releaseCopyLines();
             self.copy.ended = false;
             self.copy.eol = .unknown;
             self.copy.binary_header = begun.options.format == .binary;
@@ -2876,7 +2892,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     };
                 }
                 if (self.copy.carry_rows) {
-                    const fed = self.copyRows(db, self.copy.carry[0..self.copy.carry_len]) catch |err| {
+                    const fed = self.copyRows(db, self.carryBytes()[0..self.copy.carry_len]) catch |err| {
                         const close = try self.copyError(db, &w, err);
                         return .{ .written = w.at, .close = close };
                     };
@@ -2891,7 +2907,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             const size = read32(input[1..5]);
             if (size < 4) {
                 if (self.copy.mode == .in) db.copyFail();
-                self.copy.mode = .none;
+                self.endCopy();
                 try failure(&w, "08P01", "invalid packet length");
                 return .{ .consumed = input.len, .written = w.at, .close = true };
             }
@@ -2899,7 +2915,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 // PQ_LARGE_MESSAGE_LIMIT: a longer CopyData is FATAL 08P01.
                 if (size - 4 > 0x3fffffff) {
                     if (self.copy.mode == .in) db.copyFail();
-                    self.copy.mode = .none;
+                    self.endCopy();
                     try fatal(&w, "08P01", "invalid message length");
                     return .{ .consumed = input.len, .written = w.at, .close = true };
                 }
@@ -2909,7 +2925,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             }
             if (size > max_packet) {
                 if (self.copy.mode == .in) db.copyFail();
-                self.copy.mode = .none;
+                self.endCopy();
                 try failure(&w, "08P01", "invalid packet length");
                 return .{ .consumed = input.len, .written = w.at, .close = true };
             }
@@ -2925,7 +2941,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             switch (tag) {
                 'c' => {
                     if (discarding) {
-                        self.copy.mode = .none;
+                        self.endCopy();
                         return .{ .consumed = total };
                     }
                     var close = false;
@@ -2933,13 +2949,13 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                         if (err == error.WouldBlock) return .{ .blocked = true };
                         w.at = 0;
                         close = try self.copyError(db, &w, err);
-                        self.copy.mode = .none;
+                        self.endCopy();
                     };
-                    self.copy.mode = .none;
+                    self.endCopy();
                     return .{ .consumed = total, .written = w.at, .close = close };
                 },
                 'f' => {
-                    self.copy.mode = .none;
+                    self.endCopy();
                     if (discarding) return .{ .consumed = total };
                     db.copyFail();
                     try failure(&w, "57014", "COPY from stdin failed");
@@ -2950,22 +2966,22 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 // COPY only copy messages are dropped: a Sync is answered
                 // (the extended group's end, or ReadyForQuery again).
                 'H' => {
-                    if (discarding) self.copy.mode = .none;
+                    if (discarding) self.endCopy();
                     return .{ .consumed = total };
                 },
                 'S' => {
                     if (discarding) {
-                        self.copy.mode = .none;
+                        self.endCopy();
                         return self.handle(db, input, output);
                     }
                     return .{ .consumed = total };
                 },
                 else => {
                     if (discarding) {
-                        self.copy.mode = .none;
+                        self.endCopy();
                         return self.handle(db, input, output);
                     }
-                    self.copy.mode = .none;
+                    self.endCopy();
                     db.copyFail();
                     try failure(&w, "08P01", "unexpected message type during COPY from stdin");
                     try self.copyErrorBoundary(db, &w);
@@ -3003,13 +3019,14 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             try self.writeError(db, w, err);
             try self.copyErrorBoundary(db, w);
             self.copy.mode = .discard;
+            self.releaseCopyLines();
             self.copy.carry_len = 0;
             self.copy.carry_rows = false;
             return false;
         }
 
         fn terminateTransaction(self: *Self, db: *DB, w: *Writer) error{BufferTooSmall}!void {
-            self.copy.mode = .none;
+            self.endCopy();
             self.simple_batch = .{};
             self.waiting_for_command = false;
             if (comptime @hasDecl(DB, "terminateTimedOut")) db.terminateTimedOut();
@@ -3028,9 +3045,49 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             }
         }
 
+        fn carryBytes(self: *Self) []u8 {
+            return if (self.copy.grown) |block| block[0 .. block.len / 3] else &self.copy.carry;
+        }
+
+        fn scratchBytes(self: *Self) []u8 {
+            return if (self.copy.grown) |block| block[block.len / 3 ..] else &self.copy.scratch;
+        }
+
+        /// Grows the row buffers to hold a row of `needed` bytes (the
+        /// carried bytes move along).
+        fn growCopy(self: *Self, needed: usize) !void {
+            const lines = self.copy_lines orelse return error.CopyLineCapacity;
+            const current = self.carryBytes();
+            var capacity: usize = @max(current.len, 4096);
+            while (capacity < needed) capacity = std.math.mul(usize, capacity, 2) catch return error.CopyLineCapacity;
+            const total = std.math.mul(usize, capacity, 3) catch return error.CopyLineCapacity;
+            const block = lines.acquire(lines.context, total) orelse return error.CopyLineMemory;
+            if (block.len != total) {
+                lines.release(lines.context, block);
+                return error.CopyLineMemory;
+            }
+            @memcpy(block[0..self.copy.carry_len], current[0..self.copy.carry_len]);
+            self.releaseCopyLines();
+            self.copy.grown = block;
+        }
+
+        /// Returns grown COPY row memory to the embedder (the COPY ended,
+        /// or the connection closes during one).
+        pub fn releaseCopyLines(self: *Self) void {
+            const block = self.copy.grown orelse return;
+            self.copy.grown = null;
+            if (self.copy_lines) |lines| lines.release(lines.context, block);
+        }
+
+        fn endCopy(self: *Self) void {
+            self.copy.mode = .none;
+            self.releaseCopyLines();
+        }
+
         fn shiftCarry(self: *Self, used: usize) void {
             const rest = self.copy.carry_len - used;
-            for (0..rest) |index| self.copy.carry[index] = self.copy.carry[used + index];
+            const carry = self.carryBytes();
+            for (0..rest) |index| carry[index] = carry[used + index];
             self.copy.carry_len = rest;
         }
 
@@ -3050,24 +3107,26 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     rest = rest[fed.used..];
                     if (fed.blocked) return .{ .used = used, .blocked = true };
                     if (rest.len == 0 or self.copy.ended) continue;
-                    if (rest.len > self.copy.carry.len) return error.TextCapacity;
-                    @memcpy(self.copy.carry[0..rest.len], rest);
+                    if (rest.len > self.carryBytes().len) try self.growCopy(rest.len);
+                    @memcpy(self.carryBytes()[0..rest.len], rest);
                     self.copy.carry_len = rest.len;
                     used += rest.len;
                     break;
                 }
-                const n = @min(rest.len, self.copy.carry.len - self.copy.carry_len);
-                @memcpy(self.copy.carry[self.copy.carry_len..][0..n], rest[0..n]);
+                const carry = self.carryBytes();
+                const n = @min(rest.len, carry.len - self.copy.carry_len);
+                @memcpy(carry[self.copy.carry_len..][0..n], rest[0..n]);
                 self.copy.carry_len += n;
                 used += n;
                 rest = rest[n..];
-                const fed = try self.copyRows(db, self.copy.carry[0..self.copy.carry_len]);
+                const fed = try self.copyRows(db, carry[0..self.copy.carry_len]);
                 self.shiftCarry(fed.used);
                 if (fed.blocked) {
                     self.copy.carry_rows = self.copy.carry_len != 0;
                     return .{ .used = used, .blocked = true };
                 }
-                if (fed.used == 0 and self.copy.carry_len == self.copy.carry.len) return error.TextCapacity;
+                // An incomplete row fills the buffers: they grow.
+                if (fed.used == 0 and self.copy.carry_len == self.carryBytes().len) try self.growCopy(self.copy.carry_len + 1);
             }
             return .{ .used = used };
         }
@@ -3087,7 +3146,9 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             var at: usize = 0;
             while (at < bytes.len and !self.copy.ended) {
                 const length = (try self.rowLength(bytes[at..])) orelse break;
-                if (length > line_bytes) return error.TextCapacity;
+                // A complete row longer than the buffers (it is read from
+                // the message; its fields decode into the scratch).
+                if (length > self.carryBytes().len) try self.growCopy(length);
                 const blocked = try self.copyLine(db, bytes[at..][0..length], true);
                 at += length;
                 if (blocked) return .{ .used = at, .blocked = true };
@@ -3113,7 +3174,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 const count = pg_copy.tupleFields(row, &fields);
                 var used: usize = 0;
                 for (fields[0..count], 0..) |*field, index| if (field.*) |bytes| {
-                    const out = self.copy.scratch[used..];
+                    const out = self.scratchBytes()[used..];
                     const text = T.receiveText(bytes, info.types[index], out) catch |err| return if (err == error.BufferTooSmall) error.TextCapacity else error.InvalidBinaryRepresentation;
                     if (text.len != 0 and @intFromPtr(text.ptr) == @intFromPtr(out.ptr)) used += text.len;
                     field.* = text;
@@ -3133,9 +3194,9 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             }
             const capacity = @max(info.count, 1);
             const count = if (options.format == .csv)
-                try pg_copy.csvFields(&options, line, &self.copy.scratch, fields[0..capacity])
+                try pg_copy.csvFields(&options, line, self.scratchBytes(), fields[0..capacity])
             else
-                try pg_copy.textFields(&options, line, &self.copy.scratch, fields[0..capacity]);
+                try pg_copy.textFields(&options, line, self.scratchBytes(), fields[0..capacity]);
             if (count != info.count) return error.BadCopyFormat;
             if (self.copy.header_pending) {
                 self.copy.header_pending = false;
@@ -3166,7 +3227,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 self.copy.carry_rows = false;
                 // A partial binary tuple; an open CSV quote fails in csvFields.
                 if (options.format == .binary) return error.BadCopyFormat;
-                if (try self.copyLine(db, self.copy.carry[0..length], false)) return error.WouldBlock;
+                if (try self.copyLine(db, self.carryBytes()[0..length], false)) return error.WouldBlock;
             }
             if (self.copy.binary_header) return error.BadCopyFormat;
             const copied = try db.copyEnd();
@@ -4011,6 +4072,8 @@ fn defaultMessage(name: []const u8) ?[]const u8 {
         .{ "NumericCapacity", "numeric value has too many digits for this server (capacity \"numeric_digits\")" },
         .{ "WorkspaceCapacity", "statement needs more working rows than this server provides (capacity \"work_rows\" or \"result_rows\")" },
         .{ "QueryWorkLimit", "statement exceeded this server's query work limit" },
+        .{ "CopyLineCapacity", "COPY row is longer than this server's COPY line buffers (capacity \"copy_line_bytes\")" },
+        .{ "CopyLineMemory", "out of memory for a COPY row of this length (the memory budget)" },
         .{ "IndexCapacity", "out of index entries for this server (capacity \"index_entries\")" },
         .{ "SessionCapacity", "out of session slots for this server" },
         .{ "StatementCapacity", "statement is too long for this server" },
@@ -4242,6 +4305,8 @@ pub fn knownSqlstate(err: anyerror) ?[]const u8 {
     if (equal(name, "TimeZoneCapacity")) return "53200";
     if (equal(name, "StatementTooComplex")) return "54001";
     if (equal(name, "VersionCapacity")) return "53200";
+    if (equal(name, "CopyLineMemory")) return "53200";
+    if (equal(name, "CopyLineCapacity")) return "54000";
     if (equal(name, "ValueHeapCapacity")) return "53200";
     if (equal(name, "TableCapacity") or equal(name, "ColumnCapacity") or equal(name, "RowCapacity") or
         equal(name, "NameCapacity") or equal(name, "TextCapacity") or equal(name, "PredicateCapacity")) return "54000";
