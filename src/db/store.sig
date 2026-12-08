@@ -702,6 +702,18 @@ fn formatMilliseconds(value: u32, out: []u8) []const u8 {
 }
 
 pub fn Store(comptime Raw: type) type {
+    const ProductVersion = struct {
+        const product: []const u8 = if (@hasDecl(Raw, "product")) Raw.product else "";
+        /// server_version: the release number first, then the product.
+        fn reportedVersion(version: PostgresVersion) []const u8 {
+            if (comptime product.len == 0) return version.text();
+            return switch (version) {
+                .pg16 => "16.0 (" ++ product ++ ")",
+                .pg18 => server_version ++ " (" ++ product ++ ")",
+            };
+        }
+    };
+    const reportedVersion = ProductVersion.reportedVersion;
     // Raw adapters without session values (test doubles) get a unit zone.
     const has_session = @hasDecl(Raw, "Zone");
     const Zone = if (has_session) Raw.Zone else struct {};
@@ -1504,7 +1516,7 @@ pub fn Store(comptime Raw: type) type {
                     2 => self.settings.dateStyle(),
                     3, 7 => "on",
                     4 => @tagName(self.settings.interval_style),
-                    6 => self.postgres_version.text(),
+                    6 => reportedVersion(self.postgres_version),
                     8 => self.settings.timeZone(),
                     else => "",
                 };
@@ -2488,7 +2500,7 @@ pub fn Store(comptime Raw: type) type {
                     .default_table_access_method => "heap",
                     .default_tablespace => if (self.settings.explicit_default_tablespace) "pg_default" else "",
                     .extra_float_digits => return std.fmt.bufPrint(out, "{d}", .{self.settings.extra_float_digits}) catch unreachable,
-                    .server_version => self.postgres_version.text(),
+                    .server_version => reportedVersion(self.postgres_version),
                     .server_version_num => self.postgres_version.numberText(),
                 };
                 @memcpy(out[0..value.len], value);

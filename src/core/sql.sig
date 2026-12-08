@@ -349,6 +349,7 @@ pub fn Database(comptime config: Config) type {
         pub const MessageReport = messages.Report;
         pub const MessageNotice = messages.Notice;
         pub const notice_entries = config.notices;
+        pub const product = config.product;
         pub const notice_bytes = config.notice_bytes;
         pub const tzif = tzif_module;
         /// btree comparison of two non-NULL cells of the same type.

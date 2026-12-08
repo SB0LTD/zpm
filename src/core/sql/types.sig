@@ -17,6 +17,12 @@ const jsonpath_module = @import("jsonpath.sig");
 const text_search = @import("text_search.sig");
 
 pub const Config = struct {
+    /// Embedding product and version (for example "RamSQL 0.5.0"). When set,
+    /// version() reads "<product> (PostgreSQL 18.7 protocol) on ..." and the
+    /// server_version parameter "18.7 (<product>)": clients that parse the
+    /// leading release number (libpq, JDBC, pg_dump) keep working, as with
+    /// distribution builds of PostgreSQL. Empty keeps PostgreSQL's own text.
+    product: []const u8 = "",
     /// Count the steps of point reads (primary-key lookups, version visits,
     /// hash probes) in Storage.path_stats, for contracts that keep the
     /// point-read path proven. Off in production builds: no code at all.

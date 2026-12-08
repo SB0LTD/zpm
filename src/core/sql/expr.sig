@@ -635,8 +635,8 @@ pub fn Eval(comptime config: types.Config) type {
             switch (n.func) {
                 .current_database => return textCell(ctx.session.database),
                 .version => return switch (ctx.session.postgres_version_num) {
-                    160000 => textCell(catalog.pg16_version_text),
-                    180007 => textCell(catalog.version_text),
+                    160000 => textCell(if (config.product.len == 0) catalog.pg16_version_text else comptime catalog.productVersionText(config.product, "16.0")),
+                    180007 => textCell(if (config.product.len == 0) catalog.version_text else comptime catalog.productVersionText(config.product, catalog.server_version)),
                     else => error.InvalidParameterValue,
                 },
                 // The first schema of the search path (ddl-dml, wave 4).
