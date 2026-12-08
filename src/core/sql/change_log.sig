@@ -2803,7 +2803,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     },
                     @intFromEnum(Op.alter_table), @intFromEnum(Op.alter_table_rewrite) => {
                         const index = try findVTable(scratch, try reader.int(u32));
-                        if (S.anyIntegralBank(&db.tables)) return error.ChangeRecordConflict;
+                        if (S.heterogeneousBanks(&db.tables)) return error.ChangeRecordConflict;
                         const vt = &scratch.tables[index];
                         var definition: Definition = .{ .oid = vt.oid, .name = .{}, .columns = @splat(.{}), .count = 0 };
                         try decodeDefinition(&reader, &definition);
@@ -3363,6 +3363,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         const columns = definition.columns[0..definition.count];
                         for (&db.tables, 0..) |*table, index| if (!table.live and S.createBankFits(table, columns, definition.extras.index_count)) {
                             if (!S.indexFits(table, definition.extras.index_count, 0)) return error.ChangeRecordConflict;
+                            try S.prepareTypedRows(table, columns);
                             S.reset(table, definition.oid, definition.name, columns);
                             table.namespace = definition.namespace;
                             table.primary_constraint_oid = definition.primary_constraint_oid;
@@ -3408,7 +3409,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                             if (!S.keysFit(table, index)) return error.ChangeRecordConflict;
                         };
                         if (rewrite) {
-                            S.redefinePending(table, definition.name, definition.columns[0..definition.count], definition.constraints[0..definition.constraint_count], &definition.extras, layout[0..definition.count], fills[0..definition.count]);
+                            try S.redefinePending(table, definition.name, definition.columns[0..definition.count], definition.constraints[0..definition.constraint_count], &definition.extras, layout[0..definition.count], fills[0..definition.count]);
                             // Replay keeps no old snapshots: each row keeps its
                             // current version, which takes its rewritten row.
                             for (0..table.row_high) |slot| {
@@ -3426,7 +3427,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                                 for (0..columns) |position| S.setVersionCell(table, version, position, try ownedReplayCell(db, row.cells[position]));
                             }
                             S.finishRelayout(table);
-                        } else S.redefine(table, definition.name, definition.columns[0..definition.count], definition.constraints[0..definition.constraint_count], &definition.extras, sources[0..definition.count], fills[0..definition.count]);
+                        } else try S.redefine(table, definition.name, definition.columns[0..definition.count], definition.constraints[0..definition.constraint_count], &definition.extras, sources[0..definition.count], fills[0..definition.count]);
                         table.primary_constraint_oid = definition.primary_constraint_oid;
                         table.primary_index_oid = definition.primary_index_oid;
                         // ALTER VIEW SET SCHEMA (B11 wave 6; validated above).
@@ -3461,6 +3462,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         // Replay has no snapshot: the slot is free at once.
                         table.live = false;
                         table.dead_csn = 0;
+                        S.releaseTypedRows(table);
                     },
                     @intFromEnum(Op.insert), @intFromEnum(Op.update) => {
                         const table = try tableByOid(db, try reader.int(u32));

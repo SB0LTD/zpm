@@ -342,6 +342,116 @@ fn mixedEveryKind() !void {
     }
 }
 
+/// A fixed pool of equal blocks standing in for an embedder's page arenas.
+const TestArenas = struct {
+    blocks: [6][2048]u64 = undefined,
+    used: [6]bool = @splat(false),
+    charged: usize = 0,
+    limit: usize = 2048,
+    acquired: usize = 0,
+    released: usize = 0,
+
+    fn acquire(context: *anyopaque, words: usize) ?[]u64 {
+        const self: *TestArenas = @ptrCast(@alignCast(context));
+        if (words > self.limit or words > 2048) return null;
+        for (&self.blocks, &self.used) |*block, *used| if (!used.*) {
+            used.* = true;
+            self.charged += words;
+            self.acquired += 1;
+            @memset(block[0..words], 0x5a5a5a5a5a5a5a5a);
+            return block[0..words];
+        };
+        return null;
+    }
+
+    fn release(context: *anyopaque, words: []u64) void {
+        const self: *TestArenas = @ptrCast(@alignCast(context));
+        for (&self.blocks, &self.used) |*block, *used| if (used.* and @intFromPtr(block) == @intFromPtr(words.ptr)) {
+            used.* = false;
+            self.charged -= words.len;
+            self.released += 1;
+            return;
+        };
+        @panic("released memory the pool never gave");
+    }
+};
+
+/// Schema-sized typed slots: CREATE charges versions x packed words of the
+/// definition, ALTER moves the rows to the new layout (live copy and replay
+/// in place), DROP and aborted DDL return the memory, snapshot copies take
+/// their own, and a refused charge leaves no table (53200).
+fn typedSlots() !void {
+    const Fixtures = struct {
+        var stores: [3]DB = @splat(.{});
+        var backing: [3][131072]u8 align(64) = undefined;
+        var heaps: [3][16384]u8 align(64) = undefined;
+        var scratch: [3][8192]u8 = undefined;
+        var values: [8192]u8 = undefined;
+        var pools: [3]TestArenas = @splat(.{});
+        var arenas: [3]DB.RowArenas = undefined;
+    };
+    var budgets = dense;
+    for (&budgets) |*budget| budget.typed_rows = true;
+    var invalid = budgets;
+    invalid[1].integral_row_words = 4;
+    if (DB.backingBytesFor(invalid, refs)) |_| return error.TypedFixedBankAccepted else |err| try check(err == error.InvalidParameterValue);
+    // Typed slots lay out no dense rows.
+    try check(try DB.backingBytesFor(budgets, refs) + (16 + 16 + 8) * @sizeOf(DB.StorageVersionRow) == try DB.backingBytesFor(dense, refs));
+    for (&Fixtures.stores, &Fixtures.backing, &Fixtures.heaps, &Fixtures.scratch, &Fixtures.pools, &Fixtures.arenas) |*store, *backing, *heap, *scratch, *pool, *arenas| {
+        const size = try DB.backingBytesFor(budgets, refs);
+        try store.bindMemoryFor(backing[0..size], budgets, refs);
+        try store.bindValueMemory(heap, scratch, 8192);
+        arenas.* = .{ .context = pool, .acquire = TestArenas.acquire, .release = TestArenas.release };
+        store.bindRowArenas(arenas);
+    }
+    const primary = &Fixtures.stores[0];
+    const replica = &Fixtures.stores[1];
+    const snapshot = &Fixtures.stores[2];
+    const pool = &Fixtures.pools[0];
+    result.bindValueMemory(&Fixtures.values);
+
+    try changeOn(primary, replica, "CREATE TABLE orders (id INT PRIMARY KEY, total NUMERIC, note TEXT, placed DATE)");
+    const orders = primary.tables[0].columns[0..4];
+    const words = DB.packedRowWords(orders, true).?;
+    try check(primary.tables[0].version_rows.len == 0 and primary.tables[0].integral_row_words == words);
+    try check(pool.charged == words * 16 and Fixtures.pools[1].charged == words * 16);
+    try changeOn(primary, replica, "INSERT INTO orders VALUES (1, 10.50, 'first', DATE '2026-01-02'), (2, NULL, '" ++ ("n" ** 90) ++ "', NULL)");
+    try changeOn(primary, replica, "UPDATE orders SET total = total + 1 WHERE id = 1");
+
+    // ALTER: the live copy takes a second slot of the new width, the old
+    // one is returned at reclamation; replay relayouts in place.
+    try changeOn(primary, replica, "ALTER TABLE orders ADD COLUMN status VARCHAR(8) DEFAULT 'open', ADD COLUMN items INT[]");
+    try changeOn(primary, replica, "ALTER TABLE orders ALTER COLUMN placed TYPE TIMESTAMP");
+    try changeOn(primary, replica, "UPDATE orders SET items = ARRAY[3,4] WHERE id = 2");
+    primary.collectValues();
+    replica.collectValues();
+    try snapshot.copyFromInto(primary);
+    snapshot.collectValues();
+    for ([_]*DB{ primary, replica, snapshot }) |store| {
+        try execute(store, "SELECT id::text||'|'||coalesce(total::text,'')||'|'||length(note)::text||'|'||coalesce(placed::text,'')||'|'||status||'|'||coalesce(items::text,'') FROM orders ORDER BY id");
+        try check(result.row_count == 2);
+        try check(std.mem.eql(u8, result.rows[0].cells[0].text.slice(), "1|11.50|5|2026-01-02 00:00:00|open|"));
+        try check(std.mem.eql(u8, result.rows[1].cells[0].text.slice(), "2||90||open|{3,4}"));
+    }
+    var live_slots: usize = 0;
+    for (&Fixtures.pools[1].used) |used| live_slots += @intFromBool(used);
+    try check(live_slots == 1);
+
+    // A charge the embedder refuses fails CREATE with no table left.
+    pool.limit = 4;
+    if (primary.execute("CREATE TABLE wide (a TEXT, b TEXT, c TEXT)", &result)) |_| return error.UnchargedTableAccepted else |err| try check(err == error.VersionCapacity);
+    pool.limit = 2048;
+    try execute(primary, "SELECT count(*) FROM pg_class WHERE relname = 'wide'");
+    try check(result.rows[0].cells[0].integer == 0);
+
+    // DROP returns the memory once no snapshot holds the table.
+    try changeOn(primary, replica, "DROP TABLE orders");
+    try changeOn(primary, replica, "CREATE TABLE tiny (id SMALLINT)");
+    try check(Fixtures.pools[1].charged == 16 * DB.packedRowWords(replica.tables[0].columns[0..1], true).? or
+        Fixtures.pools[1].charged == 16 * DB.packedRowWords(replica.tables[1].columns[0..1], true).?);
+    try check(pool.acquired - pool.released <= 2);
+}
+
 fn mixedPayloads() !void {
     const Fixtures = struct {
         var stores: [3]DB = @splat(.{});
@@ -463,5 +573,6 @@ pub fn main() !void {
     try remapSnapshot();
     try mixedPayloads();
     try mixedEveryKind();
+    try typedSlots();
     std.debug.print("{{\"suite\":\"sql-integral-versions\",\"pass\":true,\"assertions\":{d},\"saved_bytes\":{d},\"fact_payload_bytes\":48}}\n", .{ assertions, saving });
 }

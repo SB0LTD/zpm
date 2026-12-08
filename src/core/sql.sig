@@ -3455,6 +3455,10 @@ pub fn Database(comptime config: Config) type {
             integral_row_words: usize = 0,
             /// Equips a typed bank for mixed rows and owned text references.
             mixed_version_rows: bool = false,
+            /// Schema-sized typed rows: no dense rows and no fixed bank. CREATE
+            /// takes versions x packed words of the definition from the bound
+            /// RowArenas (bindRowArenas); DROP returns them. Any schema fits.
+            typed_rows: bool = false,
             /// Hashes provisioned for this table. Null uses the configured
             /// default. An explicit smaller count keeps the same logical
             /// index capacity and scans MVCC versions for the other indexes,
@@ -3510,8 +3514,9 @@ pub fn Database(comptime config: Config) type {
                 offsets[8] = if (hashes != 0) try appendLayout(&cursor, u32, index_slots[0]) else cursor;
                 offsets[9] = if (S.zones_enabled) try appendLayout(&cursor, i64, try S.zoneWords(scan_rows)) else cursor;
                 if (!S.integral_enabled and budget.integral_row_words != 0) return error.InvalidParameterValue;
+                if (budget.typed_rows and (!S.integral_enabled or budget.integral_row_words != 0)) return error.InvalidParameterValue;
                 if (budget.mixed_version_rows and (!S.integral_enabled or budget.integral_row_words == 0)) return error.InvalidParameterValue;
-                if (comptime S.split_versions) offsets[10] = try appendLayout(&cursor, S.VersionRow, if (budget.integral_row_words == 0) versions else 0);
+                if (comptime S.split_versions) offsets[10] = try appendLayout(&cursor, S.VersionRow, if (budget.integral_row_words == 0 and !budget.typed_rows) versions else 0);
                 if (comptime S.integral_enabled) {
                     const words = @mulWithOverflow(versions, budget.integral_row_words);
                     if (words[1] != 0) return error.InvalidParameterValue;
@@ -3727,6 +3732,17 @@ pub fn Database(comptime config: Config) type {
             return @as([*]T, @ptrCast(@alignCast(ptr)))[0..count];
         }
 
+        pub const RowArenas = S.RowArenas;
+
+        /// Memory source of schema-sized typed slots (TableBudget.typed_rows).
+        /// Bind it before the first CREATE or replay; it must outlive the
+        /// database's tables. Slots keep the memory they already hold.
+        pub fn bindRowArenas(self: *Self, arenas: *const RowArenas) void {
+            if (comptime S.integral_enabled) for (&self.tables) |*table| {
+                table.row_arenas = arenas;
+            };
+        }
+
         /// Carve only the declared typed buffers from one caller-owned region.
         /// No allocator interface, hidden growth, or platform imports.
         pub fn bindMemory(self: *Self, bytes: []u8, rows: usize, versions: usize, refs: usize) Error!void {
@@ -3745,10 +3761,11 @@ pub fn Database(comptime config: Config) type {
                 backing.* = .{
                     .rows = try storageView(S.RowSlot, bytes, offsets[0], budget.rows),
                     .versions = try storageView(S.Version, bytes, offsets[1], budget.versions),
-                    .version_rows = if (comptime S.split_versions) try storageView(S.VersionRow, bytes, offsets[10], if (budget.integral_row_words == 0) budget.versions else 0) else {},
+                    .version_rows = if (comptime S.split_versions) try storageView(S.VersionRow, bytes, offsets[10], if (budget.integral_row_words == 0 and !budget.typed_rows) budget.versions else 0) else {},
                     .integral_rows = if (comptime S.integral_enabled) try storageView(u64, bytes, offsets[11], budget.versions * budget.integral_row_words) else {},
                     .integral_row_words = if (S.integral_enabled) budget.integral_row_words else {},
-                    .mixed_version_rows = if (S.integral_enabled) budget.mixed_version_rows else {},
+                    .mixed_version_rows = if (S.integral_enabled) budget.mixed_version_rows or budget.typed_rows else {},
+                    .typed_rows = if (S.integral_enabled) budget.typed_rows else {},
                     .row_index = try storageView(u32, bytes, offsets[2], ri),
                     .key_index = try storageView(u32, bytes, offsets[3], ki),
                     .hash_load = budget.hash_load,
@@ -3980,6 +3997,9 @@ pub fn Database(comptime config: Config) type {
             }
             if (comptime S.integral_enabled) {
                 try self.rebindCopyBanks(source);
+                for (&self.tables, &source.tables) |*dst, *src| {
+                    if (src.live) try S.prepareTypedRows(dst, src.columns[0..src.column_count]) else S.releaseTypedRows(dst);
+                }
             } else for (&self.tables, &source.tables) |*dst, *src| {
                 if (src.live and !copyBankFits(dst, src)) return error.WorkspaceCapacity;
             }
@@ -4131,7 +4151,10 @@ pub fn Database(comptime config: Config) type {
         fn copyValues(self: *Self, source: *const Self) Error!void {
             self.value_heap.advance();
             VS.rehome(self, source) catch |err| {
-                for (&self.tables) |*table| table.live = false;
+                for (&self.tables) |*table| {
+                    table.live = false;
+                    S.releaseTypedRows(table);
+                }
                 return err;
             };
         }
@@ -6419,6 +6442,7 @@ pub fn Database(comptime config: Config) type {
             for (&self.tables) |*table| if (table.live and table.dead_csn != 0 and table.dead_csn <= at) {
                 table.live = false;
                 table.dead_csn = 0;
+                S.releaseTypedRows(table);
                 freed = true;
             };
             for (&self.seqs) |*seq| if (seq.live and seq.dead_csn != 0 and seq.dead_csn <= at) {
@@ -19369,7 +19393,7 @@ pub fn Database(comptime config: Config) type {
         /// Overlapping table DDL can commit in a different order from slot
         /// acquisition. Replay also makes DROP slots available immediately.
         fn fenceBankPlacement(self: *Self, slot: u16, creating: bool) Error!void {
-            if (!S.anyIntegralBank(&self.tables)) return;
+            if (!S.heterogeneousBanks(&self.tables)) return;
             for (&self.txs, 0..) |*tx, owner| {
                 if (owner == slot or !tx.active) continue;
                 for (tx.writes[0..tx.write_len]) |entry| switch (entry.kind) {
@@ -19431,6 +19455,7 @@ pub fn Database(comptime config: Config) type {
             if (self.oid_counter >= row_types.table_type_base - change_log.first_oid) return self.oidsSpent();
             const table = &self.tables[index];
             if (!S.indexFits(table, create.extras.index_count, 0)) return error.IndexCapacity;
+            try S.prepareTypedRows(table, columns);
             S.reset(table, change_log.first_oid + self.oid_counter, create.name, columns);
             table.namespace = create.namespace;
             S.setConstraints(table, create.constraints[0..create.constraint_count]);
@@ -19702,7 +19727,7 @@ pub fn Database(comptime config: Config) type {
             // dense bank move can change later heterogeneous CREATE choices.
             // U-40: the refusal stays database-wide (narrowing it needs a
             // bank-aware copy and a record of the destination slot) and says so.
-            if (S.anyIntegralBank(&self.tables)) return self.raiseWith(error.UnsupportedStatement)
+            if (S.heterogeneousBanks(&self.tables)) return self.raiseWith(error.UnsupportedStatement)
                 .message("ALTER TABLE is not supported while integral version banks are configured", .{}).raise();
             if (alter.command != .create_view) try self.checkNotInUse(alter.table);
             const source = &self.tables[alter.table];
@@ -19806,6 +19831,7 @@ pub fn Database(comptime config: Config) type {
             if (alter.command == .create_index and alter.extras.index_count != 0) {
                 if (!S.keysFit(source, &alter.extras.indexes[alter.extras.index_count - 1])) return error.IndexCapacity;
             }
+            try S.prepareTypedRows(copy, alter.columns[0..alter.count]);
             S.reset(copy, source.oid, alter.name, alter.columns[0..alter.count]);
             copy.namespace = alter.namespace orelse source.namespace;
             S.setConstraints(copy, alter.constraints[0..alter.constraint_count]);
@@ -31973,7 +31999,7 @@ pub fn Database(comptime config: Config) type {
         /// decoded and validated against `scratch` before anything changes.
         /// Replay runs before any transaction starts.
         pub fn applyChangeRecord(self: *Self, record: []const u8, scratch: *ReplayScratch) Error!void {
-            if (S.anyIntegralBank(&self.tables)) for (&self.txs) |*tx| {
+            if (S.heterogeneousBanks(&self.tables)) for (&self.txs) |*tx| {
                 if (tx.active) return error.InvalidParameterValue;
             };
             if (comptime config.external_workspace) if (self.workspace.query.cells.len == 0) return error.InvalidParameterValue;

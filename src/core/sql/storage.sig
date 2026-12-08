@@ -339,6 +339,17 @@ pub fn Storage(comptime config: types.Config) type {
         /// Dense versions lend rows directly. Integral banks decode here.
         pub const VersionRowScratch = if (integral_enabled) VersionRow else [0]V.Cell;
 
+        /// Caller-owned memory for schema-sized typed slots. CREATE and the
+        /// ALTER rewrite ask for exactly versions x packed row words of the
+        /// new definition; reclamation and aborted DDL give it back. The
+        /// embedder decides where the words live and charges its budget;
+        /// null refuses the definition (VersionCapacity, 53200).
+        pub const RowArenas = struct {
+            context: *anyopaque,
+            acquire: *const fn (context: *anyopaque, words: usize) ?[]u64,
+            release: *const fn (context: *anyopaque, words: []u64) void,
+        };
+
         const IntegralLayout = struct {
             offsets: [config.columns]usize = undefined,
             wide_columns: [config.columns]bool = @splat(false),
@@ -427,6 +438,9 @@ pub fn Storage(comptime config: types.Config) type {
             integral_rows: if (integral_enabled) []u64 else void = if (integral_enabled) &.{} else {},
             integral_row_words: if (integral_enabled) usize else void = if (integral_enabled) 0 else {},
             mixed_version_rows: if (integral_enabled) bool else void = if (integral_enabled) false else {},
+            /// A schema-sized typed slot: no dense rows and no fixed bank;
+            /// each definition takes its words from the bound RowArenas.
+            typed_rows: if (integral_enabled) bool else void = if (integral_enabled) false else {},
             row_index: []u32,
             key_index: []u32,
             hash_load: HashLoad = .half,
@@ -456,8 +470,12 @@ pub fn Storage(comptime config: types.Config) type {
                     if (comptime zones_enabled) if (self.scan_zones.len < (zoneWords(self.rows.len) catch return false)) return false;
                 }
                 if (comptime integral_enabled) {
-                    if (self.mixed_version_rows and self.integral_row_words == 0) return false;
-                    if (self.integral_row_words != 0) {
+                    if (self.typed_rows) {
+                        if (self.version_rows.len != 0) return false;
+                        const required = @mulWithOverflow(self.integral_row_words, self.versions.len);
+                        if (required[1] != 0 or self.integral_rows.len < required[0]) return false;
+                    } else if (self.mixed_version_rows and self.integral_row_words == 0) return false
+                    else if (self.integral_row_words != 0) {
                         const required = @mulWithOverflow(self.integral_row_words, self.versions.len);
                         if (required[1] != 0 or self.version_rows.len != 0 or self.integral_rows.len < required[0]) return false;
                     } else if (self.integral_rows.len != 0 or self.version_rows.len < self.versions.len) return false;
@@ -853,6 +871,9 @@ pub fn Storage(comptime config: types.Config) type {
             integral_row_words: if (integral_enabled) usize else void = if (integral_enabled) 0 else {},
             mixed_version_rows: if (integral_enabled) bool else void = if (integral_enabled) false else {},
             integral_layout: if (integral_enabled) IntegralLayout else void = if (integral_enabled) .{} else {},
+            /// Schema-sized typed slot (Backing.typed_rows) and its memory source.
+            typed_rows: if (integral_enabled) bool else void = if (integral_enabled) false else {},
+            row_arenas: if (integral_enabled) ?*const RowArenas else void = if (integral_enabled) null else {},
             row_index: if (config.external_storage) []u32 else [row_index_capacity]u32 = if (config.external_storage) &.{} else @splat(0),
             key_index: if (config.external_storage) []u32 else [key_index_capacity]u32 = if (config.external_storage) &.{} else @splat(0),
             /// Advisory position on its own cache line, outside the row directory.
@@ -922,6 +943,7 @@ pub fn Storage(comptime config: types.Config) type {
                 .integral_rows = if (comptime integral_enabled) table.integral_rows else {},
                 .integral_row_words = if (comptime integral_enabled) table.integral_row_words else {},
                 .mixed_version_rows = if (comptime integral_enabled) table.mixed_version_rows else {},
+                .typed_rows = if (comptime integral_enabled) table.typed_rows else {},
                 .row_index = table.row_index,
                 .key_index = table.key_index,
                 .scan_values = table.scan_values,
@@ -944,6 +966,7 @@ pub fn Storage(comptime config: types.Config) type {
                 table.integral_rows = backing.integral_rows;
                 table.integral_row_words = backing.integral_row_words;
                 table.mixed_version_rows = backing.mixed_version_rows;
+                table.typed_rows = backing.typed_rows;
             }
             table.row_index = backing.row_index;
             table.key_index = backing.key_index;
@@ -2451,6 +2474,13 @@ pub fn Storage(comptime config: types.Config) type {
         fn relayoutVersion(destination: *Table, source: *const Table, version: usize, sources: []const u8, fills: []const V.Cell) void {
             var old: [config.columns]V.Cell = undefined;
             copyVersionRow(source, version, &old);
+            if (comptime integral_enabled) if (integralBank(destination)) {
+                var row: [config.columns]V.Cell = @splat(.null_value);
+                for (sources, 0..) |origin, column| row[column] = if (origin == 0xff) fills[column] else old[origin];
+                retypedAsNull(destination.columns[0..destination.column_count], &row);
+                writeIntegral(destination, version, &row);
+                return;
+            };
             const cells = mutableVersionRow(destination, version);
             for (sources, 0..) |origin, column| cells[column] = if (origin == 0xff) fills[column] else old[origin];
             for (cells[sources.len..]) |*cell| cell.* = .null_value;
@@ -2560,8 +2590,10 @@ pub fn Storage(comptime config: types.Config) type {
 
         /// Replay of ALTER COLUMN TYPE (op 105): redefine without the index
         /// rebuild; the rewritten rows are set next, then finishRelayout.
-        pub fn redefinePending(table: *Table, name: V.Name, columns: []const V.Column, constraints: []const Constraint, extras: *const Extras, sources: []const u8, fills: []const V.Cell) void {
-            for (table.versions[0..table.version_high], 0..) |*entry, version| {
+        pub fn redefinePending(table: *Table, name: V.Name, columns: []const V.Column, constraints: []const Constraint, extras: *const Extras, sources: []const u8, fills: []const V.Cell) Error!void {
+            if (typedSlot(table)) {
+                try relayoutTypedInPlace(table, columns, sources, fills);
+            } else for (table.versions[0..table.version_high], 0..) |*entry, version| {
                 if (entry.rowLink() != 0) relayoutVersion(table, table, version, sources, fills);
             }
             table.name = name;
@@ -2577,8 +2609,10 @@ pub fn Storage(comptime config: types.Config) type {
 
         /// Replay of ALTER TABLE in place (replay keeps no old snapshots):
         /// relayout every version, install the definition, rebuild indexes.
-        pub fn redefine(table: *Table, name: V.Name, columns: []const V.Column, constraints: []const Constraint, extras: *const Extras, sources: []const u8, fills: []const V.Cell) void {
-            for (table.versions[0..table.version_high], 0..) |*entry, version| {
+        pub fn redefine(table: *Table, name: V.Name, columns: []const V.Column, constraints: []const Constraint, extras: *const Extras, sources: []const u8, fills: []const V.Cell) Error!void {
+            if (typedSlot(table)) {
+                try relayoutTypedInPlace(table, columns, sources, fills);
+            } else for (table.versions[0..table.version_high], 0..) |*entry, version| {
                 if (entry.rowLink() != 0) relayoutVersion(table, table, version, sources, fills);
             }
             table.name = name;
@@ -3351,6 +3385,22 @@ pub fn Storage(comptime config: types.Config) type {
             return &table.versions[version].cells;
         }
 
+        /// A schema-sized typed slot (Backing.typed_rows).
+        pub inline fn typedSlot(table: *const Table) bool {
+            if (comptime integral_enabled) return table.typed_rows;
+            return false;
+        }
+
+        /// Fixed integral banks of different sizes make CREATE placement
+        /// depend on the schema, so table DDL is fenced and serialized.
+        /// Dense and schema-sized slots take any schema (first free slot).
+        pub fn heterogeneousBanks(tables: *const [config.tables]Table) bool {
+            if (comptime integral_enabled) for (tables) |*table| {
+                if (!table.typed_rows and table.integral_row_words != 0) return true;
+            };
+            return false;
+        }
+
         pub inline fn integralBank(table: *const Table) bool {
             if (comptime integral_enabled) return table.integral_row_words != 0;
             return false;
@@ -3490,6 +3540,82 @@ pub fn Storage(comptime config: types.Config) type {
             return @max(1, (layout.bytes + 7) / 8);
         }
 
+        /// Words a schema-sized slot takes for `columns` over its versions.
+        pub fn typedRowWords(table: *const Table, columns: []const V.Column) Error!usize {
+            const words = packedRowWords(columns, true) orelse return error.TableCapacity;
+            const total = @mulWithOverflow(words, table.versions.len);
+            if (total[1] != 0) return error.VersionCapacity;
+            return total[0];
+        }
+
+        fn acquireTypedRows(table: *const Table, columns: []const V.Column) Error![]u64 {
+            const total = try typedRowWords(table, columns);
+            const arenas = table.row_arenas orelse return error.VersionCapacity;
+            const memory = arenas.acquire(arenas.context, total) orelse return error.VersionCapacity;
+            if (memory.len < total) {
+                arenas.release(arenas.context, memory);
+                return error.VersionCapacity;
+            }
+            return memory[0..total];
+        }
+
+        /// Gives a schema-sized slot the memory of a new definition, before
+        /// reset/copyTable/copyRelayout install it. Any earlier memory of
+        /// the slot is returned first. Other slots are unchanged.
+        pub fn prepareTypedRows(table: *Table, columns: []const V.Column) Error!void {
+            if (comptime !integral_enabled) return;
+            if (!table.typed_rows) return;
+            releaseTypedRows(table);
+            const memory = try acquireTypedRows(table, columns);
+            table.integral_rows = memory;
+            table.integral_row_words = packedRowWords(columns, true).?;
+            table.mixed_version_rows = true;
+            table.integral_layout = IntegralLayout.forColumns(columns, true).?;
+        }
+
+        /// Returns a schema-sized slot's memory once its table is gone
+        /// (reclaimed, dropped on replay, or an aborted CREATE/ALTER copy).
+        pub fn releaseTypedRows(table: *Table) void {
+            if (comptime !integral_enabled) return;
+            if (!table.typed_rows or table.integral_row_words == 0) return;
+            if (table.row_arenas) |arenas| arenas.release(arenas.context, table.integral_rows);
+            table.integral_rows = &.{};
+            table.integral_row_words = 0;
+            // No version of the gone table is read again (value marking
+            // and slot scans stop at the high-water marks).
+            table.version_high = 0;
+            table.row_high = 0;
+        }
+
+        /// ALTER COLUMN TYPE carries a column's old cell until the rewrite
+        /// sets the converted one; a typed row stores it as NULL meanwhile.
+        fn retypedAsNull(columns: []const V.Column, cells: []V.Cell) void {
+            for (columns, cells[0..columns.len]) |column, *cell| {
+                if (cell.* != .null_value and @as(V.CellTag, cell.*) != V.cellTag(column.data_type)) cell.* = .null_value;
+            }
+        }
+
+        /// Replay of an ALTER in place on a schema-sized slot: every version
+        /// moves to memory of the new layout; the old memory is returned.
+        fn relayoutTypedInPlace(table: *Table, columns: []const V.Column, sources: []const u8, fills: []const V.Cell) Error!void {
+            const memory = try acquireTypedRows(table, columns);
+            const layout = IntegralLayout.forColumns(columns, true).?;
+            const words = packedRowWords(columns, true).?;
+            for (table.versions[0..table.version_high], 0..) |*entry, version| {
+                if (entry.rowLink() == 0) continue;
+                var old: [config.columns]V.Cell = undefined;
+                copyVersionRow(table, version, &old);
+                var cells: [config.columns]V.Cell = @splat(.null_value);
+                for (sources, 0..) |origin, column| cells[column] = if (origin == 0xff) fills[column] else old[origin];
+                retypedAsNull(columns, &cells);
+                writeIntegralWith(&layout, columns, mem.sliceAsBytes(memory[version * words ..][0..words]), cells[0..columns.len]);
+            }
+            if (table.row_arenas) |arenas| arenas.release(arenas.context, table.integral_rows);
+            table.integral_rows = memory;
+            table.integral_row_words = words;
+            table.integral_layout = layout;
+        }
+
         /// The bound bank size and schema must agree before a table is installed.
         pub fn schemaFits(table: *const Table, columns: []const V.Column) bool {
             if (comptime integral_enabled) if (integralBank(table)) {
@@ -3615,14 +3741,24 @@ pub fn Storage(comptime config: types.Config) type {
         }
 
         fn writeIntegralCell(table: *const Table, bytes: []u8, column: usize, cell: *const V.Cell) void {
+            writeCellWith(&table.integral_layout, table.columns[0..table.column_count], bytes, column, cell);
+        }
+
+        fn writeIntegralWith(layout: *const IntegralLayout, columns: []const V.Column, bytes: []u8, cells: []const V.Cell) void {
+            @memset(bytes[0 .. (columns.len + 7) / 8], 0);
+            for (cells[0..columns.len], 0..) |*cell, column| if (cell.* != .null_value)
+                writeCellWith(layout, columns, bytes, column, cell);
+        }
+
+        fn writeCellWith(layout: *const IntegralLayout, columns: []const V.Column, bytes: []u8, column: usize, cell: *const V.Cell) void {
             const bit: u8 = @as(u8, 1) << @as(u3, @truncate(column));
             if (cell.* == .null_value) {
                 bytes[column / 8] &= ~bit;
                 return;
             }
             bytes[column / 8] |= bit;
-            const at = table.integral_layout.offsets[column];
-            switch (table.columns[column].data_type) {
+            const at = layout.offsets[column];
+            switch (columns[column].data_type) {
                 .smallint => mem.writeInt(i16, bytes[at..][0..2], @intCast(cell.integer), .little),
                 .integer32 => mem.writeInt(i32, bytes[at..][0..4], @intCast(cell.integer), .little),
                 .oid => mem.writeInt(u32, bytes[at..][0..4], @intCast(cell.integer), .little),
@@ -3633,9 +3769,9 @@ pub fn Storage(comptime config: types.Config) type {
                 .double => mem.writeInt(u64, bytes[at..][0..8], @bitCast(cell.float8), .little),
                 inline .timestamp, .timestamptz, .time => |kind| mem.writeInt(i64, bytes[at..][0..8], @field(cell, @tagName(kind)), .little),
                 inline .text, .varchar, .bpchar, .bytea, .jsonb, .xml => |kind| writePackedText(
-                    bytes[at..], &@field(cell, @tagName(V.cellTag(kind))), table.integral_layout.wide_columns[column],
+                    bytes[at..], &@field(cell, @tagName(V.cellTag(kind))), layout.wide_columns[column],
                 ),
-                else => writeGeneric(bytes[at..], table.columns[column].data_type, cell),
+                else => writeGeneric(bytes[at..], columns[column].data_type, cell),
             }
         }
 
