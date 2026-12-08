@@ -518,6 +518,75 @@ fn typedSlots() !void {
             std.debug.print("{s}: {any}\n", .{ case.sql, result.rows[0].cells[0] });
         try check(result.rows[0].cells[0] == .integer and result.rows[0].cells[0].integer == case.len);
     }
+
+    // Arrays and records longer than a cell holds inline live out of line:
+    // built by ARRAY[], array functions, array_agg, array input and casts,
+    // stored in the value heap, logged element by element and rebuilt by
+    // replay, copied by snapshots and kept alive by collections.
+    try changeOn(primary, replica, "CREATE TABLE arrs (id INT PRIMARY KEY, a TEXT, tags TEXT[], nums INT[])");
+    try changeOn(primary, replica, "INSERT INTO arrs VALUES (1, repeat('a', 300), " ++
+        "ARRAY[repeat('x', 100), repeat('y', 100), 'short', NULL, repeat('z', 100), repeat('w', 100)], array_fill(7, ARRAY[40]))");
+    try changeOn(primary, replica, "UPDATE arrs SET tags = array_append(tags, repeat('v', 100)), nums = nums || 99 WHERE id = 1");
+    try changeOn(primary, replica, "INSERT INTO arrs VALUES (2, 'b', ('{' || repeat('q', 100) || ',\"' || repeat('r', 100) || '\"}')::text[], " ++
+        "string_to_array(repeat('12,', 30) || '13', ',')::int[])");
+    try changeOn(primary, replica, "INSERT INTO arrs VALUES (3, 'c', '{\"" ++ ("s" ** 120) ++ "\",t}', '{" ++ ("1," ** 40) ++ "2}')");
+    try changeOn(primary, replica, "UPDATE arrs SET a = a || 'q' WHERE id = 2");
+    primary.collectValues();
+    replica.collectValues();
+    try snapshot.copyFromInto(primary);
+    snapshot.collectValues();
+    for ([_]*DB{ primary, replica, snapshot }) |store| {
+        try execute(store, "SELECT cardinality(tags), length(tags[1]), tags[3], tags[4] IS NULL, length(tags[7]), cardinality(nums), nums[41] FROM arrs WHERE id = 1");
+        const row = &result.rows[0].cells;
+        try check(row[0].integer == 7 and row[1].integer == 100 and std.mem.eql(u8, row[2].text.slice(), "short") and row[3].boolean);
+        try check(row[4].integer == 100 and row[5].integer == 41 and row[6].integer == 99);
+        try execute(store, "SELECT length(tags::text), length(nums::text), tags[1] = repeat('x', 100) FROM arrs WHERE id = 1");
+        try check(row[0].integer == 517 and row[1].integer == 84 and row[2].boolean);
+        try execute(store, "SELECT cardinality(tags), length(tags[2]), cardinality(nums), nums[31], a FROM arrs WHERE id = 2");
+        try check(row[0].integer == 2 and row[1].integer == 100 and row[2].integer == 31 and row[3].integer == 13 and std.mem.eql(u8, row[4].text.slice(), "bq"));
+        try execute(store, "SELECT length(tags[1]), tags[2], cardinality(nums), length(nums::text) FROM arrs WHERE id = 3");
+        try check(row[0].integer == 120 and std.mem.eql(u8, row[1].text.slice(), "t") and row[2].integer == 41 and row[3].integer == 83);
+        // array_agg over long values and of long arrays' elements.
+        try execute(store, "SELECT length(array_agg(a ORDER BY id)::text), length(array_agg(tags[1] ORDER BY id)::text) FROM arrs");
+        try check(row[0].integer == 307 and row[1].integer == 324);
+        // ARRAY[] whose elements spill while it is written.
+        try execute(store, "SELECT length(ARRAY[a, a || 'x', 'c']::text), cardinality(ARRAY[tags, tags]), length((ARRAY[tags, tags])[2][7]) FROM arrs WHERE id = 1");
+        try check(row[0].integer == 606 and row[1].integer == 14 and row[2].integer == 100);
+        // Array functions over long arrays.
+        try execute(store, "SELECT cardinality(array_remove(tags, 'short')), cardinality(array_cat(tags, tags)), cardinality(array_prepend('p', tags)), " ++
+            "cardinality(trim_array(tags, 2)), cardinality(array_reverse(tags)), (array_reverse(tags))[1] = repeat('v', 100), " ++
+            "cardinality(array_replace(nums, 7, 8)), length(array_to_string(tags[1:2], ',')) FROM arrs WHERE id = 1");
+        try check(row[0].integer == 6 and row[1].integer == 14 and row[2].integer == 8 and row[3].integer == 5 and row[4].integer == 7 and row[5].boolean);
+        try check(row[6].integer == 41 and row[7].integer == 201);
+        try execute(store, "SELECT cardinality(regexp_split_to_array(a || 'b' || a, 'b')), length((regexp_split_to_array(a || 'b' || a, 'b'))[2]), " ++
+            "length((regexp_match(a, '(a+)'))[1]) FROM arrs WHERE id = 1");
+        try check(row[0].integer == 2 and row[1].integer == 300 and row[2].integer == 300);
+        // Records with a field longer than a cell.
+        try execute(store, "SELECT row_to_json(t)::text LIKE '{%:1,%:\"' || repeat('a', 300) || '\"}' FROM (SELECT id, a FROM arrs WHERE id = 1) t");
+        try check(row[0].boolean);
+        try execute(store, "SELECT row_to_json(arrs)::text LIKE '{\"id\":1,\"a\":\"' || repeat('a', 300) || '\",\"tags\":[\"' || repeat('x', 100) || '\",%,null,%,99]}' FROM arrs WHERE id = 1");
+        try check(row[0].boolean);
+        try execute(store, "SELECT length(ROW(a, tags)::text) FROM arrs WHERE id = 3");
+        try check(row[0].integer == 130);
+        try execute(store, "SELECT length(ARRAY(SELECT a FROM arrs ORDER BY id)::text)");
+        try check(row[0].integer == 307);
+    }
+
+    // A composite column whose value is longer than a cell (tag 57 rebuilt
+    // out of line by replay).
+    try execute(primary, "DROP TABLE wide_numbers");
+    try changeOn(primary, replica, "CREATE TYPE pair AS (x TEXT, n INT)");
+    try changeOn(primary, replica, "CREATE TABLE recs (id INT PRIMARY KEY, p pair)");
+    try changeOn(primary, replica, "INSERT INTO recs VALUES (1, ROW(repeat('m', 200), 5)::pair), (2, ROW('s', 1)::pair)");
+    try changeOn(primary, replica, "UPDATE recs SET p = ROW((p).x || 'n', (p).n + 1)::pair WHERE id = 1");
+    primary.collectValues();
+    replica.collectValues();
+    for ([_]*DB{ primary, replica }) |store| {
+        try execute(store, "SELECT length((p).x), (p).n, length(p::text) FROM recs ORDER BY id");
+        try check(result.row_count == 2);
+        try check(result.rows[0].cells[0].integer == 201 and result.rows[0].cells[1].integer == 6 and result.rows[0].cells[2].integer == 205);
+        try check(result.rows[1].cells[0].integer == 1 and result.rows[1].cells[1].integer == 1);
+    }
 }
 
 fn mixedPayloads() !void {

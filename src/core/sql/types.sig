@@ -1746,10 +1746,11 @@ pub fn Values(comptime config: Config) type {
             return out;
         }
 
-        /// Kinds a table stores out of line (value tag 51 carries them).
+        /// Kinds a table stores out of line (value tag 51 carries them;
+        /// arrays and records keep their element-wise tags 21, 57 and 49).
         pub fn storableOutOfLine(value: *const Cell) bool {
             return switch (value.*) {
-                .text, .jsonb, .bpchar, .bytea, .xml => true,
+                .text, .jsonb, .bpchar, .bytea, .xml, .array, .record => true,
                 else => false,
             };
         }
@@ -2164,9 +2165,11 @@ pub fn Values(comptime config: Config) type {
                 const element = elementData(column.data_type) orelse return error.TypeMismatch;
                 if (Arrays.elementType(value.array.slice()) != element) return error.TypeMismatch;
                 const member: Column = .{ .data_type = element, .typmod = column.typmod };
+                // An element longer than a cell lies inside the array's own
+                // bytes (an array out of line), so it is checked as stored.
                 var reader = Arrays.Reader.init(value.array.slice());
                 var cell: Cell = undefined;
-                while (reader.next(&cell)) try validate(&member, &cell);
+                while (reader.next(&cell)) try validateValue(&member, &cell);
                 return;
             }
             if (value.* == .record) {
@@ -2180,7 +2183,7 @@ pub fn Values(comptime config: Config) type {
                     // (records lane: what the change log carries; 0A000).
                     if (item.cell == .array and elementData(item.data_type) == .record) try flatElements(item.cell.array.slice());
                     const member: Column = .{ .data_type = item.data_type, .typmod = item.typmod };
-                    try validate(&member, &item.cell);
+                    try validateValue(&member, &item.cell);
                 }
                 return;
             }
