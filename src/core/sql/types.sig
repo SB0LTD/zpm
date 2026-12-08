@@ -41,6 +41,10 @@ pub const Config = struct {
     integral_external_versions: bool = false,
     /// Query cells are a separately bound caller-owned runtime budget.
     external_workspace: bool = false,
+    /// Fact-summary storage is caller-owned: `fact_summaries` is the most
+    /// dictionary/summary pairs, and Database.bindFactSummaryMemory binds the
+    /// runtime region (factSummaryBytes) that holds them. Off: static arrays.
+    external_fact_summaries: bool = false,
     /// Result rows are bound independently by each serialized caller/session.
     external_results: bool = false,
     /// Optional caller-backed committed integral scan projection. Old snapshots

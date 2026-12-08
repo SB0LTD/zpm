@@ -3690,6 +3690,31 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
+        /// Bytes that hold `count` fact dictionary/summary pairs
+        /// (Config.external_fact_summaries); 0 when the feature is off.
+        pub fn factSummaryBytes(count: usize) usize {
+            const F = X.Query.FactSummaries;
+            if (comptime !F.enabled or !config.external_fact_summaries) return 0;
+            return if (count == 0) 0 else F.memoryBytes(count);
+        }
+        /// Binds zeroed caller-owned memory for fact summaries before any
+        /// query runs; returns the pairs it holds. Unbound, queries keep their
+        /// ordinary scans.
+        /// `admit` (optional) charges each slot the first time it is built:
+        /// it gets the running total of charged bytes and may refuse.
+        pub fn bindFactSummaryMemory(_: *Self, memory: []u8, admit: ?*const fn (total_bytes: u64) bool) usize {
+            X.Query.FactSummaries.admit = admit;
+            return X.Query.FactSummaries.bind(memory);
+        }
+        /// Forgets the bound fact-summary memory (no reader may be running).
+        pub fn unbindFactSummaries(_: *Self) void {
+            X.Query.FactSummaries.unbind();
+        }
+        /// Fact-summary bytes charged so far (built slots).
+        pub fn factSummaryChargedBytes() u64 {
+            return if (comptime X.Query.FactSummaries.enabled) X.Query.FactSummaries.charged_bytes else 0;
+        }
+
         pub fn bindWorkspaceMemory(self: *Self, bytes: []u8, rows: usize) Error!void {
             const required = try queryWorkspaceBytes(rows);
             if (bytes.len < required) return error.WorkspaceCapacity;

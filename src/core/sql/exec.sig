@@ -11263,11 +11263,11 @@ pub fn Exec(comptime config: types.Config) type {
             /// after checking that each map is constant on every ordinal.
             /// Every access is a try-lock: a busy or missing entry leaves
             /// the ordinary scan in charge.
-            const FactSummaries = struct {
-                const enabled = config.fact_summaries != 0 and config.summary_groups != 0 and config.columns <= 64 and S.compact_enabled;
-                const dictionary_count = if (enabled) config.fact_summaries else 0;
+            pub const FactSummaries = struct {
+                pub const enabled = config.fact_summaries != 0 and config.summary_groups != 0 and config.columns <= 64 and S.compact_enabled;
+                pub const dictionary_count = if (enabled) config.fact_summaries else 0;
                 const dictionary_bytes = if (enabled) config.fact_dictionary_bytes else 0;
-                const summary_count = if (enabled) config.fact_summaries else 0;
+                pub const summary_count = if (enabled) config.fact_summaries else 0;
                 const summary_bytes = if (enabled) config.fact_summary_bytes else 0;
                 const max_span = 1 << 20;
                 const max_classes = 4096;
@@ -11387,17 +11387,96 @@ pub fn Exec(comptime config: types.Config) type {
                     }
                 };
 
-                pub var dictionary_state: [dictionary_count]u32 = @splat(0);
-                pub var dictionary_ready: [dictionary_count]bool = @splat(false);
-                /// Zeroed storage, not `undefined`: a Debug build fills undefined
-                /// globals with 0xaa, which moves these ~1.4 GiB out of .bss into
-                /// the executable file itself.
-                pub var dictionary_memory: [@sizeOf([dictionary_count]Dictionary)]u8 align(@alignOf(Dictionary)) = @splat(0);
-                pub const dictionaries: *[dictionary_count]Dictionary = @ptrCast(&dictionary_memory);
-                pub var summary_state: [summary_count]u32 = @splat(0);
-                pub var summary_ready: [summary_count]bool = @splat(false);
-                pub var summary_memory: [@sizeOf([summary_count]Summary)]u8 align(@alignOf(Summary)) = @splat(0);
-                pub const summaries: *[summary_count]Summary = @ptrCast(&summary_memory);
+                /// Caller-owned storage (Config.external_fact_summaries): the server
+                /// binds a runtime region with Database.bindFactSummaryMemory and
+                /// charges it to its memory budget; until then no entry exists
+                /// and every query keeps its ordinary scan. Otherwise the arrays
+                /// are zeroed static storage, not `undefined`: a Debug build
+                /// fills undefined globals with 0xaa, which would move them out
+                /// of .bss into the executable file itself.
+                const external = config.external_fact_summaries;
+                pub const slot_bytes = @sizeOf(Dictionary) + @sizeOf(Summary);
+                var dictionary_state_storage: [dictionary_count]u32 = @splat(0);
+                var dictionary_ready_storage: [dictionary_count]bool = @splat(false);
+                var summary_state_storage: [summary_count]u32 = @splat(0);
+                var summary_ready_storage: [summary_count]bool = @splat(false);
+                var dictionary_memory: [if (external) 0 else @sizeOf([dictionary_count]Dictionary)]u8 align(@alignOf(Dictionary)) = @splat(0);
+                var summary_memory: [if (external) 0 else @sizeOf([summary_count]Summary)]u8 align(@alignOf(Summary)) = @splat(0);
+                pub var dictionary_state: []u32 = if (external) &.{} else &dictionary_state_storage;
+                pub var dictionary_ready: []bool = if (external) &.{} else &dictionary_ready_storage;
+                pub var dictionaries: []Dictionary = if (external) &.{} else @as([*]Dictionary, @ptrCast(&dictionary_memory))[0..dictionary_count];
+                pub var summary_state: []u32 = if (external) &.{} else &summary_state_storage;
+                pub var summary_ready: []bool = if (external) &.{} else &summary_ready_storage;
+                pub var summaries: []Summary = if (external) &.{} else @as([*]Summary, @ptrCast(&summary_memory))[0..summary_count];
+
+                /// Forgets external storage before the caller unmaps it.
+                pub fn unbind() void {
+                    if (comptime !external or !enabled) return;
+                    dictionaries = &.{};
+                    summaries = &.{};
+                    dictionary_state = &.{};
+                    dictionary_ready = &.{};
+                    summary_state = &.{};
+                    summary_ready = &.{};
+                    admit = null;
+                    charged_bytes = 0;
+                }
+                /// External storage is charged slot by slot, the first time a
+                /// slot is built (one builder at a time, beginBuild): `admit`
+                /// receives the total bytes charged so far plus the new slot and
+                /// says whether the server's memory budget allows it. A refused
+                /// slot stays empty and the query keeps its ordinary scan.
+                pub var admit: ?*const fn (total_bytes: u64) bool = null;
+                var dictionary_charged: [dictionary_count]bool = @splat(false);
+                var summary_charged: [summary_count]bool = @splat(false);
+                pub var charged_bytes: u64 = 0;
+                fn admitSlot(charged: *bool, bytes: u64) bool {
+                    if (comptime !external) return true;
+                    if (charged.*) return true;
+                    const total = charged_bytes + bytes;
+                    if (admit) |allowed| if (!allowed(total)) return false;
+                    charged.* = true;
+                    charged_bytes = total;
+                    return true;
+                }
+                fn admitDictionary(index: usize) bool {
+                    return admitSlot(&dictionary_charged[index], @sizeOf(Dictionary));
+                }
+                fn admitSummary(index: usize) bool {
+                    return admitSlot(&summary_charged[index], @sizeOf(Summary));
+                }
+
+                /// Bytes for `count` dictionary/summary pairs, rounded up to the
+                /// alignment bind needs.
+                pub fn memoryBytes(count: usize) usize {
+                    return @as(usize, @min(count, dictionary_count)) * slot_bytes + @alignOf(Dictionary) + @alignOf(Summary);
+                }
+                /// Binds caller-owned zeroed memory before any query runs; returns
+                /// how many pairs it holds (at most the compiled maximum).
+                pub fn bind(memory: []u8) usize {
+                    if (comptime !external or !enabled) return 0;
+                    const start = @import("std").mem.alignForward(usize, @intFromPtr(memory.ptr), @alignOf(Dictionary)) - @intFromPtr(memory.ptr);
+                    if (start >= memory.len) return 0;
+                    const count: usize = @min(dictionary_count, (memory.len - start) / slot_bytes);
+                    if (count == 0) return 0;
+                    const base = memory.ptr + start;
+                    const summary_start = @import("std").mem.alignForward(usize, count * @sizeOf(Dictionary), @alignOf(Summary));
+                    if (summary_start + count * @sizeOf(Summary) > memory.len - start) return 0;
+                    dictionaries = @as([*]Dictionary, @ptrCast(@alignCast(base)))[0..count];
+                    summaries = @as([*]Summary, @ptrCast(@alignCast(base + summary_start)))[0..count];
+                    @memset(dictionary_state_storage[0..count], 0);
+                    @memset(dictionary_ready_storage[0..count], false);
+                    @memset(summary_state_storage[0..count], 0);
+                    @memset(summary_ready_storage[0..count], false);
+                    @memset(&dictionary_charged, false);
+                    @memset(&summary_charged, false);
+                    charged_bytes = 0;
+                    dictionary_state = dictionary_state_storage[0..count];
+                    dictionary_ready = dictionary_ready_storage[0..count];
+                    summary_state = summary_state_storage[0..count];
+                    summary_ready = summary_ready_storage[0..count];
+                    return count;
+                }
                 var generation: u64 = 0;
                 var clock: usize = 0;
                 /// One reader builds at a time. Another reader that would
@@ -11486,7 +11565,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const fact = factIdentity(table);
                 const origin = if (dimension) |source| factIdentity(source) else 0;
                 const csn = if (dimension) |source| source.summary.csn else if (classes) table.summary.csn else 0;
-                for (&F.dictionary_state, 0..) |*state, index| {
+                for (F.dictionary_state, 0..) |*state, index| {
                     if (!F.pin(state)) continue;
                     const entry = &F.dictionaries[index];
                     if (F.dictionary_ready[index] and entry.fact == fact and entry.column == column and entry.low == low and
@@ -11502,7 +11581,11 @@ pub fn Exec(comptime config: types.Config) type {
                 if (!F.beginBuild()) return null;
                 defer F.endBuild();
                 self.work.stream_stats.fact_summary_builds += 1;
-                const index = F.victim(&F.dictionary_state, &F.dictionary_ready) orelse return null;
+                const index = F.victim(F.dictionary_state, F.dictionary_ready) orelse return null;
+                if (!F.admitDictionary(index)) {
+                    F.abandon(&F.dictionary_state[index]);
+                    return null;
+                }
                 const state = &F.dictionary_state[index];
                 F.dictionary_ready[index] = false;
                 const entry = &F.dictionaries[index];
@@ -11785,7 +11868,7 @@ pub fn Exec(comptime config: types.Config) type {
                 if (first.count == 0 or second.count == 0 or depth == 0 or first.count > limit / second.count or
                     first.count * second.count > limit / depth) return null;
                 var upgrade: ?usize = null;
-                for (&F.summary_state, 0..) |*state, index| {
+                for (F.summary_state, 0..) |*state, index| {
                     if (!F.pin(state)) continue;
                     const entry = &F.summaries[index];
                     if (F.summary_ready[index] and !entry.presence and entry.fact == fact and entry.csn == csn and entry.rows == table.summary.rows and
@@ -11801,7 +11884,11 @@ pub fn Exec(comptime config: types.Config) type {
                 defer F.endBuild();
                 self.work.stream_stats.fact_summary_builds += 1;
                 const index = if (upgrade) |held| (if (F.lock(&F.summary_state[held])) held else return null) else
-                    F.victim(&F.summary_state, &F.summary_ready) orelse return null;
+                    F.victim(F.summary_state, F.summary_ready) orelse return null;
+                if (!F.admitSummary(index)) {
+                    F.abandon(&F.summary_state[index]);
+                    return null;
+                }
                 const state = &F.summary_state[index];
                 const entry = &F.summaries[index];
                 const extend = upgrade != null and F.summary_ready[index] and !entry.presence and entry.fact == fact and entry.csn == csn and entry.prefix == prefix and
@@ -11984,7 +12071,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const row_words = (span + 63) / 64;
                 if (span == 0 or dictionary.count == 0 or width == 0 or dictionary.count > F.summary_bytes / @sizeOf(u64) / width or
                     row_words > F.summary_bytes / @sizeOf(u64) / (dictionary.count * width)) return null;
-                for (&F.summary_state, 0..) |*state, index| {
+                for (F.summary_state, 0..) |*state, index| {
                     if (!F.pin(state)) continue;
                     const entry = &F.summaries[index];
                     if (F.summary_ready[index] and entry.presence and entry.fact == fact and entry.csn == csn and entry.rows == table.summary.rows and
@@ -11996,7 +12083,11 @@ pub fn Exec(comptime config: types.Config) type {
                 if (!F.beginBuild()) return null;
                 defer F.endBuild();
                 self.work.stream_stats.fact_summary_builds += 1;
-                const index = F.victim(&F.summary_state, &F.summary_ready) orelse return null;
+                const index = F.victim(F.summary_state, F.summary_ready) orelse return null;
+                if (!F.admitSummary(index)) {
+                    F.abandon(&F.summary_state[index]);
+                    return null;
+                }
                 const state = &F.summary_state[index];
                 const entry = &F.summaries[index];
                 F.summary_ready[index] = false;
@@ -12437,7 +12528,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const fact = factIdentity(table);
                 const scratch_mark = self.mark();
                 defer self.release(scratch_mark);
-                for (F.summaries, &F.summary_state, 0..) |*source, *state, index| {
+                for (F.summaries, F.summary_state, 0..) |*source, *state, index| {
                     if (source == entry or !F.pin(state)) continue;
                     defer F.unpin(state);
                     if (!F.summary_ready[index] or source.presence or source.prefix or source.third != F.no_dictionary or source.fact != fact or
@@ -12681,7 +12772,7 @@ pub fn Exec(comptime config: types.Config) type {
 
             fn releaseClassDictionary(_: *Query, dictionary: *FactSummaries.Dictionary) void {
                 if (comptime !FactSummaries.enabled) return;
-                const index = (@intFromPtr(dictionary) - @intFromPtr(FactSummaries.dictionaries)) / @sizeOf(FactSummaries.Dictionary);
+                const index = (@intFromPtr(dictionary) - @intFromPtr(FactSummaries.dictionaries.ptr)) / @sizeOf(FactSummaries.Dictionary);
                 FactSummaries.unpin(&FactSummaries.dictionary_state[index]);
             }
 
