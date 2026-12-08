@@ -17784,7 +17784,7 @@ pub fn Exec(comptime config: types.Config) type {
             const table = &tables[table_index];
             const locking = @TypeOf(locker).active;
             var inline_indices: [if (config.external_workspace) 0 else types.workRows(config)]u32 = undefined;
-            const index_capacity = if (config.external_workspace) @min(work.refs.len / 2, work.cells.len / (2 * config.columns)) else inline_indices.len;
+            const index_capacity = if (config.external_workspace) @min(work.refs.len / 2, work.cells.len / (2 * types.workRowCells(config))) else inline_indices.len;
             work.limit_count = index_capacity;
             if (index_capacity == 0) return work.shortOf(.matched_rows, 0);
             const indices = if (config.external_workspace) work.refs[0..index_capacity] else inline_indices[0..];

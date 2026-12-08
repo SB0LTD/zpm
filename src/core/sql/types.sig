@@ -101,6 +101,12 @@ pub const Config = struct {
     columns: usize = 8,
     /// Bounded SELECT output width. Zero matches the stored table width.
     projection_columns: usize = 0,
+    /// Cells per row that a query workspace sized in rows (work_rows,
+    /// queryWorkspaceBytes) counts; 0 counts rows of `columns` cells. Rows
+    /// take their own width in the workspace, so a narrower count gives the
+    /// same bytes to as many rows of up to that width and proportionally
+    /// fewer wider ones, instead of reserving the widest row for each.
+    workspace_row_cells: usize = 0,
     rows_per_table: usize = 128,
     name_bytes: usize = 32,
     text_bytes: usize = 128,
@@ -395,6 +401,12 @@ pub const Config = struct {
 
 pub fn workRows(comptime config: Config) usize {
     return if (config.work_rows == 0) config.rows_per_table else config.work_rows;
+}
+
+/// Cells a work row counts (Config.workspace_row_cells).
+pub fn workRowCells(comptime config: Config) usize {
+    if (config.workspace_row_cells == 0 or config.workspace_row_cells >= config.columns) return config.columns;
+    return config.workspace_row_cells;
 }
 
 pub fn projectionColumns(comptime config: Config) usize {

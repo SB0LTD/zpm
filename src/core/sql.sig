@@ -2042,7 +2042,7 @@ pub fn Database(comptime config: Config) type {
                 if(bytes.len<required) return error.WorkspaceCapacity;
                 const own=try objectSpan(self);
                 if(overlaps(own,try StorageSpan.of(bytes))) return error.InvalidParameterValue;
-                const cells=try Self.storageView(Cell,bytes,0,rows*2*config.columns);
+                const cells=try Self.storageView(Cell,bytes,0,Self.workspaceCells(rows));
                 const refs=try Self.storageView(u32,bytes,try Self.queryWorkspaceBytes(rows),reference_count);
                 self.workspace.query.cells=cells;self.workspace.query.refs=refs;
                 self.workspace.query.cell_high=cells.len;self.workspace.query.ref_high=refs.len;
@@ -3542,10 +3542,16 @@ pub fn Database(comptime config: Config) type {
             return (try backingLayoutFor(budgets,refs)).bytes;
         }
 
+        /// Cells of a workspace of `rows` work rows: two rows of
+        /// types.workRowCells cells each, and at least two of the widest.
+        fn workspaceCells(rows: usize) usize {
+            return @max(rows * 2 * types.workRowCells(config), 2 * config.columns);
+        }
+
         pub fn queryWorkspaceBytes(rows: usize) Error!usize {
             if (rows == 0 or rows > 0xffffffff / (2 * config.columns)) return error.InvalidParameterValue;
             var cursor: usize = 0;
-            _ = try appendLayout(&cursor, Cell, rows * 2 * config.columns);
+            _ = try appendLayout(&cursor, Cell, workspaceCells(rows));
             return cursor;
         }
 
@@ -3728,7 +3734,7 @@ pub fn Database(comptime config: Config) type {
         pub fn bindWorkspaceMemory(self: *Self, bytes: []u8, rows: usize) Error!void {
             const required = try queryWorkspaceBytes(rows);
             if (bytes.len < required) return error.WorkspaceCapacity;
-            try self.bindWorkspace(try storageView(Cell, bytes, 0, rows * 2 * config.columns));
+            try self.bindWorkspace(try storageView(Cell, bytes, 0, workspaceCells(rows)));
         }
 
         fn storageView(comptime T: type, bytes: []u8, offset: usize, count: usize) Error![]T {

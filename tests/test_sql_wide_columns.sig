@@ -16,8 +16,8 @@ const sql = @import("sql");
 const config: sql.Config = .{
     .external_storage = true, .external_workspace = true, .external_results = true,
     .split_external_versions = true, .integral_external_versions = true,
-    .tables = 8, .columns = 130, .rows_per_table = 2, .text_bytes = 24, .name_bytes = 32,
-    .integer_bits = 32, .work_rows = 2048, .result_rows = 2048, .tx_writes = 16384,
+    .tables = 8, .columns = 130, .rows_per_table = 2, .text_bytes = 24, .name_bytes = 32, .workspace_row_cells = 16,
+    .integer_bits = 32, .work_rows = 8192, .result_rows = 2048, .tx_writes = 16384,
     .compact_integral_scans = true, .block_presence_filters = true, .factorized_aggregates = true,
     .typed_grouped_aggregates = true, .dimension_group_ids = true, .dimension_distinct_groups = true,
     .summary_groups = 64, .nulls_first_ascending = false, .relations = 8, .expr_nodes = 8192,
@@ -26,7 +26,8 @@ const config: sql.Config = .{
 const Db = sql.Database(config);
 const n: usize = 12_000;
 const dims: usize = 2_048;
-const work_rows: usize = 2_048;
+/// Rows of up to 16 cells (workspace_row_cells): about 1,000 of the widest.
+const work_rows: usize = 8_192;
 
 var db: Db = .{};
 var result: Db.Result = .{};
