@@ -1502,7 +1502,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                         const literal = if (n.kind == .unary) self.node(n.a) else n;
                         var value = Num.parse(literal.name.span.slice(self.rules.source)) catch return error.UnsupportedStatement;
                         if (n.kind == .unary) value = Num.negate(value);
-                        const text = Num.format(&value, &text_buffer);
+                        const text = Num.format(&value, &text_buffer) catch return error.UnsupportedStatement;
                         if (types.digit(text[0]) and std.mem.indexOfAny(u8, text, "eE.") != null) {
                             try self.add(text);
                         } else {

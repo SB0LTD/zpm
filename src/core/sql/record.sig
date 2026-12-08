@@ -632,7 +632,7 @@ pub fn Records(comptime V: type) type {
                     @memcpy(out[2..][0..size], value.address[0..size]);
                     at = 2 + size;
                 },
-                .numeric => |*value| return numericImage(value, out),
+                .numeric => |*value| return if (value.long) null else numericImage(value, out),
                 else => return null,
             }
             return out[0..at];

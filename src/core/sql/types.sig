@@ -151,8 +151,12 @@ pub const Config = struct {
     share_holders: usize = 8,
     /// Sequence catalog capacity (cat_sequences; sequences arrive with FEAT-007).
     sequences: usize = 16,
-    /// NUMERIC coefficient capacity in decimal digits (1..76). Results that
-    /// need more significant digits raise NumericCapacity (54000).
+    /// NUMERIC inline coefficient capacity in decimal digits (1..76).
+    /// Values with more digits (or a display scale above 120) are kept out
+    /// of line like long text, up to PostgreSQL's limits (131072 digits
+    /// before the point, display scale 16383); without bound value memory,
+    /// or when the statement value region is full, they raise
+    /// NumericCapacity (54000).
     numeric_digits: usize = 64,
     /// JSONB nesting depth; deeper documents raise StatementTooComplex (54001).
     json_depth: usize = 64,
@@ -517,8 +521,9 @@ pub const Error = error{
     InvalidSettingValue,
     /// SQLSTATE 22003: a NUMERIC, REAL/DOUBLE or SMALLINT value is out of range.
     NumericValueOutOfRange,
-    /// SQLSTATE 54000: a NUMERIC result needs more than Config.numeric_digits
-    /// significant digits or a larger display scale (capacity limit).
+    /// SQLSTATE 54000: a NUMERIC result past the inline coefficient
+    /// (Config.numeric_digits digits, display scale 120) has no out-of-line
+    /// value memory to live in (none bound, or the region is full).
     NumericCapacity,
     /// SQLSTATE 22023: invalid type modifier or function argument.
     InvalidParameterValue,
@@ -1181,7 +1186,7 @@ pub fn validTypeTypmod(comptime config: Config, data_type: DataType, typmod: i32
         .mysql_bigint_unsigned => typmod == -1 and config.numeric_digits >= 20,
         .numeric => typmod == -1 or blk: {
             const decoded = numeric.Ops(config.numeric_digits).decodeTypmod(typmod) orelse break :blk false;
-            break :blk decoded.precision >= 1 and decoded.precision <= config.numeric_digits and decoded.scale >= -1000 and decoded.scale <= 1000;
+            break :blk decoded.precision >= 1 and decoded.precision <= 1000 and decoded.scale >= -1000 and decoded.scale <= 1000;
         },
         .timestamp, .timestamptz, .time, .timetz => typmod >= -1 and typmod <= 6,
         // INTERVAL fields / precision (wave 5).
@@ -1312,7 +1317,7 @@ pub fn typeStorage(data_type: DataType) u8 {
 /// BIGINT UNSIGNED deliberately reuses the exact Numeric cell format.
 /// A zero-scale finite value in the u64 range is its canonical representation.
 pub fn mysqlUnsignedValue(value: *const numeric.Numeric) ?u64 {
-    if (value.special != .finite or value.negative or value.dscale != 0) return null;
+    if (value.special != .finite or value.negative or value.dscale != 0 or value.long) return null;
     const magnitude = value.coef();
     if (magnitude > 18446744073709551615) return null;
     return @intCast(magnitude);
@@ -1746,6 +1751,8 @@ pub fn Values(comptime config: Config) type {
         /// value heap, statement scratch or a result's value bytes hold them.
         pub fn outOfLine(value: *const Cell) ?[]const u8 {
             switch (value.*) {
+                // Long numerics keep their coefficient limbs out of line.
+                .numeric => |*number| if (number.long) return number.longBytes(),
                 inline else => |*payload| if (@TypeOf(payload.*) == Text) {
                     if (payload.indirect()) return payload.slice();
                 },
@@ -1757,6 +1764,7 @@ pub fn Values(comptime config: Config) type {
         pub fn relocated(value: *const Cell, bytes: []const u8) Cell {
             var out = value.*;
             switch (out) {
+                .numeric => |*number| number.* = number.relocated(bytes),
                 inline else => |*payload| if (@TypeOf(payload.*) == Text) {
                     payload.* = Text.fromValueBytes(bytes);
                 },
@@ -1768,7 +1776,7 @@ pub fn Values(comptime config: Config) type {
         /// arrays and records keep their element-wise tags 21, 57 and 49).
         pub fn storableOutOfLine(value: *const Cell) bool {
             return switch (value.*) {
-                .text, .jsonb, .bpchar, .bytea, .xml, .array, .record => true,
+                .text, .jsonb, .bpchar, .bytea, .xml, .array, .record, .numeric => true,
                 else => false,
             };
         }

@@ -1996,9 +1996,9 @@ pub fn Eval(comptime config: types.Config) type {
                     if(argument==.null_value or scale==.null_value) return .null_value;
                     if(n.ty==.numeric) return .{.numeric=switch(n.func){
                         .abs=>Io.Numerics.absolute(&argument.numeric),.sign=>Io.Numerics.signum(&argument.numeric),
-                        .sqrt=>Io.Numerics.sqrt(&argument.numeric) catch |err| return negativeRoot(ctx, err),
-                        .ceil,.floor=>try Io.Numerics.directedInteger(&argument.numeric,n.func==.ceil),
-                        .trunc=>try Io.Numerics.trunc(&argument.numeric,@intCast(scale.integer)),else=>unreachable}};
+                        .sqrt=>Io.Numerics.sqrtIn(&argument.numeric,Io.spillRegion(ctx.session)) catch |err| return negativeRoot(ctx, err),
+                        .ceil,.floor=>try Io.Numerics.directedIntegerIn(&argument.numeric,n.func==.ceil,Io.spillRegion(ctx.session)),
+                        .trunc=>try Io.Numerics.truncIn(&argument.numeric,@intCast(scale.integer),Io.spillRegion(ctx.session)),else=>unreachable}};
                     if(n.ty==.float4) return .{.float4=@abs(argument.float4)};
                     if(n.ty==.float8) return .{.float8=switch(n.func){
                         .sqrt=>blk:{if(argument.float8<0) return negativeRoot(ctx, error.InvalidArgumentForPowerFunction);break :blk @sqrt(argument.float8);},
@@ -2013,7 +2013,7 @@ pub fn Eval(comptime config: types.Config) type {
                     const scale: V.Cell = if (scale_id == none) .{ .integer = 0 } else try eval(ctx, scale_id);
                     if (argument == .null_value or scale == .null_value) return .null_value;
                     if (n.ty == .float8) return .{ .float8 = float_text.rint(argument.float8) };
-                    return .{ .numeric = try Io.Numerics.round(&argument.numeric, @intCast(scale.integer)) };
+                    return .{ .numeric = try Io.Numerics.roundIn(&argument.numeric, @intCast(scale.integer), Io.spillRegion(ctx.session)) };
                 },
                 .now, .transaction_timestamp, .statement_timestamp, .clock_timestamp, .current_timestamp, .current_date, .localtime, .localtimestamp, .current_time => return clockValue(ctx, n.func, n.typmod),
                 .jsonb_typeof, .jsonb_array_length => {

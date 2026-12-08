@@ -498,6 +498,8 @@ pub fn Jsonb(comptime capacity: usize, comptime depth_limit: usize, comptime dig
         };
 
         pub fn writeNumber(out: *Buffer, value: *const numeric.Numeric) Error!void {
+            // jsonb numbers keep the inline coefficient.
+            if (value.long) return error.NumericCapacity;
             var raw = value.coef();
             var coefficient: [32]u8 = undefined;
             var count: usize = 0;
@@ -747,7 +749,7 @@ pub fn Jsonb(comptime capacity: usize, comptime depth_limit: usize, comptime dig
                 .number => {
                     var buffer: [numeric.format_bytes]u8 = undefined;
                     const value = numberAt(bytes, at);
-                    try out.append(N.format(&value, &buffer));
+                    try out.append(try N.format(&value, &buffer));
                 },
                 .string => try escaped(out, stringAt(bytes, at)),
                 .array, .object => {

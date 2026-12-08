@@ -1081,7 +1081,7 @@ pub fn Path(comptime node_capacity: usize, comptime data_capacity: usize) type {
                         const value = try N.parse(self.bytes(v));
                         var buffer: [numeric.format_bytes]u8 = undefined;
                         if (v.next != none) try out.byte('(');
-                        try out.append(N.format(&value, &buffer));
+                        try out.append(try N.format(&value, &buffer));
                         if (v.next != none) try out.byte(')');
                     },
                     .key => {
@@ -1748,7 +1748,7 @@ pub fn Engine(comptime config: types.Config) type {
                     const text = switch (tag) {
                         .number => blk: {
                             const value = numberOf(item);
-                            break :blk N.format(&value, &buffer);
+                            break :blk try N.format(&value, &buffer);
                         },
                         .string => stringOf(item),
                         else => return error.NonNumericSqlJsonItem,
@@ -1799,7 +1799,7 @@ pub fn Engine(comptime config: types.Config) type {
                     const text: []const u8 = switch (tag) {
                         .number => blk: {
                             const value = numberOf(item);
-                            break :blk N.format(&value, &buffer);
+                            break :blk try N.format(&value, &buffer);
                         },
                         .string => stringOf(item),
                         .true_value => "true",
@@ -2077,8 +2077,13 @@ pub fn Engine(comptime config: types.Config) type {
         /// base-10000 digits without leading or trailing zero digits, the
         /// short header when dscale and weight allow it).
         fn numericSize(value: *const numeric.Numeric) usize {
+            if (value.long) {
+                const groups = N.Groups.of(value);
+                const short = value.dscale <= 63 and groups.weight <= 63 and groups.weight >= -64;
+                return (if (short) @as(usize, 6) else 8) + 2 * groups.count();
+            }
             var buffer: [numeric.format_bytes]u8 = undefined;
-            const text = N.format(value, &buffer);
+            const text = N.format(value, &buffer) catch unreachable;
             var start: usize = 0;
             if (start < text.len and text[start] == '-') start += 1;
             var point = start;

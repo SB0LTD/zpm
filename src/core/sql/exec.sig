@@ -13763,8 +13763,9 @@ pub fn Exec(comptime config: types.Config) type {
                             acc.wide += x;
                             if (acc.value != .numeric) acc.value = .{ .numeric = .{} };
                             const square = Io.Numerics.fromInt(x);
-                            const squared = try Io.Numerics.mul(&square, &square);
-                            acc.value.numeric = try Io.Numerics.add(&acc.value.numeric, &squared);
+                            const region = Io.spillRegion(self.session);
+                            const squared = try Io.Numerics.mulIn(&square, &square, region);
+                            acc.value.numeric = try Io.Numerics.addIn(&acc.value.numeric, &squared, region);
                         },
                         .float4, .float8 => try aggregate_stats.accumulateOne(acc.count - 1, if (input.* == .float4) input.float4 else input.float8, &acc.sx, &acc.sxx),
                         .numeric => |*x| {
@@ -13774,9 +13775,10 @@ pub fn Exec(comptime config: types.Config) type {
                                 acc.flag = true;
                             } else {
                                 var sums = numericSums(acc);
-                                sums[0] = try Io.Numerics.add(&sums[0], x);
-                                const squared = try Io.Numerics.mul(x, x);
-                                sums[1] = try Io.Numerics.add(&sums[1], &squared);
+                                const region = Io.spillRegion(self.session);
+                                sums[0] = try Io.Numerics.addIn(&sums[0], x, region);
+                                const squared = try Io.Numerics.mulIn(x, x, region);
+                                sums[1] = try Io.Numerics.addIn(&sums[1], &squared, region);
                                 storeNumericSums(acc, &sums);
                             }
                         },
@@ -13870,7 +13872,7 @@ pub fn Exec(comptime config: types.Config) type {
                             square = sums[1];
                             special = acc.flag != null;
                         }
-                        const result = try aggregate_stats.varianceNumeric(config.numeric_digits, kind, acc.count, &sum, &square, special);
+                        const result = try aggregate_stats.varianceNumeric(config.numeric_digits, kind, acc.count, &sum, &square, special, Io.spillRegion(self.session));
                         return if (result) |number| .{ .numeric = number } else .null_value;
                     },
                     .corr, .covar_pop, .covar_samp, .regr_sxx, .regr_syy, .regr_sxy, .regr_avgx, .regr_avgy, .regr_slope, .regr_intercept, .regr_r2 => {

@@ -544,7 +544,7 @@ pub fn Database(comptime config: Config) type {
                                 const cell = &row.cells[column];
                                 if (cell.* == .null_value) continue;
                                 if (cell.* != .numeric or cell.numeric.special != .finite or cell.numeric.dscale != 0 or
-                                    cell.numeric.coef() > std.math.maxInt(u128)) return error.TypeMismatch;
+                                    cell.numeric.long or cell.numeric.coef() > std.math.maxInt(u128)) return error.TypeMismatch;
                             }
                             continue;
                         },
@@ -29494,7 +29494,7 @@ pub fn Database(comptime config: Config) type {
                     error.PredicateCapacity => report.message("a WHERE clause has more than {d} leaf predicates (the predicates limit, a build option)", .{config.predicates}),
                     error.QueryWorkLimit => report.message("the statement reached the query work limit of {d} units (the --max-query-work server option)", .{max_work}),
                     error.NameCapacity => report.message("a name is longer than {d} bytes (the name_bytes limit, a build option)", .{config.name_bytes}),
-                    error.NumericCapacity => report.message("a numeric value has more than {d} digits (the numeric_digits limit, a build option)", .{config.numeric_digits}),
+                    error.NumericCapacity => report.message("a numeric value with more than {d} digits or scale above {d} is kept out of line, and no out-of-line value memory has room for it (bind --value-heap-bytes, or raise --value-scratch-bytes)", .{ config.numeric_digits, 120 }),
                     else => report.message("the statement is too complex for a list of the engine that has no option of its own (docs/SQL_CAPACITY.md lists them)", .{}),
                 },
             };

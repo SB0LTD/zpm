@@ -1437,6 +1437,8 @@ pub fn Storage(comptime config: types.Config) type {
             return switch (cell.*) {
                 .null_value => 0,
                 .text, .jsonb, .bpchar, .bytea, .array, .range, .xml, .tsvector, .tsquery, .geo, .multirange => |*text| text.len,
+                // A long numeric counts its digit bytes, as long text does.
+                .numeric => |*value| if (value.long) value.longBytes().len else @sizeOf(@TypeOf(value.*)),
                 inline else => |value| @sizeOf(@TypeOf(value)),
             };
         }

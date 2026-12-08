@@ -1477,7 +1477,7 @@ pub fn Io(comptime config: types.Config) type {
                     break :blk .{ .text = try textIn(input, session) };
                 },
                 .name => try textCell(clipName(input)),
-                .numeric => .{ .numeric = try N.parse(input) },
+                .numeric => .{ .numeric = try N.parseIn(input, spillRegion(session)) },
                 .mysql_bigint_unsigned => try checkedUnsigned(try N.parse(input)),
                 .float4 => .{ .float4 = try float_text.parse(f32, input) },
                 .float8 => .{ .float8 = try float_text.parse(f64, input) },
@@ -1566,7 +1566,7 @@ pub fn Io(comptime config: types.Config) type {
                 // array_in applies the typmod to every element itself.
                 _ => return ArrayText.parse(types.elementType(ty) orelse return error.UndefinedFunction, typmod, input, session),
             };
-            return applyTypmod(cell, ty, typmod);
+            return applyTypmodIn(cell, ty, typmod, spillRegion(session));
         }
 
         /// The session zone's offset (seconds west) on the transaction date,
@@ -1622,7 +1622,7 @@ pub fn Io(comptime config: types.Config) type {
                 return characterCell(input, ty, typmod, .explicit);
             }
             // interval_in reads a bare number in the typmod's last field.
-            return applyTypmodExplicit(try parse(ty, if (ty == .interval) typmod else -1, input, session), ty, typmod);
+            return applyTypmodExplicitIn(try parse(ty, if (ty == .interval) typmod else -1, input, session), ty, typmod, spillRegion(session));
         }
 
         /// A CHAR(n)/VARCHAR(n) value of `bytes` coerced to `typmod`.
@@ -1642,6 +1642,11 @@ pub fn Io(comptime config: types.Config) type {
 
         /// Length coercion of the explicit-cast kind (truncation, padding).
         pub fn applyTypmodExplicit(cell: V.Cell, ty: Type, typmod: i32) Error!V.Cell {
+            return applyTypmodExplicitIn(cell, ty, typmod, null);
+        }
+
+        /// applyTypmodExplicit with long numerics in `region`.
+        pub fn applyTypmodExplicitIn(cell: V.Cell, ty: Type, typmod: i32, region: numeric.Region) Error!V.Cell {
             if (typmod < 0 or cell == .null_value or types.enumType(ty)) return cell;
             if (cell == .array) return ArrayText.applyTypmod(cell.array.slice(), types.elementType(ty) orelse return cell, typmod, true);
             return switch (ty) {
@@ -1657,16 +1662,22 @@ pub fn Io(comptime config: types.Config) type {
                     .bits => |*value| .{ .bits = try value.resized(try bit_string.coercedLength(value.len, typmod, ty == .bit, .explicit)) },
                     else => cell,
                 },
-                else => applyTypmod(cell, ty, typmod),
+                else => applyTypmodIn(cell, ty, typmod, region),
             };
         }
 
         /// Length coercion: NUMERIC(p,s) and TIMESTAMP[TZ](p).
         pub fn applyTypmod(cell: V.Cell, ty: Type, typmod: i32) Error!V.Cell {
+            return applyTypmodIn(cell, ty, typmod, null);
+        }
+
+        /// applyTypmod with long numerics in `region` (the statement value
+        /// region: Io.spillRegion).
+        pub fn applyTypmodIn(cell: V.Cell, ty: Type, typmod: i32, region: numeric.Region) Error!V.Cell {
             if (typmod < 0 or cell == .null_value or types.enumType(ty)) return cell;
             if (cell == .array) return ArrayText.applyTypmod(cell.array.slice(), types.elementType(ty) orelse return cell, typmod, false);
             return switch (ty) {
-                .numeric => .{ .numeric = try N.applyTypmod(&cell.numeric, typmod) },
+                .numeric => .{ .numeric = try N.applyTypmodIn(&cell.numeric, typmod, region) },
                 .timestamp => .{ .timestamp = temporal.roundTimestamp(cell.timestamp, typmod) },
                 .timestamptz => .{ .timestamptz = temporal.roundTimestamp(cell.timestamptz, typmod) },
                 // INTERVAL fields / precision (AdjustIntervalForTypmod).
@@ -1732,8 +1743,8 @@ pub fn Io(comptime config: types.Config) type {
                 .ninf => return -float_text.inf(T),
                 .finite => {},
             }
-            var buffer: [numeric.format_bytes]u8 = undefined;
-            return float_text.parse(T, N.format(value, &buffer));
+            var buffer: [N.float_text_bytes]u8 = undefined;
+            return float_text.parse(T, N.floatText(value, &buffer));
         }
 
         fn checkedInteger(value: i64, ty: Type) Error!i64 {
@@ -1824,7 +1835,7 @@ pub fn Io(comptime config: types.Config) type {
                     if (typmod <= 0) return cell;
                     return ArrayText.cast(cell.array.slice(), .record, .record, typmod, session);
                 }
-                if (from == to) return applyTypmodExplicit(cell, to, typmod);
+                if (from == to) return applyTypmodExplicitIn(cell, to, typmod, spillRegion(session));
                 return ArrayText.cast(cell.array.slice(), types.elementType(from) orelse return error.CannotCoerce, types.elementType(to).?, typmod, session);
             }
             // Records and enums (user types) share one call, so cast's frame
@@ -2138,7 +2149,7 @@ pub fn Io(comptime config: types.Config) type {
                     else => return error.CannotCoerce,
                 },
             };
-            return applyTypmodExplicit(out, to, typmod);
+            return applyTypmodExplicitIn(out, to, typmod, spillRegion(session));
         }
 
         // ---- operators --------------------------------------------------
@@ -2164,12 +2175,13 @@ pub fn Io(comptime config: types.Config) type {
                 },
                 .numeric => |*a| {
                     const b = &right.numeric;
+                    const region = spillRegion(session);
                     return .{ .numeric = switch (op) {
-                        .add => try N.add(a, b),
-                        .sub => try N.sub(a, b),
-                        .mul => try N.mul(a, b),
-                        .div => try N.div(a, b),
-                        .mod => try N.mod(a, b),
+                        .add => try N.addIn(a, b, region),
+                        .sub => try N.subIn(a, b, region),
+                        .mul => try N.mulIn(a, b, region),
+                        .div => try N.divIn(a, b, region),
+                        .mod => try N.modIn(a, b, region),
                         else => unreachable,
                     } };
                 },
@@ -2272,6 +2284,7 @@ pub fn Io(comptime config: types.Config) type {
             const sum = if (op == .add) try N.add(&position, bytes) else try N.sub(&position, bytes);
             if (sum.special != .finite) return error.UnsupportedStatement;
             const rounded = try N.round(&sum, 0);
+            if (rounded.long) return error.NumericValueOutOfRange;
             const raw = rounded.coef();
             if ((rounded.negative and raw != 0) or raw > 0xffffffffffffffff) return error.NumericValueOutOfRange;
             return .{ .pg_lsn = @intCast(raw) };

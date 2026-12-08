@@ -149,8 +149,8 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
                 .chr => try strings.chr(cells[0].integer, &out),
                 .to_hex => try strings.toHex(cells[0].integer, if (node(ctx, n.b).ty == .int8) 64 else 32, &out),
                 .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2,
-                .gcd, .lcm, .scale, .min_scale, .trim_scale => return mathematical(n, &cells, count, control) catch |err| return mathFailure(ctx, n, &cells, count, err),
-                .width_bucket, .sinh, .cosh, .tanh, .asinh, .acosh, .atanh, .tand, .cotd, .asind, .acosd, .atand, .atan2d, .factorial => return mathematical(n, &cells, count, control),
+                .gcd, .lcm, .scale, .min_scale, .trim_scale => return mathematical(n, &cells, count, control, Io.spillRegion(ctx.session)) catch |err| return mathFailure(ctx, n, &cells, count, err),
+                .width_bucket, .sinh, .cosh, .tanh, .asinh, .acosh, .atanh, .tand, .cotd, .asind, .acosd, .atand, .atan2d, .factorial => return mathematical(n, &cells, count, control, Io.spillRegion(ctx.session)),
                 .extract, .extract_tz, .date_part, .date_part_tz, .date_trunc, .date_trunc_tz, .date_bin, .age, .age_tz, .justify_days, .justify_hours,
                 .justify_interval, .make_date, .make_timestamp, .isfinite => return temporalValue(ctx, n, &cells, count),
                 .to_date, .to_number, .to_timestamp => return formatValue(ctx, n, &cells, count),
@@ -288,37 +288,37 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
             return err;
         }
 
-        fn mathematical(n: *const ast.Node, cells: *const [max_args]V.Cell, count: usize, control: strings.Control) Error!V.Cell {
+        fn mathematical(n: *const ast.Node, cells: *const [max_args]V.Cell, count: usize, control: strings.Control, region: numeric.Region) Error!V.Cell {
             // One-argument numeric overloads; log(x) is log(10, x).
             const unary_numeric = count == 1 and node_numeric(cells);
             if (unary_numeric) {
                 const value = &cells[0].numeric;
                 switch (n.func) {
-                    .ln => return .{ .numeric = try M.ln(value, control) },
+                    .ln => return .{ .numeric = try M.lnIn(value, control, region) },
                     .log, .log10 => {
                         const base = M.make(10, 0) catch return error.NumericCapacity;
-                        return .{ .numeric = try M.log(&base, value, control) };
+                        return .{ .numeric = try M.logIn(&base, value, control, region) };
                     },
-                    .exp => return .{ .numeric = try M.exp(value, control) },
+                    .exp => return .{ .numeric = try M.expIn(value, control, region) },
                     .scale => return if (value.special != .finite) .null_value else .{ .integer = value.dscale },
                     .min_scale => return if (M.minScale(value)) |scale| .{ .integer = scale } else .null_value,
-                    .trim_scale => return .{ .numeric = M.trimScale(value) },
+                    .trim_scale => return .{ .numeric = try M.trimScaleIn(value, region) },
                     else => {},
                 }
             }
             switch (n.func) {
-                .power => return if (n.ty == .numeric) .{ .numeric = try M.power(&cells[0].numeric, &cells[1].numeric, control) } else powFloat(cells[0].float8, cells[1].float8),
-                .log => if (count == 2) return .{ .numeric = try M.log(&cells[0].numeric, &cells[1].numeric, control) },
-                .div => return .{ .numeric = try M.divTrunc(&cells[0].numeric, &cells[1].numeric) },
+                .power => return if (n.ty == .numeric) .{ .numeric = try M.powerIn(&cells[0].numeric, &cells[1].numeric, control, region) } else powFloat(cells[0].float8, cells[1].float8),
+                .log => if (count == 2) return .{ .numeric = try M.logIn(&cells[0].numeric, &cells[1].numeric, control, region) },
+                .div => return .{ .numeric = try M.divTruncIn(&cells[0].numeric, &cells[1].numeric, region) },
                 .mod => {
-                    if (n.ty == .numeric) return .{ .numeric = try NOps.mod(&cells[0].numeric, &cells[1].numeric) };
+                    if (n.ty == .numeric) return .{ .numeric = try NOps.modIn(&cells[0].numeric, &cells[1].numeric, region) };
                     const a = cells[0].integer;
                     const b = cells[1].integer;
                     if (b == 0) return error.DivisionByZero;
                     return .{ .integer = if (b == -1) 0 else @rem(a, b) };
                 },
                 .gcd, .lcm => {
-                    if (n.ty == .numeric) return .{ .numeric = try M.gcdLcm(&cells[0].numeric, &cells[1].numeric, n.func == .lcm, control) };
+                    if (n.ty == .numeric) return .{ .numeric = try M.gcdLcmIn(&cells[0].numeric, &cells[1].numeric, n.func == .lcm, control, region) };
                     const a = cells[0].integer;
                     const b = cells[1].integer;
                     const divisor = try integerGcd(a, b, n.ty, control);
@@ -331,7 +331,7 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
                     return .{ .integer = @intCast(magnitude) };
                 },
                 .pi => return .{ .float8 = 3.14159265358979323846 },
-                .width_bucket => return if (cells[0] == .numeric) widthBucketNumeric(cells, control) else widthBucketFloat(cells),
+                .width_bucket => return if (cells[0] == .numeric) widthBucketNumeric(cells, control, region) else widthBucketFloat(cells),
                 .factorial => {
                     // numeric_fac: negative is 22003 (PostgreSQL 18); 0! = 1! = 1.
                     const value = cells[0].integer;
@@ -340,7 +340,7 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
                     var factor: i64 = 2;
                     while (factor <= value) : (factor += 1) {
                         if (control) |active| try active.checkpoint();
-                        product = try NOps.mul(&product, &NOps.fromInt(factor));
+                        product = try NOps.mulIn(&product, &NOps.fromInt(factor), region);
                     }
                     return .{ .numeric = product };
                 },
@@ -418,7 +418,7 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
 
         /// width_bucket_numeric: floor((x - low) * count / (high - low)) + 1,
         /// computed exactly.
-        fn widthBucketNumeric(cells: *const [max_args]V.Cell, control: strings.Control) Error!V.Cell {
+        fn widthBucketNumeric(cells: *const [max_args]V.Cell, control: strings.Control, region: numeric.Region) Error!V.Cell {
             _ = control;
             const operand = &cells[0].numeric;
             const low = &cells[1].numeric;
@@ -436,10 +436,10 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
                 if (count == 2147483647) return error.IntegerOverflow;
                 return .{ .integer = count + 1 };
             }
-            const offset = if (order < 0) try NOps.sub(operand, low) else try NOps.sub(low, operand);
-            const span = if (order < 0) try NOps.sub(high, low) else try NOps.sub(low, high);
-            const scaled = try NOps.mul(&offset, &NOps.fromInt(count));
-            const bucket = try M.divTrunc(&scaled, &span);
+            const offset = if (order < 0) try NOps.subIn(operand, low, region) else try NOps.subIn(low, operand, region);
+            const span = if (order < 0) try NOps.subIn(high, low, region) else try NOps.subIn(low, high, region);
+            const scaled = try NOps.mulIn(&offset, &NOps.fromInt(count), region);
+            const bucket = try M.divTruncIn(&scaled, &span, region);
             const whole = NOps.toInt(&bucket, -2147483648, 2147483647) catch return error.IntegerOverflow;
             return .{ .integer = whole + 1 };
         }
@@ -852,9 +852,7 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
                     // numeric_in with typmod (pre + post, post): round, then
                     // the integer digits must fit (22003).
                     const rounded = try NOps.round(&parsed, @intCast(number.post));
-                    var whole = rounded.coef() / @as(u256, @intCast(numeric.pow10[rounded.dscale]));
-                    var digits: usize = 0;
-                    while (whole != 0) : (whole /= 10) digits += 1;
+                    const digits = numeric.coefficientDigits(&rounded) -| rounded.dscale;
                     if (digits > number.pre) return error.NumericValueOutOfRange;
                     return .{ .numeric = rounded };
                 },
