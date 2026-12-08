@@ -83,15 +83,19 @@ pub fn Types(comptime Result: type) type {
             };
         }
 
+        /// Whether `cell` is kept out of line (value-heap lane): its text
+        /// can be longer than Io.format_bytes and formats into the output.
+        pub fn outOfLine(cell: *const Cell) bool {
+            if (comptime !@hasDecl(Io.Text, "indirect")) return false;
+            return (cell.* == .array and cell.array.indirect()) or (cell.* == .text and cell.text.indirect()) or
+                (cell.* == .bpchar and cell.bpchar.indirect()) or (cell.* == .xml and cell.xml.indirect()) or
+                (cell.* == .jsonb and cell.jsonb.indirect()) or (cell.* == .bytea and cell.bytea.indirect());
+        }
+
         pub fn sendText(cell: *const Cell, session: *const Session, out: []u8) Error!usize {
-            if (comptime @hasDecl(Io.Text, "indirect")) {
-                // Out-of-line values (value-heap lane) format straight into
-                // the output: jsonb renders and bytea hex-encodes there.
-                if ((cell.* == .array and cell.array.indirect()) or (cell.* == .text and cell.text.indirect()) or
-                    (cell.* == .bpchar and cell.bpchar.indirect()) or (cell.* == .xml and cell.xml.indirect()) or
-                    (cell.* == .jsonb and cell.jsonb.indirect()) or (cell.* == .bytea and cell.bytea.indirect()))
-                    return (Io.format(cell, false, session, out) catch return error.BufferTooSmall).len;
-            }
+            // Out-of-line values format straight into the output: jsonb
+            // renders and bytea hex-encodes there.
+            if (outOfLine(cell)) return (Io.format(cell, false, session, out) catch return error.BufferTooSmall).len;
             var buffer: [Io.format_bytes]u8 = undefined;
             const text = Io.format(cell, false, session, &buffer) catch return error.BufferTooSmall;
             var at: usize = 0;

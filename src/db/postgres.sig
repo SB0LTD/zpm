@@ -2813,11 +2813,27 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                             continue;
                         }
                         const nominal = try self.nominalText(field, cell, session, &text);
-                        const length = nominal orelse (T.sendText(cell, session, &text) catch return error.BufferTooSmall);
+                        // An out-of-line value can be longer than the text
+                        // buffer: it formats into the free end of the
+                        // message, and the escaped field is written below it.
+                        const whole = sink.bytes;
+                        defer sink.bytes = whole;
+                        var value: []const u8 = undefined;
+                        if (nominal == null and T.outOfLine(cell)) {
+                            const free = whole[sink.at..];
+                            const length = T.sendText(cell, session, free) catch return error.BufferTooSmall;
+                            const tail = whole[whole.len - length ..];
+                            std.mem.copyBackwards(u8, tail, free[0..length]);
+                            value = tail;
+                            sink.bytes = whole[0 .. whole.len - length];
+                        } else {
+                            const length = nominal orelse (T.sendText(cell, session, &text) catch return error.BufferTooSmall);
+                            value = text[0..length];
+                        }
                         if (options.format == .csv) {
                             const forced = if (comptime @hasDecl(CopyInfo, "forceQuoteColumn")) info.forceQuoteColumn(field) else false;
-                            try pg_copy.appendCsvField(&options, text[0..length], count == 1, forced, &sink);
-                        } else try pg_copy.appendText(&options, text[0..length], &sink);
+                            try pg_copy.appendCsvField(&options, value, count == 1, forced, &sink);
+                        } else try pg_copy.appendText(&options, value, &sink);
                     }
                     try sink.byte('\n');
                     w.at += sink.at;
