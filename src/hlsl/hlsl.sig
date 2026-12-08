@@ -22,6 +22,7 @@ pub const gen = @import("gen.sig");
 pub const container = @import("container.sig");
 pub const live = @import("live.sig");
 pub const disasm = @import("disasm.sig");
+pub const link = @import("link.sig");
 pub const mem = @import("mem.sig");
 
 pub const Include = pp.Include;
@@ -1050,6 +1051,7 @@ test {
     _ = ir;
     _ = container;
     _ = disasm;
+    _ = link;
     _ = mem;
     _ = @import("tests.sig");
 }
