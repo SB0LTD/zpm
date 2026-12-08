@@ -8930,7 +8930,9 @@ pub fn Exec(comptime config: types.Config) type {
                     if (dimension.parent != 0) continue;
                     // The fact's foreign key must lie between the least and the
                     // greatest qualifying dimension key: a vector test on the
-                    // compact column before any row probes a map.
+                    // compact column before any row probes a map. Only when
+                    // that range is at most half the keys: a wider one costs
+                    // two compares a row and removes few rows.
                     const map = self.work.refs[dimension.map..][0..dimension.span];
                     var first: usize = map.len;
                     var last: usize = 0;
@@ -8940,7 +8942,7 @@ pub fn Exec(comptime config: types.Config) type {
                         last = offset;
                         count += 1;
                     };
-                    if (count != 0 and (first != 0 or last + 1 != map.len) and predicate_count + 2 <= predicates.len) {
+                    if (count != 0 and (last - first + 1) * 2 <= map.len and predicate_count + 2 <= predicates.len) {
                         const nonnull_key = table.summary.columns[dimension.parent_column].nonnull == table.summary.rows;
                         predicates[predicate_count] = .{ .column = dimension.parent_column, .op = .ge, .value = dimension.low + @as(i64, @intCast(first)), .nonnull = nonnull_key };
                         predicates[predicate_count + 1] = .{ .column = dimension.parent_column, .op = .le, .value = dimension.low + @as(i64, @intCast(last)), .nonnull = nonnull_key };
