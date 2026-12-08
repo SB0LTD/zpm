@@ -74,6 +74,12 @@ pub const Config = struct {
     /// Optional exact committed GROUP BY synopses per supported column. This
     /// budgets metadata groups, not SQL results: overflow retains scan paths.
     summary_groups: usize = 0,
+    /// GROUP BY synopses a table keeps at most: one per key column, for its
+    /// first `rollup_columns` columns of a supported key type. Each holds
+    /// summary_groups groups of one summary per column of the table, in
+    /// runtime memory sized by the table's own definition (typed slots take
+    /// it with their rows; other slots from the storage backing).
+    rollup_columns: usize = 16,
     /// Exact summaries of committed fact tables that readers build on first
     /// use and keep until the table's commit sequence moves
     /// (docs/SQL_FACT_SUMMARIES.md): how many summaries, and how many key

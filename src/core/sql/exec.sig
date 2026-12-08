@@ -4800,13 +4800,13 @@ pub fn Exec(comptime config: types.Config) type {
                 return try self.finish(p, out);
             }
 
-            fn summaryStates(self: *Query, p: *const B.Plan, columns: *const [config.columns]S.ColumnSummary, rows: i64, states: []Accumulator) Error!void {
+            fn summaryStates(self: *Query, p: *const B.Plan, columns: []const S.ColumnSummary, rows: i64, states: []Accumulator) Error!void {
                 // The native SB0 backend cannot lower a bulk fill of wide states.
                 for (states) |*state| state.* = .{};
                 try self.addSummaryStates(p, columns, rows, states);
             }
 
-            fn addSummaryStates(self: *Query, p: *const B.Plan, columns: *const [config.columns]S.ColumnSummary, rows: i64, states: []Accumulator) Error!void {
+            fn addSummaryStates(self: *Query, p: *const B.Plan, columns: []const S.ColumnSummary, rows: i64, states: []Accumulator) Error!void {
                 for (p.aggs[0..p.agg_count], states,0..) |agg, *state,index| {
                     try self.session.checkpoint();
                     if(!p.aggregate_required[index]) continue;
@@ -4867,7 +4867,7 @@ pub fn Exec(comptime config: types.Config) type {
                         ctx.tuple[stage] = S.borrowVersionRow(dimension, version, &scratch[stage - 1]);
                     }
                     const states = try self.groupStates(p, &ctx, &groups);
-                    try self.addSummaryStates(p, &entry.columns, entry.rows, states);
+                    try self.addSummaryStates(p, entry.columns, entry.rows, states);
                     rows += @intCast(entry.rows);
                 }
                 const result = try self.finish(p, try self.groupsRows(p, &groups, outer));
@@ -4909,7 +4909,7 @@ pub fn Exec(comptime config: types.Config) type {
                     const entry = &rollup.groups[index];
                     const at = try self.cells(1 + p.agg_count);
                     self.work.cells[at] = entry.key;
-                    try self.summaryStates(p, &entry.columns, entry.rows, states[0..p.agg_count]);
+                    try self.summaryStates(p, entry.columns, entry.rows, states[0..p.agg_count]);
                     try self.projectGroup(p, at, states[0..p.agg_count], outer, &out);
                 }
                 self.work.stream_stats.groups += groups;

@@ -3433,7 +3433,7 @@ pub fn Database(comptime config: Config) type {
             message: ?*const fn (?*anyopaque, *const messages.Notice) void = null,
         };
 
-        const storage_fields = .{ "rows", "versions", "row_index", "key_index", "scan_values", "scan_nonnull", "scan_live", "scan_presence", "index_slots", "scan_zones" } ++
+        const storage_fields = .{ "rows", "versions", "row_index", "key_index", "scan_values", "scan_nonnull", "scan_live", "scan_presence", "index_slots", "scan_zones", "rollup_words" } ++
             (if (S.split_versions) .{"version_rows"} else .{}) ++
             (if (S.integral_enabled) .{"integral_rows"} else .{});
 
@@ -3516,14 +3516,16 @@ pub fn Database(comptime config: Config) type {
                 if (index_slots[1] != 0) return error.InvalidParameterValue;
                 offsets[8] = if (hashes != 0) try appendLayout(&cursor, u32, index_slots[0]) else cursor;
                 offsets[9] = if (S.zones_enabled) try appendLayout(&cursor, i64, try S.zoneWords(lane_rows)) else cursor;
+                // Schema-sized slots take their rollups with their rows.
+                offsets[10] = try appendLayout(&cursor, u64, if (budget.typed_rows) 0 else S.rollupBackingWords() orelse return error.InvalidParameterValue);
                 if (!S.integral_enabled and budget.integral_row_words != 0) return error.InvalidParameterValue;
                 if (budget.typed_rows and (!S.integral_enabled or budget.integral_row_words != 0)) return error.InvalidParameterValue;
                 if (budget.mixed_version_rows and (!S.integral_enabled or budget.integral_row_words == 0)) return error.InvalidParameterValue;
-                if (comptime S.split_versions) offsets[10] = try appendLayout(&cursor, S.VersionRow, if (budget.integral_row_words == 0 and !budget.typed_rows) versions else 0);
+                if (comptime S.split_versions) offsets[11] = try appendLayout(&cursor, S.VersionRow, if (budget.integral_row_words == 0 and !budget.typed_rows) versions else 0);
                 if (comptime S.integral_enabled) {
                     const words = @mulWithOverflow(versions, budget.integral_row_words);
                     if (words[1] != 0) return error.InvalidParameterValue;
-                    offsets[11] = try appendLayout(&cursor, u64, words[0]);
+                    offsets[12] = try appendLayout(&cursor, u64, words[0]);
                 }
             }
             layout.refs = try appendLayout(&cursor, u32, refs);
@@ -3765,8 +3767,8 @@ pub fn Database(comptime config: Config) type {
                 backing.* = .{
                     .rows = try storageView(S.RowSlot, bytes, offsets[0], budget.rows),
                     .versions = try storageView(S.Version, bytes, offsets[1], budget.versions),
-                    .version_rows = if (comptime S.split_versions) try storageView(S.VersionRow, bytes, offsets[10], if (budget.integral_row_words == 0 and !budget.typed_rows) budget.versions else 0) else {},
-                    .integral_rows = if (comptime S.integral_enabled) try storageView(u64, bytes, offsets[11], budget.versions * budget.integral_row_words) else {},
+                    .version_rows = if (comptime S.split_versions) try storageView(S.VersionRow, bytes, offsets[11], if (budget.integral_row_words == 0 and !budget.typed_rows) budget.versions else 0) else {},
+                    .integral_rows = if (comptime S.integral_enabled) try storageView(u64, bytes, offsets[12], budget.versions * budget.integral_row_words) else {},
                     .integral_row_words = if (S.integral_enabled) budget.integral_row_words else {},
                     .mixed_version_rows = if (S.integral_enabled) budget.mixed_version_rows or budget.typed_rows else {},
                     .typed_rows = if (S.integral_enabled) budget.typed_rows else {},
@@ -3779,6 +3781,7 @@ pub fn Database(comptime config: Config) type {
                     .scan_live = try storageView(u8, bytes, offsets[6], scan_rows),
                     .scan_presence = if (S.presence_enabled) try storageView(u64, bytes, offsets[7], try S.presenceWords(lane_rows)) else &.{},
                     .scan_zones = if (S.zones_enabled) try storageView(i64, bytes, offsets[9], try S.zoneWords(lane_rows)) else &.{},
+                    .rollup_words = try storageView(u64, bytes, offsets[10], if (budget.typed_rows) 0 else S.rollupBackingWords().?),
                     .omit_compact_scan = budget.omit_compact_scan,
                     .index_slots = if (hashes != 0) try storageView(u32, bytes, offsets[8], (try S.indexRunWords(ki, budget.versions)) * hashes) else &.{},
                     .scan_index_limit = if (hashes < S.bound_indexes) S.bound_indexes else 0,

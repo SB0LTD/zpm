@@ -462,6 +462,8 @@ pub fn Storage(comptime config: types.Config) type {
             scan_live: []u8 = &.{},
             scan_presence: []u64 = &.{},
             scan_zones: []i64 = &.{},
+            /// Rollup memory of a non-typed slot (rollupBackingWords).
+            rollup_words: []u64 = &.{},
             /// Explicitly request MVCC scan fallback with all scan spans empty.
             omit_compact_scan: bool = false,
             /// Secondary index entry hashes: one run of key_index.len slots
@@ -546,14 +548,72 @@ pub fn Storage(comptime config: types.Config) type {
         pub const SummaryGroup = struct {
             key: V.Cell = .null_value,
             rows: i64 = 0,
-            columns: [config.columns]ColumnSummary = @splat(.{}),
+            /// One summary per column of the table's definition (rollup memory).
+            columns: []ColumnSummary = &.{},
         };
+        /// A GROUP BY synopsis of one key column. Its groups, their column
+        /// summaries and its hash buckets live in the table's rollup memory
+        /// (rollup_words), carved for the current definition by
+        /// resetRollups; a rollup without memory is never valid.
         pub const Rollup = struct {
             valid: bool = false,
             used: usize = 0,
-            groups: [config.summary_groups]SummaryGroup = @splat(.{}),
-            buckets: [pow2(config.summary_groups * 2)]u32 = @splat(0),
+            groups: []SummaryGroup = &.{},
+            buckets: []u32 = &.{},
         };
+        pub const rollup_buckets: usize = if (config.summary_groups == 0) 0 else pow2(config.summary_groups * 2);
+        /// Key columns a table keeps a rollup for, at most.
+        pub const rollup_keys: usize = if (config.summary_groups == 0) 0 else @min(config.columns, config.rollup_columns);
+
+        /// u64 words of one rollup of a table with `width` columns (with
+        /// room to align its parts).
+        pub fn rollupWords(width: usize) ?usize {
+            if (comptime config.summary_groups == 0) return 0;
+            const sums = math.mul(usize, config.summary_groups, math.mul(usize, width, @sizeOf(ColumnSummary)) catch return null) catch return null;
+            const fixed = config.summary_groups * @sizeOf(SummaryGroup) + rollup_buckets * @sizeOf(u32) + 3 * 16;
+            const bytes = math.add(usize, sums, fixed) catch return null;
+            return (bytes + 7) / 8;
+        }
+
+        /// Rollups a definition keeps: its first rollup_keys columns of a
+        /// supported key type.
+        pub fn rollupKeyCount(columns: []const V.Column) usize {
+            var count: usize = 0;
+            for (columns) |column| {
+                if (count == rollup_keys) break;
+                if (summaryKeyType(column.data_type)) count += 1;
+            }
+            return count;
+        }
+
+        /// Words a definition's rollups take.
+        pub fn rollupMemoryWords(columns: []const V.Column) ?usize {
+            return math.mul(usize, rollupKeyCount(columns), rollupWords(columns.len) orelse return null) catch null;
+        }
+
+        /// Words of the rollup memory a slot of `config.columns` columns needs
+        /// for any definition (the storage backing of non-typed slots).
+        pub fn rollupBackingWords() ?usize {
+            return math.mul(usize, rollup_keys, rollupWords(config.columns) orelse return null) catch null;
+        }
+
+        fn takeAligned(comptime T: type, bytes: *[]u8, count: usize) []T {
+            const start = mem.alignForward(usize, @intFromPtr(bytes.ptr), @alignOf(T)) - @intFromPtr(bytes.ptr);
+            const size = count * @sizeOf(T);
+            const out: [*]T = @ptrCast(@alignCast(bytes.ptr + start));
+            bytes.* = bytes.*[start + size ..];
+            return out[0..count];
+        }
+
+        fn carveRollup(rollup: *Rollup, words: []u64, width: usize) void {
+            var bytes: []u8 = mem.sliceAsBytes(words);
+            const groups = takeAligned(SummaryGroup, &bytes, config.summary_groups);
+            const sums = takeAligned(ColumnSummary, &bytes, config.summary_groups * width);
+            const buckets = takeAligned(u32, &bytes, rollup_buckets);
+            for (groups, 0..) |*group, index| group.* = .{ .columns = sums[index * width ..][0..width] };
+            @memset(buckets, 0);
+            rollup.* = .{ .valid = true, .groups = groups, .buckets = buckets };
+        }
 
         /// Per-table constraints beyond NOT NULL and a single-column PRIMARY
         /// KEY (that one keeps Column.primary_key and the key index; a
@@ -850,6 +910,11 @@ pub fn Storage(comptime config: types.Config) type {
             /// Conservative bounds on integer cells and DATE day numbers.
             integer_bounds: [config.columns]IntegerBounds = @splat(.{}),
             rollups: [config.columns]Rollup = @splat(.{}),
+            /// Memory of the rollups (resetRollups carves it): a typed slot's
+            /// share of its block, or the storage backing's.
+            rollup_words: []u64 = &.{},
+            rollup_static: if (!config.external_storage and config.summary_groups != 0) [rollupBackingWords().?]u64 else void =
+                if (!config.external_storage and config.summary_groups != 0) undefined else {},
             // TRUNCATE replaces the relation's contents even for older
             // snapshots that did not already lock the table.
             truncate_csn: u64 = 0,
@@ -974,6 +1039,7 @@ pub fn Storage(comptime config: types.Config) type {
                 .scan_live = table.scan_live,
                 .scan_presence = table.scan_presence,
                 .scan_zones = table.scan_zones,
+                .rollup_words = if (comptime integral_enabled) (if (table.typed_rows) &.{} else table.rollup_words) else table.rollup_words,
                 .index_slots = table.index_slots,
                 .scan_index_limit = table.scan_index_limit,
             };
@@ -1000,6 +1066,8 @@ pub fn Storage(comptime config: types.Config) type {
             table.scan_live = backing.scan_live;
             table.scan_presence = backing.scan_presence;
             table.scan_zones = backing.scan_zones;
+            table.rollup_words = backing.rollup_words;
+            table.rollups = @splat(.{});
             table.index_slots = backing.index_slots;
             table.scan_index_limit = backing.scan_index_limit;
             table.index_stride = backing.indexStride();
@@ -2834,7 +2902,7 @@ pub fn Storage(comptime config: types.Config) type {
             destination.column_order = source.column_order;
             destination.summary = source.summary;
             destination.integer_bounds = source.integer_bounds;
-            destination.rollups = source.rollups;
+            copyRollups(destination, source);
             destination.truncate_csn = source.truncate_csn;
             destination.pending_truncate = source.pending_truncate;
             destination.next_rowid = source.next_rowid;
@@ -3601,7 +3669,7 @@ pub fn Storage(comptime config: types.Config) type {
             return layout.total;
         }
 
-        const TypedLayout = struct { rows: usize, values: usize, presence: usize, zones: usize, total: usize };
+        const TypedLayout = struct { rows: usize, values: usize, presence: usize, zones: usize, rollups: usize = 0, total: usize };
 
         fn typedLayout(table: *const Table, columns: []const V.Column) ?TypedLayout {
             const words = packedRowWords(columns, true) orelse return null;
@@ -3613,6 +3681,8 @@ pub fn Storage(comptime config: types.Config) type {
                 if (comptime zones_enabled) layout.zones = scan_zones.words(table.rows.len, columns.len) orelse return null;
                 layout.total = math.add(usize, rows, layout.values + layout.presence + layout.zones) catch return null;
             };
+            layout.rollups = rollupMemoryWords(columns) orelse return null;
+            layout.total = math.add(usize, layout.total, layout.rollups) catch return null;
             return layout;
         }
 
@@ -3620,6 +3690,9 @@ pub fn Storage(comptime config: types.Config) type {
         fn carveTyped(table: *Table, memory: []u64, layout: TypedLayout, columns: usize) void {
             table.integral_rows = memory[0..layout.rows];
             table.scan_columns = columns;
+            // The rollups end the block; resetRollups carves them.
+            table.rollups = @splat(.{});
+            table.rollup_words = memory[layout.total - layout.rollups .. layout.total];
             if (comptime compact_enabled) if (table.scan_wanted) {
                 var at = layout.rows;
                 table.scan_values = @ptrCast(memory[at..][0..layout.values]);
@@ -3662,6 +3735,7 @@ pub fn Storage(comptime config: types.Config) type {
             if (comptime compact_enabled) if (table.scan_wanted) {
                 words += table.scan_values.len + table.scan_presence.len + table.scan_zones.len;
             };
+            words += table.rollup_words.len;
             return table.integral_rows.ptr[0..words];
         }
 
@@ -3676,6 +3750,8 @@ pub fn Storage(comptime config: types.Config) type {
             table.scan_values = &.{};
             table.scan_presence = &.{};
             table.scan_zones = &.{};
+            table.rollups = @splat(.{});
+            table.rollup_words = &.{};
             table.scan_high = 0;
             table.scan_columns = 0;
             // No version of the gone table is read again (value marking
@@ -4157,12 +4233,47 @@ pub fn Storage(comptime config: types.Config) type {
             resetRollups(table);
         }
 
+        /// Carves the rollup memory for the table's current definition and
+        /// empties every rollup: one per key column among the first
+        /// rollup_keys of a supported type; the others stay invalid.
         fn resetRollups(table: *Table) void {
-            if (comptime config.summary_groups != 0) for (&table.rollups) |*rollup| {
-                rollup.valid = true;
-                rollup.used = 0;
-                @memset(&rollup.buckets, 0);
-            };
+            if (comptime config.summary_groups == 0) return;
+            if (comptime !config.external_storage) table.rollup_words = &table.rollup_static;
+            table.rollups = @splat(.{});
+            const width = table.column_count;
+            const per = rollupWords(width) orelse return;
+            var at: usize = 0;
+            var keys: usize = 0;
+            for (table.columns[0..width], table.rollups[0..width]) |definition, *rollup| {
+                if (keys == rollup_keys) break;
+                if (!summaryKeyType(definition.data_type)) continue;
+                keys += 1;
+                if (table.rollup_words.len - at < per) break;
+                carveRollup(rollup, table.rollup_words[at..][0..per], width);
+                at += per;
+            }
+        }
+
+        /// A copy's rollups: its own memory, the source's groups.
+        fn copyRollups(destination: *Table, source: *const Table) void {
+            if (comptime config.summary_groups == 0) return;
+            resetRollups(destination);
+            for (&destination.rollups, &source.rollups) |*into, *from| {
+                if (!into.valid) continue;
+                if (!from.valid or from.groups.len != into.groups.len or from.used > into.groups.len or
+                    (from.used != 0 and from.groups[0].columns.len != into.groups[0].columns.len))
+                {
+                    into.valid = false;
+                    continue;
+                }
+                for (into.groups[0..from.used], from.groups[0..from.used]) |*group, *original| {
+                    group.key = original.key;
+                    group.rows = original.rows;
+                    @memcpy(group.columns, original.columns);
+                }
+                @memcpy(into.buckets, from.buckets);
+                into.used = from.used;
+            }
         }
 
         /// Equality must also preserve the displayed representative. NUMERIC
@@ -4190,7 +4301,9 @@ pub fn Storage(comptime config: types.Config) type {
                     const at: usize = if (rollup.buckets[bucket] == 0) rollup.used else rollup.buckets[bucket] - 1;
                     if (rollup.buckets[bucket] == 0) {
                         if (!add or at == rollup.groups.len) { rollup.valid = false; continue; }
-                        rollup.groups[at] = .{ .key = key.* };
+                        rollup.groups[at].key = key.*;
+                        rollup.groups[at].rows = 0;
+                        @memset(rollup.groups[at].columns, .{});
                         rollup.buckets[bucket] = @intCast(at + 1);
                         rollup.used += 1;
                     }
