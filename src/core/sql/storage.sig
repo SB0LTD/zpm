@@ -371,10 +371,33 @@ pub fn Storage(comptime config: types.Config) type {
                             }
                             return null;
                         },
-                        else => return null,
+                        else => generic: {
+                            // Mixed slots hold every other type: Text-backed
+                            // kinds use the wide text form, fixed payloads
+                            // their native bytes.
+                            if (!mixed) return null;
+                            const width = genericWidth(column.data_type) orelse return null;
+                            if (width == 0) {
+                                layout.wide_columns[i] = true;
+                                layout.out_of_line = true;
+                                break :generic @sizeOf(usize) + @max(config.text_bytes, @sizeOf(usize));
+                            }
+                            break :generic width;
+                        },
                     };
                 }
                 return layout;
+            }
+
+            /// Native payload bytes of a column's cell kind, 0 for Text
+            /// payloads (wide text form), null for kinds no column stores.
+            fn genericWidth(data_type: anytype) ?usize {
+                return switch (V.cellTag(data_type)) {
+                    inline else => |tag| width: {
+                        const P = @FieldType(V.Cell, @tagName(tag));
+                        if (P == void) break :width null else if (P == V.Text) break :width 0 else break :width @sizeOf(P);
+                    },
+                };
             }
         };
 
@@ -3555,8 +3578,40 @@ pub fn Storage(comptime config: types.Config) type {
                 inline .text, .varchar, .bpchar, .bytea, .jsonb, .xml => |kind| @unionInit(
                     V.Cell, @tagName(V.cellTag(kind)), V.Text.fromValueBytes(packedTextBytes(bytes[at..], table.integral_layout.wide_columns[column])),
                 ),
-                else => unreachable,
+                else => readGeneric(table, bytes[at..], column),
             };
+        }
+
+        fn readGeneric(table: *const Table, bytes: []const u8, column: usize) V.Cell {
+            switch (V.cellTag(table.columns[column].data_type)) {
+                inline else => |tag| {
+                    const P = @FieldType(V.Cell, @tagName(tag));
+                    if (P == void) {
+                        unreachable;
+                    } else if (P == V.Text) {
+                        return @unionInit(V.Cell, @tagName(tag), V.Text.fromValueBytes(packedTextBytes(bytes, true)));
+                    } else {
+                        var value: P = undefined;
+                        @memcpy(mem.asBytes(&value), bytes[0..@sizeOf(P)]);
+                        return @unionInit(V.Cell, @tagName(tag), value);
+                    }
+                },
+            }
+        }
+
+        fn writeGeneric(bytes: []u8, data_type: anytype, cell: *const V.Cell) void {
+            switch (V.cellTag(data_type)) {
+                inline else => |tag| {
+                    const P = @FieldType(V.Cell, @tagName(tag));
+                    if (P == void) {
+                        unreachable;
+                    } else if (P == V.Text) {
+                        writePackedText(bytes, &@field(cell.*, @tagName(tag)), true);
+                    } else {
+                        @memcpy(bytes[0..@sizeOf(P)], mem.asBytes(&@field(cell.*, @tagName(tag))));
+                    }
+                },
+            }
         }
 
         fn writeIntegralCell(table: *const Table, bytes: []u8, column: usize, cell: *const V.Cell) void {
@@ -3580,7 +3635,7 @@ pub fn Storage(comptime config: types.Config) type {
                 inline .text, .varchar, .bpchar, .bytea, .jsonb, .xml => |kind| writePackedText(
                     bytes[at..], &@field(cell, @tagName(V.cellTag(kind))), table.integral_layout.wide_columns[column],
                 ),
-                else => unreachable,
+                else => writeGeneric(bytes[at..], table.columns[column].data_type, cell),
             }
         }
 

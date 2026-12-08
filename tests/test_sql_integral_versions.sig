@@ -281,6 +281,67 @@ fn fixedCharacterVersions() !void {
     try change("DROP TABLE labels_bounded");
 }
 
+/// Mixed slots store every column kind: fixed payloads by their native
+/// bytes and Text-backed kinds in the wide form, through writes, replay,
+/// snapshot copies and value collection.
+fn mixedEveryKind() !void {
+    const Fixtures = struct {
+        var stores: [3]DB = @splat(.{});
+        var backing: [3][262144]u8 align(64) = undefined;
+        var heaps: [3][16384]u8 align(64) = undefined;
+        var scratch: [3][8192]u8 = undefined;
+        var values: [8192]u8 = undefined;
+    };
+    var budgets = dense;
+    budgets[0].integral_row_words = 96;
+    budgets[0].mixed_version_rows = true;
+    for (&Fixtures.stores, &Fixtures.backing, &Fixtures.heaps, &Fixtures.scratch) |*store, *backing, *heap, *scratch| {
+        const size = try DB.backingBytesFor(budgets, refs);
+        try store.bindMemoryFor(backing[0..size], budgets, refs);
+        try store.bindValueMemory(heap, scratch, 8192);
+    }
+    const primary = &Fixtures.stores[0];
+    const replica = &Fixtures.stores[1];
+    const snapshot = &Fixtures.stores[2];
+    result.bindValueMemory(&Fixtures.values);
+
+    try changeOn(primary, replica, "CREATE TABLE kinds (id INT PRIMARY KEY, n NUMERIC, u UUID, span INTERVAL, list INT[], doc JSON, host INET, at POINT)");
+    try check(primary.tables[0].mixed_version_rows and primary.tables[0].version_rows.len == 0);
+    const columns = primary.tables[0].columns[0..8];
+    try check(DB.packedRowWords(columns, false) == null and DB.packedRowWords(columns, true).? <= budgets[0].integral_row_words);
+    const long_doc = "'[" ++ ("1234567," ** 15) ++ "7]'";
+    try changeOn(primary, replica, "INSERT INTO kinds VALUES " ++
+        "(1,-12345.678,'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11',INTERVAL '1 day 02:03:04',ARRAY[1,2,3],'{\"k\":[1,2]}','10.1.2.3/24',POINT(1.5,-2)), " ++
+        "(2,NULL,NULL,NULL,ARRAY[5,NULL,7],('' || " ++ long_doc ++ ")::json,NULL,NULL), (3,0,NULL,INTERVAL '-3 months',ARRAY[]::INT[],'null','::1',NULL)");
+    try changeOn(primary, replica, "UPDATE kinds SET n=n*2, span=span+INTERVAL '1 hour' WHERE id=1");
+    try snapshot.copyFromInto(primary);
+    primary.collectValues();
+    replica.collectValues();
+    snapshot.collectValues();
+
+    const expected = [_][]const u8{
+        "1|-24691.356|a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11|1 day 03:03:04|{1,2,3}|{\"k\":[1,2]}|10.1.2.3/24|(1.5,-2)",
+        "2||||{5,NULL,7}|||",
+        "3|0||-3 mons|{}|null|::1/128|",
+    };
+    for ([_]*DB{ primary, replica, snapshot }) |store| {
+        try execute(store, "SELECT id::text||'|'||coalesce(n::text,'')||'|'||coalesce(u::text,'')||'|'||coalesce(span::text,'')||'|'||" ++
+            "coalesce(list::text,'')||'|'||CASE WHEN id=2 THEN '' ELSE coalesce(doc::text,'') END||'|'||coalesce(host::text,'')||'|'||coalesce(at::text,'') FROM kinds ORDER BY id");
+        try check(result.row_count == 3);
+        for (expected, 0..) |want, row| {
+            const got = result.rows[row].cells[0].text.slice();
+            if (!std.mem.eql(u8, got, want)) {
+                std.debug.print("row {d}: got {s}, want {s}\n", .{ row, got, want });
+                return error.MixedKindMismatch;
+            }
+        }
+        try execute(store, "SELECT length(doc::text), doc::text FROM kinds WHERE id=2");
+        try check(result.rows[0].cells[0].integer == 123 and std.mem.endsWith(u8, result.rows[0].cells[1].text.slice(), ",7]"));
+        try execute(store, "SELECT id FROM kinds WHERE u='a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AND n<0 AND host<<=inet '10.1.2.0/24'");
+        try check(result.row_count == 1 and result.rows[0].cells[0].integer == 1);
+    }
+}
+
 fn mixedPayloads() !void {
     const Fixtures = struct {
         var stores: [3]DB = @splat(.{});
@@ -401,5 +462,6 @@ pub fn main() !void {
     }
     try remapSnapshot();
     try mixedPayloads();
+    try mixedEveryKind();
     std.debug.print("{{\"suite\":\"sql-integral-versions\",\"pass\":true,\"assertions\":{d},\"saved_bytes\":{d},\"fact_payload_bytes\":48}}\n", .{ assertions, saving });
 }
