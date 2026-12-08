@@ -520,6 +520,10 @@ fn clippedName(value: []const u8) usize {
     return length;
 }
 
+/// Names a connection remembers from its startup packet (role settings
+/// never override them).
+const startup_names_bytes = 512;
+
 /// Bytes of one startup `options` item (an unescaped `-c name=value`).
 const startup_option_bytes = 4096;
 
@@ -1273,6 +1277,11 @@ pub fn Store(comptime Raw: type) type {
             mysql_keep_zero: bool = false,
             mysql_last_insert_id: u64 = 0,
             database_len: u8 = 0,
+            /// Lower-cased names the startup packet set, each ended by a
+            /// zero byte: role settings never override them (PGC_S_CLIENT
+            /// outranks PGC_S_USER). Names past the capacity are not kept.
+            startup_names: [startup_names_bytes]u8 = undefined,
+            startup_names_len: u16 = 0,
             /// The open COPY FROM runs in an implicit transaction.
             copy_implicit: bool = false,
             copy_rows: usize = 0,
@@ -1413,6 +1422,7 @@ pub fn Store(comptime Raw: type) type {
                 if (comptime has_engine_session and @hasDecl(Raw, "applyRoleDefaults")) {
                     self.store.database.applyRoleDefaults(&self.engine_session);
                 }
+                self.applyRoleSettings();
             }
 
             /// Backend pid reported with this session's NOTIFY (codec-set).
@@ -2351,6 +2361,7 @@ pub fn Store(comptime Raw: type) type {
 
             /// One startup setting (a packet key or an `options` item).
             fn startupSetting(self: *Connection, name: []const u8, value: []const u8) !void {
+                self.recordStartupName(name);
                 if (parameter(name)) |which| {
                     if (readOnly(which)) return self.describedState(error.ObjectNotInPrerequisiteState, "55P02", "parameter \"{s}\" cannot be changed", .{canonical(which)});
                     self.assign(&self.settings, which, value, true) catch |err| return self.settingFailure(err, which, value);
@@ -2360,6 +2371,45 @@ pub fn Store(comptime Raw: type) type {
                     if (try self.db().sessionStartupSetting(name, value)) return;
                 }
                 return self.described(error.UndefinedSetting, "unrecognized configuration parameter \"{s}\"", .{name});
+            }
+
+            fn recordStartupName(self: *Connection, name: []const u8) void {
+                const at: usize = self.startup_names_len;
+                if (name.len + 1 > self.startup_names.len - at) return;
+                for (name, 0..) |byte, index| self.startup_names[at + index] = lowerByte(byte);
+                self.startup_names[at + name.len] = 0;
+                self.startup_names_len = @intCast(at + name.len + 1);
+            }
+
+            fn startupNamed(self: *const Connection, name: []const u8) bool {
+                var names = std.mem.splitScalar(u8, self.startup_names[0..self.startup_names_len], 0);
+                while (names.next()) |entry| {
+                    if (entry.len != 0 and sameInsensitive(entry, name)) return true;
+                }
+                return false;
+            }
+
+            /// ALTER ROLE ... SET defaults of the authenticated role
+            /// (pg_db_role_setting, PostgreSQL's process_settings), below
+            /// what the startup packet set. Invalid stored values are
+            /// skipped (PostgreSQL only warns at login).
+            fn applyRoleSettings(self: *Connection) void {
+                if (comptime !has_engine_session or !@hasDecl(Raw, "roleSettingAt")) return;
+                const role = self.engine_session.session_role;
+                var index: usize = 0;
+                while (self.store.database.roleSettingAt(role, index)) |entry| : (index += 1) {
+                    if (self.startupNamed(entry.name)) continue;
+                    if (parameter(entry.name)) |which| {
+                        if (readOnly(which)) continue;
+                        var trial = self.settings;
+                        self.assign(&trial, which, entry.value, true) catch continue;
+                        self.settings = trial;
+                        continue;
+                    }
+                    _ = self.db().sessionRoleSetting(entry.name, entry.value);
+                }
+                self.base = self.settings;
+                self.startup = self.settings;
             }
 
             /// PostgreSQL's text for a store setting's failed assignment.

@@ -830,15 +830,17 @@ fn roles() !void {
     // primary key constraint), 16384..16389.
     try check(try roleOid("r_plain") == 16390 and try roleOid("r_user") == 16391 and try roleOid("r_admin") == 16392);
     try sameState();
-    // 42710, 42939, 42601 (conflicting options), 0A000 (passwords).
+    // 42710, 42939, 42601 (conflicting options), 0A000 (UNENCRYPTED
+    // PASSWORD, SYSID; passwords: test_sql_roles_auth.sig).
     const count = "SELECT COUNT(*) FROM pg_roles WHERE rolname NOT LIKE 'pg\\_%'";
     try rejects("CREATE ROLE r_plain", error.DuplicateObject, count, "4");
     try rejects("CREATE ROLE ramsql", error.DuplicateObject, count, "4");
     try rejects("CREATE ROLE public", error.ReservedName, count, "4");
     try rejects("CREATE ROLE pg_reader", error.ReservedName, count, "4");
     try rejects("CREATE ROLE r_bad SUPERUSER NOSUPERUSER", error.Syntax, count, "4");
-    try rejects("CREATE ROLE r_bad PASSWORD 'secret'", error.UnsupportedStatement, count, "4");
-    try rejects("CREATE ROLE r_bad VALID UNTIL 'infinity'", error.UnsupportedStatement, count, "4");
+    try rejects("CREATE ROLE r_bad UNENCRYPTED PASSWORD 'secret'", error.UnsupportedStatement, count, "4");
+    try rejects("CREATE ROLE r_bad SYSID 5", error.UnsupportedStatement, count, "4");
+    try rejects("CREATE ROLE r_bad VALID UNTIL 'never'", error.InvalidDatetimeFormat, count, "4");
     try rejects("CREATE ROLE r_bad IN ROLE nosuch", error.UndefinedObject, count, "4");
     try rejects("CREATE ROLE r_bad CONNECTION LIMIT -2", error.InvalidParameterValue, count, "4");
     // ALTER ROLE: attributes and rename.

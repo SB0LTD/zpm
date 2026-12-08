@@ -136,6 +136,7 @@ const nested_module = @import("sql/nested.sig");
 const xml_eval_module = @import("sql/xml_eval.sig");
 const value_store_module = @import("sql/value_store.sig");
 const CO = @import("sql/catalog_objects.sig");
+const role_password = @import("sql/role_password.sig");
 const AclRules = @import("sql/acl_update.sig");
 const operator_catalog = @import("sql/operator_catalog.sig");
 const index_operator_catalog = @import("sql/index_operator_catalog.sig");
@@ -1673,7 +1674,7 @@ pub fn Database(comptime config: Config) type {
                     }
                     const schema_name = if (item.schema) |qualifier| identName(text, qualifier) else Name{};
                     if (catalog.findSystemView(if (item.schema != null) schema_name.slice() else null, name.slice())) |view| {
-                        if (view == .pg_authid and !privileged) return error.InsufficientPrivilege;
+                        if ((view == .pg_authid or view == .pg_shadow) and !privileged) return error.InsufficientPrivilege;
                         continue;
                     }
                     const qualified = if (item.schema != null) schema_name.slice() else null;
@@ -7284,6 +7285,176 @@ pub fn Database(comptime config: Config) type {
             return role;
         }
 
+        /// A role's login facts (pg_authid) for an embedder that
+        /// authenticates against SQL-set passwords.
+        pub const RoleLogin = struct {
+            oid: u32,
+            /// rolcanlogin.
+            can_login: bool,
+            /// rolsuper.
+            superuser: bool,
+            /// rolconnlimit (-1: no limit).
+            connection_limit: i32,
+            /// rolvaliduntil in PostgreSQL microseconds since 2000-01-01 UTC
+            /// (null: none; CO.valid_until_infinity: 'infinity').
+            valid_until: ?i64,
+            /// rolpassword copied into the caller's buffer: a
+            /// `SCRAM-SHA-256$...` secret or an `md5...` hash (null: none,
+            /// or the bootstrap superuser, whose credentials the server
+            /// configures).
+            password: ?[]const u8,
+
+            /// Whether VALID UNTIL has passed at `unix_us` (microseconds since
+            /// 1970-01-01 UTC): PostgreSQL refuses password authentication then.
+            pub fn expiredAt(self: RoleLogin, unix_us: i64) bool {
+                const until = self.valid_until orelse return false;
+                return until < temporal_module.fromUnixUs(unix_us);
+            }
+        };
+
+        /// Bytes `roleLogin` may copy as a password.
+        pub const role_password_bytes = role_password.secret_bytes;
+
+        /// The committed login facts of the role named `name` (exact,
+        /// case-sensitive, as a startup packet's user), null when no such
+        /// role exists. `password_out` receives rolpassword (at least
+        /// role_password_bytes, else the password is reported as null).
+        /// Call under the store lock; nothing is retained.
+        pub fn roleLogin(self: *const Self, name: []const u8, password_out: []u8) ?RoleLogin {
+            const snapshot: Snapshot = .{ .csn = self.csn };
+            const role = self.catalog_objects.roleByName(name, snapshot) orelse return null;
+            if (role == CO.bootstrap_role or CO.predefinedRole(role)) {
+                return .{ .oid = role, .can_login = role == CO.bootstrap_role, .superuser = role == CO.bootstrap_role, .connection_limit = -1, .valid_until = null, .password = null };
+            }
+            const index = self.catalog_objects.byOid(.role, role, snapshot) orelse return null;
+            const entry = &self.catalog_objects.items[index];
+            var password: ?[]const u8 = null;
+            if (CO.rolePassword(entry)) |secret| {
+                if (secret.len <= password_out.len) {
+                    @memcpy(password_out[0..secret.len], secret);
+                    password = password_out[0..secret.len];
+                }
+            }
+            return .{
+                .oid = role,
+                .can_login = entry.flags & CO.role_login != 0,
+                .superuser = entry.flags & CO.role_superuser != 0,
+                .connection_limit = @bitCast(entry.grant_flags),
+                .valid_until = CO.roleValidUntil(entry),
+                .password = password,
+            };
+        }
+
+        /// A counter that changes whenever a committed change (or replayed
+        /// record) creates, alters (password, VALID UNTIL, attributes,
+        /// name), or drops a role, a membership or role settings: login
+        /// caches keyed by role name are stale once it differs. It restarts
+        /// with the database value (a cache must be flushed on restore).
+        pub fn roleAuthGeneration(self: *const Self) u64 {
+            return self.catalog_objects.auth_generation;
+        }
+
+        /// Whether a plaintext password matches the stored rolpassword of a
+        /// role (SCRAM or md5), for embedders offering cleartext password
+        /// authentication (PostgreSQL's `password` method).
+        pub fn rolePasswordMatches(stored: []const u8, role_name: []const u8, password: []const u8) bool {
+            return role_password.verifyPlaintext(stored, role_name, password);
+        }
+
+        /// The ALTER ROLE / DATABASE setting `index` (0-based) that applies
+        /// to a session of `role` in the current database, by precedence
+        /// (PostgreSQL's process_settings): role in this database, role,
+        /// this database (ALTER ROLE ALL IN DATABASE), every role; a name
+        /// listed by a higher one is skipped. Slices point into the
+        /// catalog: use them under the store lock.
+        pub fn roleSettingAt(self: *const Self, role: u32, index: usize) ?RoleSetting {
+            const snapshot: Snapshot = .{ .csn = self.csn };
+            const database = self.currentDatabaseOid();
+            const scopes = [_][2]u32{ .{ role, database }, .{ role, 0 }, .{ 0, database }, .{ 0, 0 } };
+            var rows: [scopes.len]?*const O.Object = @splat(null);
+            for (scopes, 0..) |scope, position| {
+                if (position < 2 and role == 0) continue;
+                const key: O.Object = .{ .kind = .role_settings, .target = scope[0], .grantee = scope[1] };
+                if (self.catalog_objects.findKey(&key, snapshot)) |found| rows[position] = &self.catalog_objects.items[found];
+            }
+            var remaining = index;
+            for (rows, 0..) |maybe, position| {
+                const row = maybe orelse continue;
+                var cursor = RoleSettingCursor{ .row = row };
+                while (cursor.next()) |entry| {
+                    var shadowed = false;
+                    for (rows[0..position]) |higher_row| {
+                        const higher = higher_row orelse continue;
+                        var other = RoleSettingCursor{ .row = higher };
+                        while (other.next()) |candidate| {
+                            if (Sess.sameInsensitive(candidate.name, entry.name)) shadowed = true;
+                        }
+                    }
+                    if (shadowed) continue;
+                    if (remaining == 0) return entry;
+                    remaining -= 1;
+                }
+            }
+            return null;
+        }
+
+        pub const RoleSetting = struct { name: []const u8, value: []const u8 };
+
+        /// The entries of one pg_db_role_setting row: legacy booleans, then text.
+        const RoleSettingCursor = struct {
+            row: *const O.Object,
+            boolean: usize = 0,
+            at: usize = 0,
+
+            fn next(self: *RoleSettingCursor) ?RoleSetting {
+                const names = @typeInfo(CO.RoleBoolean).@"enum".field_names;
+                while (self.boolean < names.len) {
+                    const position = self.boolean;
+                    self.boolean += 1;
+                    inline for (names, 0..) |field, field_index| {
+                        if (field_index == position) {
+                            const bit = @field(CO.RoleBoolean, field).bit();
+                            if (self.row.flags & bit != 0) return .{ .name = field, .value = if (self.row.grant_flags & bit != 0) "on" else "off" };
+                        }
+                    }
+                }
+                const text = self.row.textSlice();
+                if (self.at >= text.len) return null;
+                const end = std.mem.indexOfScalarPos(u8, text, self.at, 0) orelse text.len;
+                const entry = text[self.at..end];
+                self.at = end + 1;
+                const eq = std.mem.indexOfScalar(u8, entry, '=') orelse return null;
+                return .{ .name = entry[0..eq], .value = entry[eq + 1 ..] };
+            }
+        };
+
+        /// One role setting applied at session start (after
+        /// authentication; the caller skips names the client's startup
+        /// packet set): true when the engine owns the setting,
+        /// false when the caller (the store) implements it. An invalid
+        /// stored value is skipped, as PostgreSQL only warns at login.
+        pub fn sessionRoleSetting(self: *Self, name: []const u8, value: []const u8) bool {
+            const setting = settingKind(name) orelse return false;
+            switch (setting) {
+                .role, .session_authorization, .transaction_isolation, .transaction_read_only, .transaction_deferrable => return true,
+                else => {},
+            }
+            const state = self.sessionState();
+            const bit = settingOriginBit(setting);
+            self.setting_startup = true;
+            defer self.setting_startup = false;
+            const saved = state.values;
+            self.setSettingRaw(null, false, name, .configuration_text, value) catch {
+                state.values = saved;
+                return true;
+            };
+            state.values.session_settings &= ~bit;
+            state.values.role_settings |= bit;
+            state.base = state.values;
+            state.startup = state.values;
+            return true;
+        }
+
         /// CheckMyDatabase: a role may connect when it holds CONNECT on the
         /// database (committed state; superusers always may).
         pub fn connectAllowed(self: *const Self, role: u32) bool {
@@ -11634,6 +11805,89 @@ pub fn Database(comptime config: Config) type {
 
         // -- roles ---------------------------------------------------------
 
+        /// The role ALTER ROLE names (CURRENT_USER and friends included).
+        fn alteredRole(self: *Self, source: []const u8, spec: *const CO.RoleSpec, snap: Snapshot) Error!u32 {
+            if (spec.special) |which| return switch (which) {
+                .session_user => self.session.session_role,
+                else => self.session.role,
+            };
+            const name = objectName(source, spec.name);
+            return self.catalog_objects.roleByName(name.slice(), snap) orelse
+                self.raiseWith(error.UndefinedObject).message("role \"{s}\" does not exist", .{name.slice()}).raise();
+        }
+
+        /// The rolpassword a PASSWORD clause stores (null: NULL) into `out`:
+        /// a SCRAM secret or md5 hash as written, else the plaintext hashed
+        /// with password_encryption (scram_iterations rounds, a 16-byte salt
+        /// from the session's strong random source). An empty string clears
+        /// the password with a NOTICE; md5 warns as PostgreSQL 18 does.
+        fn rolePasswordSecret(self: *Self, source: []const u8, spec: *const CO.RoleSpec, role_name: []const u8, out: *[role_password.secret_bytes]u8) Error!?[]const u8 {
+            if (spec.password != .value) return null;
+            const quoted = spec.password_text.?;
+            if (quoted.len > role_password.max_password_bytes) return self.raiseWith(error.ProgramLimitExceeded).message("password is too long", .{}).raise();
+            var plain: [role_password.max_password_bytes]u8 = undefined;
+            defer std.crypto.secureZero(u8, &plain);
+            lexer.decodeQuoted(source, quoted, plain[0..quoted.len]);
+            const password = plain[0..quoted.len];
+            if (password.len == 0) {
+                self.notice(.notice).message("empty string is not a valid password, clearing password", .{}).send();
+                return null;
+            }
+            var setting: [32]u8 = undefined;
+            switch (role_password.kindOf(password)) {
+                .scram => {
+                    @memcpy(out[0..password.len], password);
+                    return out[0..password.len];
+                },
+                .md5 => {
+                    self.md5PasswordWarning();
+                    @memcpy(out[0..password.len], password);
+                    return out[0..password.len];
+                },
+                .plaintext => {},
+            }
+            const method = setting[0..try self.settingText(null, "password_encryption", &setting)];
+            if (types.same(method, "md5")) {
+                self.md5PasswordWarning();
+                var md5_out: [role_password.md5_bytes]u8 = undefined;
+                const secret = role_password.md5Secret(password, role_name, &md5_out);
+                @memcpy(out[0..secret.len], secret);
+                return out[0..secret.len];
+            }
+            const rounds_text = setting[0..try self.settingText(null, "scram_iterations", &setting)];
+            const rounds = std.fmt.parseInt(u32, rounds_text, 10) catch role_password.default_iterations;
+            var salt: [role_password.salt_bytes]u8 = undefined;
+            const fill = self.session.entropy orelse return self.raiseWith(error.InternalError).message("could not generate random salt", .{}).raise();
+            if (!fill(&salt)) return self.raiseWith(error.InternalError).message("could not generate random salt", .{}).raise();
+            const secret = role_password.scramSecret(password, &salt, rounds, out) catch return error.InvalidParameterValue;
+            return secret;
+        }
+
+        fn md5PasswordWarning(self: *Self) void {
+            var setting: [8]u8 = undefined;
+            const length = self.settingText(null, "md5_password_warnings", &setting) catch return;
+            if (!types.same(setting[0..length], "on")) return;
+            self.notice(.warning).state("01P01").message("setting an MD5-encrypted password", .{})
+                .detail("MD5 password support is deprecated and will be removed in a future release of PostgreSQL.", .{})
+                .hint("Refer to the PostgreSQL documentation for details about migrating to another password type.", .{}).send();
+        }
+
+        /// VALID UNTIL 'timestamp' as timestamptz input (session TimeZone).
+        fn roleValidUntil(self: *Self, source: []const u8, spec: *const CO.RoleSpec) Error!?i64 {
+            const quoted = spec.valid_until orelse return null;
+            var text: [128]u8 = undefined;
+            if (quoted.len > text.len) return error.InvalidDatetimeFormat;
+            lexer.decodeQuoted(source, quoted, text[0..quoted.len]);
+            return try temporal_module.parseTimestamp(text[0..quoted.len], .timestamptz, &self.session.zone, self.session.resolver);
+        }
+
+        /// A role row's text: rolpassword, then rolvaliduntil.
+        fn setRoleText(role: *O.Object, password: ?[]const u8, valid_until: ?i64) Error!void {
+            var until: [8]u8 = undefined;
+            if (valid_until) |value| std.mem.writeInt(i64, &until, value, .little);
+            try role.setText(password orelse "", if (valid_until != null) &until else "");
+        }
+
         /// CREATE ROLE: superusers, or CREATEROLE roles for roles without
         /// SUPERUSER (and REPLICATION / BYPASSRLS only when they hold them).
         fn createRole(self: *Self, slot: u16, source: []const u8, spec: *const CO.RoleSpec, snap: Snapshot) Error!void {
@@ -11654,39 +11908,70 @@ pub fn Database(comptime config: Config) type {
                 if (!self.roleAdmin(self.session.role, groups[index], snap)) return error.InsufficientPrivilege;
                 if (self.catalog_objects.superuser(groups[index], snap) and !superuser) return error.InsufficientPrivilege;
             }
+            // ROLE / USER and ADMIN lists: members of the new role.
+            var members: [2 * CO.list_capacity]u32 = undefined;
+            const member_count = spec.member_count + spec.admin_count;
+            for (spec.members[0..spec.member_count], 0..) |member, index| {
+                members[index] = try self.roleNamedIn(source, member, snap);
+            }
+            for (spec.admins[0..spec.admin_count], 0..) |member, index| {
+                members[spec.member_count + index] = try self.roleNamedIn(source, member, snap);
+            }
+            var secret_buffer: [role_password.secret_bytes]u8 = undefined;
+            const secret = try self.rolePasswordSecret(source, spec, name.slice(), &secret_buffer);
+            try setRoleText(&role, secret, try self.roleValidUntil(source, spec));
             // PostgreSQL 16+: a creator that is no superuser administers the
             // new role (granted by the bootstrap superuser), and with
             // createrole_self_grant also grants it to itself.
             const self_grant = try selfGrantOptions(self.sessionState().values.createrole_self_grant.slice());
             const implicit: usize = if (superuser) 0 else 1 + @as(usize, @intFromBool(self_grant.inherit or self_grant.set));
-            try self.reserveWrites(slot, 1 + spec.in_count + implicit);
+            try self.reserveWrites(slot, 1 + spec.in_count + implicit + member_count);
             const index = try self.objectInsert(slot, &role, true, snap);
             const oid = self.catalog_objects.items[index].oid;
+            const grantor = if (superuser) CO.bootstrap_role else self.session.role;
             for (groups[0..spec.in_count]) |group| {
-                const grantor = if (superuser) CO.bootstrap_role else self.session.role;
                 var member: O.Object = .{ .kind = .member, .target = group, .grantee = oid, .flags = CO.membershipFlags(flags & CO.role_inherit != 0, true), .owner = grantor, .sub = @bitCast(grantor) };
                 _ = try self.objectInsert(slot, &member, true, snap);
             }
-            if (implicit == 0) return;
-            const creator = self.session.role;
-            var admin: O.Object = .{ .kind = .member, .target = oid, .grantee = creator, .flags = CO.membershipFlags(false, false),
-                .grant_flags = CO.member_admin, .owner = CO.bootstrap_role, .sub = @bitCast(CO.bootstrap_role) };
-            _ = try self.objectInsert(slot, &admin, true, snap);
-            if (implicit == 2) {
-                var own: O.Object = .{ .kind = .member, .target = oid, .grantee = creator, .flags = CO.membershipFlags(self_grant.inherit, self_grant.set),
-                    .owner = creator, .sub = @bitCast(creator) };
-                _ = try self.objectInsert(slot, &own, true, snap);
+            if (implicit != 0) {
+                const creator = self.session.role;
+                var admin: O.Object = .{ .kind = .member, .target = oid, .grantee = creator, .flags = CO.membershipFlags(false, false),
+                    .grant_flags = CO.member_admin, .owner = CO.bootstrap_role, .sub = @bitCast(CO.bootstrap_role) };
+                _ = try self.objectInsert(slot, &admin, true, snap);
+                if (implicit == 2) {
+                    var own: O.Object = .{ .kind = .member, .target = oid, .grantee = creator, .flags = CO.membershipFlags(self_grant.inherit, self_grant.set),
+                        .owner = creator, .sub = @bitCast(creator) };
+                    _ = try self.objectInsert(slot, &own, true, snap);
+                }
+            }
+            for (members[0..member_count], 0..) |member, position| {
+                if (std.mem.indexOfScalar(u32, members[0..position], member) != null) continue;
+                const member_inherits = (self.catalog_objects.roleFlags(member, snap) orelse 0) & CO.role_inherit != 0;
+                var entry: O.Object = .{ .kind = .member, .target = oid, .grantee = member, .flags = CO.membershipFlags(member_inherits, true),
+                    .grant_flags = if (position >= spec.member_count) CO.member_admin else 0, .owner = grantor, .sub = @bitCast(grantor) };
+                _ = try self.objectInsert(slot, &entry, true, snap);
             }
         }
 
+        fn roleNamedIn(self: *Self, source: []const u8, ident: CO.Ident, snap: Snapshot) Error!u32 {
+            const name = objectName(source, ident);
+            return self.catalog_objects.roleByName(name.slice(), snap) orelse
+                self.raiseWith(error.UndefinedObject).message("role \"{s}\" does not exist", .{name.slice()}).raise();
+        }
+
         fn alterRole(self: *Self, slot: u16, source: []const u8, spec: *const CO.RoleSpec, snap: Snapshot) Error!void {
-            const oid = self.catalog_objects.roleByName(objectName(source, spec.name).slice(), snap) orelse return error.UndefinedObject;
+            if (spec.defaults) |defaults| return self.alterRoleDefaults(slot, source, spec, defaults, snap);
+            const oid = try self.alteredRole(source, spec, snap);
             // Reserved roles cannot be altered (42939).
             if (CO.predefinedRole(oid)) return error.ReservedName;
-            if (spec.defaults) |defaults| return self.alterRoleDefaults(slot, source, oid, defaults, snap);
             if (oid == CO.bootstrap_role) {
                 // A stock archive restates the built-in role's attributes.
                 if (!self.privilegedRole(snap)) return error.InsufficientPrivilege;
+                // The bootstrap superuser authenticates with the server's
+                // configured credentials, never a catalog password.
+                if (spec.password != .unchanged or spec.valid_until != null)
+                    return self.raiseWith(error.UnsupportedStatement).message("cannot set the password of role \"{s}\"", .{CO.bootstrap_name})
+                        .detail("The bootstrap superuser authenticates with the credentials of the server configuration.", .{}).raise();
                 if (spec.rename or spec.clear != 0 or (spec.connlimit_set and spec.connlimit != -1)) return error.UnsupportedStatement;
                 return;
             }
@@ -11697,13 +11982,31 @@ pub fn Database(comptime config: Config) type {
             if (!superuser) {
                 // PostgreSQL 16+: SUPERUSER needs a superuser either way;
                 // CREATEDB, REPLICATION and BYPASSRLS (set or cleared) need
-                // the actor to hold them.
+                // the actor to hold them. A role may change its own
+                // password without CREATEROLE.
                 const named = spec.set | spec.clear;
-                if (current.flags & CO.role_superuser != 0 or named & CO.role_superuser != 0) return error.InsufficientPrivilege;
-                if (actor & CO.role_createrole == 0 or !self.roleAdmin(self.session.role, oid, snap)) return error.InsufficientPrivilege;
+                const own_password = oid == self.session.role and named == 0 and !spec.connlimit_set and spec.valid_until == null and spec.password != .unchanged;
+                if (current.flags & CO.role_superuser != 0 or named & CO.role_superuser != 0)
+                    return self.raiseWith(error.InsufficientPrivilege).message("permission denied to alter role", .{})
+                        .detail("Only roles with the SUPERUSER attribute may alter roles with the SUPERUSER attribute.", .{}).raise();
+                if (!own_password and (actor & CO.role_createrole == 0 or !self.roleAdmin(self.session.role, oid, snap))) {
+                    if (named == 0 and !spec.connlimit_set and spec.valid_until == null and spec.password != .unchanged)
+                        return self.raiseWith(error.InsufficientPrivilege).message("permission denied to alter role", .{})
+                            .detail("To change another role's password, the current user must have the CREATEROLE attribute and the ADMIN option on the role.", .{}).raise();
+                    return self.raiseWith(error.InsufficientPrivilege).message("permission denied to alter role", .{})
+                        .detail("Only roles with the CREATEROLE attribute and the ADMIN option on role \"{s}\" may alter this role.", .{current.name.slice()}).raise();
+                }
                 if (named & ~actor & (CO.role_replication | CO.role_bypassrls | CO.role_createdb) != 0) return error.InsufficientPrivilege;
             }
             var next = current.*;
+            var password = CO.rolePassword(current);
+            var valid_until = CO.roleValidUntil(current);
+            var secret_buffer: [role_password.secret_bytes]u8 = undefined;
+            var kept: [role_password.secret_bytes]u8 = undefined;
+            if (password) |stored| {
+                @memcpy(kept[0..stored.len], stored);
+                password = kept[0..stored.len];
+            }
             if (spec.rename) {
                 const new_name = objectName(source, spec.new_name);
                 // Renaming the session or current user is 0A000.
@@ -11711,10 +12014,22 @@ pub fn Database(comptime config: Config) type {
                 if (CO.reservedRoleName(new_name.slice())) return error.ReservedName;
                 if (self.catalog_objects.roleByName(new_name.slice(), snap) != null) return error.DuplicateObject;
                 try next.setName(new_name.slice());
+                // An md5 hash is salted with the role name.
+                if (password) |stored| if (role_password.isMd5(stored)) {
+                    password = null;
+                    self.notice(.notice).message("MD5 password cleared because of role rename", .{}).send();
+                };
             } else {
                 next.flags = (next.flags | spec.set) & ~spec.clear;
                 if (spec.connlimit_set) next.grant_flags = @bitCast(spec.connlimit);
+                switch (spec.password) {
+                    .unchanged => {},
+                    .null_value => password = null,
+                    .value => password = try self.rolePasswordSecret(source, spec, current.name.slice(), &secret_buffer),
+                }
+                if (try self.roleValidUntil(source, spec)) |value| valid_until = value;
             }
+            try setRoleText(&next, password, valid_until);
             if (self.catalog_objects.pendingConflict(current, snap)) |other| return self.objectPark(slot, other);
             if (self.catalog_objects.pendingConflict(&next, snap)) |other| return self.objectPark(slot, other);
             try self.reserveWrites(slot, 2);
@@ -11722,55 +12037,213 @@ pub fn Database(comptime config: Config) type {
             _ = try self.objectInsert(slot, &next, false, snap);
         }
 
-        fn alterRoleDefaults(self: *Self, slot: u16, source: []const u8, role: u32, change: CO.RoleDefaults, snap: Snapshot) Error!void {
-            if (!self.privilegedRole(snap) and role != self.session.role and
+        /// PostgreSQL's spelling of a parameter name in setconfig (find_option's
+        /// record name for the mixed-case ones).
+        fn canonicalSettingName(name: []const u8) []const u8 {
+            for ([_][]const u8{ "TimeZone", "DateStyle", "IntervalStyle" }) |canonical| {
+                if (Sess.sameInsensitive(name, canonical)) return canonical;
+            }
+            return name;
+        }
+
+        /// The database of ALTER ROLE ... IN DATABASE (3D000 when unknown).
+        fn settingDatabase(self: *Self, source: []const u8, ident: CO.Ident) Error!u32 {
+            const name = objectName(source, ident);
+            if (types.same(name.slice(), self.session.database)) return self.currentDatabaseOid();
+            if (self.catalog.databases) |provider| {
+                for (0..provider.capacity) |index| {
+                    const entry = provider.row(provider.context, index) orelse continue;
+                    if (provider.use_session_database_name) continue;
+                    if (types.same(entry.name, name.slice())) return entry.oid;
+                }
+            }
+            return self.raiseWith(error.DatabaseNotFound).message("database \"{s}\" does not exist", .{name.slice()}).raise();
+        }
+
+        /// ALTER ROLE { name | ALL } [IN DATABASE db] SET / RESET
+        /// (pg_db_role_setting): one row per (role, database) holding
+        /// `name=value` entries flattened as PostgreSQL stores them. Values
+        /// of engine settings are validated, parameters PostgreSQL cannot
+        /// change per role are 55P02 and superuser-only ones need one.
+        fn alterRoleDefaults(self: *Self, slot: u16, source: []const u8, spec: *const CO.RoleSpec, change: CO.RoleDefaults, snap: Snapshot) Error!void {
+            const role: u32 = if (spec.all) 0 else try self.alteredRole(source, spec, snap);
+            if (role != 0 and CO.predefinedRole(role)) return error.ReservedName;
+            if (role == 0) {
+                if (!self.privilegedRole(snap)) return self.raiseWith(error.InsufficientPrivilege).message("permission denied to alter setting", .{})
+                    .detail("Only roles with the SUPERUSER attribute may alter settings globally.", .{}).raise();
+            } else if (!self.privilegedRole(snap) and role != self.session.role and
                 (self.catalog_objects.superuser(role, snap) or self.actorFlags(snap) & CO.role_createrole == 0 or
                     !self.roleAdmin(self.session.role, role, snap))) return error.InsufficientPrivilege;
+            const database: u32 = if (spec.database) |ident| try self.settingDatabase(source, ident) else 0;
             var latest = snap;
             latest.csn = self.csn;
-            if (role != CO.bootstrap_role) {
+            if (role != CO.bootstrap_role and role != 0) {
                 const role_key: O.Object = .{ .kind = .role, .oid = role };
                 if (self.catalog_objects.pendingConflict(&role_key, snap)) |other| return self.objectPark(slot, other);
                 if (self.catalog_objects.byOid(.role, role, latest) == null) return error.SerializationFailure;
             }
-            var next: O.Object = .{ .kind = .role_settings, .target = role };
+            var next: O.Object = .{ .kind = .role_settings, .target = role, .grantee = database };
             if (self.catalog_objects.pendingConflict(&next, snap)) |other| return self.objectPark(slot, other);
             const existing = self.catalog_objects.findKey(&next, snap);
             if (self.catalog_objects.findKey(&next, latest) != existing) return error.SerializationFailure;
+            // The current entries, legacy boolean flags rewritten as text.
+            var entries: [O.text_capacity + 64]u8 = undefined;
+            var length: usize = 0;
             if (existing) |index| {
-                next.flags = self.catalog_objects.items[index].flags;
-                next.grant_flags = self.catalog_objects.items[index].grant_flags;
+                const row = &self.catalog_objects.items[index];
+                inline for (@typeInfo(CO.RoleBoolean).@"enum".field_names) |field| {
+                    const bit = @field(CO.RoleBoolean, field).bit();
+                    if (row.flags & bit != 0) {
+                        const entry = if (row.grant_flags & bit != 0) field ++ "=on" else field ++ "=off";
+                        if (length + entry.len + 1 > entries.len) return error.TextCapacity;
+                        @memcpy(entries[length..][0..entry.len], entry);
+                        entries[length + entry.len] = 0;
+                        length += entry.len + 1;
+                    }
+                }
+                const text = row.textSlice();
+                if (length + text.len > entries.len) return error.TextCapacity;
+                @memcpy(entries[length..][0..text.len], text);
+                length += text.len;
             }
+            const before_len = length;
+            var before: [O.text_capacity + 64]u8 = undefined;
+            @memcpy(before[0..length], entries[0..length]);
             switch (change) {
-                .reset_all => next.flags = 0,
-                .reset => |setting| next.flags &= ~setting.bit(),
-                .from_current => |setting| storeRoleBoolean(&next, setting, roleBoolean(&self.sessionState().values, setting).*),
-                .set => |entry| {
-                    var buffer: [16]u8 = undefined;
-                    const spelling = if (entry.quoted) |quoted| blk: {
-                        if (quoted.len > buffer.len) return error.InvalidSettingValue;
-                        lexer.decodeQuoted(source, quoted, buffer[0..quoted.len]);
-                        break :blk buffer[0..quoted.len];
-                    } else source[entry.spelling.start..][0..entry.spelling.len];
-                    storeRoleBoolean(&next, entry.setting, parseBool(spelling) orelse return error.InvalidSettingValue);
+                .reset_all => length = 0,
+                .reset => {
+                    const name = spec.settingName();
+                    if (settingKind(name) == null and !callerSetting(name)) return self.raiseWith(error.UndefinedSetting).message("unrecognized configuration parameter \"{s}\"", .{name}).raise();
+                    length = removeSettingEntry(entries[0..length], name);
+                },
+                .from_current, .set => {
+                    var flat: [config.text_bytes + CO.setting_name_bytes + 2]u8 = undefined;
+                    const entry = try self.roleSettingEntryText(source, spec, change, &flat);
+                    length = removeSettingEntry(entries[0..length], spec.settingName());
+                    if (length + entry.len + 1 > entries.len) return error.TextCapacity;
+                    @memcpy(entries[length..][0..entry.len], entry);
+                    entries[length + entry.len] = 0;
+                    length += entry.len + 1;
                 },
             }
-            next.grant_flags &= next.flags;
-            if (existing) |index| {
-                const current = &self.catalog_objects.items[index];
-                if (current.flags == next.flags and current.grant_flags == next.grant_flags) return;
-            }
-            const writes = @as(usize, @intFromBool(existing != null)) + @as(usize, @intFromBool(next.flags != 0));
+            if (existing != null and before_len == length and std.mem.eql(u8, before[0..length], entries[0..length])) return;
+            if (length > O.text_capacity) return error.TextCapacity;
+            try next.setText(entries[0..length], "");
+            next.split = 0;
+            const writes = @as(usize, @intFromBool(existing != null)) + @as(usize, @intFromBool(length != 0));
             if (writes == 0) return;
             try self.reserveWrites(slot, writes);
             if (existing) |index| self.objectDelete(slot, index, snap);
-            if (next.flags != 0) _ = try self.objectInsert(slot, &next, false, snap);
+            if (length != 0) _ = try self.objectInsert(slot, &next, false, snap);
         }
 
-        fn storeRoleBoolean(entry: *O.Object, setting: CO.RoleBoolean, enabled: bool) void {
-            const bit = setting.bit();
-            entry.flags |= bit;
-            if (enabled) entry.grant_flags |= bit else entry.grant_flags &= ~bit;
+        /// Removes the entry for `name` (any case) from zero-ended entries.
+        fn removeSettingEntry(entries: []u8, name: []const u8) usize {
+            var write: usize = 0;
+            var read: usize = 0;
+            while (read < entries.len) {
+                const end = std.mem.indexOfScalarPos(u8, entries, read, 0) orelse entries.len;
+                const entry = entries[read..end];
+                const eq = std.mem.indexOfScalar(u8, entry, '=') orelse entry.len;
+                if (!Sess.sameInsensitive(entry[0..eq], name)) {
+                    std.mem.copyForwards(u8, entries[write..][0 .. end - read], entry);
+                    write += end - read;
+                    if (end < entries.len) {
+                        entries[write] = 0;
+                        write += 1;
+                    }
+                }
+                read = end + 1;
+            }
+            return write;
+        }
+
+        /// `name=value` of ALTER ROLE ... SET (validated, flattened) or SET
+        /// ... FROM CURRENT (the session's current text).
+        fn roleSettingEntryText(self: *Self, source: []const u8, spec: *const CO.RoleSpec, change: CO.RoleDefaults, out: []u8) Error![]const u8 {
+            const name = spec.settingName();
+            const which = settingKind(name);
+            if (which == null and !callerSetting(name)) return self.raiseWith(error.UndefinedSetting).message("unrecognized configuration parameter \"{s}\"", .{name}).raise();
+            if (which) |kind| switch (kind) {
+                // Not settable per role (transaction modes, SET ROLE).
+                .role, .session_authorization, .transaction_isolation, .transaction_read_only, .transaction_deferrable => return self.raiseWith(error.UnsupportedStatement).message("parameter \"{s}\" cannot be set per role", .{name}).raise(),
+                else => {},
+            };
+            if (callerSetting(name)) {
+                for ([_][]const u8{ "server_version", "server_encoding", "integer_datetimes" }) |fixed| {
+                    if (Sess.sameInsensitive(name, fixed)) return self.raiseWith(error.ObjectNotInPrerequisiteState).message("parameter \"{s}\" cannot be changed", .{fixed}).state("55P02").raise();
+                }
+            }
+            var writer: CatalogTextWriter = .{ .out = out };
+            switch (change) {
+                .from_current => {
+                    var current: [config.text_bytes]u8 = undefined;
+                    const length = try self.settingText(null, name, &current);
+                    writer.add(canonicalSettingName(name));
+                    writer.add("=");
+                    writer.add(current[0..length]);
+                },
+                .set => |span| {
+                    const raw = source[span.start..][0..span.len];
+                    try flattenSetting(canonicalSettingName(name), raw, &writer);
+                },
+                else => unreachable,
+            }
+            if (writer.shortened) return error.TextCapacity;
+            const entry = writer.slice();
+            const value = entry[std.mem.indexOfScalar(u8, entry, '=').? + 1 ..];
+            if (which) |kind| {
+                if (kind == .known) {
+                    // set_config_option's context checks (a role setting
+                    // applies at session start: backend ones are allowed).
+                    const guc = guc_catalog.find(name).?;
+                    var shown: [96]u8 = undefined;
+                    _ = guc_catalog.canonical(guc, value, &shown) catch |err| return self.settingFailure(if (err == error.OutOfRange) error.NumericValueOutOfRange else error.InvalidSettingValue, name, value);
+                    self.setting_startup = true;
+                    defer self.setting_startup = false;
+                    try self.knownContext(guc, value);
+                } else if (kind != .custom) {
+                    var scratch_values = self.sessionState().values;
+                    assignSetting(self.sessionState(), &scratch_values, kind, name, .configuration_text, value) catch |err| return self.settingFailure(err, name, value);
+                }
+            }
+            return entry;
+        }
+
+        /// flatten_set_variable_args: `name=value`, the value list as
+        /// PostgreSQL flattens it (a string's content, other items as
+        /// written, a list parameter's items as quoted identifiers joined
+        /// by ", ").
+        fn flattenSetting(name: []const u8, raw: []const u8, text: *CatalogTextWriter) Error!void {
+            text.add(name);
+            text.add("=");
+            const list = Sess.sameInsensitive(name, "search_path");
+            var cursor = R.Cursor.init(raw, 0) catch return error.InvalidSettingValue;
+            var first = true;
+            while (!cursor.atEnd()) {
+                if (!first) text.add(", ");
+                first = false;
+                const negative = cursor.takeSymbol(.minus) catch return error.InvalidSettingValue;
+                var item: Text = .{};
+                switch (cursor.current.kind) {
+                    .string => item.len = cursor.string(&item.bytes) catch return error.InvalidSettingValue,
+                    .word, .quoted_word => {
+                        const ident = cursor.anyIdentifier() catch return error.InvalidSettingValue;
+                        @memcpy(item.bytes[0..ident.len], ident.slice());
+                        item.len = ident.len;
+                    },
+                    else => {
+                        const piece = raw[cursor.start()..cursor.after()];
+                        if (piece.len > item.bytes.len) return error.TextCapacity;
+                        @memcpy(item.bytes[0..piece.len], piece);
+                        item.len = piece.len;
+                        cursor.advance() catch return error.InvalidSettingValue;
+                    },
+                }
+                if (negative) text.add("-");
+                if (list) text.ident(item.slice()) else text.add(item.slice());
+                if (!(cursor.takeSymbol(.comma) catch return error.InvalidSettingValue)) break;
+            }
         }
 
         /// DROP ROLE: never the current, session or bootstrap user (55006 /
@@ -15544,6 +16017,7 @@ pub fn Database(comptime config: Config) type {
                 .pg_default_acl => try self.objectRowsPgDefaultAcl(snapshot, view, sink),
                 .pg_largeobject_metadata => try self.objectRowsPgLargeobjectMetadata(snapshot, view, sink),
                 .pg_roles, .pg_authid => try self.objectRowsPgRoles(snapshot, view, sink),
+                .pg_user, .pg_shadow, .pg_group => try self.objectRowsPgUser(snapshot, view, sink),
                 .pg_auth_members => try self.objectRowsPgAuthMembers(snapshot, view, sink),
                 .pg_db_role_setting => try self.objectRowsPgDbRoleSetting(snapshot, view, sink),
                 .pg_policy, .pg_policies => try self.objectRowsPgPolicy(snapshot, view, sink),
@@ -15601,14 +16075,63 @@ pub fn Database(comptime config: Config) type {
                         // The bootstrap superuser first, then roles in catalog order.
                         var bootstrap: O.Object = .{ .kind = .role, .oid = CO.bootstrap_role, .flags = CO.role_attributes, .grant_flags = @bitCast(@as(i32, -1)) };
                         bootstrap.setName(CO.bootstrap_name) catch {};
-                        try self.roleRow(view, &bootstrap, sink);
+                        try self.roleRow(view, &bootstrap, snapshot, sink);
                         // PostgreSQL's predefined roles (privileges lane).
                         for (CO.predefined_oids, CO.predefined_names) |oid, name| {
                             var predefined: O.Object = .{ .kind = .role, .oid = oid, .flags = CO.role_inherit, .grant_flags = @bitCast(@as(i32, -1)) };
                             predefined.setName(name) catch {};
-                            try self.roleRow(view, &predefined, sink);
+                            try self.roleRow(view, &predefined, snapshot, sink);
                         }
-                        for (&self.catalog_objects.items) |*o| if (o.kind == .role and O.visible(o, snapshot)) try self.roleRow(view, o, sink);
+                        for (&self.catalog_objects.items) |*o| if (o.kind == .role and O.visible(o, snapshot)) try self.roleRow(view, o, snapshot, sink);
+        }
+
+        /// pg_user / pg_shadow (login roles; pg_user masks the password)
+        /// and pg_group (roles that cannot log in, with their members).
+        noinline fn objectRowsPgUser(self: *const Self, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!void {
+            var bootstrap: O.Object = .{ .kind = .role, .oid = CO.bootstrap_role, .flags = CO.role_attributes, .grant_flags = @bitCast(@as(i32, -1)) };
+            bootstrap.setName(CO.bootstrap_name) catch {};
+            try self.userRow(view, &bootstrap, snapshot, sink);
+            for (CO.predefined_oids, CO.predefined_names) |oid, name| {
+                var predefined: O.Object = .{ .kind = .role, .oid = oid, .flags = CO.role_inherit, .grant_flags = @bitCast(@as(i32, -1)) };
+                predefined.setName(name) catch {};
+                try self.userRow(view, &predefined, snapshot, sink);
+            }
+            for (&self.catalog_objects.items) |*o| if (o.kind == .role and O.visible(o, snapshot)) try self.userRow(view, o, snapshot, sink);
+        }
+
+        fn userRow(self: *const Self, view: catalog_module.View, o: *const O.Object, snapshot: Snapshot, sink: *X.RowSink) Error!void {
+            const flags = o.flags;
+            const login = flags & CO.role_login != 0;
+            if (view == .pg_group) {
+                if (login) return;
+                var members: Text = .{};
+                // pg_monitor's initdb memberships.
+                const monitored = std.mem.indexOfScalar(u32, &CO.monitor_members, o.oid) != null;
+                var count: usize = @intFromBool(monitored);
+                for (&self.catalog_objects.items) |*m| if (m.kind == .member and m.target == o.oid and O.visible(m, snapshot)) {
+                    count += 1;
+                };
+                var shape: array_module.Shape = .{ .element = .oid, .ndim = 1 };
+                shape.dims[0] = @intCast(count);
+                var writer = try V.Arrays.Writer.begin(&members, &shape);
+                if (monitored) {
+                    const cell = intCell(CO.role_pg_monitor);
+                    try writer.append(&cell);
+                }
+                for (&self.catalog_objects.items) |*m| if (m.kind == .member and m.target == o.oid and O.visible(m, snapshot)) {
+                    const cell = intCell(m.grantee);
+                    try writer.append(&cell);
+                };
+                try sink.add(&.{ nameCell(o.name.slice()), intCell(o.oid), .{ .array = members } });
+                return;
+            }
+            if (!login) return;
+            const until: Cell = if (CO.roleValidUntil(o)) |value| .{ .timestamptz = value } else .null_value;
+            const password: Cell = if (view == .pg_user) nameCell("********") else if (CO.rolePassword(o)) |secret| try objectTextCell(secret) else .null_value;
+            const key: O.Object = .{ .kind = .role_settings, .target = o.oid };
+            const config_cell: Cell = if (self.catalog_objects.findKey(&key, snapshot)) |index| try roleSettingsCell(&self.catalog_objects.items[index]) else .null_value;
+            try sink.add(&.{ nameCell(o.name.slice()), intCell(o.oid), boolCell(flags & CO.role_createdb != 0), boolCell(flags & CO.role_superuser != 0),
+                boolCell(flags & CO.role_replication != 0), boolCell(flags & CO.role_bypassrls != 0), password, until, config_cell });
         }
 
         /// .pg_auth_members rows (split out of catalogObjectRows: in Debug every
@@ -15632,19 +16155,35 @@ pub fn Database(comptime config: Config) type {
         noinline fn objectRowsPgDbRoleSetting(self: *const Self, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!void {
             _ = view;
             for (&self.catalog_objects.items) |*o| if (o.kind == .role_settings and O.visible(o, snapshot)) {
-                var array: Text = .{};
-                var shape: array_module.Shape = .{ .element = .text, .ndim = 1 };
-                shape.dims[0] = @popCount(o.flags);
-                var writer = try V.Arrays.Writer.begin(&array, &shape);
-                inline for (@typeInfo(CO.RoleBoolean).@"enum".field_names) |name| {
-                    const bit = @field(CO.RoleBoolean, name).bit();
-                    if (o.flags & bit != 0) {
-                        const cell = nameCell(if (o.grant_flags & bit != 0) name ++ "=on" else name ++ "=off");
-                        try writer.append(&cell);
-                    }
-                }
-                try sink.add(&.{ intCell(0), intCell(o.target), .{ .array = array } });
+                try sink.add(&.{ intCell(o.grantee), intCell(o.target), try roleSettingsCell(o) });
             };
+        }
+
+        /// setconfig of one pg_db_role_setting row: legacy boolean defaults
+        /// first, then the `name=value` entries.
+        fn roleSettingsCell(o: *const O.Object) Error!Cell {
+            var count: usize = @popCount(o.flags);
+            const text = o.textSlice();
+            for (text) |byte| count += @intFromBool(byte == 0);
+            var array: Text = .{};
+            var shape: array_module.Shape = .{ .element = .text, .ndim = 1 };
+            shape.dims[0] = @intCast(count);
+            var writer = try V.Arrays.Writer.begin(&array, &shape);
+            inline for (@typeInfo(CO.RoleBoolean).@"enum".field_names) |name| {
+                const bit = @field(CO.RoleBoolean, name).bit();
+                if (o.flags & bit != 0) {
+                    const cell = nameCell(if (o.grant_flags & bit != 0) name ++ "=on" else name ++ "=off");
+                    try writer.append(&cell);
+                }
+            }
+            if (text.len != 0) {
+                var entries = std.mem.splitScalar(u8, text[0 .. text.len - 1], 0);
+                while (entries.next()) |entry| {
+                    const cell = try objectTextCell(entry);
+                    try writer.append(&cell);
+                }
+            }
+            return .{ .array = array };
         }
 
         /// .pg_policy, .pg_policies rows (split out of catalogObjectRows: in Debug every
@@ -15818,14 +16357,18 @@ pub fn Database(comptime config: Config) type {
             return nameCell(bytes);
         }
 
-        fn roleRow(self: *const Self, view: catalog_module.View, o: *const O.Object, sink: *X.RowSink) Error!void {
-            _ = self;
+        fn roleRow(self: *const Self, view: catalog_module.View, o: *const O.Object, snapshot: Snapshot, sink: *X.RowSink) Error!void {
             const flags = o.flags;
             const connlimit: i32 = @bitCast(o.grant_flags);
+            const until: Cell = if (CO.roleValidUntil(o)) |value| .{ .timestamptz = value } else .null_value;
             if (view == .pg_roles) {
-                try sink.add(&.{ nameCell(o.name.slice()), boolCell(flags & CO.role_superuser != 0), boolCell(flags & CO.role_inherit != 0), boolCell(flags & CO.role_createrole != 0), boolCell(flags & CO.role_createdb != 0), boolCell(flags & CO.role_login != 0), boolCell(flags & CO.role_replication != 0), intCell(connlimit), .null_value, .null_value, boolCell(flags & CO.role_bypassrls != 0), .null_value, intCell(o.oid) });
+                // rolconfig: the role's settings for every database.
+                const key: O.Object = .{ .kind = .role_settings, .target = o.oid };
+                const config_cell: Cell = if (o.oid == 0) .null_value else if (self.catalog_objects.findKey(&key, snapshot)) |index| try roleSettingsCell(&self.catalog_objects.items[index]) else .null_value;
+                try sink.add(&.{ nameCell(o.name.slice()), boolCell(flags & CO.role_superuser != 0), boolCell(flags & CO.role_inherit != 0), boolCell(flags & CO.role_createrole != 0), boolCell(flags & CO.role_createdb != 0), boolCell(flags & CO.role_login != 0), boolCell(flags & CO.role_replication != 0), intCell(connlimit), nameCell("********"), until, boolCell(flags & CO.role_bypassrls != 0), config_cell, intCell(o.oid) });
             } else {
-                try sink.add(&.{ intCell(o.oid), nameCell(o.name.slice()), boolCell(flags & CO.role_superuser != 0), boolCell(flags & CO.role_inherit != 0), boolCell(flags & CO.role_createrole != 0), boolCell(flags & CO.role_createdb != 0), boolCell(flags & CO.role_login != 0), boolCell(flags & CO.role_replication != 0), boolCell(flags & CO.role_bypassrls != 0), intCell(connlimit), .null_value, .null_value });
+                const password: Cell = if (CO.rolePassword(o)) |secret| try objectTextCell(secret) else .null_value;
+                try sink.add(&.{ intCell(o.oid), nameCell(o.name.slice()), boolCell(flags & CO.role_superuser != 0), boolCell(flags & CO.role_inherit != 0), boolCell(flags & CO.role_createrole != 0), boolCell(flags & CO.role_createdb != 0), boolCell(flags & CO.role_login != 0), boolCell(flags & CO.role_replication != 0), boolCell(flags & CO.role_bypassrls != 0), intCell(connlimit), password, until });
             }
         }
 
@@ -17287,7 +17830,7 @@ pub fn Database(comptime config: Config) type {
                 .pg_largeobject => self.largeObjectRows(session_values, snapshot, sink),
                 .pg_proc, .pg_trigger, .pg_rewrite, .pg_rules => self.objectViewRows(snapshot, view, sink),
                 // Built-in ACL defaults come from acldefault() and have no stored row.
-                .pg_default_acl, .pg_largeobject_metadata, .pg_roles, .pg_authid, .pg_auth_members,
+                .pg_default_acl, .pg_largeobject_metadata, .pg_roles, .pg_authid, .pg_auth_members, .pg_user, .pg_shadow, .pg_group,
                 .pg_db_role_setting, .pg_policy, .pg_policies, .pg_description, .pg_shdescription,
                 .pg_foreign_data_wrapper, .pg_foreign_server, .pg_publication, .pg_publication_rel,
                 .pg_publication_namespace, .pg_statistic_ext, .pg_extension, .pg_tables,
@@ -27275,34 +27818,10 @@ pub fn Database(comptime config: Config) type {
                 const eq = std.mem.indexOfScalar(u8, entry, '=') orelse return error.InvalidChangeRecord;
                 var cell: V.Cell = .{ .text = .{} };
                 var text: CatalogTextWriter = .{ .out = &cell.text.bytes };
-                for (entry[0..eq]) |byte| text.add(&.{types.lower(byte)});
-                text.add("=");
-                const list = Sess.sameInsensitive(entry[0..eq], "search_path");
-                var cursor = R.Cursor.init(entry, eq + 1) catch return error.InvalidChangeRecord;
-                var first = true;
-                while (!cursor.atEnd()) {
-                    if (!first) text.add(", ");
-                    first = false;
-                    const negative = cursor.takeSymbol(.minus) catch return error.InvalidChangeRecord;
-                    var item: Text = .{};
-                    switch (cursor.current.kind) {
-                        .string => item.len = cursor.string(&item.bytes) catch return error.InvalidChangeRecord,
-                        .word, .quoted_word => {
-                            const ident = cursor.anyIdentifier() catch return error.InvalidChangeRecord;
-                            @memcpy(item.bytes[0..ident.len], ident.slice());
-                            item.len = ident.len;
-                        },
-                        else => {
-                            const raw = entry[cursor.start()..cursor.after()];
-                            @memcpy(item.bytes[0..raw.len], raw);
-                            item.len = raw.len;
-                            cursor.advance() catch return error.InvalidChangeRecord;
-                        },
-                    }
-                    if (negative) text.add("-");
-                    if (list) text.ident(item.slice()) else text.add(item.slice());
-                    if (!(cursor.takeSymbol(.comma) catch return error.InvalidChangeRecord)) break;
-                }
+                var lowered: [CO.setting_name_bytes]u8 = undefined;
+                if (eq > lowered.len) return error.InvalidChangeRecord;
+                for (entry[0..eq], 0..) |byte, at| lowered[at] = types.lower(byte);
+                flattenSetting(lowered[0..eq], entry[eq + 1 ..], &text) catch return error.InvalidChangeRecord;
                 if (text.shortened) return error.TextCapacity;
                 cell.text.len = text.len;
                 try writer.append(&cell);
