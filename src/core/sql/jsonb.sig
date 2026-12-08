@@ -588,7 +588,7 @@ pub fn Jsonb(comptime capacity: usize, comptime depth_limit: usize, comptime dig
         /// The canonical form of the raw document at the start of `region`,
         /// written back to the region's start (its key pool and the result
         /// follow the raw bytes meanwhile). TextCapacity: too small.
-        fn canonicalWide(region: []u8, raw_len: usize, control: ?*types.ExecutionControl) Error!usize {
+        pub fn canonicalWide(region: []u8, raw_len: usize, control: ?*types.ExecutionControl) Error!usize {
             if (raw_len > 0xffff_fff0) return error.TextCapacity;
             // A key of an object member takes at least 3 raw bytes.
             const key_start = std.mem.alignForward(usize, @intFromPtr(region.ptr) + raw_len, 4) - @intFromPtr(region.ptr);
@@ -1643,6 +1643,18 @@ pub fn Jsonb(comptime capacity: usize, comptime depth_limit: usize, comptime dig
             var raw: Buffer = .{};
             try assignLevel(bytes, 0, steps, 0, value, &raw, control);
             try canonicalize(raw.bytes[0..raw.len], out, control);
+        }
+
+        /// assignPath into caller memory (value-heap lane): the result is at
+        /// the start of `region`; returns its length (TextCapacity: the
+        /// region is too small).
+        pub fn assignPathWide(bytes: []const u8, steps: []const []const u8, value: []const u8, region: []u8, control: ?*types.ExecutionControl) Error!usize {
+            if (steps.len == 0 or steps.len > max_path) return error.StatementTooComplex;
+            const tag: Tag = @enumFromInt(bytes[0]);
+            if (tag != .object and tag != .array) return error.InvalidParameterValue;
+            var raw: Buffer = .{ .wide = region };
+            try assignLevel(bytes, 0, steps, 0, value, &raw, control);
+            return canonicalWide(region, raw.len, control);
         }
 
         /// strtoint of a path step (`badp == c || *badp != '\0'`).

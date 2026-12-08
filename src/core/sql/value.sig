@@ -1253,6 +1253,39 @@ pub fn Io(comptime config: types.Config) type {
             return V.Text.fromValueBytes(try region.copy(bytes));
         }
 
+        /// Working memory taken from the top of the statement value region
+        /// (value-heap lane): the region's end moves down by the claimed
+        /// bytes until release(), so values spilled meanwhile (which grow
+        /// from the bottom) never meet it, and values spilled below it
+        /// outlive it. Claims nest and are released in reverse order.
+        /// Without a region (or a nearly full one) the claim is empty and
+        /// the caller keeps its inline buffers.
+        pub const TopClaim = struct {
+            region: ?*types.ValueBytes = null,
+            full: usize = 0,
+
+            /// Claims a `share`-th of the region's free bytes.
+            pub fn take(self: *TopClaim, session: *const Session, share: usize) []u8 {
+                self.region = null;
+                if (comptime config.text_bytes < @sizeOf(usize)) return &.{};
+                const region = spillRegion(session) orelse return &.{};
+                const free = region.bytes.len - region.used;
+                const count = (free / share) & ~@as(usize, 15);
+                if (count <= 2 * config.text_bytes) return &.{};
+                self.region = region;
+                self.full = region.bytes.len;
+                const keep = region.bytes.len - count;
+                const claimed = region.bytes[keep..];
+                region.bytes = region.bytes[0..keep];
+                return claimed;
+            }
+
+            pub fn release(self: *const TopClaim) void {
+                const region = self.region orelse return;
+                region.bytes = region.bytes.ptr[0..self.full];
+            }
+        };
+
         /// The output of a function whose text result may outgrow a cell
         /// (value-heap lane). With a statement value region it is written
         /// straight into the region's free space; a result that fits a cell
@@ -1528,8 +1561,20 @@ pub fn Io(comptime config: types.Config) type {
                 },
                 // jsonpath_in: the canonical text of the parsed path (B11).
                 .jsonpath => blk: {
+                    const Paths = jsonpath.Engine(config);
                     var buffer: [config.text_bytes]u8 = undefined;
-                    break :blk try textCell(try jsonpath.Engine(config).canonical(input, &buffer, session.control));
+                    if (Paths.canonical(input, &buffer, session.control)) |printed| break :blk try textCell(printed) else |err| {
+                        if (err != error.TextCapacity) return err;
+                    }
+                    // A canonical text longer than a cell is printed into
+                    // the statement value region and kept there.
+                    if (comptime config.text_bytes < @sizeOf(usize)) return error.TextCapacity;
+                    const region = spillRegion(session) orelse return error.TextCapacity;
+                    const printed = Paths.canonical(input, region.available(), session.control) catch |err|
+                        return if (err == error.TextCapacity) error.WorkspaceCapacity else err;
+                    if (printed.len > outOfLineLimit(session)) return error.ProgramLimitExceeded;
+                    region.used += printed.len;
+                    break :blk .{ .text = V.Text.fromValueBytes(printed) };
                 },
                 .regtype => .{ .regtype = types.regtypeInput(input) catch |err| blk: {
                     // A user type name through the catalog hook (composite lane).
