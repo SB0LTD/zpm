@@ -181,10 +181,14 @@ pub const FastAuthCache = struct {
 /// Password logins for a session: where verifiers come from, the shared
 /// fast-authentication cache, and whether the verified username must bind a
 /// SQL login role (DB.bindAuthenticatedRole), as PostgreSQL role logins do.
+/// `catalog` also uses catalog-stored role passwords (scram.lookupCatalog:
+/// DB.roleLoginSecret) before `source`; the catalog's role generation then
+/// keys the fast-authentication cache.
 pub const Authentication = struct {
     source: scram.Source,
     cache: ?*FastAuthCache = null,
     bind_role: bool = false,
+    catalog: bool = false,
 };
 
 /// The client's scramble for `password` (fixtures and tests).
@@ -547,7 +551,7 @@ pub fn Session(comptime DB: type) type {
             const length = @min(response.user.len, self.user.len);
             @memcpy(self.user[0..length], response.user[0..length]);
             self.user_len = length;
-            auth.source.lookup(response.user, &self.lookup);
+            if (auth.catalog) scram.lookupCatalog(db, auth.source, response.user, &self.lookup) else auth.source.lookup(response.user, &self.lookup);
             const plugin = response.plugin orelse "";
             if (!equal(plugin, caching_sha2)) {
                 // AuthSwitchRequest: the client answers with a scramble.
@@ -561,6 +565,20 @@ pub fn Session(comptime DB: type) type {
                 return true;
             }
             return self.verifyScramble(db, response.auth, writer);
+        }
+
+        /// A verified login the role catalog refuses: CONNECT (1044),
+        /// NOLOGIN (3118, a locked account), CONNECTION LIMIT (1203,
+        /// max_user_connections), anything else access denied.
+        fn refused(writer: *Writer, err: anyerror, user: []const u8) Error!void {
+            var message: [192]u8 = undefined;
+            const name = user[0..@min(user.len, 64)];
+            switch (err) {
+                error.InsufficientPrivilege => try writer.failure(1044, "42000", "Access denied for user to database 'ramsql'"),
+                error.RoleCannotLogin => try writer.failure(3118, "HY000", std.fmt.bufPrint(&message, "Access denied for user '{s}'. Account is locked.", .{name}) catch "Access denied. Account is locked."),
+                error.TooManyConnectionsForRole => try writer.failure(1203, "42000", std.fmt.bufPrint(&message, "User {s} already has more than 'max_user_connections' active connections", .{name}) catch "too many connections for role"),
+                else => try denied(writer),
+            }
         }
 
         fn authMoreData(writer: *Writer, code: u8) Error!void {
@@ -618,10 +636,10 @@ pub fn Session(comptime DB: type) type {
                 } else {
                     db.bindAuthenticatedRole(self.lookup.verifier.identity()) catch |err| {
                         // The role was dropped or lost LOGIN: its entry goes too.
-                        if (auth.cache) |cache| cache.forget(self.lookup.verifier.identity());
-                        if (err == error.InsufficientPrivilege) {
-                            try writer.failure(1044, "42000", "Access denied for user to database 'ramsql'");
-                        } else try denied(writer);
+                        if (err != error.TooManyConnectionsForRole) {
+                            if (auth.cache) |cache| cache.forget(self.lookup.verifier.identity());
+                        }
+                        try refused(writer, err, self.lookup.verifier.identity());
                         return false;
                     };
                     if (comptime @hasDecl(DB, "finalizePostgresLogin")) db.finalizePostgresLogin();

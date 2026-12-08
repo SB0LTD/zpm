@@ -1910,8 +1910,17 @@ fn roleAuthenticationContracts() !void {
         const bytes = store_output[0..reply.written];
         if (index != denied.len - 1) {
             try check(reply.close and session.authentication.?.state == .failed);
-            try state(bytes, "28P01");
-            try tags(bytes, "E");
+            if (index == 0) {
+                // No such role: the password exchange fails.
+                try state(bytes, "28P01");
+                try tags(bytes, "E");
+            } else {
+                // InitializeSessionUserId after AuthenticationOk: NOLOGIN
+                // (28000), then CONNECTION LIMIT 0 (53300).
+                try tags(bytes, "RRE");
+                try check(std.mem.indexOf(u8, bytes, if (index == 1) "C28000\x00" else "C53300\x00") != null);
+                try check(std.mem.indexOf(u8, bytes, if (index == 1) "role \"wire_reader\" is not permitted to log in" else "too many connections for role \"wire_reader\"") != null);
+            }
             continue;
         }
         try check(!reply.close and session.authentication.?.state == .complete);
@@ -2027,6 +2036,13 @@ fn multiRoleAuthenticationContracts() !void {
         const reply = try storeSend(session, conn, final);
         const bytes = store_output[0..reply.written];
         try check(reply.close and session.authentication.?.state == .failed);
+        if (index == 2) {
+            // The right password for a NOLOGIN role: AuthenticationOk, then
+            // FATAL 28000 (PostgreSQL's InitializeSessionUserId).
+            try tags(bytes, "RRE");
+            try check(std.mem.indexOf(u8, bytes, "role \"WireOther\" is not permitted to log in") != null);
+            continue;
+        }
         try state(bytes, "28P01");
         try tags(bytes, "E");
         if (index == 0) {
@@ -2040,6 +2056,174 @@ fn multiRoleAuthenticationContracts() !void {
     if (invalid.configureRoleCredentials(&credentials, "short")) |_| return error.InvalidNonceAccepted else |err| try check(err == error.InvalidNonce);
     const closed = try invalid.handle(admin, "", &store_output);
     try check(closed.close and closed.written == 0);
+}
+
+/// Catalog-stored role passwords (configureCatalogPasswords): a role whose
+/// rolpassword is a SCRAM secret authenticates with it, other roles keep
+/// the configured credentials; VALID UNTIL, md5 secrets, NOLOGIN and
+/// CONNECTION LIMIT behave as PostgreSQL 18 with scram-sha-256.
+var catalog_now: ?i64 = null;
+fn catalogClock() ?i64 {
+    return catalog_now;
+}
+var catalog_sessions: usize = 0;
+fn catalogSessions(_: u32) usize {
+    return catalog_sessions;
+}
+var catalog_entropy: u8 = 0;
+fn catalogEntropy(out: []u8) bool {
+    for (out) |*byte| {
+        catalog_entropy +%= 1;
+        byte.* = catalog_entropy;
+    }
+    return true;
+}
+
+/// The SCRAM client's final message for `password` and a server-first message.
+var client_final: [256]u8 = undefined;
+fn clientFinal(password: []const u8, server_first: []const u8) ![]const u8 {
+    const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
+    const Sha256 = std.crypto.hash.sha2.Sha256;
+    const b64 = std.base64.standard;
+    var parts = std.mem.splitScalar(u8, server_first, ',');
+    const nonce = (parts.next() orelse return error.BadChallenge)[2..];
+    const salt_text = (parts.next() orelse return error.BadChallenge)[2..];
+    const rounds = try std.fmt.parseInt(u32, (parts.next() orelse return error.BadChallenge)[2..], 10);
+    var salt: [64]u8 = undefined;
+    const salt_len = try b64.Decoder.calcSizeForSlice(salt_text);
+    try b64.Decoder.decode(salt[0..salt_len], salt_text);
+    var salted: [32]u8 = undefined;
+    try std.crypto.pwhash.pbkdf2(&salted, password, salt[0..salt_len], rounds, Hmac);
+    var client_key: [32]u8 = undefined;
+    Hmac.create(&client_key, "Client Key", &salted);
+    var stored_key: [32]u8 = undefined;
+    Sha256.hash(&client_key, &stored_key, .{});
+    var without_proof: [160]u8 = undefined;
+    const final_bare = try std.fmt.bufPrint(&without_proof, "c=biws,r={s}", .{nonce});
+    var message: [512]u8 = undefined;
+    const auth_message = try std.fmt.bufPrint(&message, "{s},{s},{s}", .{ scram_first[3..], server_first, final_bare });
+    var signature: [32]u8 = undefined;
+    Hmac.create(&signature, auth_message, &stored_key);
+    var proof: [32]u8 = undefined;
+    for (&proof, client_key, signature) |*out, a, b| out.* = a ^ b;
+    var encoded: [44]u8 = undefined;
+    return std.fmt.bufPrint(&client_final, "{s},p={s}", .{ final_bare, b64.Encoder.encode(&encoded, &proof) });
+}
+
+var catalog_setting: [64]u8 = undefined;
+var catalog_setting_len: usize = 0;
+
+/// One role login with the configured credentials (and the catalog when
+/// `catalog`): "ok" after a complete login, else the refusal bytes.
+fn catalogLogin(store: *Store, credentials: *const scram.Credentials, catalog: bool, user: []const u8, password: []const u8) ![]const u8 {
+    const conn = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    conn.* = .{ .store = store, .id = 2 };
+    defer conn.disconnect();
+    const session = &struct { var static_fixture: StoreSession = undefined; }.static_fixture;
+    session.* = .{};
+    try session.configureRoleCredentials(credentials, scram_nonce);
+    if (catalog) try session.configureCatalogPasswords();
+    try authStartup(session, conn, user);
+    const final = &struct { var static_fixture: Packet = undefined; }.static_fixture;
+    final.* = Packet.init('p');
+    final.append(try clientFinal(password, try authChallenge(session, conn)));
+    const reply = try storeSend(session, conn, final);
+    if (!reply.close) {
+        try check(session.authentication.?.state == .complete);
+        try tags(try storeQuery(session, conn, "SELECT session_user"), "TDCZ");
+        try check(equal(session.result.rows[0].cells[0].text.slice(), user));
+        try tags(try storeQuery(session, conn, "SHOW search_path"), "TDCZ");
+        const value = session.result.rows[0].cells[0].text.slice();
+        @memcpy(catalog_setting[0..value.len], value);
+        catalog_setting_len = value.len;
+        return "ok";
+    }
+    try check(session.authentication.?.state == .failed);
+    return store_output[0..reply.written];
+}
+
+fn catalogPasswordContracts() !void {
+    const other_verifier = "SCRAM-SHA-256$4096:MDEyMzQ1Njc4OWFiY2RlZg==$GMpbT//rWKObQbSawPqvfUW4OmH321xfwSWfNehMw/Y=:5IIYX4OfSJA40uDIkR6wxPZaiTGxtpp9DmOzzZ+mWvU=";
+    // The configured credentials know only wire_file, with the RFC 7677
+    // password "pencil".
+    const verifiers = [_]scram.Verifier{
+        try scram.Verifier.parse("wire_file", scram_verifier),
+        try scram.Verifier.parse("wire_other", other_verifier),
+    };
+    const credentials = try scram.Credentials.init(&verifiers, @splat(0x5a));
+    const store = &struct { var static_fixture: Store = undefined; }.static_fixture;
+    store.* = .{};
+    catalog_now = 820_540_800_000_000; // 2026-01-01 in PostgreSQL microseconds
+    store.wall_clock = &catalogClock;
+    store.entropy = &catalogEntropy;
+    const admin = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    admin.* = .{ .store = store, .id = 1 };
+    defer admin.disconnect();
+    var result: Raw.Result = .{};
+    try admin.execute("CREATE ROLE wire_sql LOGIN PASSWORD 'sql-pass'", &result);
+    try admin.execute("CREATE ROLE wire_file LOGIN", &result);
+    try admin.execute("ALTER ROLE wire_sql SET search_path = 'catalog_path'", &result);
+
+    // The SQL-set password; the credentials for a role without one.
+    try check(equal(try catalogLogin(store, &credentials, true, "wire_sql", "sql-pass"), "ok"));
+    try check(equal(catalog_setting[0..catalog_setting_len], "catalog_path"));
+    var bytes = try catalogLogin(store, &credentials, true, "wire_sql", "pencil");
+    try tags(bytes, "E");
+    try state(bytes, "28P01");
+    try check(equal(try catalogLogin(store, &credentials, true, "wire_file", "pencil"), "ok"));
+    // Without configureCatalogPasswords the catalog is not consulted.
+    bytes = try catalogLogin(store, &credentials, false, "wire_sql", "sql-pass");
+    try state(bytes, "28P01");
+    // A SQL-set password replaces the configured one.
+    try admin.execute("ALTER ROLE wire_file PASSWORD 'file-now-sql'", &result);
+    try check(equal(try catalogLogin(store, &credentials, true, "wire_file", "file-now-sql"), "ok"));
+    try state(try catalogLogin(store, &credentials, true, "wire_file", "pencil"), "28P01");
+    // VALID UNTIL: the future is accepted; the past, or no clock, fails like a wrong password.
+    try admin.execute("ALTER ROLE wire_sql VALID UNTIL '2100-01-01 00:00:00+00'", &result);
+    try check(equal(try catalogLogin(store, &credentials, true, "wire_sql", "sql-pass"), "ok"));
+    try admin.execute("ALTER ROLE wire_sql VALID UNTIL '2001-01-01 00:00:00+00'", &result);
+    bytes = try catalogLogin(store, &credentials, true, "wire_sql", "sql-pass");
+    try tags(bytes, "E");
+    try state(bytes, "28P01");
+    try admin.execute("ALTER ROLE wire_sql VALID UNTIL '2100-01-01 00:00:00+00'", &result);
+    store.wall_clock = null;
+    try state(try catalogLogin(store, &credentials, true, "wire_sql", "sql-pass"), "28P01");
+    store.wall_clock = &catalogClock;
+    try admin.execute("ALTER ROLE wire_sql VALID UNTIL 'infinity'", &result);
+    try check(equal(try catalogLogin(store, &credentials, true, "wire_sql", "sql-pass"), "ok"));
+    // CONNECTION LIMIT counts the role's other sessions (role_sessions);
+    // without a counter a positive limit cannot be enforced and refuses.
+    try admin.execute("ALTER ROLE wire_sql CONNECTION LIMIT 2", &result);
+    bytes = try catalogLogin(store, &credentials, true, "wire_sql", "sql-pass");
+    try tags(bytes, "RRE");
+    try check(std.mem.indexOf(u8, bytes, "too many connections for role \"wire_sql\"") != null);
+    store.role_sessions = &catalogSessions;
+    catalog_sessions = 1;
+    try check(equal(try catalogLogin(store, &credentials, true, "wire_sql", "sql-pass"), "ok"));
+    catalog_sessions = 2;
+    bytes = try catalogLogin(store, &credentials, true, "wire_sql", "sql-pass");
+    try tags(bytes, "RRE");
+    try check(std.mem.indexOf(u8, bytes, "C53300") != null);
+    // Superusers are exempt.
+    try admin.execute("ALTER ROLE wire_sql SUPERUSER", &result);
+    try check(equal(try catalogLogin(store, &credentials, true, "wire_sql", "sql-pass"), "ok"));
+    try admin.execute("ALTER ROLE wire_sql NOSUPERUSER CONNECTION LIMIT -1", &result);
+    // NOLOGIN after the right password: AuthenticationOk, then FATAL 28000.
+    try admin.execute("ALTER ROLE wire_sql NOLOGIN", &result);
+    bytes = try catalogLogin(store, &credentials, true, "wire_sql", "sql-pass");
+    try tags(bytes, "RRE");
+    try check(std.mem.indexOf(u8, bytes, "role \"wire_sql\" is not permitted to log in") != null);
+    try admin.execute("ALTER ROLE wire_sql LOGIN", &result);
+    // An md5 rolpassword cannot answer SCRAM (the scram-sha-256 method).
+    try admin.execute("SET password_encryption = 'md5'", &result);
+    try admin.execute("ALTER ROLE wire_sql PASSWORD 'sql-pass'", &result);
+    try admin.execute("RESET password_encryption", &result);
+    try state(try catalogLogin(store, &credentials, true, "wire_sql", "sql-pass"), "28P01");
+    // Dropped: the stand-in verifier, then failure.
+    try admin.execute("DROP ROLE wire_sql", &result);
+    try state(try catalogLogin(store, &credentials, true, "wire_sql", "sql-pass"), "28P01");
+    store.role_sessions = null;
+    store.wall_clock = null;
 }
 
 // READ COMMITTED wire behavior over the real store: BackendKeyData,
@@ -2562,6 +2746,7 @@ pub fn main(init: std.process.Init) !void {
     try nativeCommandCompletions(false);
     try nativeCommandCompletions(true);
     try multiRoleAuthenticationContracts();
+    try catalogPasswordContracts();
     try storeContracts();
     try vacuumContracts();
     try returningOnce();

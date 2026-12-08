@@ -953,8 +953,164 @@ fn sha2Authentication() !void {
     try check(reply.close and !reply.start_tls and output[4] == 0xff);
 }
 
+/// One caching_sha2_password login against `store` (not reset): over TLS
+/// a cache miss sends the cleartext. Returns 0 for a login, else the MySQL
+/// error code; `fast` reports fast_auth_success.
+const CatalogOutcome = struct { code: u16 = 0, fast: bool = false };
+var catalog_entropy: u8 = 0;
+fn catalogEntropy(out: []u8) bool {
+    for (out) |*byte| {
+        catalog_entropy +%= 1;
+        byte.* = catalog_entropy;
+    }
+    return true;
+}
+var catalog_sessions: usize = 0;
+fn catalogSessions(_: u32) usize {
+    return catalog_sessions;
+}
+
+fn errorCode(bytes: []const u8) u16 {
+    return @as(u16, bytes[1]) | (@as(u16, bytes[2]) << 8);
+}
+
+fn catalogLogin(login: mysql.Authentication, user: []const u8, password: []const u8, tls: bool) !CatalogOutcome {
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    db.* = .{ .store = &store, .id = 2 };
+    defer db.disconnect();
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    session.* = .{};
+    var nonce: [20]u8 = undefined;
+    for (&nonce, 0..) |*byte, index| byte.* = @intCast(0x21 + (index * 11 + catalog_entropy) % 90);
+    try session.configureAuthentication(login, &nonce);
+    if (tls) try session.offerTls();
+    _ = try session.begin(&output);
+    var scratch: [256]u8 = undefined;
+    var sequence: u8 = 1;
+    if (tls) {
+        const ssl = try session.handle(db, packet(sslRequest(&scratch), 1), &output);
+        try check(ssl.start_tls);
+        sequence = 2;
+    }
+    var proof: [32]u8 = undefined;
+    mysql.clientScramble(password, &nonce, &proof);
+    var reply = try session.handle(db, packet(shaResponse(&scratch, user, &proof, "caching_sha2_password", tls), sequence), &output);
+    var reader: Reader = .{ .source = output[0..reply.written], .sequence = sequence + 1 };
+    var body = try reader.next();
+    var outcome: CatalogOutcome = .{};
+    if (body[0] == 1 and body[1] == 3) {
+        outcome.fast = true;
+        body = try reader.next();
+    } else if (body[0] == 1 and body[1] == 4) {
+        try check(tls and !reply.close);
+        @memcpy(scratch[0..password.len], password);
+        scratch[password.len] = 0;
+        reply = try session.handle(db, packet(scratch[0 .. password.len + 1], sequence + 2), &output);
+        reader = .{ .source = output[0..reply.written], .sequence = sequence + 3 };
+        body = try reader.next();
+    }
+    if (body[0] == 0) {
+        try check(session.authenticated and !reply.close);
+        // ALTER ROLE ... SET applies to MySQL sessions too.
+        var result: Raw.Result = .{};
+        try db.execute("SELECT current_setting('search_path')", &result);
+        const value = result.rows[0].cells[0].text.slice();
+        @memcpy(catalog_setting[0..value.len], value);
+        catalog_setting_len = value.len;
+        return outcome;
+    }
+    try check(body[0] == 0xff and reply.close and !session.authenticated);
+    outcome.code = errorCode(body);
+    return outcome;
+}
+var catalog_setting: [64]u8 = undefined;
+var catalog_setting_len: usize = 0;
+
+/// Catalog-stored role passwords: full and fast authentication, the
+/// configured credentials as fallback, and the fast-authentication cache
+/// invalidated by ALTER ROLE ... PASSWORD (the catalog's role generation).
+fn catalogAuthentication() !void {
+    var salt: [16]u8 = undefined;
+    for (&salt, 0..) |*byte, index| byte.* = @intCast(index + 5);
+    const verifiers = [_]scram.Verifier{try scram.Verifier.fromPassword("file_app", "file-pass", &salt, 4096)};
+    const credentials = try scram.Credentials.init(&verifiers, @splat(3));
+    var entries: [4]mysql.FastAuthEntry = undefined;
+    var cache = mysql.FastAuthCache.init(&entries);
+    const login: mysql.Authentication = .{ .source = scram.Source.fromCredentials(&credentials), .cache = &cache, .bind_role = true, .catalog = true };
+    store = .{};
+    store.entropy = &catalogEntropy;
+    const admin = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    admin.* = .{ .store = &store, .id = 1 };
+    defer admin.disconnect();
+    var result: Raw.Result = .{};
+    try admin.execute("CREATE ROLE sql_app LOGIN PASSWORD 'sql-pass'", &result);
+    try admin.execute("CREATE ROLE file_app LOGIN", &result);
+    try admin.execute("ALTER ROLE sql_app SET search_path = 'mysql_path'", &result);
+
+    // Full authentication (TLS), then fast authentication (plain TCP too).
+    var outcome = try catalogLogin(login, "sql_app", "sql-pass", true);
+    try check(outcome.code == 0 and !outcome.fast and cache.count() == 1);
+    try same(catalog_setting[0..catalog_setting_len], "mysql_path");
+    outcome = try catalogLogin(login, "sql_app", "sql-pass", false);
+    try check(outcome.code == 0 and outcome.fast);
+    try check((try catalogLogin(login, "sql_app", "file-pass", true)).code == 1045);
+    // A role without a catalog password uses the configured credentials.
+    outcome = try catalogLogin(login, "file_app", "file-pass", true);
+    try check(outcome.code == 0 and cache.count() == 2);
+    try check((try catalogLogin(login, "file_app", "file-pass", false)).fast);
+    // Without `catalog` the SQL-set password is unknown.
+    var plain = login;
+    plain.catalog = false;
+    try check((try catalogLogin(plain, "sql_app", "sql-pass", true)).code == 1045);
+
+    // ALTER ROLE ... PASSWORD: the old scramble misses (the entry is stale
+    // and dropped), a cache miss over plain TCP is refused, full
+    // authentication with the new password fills the cache again.
+    try admin.execute("ALTER ROLE sql_app PASSWORD 'sql-pass-2'", &result);
+    try check((try catalogLogin(login, "sql_app", "sql-pass", false)).code == 1045);
+    try check(cache.count() == 1);
+    try check((try catalogLogin(login, "sql_app", "sql-pass-2", false)).code == 1045);
+    try check((try catalogLogin(login, "sql_app", "sql-pass", true)).code == 1045);
+    outcome = try catalogLogin(login, "sql_app", "sql-pass-2", true);
+    try check(outcome.code == 0 and !outcome.fast);
+    try check((try catalogLogin(login, "sql_app", "sql-pass-2", false)).fast);
+    // Any role change (here another role created) makes entries stale too.
+    try admin.execute("CREATE ROLE other_role", &result);
+    try check((try catalogLogin(login, "sql_app", "sql-pass-2", false)).code == 1045);
+    try check((try catalogLogin(login, "sql_app", "sql-pass-2", true)).code == 0);
+
+    // VALID UNTIL in the past (or no clock): access denied, as a wrong password.
+    try admin.execute("ALTER ROLE sql_app VALID UNTIL '2001-01-01 00:00:00+00'", &result);
+    try check((try catalogLogin(login, "sql_app", "sql-pass-2", true)).code == 1045);
+    try admin.execute("ALTER ROLE sql_app VALID UNTIL 'infinity'", &result);
+    try check((try catalogLogin(login, "sql_app", "sql-pass-2", true)).code == 0);
+    // CONNECTION LIMIT: max_user_connections (1203).
+    store.role_sessions = &catalogSessions;
+    try admin.execute("ALTER ROLE sql_app CONNECTION LIMIT 1", &result);
+    catalog_sessions = 1;
+    try check((try catalogLogin(login, "sql_app", "sql-pass-2", true)).code == 1203);
+    catalog_sessions = 0;
+    try check((try catalogLogin(login, "sql_app", "sql-pass-2", true)).code == 0);
+    store.role_sessions = null;
+    try admin.execute("ALTER ROLE sql_app CONNECTION LIMIT -1", &result);
+    // NOLOGIN: a locked account (3118); its cache entry goes.
+    try admin.execute("ALTER ROLE sql_app NOLOGIN", &result);
+    try check((try catalogLogin(login, "sql_app", "sql-pass-2", true)).code == 3118);
+    try admin.execute("ALTER ROLE sql_app LOGIN", &result);
+    // md5: cleartext logins follow the SCRAM-only rule too.
+    try admin.execute("SET password_encryption = 'md5'", &result);
+    try admin.execute("ALTER ROLE sql_app PASSWORD 'sql-pass-2'", &result);
+    try admin.execute("RESET password_encryption", &result);
+    try check((try catalogLogin(login, "sql_app", "sql-pass-2", true)).code == 1045);
+    // Dropped.
+    try admin.execute("DROP ROLE sql_app", &result);
+    try check((try catalogLogin(login, "sql_app", "sql-pass-2", true)).code == 1045);
+    store = .{};
+}
+
 pub fn main(init: std.process.Init) !void {
     try sha2Authentication();
+    try catalogAuthentication();
     try handshakeAndFragmentation();
     try typedResultsAndErrors();
     try nativeIdentifierAndLimit();

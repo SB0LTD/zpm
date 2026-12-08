@@ -822,6 +822,8 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         authentication: ?scram.Server = null,
         role_authentication: bool = false,
         role_credentials: ?*const scram.Credentials = null,
+        /// Role logins also check catalog-stored passwords (rolpassword).
+        role_catalog: bool = false,
         admission: if (has_admission) AdmissionState else void = if (has_admission) .{} else {},
         /// Extended-protocol storage (U-03): the inline default until a
         /// caller configures run-time sized storage.
@@ -935,6 +937,15 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             self.authentication = try scram.Server.initUnselected(server_nonce);
             self.role_credentials = credentials;
             self.role_authentication = true;
+        }
+
+        /// After configureRoleAuthentication or configureRoleCredentials: a
+        /// role whose rolpassword holds a SCRAM-SHA-256 secret authenticates
+        /// with it (DB.roleLoginSecret); other roles keep the configured
+        /// verifiers (scram.lookupCatalog). An expired VALID UNTIL fails.
+        pub fn configureCatalogPasswords(self: *Self) scram.Error!void {
+            if (self.startup or !self.role_authentication) return error.AuthenticationState;
+            self.role_catalog = true;
         }
 
         /// An output of this size is sufficient before any SQL mutation occurs.
@@ -1700,7 +1711,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 if (self.authentication != null) {
                     @memcpy(self.startupScratch()[0..payload.len], payload);
                     self.admission.len = payload.len;
-                    try self.offerScram(startup_request.user, w);
+                    try self.offerScram(db, startup_request.user, w);
                     return false;
                 }
                 if (!try self.admitStartup(db, startup_request, w, null)) return true;
@@ -1731,7 +1742,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     @memcpy(self.copy.sql[0..payload.len], payload);
                     self.deferred_startup = payload.len;
                 }
-                try self.offerScram(user.?, w);
+                try self.offerScram(db, user.?, w);
             } else {
                 // Trusted: AuthenticationOk, then the settings (a refused
                 // one is FATAL after it, as InitPostgres reports it).
@@ -1747,9 +1758,20 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             return false;
         }
 
-        fn offerScram(self: *Self, user: []const u8, w: *Writer) !void {
+        fn offerScram(self: *Self, db: *DB, user: []const u8, w: *Writer) !void {
             const auth = &self.authentication.?;
-            if (self.role_credentials) |credentials| {
+            if (self.role_catalog) {
+                var lookup: scram.Lookup = .{};
+                defer std.crypto.secureZero(u8, std.mem.asBytes(&lookup));
+                if (self.role_credentials) |credentials| {
+                    scram.lookupCatalog(db, scram.Source.fromCredentials(credentials), user, &lookup);
+                } else {
+                    const configured = auth.verifier;
+                    scram.lookupCatalog(db, scram.Source.fromVerifier(&configured), user, &lookup);
+                }
+                self.role_credentials = null;
+                try auth.selectLookup(&lookup);
+            } else if (self.role_credentials) |credentials| {
                 try auth.selectCredentials(credentials, user);
                 self.role_credentials = null;
             } else auth.setUsername(user);
@@ -1847,9 +1869,11 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 } else if (self.role_authentication) {
                     if (comptime @hasDecl(DB, "bindAuthenticatedRole")) {
                         db.bindAuthenticatedRole(auth.verifier.identity()) catch |err| {
-                            if (err != error.InsufficientPrivilege) return err;
-                            // Authenticated, but without CONNECT on the
-                            // database: AuthenticationOk, then FATAL 42501.
+                            if (err != error.InsufficientPrivilege and err != error.RoleCannotLogin and
+                                err != error.TooManyConnectionsForRole) return err;
+                            // Authenticated, but refused by InitPostgres:
+                            // AuthenticationOk, then the FATAL (NOLOGIN 28000,
+                            // CONNECTION LIMIT 53300, no CONNECT 42501).
                             const p = try w.begin('R');
                             try w.u32be(12);
                             try w.append(final);
@@ -1857,8 +1881,10 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                             const ok = try w.begin('R');
                             try w.u32be(0);
                             w.end(ok);
-                            const name = if (comptime @hasDecl(DB, "databaseName")) db.databaseName() else "postgres";
-                            try connectDenied(w, name);
+                            if (err == error.InsufficientPrivilege) {
+                                const name = if (comptime @hasDecl(DB, "databaseName")) db.databaseName() else "postgres";
+                                try connectDenied(w, name);
+                            } else try roleRefused(w, err, auth.verifier.identity());
                             auth.state = .failed;
                             return true;
                         };
@@ -4130,6 +4156,16 @@ fn connectDenied(w: *Writer, database: []const u8) !void {
     try w.string("User does not have CONNECT privilege.");
     try w.byte(0);
     w.end(p);
+}
+
+/// InitializeSessionUserId's refusals of an authenticated role.
+fn roleRefused(w: *Writer, err: anyerror, role: []const u8) !void {
+    var message: [160]u8 = undefined;
+    const name = role[0..@min(role.len, 64)];
+    if (err == error.RoleCannotLogin) {
+        return fatal(w, "28000", std.fmt.bufPrint(&message, "role \"{s}\" is not permitted to log in", .{name}) catch "role is not permitted to log in");
+    }
+    return fatal(w, "53300", std.fmt.bufPrint(&message, "too many connections for role \"{s}\"", .{name}) catch "too many connections for role");
 }
 
 fn authenticationFailure(w: *Writer) !void {

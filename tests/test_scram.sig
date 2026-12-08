@@ -340,8 +340,74 @@ fn cleartextPasswords() !void {
     try check(!scram.verifyPassword(&empty, "anything"));
 }
 
+/// A role catalog stand-in for lookupCatalog: alice has a SQL-set SCRAM
+/// password, carol an md5 one, dave an expired one, erin none.
+const FakeCatalog = struct {
+    generation: u64 = 41,
+
+    pub fn roleLoginSecret(self: *const FakeCatalog, username: []const u8, buffer: []u8) ?scram.RoleSecret {
+        const Entry = struct { name: []const u8, secret: ?[]const u8, expired: bool = false };
+        const entries = [_]Entry{
+            .{ .name = "alice", .secret = native_verifier },
+            .{ .name = "carol", .secret = "md5a3556571e93b0d20722ba62be61e8c2d" },
+            .{ .name = "dave", .secret = native_verifier, .expired = true },
+            .{ .name = "erin", .secret = null },
+            .{ .name = "bob", .secret = null },
+        };
+        for (entries) |entry| {
+            if (!eq(entry.name, username)) continue;
+            var password: ?[]const u8 = null;
+            if (entry.secret) |secret| {
+                @memcpy(buffer[0..secret.len], secret);
+                password = buffer[0..secret.len];
+            }
+            return .{ .password = password, .expired = entry.expired, .generation = self.generation };
+        }
+        return null;
+    }
+};
+
+fn catalogLookups() !void {
+    var salt: [32]u8 = undefined;
+    for (&salt, 0..) |*byte, index| byte.* = @intCast(index * 5 + 2);
+    const verifiers = [_]scram.Verifier{
+        try scram.Verifier.fromPassword("bob", "bob-pass", &salt, 4096),
+        try scram.Verifier.fromPassword("alice", "alice-file-pass", &salt, 4096),
+    };
+    const credentials = try scram.Credentials.init(&verifiers, @splat(6));
+    const source = scram.Source.fromCredentials(&credentials);
+    var catalog: FakeCatalog = .{};
+    var lookup: scram.Lookup = .{};
+    // The catalog's SCRAM secret wins over the configured verifier.
+    scram.lookupCatalog(&catalog, source, "alice", &lookup);
+    try check(lookup.found and lookup.generation == 41 and eq(lookup.identity(), "alice"));
+    try check(scram.verifyPassword(&lookup, "pencil") and !scram.verifyPassword(&lookup, "alice-file-pass"));
+    // No catalog password: the configured verifier, with the catalog generation.
+    scram.lookupCatalog(&catalog, source, "bob", &lookup);
+    try check(lookup.found and lookup.generation == 41 and scram.verifyPassword(&lookup, "bob-pass"));
+    // md5, expired, a role the credentials lack, no such role: never verify.
+    for ([_][]const u8{ "carol", "dave", "erin", "nobody" }) |name| {
+        scram.lookupCatalog(&catalog, source, name, &lookup);
+        try check(!lookup.found and !scram.verifyPassword(&lookup, "pencil") and lookup.verifier.salt_len != 0);
+    }
+    // A changed generation is visible to caches.
+    catalog.generation = 42;
+    scram.lookupCatalog(&catalog, source, "alice", &lookup);
+    try check(lookup.generation == 42);
+    // A PostgreSQL SCRAM exchange can select the looked-up verifier.
+    var server = try scram.Server.initUnselected("rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj");
+    try server.selectLookup(&lookup);
+    try check(eq(server.verifier.identity(), "alice") and server.identity_matches);
+    // A DB without roleLoginSecret consults only the source.
+    const Plain = struct { unused: u8 = 0 };
+    var none: Plain = .{};
+    scram.lookupCatalog(&none, source, "alice", &lookup);
+    try check(lookup.found and lookup.generation == 0 and scram.verifyPassword(&lookup, "alice-file-pass"));
+}
+
 pub fn main(init: std.process.Init) !void {
     try cleartextPasswords();
+    try catalogLookups();
     try channelBinding();
     try rfcVector();
     try positiveVariants();

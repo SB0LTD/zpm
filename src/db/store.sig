@@ -858,6 +858,12 @@ pub fn Store(comptime Raw: type) type {
         /// Wall clock in PostgreSQL-epoch microseconds; null without one
         /// (now() and friends then fail with 0A000).
         wall_clock: ?*const fn () ?i64 = null,
+        /// Live sessions authenticated as `role` (PostgreSQL's
+        /// CountUserBackends), excluding the connection being bound: the
+        /// embedder owns the connection table. bindAuthenticatedRole uses it
+        /// for a role's CONNECTION LIMIT; without it a role with a positive
+        /// limit cannot log in (nothing could enforce it).
+        role_sessions: ?*const fn (role: u32) usize = null,
         /// The operating system's cryptographic random source (B11 wave 7,
         /// functions lane: gen_random_uuid, uuidv7, pgcrypto's random
         /// functions and random()'s first seed): fills every byte and
@@ -1396,20 +1402,54 @@ pub fn Store(comptime Raw: type) type {
             }
 
             /// Install the identity verified by the wire authenticator before
-            /// exposing the session. The caller holds the normal store lock.
+            /// exposing the session, with PostgreSQL's login checks
+            /// (InitializeSessionUserId, then CheckMyDatabase): no such role
+            /// fails authentication; NOLOGIN is error.RoleCannotLogin
+            /// (28000); a CONNECTION LIMIT reached by the role's other
+            /// sessions is error.TooManyConnectionsForRole (53300, superusers
+            /// exempt); no CONNECT on the database is InsufficientPrivilege.
+            /// The caller holds the normal store lock.
             pub fn bindAuthenticatedRole(self: *Connection, username: []const u8) !void {
-                if (comptime !has_engine_session or !@hasDecl(Raw, "authenticatedRole")) return error.AuthenticationFailed;
+                if (comptime !has_engine_session or !@hasDecl(Raw, "roleLogin")) return error.AuthenticationFailed;
                 if (self.id == 0 or self.in_transaction or self.tx != null or self.pending.active or
                     self.engine_session.values.role != 0)
                     return error.AuthenticationFailed;
-                const role = self.store.database.authenticatedRole(username) orelse return error.AuthenticationFailed;
+                var no_password: [0]u8 = .{};
+                const login = self.store.database.roleLogin(username, &no_password) orelse return error.AuthenticationFailed;
+                if (!login.can_login) return error.RoleCannotLogin;
+                if (login.connection_limit >= 0 and !login.superuser) {
+                    const limit: usize = @intCast(login.connection_limit);
+                    if (limit == 0) return error.TooManyConnectionsForRole;
+                    const count = self.store.role_sessions orelse return error.TooManyConnectionsForRole;
+                    if (count(login.oid) >= limit) return error.TooManyConnectionsForRole;
+                }
                 // CONNECT on the database (checked after authentication, as
                 // PostgreSQL's CheckMyDatabase).
                 if (comptime @hasDecl(Raw, "connectAllowed")) {
-                    if (!self.store.database.connectAllowed(role)) return error.InsufficientPrivilege;
+                    if (!self.store.database.connectAllowed(login.oid)) return error.InsufficientPrivilege;
                 }
-                self.engine_session.session_role = role;
+                self.engine_session.session_role = login.oid;
             }
+
+            /// A role's stored password for a wire authenticator
+            /// (scram.lookupCatalog): rolpassword copied into `buffer`,
+            /// whether VALID UNTIL has passed on the store's wall clock (a
+            /// finite VALID UNTIL and no clock counts as expired), and
+            /// the catalog's role-authentication generation. Null when no
+            /// such role exists. The caller holds the normal store lock.
+            pub fn roleLoginSecret(self: *Connection, username: []const u8, buffer: []u8) ?LoginSecret {
+                if (comptime !has_engine_session or !@hasDecl(Raw, "roleLogin")) return null;
+                const login = self.store.database.roleLogin(username, buffer) orelse return null;
+                var expired = false;
+                if (login.valid_until) |until| {
+                    // 'infinity' never expires, with or without a clock.
+                    const now = self.store.wallNow();
+                    expired = until != std.math.maxInt(i64) and (now == null or until < now.?);
+                }
+                return .{ .password = login.password, .expired = expired, .generation = self.store.database.roleAuthGeneration() };
+            }
+
+            pub const LoginSecret = struct { password: ?[]const u8, expired: bool, generation: u64 };
 
             /// The database named at startup ("postgres" by default).
             pub fn databaseName(self: *const Connection) []const u8 {

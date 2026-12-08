@@ -1061,8 +1061,105 @@ fn passwordAuthentication() !void {
     try check(trust.close);
 }
 
+var catalog_entropy: u8 = 0;
+fn catalogEntropy(out: []u8) bool {
+    for (out) |*byte| {
+        catalog_entropy +%= 1;
+        byte.* = catalog_entropy;
+    }
+    return true;
+}
+var catalog_sessions: usize = 0;
+fn catalogSessions(_: u32) usize {
+    return catalog_sessions;
+}
+var catalog_setting: [64]u8 = undefined;
+var catalog_setting_len: usize = 0;
+
+/// One encrypted LOGIN7 against `store` (not reset): 0 for a login, else
+/// the ERROR token's number.
+fn catalogLogin(auth: tds.Authentication, user: []const u8, password: []const u8) !u32 {
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    db.* = .{ .store = &store, .id = 2 };
+    defer db.disconnect();
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    session.* = .{};
+    try session.configureAuthentication(auth);
+    try session.offerEncryption();
+    const pre = try session.handle(db, packet(0x12, 1, 0, &preloginWith(1)), &output);
+    try check(pre.start_tls);
+    var buffer: [512]u8 = undefined;
+    const reply = try session.handle(db, packet(0x10, 1, 1, passwordLogin(&buffer, user, password)), &output);
+    const answer = try flatten(reply);
+    if (answer[0] == 0xad) {
+        try check(!reply.close);
+        // ALTER ROLE ... SET applies to TDS sessions too.
+        var result: Raw.Result = .{};
+        try db.execute("SELECT current_setting('search_path')", &result);
+        const value = result.rows[0].cells[0].text.slice();
+        @memcpy(catalog_setting[0..value.len], value);
+        catalog_setting_len = value.len;
+        return 0;
+    }
+    try check(answer[0] == 0xaa and reply.close);
+    return @intCast(@as(u32, answer[3]) | (@as(u32, answer[4]) << 8) | (@as(u32, answer[5]) << 16) | (@as(u32, answer[6]) << 24));
+}
+
+/// Catalog-stored role passwords for SQL logins: the SQL-set password, the
+/// configured credentials as fallback, VALID UNTIL, NOLOGIN (a disabled
+/// login, 18470), CONNECTION LIMIT and md5 secrets.
+fn catalogLogins() !void {
+    var salt: [16]u8 = undefined;
+    for (&salt, 0..) |*byte, index| byte.* = @intCast(index + 9);
+    const verifiers = [_]scram.Verifier{try scram.Verifier.fromPassword("file_app", "file-pass", &salt, 4096)};
+    const credentials = try scram.Credentials.init(&verifiers, @splat(4));
+    const auth: tds.Authentication = .{ .source = scram.Source.fromCredentials(&credentials), .bind_role = true, .catalog = true };
+    store = .{};
+    store.entropy = &catalogEntropy;
+    const admin = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    admin.* = .{ .store = &store, .id = 1 };
+    defer admin.disconnect();
+    var result: Raw.Result = .{};
+    try admin.execute("CREATE ROLE sql_app LOGIN PASSWORD 'sql-pass'", &result);
+    try admin.execute("CREATE ROLE file_app LOGIN", &result);
+    try admin.execute("ALTER ROLE sql_app SET search_path = 'tds_path'", &result);
+
+    try check(try catalogLogin(auth, "sql_app", "sql-pass") == 0);
+    try same(catalog_setting[0..catalog_setting_len], "tds_path");
+    try check(try catalogLogin(auth, "sql_app", "file-pass") == 18456);
+    try check(try catalogLogin(auth, "file_app", "file-pass") == 0);
+    var plain = auth;
+    plain.catalog = false;
+    try check(try catalogLogin(plain, "sql_app", "sql-pass") == 18456);
+    try admin.execute("ALTER ROLE sql_app PASSWORD 'sql-pass-2'", &result);
+    try check(try catalogLogin(auth, "sql_app", "sql-pass") == 18456);
+    try check(try catalogLogin(auth, "sql_app", "sql-pass-2") == 0);
+    try admin.execute("ALTER ROLE sql_app VALID UNTIL '2001-01-01 00:00:00+00'", &result);
+    try check(try catalogLogin(auth, "sql_app", "sql-pass-2") == 18456);
+    try admin.execute("ALTER ROLE sql_app VALID UNTIL 'infinity'", &result);
+    try check(try catalogLogin(auth, "sql_app", "sql-pass-2") == 0);
+    store.role_sessions = &catalogSessions;
+    try admin.execute("ALTER ROLE sql_app CONNECTION LIMIT 1", &result);
+    catalog_sessions = 1;
+    try check(try catalogLogin(auth, "sql_app", "sql-pass-2") == 18456);
+    catalog_sessions = 0;
+    try check(try catalogLogin(auth, "sql_app", "sql-pass-2") == 0);
+    store.role_sessions = null;
+    try admin.execute("ALTER ROLE sql_app CONNECTION LIMIT -1 NOLOGIN", &result);
+    try check(try catalogLogin(auth, "sql_app", "sql-pass-2") == 18470);
+    try admin.execute("ALTER ROLE sql_app LOGIN", &result);
+    try admin.execute("SET password_encryption = 'md5'", &result);
+    try admin.execute("ALTER ROLE sql_app PASSWORD 'sql-pass-2'", &result);
+    try admin.execute("RESET password_encryption", &result);
+    try check(try catalogLogin(auth, "sql_app", "sql-pass-2") == 18456);
+    try admin.execute("DROP ROLE sql_app", &result);
+    try check(try catalogLogin(auth, "sql_app", "sql-pass-2") == 18456);
+    store = .{};
+}
+
 pub fn main(init: std.process.Init) !void {
     try passwordAuthentication();
+    try catalogLogins();
     try loginAndFragmentation();
     try typedRowsAndErrors();
     try dateResults();

@@ -27,9 +27,11 @@ pub const Reply = struct { consumed: usize = 0, written: usize = 0, close: bool 
 
 /// Password logins: where verifiers come from and whether the verified
 /// username must bind a SQL login role (DB.bindAuthenticatedRole).
+/// `catalog` also uses catalog-stored role passwords (scram.lookupCatalog).
 pub const Authentication = struct {
     source: scram.Source,
     bind_role: bool = false,
+    catalog: bool = false,
 };
 pub const Encryption = enum { unavailable, offered, strict };
 const encrypt_off = 0;
@@ -441,28 +443,35 @@ pub fn Session(comptime DB: type) type {
 
         /// Check the LOGIN7 SQL login against the configured verifiers and
         /// bind its role. Unknown users and wrong passwords do the same work.
-        fn verifyLogin(self: *Self, db: *DB, auth: Authentication, user_field: []const u8, password_field: []const u8) Error!bool {
+        const LoginOutcome = enum { accepted, failed, cannot_login, too_many, no_connect };
+
+        fn verifyLogin(self: *Self, db: *DB, auth: Authentication, user_field: []const u8, password_field: []const u8) Error!LoginOutcome {
             _ = self;
             var user_buffer: [512]u8 = undefined;
-            const user = fromUtf16(user_field, &user_buffer) catch return false;
+            const user = fromUtf16(user_field, &user_buffer) catch return .failed;
             var obfuscated: [256]u8 = undefined;
             defer std.crypto.secureZero(u8, &obfuscated);
             var password_buffer: [512]u8 = undefined;
             defer std.crypto.secureZero(u8, &password_buffer);
-            if (password_field.len > obfuscated.len) return false;
+            if (password_field.len > obfuscated.len) return .failed;
             deobfuscate(password_field, &obfuscated);
-            const password = fromUtf16(obfuscated[0..password_field.len], &password_buffer) catch return false;
+            const password = fromUtf16(obfuscated[0..password_field.len], &password_buffer) catch return .failed;
             var lookup: scram.Lookup = .{};
             defer std.crypto.secureZero(u8, std.mem.asBytes(&lookup));
-            auth.source.lookup(user, &lookup);
-            if (!scram.verifyPassword(&lookup, password)) return false;
+            if (auth.catalog) scram.lookupCatalog(db, auth.source, user, &lookup) else auth.source.lookup(user, &lookup);
+            if (!scram.verifyPassword(&lookup, password)) return .failed;
             if (auth.bind_role) {
-                if (comptime !@hasDecl(DB, "bindAuthenticatedRole")) return false else {
-                    db.bindAuthenticatedRole(lookup.verifier.identity()) catch return false;
+                if (comptime !@hasDecl(DB, "bindAuthenticatedRole")) return .failed else {
+                    db.bindAuthenticatedRole(lookup.verifier.identity()) catch |err| return switch (err) {
+                        error.RoleCannotLogin => .cannot_login,
+                        error.TooManyConnectionsForRole => .too_many,
+                        error.InsufficientPrivilege => .no_connect,
+                        else => .failed,
+                    };
                     if (comptime @hasDecl(DB, "finalizePostgresLogin")) db.finalizePostgresLogin();
                 }
             }
-            return true;
+            return .accepted;
         }
 
         fn login(self: *Self, db: *DB, source: []const u8, writer: *Writer) Error!bool {
@@ -498,9 +507,25 @@ pub fn Session(comptime DB: type) type {
             }
             const database = try loginField(source, 68);
             if (self.auth) |auth| {
-                if (!try self.verifyLogin(db, auth, try loginField(source, 40), password)) {
-                    try writer.failure(18456, "Login failed for user");
-                    return true;
+                switch (try self.verifyLogin(db, auth, try loginField(source, 40), password)) {
+                    .accepted => {},
+                    .failed => {
+                        try writer.failure(18456, "Login failed for user");
+                        return true;
+                    },
+                    // SQL Server's disabled login.
+                    .cannot_login => {
+                        try writer.failure(18470, "Login failed for user. Reason: The account is disabled.");
+                        return true;
+                    },
+                    .too_many => {
+                        try writer.failure(18456, "Login failed for user. Reason: too many connections for role");
+                        return true;
+                    },
+                    .no_connect => {
+                        try writer.failure(4060, "Cannot open database \"ramsql\" requested by the login. The login failed.");
+                        return true;
+                    },
                 }
             }
             if (database.len != 0 and !unicodeEqual(database, "ramsql")) {

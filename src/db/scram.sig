@@ -221,6 +221,51 @@ pub const Source = struct {
     }
 };
 
+/// Bytes a role catalog may need for one stored password (PostgreSQL's
+/// rolpassword: a SCRAM-SHA-256 secret or an md5 hash).
+pub const role_secret_bytes = 512;
+
+/// A role's stored login password as a SQL catalog reports it
+/// (DB.roleLoginSecret, pg_authid): `password` is rolpassword (null: none
+/// set), `expired` is VALID UNTIL in the past, `generation` the catalog's
+/// role-authentication counter.
+pub const RoleSecret = struct {
+    password: ?[]const u8 = null,
+    expired: bool = false,
+    generation: u64 = 0,
+};
+
+/// Look up a login verifier as PostgreSQL does with a role catalog
+/// (`scram-sha-256` method): a role whose rolpassword is a SCRAM-SHA-256
+/// secret uses it; a role without one uses `fallback` (the configured
+/// credentials, which also hold the bootstrap superuser). An expired VALID
+/// UNTIL, or an md5 or unparsable rolpassword, fails like a wrong password
+/// (PostgreSQL's SCRAM exchange cannot use an md5 hash). `db` provides
+/// `roleLoginSecret(username, buffer) ?RoleSecret` and is used under its
+/// owner's lock; without it only `fallback` is consulted. The generation
+/// is the catalog's counter, so cached fast-authentication entries go stale
+/// on every role change.
+pub fn lookupCatalog(db: anytype, fallback: Source, username: []const u8, out: *Lookup) void {
+    fallback.lookup(username, out);
+    const DB = @TypeOf(db.*);
+    if (comptime !@hasDecl(DB, "roleLoginSecret")) return;
+    var buffer: [role_secret_bytes]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buffer);
+    const role = db.roleLoginSecret(username, &buffer) orelse return;
+    out.generation = role.generation;
+    if (role.expired) {
+        out.found = false;
+        return;
+    }
+    const secret = role.password orelse return;
+    const verifier = Verifier.parse(username, secret) catch {
+        out.found = false;
+        return;
+    };
+    out.verifier = verifier;
+    out.found = true;
+}
+
 fn padded(username: []const u8) [64]u8 {
     var result: [64]u8 = @splat(0);
     const length = @min(result.len, username.len);
@@ -330,6 +375,15 @@ pub const Server = struct {
         const match = credentials.select(username);
         self.verifier = match.verifier;
         self.identity_matches = match.found;
+    }
+
+    /// Use a looked-up verifier (lookupCatalog); an unknown user keeps the
+    /// stand-in verifier and fails at proof verification.
+    pub fn selectLookup(self: *Server, lookup: *const Lookup) Error!void {
+        if (self.state != .initial) return error.AuthenticationState;
+        if (lookup.verifier.salt_len == 0) return error.InvalidVerifier;
+        self.verifier = lookup.verifier;
+        self.identity_matches = lookup.found;
     }
 
     /// PostgreSQL authenticates the StartupMessage user, ignoring the SASL name.
