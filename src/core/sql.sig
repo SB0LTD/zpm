@@ -21905,6 +21905,17 @@ pub fn Database(comptime config: Config) type {
             if (fields.len != bound.count) return error.BadCopyFormat;
             const table = &self.tables[table_index];
             self.statementHooks(slot, snap);
+            // Fields longer than a cell holds inline (and defaults built
+            // from them) spill into the database's statement value region:
+            // copyInsert stores the row, copying them into the value heap,
+            // before another statement can use the region.
+            const saved_values = self.session.value_bytes;
+            defer self.session.value_bytes = saved_values;
+            if (self.session.max_value_bytes != 0) {
+                const work = &self.workspace.query;
+                work.values = .{ .bytes = work.valueBacking() };
+                self.session.value_bytes = &work.values;
+            }
             var provided: [config.columns]?Cell = @splat(null);
             for (fields, 0..) |field, position| {
                 const column = &table.columns[bound.mapping[position]];
@@ -21948,6 +21959,18 @@ pub fn Database(comptime config: Config) type {
         /// caller); calling again with the same row re-checks it (inserted,
         /// or 23505 once the other inserter committed).
         pub fn copyInsert(self: *Self, slot: u16, row: *const Row) Error!void {
+            self.copyInsertRow(slot, row) catch |err| {
+                // A row holding spilled values cannot wait for a key: the
+                // statement value region is reused while it is parked.
+                // It fails as a lock wait that cannot be served (55P03).
+                if (err == error.WouldBlock) for (row.cells[0..]) |*cell| {
+                    if (V.outOfLine(cell) != null) return error.LockNotAvailable;
+                };
+                return err;
+            };
+        }
+
+        fn copyInsertRow(self: *Self, slot: u16, row: *const Row) Error!void {
             if (!self.active(slot)) return error.NoActiveTransaction;
             const tx = &self.txs[slot];
             const table_index = tx.copy_table orelse return error.NoActiveTransaction;
