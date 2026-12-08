@@ -30,6 +30,7 @@ const character = @import("character.sig");
 const index_key = @import("index_key.sig");
 const scan_zones = @import("scan_zones.sig");
 const mem = @import("std").mem;
+const math = @import("std").math;
 const Error = types.Error;
 
 /// Maximum load for caller-owned row and version index slices.
@@ -155,8 +156,12 @@ pub fn Storage(comptime config: types.Config) type {
         };
 
         pub fn presenceWords(rows:usize) Error!usize {
+            return presenceWordsFor(rows, config.columns);
+        }
+
+        pub fn presenceWordsFor(rows:usize, columns:usize) Error!usize {
             const rounded=@addWithOverflow(rows,63);if(rounded[1]!=0) return error.InvalidParameterValue;
-            const words=@mulWithOverflow(rounded[0]/64,config.columns*4);if(words[1]!=0) return error.InvalidParameterValue;
+            const words=@mulWithOverflow(rounded[0]/64,columns*4);if(words[1]!=0) return error.InvalidParameterValue;
             return words[0];
         }
 
@@ -441,6 +446,8 @@ pub fn Storage(comptime config: types.Config) type {
             /// A schema-sized typed slot: no dense rows and no fixed bank;
             /// each definition takes its words from the bound RowArenas.
             typed_rows: if (integral_enabled) bool else void = if (integral_enabled) false else {},
+            /// Columns the per-column scan arrays hold (typed slots).
+            scan_columns: usize = config.columns,
             row_index: []u32,
             key_index: []u32,
             hash_load: HashLoad = .half,
@@ -463,11 +470,14 @@ pub fn Storage(comptime config: types.Config) type {
                     if (self.scan_values.len != 0 or self.scan_nonnull.len != 0 or
                         self.scan_live.len != 0 or self.scan_presence.len != 0 or self.scan_zones.len != 0) return false;
                 } else if (comptime compact_enabled) {
-                    const scan_cells = @mulWithOverflow(self.rows.len, config.columns);
+                    // A schema-sized slot carries its per-column arrays with
+                    // its rows (RowArenas), sized for the definition's columns.
+                    const columns: usize = if (comptime integral_enabled) (if (self.typed_rows) self.scan_columns else config.columns) else config.columns;
+                    const scan_cells = @mulWithOverflow(self.rows.len, columns);
                     if (scan_cells[1] != 0 or self.scan_values.len < scan_cells[0] or
                         self.scan_nonnull.len < self.rows.len or self.scan_live.len < self.rows.len) return false;
-                    if (comptime presence_enabled) if (self.scan_presence.len < (presenceWords(self.rows.len) catch return false)) return false;
-                    if (comptime zones_enabled) if (self.scan_zones.len < (zoneWords(self.rows.len) catch return false)) return false;
+                    if (comptime presence_enabled) if (self.scan_presence.len < (presenceWordsFor(self.rows.len, columns) catch return false)) return false;
+                    if (comptime zones_enabled) if (self.scan_zones.len < (scan_zones.words(self.rows.len, columns) orelse return false)) return false;
                 }
                 if (comptime integral_enabled) {
                     if (self.typed_rows) {
@@ -874,6 +884,11 @@ pub fn Storage(comptime config: types.Config) type {
             /// Schema-sized typed slot (Backing.typed_rows) and its memory source.
             typed_rows: if (integral_enabled) bool else void = if (integral_enabled) false else {},
             row_arenas: if (integral_enabled) ?*const RowArenas else void = if (integral_enabled) null else {},
+            /// Columns of the per-column scan arrays: the compiled width, or a
+            /// schema-sized slot's definition (0 while it holds no table).
+            scan_columns: usize = config.columns,
+            /// A schema-sized slot keeps a compact scan projection.
+            scan_wanted: bool = false,
             row_index: if (config.external_storage) []u32 else [row_index_capacity]u32 = if (config.external_storage) &.{} else @splat(0),
             key_index: if (config.external_storage) []u32 else [key_index_capacity]u32 = if (config.external_storage) &.{} else @splat(0),
             /// Advisory position on its own cache line, outside the row directory.
@@ -944,6 +959,8 @@ pub fn Storage(comptime config: types.Config) type {
                 .integral_row_words = if (comptime integral_enabled) table.integral_row_words else {},
                 .mixed_version_rows = if (comptime integral_enabled) table.mixed_version_rows else {},
                 .typed_rows = if (comptime integral_enabled) table.typed_rows else {},
+                .scan_columns = table.scan_columns,
+                .omit_compact_scan = !table.scan_wanted,
                 .row_index = table.row_index,
                 .key_index = table.key_index,
                 .scan_values = table.scan_values,
@@ -968,6 +985,8 @@ pub fn Storage(comptime config: types.Config) type {
                 table.mixed_version_rows = backing.mixed_version_rows;
                 table.typed_rows = backing.typed_rows;
             }
+            table.scan_columns = backing.scan_columns;
+            table.scan_wanted = !backing.omit_compact_scan;
             table.row_index = backing.row_index;
             table.key_index = backing.key_index;
             table.scan_values = backing.scan_values;
@@ -2806,12 +2825,13 @@ pub fn Storage(comptime config: types.Config) type {
                 };
                 @memcpy(destination.scan_live[0..source.scan_high], source.scan_live[0..source.scan_high]);
                 @memcpy(destination.scan_nonnull[0..source.scan_high], source.scan_nonnull[0..source.scan_high]);
-                for (0..config.columns) |column| @memcpy(destination.scan_values[column * destination.rows.len..][0..source.scan_high], source.scan_values[column * source.rows.len..][0..source.scan_high]);
+                const lanes = @min(destination.scan_columns, source.scan_columns);
+                for (0..lanes) |column| @memcpy(destination.scan_values[column * destination.rows.len..][0..source.scan_high], source.scan_values[column * source.rows.len..][0..source.scan_high]);
                 if(comptime presence_enabled) {
                     const blocks=(source.scan_high+63)/64;
-                    for(0..config.columns) |column| @memcpy(destination.scan_presence[presenceAt(destination,column,0)..][0..blocks*4],source.scan_presence[presenceAt(source,column,0)..][0..blocks*4]);
+                    for(0..lanes) |column| @memcpy(destination.scan_presence[presenceAt(destination,column,0)..][0..blocks*4],source.scan_presence[presenceAt(source,column,0)..][0..blocks*4]);
                 }
-                if (comptime zones_enabled) scan_zones.copy(destination.scan_zones, destination.rows.len, source.scan_zones, source.rows.len, config.columns, scan_zones.zoneCount(source.scan_high));
+                if (comptime zones_enabled) scan_zones.copy(destination.scan_zones, destination.rows.len, source.scan_zones, source.rows.len, lanes, scan_zones.zoneCount(source.scan_high));
             }
             @memcpy(destination.rows[0..source.row_high], source.rows[0..source.row_high]);
             @memcpy(destination.versions[0..source.version_high], source.versions[0..source.version_high]);
@@ -2859,13 +2879,13 @@ pub fn Storage(comptime config: types.Config) type {
             if (high <= table.scan_high) return;
             if(comptime presence_enabled) {
                 const first=(table.scan_high+63)/64;const end=(high+63)/64;
-                for(0..config.columns) |column| @memset(table.scan_presence[presenceAt(table,column,first)..][0..(end-first)*4],0);
+                for(0..table.scan_columns) |column| @memset(table.scan_presence[presenceAt(table,column,first)..][0..(end-first)*4],0);
             }
-            if (comptime zones_enabled) scan_zones.clear(table.scan_zones, table.rows.len, config.columns,
+            if (comptime zones_enabled) scan_zones.clear(table.scan_zones, table.rows.len, table.scan_columns,
                 scan_zones.zoneCount(table.scan_high), scan_zones.zoneCount(high));
             @memset(table.scan_live[table.scan_high..high], 0);
             @memset(table.scan_nonnull[table.scan_high..high], 0);
-            for (0..config.columns) |column| {
+            for (0..table.scan_columns) |column| {
                 const width = slotWidth(table, column);
                 @memset(columnBytes(table, column)[table.scan_high * width .. high * width], 0);
             }
@@ -3159,7 +3179,7 @@ pub fn Storage(comptime config: types.Config) type {
 
         /// Copy one slot's encoded value to another slot of the same column.
         fn moveScanSlot(table: *Table, from: usize, to: usize) void {
-            for (0..config.columns) |column| {
+            for (0..table.scan_columns) |column| {
                 if (table.scan_codec[column].dict == .active) {
                     const codes: [*]u16 = @ptrCast(@alignCast(columnBytes(table, column)));
                     codes[to] = codes[from];
@@ -3171,7 +3191,7 @@ pub fn Storage(comptime config: types.Config) type {
         }
 
         fn clearScanSlot(table: *Table, slot: usize) void {
-            for (0..config.columns) |column| scanStoreNull(table, column, slot);
+            for (0..table.scan_columns) |column| scanStoreNull(table, column, slot);
         }
 
         /// Publication: record `value` for `slot` of `column`, re-encoding the
@@ -3270,8 +3290,8 @@ pub fn Storage(comptime config: types.Config) type {
             if(comptime presence_enabled) {
                 if (table.scan_presence.len == 0) return;
                 const blocks=(table.scan_high+63)/64;
-                for(0..config.columns) |column| @memset(table.scan_presence[presenceAt(table,column,0)..][0..blocks*4],0);
-                if (comptime zones_enabled) scan_zones.clear(table.scan_zones, table.rows.len, config.columns, 0, scan_zones.zoneCount(table.scan_high));
+                for(0..table.scan_columns) |column| @memset(table.scan_presence[presenceAt(table,column,0)..][0..blocks*4],0);
+                if (comptime zones_enabled) scan_zones.clear(table.scan_zones, table.rows.len, table.scan_columns, 0, scan_zones.zoneCount(table.scan_high));
                 for(0..table.scan_high) |slot| {
                     if(table.scan_live[slot]==0) continue;
                     for(0..table.column_count) |column| {
@@ -3540,16 +3560,46 @@ pub fn Storage(comptime config: types.Config) type {
             return @max(1, (layout.bytes + 7) / 8);
         }
 
-        /// Words a schema-sized slot takes for `columns` over its versions.
+        /// Words a schema-sized slot takes for `columns`: its versions'
+        /// packed rows, then (with a compact scan) one value lane per column
+        /// and row, the presence bitmaps and the zone hulls.
         pub fn typedRowWords(table: *const Table, columns: []const V.Column) Error!usize {
-            const words = packedRowWords(columns, true) orelse return error.TableCapacity;
-            const total = @mulWithOverflow(words, table.versions.len);
-            if (total[1] != 0) return error.VersionCapacity;
-            return total[0];
+            const layout = typedLayout(table, columns) orelse return error.TableCapacity;
+            return layout.total;
+        }
+
+        const TypedLayout = struct { rows: usize, values: usize, presence: usize, zones: usize, total: usize };
+
+        fn typedLayout(table: *const Table, columns: []const V.Column) ?TypedLayout {
+            const words = packedRowWords(columns, true) orelse return null;
+            const rows = math.mul(usize, words, table.versions.len) catch return null;
+            var layout: TypedLayout = .{ .rows = rows, .values = 0, .presence = 0, .zones = 0, .total = rows };
+            if (comptime compact_enabled) if (table.scan_wanted) {
+                layout.values = math.mul(usize, table.rows.len, columns.len) catch return null;
+                if (comptime presence_enabled) layout.presence = presenceWordsFor(table.rows.len, columns.len) catch return null;
+                if (comptime zones_enabled) layout.zones = scan_zones.words(table.rows.len, columns.len) orelse return null;
+                layout.total = math.add(usize, rows, layout.values + layout.presence + layout.zones) catch return null;
+            };
+            return layout;
+        }
+
+        /// Points a schema-sized slot at the parts of its memory block.
+        fn carveTyped(table: *Table, memory: []u64, layout: TypedLayout, columns: usize) void {
+            table.integral_rows = memory[0..layout.rows];
+            table.scan_columns = columns;
+            if (comptime compact_enabled) if (table.scan_wanted) {
+                var at = layout.rows;
+                table.scan_values = @ptrCast(memory[at..][0..layout.values]);
+                at += layout.values;
+                table.scan_presence = memory[at..][0..layout.presence];
+                at += layout.presence;
+                table.scan_zones = @ptrCast(memory[at..][0..layout.zones]);
+                table.scan_high = 0;
+            };
         }
 
         fn acquireTypedRows(table: *const Table, columns: []const V.Column) Error![]u64 {
-            const total = try typedRowWords(table, columns);
+            const total = (typedLayout(table, columns) orelse return error.VersionCapacity).total;
             const arenas = table.row_arenas orelse return error.VersionCapacity;
             const memory = arenas.acquire(arenas.context, total) orelse return error.VersionCapacity;
             if (memory.len < total) {
@@ -3567,10 +3617,19 @@ pub fn Storage(comptime config: types.Config) type {
             if (!table.typed_rows) return;
             releaseTypedRows(table);
             const memory = try acquireTypedRows(table, columns);
-            table.integral_rows = memory;
+            carveTyped(table, memory, typedLayout(table, columns).?, columns.len);
             table.integral_row_words = packedRowWords(columns, true).?;
             table.mixed_version_rows = true;
             table.integral_layout = IntegralLayout.forColumns(columns, true).?;
+        }
+
+        /// The whole block a schema-sized slot holds: rows, then scan arrays.
+        fn typedBlock(table: *const Table) []u64 {
+            var words = table.integral_rows.len;
+            if (comptime compact_enabled) if (table.scan_wanted) {
+                words += table.scan_values.len + table.scan_presence.len + table.scan_zones.len;
+            };
+            return table.integral_rows.ptr[0..words];
         }
 
         /// Returns a schema-sized slot's memory once its table is gone
@@ -3578,9 +3637,14 @@ pub fn Storage(comptime config: types.Config) type {
         pub fn releaseTypedRows(table: *Table) void {
             if (comptime !integral_enabled) return;
             if (!table.typed_rows or table.integral_row_words == 0) return;
-            if (table.row_arenas) |arenas| arenas.release(arenas.context, table.integral_rows);
+            if (table.row_arenas) |arenas| arenas.release(arenas.context, typedBlock(table));
             table.integral_rows = &.{};
             table.integral_row_words = 0;
+            table.scan_values = &.{};
+            table.scan_presence = &.{};
+            table.scan_zones = &.{};
+            table.scan_high = 0;
+            table.scan_columns = 0;
             // No version of the gone table is read again (value marking
             // and slot scans stop at the high-water marks).
             table.version_high = 0;
@@ -3599,6 +3663,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// moves to memory of the new layout; the old memory is returned.
         fn relayoutTypedInPlace(table: *Table, columns: []const V.Column, sources: []const u8, fills: []const V.Cell) Error!void {
             const memory = try acquireTypedRows(table, columns);
+            const old_block = typedBlock(table);
             const layout = IntegralLayout.forColumns(columns, true).?;
             const words = packedRowWords(columns, true).?;
             for (table.versions[0..table.version_high], 0..) |*entry, version| {
@@ -3610,8 +3675,9 @@ pub fn Storage(comptime config: types.Config) type {
                 retypedAsNull(columns, &cells);
                 writeIntegralWith(&layout, columns, mem.sliceAsBytes(memory[version * words ..][0..words]), cells[0..columns.len]);
             }
-            if (table.row_arenas) |arenas| arenas.release(arenas.context, table.integral_rows);
-            table.integral_rows = memory;
+            if (table.row_arenas) |arenas| arenas.release(arenas.context, old_block);
+            // The scan projection is rebuilt from the new rows (rebuildCommitted).
+            carveTyped(table, memory, typedLayout(table, columns).?, columns.len);
             table.integral_row_words = words;
             table.integral_layout = layout;
         }

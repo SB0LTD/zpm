@@ -379,6 +379,7 @@ pub fn Database(comptime config: Config) type {
         pub const index_node_words = S.node_words;
         pub const integralRowWords = S.integralRowWords;
         pub const packedRowWords = S.packedRowWords;
+        pub const typedRowWords = S.typedRowWords;
         pub const ReplayScratch = C.Scratch;
         /// Config.external_write_sets: the replay overlay is caller-bound,
         /// sized for the largest record (capacity lane, B12 wave 7).
@@ -3499,12 +3500,14 @@ pub fn Database(comptime config: Config) type {
                 offsets[2] = try appendLayout(&cursor, u32, ri);
                 offsets[3] = try appendLayout(&cursor, u32, ki);
                 const scan_rows = if (S.compact_enabled and !budget.omit_compact_scan) rows else 0;
-                const scan_cells = @mulWithOverflow(scan_rows, config.columns);
+                // Schema-sized slots take their per-column arrays at CREATE.
+                const lane_rows = if (budget.typed_rows) 0 else scan_rows;
+                const scan_cells = @mulWithOverflow(lane_rows, config.columns);
                 if (scan_cells[1] != 0) return error.InvalidParameterValue;
                 offsets[4] = try appendLayout(&cursor, i64, scan_cells[0]);
                 offsets[5] = try appendLayout(&cursor, u64, scan_rows);
                 offsets[6] = try appendLayout(&cursor, u8, scan_rows);
-                offsets[7] = if (S.presence_enabled) try appendLayout(&cursor, u64, try S.presenceWords(scan_rows)) else cursor;
+                offsets[7] = if (S.presence_enabled) try appendLayout(&cursor, u64, try S.presenceWords(lane_rows)) else cursor;
                 const hashes = budget.secondary_hashes orelse S.bound_indexes;
                 if (hashes > S.bound_indexes) return error.InvalidParameterValue;
                 // A run holds a hash index's key-index-sized slots or an
@@ -3512,7 +3515,7 @@ pub fn Database(comptime config: Config) type {
                 const index_slots = @mulWithOverflow(try S.indexRunWords(ki, versions), hashes);
                 if (index_slots[1] != 0) return error.InvalidParameterValue;
                 offsets[8] = if (hashes != 0) try appendLayout(&cursor, u32, index_slots[0]) else cursor;
-                offsets[9] = if (S.zones_enabled) try appendLayout(&cursor, i64, try S.zoneWords(scan_rows)) else cursor;
+                offsets[9] = if (S.zones_enabled) try appendLayout(&cursor, i64, try S.zoneWords(lane_rows)) else cursor;
                 if (!S.integral_enabled and budget.integral_row_words != 0) return error.InvalidParameterValue;
                 if (budget.typed_rows and (!S.integral_enabled or budget.integral_row_words != 0)) return error.InvalidParameterValue;
                 if (budget.mixed_version_rows and (!S.integral_enabled or budget.integral_row_words == 0)) return error.InvalidParameterValue;
@@ -3758,6 +3761,7 @@ pub fn Database(comptime config: Config) type {
             for (&backings, layout.offsets, layout.row_index, layout.key_index, budgets) |*backing, offsets, ri, ki, budget| {
                 const hashes = budget.secondary_hashes orelse S.bound_indexes;
                 const scan_rows = if (S.compact_enabled and !budget.omit_compact_scan) budget.rows else 0;
+                const lane_rows = if (budget.typed_rows) 0 else scan_rows;
                 backing.* = .{
                     .rows = try storageView(S.RowSlot, bytes, offsets[0], budget.rows),
                     .versions = try storageView(S.Version, bytes, offsets[1], budget.versions),
@@ -3769,11 +3773,12 @@ pub fn Database(comptime config: Config) type {
                     .row_index = try storageView(u32, bytes, offsets[2], ri),
                     .key_index = try storageView(u32, bytes, offsets[3], ki),
                     .hash_load = budget.hash_load,
-                    .scan_values = try storageView(i64, bytes, offsets[4], scan_rows * config.columns),
+                    .scan_values = try storageView(i64, bytes, offsets[4], lane_rows * config.columns),
+                    .scan_columns = if (budget.typed_rows) 0 else config.columns,
                     .scan_nonnull = try storageView(u64, bytes, offsets[5], scan_rows),
                     .scan_live = try storageView(u8, bytes, offsets[6], scan_rows),
-                    .scan_presence = if (S.presence_enabled) try storageView(u64, bytes, offsets[7], try S.presenceWords(scan_rows)) else &.{},
-                    .scan_zones = if (S.zones_enabled) try storageView(i64, bytes, offsets[9], try S.zoneWords(scan_rows)) else &.{},
+                    .scan_presence = if (S.presence_enabled) try storageView(u64, bytes, offsets[7], try S.presenceWords(lane_rows)) else &.{},
+                    .scan_zones = if (S.zones_enabled) try storageView(i64, bytes, offsets[9], try S.zoneWords(lane_rows)) else &.{},
                     .omit_compact_scan = budget.omit_compact_scan,
                     .index_slots = if (hashes != 0) try storageView(u32, bytes, offsets[8], (try S.indexRunWords(ki, budget.versions)) * hashes) else &.{},
                     .scan_index_limit = if (hashes < S.bound_indexes) S.bound_indexes else 0,
@@ -31915,7 +31920,7 @@ pub fn Database(comptime config: Config) type {
                 return;
             }
             var top: P.Parsed = undefined;
-            try P.parseTopInto(source, &self.workspace.nodes, .{ .dialect = self.dialect }, &top);
+            try P.parseTopInto(source, &self.workspace.nodes, .{ .dialect = self.dialect, .literal_limit = self.literalLimit() }, &top);
             const parsed = &top.command;
             var snap: Snapshot = .{ .csn = self.csn };
             if (slot) |owner| if (self.active(owner)) {

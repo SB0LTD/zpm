@@ -396,7 +396,9 @@ fn typedSlots() !void {
     invalid[1].integral_row_words = 4;
     if (DB.backingBytesFor(invalid, refs)) |_| return error.TypedFixedBankAccepted else |err| try check(err == error.InvalidParameterValue);
     // Typed slots lay out no dense rows.
-    try check(try DB.backingBytesFor(budgets, refs) + (16 + 16 + 8) * @sizeOf(DB.StorageVersionRow) == try DB.backingBytesFor(dense, refs));
+    // Typed slots lay out no dense rows and no per-column scan arrays.
+    const lanes = (8 + 8 + 4) * 8 * @sizeOf(i64);
+    try check(try DB.backingBytesFor(budgets, refs) + (16 + 16 + 8) * @sizeOf(DB.StorageVersionRow) + lanes <= try DB.backingBytesFor(dense, refs));
     for (&Fixtures.stores, &Fixtures.backing, &Fixtures.heaps, &Fixtures.scratch, &Fixtures.pools, &Fixtures.arenas) |*store, *backing, *heap, *scratch, *pool, *arenas| {
         const size = try DB.backingBytesFor(budgets, refs);
         try store.bindMemoryFor(backing[0..size], budgets, refs);
@@ -411,10 +413,17 @@ fn typedSlots() !void {
     result.bindValueMemory(&Fixtures.values);
 
     try changeOn(primary, replica, "CREATE TABLE orders (id INT PRIMARY KEY, total NUMERIC, note TEXT, placed DATE)");
+    // Describe accepts the literals execution accepts (a bound parameter
+    // longer than text_bytes is one: the wire layer renders it in place).
+    try primary.describe("INSERT INTO orders (id, note) VALUES (9, '" ++ ("x" ** 100) ++ "')", &result);
     const orders = primary.tables[0].columns[0..4];
     const words = DB.packedRowWords(orders, true).?;
     try check(primary.tables[0].version_rows.len == 0 and primary.tables[0].integral_row_words == words);
-    try check(pool.charged == words * 16 and Fixtures.pools[1].charged == words * 16);
+    // The compact scan holds one lane per column of the definition.
+    try check(primary.tables[0].scan_columns == 4 and primary.tables[0].scan_values.len == primary.tables[0].rows.len * 4);
+    const charge = try DB.typedRowWords(&primary.tables[0], orders);
+    try check(charge > words * 16 and charge < words * 16 + 8 * 4 * 2);
+    try check(pool.charged == charge and Fixtures.pools[1].charged == charge);
     try changeOn(primary, replica, "INSERT INTO orders VALUES (1, 10.50, 'first', DATE '2026-01-02'), (2, NULL, '" ++ ("n" ** 90) ++ "', NULL)");
     try changeOn(primary, replica, "UPDATE orders SET total = total + 1 WHERE id = 1");
 
@@ -428,6 +437,8 @@ fn typedSlots() !void {
     try snapshot.copyFromInto(primary);
     snapshot.collectValues();
     for ([_]*DB{ primary, replica, snapshot }) |store| {
+        try execute(store, "SELECT count(*), sum(id) FROM orders WHERE id > 0 AND id < 10");
+        try check(result.rows[0].cells[0].integer == 2 and result.rows[0].cells[1].integer == 3);
         try execute(store, "SELECT id::text||'|'||coalesce(total::text,'')||'|'||length(note)::text||'|'||coalesce(placed::text,'')||'|'||status||'|'||coalesce(items::text,'') FROM orders ORDER BY id");
         try check(result.row_count == 2);
         try check(std.mem.eql(u8, result.rows[0].cells[0].text.slice(), "1|11.50|5|2026-01-02 00:00:00|open|"));
@@ -447,8 +458,10 @@ fn typedSlots() !void {
     // DROP returns the memory once no snapshot holds the table.
     try changeOn(primary, replica, "DROP TABLE orders");
     try changeOn(primary, replica, "CREATE TABLE tiny (id SMALLINT)");
-    try check(Fixtures.pools[1].charged == 16 * DB.packedRowWords(replica.tables[0].columns[0..1], true).? or
-        Fixtures.pools[1].charged == 16 * DB.packedRowWords(replica.tables[1].columns[0..1], true).?);
+    const tiny = for (&replica.tables) |*table| {
+        if (table.live) break table;
+    } else return error.TinyTableMissing;
+    try check(Fixtures.pools[1].charged == try DB.typedRowWords(tiny, tiny.columns[0..1]));
     try check(pool.acquired - pool.released <= 2);
 }
 
