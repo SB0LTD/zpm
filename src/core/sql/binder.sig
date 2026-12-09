@@ -1396,9 +1396,11 @@ pub fn Binder(comptime config: types.Config) type {
         pub const Sublink = enum(u8) { none, scalar, exists, in, lateral };
 
         /// Constant output cells a statement's plans share
-        /// (Plans.constant_cells): four full select lists and four
-        /// columns for every plan.
-        pub const constant_pool = 4 * types.projectionColumns(config) + 4 * config.subqueries;
+        /// (Plans.constant_cells): four columns for every plan and one
+        /// select list of up to 256 (a wider plan that finds no room folds
+        /// no constants; it was four full select lists at
+        /// projection_columns).
+        pub const constant_pool = @min(types.projectionColumns(config), 256) + 4 * config.subqueries;
 
         /// The one reference a block makes to an enclosing block, when it
         /// is a top-level WHERE conjunct `inner column op outer column`

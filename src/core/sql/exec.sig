@@ -824,6 +824,19 @@ pub fn Exec(comptime config: types.Config) type {
                 return @intCast(at);
             }
 
+            /// `count` values of `T` in workspace cells, for the rest of
+            /// the run (a block's per-column state, which stack arrays held
+            /// at projection_columns).
+            fn workScratch(self: *Query, comptime T: type, count: usize) Error![]T {
+                comptime {
+                    if (@alignOf(T) > @alignOf(V.Cell)) @compileError("workspace scratch must align");
+                }
+                if (count == 0) return &.{};
+                const at = try self.cells((count * @sizeOf(T) + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell));
+                const items: [*]T = @ptrCast(@alignCast(&self.work.cells[at]));
+                return items[0..count];
+            }
+
             fn refs(self: *Query, count: usize) Error!u32 {
                 const work = self.work;
                 if (work.ref_high - work.ref_low < count) return work.short(.work_refs);
@@ -1217,8 +1230,9 @@ pub fn Exec(comptime config: types.Config) type {
                     const prepare = hook.prepare orelse return error.UnsupportedStatement;
                     if (!try prepare(hook.ptr, routine, &args, count, defaulted)) {
                         if (!call.boolean) {
-                            const nulls: [types.projectionColumns(config)]V.Cell = @splat(.null_value);
-                            try RoutineSink.emit(&sink, &nulls);
+                            const nulls = try self.workScratch(V.Cell, @max(p.width, 1));
+                            @memset(nulls, .null_value);
+                            try RoutineSink.emit(&sink, nulls.ptr);
                         }
                         return self.finish(p, sink.list);
                     }
@@ -4478,7 +4492,7 @@ pub fn Exec(comptime config: types.Config) type {
                     }
                 };
                 const count = p.set_call_count;
-                var chains: [types.projectionColumns(config)]Chain = undefined;
+                const chains = try self.workScratch(Chain, count);
                 var longest: u64 = 0;
                 for (p.set_calls[0..count], 0..) |call, index| {
                     chains[index] = .{};
@@ -4486,8 +4500,8 @@ pub fn Exec(comptime config: types.Config) type {
                     try setRows(ctx, call, .{ .context = &collector, .row = Collector.row });
                     longest = @max(longest, chains[index].length);
                 }
-                var cursors: [types.projectionColumns(config)]u32 = undefined;
-                var slots: [types.projectionColumns(config)]E.SetValue = undefined;
+                const cursors = try self.workScratch(u32, count);
+                const slots = try self.workScratch(E.SetValue, count);
                 // The current values live in workspace cells (wide cells stay
                 // off the stack).
                 const current = try self.cells(count);
@@ -18596,9 +18610,9 @@ pub fn Exec(comptime config: types.Config) type {
             const width = query.count;
             if (slot_rows) {
                 writeHeader(query, result);
-                var views: [types.projectionColumns(config)]S.ScanColumn = undefined;
-                var dates: [types.projectionColumns(config)]bool = undefined;
-                var bits: [types.projectionColumns(config)]S.ColumnMask = undefined;
+                var views: [config.columns]S.ScanColumn = undefined;
+                var dates: [config.columns]bool = undefined;
+                var bits: [config.columns]S.ColumnMask = undefined;
                 for (query.targets[0..width], 0..) |id, column| {
                     const projected = pool.nodes[id].column;
                     views[column] = S.scanColumn(table, projected);
