@@ -349,6 +349,11 @@ fn jsonSets() void {
     rows("SELECT jsonb_array_elements('[1,2]'), jsonb_array_elements_text('[\"x\",\"y\",\"z\"]')",&.{"1|x","2|y","|z"});
     rows("SELECT jsonb_each('{\"a\":1,\"b\":\"x\"}')",&.{"(a,1)","(b,\"\"\"x\"\"\")"});
     rows("SELECT json_each_text('{\"a\":1,\"b\":\"x\"}')",&.{"(a,1)","(b,x)"});
+    // Their OUT key / value as fields of the select-list record.
+    rows("SELECT (jsonb_each('{\"a\":1,\"b\":\"x\"}')).*",&.{"a|1","b|\"x\""});
+    check("column key",std.mem.eql(u8,r.column_names[0].slice(),"key") and std.mem.eql(u8,r.column_names[1].slice(),"value"));
+    rows("SELECT (json_each_text('{\"a\":1}')).value",&.{"1"});
+    rejects("SELECT (json_each('{\"a\":1}')).nosuch",error.ColumnNotFound,"could not identify column \"nosuch\" in record data type");
     rows("SELECT jsonb_object_keys('{\"a\":1,\"b\":2}')",&.{"a","b"});
     rejects("SELECT * FROM jsonb_array_elements('{\"a\":1}')",error.InvalidParameterValue,"cannot extract elements from an object");
     rejects("SELECT * FROM jsonb_array_elements('1')",error.InvalidParameterValue,"cannot extract elements from a scalar");

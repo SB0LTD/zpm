@@ -5,7 +5,8 @@
 //! pg_db_role_setting and their application at login (startup parameters
 //! win), pg_user / pg_shadow / pg_group, privilege inquiry functions
 //! (PUBLIC, built-in functions, row_security_active, makeaclitem,
-//! aclexplode, acldefault), the information_schema role views and REASSIGN
+//! aclexplode in FROM and select lists, acldefault, regrole / to_regrole),
+//! the information_schema role views and REASSIGN
 //! OWNED, plus the login API (roleLogin, rolePasswordMatches,
 //! roleAuthGeneration, roleSettingAt).
 //!
@@ -371,6 +372,38 @@ const inquiry_cases = [_]Case{
     .{ .sql = "SELECT makeaclitem(0, 10, 'SELECT, insert', false), makeaclitem((SELECT oid FROM pg_roles WHERE rolname = 'a1'), 10, 'UPDATE', true)", .head = "T:makeaclitem/1033/16/-1,makeaclitem/1033/16/-1;C:SELECT 1;Z:I", .rows = &.{"=ar\\/ramsql|a1=w*\\/ramsql"} },
     .{ .sql = "SELECT makeaclitem(0, 10, 'bogus', false)", .head = "E:22023:unrecognized privilege type: \"bogus\";Z:I" },
     .{ .sql = "SELECT makeaclitem(0, 10, 'SELECT WITH GRANT OPTION', false)", .head = "E:22023:unrecognized privilege type: \"SELECT WITH GRANT OPTION\";Z:I" },
+    // regrole: role names in, quoted role names out (regrolein / regroleout).
+    .{ .sql = "SELECT 'a1'::regrole, 'A1'::regrole::text, 'a1'::regrole::oid = (SELECT oid FROM pg_roles WHERE rolname = 'a1'), pg_typeof('a1'::regrole)", .head = "T:regrole/4096/4/-1,text/25/-1/-1,?column?/16/1/-1,pg_typeof/2206/4/-1;C:SELECT 1;Z:I", .rows = &.{"a1|a1|t|regrole"} },
+    .{ .sql = "SELECT 'nosuch'::regrole", .head = "E:42704:role \"nosuch\" does not exist;Z:I" },
+    .{ .sql = "SELECT 'public'::regrole", .head = "E:42704:role \"public\" does not exist;Z:I" },
+    .{ .sql = "SELECT 'a.b'::regrole", .head = "E:42602:invalid name syntax;Z:I" },
+    .{ .sql = "SELECT to_regrole('nosuch') IS NULL, to_regrole('a.b') IS NULL, to_regrole('a1')::text, pg_typeof(to_regrole('a1'))", .head = "T:?column?/16/1/-1,?column?/16/1/-1,to_regrole/25/-1/-1,pg_typeof/2206/4/-1;C:SELECT 1;Z:I", .rows = &.{"t|t|a1|regrole"} },
+    .{ .sql = "SELECT '-'::regrole, 0::regrole, 10::regrole, 999999::regrole, ' ramsql '::regrole", .head = "T:regrole/4096/4/-1,regrole/4096/4/-1,regrole/4096/4/-1,regrole/4096/4/-1,regrole/4096/4/-1;C:SELECT 1;Z:I", .rows = &.{"-|-|ramsql|999999|ramsql"} },
+    .{ .sql = "SELECT rolname, oid = 'ramsql'::regrole FROM pg_roles WHERE oid = 'a1'::regrole", .head = "T:rolname/19/64/-1,?column?/16/1/-1;C:SELECT 1;Z:I", .rows = &.{"a1|f"} },
+    .{ .sql = "SELECT typname, typarray, typlen, typcategory, typinput FROM pg_type WHERE oid IN ('regrole'::regtype, 4097) ORDER BY oid", .head = "T:typname/19/64/-1,typarray/26/4/-1,typlen/21/2/-1,typcategory/18/1/-1,typinput/25/-1/-1;C:SELECT 2;Z:I", .rows = &.{ "regrole|4097|4|N|regrolein", "_regrole|0|-1|A|array_in" } },
+    .{ .sql = "SELECT format_type(4096, NULL), format_type(4097, NULL), 'regrole'::regtype::oid", .head = "T:format_type/25/-1/-1,format_type/25/-1/-1,oid/26/4/-1;C:SELECT 1;Z:I", .rows = &.{"regrole|regrole[]|4096"} },
+    .{ .sql = "CREATE ROLE \"Mixed Case\"", .head = "C:CREATE ROLE;Z:I" },
+    .{ .sql = "SELECT '\"Mixed Case\"'::regrole, to_regrole('\"Mixed Case\"')::text, to_regrole('Mixed Case') IS NULL", .head = "T:regrole/4096/4/-1,to_regrole/25/-1/-1,?column?/16/1/-1;C:SELECT 1;Z:I", .rows = &.{"\"Mixed Case\"|\"Mixed Case\"|t"} },
+    .{ .sql = "SELECT 'Mixed Case'::regrole", .head = "E:42602:invalid name syntax;Z:I" },
+    .{ .sql = "DROP ROLE \"Mixed Case\"", .head = "C:DROP ROLE;Z:I" },
+    // aclexplode in the select list: its record, a field or every field.
+    .{ .sql = "SELECT (aclexplode(c.relacl)).grantee::regrole, (aclexplode(c.relacl)).privilege_type, (aclexplode(c.relacl)).is_grantable FROM pg_class c WHERE c.relname = 't' ORDER BY 1, 2", .head = "T:grantee/4096/4/-1,privilege_type/25/-1/-1,is_grantable/16/1/-1;C:SELECT 11;Z:I", .rows = &.{
+        "-|SELECT|f",
+        "ramsql|DELETE|f",
+        "ramsql|INSERT|f",
+        "ramsql|MAINTAIN|f",
+        "ramsql|REFERENCES|f",
+        "ramsql|SELECT|f",
+        "ramsql|TRIGGER|f",
+        "ramsql|TRUNCATE|f",
+        "ramsql|UPDATE|f",
+        "a1|SELECT|t",
+        "a1|UPDATE|t",
+    } },
+    .{ .sql = "SELECT (aclexplode(acldefault('n', 10))).*", .head = "T:grantor/26/4/-1,grantee/26/4/-1,privilege_type/25/-1/-1,is_grantable/16/1/-1;C:SELECT 2;Z:I", .rows = &.{ "10|10|USAGE|f", "10|10|CREATE|f" } },
+    .{ .sql = "SELECT aclexplode(acldefault('n', 10))", .head = "T:aclexplode/2249/-1/-1;C:SELECT 2;Z:I", .rows = &.{ "(10\\,10\\,USAGE\\,f)", "(10\\,10\\,CREATE\\,f)" } },
+    .{ .sql = "SELECT (aclexplode(NULL)).*", .head = "T:grantor/26/4/-1,grantee/26/4/-1,privilege_type/25/-1/-1,is_grantable/16/1/-1;C:SELECT 0;Z:I" },
+    .{ .sql = "SELECT (aclexplode(acldefault('n', 10))).nosuch", .head = "E:42703:could not identify column \"nosuch\" in record data type;Z:I" },
 };
 
 /// information_schema role views (as a1) and REASSIGN OWNED.

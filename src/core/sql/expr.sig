@@ -701,6 +701,8 @@ pub fn Eval(comptime config: types.Config) type {
                         };
                         if (found) |oid| return .{ .integer = oid };
                     };
+                    // Catalog-only types (regclass, regnamespace, regrole, ...).
+                    if (types.regtypeInput(first.text.slice())) |oid| return .{ .integer = oid } else |_| {}
                     if (n.func == .to_regtype) return .null_value;
                     return error.UndefinedObject;
                 },
@@ -754,6 +756,21 @@ pub fn Eval(comptime config: types.Config) type {
                     if (first.integer == 0) return textCell("-");
                     const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
                     const name = hook.procedure_name orelse return error.UnsupportedStatement;
+                    var buffer: [config.text_bytes]u8 = undefined;
+                    if (first.integer < 0 or first.integer > 0xffffffff) return digitsCell(first.integer);
+                    const length = try name(hook.ptr, @intCast(first.integer), &buffer) orelse return digitsCell(first.integer);
+                    return textCell(buffer[0..length]);
+                },
+                .to_regrole, .regrole_in => {
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    const lookup = hook.role_lookup orelse return error.UnsupportedStatement;
+                    const oid = try lookup(hook.ptr, first.text.slice(), n.func == .regrole_in) orelse return .null_value;
+                    return .{ .integer = oid };
+                },
+                .regrole_out => {
+                    if (first.integer == 0) return textCell("-");
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    const name = hook.role_name orelse return error.UnsupportedStatement;
                     var buffer: [config.text_bytes]u8 = undefined;
                     if (first.integer < 0 or first.integer > 0xffffffff) return digitsCell(first.integer);
                     const length = try name(hook.ptr, @intCast(first.integer), &buffer) orelse return digitsCell(first.integer);
@@ -2080,7 +2097,7 @@ pub fn Eval(comptime config: types.Config) type {
                 .nextval, .currval, .setval, .lastval, .identity_next => return sequenceValue(ctx, n),
                 .lo_truncate, .lo_truncate64, .lo_from_bytea, .lo_get, .lo_create, .lo_creat, .lo_unlink, .lo_import, .lo_export => unreachable,
                 .current_database, .current_schema, .current_schemas, .version, .pg_encoding_to_char, .to_regtype, .to_regclass, .to_regproc, .format_type, .pg_get_expr, .regclass_in, .regtype_in, .regclass_out, .regtype_out,
-                .to_regnamespace, .regnamespace_in, .regnamespace_out, .to_regprocedure, .regprocedure_in, .regprocedure_out,
+                .to_regnamespace, .regnamespace_in, .regnamespace_out, .to_regprocedure, .regprocedure_in, .regprocedure_out, .to_regrole, .regrole_in, .regrole_out,
                 .acldefault, .pg_get_userbyid, .pg_tablespace_location, .pg_table_is_visible, .pg_function_is_visible, .pg_type_is_visible, .pg_get_indexdef, .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef, .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef => return catalogValue(ctx, n),
                 .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody, .pg_get_functiondef => return functionCatalogValue(ctx, n),
                 .pg_partition_ancestors, .array_subquery => return error.UnsupportedStatement,
@@ -2210,7 +2227,7 @@ pub fn Eval(comptime config: types.Config) type {
                 .regexp_match, .regexp_replace, .regexp_split_to_array, .regexp_count, .regexp_instr, .regexp_substr, .substring_regex, .substring_similar => return regex_eval.RegexEval(config, @This()).call(ctx, n),
                 // A set-returning call reads the value exec is expanding.
                 // Set-returning calls are expanded by Exec.projectSets.
-                .regexp_matches, .regexp_split_to_table, .jsonb_path_query, .srf_series, .srf_unnest, .srf_subscripts, .srf_expandarray, .json_set_call => return error.UnsupportedStatement,
+                .regexp_matches, .regexp_split_to_table, .jsonb_path_query, .srf_series, .srf_unnest, .srf_subscripts, .srf_expandarray, .srf_aclexplode, .json_set_call => return error.UnsupportedStatement,
                 .json_query_function => return json_eval.JsonEval(config, @This()).queryFunction(ctx, n),
                 .json_constructor => return json_eval.JsonEval(config, @This()).constructor(ctx, n),
                 .tsvector_length, .ts_strip, .ts_setweight, .tsvector_to_array, .array_to_tsvector, .ts_delete, .ts_filter, .ts_numnode, .ts_querytree => return textSearchUtility(ctx, n),
@@ -2419,7 +2436,7 @@ pub fn Eval(comptime config: types.Config) type {
                 .range_constructor, .range_lower, .range_upper, .isempty, .lower_inc, .upper_inc, .lower_inf, .upper_inf => &range_eval.RangeEval(config, @This()).call,
                 .tsvector_length, .ts_strip, .ts_setweight, .tsvector_to_array, .array_to_tsvector, .ts_delete, .ts_filter, .ts_numnode, .ts_querytree => &textSearchUtility,
                 .current_database, .current_schema, .current_schemas, .version, .pg_encoding_to_char, .to_regtype, .to_regclass, .to_regproc, .format_type, .pg_get_expr, .regclass_in, .regtype_in, .regclass_out, .regtype_out,
-                .to_regnamespace, .regnamespace_in, .regnamespace_out, .to_regprocedure, .regprocedure_in, .regprocedure_out,
+                .to_regnamespace, .regnamespace_in, .regnamespace_out, .to_regprocedure, .regprocedure_in, .regprocedure_out, .to_regrole, .regrole_in, .regrole_out,
                 .acldefault, .pg_get_userbyid, .pg_tablespace_location, .pg_table_is_visible, .pg_function_is_visible, .pg_type_is_visible, .pg_get_indexdef, .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef, .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef => &catalogValue,
                 .current_setting, .set_config, .pg_try_advisory_lock, .pg_try_advisory_lock_shared, .pg_try_advisory_xact_lock, .pg_try_advisory_xact_lock_shared, .pg_advisory_unlock, .pg_advisory_unlock_shared, .pg_backend_pid, .pg_is_in_recovery, .pg_my_temp_schema, .pg_is_other_temp_schema, .pg_cancel_backend, .pg_terminate_backend,
                 .pg_notify, .pg_advisory_lock, .pg_advisory_lock_shared, .pg_advisory_xact_lock, .pg_advisory_xact_lock_shared, .pg_advisory_unlock_all => &sessionFunction,

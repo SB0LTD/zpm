@@ -256,6 +256,8 @@ pub const Keyword = enum {
     // B11 wave 6 (routines lane).
     refcursor,
     regprocedure,
+    // RamSQL 0.5.0 roles.
+    regrole,
 };
 
 /// Words that cannot be unquoted identifiers.

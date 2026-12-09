@@ -189,6 +189,7 @@ pub const catalog_types = [_]struct { oid: u32, name: []const u8, len: i16, cate
     .{ .oid = 2205, .name = "regclass", .len = 4, .category = 'N', .array = 2210, .input = "regclassin", .array_name = "_regclass" },
     .{ .oid = 4089, .name = "regnamespace", .len = 4, .category = 'N', .array = 4090, .input = "regnamespacein", .array_name = "_regnamespace" },
     .{ .oid = 2202, .name = "regprocedure", .len = 4, .category = 'N', .array = 2207, .input = "regprocedurein", .array_name = "_regprocedure" },
+    .{ .oid = 4096, .name = "regrole", .len = 4, .category = 'N', .array = 4097, .input = "regrolein", .array_name = "_regrole" },
 };
 
 pub fn builtinRoutineName(oid: u32) ?[]const u8 {

@@ -1176,7 +1176,7 @@ pub const NominalColumnType = struct {
     /// regclass / regtype / regnamespace: an OID value that prints as the
     /// object's name; vector: an int2vector / oidvector array (catalog
     /// lane, B11 wave 6).
-    representation: enum(u8) { scalar, flat_record, regclass, regtype, regnamespace, vector, regprocedure } = .scalar,
+    representation: enum(u8) { scalar, flat_record, regclass, regtype, regnamespace, vector, regprocedure, regrole } = .scalar,
 };
 
 /// The durable typmod constraints shared by table and composite definitions.
@@ -1553,6 +1553,7 @@ pub fn regtypeName(oid: u32) ?[]const u8 {
         record_array_oid => return "record[]",
         4089 => return "regnamespace",
         2202 => return "regprocedure",
+        4096 => return "regrole",
         // Catalog-only types (B11 wave 6, catalog lane).
         22 => return "int2vector",
         27 => return "tid",
@@ -1566,6 +1567,7 @@ pub fn regtypeName(oid: u32) ?[]const u8 {
         2210 => return "regclass[]",
         4090 => return "regnamespace[]",
         2207 => return "regprocedure[]",
+        4097 => return "regrole[]",
         else => {},
     }
     const data_type = typeFromOid(oid) orelse return null;
@@ -1590,6 +1592,7 @@ pub fn regtypeInput(input: []const u8) error{ UndefinedObject, NumericValueOutOf
     if (keyword(input, "anyarray")) return catalog_anyarray_oid;
     if (keyword(input, "regnamespace")) return 4089;
     if (keyword(input, "regprocedure")) return 2202;
+    if (keyword(input, "regrole")) return 4096;
     const data_type = typeByName(input) orelse return error.UndefinedObject;
     return typeOid(data_type);
 }
