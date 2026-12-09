@@ -225,7 +225,9 @@ fn workspace() !void {
     try refused("SELECT count(*) FROM (SELECT v, w, id, count(*) FROM big GROUP BY ROLLUP (v, w, id)) q", error.WorkspaceCapacity, &.{ "384 value cells and 896 row references", "to hold the groups of a GROUP BY or DISTINCT", work });
     phase = "work rows: a block's rows";
     try refused("SELECT count(*) FROM (SELECT id FROM big ORDER BY w, v, id OFFSET 0) q", error.WorkspaceCapacity, &.{ "384 value cells", "to hold a query block's rows", work });
-    try refused("INSERT INTO big SELECT id + 1000, v, w FROM big", error.WorkspaceCapacity, &.{ "to hold a query block's rows", work });
+    // INSERT ... SELECT reads a plain source in windows (sourceRowBatches,
+    // tests/test_sql_dml_stream.sig); a LIMIT still holds the block whole.
+    try refused("INSERT INTO big SELECT id + 1000, v, w FROM big LIMIT 100000", error.WorkspaceCapacity, &.{ "to hold a query block's rows", work });
     phase = "work rows: order";
     try refused("SELECT count(*) FROM (SELECT id FROM big ORDER BY id DESC OFFSET 0) q", error.WorkspaceCapacity, &.{ "896 row references", "to sort its rows", work });
     phase = "work rows: with query";

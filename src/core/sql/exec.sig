@@ -656,6 +656,15 @@ pub fn Exec(comptime config: types.Config) type {
             /// A block asked to be run again one class of a subquery's
             /// keys at a time (planner lane; wantOrder, classOrdered).
             reorder: ?Reorder = null,
+            /// A data-modifying statement's source read one window of its
+            /// first FROM item at a time (queryWindow).
+            window: ?*Window = null,
+            /// The positions a set-returning series yields for the window.
+            series_range: ?*SeriesRange = null,
+            /// The root block running a window: its first item's rows.
+            windowing: ?Windowing = null,
+
+            const Windowing = struct { plan: *const B.Plan, window: *Window };
 
             /// `plain`: no subquery and only repeatable functions (every
             /// operator may be replayed); `sublinks`: subqueries, only
@@ -805,6 +814,7 @@ pub fn Exec(comptime config: types.Config) type {
 
             pub fn run(self: *Query, plan_id: u16, outer: ?*const E.Context) Error!List {
                 const p = &self.plans.items[plan_id];
+                if (self.window) |window| if (window.plan == plan_id and outer == null) return self.windowBlock(p, window);
                 if (p.limit_expr != none or p.offset_expr != none) try self.resolveCounts(p, outer);
                 // Binding already validates live planning diagnostics. LIMIT 0
                 // must not start an aggregate, sort, window or set input at runtime.
@@ -813,6 +823,87 @@ pub fn Exec(comptime config: types.Config) type {
                 if (p.values != none) return self.valuesRows(p, outer);
                 if (p.function != none) return self.tableFunction(p, outer);
                 return self.core(p, outer);
+            }
+
+            /// The root block of a windowed source (queryWindow): the
+            /// written join over the first item's window, projected, with
+            /// none of the operators that read the item whole.
+            fn windowBlock(self: *Query, p: *const B.Plan, window: *Window) Error!List {
+                self.window = null;
+                if (p.function != none) {
+                    var range: SeriesRange = .{ .lo = window.lo, .hi = window.lo +| window.width };
+                    self.series_range = &range;
+                    defer self.series_range = null;
+                    const rows = try self.tableFunction(p, null);
+                    window.next = range.hi;
+                    window.exhausted = range.ended;
+                    return rows;
+                }
+                const saved = self.repeat;
+                defer self.repeat = saved;
+                self.work.limit = .none;
+                self.work.holding = .none;
+                self.repeat = switch (self.poolState()) {
+                    .plain => true,
+                    .sublinks => p.self_contained or (self.settled_root != none and p == &self.plans.items[self.settled_root]),
+                    else => false,
+                };
+                const enclosing = self.windowing;
+                self.windowing = .{ .plan = p, .window = window };
+                defer self.windowing = enclosing;
+                const tuples = try self.join(p, null);
+                return self.finish(p, try self.project(p, tuples, null));
+            }
+
+            /// The first item's rows of the running window, in scan order.
+            fn windowSource(self: *Query, source: *const B.Source, window: *Window) Error!List {
+                if (source.table) |index| if (window.order) |order| {
+                    const table = &self.tables[index];
+                    const end: usize = @intCast(@min(window.end, order.len));
+                    const lo: usize = @intCast(@min(window.lo, end));
+                    const hi: usize = @intCast(@min(window.lo +| window.width, end));
+                    var list: List = .{ .start = @intCast(self.work.ref_low) };
+                    for (order[lo..hi]) |slot| {
+                        try self.session.checkpoint();
+                        const version = S.visibleAt(table, slot, self.snap) orelse continue;
+                        try self.push(&list, version);
+                    }
+                    window.next = hi;
+                    window.exhausted = hi >= end;
+                    return list;
+                };
+                if (source.table) |index| {
+                    const table = &self.tables[index];
+                    const end: usize = @intCast(@min(window.end, table.row_high));
+                    const lo: usize = @intCast(@min(window.lo, end));
+                    const hi: usize = @intCast(@min(window.lo +| window.width, end));
+                    var list: List = .{ .start = @intCast(self.work.ref_low) };
+                    for (lo..hi) |slot| {
+                        try self.session.checkpoint();
+                        const version = S.visibleAt(table, slot, self.snap) orelse continue;
+                        try self.push(&list, version);
+                    }
+                    window.next = hi;
+                    window.exhausted = hi >= end;
+                    return list;
+                }
+                if (self.plans.items[source.plan].function == none) {
+                    // A derived item: the same window of its first item.
+                    var inner: Window = .{ .plan = source.plan, .lo = window.lo, .width = window.width, .end = window.end };
+                    self.window = &inner;
+                    defer self.window = null;
+                    const rows = try self.run(source.plan, null);
+                    window.next = inner.next;
+                    window.exhausted = inner.exhausted;
+                    return rows;
+                }
+                var range: SeriesRange = .{ .lo = window.lo, .hi = window.lo +| window.width };
+                self.series_range = &range;
+                defer self.series_range = null;
+                const rows = try self.run(source.plan, null);
+                window.next = range.hi;
+                window.exhausted = range.ended;
+                return rows;
             }
 
             /// A function in FROM (B11). generate_series follows PostgreSQL:
@@ -843,6 +934,11 @@ pub fn Exec(comptime config: types.Config) type {
                     try self.push(&out, at);
                     return self.finish(p, out);
                 }
+                // A windowed series (queryWindow) yields only the positions
+                // [lo, hi) of the whole series; `ended` says it ran out.
+                const range = self.series_range;
+                self.series_range = null;
+                if (range) |r| r.ended = true;
                 var args: [3]V.Cell = undefined;
                 var count: usize = 0;
                 var arg = self.pool.nodes[p.function].b;
@@ -876,9 +972,39 @@ pub fn Exec(comptime config: types.Config) type {
                 if (direction == 0) return error.InvalidParameterValue;
                 var current = args[0];
                 var ordinal: i64 = 0;
+                if (range) |r| if (r.lo != 0 and p.series == .integer) {
+                    // Integer series: straight to position lo.
+                    const lo: i64 = math.cast(i64, r.lo) orelse return self.finish(p, out);
+                    const offset = @mulWithOverflow(lo, step.integer);
+                    if (offset[1] != 0) return self.finish(p, out);
+                    const moved = @addWithOverflow(current.integer, offset[0]);
+                    if (moved[1] != 0) return self.finish(p, out);
+                    if (ty == .int4 and (moved[0] > 2147483647 or moved[0] < -2147483648)) return self.finish(p, out);
+                    current = .{ .integer = moved[0] };
+                    ordinal = lo;
+                };
                 while (true) {
                     const order = V.compare(&current, &args[1]);
                     if ((direction > 0 and order > 0) or (direction < 0 and order < 0)) break;
+                    if (range) |r| if (@as(u64, @intCast(ordinal)) >= r.hi) {
+                        r.ended = false;
+                        break;
+                    };
+                    const skipped = if (range) |r| @as(u64, @intCast(ordinal)) < r.lo else false;
+                    if (skipped) {
+                        try self.session.checkpoint();
+                        ordinal += 1;
+                        switch (p.series) {
+                            .integer => {
+                                const next = @addWithOverflow(current.integer, step.integer);
+                                if (next[1] != 0) break;
+                                if (ty == .int4 and (next[0] > 2147483647 or next[0] < -2147483648)) break;
+                                current = .{ .integer = next[0] };
+                            },
+                            else => current = try Io.arithmetic(.add, &current, &step, ty, self.session),
+                        }
+                        continue;
+                    }
                     const at = try self.cells(p.width);
                     self.work.cells[at] = current;
                     ordinal += 1;
@@ -1838,8 +1964,9 @@ pub fn Exec(comptime config: types.Config) type {
                     const index_probing = source.probe == none and source.index_probe != none and stage != 0 and
                         S.hasIndexTree(&self.tables[source.table.?], source.probe_index);
                     const probing = (source.probe != none and stage != 0) or index_probing;
-                    const memo = if (stage == 0 and !probing) try self.memoRows(p, outer) else null;
-                    const rows: List = if (probing) .{} else if (memo) |list| list else try self.sourceRows(source, outer, synchronizedProjection(p), stage, catalog_predicate);
+                    const windowed = if (self.windowing) |w| stage == 0 and w.plan == p else false;
+                    const memo = if (stage == 0 and !probing and !windowed) try self.memoRows(p, outer) else null;
+                    const rows: List = if (probing) .{} else if (windowed) try self.windowSource(source, self.windowing.?.window) else if (memo) |list| list else try self.sourceRows(source, outer, synchronizedProjection(p), stage, catalog_predicate);
                     const outer_join = source.join == .left or source.join == .full;
                     const tracks = source.join == .right or source.join == .full;
                     var matched: u32 = 0;
@@ -4030,7 +4157,9 @@ pub fn Exec(comptime config: types.Config) type {
                 // A lateral first item can still refer to an enclosing query.
                 // Its bound levels include this SELECT's context.
                 const source_outer = if (source.lateral) ctx else outer;
-                var current = try self.leafTuples(p, first, try self.sourceRows(source, source_outer, false, first, none));
+                const windowed = if (self.windowing) |w| first == 0 and w.plan == p else false;
+                const rows = if (windowed) try self.windowSource(source, self.windowing.?.window) else try self.sourceRows(source, source_outer, false, first, none);
+                var current = try self.leafTuples(p, first, rows);
                 var next = first + 1;
                 while (next <= last) {
                     const end: usize = if (p.sources[next].group_end != none) p.sources[next].group_end else next;
@@ -16583,6 +16712,247 @@ pub fn Exec(comptime config: types.Config) type {
             return executeQuery(tables, source, pool, plans, root, snap, session, work, false);
         }
 
+        /// One window of a data-modifying statement's source (INSERT ...
+        /// SELECT, CREATE TABLE AS; windowEnd): the root block reads only
+        /// positions [lo, lo + width) of its first FROM item, a base
+        /// table's row slots below `end` (the table's row high when the
+        /// statement started, so rows it writes are never read) or a
+        /// series' positions. Every later item, WHERE and the select list
+        /// run as they always do, so the windows' rows, one after another,
+        /// are the query's rows in scan order. `next` and `exhausted` are
+        /// set by the run.
+        pub const Window = struct {
+            plan: u16,
+            lo: u64 = 0,
+            width: u64,
+            end: u64,
+            next: u64 = 0,
+            exhausted: bool = false,
+            /// ORDER BY over one base table: the matching row slots in
+            /// output order (collectWindow, sortWindow); positions index it.
+            order: ?[]const u32 = null,
+        };
+
+        /// windowEnd: where the first item's positions end, and whether
+        /// the block sorts (its windows then need the sorted slots first).
+        pub const WindowShape = struct { end: u64, ordered: bool = false };
+
+        pub const SeriesRange = struct { lo: u64, hi: u64, ended: bool = true };
+
+        /// The plan `root` reads in windows (queryWindow): the end of its
+        /// first FROM item's positions, or null when windows would change
+        /// its rows (sorting, grouping, DISTINCT, windows, LIMIT/OFFSET,
+        /// set operations, right or full joins, data-modifying WITH, a
+        /// first item that is not a base table or a series).
+        pub fn windowEnd(tables: *const [config.tables]S.Table, plans: *const B.Plans, root: u16) ?WindowShape {
+            if (plans.dml_len != 0) return null;
+            if (blockWindowEnd(tables, plans, root, 0)) |end| return .{ .end = end };
+            // ORDER BY over one base table, its sort keys evaluated
+            // again for each comparison (sortWindow).
+            if (root == none or root >= plans.len) return null;
+            const p = &plans.items[root];
+            if (p.order_count == 0 or !windowFree(p) or p.function != none or p.source_count != 1 or p.grouped or p.rollup or
+                p.grouping_sets != none or p.window_count != 0 or p.distinct != .none or p.locking or p.carry or p.correlated or
+                p.decor.count != 0 or p.unnest_column != none) return null;
+            const first = &p.sources[0];
+            if (first.sample_method != 0 or first.key != none or first.lateral) return null;
+            const index = first.table orelse return null;
+            return .{ .end = tables[index].row_high, .ordered = true };
+        }
+
+        /// A derived first item (a subquery in FROM, a view's or a row
+        /// security policy's expansion) passes the window on to its own
+        /// first item when it, too, reads in windows.
+        fn blockWindowEnd(tables: *const [config.tables]S.Table, plans: *const B.Plans, root: u16, depth: usize) ?u64 {
+            if (root == none or root >= plans.len or depth > 4) return null;
+            const p = &plans.items[root];
+            if (!windowFree(p)) return null;
+            if (p.function != none) return if (seriesWindowed(p)) math.maxInt(u64) else null;
+            if (p.source_count == 0 or p.grouped or p.rollup or p.grouping_sets != none or p.window_count != 0 or
+                p.distinct != .none or p.order_count != 0 or p.locking or p.carry or p.correlated or p.decor.count != 0) return null;
+            for (p.sources[1..p.source_count]) |*source| switch (source.join) {
+                .first, .cross, .inner, .left => {},
+                .right, .full => return null,
+            };
+            const first = &p.sources[0];
+            if (first.sample_method != 0 or first.key != none or first.lateral or first.view != null or first.cte != B.no_cte) return null;
+            if (first.table) |index| return tables[index].row_high;
+            if (first.plan == none or first.plan >= plans.len) return null;
+            if (seriesWindowed(&plans.items[first.plan])) return math.maxInt(u64);
+            return blockWindowEnd(tables, plans, first.plan, depth + 1);
+        }
+
+        fn windowFree(p: *const B.Plan) bool {
+            return p.set_op == .none and p.values == none and p.limit_expr == none and p.offset_expr == none and
+                p.limit == 0xffffffffffffffff and p.offset == 0 and !p.with_ties;
+        }
+
+        fn seriesWindowed(p: *const B.Plan) bool {
+            if (p.function == none or !windowFree(p) or p.order_count != 0 or p.distinct != .none or p.split_record) return false;
+            return p.series == .integer or p.series == .numeric or p.series == .timestamp;
+        }
+
+        /// Rows of a window a workspace holds comfortably: a quarter of
+        /// its free cells at two rows of every column each.
+        pub fn windowWidth(work: *const Work) u64 {
+            const free_cells = work.cells.len -| (work.floor_cells + work.top_cells + work.pinned_cells);
+            const free_refs = work.refs.len -| (work.floor_refs + work.top_refs + work.pinned_refs);
+            const by_cells = free_cells / (8 * config.columns);
+            const by_refs = free_refs / (4 * (config.relations + 4));
+            return @max(1, @min(by_cells, by_refs));
+        }
+
+        /// What windows may do with the statement's calls, outside the
+        /// expressions `skip` roots (the data-modifying part: VALUES
+        /// mapping, defaults, generated columns, CHECKs, ON CONFLICT,
+        /// RETURNING, which run once per written row in any case):
+        /// `repeatable`, no function whose calls cannot be repeated (a
+        /// source read once whole and then again in windows is the same);
+        /// `once`, such functions but no subquery (each source row is
+        /// computed once, in windows from the start); `unsafe`, both (a
+        /// subquery run again for every window could see other values).
+        /// `sorted`: neither, so sort keys may be evaluated again.
+        pub const WindowCalls = enum { repeatable, once, unsafe };
+        pub const CallScan = struct { calls: WindowCalls, sorted: bool };
+
+        pub fn windowCalls(pool: *const Ast.Pool, skip: []const u16) CallScan {
+            const Visit = struct { id: u16, list: bool };
+            var excluded: @import("std").StaticBitSet(config.expr_nodes) = .empty;
+            var stack: [config.expr_nodes + 1]Visit = undefined;
+            var depth: usize = 0;
+            for (skip) |root| {
+                if (root == none or root >= pool.len) continue;
+                stack[0] = .{ .id = root, .list = false };
+                depth = 1;
+                while (depth != 0) {
+                    depth -= 1;
+                    const visit = stack[depth];
+                    if (visit.id == none or visit.id >= pool.len or excluded.isSet(visit.id)) continue;
+                    excluded.set(visit.id);
+                    const n = &pool.nodes[visit.id];
+                    // As containsSubquery walks: a, c, the items of b, and
+                    // the next item only of a list being walked.
+                    for ([_]Visit{ .{ .id = n.a, .list = false }, .{ .id = n.c, .list = false }, .{ .id = n.b, .list = true } }) |child| {
+                        if (depth < stack.len) {
+                            stack[depth] = child;
+                            depth += 1;
+                        }
+                    }
+                    if (visit.list and depth < stack.len) {
+                        stack[depth] = .{ .id = n.next, .list = true };
+                        depth += 1;
+                    }
+                }
+            }
+            var effects = false;
+            var sublinks = false;
+            for (pool.nodes[0..pool.len], 0..) |node, index| {
+                if (excluded.isSet(index)) continue;
+                switch (node.kind) {
+                    .function => effects = effects or !ast.canRepeatFunction(node.func),
+                    .scalar_subquery, .exists_subquery, .in_subquery => sublinks = true,
+                    else => {},
+                }
+            }
+            const calls: WindowCalls = if (!effects) .repeatable else if (sublinks) .unsafe else .once;
+            return .{ .calls = calls, .sorted = !effects and !sublinks };
+        }
+
+        /// The rows of one window of `root` (windowEnd), left in `work`
+        /// like queryRows; `window.next` is where the next one starts.
+        pub fn queryWindow(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, window: *Window) Error!List {
+            var settled: Settled = .{};
+            defer settled.restore(pool);
+            const literal = try settle(tables, source, pool, plans, root, snap, session, work, false, &settled);
+            work.reset();
+            const active = work.setupValues(session);
+            var runner: Query = .{ .tables = tables, .source = source, .pool = pool, .plans = plans, .snap = snap, .session = &active, .work = work, .memo_allowed = true, .settled_root = if (literal) root else none, .window = window };
+            runner.hook = .{ .ptr = &runner, .run = Query.subquery };
+            window.exhausted = false;
+            return runner.run(root, null);
+        }
+
+        /// A sorted window's first half: the slots of the rows of `root`'s
+        /// one base table its WHERE keeps, in scan order, into `list` (at
+        /// least the table's row high long). Needs repeatablePool.
+        pub fn collectWindow(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, list: []u32) Error!usize {
+            const p = &plans.items[root];
+            const table = &tables[p.sources[0].table orelse return error.InternalError];
+            work.reset();
+            const active = work.setupValues(session);
+            var runner: Query = .{ .tables = tables, .source = source, .pool = pool, .plans = plans, .snap = snap, .session = &active, .work = work };
+            runner.hook = .{ .ptr = &runner, .run = Query.subquery };
+            var ctx = runner.context(null);
+            var scratch: S.VersionRowScratch = undefined;
+            var found: usize = 0;
+            const mark = work.values.used;
+            for (0..table.row_high) |slot| {
+                try active.checkpoint();
+                const version = S.visibleAt(table, slot, snap) orelse continue;
+                ctx.tuple[0] = S.borrowVersionRow(table, version, &scratch);
+                const kept = try keep(&ctx, p.where, null);
+                work.values.used = mark;
+                if (!kept) continue;
+                if (found >= list.len) return error.InternalError;
+                list[found] = @intCast(slot);
+                found += 1;
+            }
+            return found;
+        }
+
+        /// A sorted window's second half: `items` (collectWindow's slots)
+        /// put in the block's ORDER BY order by a stable merge sort, as
+        /// the block's own sort orders rows read in scan order; each
+        /// comparison evaluates the sort keys of its two rows.
+        pub fn sortWindow(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, items: []u32, scratch: []u32) Error!void {
+            if (items.len < 2) return;
+            const p = &plans.items[root];
+            const table = &tables[p.sources[0].table orelse return error.InternalError];
+            work.reset();
+            const active = work.setupValues(session);
+            var runner: Query = .{ .tables = tables, .source = source, .pool = pool, .plans = plans, .snap = snap, .session = &active, .work = work };
+            runner.hook = .{ .ptr = &runner, .run = Query.subquery };
+            const SlotSorter = struct {
+                p: *const B.Plan,
+                table: *const S.Table,
+                snap: storage.Snapshot,
+                session: *const value_module.Session,
+                work: *Work,
+                ctx: *E.Context,
+                rows: *[2]S.VersionRowScratch,
+
+                fn key(self: *const @This(), slot: u32, column: u16, which: usize) Error!V.Cell {
+                    const version = S.visibleAt(self.table, slot, self.snap) orelse return error.InternalError;
+                    self.ctx.tuple[0] = S.borrowVersionRow(self.table, version, &self.rows[which]);
+                    self.ctx.row = null;
+                    return E.eval(self.ctx, self.p.targets[column]);
+                }
+
+                pub fn order(self: *const @This(), a: u32, b: u32) Error!i8 {
+                    try self.session.checkpoint();
+                    const mark = self.work.values.used;
+                    defer self.work.values.used = mark;
+                    for (self.p.order[0..self.p.order_count]) |sort_key| {
+                        const x = try self.key(a, sort_key.column, 0);
+                        const y = try self.key(b, sort_key.column, 1);
+                        const x_null = x == .null_value;
+                        const y_null = y == .null_value;
+                        if (x_null or y_null) {
+                            if (x_null and y_null) continue;
+                            return if (x_null == sort_key.nulls_first) -1 else 1;
+                        }
+                        const result = V.compare(&x, &y);
+                        if (result != 0) return if (sort_key.descending) -result else result;
+                    }
+                    return 0;
+                }
+            };
+            var ctx = runner.context(null);
+            var rows: [2]S.VersionRowScratch = undefined;
+            const sorter: SlotSorter = .{ .p = p, .table = table, .snap = snap, .session = &active, .work = work, .ctx = &ctx, .rows = &rows };
+            _ = try sort_module.mergeSort(items, scratch, &sorter);
+        }
+
         /// Execute ordinary plan operators and observe the completed root.
         pub fn observeQuery(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, committed_only: bool) Error!SelectObservation {
             const list = try executeQuery(tables, source, pool, plans, root, snap, session, work, committed_only);
@@ -16763,7 +17133,7 @@ pub fn Exec(comptime config: types.Config) type {
             return pool.nodes[id].kind == .column;
         }
 
-        fn repeatablePool(pool: *const Ast.Pool) bool {
+        pub fn repeatablePool(pool: *const Ast.Pool) bool {
             for (pool.nodes[0..pool.len]) |node| switch (node.kind) {
                 .function => if (!ast.canRepeatFunction(node.func)) return false,
                 .scalar_subquery, .exists_subquery, .in_subquery => return false,

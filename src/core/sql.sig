@@ -3382,6 +3382,9 @@ pub fn Database(comptime config: Config) type {
         /// top-level statement began (wave 6 planner); contracts read it to
         /// prove an index path was taken.
         dml_index_walks: usize = 0,
+        /// Windows a data-modifying statement read its source query in
+        /// (sourceRowBatches) since the top-level statement began.
+        dml_source_windows: usize = 0,
         /// A RETURN QUERY / set-returning SQL body asks the next routine
         /// statement to keep all its rows (consumed by that statement).
         row_staging: ?*RowStaging = null,
@@ -4232,6 +4235,7 @@ pub fn Database(comptime config: Config) type {
             self.cascade_count = 0;
             self.cascade_used = 0;
             self.dml_index_walks = 0;
+            self.dml_source_windows = 0;
             // GRANT / REVOKE scratch (privileges lane) carries nothing over.
             self.privilege_scratch.column_count = 0;
             // A logical copy has fresh session/execution state. In particular,
@@ -5265,7 +5269,10 @@ pub fn Database(comptime config: Config) type {
             const mode = execution_options.mode;
             const explain = execution_options.explain;
             self.workspace.query.read_stats = .{};
-            if (self.nested_depth == 0) self.dml_index_walks = 0;
+            if (self.nested_depth == 0) {
+                self.dml_index_walks = 0;
+                self.dml_source_windows = 0;
+            }
             try self.session.checkpoint();
             if (explain != null and self.dialect != .postgres) return error.UnsupportedStatement;
             switch (parsed.*) {
@@ -20427,18 +20434,100 @@ pub fn Database(comptime config: Config) type {
         /// Inserts the rows of a bound query into table `index` (CREATE
         /// TABLE AS, CREATE / REFRESH MATERIALIZED VIEW); returns the count.
         fn fillFromPlan(self: *Self, slot: u16, index: usize, source: []const u8, root: u16, snap: Snapshot) Error!usize {
+            const Fill = struct {
+                db: *Self,
+                slot: u16,
+                index: usize,
+                snap: Snapshot,
+                count: usize = 0,
+
+                fn batch(f: *@This(), list: X.List) Error!void {
+                    const db = f.db;
+                    const table = &db.tables[f.index];
+                    for (0..list.count) |position| {
+                        try db.session.checkpoint();
+                        const row = X.rowAt(&db.workspace.query, list, position);
+                        var cells: E.Row = @splat(.null_value);
+                        // Out-of-line values move into the value heap as the row is placed.
+                        for (table.columns[0..table.column_count], 0..) |*column, column_index| cells[column_index] = try D.storeValue(column, row[column_index], &db.session);
+                        try db.appendRow(f.slot, f.index, &cells, f.snap);
+                    }
+                    f.count += list.count;
+                }
+            };
+            var fill: Fill = .{ .db = self, .slot = slot, .index = index, .snap = snap };
+            try self.sourceRowBatches(source, root, snap, &.{}, &fill);
+            return fill.count;
+        }
+
+        /// The rows of a data-modifying statement's source query `root`
+        /// (INSERT ... SELECT, CREATE TABLE AS, REFRESH MATERIALIZED VIEW),
+        /// handed to `visitor.batch(list)` in order while they are in the
+        /// query workspace. A source that fits the workspace is one batch,
+        /// as it always was. One that does not, and whose rows windows of
+        /// its first FROM item give unchanged (X.windowEnd), is read again
+        /// window after window under the same snapshot: the statement's
+        /// own writes carry its command id, so no window sees a row an
+        /// earlier one wrote (and a base table's window stops at the row
+        /// high the statement started with). A statement with a function
+        /// whose calls cannot be repeated (nextval, random, a routine)
+        /// reads in windows from the start, so each source row is computed
+        /// once, in scan order; a window too large for the workspace then
+        /// keeps its 54000.
+        fn sourceRowBatches(self: *Self, source: []const u8, root: u16, snap: Snapshot, skip: []const u16, visitor: anytype) Error!void {
             const work = &self.workspace.query;
-            const list = try X.queryRows(&self.tables, source, &self.workspace.nodes, &self.workspace.plans, root, snap, &self.session, work);
-            const table = &self.tables[index];
-            for (0..list.count) |position| {
-                try self.session.checkpoint();
-                const row = X.rowAt(work, list, position);
-                var cells: E.Row = @splat(.null_value);
-                // Out-of-line values move into the value heap as the row is placed.
-                for (table.columns[0..table.column_count], 0..) |*column, column_index| cells[column_index] = try D.storeValue(column, row[column_index], &self.session);
-                try self.appendRow(slot, index, &cells, snap);
+            const pool = &self.workspace.nodes;
+            const plans = &self.workspace.plans;
+            const scan = X.windowCalls(pool, skip);
+            const calls = scan.calls;
+            const shape = (if (calls == .unsafe) null else X.windowEnd(&self.tables, plans, root)) orelse
+                return visitor.batch(try X.queryRows(&self.tables, source, pool, plans, root, snap, &self.session, work));
+            const repeatable = calls == .repeatable;
+            // A sorted source evaluates its sort keys again: only when
+            // nothing in the source can tell (no volatile call, no
+            // subquery).
+            if (shape.ordered and !scan.sorted)
+                return visitor.batch(try X.queryRows(&self.tables, source, pool, plans, root, snap, &self.session, work));
+            if (repeatable) {
+                if (X.queryRows(&self.tables, source, pool, plans, root, snap, &self.session, work)) |list| return visitor.batch(list) else |err|
+                    if (err != error.WorkspaceCapacity) return err;
             }
-            return list.count;
+            var window: X.Window = .{ .plan = root, .width = X.windowWidth(work), .end = shape.end };
+            // ORDER BY: the matching row slots, sorted, in embedder memory
+            // (bindResultOrderMemory) first. Without it the 54000 stands.
+            var memory: ?*const ResultOrderMemory = null;
+            var list: []u32 = &.{};
+            defer if (memory) |granted| granted.release(granted.context, list);
+            if (shape.ordered) {
+                const granted = self.result_order_memory orelse return error.WorkspaceCapacity;
+                const high: usize = @intCast(shape.end);
+                list = granted.acquire(granted.context, @max(high, 1)) orelse return error.WorkspaceCapacity;
+                memory = granted;
+                if (list.len < high) return error.InvalidParameterValue;
+                const found = try X.collectWindow(&self.tables, source, pool, plans, root, snap, &self.session, work, list[0..high]);
+                if (found > 1) {
+                    const scratch = granted.acquire(granted.context, found) orelse return work.short(.work_refs);
+                    defer granted.release(granted.context, scratch);
+                    if (scratch.len < found) return error.InvalidParameterValue;
+                    try X.sortWindow(&self.tables, source, pool, plans, root, snap, &self.session, work, list[0..found], scratch);
+                }
+                window.order = list[0..found];
+                window.end = found;
+            }
+            while (true) {
+                const rows = X.queryWindow(&self.tables, source, pool, plans, root, snap, &self.session, work, &window) catch |err| {
+                    // A narrower window computes the same rows again.
+                    if (err == error.WorkspaceCapacity and repeatable and window.width > 1) {
+                        window.width /= 2;
+                        continue;
+                    }
+                    return err;
+                };
+                self.dml_source_windows += 1;
+                try visitor.batch(rows);
+                if (window.exhausted) return;
+                window.lo = window.next;
+            }
         }
 
         /// REFRESH MATERIALIZED VIEW: AccessExclusive, every row marked
@@ -21164,16 +21253,47 @@ pub fn Database(comptime config: Config) type {
             var position: usize = 0;
             var queries: X.StatementQueries = .{};
             if (insert.plan != ast.none) {
-                const work = &self.workspace.query;
-                const rows = try X.queryRows(&self.tables, source, &self.workspace.nodes, &self.workspace.plans, insert.plan, snap, &self.session, work);
-                self.statementQueries(&queries, source, snap, false, &ctx);
-                for (0..rows.count) |index| {
-                    if (position >= done) {
-                        ctx.tuple[1] = X.rowAt(work, rows, index);
-                        try self.insertProgress(slot, &ctx, insert, &insert.values, derived, snap, position);
+                const Batch = struct {
+                    db: *Self,
+                    slot: u16,
+                    source: []const u8,
+                    insert: *const B.Insert,
+                    derived: D.Derived,
+                    snap: Snapshot,
+                    ctx: *E.Context,
+                    queries: *X.StatementQueries,
+                    done: usize,
+                    position: usize = 0,
+
+                    fn batch(b: *@This(), rows: X.List) Error!void {
+                        b.db.statementQueries(b.queries, b.source, b.snap, false, b.ctx);
+                        for (0..rows.count) |index| {
+                            if (b.position >= b.done) {
+                                b.ctx.tuple[1] = X.rowAt(&b.db.workspace.query, rows, index);
+                                try b.db.insertProgress(b.slot, b.ctx, b.insert, &b.insert.values, b.derived, b.snap, b.position);
+                            }
+                            b.position += 1;
+                        }
                     }
-                    position += 1;
+                };
+                var batch: Batch = .{ .db = self, .slot = slot, .source = source, .insert = insert, .derived = derived, .snap = snap, .ctx = &ctx, .queries = &queries, .done = done };
+                // The written row's own expressions run once per row
+                // whatever the source does.
+                var skip: [7 * config.columns + 2 * config.table_constraints + 1]u16 = undefined;
+                var skipped: usize = 0;
+                for ([_][]const u16{ &insert.values, &insert.defaults, &insert.generated, &insert.checks, &insert.conflict.update.values, &insert.conflict.update.defaults, &insert.conflict.update.generated,
+                    &insert.conflict.update.checks, insert.returning.targets[0..insert.returning.count] }) |roots|
+                {
+                    for (roots) |id| if (id != ast.none and skipped < skip.len) {
+                        skip[skipped] = id;
+                        skipped += 1;
+                    };
                 }
+                if (skipped < skip.len) {
+                    skip[skipped] = insert.conflict.update.where;
+                    skipped += 1;
+                }
+                try self.sourceRowBatches(source, insert.plan, snap, skip[0..skipped], &batch);
             } else if (insert.rows == ast.none) {
                 self.statementQueries(&queries, source, snap, true, &ctx);
                 if (done == 0) try self.insertProgress(slot, &ctx, insert, &insert.values, derived, snap, 0);
