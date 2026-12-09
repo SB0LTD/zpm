@@ -9214,7 +9214,12 @@ pub fn Binder(comptime config: types.Config) type {
         /// passes through the stack.
         fn alterOfInto(context: *const Context, index: usize, tag: types.CommandTag, out: *AlterTable) void {
             const entry = &context.tables[index];
-            out.* = .{ .table = index, .name = entry.name, .columns = entry.columns, .count = entry.column_count, .constraints = entry.constraints, .constraint_count = entry.constraint_count, .sources = undefined, .extras = S.extrasOf(entry), .command = tag };
+            out.* = .{ .table = index, .name = entry.name, .columns = undefined, .count = entry.column_count, .constraints = undefined, .constraint_count = entry.constraint_count, .sources = undefined, .extras = S.extrasOf(entry), .command = tag };
+            // Element-wise: definitions in schema memory are slices.
+            @memcpy(out.columns[0..entry.column_count], entry.columns[0..entry.column_count]);
+            @memset(out.columns[entry.column_count..], .{});
+            @memcpy(out.constraints[0..entry.constraint_count], entry.constraints[0..entry.constraint_count]);
+            @memset(out.constraints[entry.constraint_count..], .{});
             for (0..config.columns) |column| out.sources[column] = @intCast(column);
         }
 
