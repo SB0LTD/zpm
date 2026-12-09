@@ -1623,7 +1623,7 @@ pub fn Binder(comptime config: types.Config) type {
             /// what the pool has left from where the run will be (`free`).
             fn roomFor(have: usize, need: usize, limit: usize, free: usize) ?usize {
                 if (need > free) return null;
-                return @min(@max(need, 2 * have, 8), limit, free);
+                return @min(@max(need, 2 * have, 4), limit, free);
             }
 
             fn growColumns(self: *Plans, p: *Plan, need: usize) bool {
@@ -16349,6 +16349,17 @@ pub fn Binder(comptime config: types.Config) type {
                         return setBound(bound, .query, root);
                     };
                     const selected = bindSelect(context, q) catch |err| {
+                        // Wider than a stored row (`*` and more, up to
+                        // projection_columns): the general engine's plans
+                        // hold it, a single-table Select does not.
+                        if (err == error.ColumnCapacity and context.pool.limit == .columns and comptime types.projectionColumns(config) > config.columns) {
+                            const plans = context.plans orelse return err;
+                            context.pool.limit = .none;
+                            plans.reset();
+                            const root = try bindPlan(context, index, null, null, false);
+                            try resolveUnknown(context, root);
+                            return setBound(bound, .query, root);
+                        }
                         if (err != error.TableNotFound or context.dialect != .postgres) return err;
                         const ref = q.from orelse return err;
                         if ((try resolveRelation(context, ref.schema, ref.name)).kind != 'S') return err;
