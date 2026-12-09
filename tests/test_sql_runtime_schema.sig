@@ -14,7 +14,10 @@
 const std = @import("std");
 const sql = @import("sql");
 
-const max_tables: usize = 64;
+const max_tables: usize = 4096;
+/// Tables the schema memory is budgeted for: far below max_tables.
+const bound_tables: usize = 1400;
+const narrow_count: usize = 1200;
 const max_columns: usize = 1600;
 
 const config: sql.Config = .{
@@ -28,6 +31,9 @@ const config: sql.Config = .{
 const static_config: sql.Config = blk: {
     var c = config;
     c.external_schema = false;
+    // Inline definitions do not fit 4096 x 1600 at all (a catalog relation
+    // alone passes the 4 GiB type limit): compare at 64 tables.
+    c.tables = 64;
     break :blk c;
 };
 const Db = sql.Database(config);
@@ -37,21 +43,30 @@ const rows: usize = 8;
 const versions: usize = 32;
 const work_rows: usize = 256;
 
-var primary: Db = .{};
-var fresh: Db = .{};
-var copy: Db = .{};
-var tiny: Db = .{};
-var restored: Db = .{};
+// Zeroed globals (no 50 MB images in the executable), initialised in
+// place by initDatabases.
+var primary: Db = undefined;
+var fresh: Db = undefined;
+var copy: Db = undefined;
+var tiny: Db = undefined;
+var restored: Db = undefined;
+
+fn initDatabases() void {
+    for ([_]*Db{ &primary, &fresh, &copy, &tiny, &restored }) |db| {
+        @memset(std.mem.asBytes(db), 0);
+        db.initFresh();
+    }
+}
 var replay: Db.ReplayScratch = .{};
 var replay_columns: [budget.columns]Db.Column = undefined;
 var result: Db.Result = .{};
 var probe: Db.Result = .{};
 var scratch: Db.ReplayScratch = .{};
 
-const budget: Db.SchemaBudget = .{ .tables = max_tables, .columns = 12_000 };
+const budget: Db.SchemaBudget = .{ .tables = bound_tables, .columns = 12_000, .view_bytes = 256 };
 var schema_memory: [4][Db.schemaBytes(budget) catch unreachable]u8 align(64) = undefined;
 var tiny_schema: [Db.schemaBytes(.{ .tables = 4, .columns = 64 }) catch unreachable]u8 align(64) = undefined;
-var storage: [5][1 << 20]u8 align(64) = undefined;
+var storage: [5][16 << 20]u8 align(64) = undefined;
 var workspace: [5][2 << 20]u8 align(64) = undefined;
 var result_memory: [2][64 * @sizeOf(Db.Row)]u8 align(64) = undefined;
 
@@ -245,7 +260,8 @@ fn report(comptime format: []const u8, args: anytype) void {
 }
 
 fn body() !void {
-    try check(@sizeOf(Db) < @sizeOf(StaticDb));
+    initDatabases();
+    try check(@sizeOf(Db) < @sizeOf(StaticDb) / 4);
     try bind(&primary, 0, &schema_memory[0], budget);
     try result.bindMemory(&result_memory[0], 64);
     try probe.bindMemory(&result_memory[1], 64);
@@ -254,7 +270,6 @@ fn body() !void {
 
     // ---- many narrow tables and a few 1600-column ones ------------------
     var name: [32]u8 = undefined;
-    const narrow_count: usize = max_tables - 8;
     for (0..narrow_count) |index| {
         const table_name = try std.fmt.bufPrint(&name, "n{d}", .{index});
         var buffer: [128]u8 = undefined;
@@ -275,9 +290,9 @@ fn body() !void {
     try check(try scalar(&primary, "SELECT COUNT(*) FROM n3") == 1);
     // A definition block grows with the columns of the table only.
     const per_column = (wide_words - narrow_words) * 8 / (max_columns - 2);
-    report("schema: image {d} bytes (static definitions {d}); narrow table {d} bytes, 1600-column table {d} bytes, {d} bytes per column; catalog relations {d} bytes",
+    report("schema: image {d} bytes for 4096 tables (static definitions at 64 tables {d}); narrow table {d} bytes, 1600-column table {d} bytes, {d} bytes per column; catalog relations {d} bytes",
         .{ @sizeOf(Db), @sizeOf(StaticDb), narrow_words * 8, wide_words * 8, per_column, wide_usage.catalog_bytes });
-    try check(narrow_words * 8 < 4096 and wide_words < Db.schemaArenaWords(.{ .tables = 1, .columns = max_columns }) catch unreachable);
+    try check(narrow_words * 8 < 8192 and wide_words < Db.schemaArenaWords(.{ .tables = 1, .columns = max_columns }) catch unreachable);
     // A view's stored text lives in its definition block too.
     try run("CREATE VIEW nview AS SELECT id, v FROM n1 WHERE v >= 0");
     try check(std.mem.endsWith(u8, viewText("nview"), "WHERE v >= 0"));

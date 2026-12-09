@@ -9205,7 +9205,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// The identity definition of table `index` as an ALTER TABLE.
         fn alterOf(context: *const Context, index: usize, tag: types.CommandTag) AlterTable {
             const entry = &context.tables[index];
-            var out: AlterTable = .{ .table = index, .name = entry.name, .columns = S.columnArray(entry), .count = entry.column_count, .constraints = entry.constraints, .constraint_count = entry.constraint_count, .sources = undefined, .extras = S.extrasOf(entry), .command = tag };
+            var out: AlterTable = .{ .table = index, .name = entry.name, .columns = S.columnArray(entry), .count = entry.column_count, .constraints = S.constraintArray(entry), .constraint_count = entry.constraint_count, .sources = undefined, .extras = S.extrasOf(entry), .command = tag };
             for (0..config.columns) |column| out.sources[column] = @intCast(column);
             return out;
         }

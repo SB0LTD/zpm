@@ -937,13 +937,16 @@ pub fn Storage(comptime config: types.Config) type {
             /// Zero retains the legacy table OID + 1 identity.
             primary_index_oid: u32 = 0,
             constraint_count: usize = 0,
-            constraints: [constraint_capacity]Constraint = @splat(.{}),
+            /// With external_schema both lists (full capacity) are carved
+            /// from the definition block, so a slot without a table holds
+            /// neither.
+            constraints: if (dynamic_schema) []Constraint else [constraint_capacity]Constraint = if (dynamic_schema) &.{} else @splat(.{}),
             /// pg_class relkind: 'r' table, 'v' view, 'm' materialized view,
             /// 'p' partitioned table (views and partitioned tables hold no rows).
             relkind: u8 = 'r',
             /// Logical indexes and the backed prefix of their entry hashes.
             index_count: usize = 0,
-            indexes: [index_capacity]Index = @splat(.{}),
+            indexes: if (dynamic_schema) []Index else [index_capacity]Index = if (dynamic_schema) &.{} else @splat(.{}),
             index_slots: IndexSlots = if (config.external_storage) &.{} else @splat(@splat(0)),
             scan_index_limit: if (config.external_storage) usize else void = if (config.external_storage) 0 else {},
             /// Words of each bound index run (Backing.indexStride).
@@ -1241,7 +1244,7 @@ pub fn Storage(comptime config: types.Config) type {
 
         pub fn extrasOf(table: *const Table) Extras {
             if (comptime dynamic_schema) {
-                var out: Extras = .{ .relkind = table.relkind, .index_count = table.index_count, .indexes = table.indexes, .populated = table.populated, .depend_count = table.depend_count, .depends = table.depends, .parent = table.parent, .partition = table.partition, .check_option = table.check_option, .on_commit = table.on_commit, .view_flags = table.view_flags };
+                var out: Extras = .{ .relkind = table.relkind, .index_count = table.index_count, .indexes = indexArray(table), .populated = table.populated, .depend_count = table.depend_count, .depends = table.depends, .parent = table.parent, .partition = table.partition, .check_option = table.check_option, .on_commit = table.on_commit, .view_flags = table.view_flags };
                 @memcpy(out.query.bytes[0..table.query.len], table.query.slice());
                 out.query.len = table.query.len;
                 return out;
@@ -1254,7 +1257,10 @@ pub fn Storage(comptime config: types.Config) type {
         pub fn setExtras(table: *Table, extras: *const Extras) void {
             table.relkind = extras.relkind;
             table.index_count = extras.index_count;
-            table.indexes = extras.indexes;
+            if (comptime dynamic_schema) {
+                @memset(table.indexes, .{});
+                @memcpy(table.indexes[0..extras.index_count], extras.indexes[0..extras.index_count]);
+            } else table.indexes = extras.indexes;
             // Empty hashes and trees for the installed indexes: external
             // memory starts uninitialized and a reused slot keeps its last
             // table's entries. Callers checked indexFits; a rebuild or copy
@@ -3836,7 +3842,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// u64 words of the definition block of a table with `count`
         /// columns: each part's entries plus room to align it.
         pub fn definitionWords(count: usize, text: usize) usize {
-            var words: usize = (text + 7) / 8;
+            var words: usize = (text + 7) / 8 + listWords();
             inline for (definition_parts) |T| {
                 words += (count * @sizeOf(T) + 7) / 8;
                 if (@alignOf(T) > 8) words += @alignOf(T) / 8;
@@ -3854,8 +3860,16 @@ pub fn Storage(comptime config: types.Config) type {
             return bytes;
         }
 
+        /// Words of a table's constraint and index lists (full capacity).
+        fn listWords() usize {
+            var words: usize = (constraint_capacity * @sizeOf(Constraint) + 7) / 8 + (index_capacity * @sizeOf(Index) + 7) / 8;
+            if (@alignOf(Constraint) > 8) words += @alignOf(Constraint) / 8;
+            if (@alignOf(Index) > 8) words += @alignOf(Index) / 8;
+            return words;
+        }
+
         pub fn definitionFixedWords() usize {
-            var words: usize = SchemaArena.min_words;
+            var words: usize = SchemaArena.min_words + listWords() + 1;
             inline for (definition_parts) |T| words += 1 + if (@alignOf(T) > 8) @alignOf(T) / 8 else 0;
             return words;
         }
@@ -3870,6 +3884,10 @@ pub fn Storage(comptime config: types.Config) type {
             table.rollups = takeAligned(Rollup, &bytes, count);
             table.scan_codec = takeAligned(ScanCodec, &bytes, count);
             table.summary.columns = takeAligned(ColumnSummary, &bytes, count);
+            table.constraints = takeAligned(Constraint, &bytes, constraint_capacity);
+            table.indexes = takeAligned(Index, &bytes, index_capacity);
+            @memset(table.constraints, .{});
+            @memset(table.indexes, .{});
             table.alter_parts = .{
                 .sources = takeAligned(ColumnNumber, &bytes, count),
                 .fills = takeAligned(V.Cell, &bytes, count),
@@ -3922,11 +3940,30 @@ pub fn Storage(comptime config: types.Config) type {
             table.summary.columns = &.{};
             table.alter_parts = .{};
             table.query = .{};
+            table.constraints = &.{};
+            table.indexes = &.{};
+            table.constraint_count = 0;
+            table.index_count = 0;
             if (comptime integral_enabled) table.integral_layout = .{};
         }
 
         /// A table's column definitions as a config.columns array (statement
         /// and replay copies of a definition).
+        /// A table's constraint and index lists as statement arrays.
+        pub fn constraintArray(table: *const Table) [constraint_capacity]Constraint {
+            if (comptime !dynamic_schema) return table.constraints;
+            var out: [constraint_capacity]Constraint = @splat(.{});
+            @memcpy(out[0..table.constraint_count], table.constraints[0..table.constraint_count]);
+            return out;
+        }
+
+        pub fn indexArray(table: *const Table) [index_capacity]Index {
+            if (comptime !dynamic_schema) return table.indexes;
+            var out: [index_capacity]Index = @splat(.{});
+            @memcpy(out[0..table.index_count], table.indexes[0..table.index_count]);
+            return out;
+        }
+
         pub fn columnArray(table: *const Table) [config.columns]V.Column {
             if (comptime !dynamic_schema) return table.columns;
             var out: [config.columns]V.Column = @splat(.{});
