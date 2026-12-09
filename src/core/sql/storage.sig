@@ -643,9 +643,10 @@ pub fn Storage(comptime config: types.Config) type {
         /// Config.external_banks: a table's rollups share one block of the
         /// bank arena sized for the groups they hold, taken when the first
         /// group appears and moved to a block of twice the groups when one
-        /// fills (up to summary_groups). When the arena cannot supply it the
-        /// rollup is dropped (readers scan, results stay exact); the write
-        /// never fails for it.
+        /// fills (up to summary_groups). When the arena cannot supply it,
+        /// or only from its last eighth (kept for rows), the rollup is
+        /// dropped (readers scan, results stay exact); the write never
+        /// fails for it.
         pub const lazy_rollups = dynamic_banks and config.summary_groups != 0;
         /// Groups of a table's first rollup block (lazy_rollups).
         pub const rollup_first_groups: usize = if (config.summary_groups == 0) 0 else @min(config.summary_groups, 8);
@@ -5239,10 +5240,11 @@ pub fn Storage(comptime config: types.Config) type {
             if (keys == 0) return false;
             const per = rollupWordsFor(groups, width) orelse return false;
             const words = math.mul(usize, keys, per) catch return false;
-            const block = pool.arena.acquire(words) orelse {
-                pool.refused += 1;
-                return false;
-            };
+            // Rows come first: synopses never take the last eighth of the
+            // arena.
+            const capacity = pool.arena.capacity();
+            if (words > capacity or pool.arena.used + words > capacity - capacity / 8) return false;
+            const block = pool.arena.acquire(words) orelse return false;
             var at: usize = 0;
             for (table.rollups[0..]) |*rollup| {
                 if (!rollup.valid) continue;
