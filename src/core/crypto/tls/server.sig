@@ -11,10 +11,19 @@ const application = @import("application.sig");
 const x509 = @import("x509.sig");
 
 const Ecdsa = std.crypto.sign.ecdsa.EcdsaP256Sha256;
+const P256 = std.crypto.ecc.P256;
 const suite = record.SUITE_AES128.id;
 const max_session_id = 32;
-const server_hello_extension_bytes = 46;
-const server_hello_body_bytes = 2 + 32 + 1 + 2 + 1 + 2 + server_hello_extension_bytes;
+/// key_share (4 + group 2 + length 2 + public key) and supported_versions (6).
+fn serverHelloExtensionBytes(group: hello.Group) usize {
+    return 4 + 4 + group.shareBytes() + 6;
+}
+fn serverHelloBodyBytes(group: hello.Group) usize {
+    return 2 + 32 + 1 + 2 + 1 + 2 + serverHelloExtensionBytes(group);
+}
+const server_hello_body_bytes = serverHelloBodyBytes(.secp256r1); // the largest
+/// Server random 32, X25519 secret 32, P-256 seed 48 (reduced mod n), ECDSA noise.
+const entropy_bytes = 64 + 48 + Ecdsa.noise_length;
 const handshake_header_bytes = 4;
 const verify_bytes = 32;
 const finished_bytes = handshake_header_bytes + verify_bytes;
@@ -194,21 +203,21 @@ pub const Server = struct {
         if (self.alpn) |policy| {
             if (overlaps(scratch, policy.protocol) or overlaps(output, policy.protocol)) return error.BadRecord;
         }
-        var random: [64 + Ecdsa.noise_length]u8 = undefined;
+        var random: [entropy_bytes]u8 = undefined;
         defer std.crypto.secureZero(u8, &random);
         entropy.fill(&random) catch return error.EntropyUnavailable;
         return self.emitWithEntropy(scratch, output, &random);
     }
 
-    fn emitWithEntropy(self: *Server, scratch: []u8, output: []u8, random: *const [64 + Ecdsa.noise_length]u8) Error![]const u8 {
+    fn emitWithEntropy(self: *Server, scratch: []u8, output: []u8, random: *const [entropy_bytes]u8) Error![]const u8 {
         const parsed = self.parsed.?;
-        const public_key = x25519.publicKey(random[32..64]);
-        var shared = x25519.sharedSecret(random[32..64], &parsed.key_share);
+        var public_key: [65]u8 = undefined;
+        var shared: [32]u8 = undefined;
         defer std.crypto.secureZero(u8, &shared);
-        if (std.crypto.timing_safe.eql([32]u8, shared, @splat(0))) return error.InvalidPeerKey;
+        try keyExchange(&parsed, random[32..112], &public_key, &shared);
 
         var outgoing: Writer = .{ .bytes = output };
-        try writeServerHello(&outgoing, parsed.session_id, random[0..32], &public_key);
+        try writeServerHello(&outgoing, parsed.session_id, random[0..32], parsed.group, public_key[0..parsed.group.shareBytes()]);
         var transcript = sha256.Sha256.init();
         transcript.update(self.hello_buffer[0..self.hello_len]);
         transcript.update(outgoing.written()[record.header_bytes..]);
@@ -230,7 +239,7 @@ pub const Server = struct {
         try self.writeEncryptedExtensions(&flight);
         try self.writeCertificate(&flight);
         transcript.update(flight.written());
-        try self.writeCertificateVerify(&flight, &transcript, random[64..][0..Ecdsa.noise_length].*);
+        try self.writeCertificateVerify(&flight, &transcript, random[112..][0..Ecdsa.noise_length].*);
 
         const server_hash = digest(transcript);
         const server_finished = key_schedule.computeFinished(&server_secret, &server_hash);
@@ -385,8 +394,31 @@ const Writer = struct {
     }
 };
 
-fn writeServerHello(writer: *Writer, session_id: []const u8, random: *const [32]u8, public_key: *const [32]u8) Error!void {
-    const body_bytes = server_hello_body_bytes + session_id.len;
+/// Ephemeral key exchange for the client's chosen group. `secrets` holds the
+/// X25519 secret (first 32 bytes) and a 48-byte P-256 seed (the rest).
+fn keyExchange(parsed: *const hello.Hello, secrets: *const [80]u8, public_key: *[65]u8, shared: *[32]u8) Error!void {
+    switch (parsed.group) {
+        .x25519 => {
+            public_key[0..32].* = x25519.publicKey(secrets[0..32]);
+            shared.* = x25519.sharedSecret(secrets[0..32], parsed.key_share[0..32]);
+            if (std.crypto.timing_safe.eql([32]u8, shared.*, @splat(0))) return error.InvalidPeerKey;
+        },
+        .secp256r1 => {
+            // A uniform scalar in [0, n) from 48 bytes; zero is refused by mul.
+            var scalar = P256.scalar.reduce48(secrets[32..80].*, .big);
+            defer std.crypto.secureZero(u8, &scalar);
+            const ours = P256.basePoint.mul(scalar, .big) catch return error.EntropyUnavailable;
+            public_key.* = ours.toUncompressedSec1();
+            // fromSec1 rejects points off the curve and the identity.
+            const peer = P256.fromSec1(&parsed.key_share) catch return error.InvalidPeerKey;
+            const point = peer.mul(scalar, .big) catch return error.InvalidPeerKey;
+            shared.* = point.affineCoordinates().x.toBytes(.big);
+        },
+    }
+}
+
+fn writeServerHello(writer: *Writer, session_id: []const u8, random: *const [32]u8, group: hello.Group, public_key: []const u8) Error!void {
+    const body_bytes = serverHelloBodyBytes(group) + session_id.len;
     try writer.uint(u8, 22);
     try writer.uint(u16, 0x0303);
     try writer.uint(u16, @intCast(handshake_header_bytes + body_bytes));
@@ -397,11 +429,11 @@ fn writeServerHello(writer: *Writer, session_id: []const u8, random: *const [32]
     try writer.put(session_id);
     try writer.uint(u16, suite);
     try writer.uint(u8, 0);
-    try writer.uint(u16, server_hello_extension_bytes);
+    try writer.uint(u16, @intCast(serverHelloExtensionBytes(group)));
     try writer.uint(u16, 51);
-    try writer.uint(u16, 36);
-    try writer.uint(u16, 0x001d);
-    try writer.uint(u16, 32);
+    try writer.uint(u16, @intCast(4 + public_key.len));
+    try writer.uint(u16, @intFromEnum(group));
+    try writer.uint(u16, @intCast(public_key.len));
     try writer.put(public_key);
     try writer.uint(u16, 43);
     try writer.uint(u16, 2);
@@ -467,13 +499,13 @@ test "fragmented RFC 8448 ClientHello produces the published ServerHello and tra
     var output: [record.header_bytes + server_message.len]u8 = undefined;
     var writer: Writer = .{ .bytes = &output };
     const public = x25519.publicKey(&private_key);
-    try writeServerHello(&writer, parsed.session_id, server_message[6..38], &public);
+    try writeServerHello(&writer, parsed.session_id, server_message[6..38], parsed.group, &public);
     try testing.expectEqualSlices(u8, &server_message, writer.written()[record.header_bytes..]);
     var transcript = sha256.Sha256.init();
     transcript.update(server.hello_buffer[0..server.hello_len]);
     transcript.update(writer.written()[record.header_bytes..]);
     const hash = digest(transcript);
-    const shared = x25519.sharedSecret(&private_key, &parsed.key_share);
+    const shared = x25519.sharedSecret(&private_key, parsed.key_share[0..32]);
     var schedule = key_schedule.init(null);
     var client: [32]u8 = undefined;
     var serving: [32]u8 = undefined;
