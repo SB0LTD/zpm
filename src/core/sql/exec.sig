@@ -48,7 +48,9 @@ pub fn Exec(comptime config: types.Config) type {
         pub const work_rows = types.workRows(config);
         pub const work_cells = work_rows * 2 * config.columns;
         pub const work_refs = work_rows * 4 * (config.relations + 4);
-        const integer_topk_capacity = if (config.external_workspace) 256 else types.workRows(config);
+        /// Integer top-K entries kept in the frame; larger OFFSET + LIMIT
+        /// take workspace cells (integerTopKSpill).
+        const integer_topk_capacity: usize = @min(256, types.workRows(config));
         const absent: u32 = 0xffffffff;
         /// projectedDimensionMap memo markers (never cell indices).
         const unresolved_label: u32 = 0xfffffffe;
@@ -67,7 +69,23 @@ pub fn Exec(comptime config: types.Config) type {
 
         const Tuples = struct { start: u32, count: u32, width: u32 };
         // A tuple keeps its sources live together while expressions evaluate.
-        const TupleRows = [config.relations]S.VersionRowScratch;
+        // Integral versions decode into these rows: workspace cells taken from
+        // the top for the holder's call (Work.takeRows), each row as wide as
+        // the widest table, so no frame holds a config.columns-sized row.
+        // Dense versions are lent in place and builds without integral banks
+        // take nothing.
+        const TupleRows = struct {
+            cells: []V.Cell = &.{},
+            width: usize = 0,
+            /// The workspace cell the rows start at.
+            at: usize = 0,
+
+            /// Empty (width 0) when nothing was taken.
+            fn get(self: *const TupleRows, index: usize) []V.Cell {
+                return self.cells[index * self.width ..][0..self.width];
+            }
+        };
+        const RowHole = struct { at: usize, len: usize };
 
         const CteRun = struct {
             state: enum { idle, iterating, done } = .idle,
@@ -479,6 +497,56 @@ pub fn Exec(comptime config: types.Config) type {
             part_cells: [2]usize = .{ 0, 0 },
             part_refs: [2]usize = .{ 0, 0 },
             part_blocks: u8 = 0,
+            /// TupleRows given back while something kept cells below them
+            /// (persisted results): reused by the next takeRows of that size.
+            row_holes: [if (S.integral_enabled or S.compact_enabled) 8 else 0]RowHole = undefined,
+            row_hole_count: u8 = 0,
+
+            /// `count` decoded rows of the widest table's width from the top of
+            /// the workspace (TupleRows), given back with giveRows in reverse
+            /// order of taking (a defer right after the take).
+            fn takeRows(self: *Work, tables: *const [config.tables]S.Table, count: usize) Error!TupleRows {
+                return self.takeRowsIf(S.integral_enabled, tables, count);
+            }
+
+            /// takeRows where the build needs the rows (`enabled`), else none.
+            fn takeRowsIf(self: *Work, comptime enabled: bool, tables: *const [config.tables]S.Table, count: usize) Error!TupleRows {
+                if (comptime !enabled) return .{};
+                var width: usize = 0;
+                for (tables) |*table| width = @max(width, table.column_count);
+                const total = count * width;
+                if (total == 0) return .{};
+                var index: usize = 0;
+                while (index < self.row_hole_count) : (index += 1) {
+                    const hole = self.row_holes[index];
+                    // A hole below the top went back to the free cells.
+                    if (hole.at < self.cell_high) {
+                        self.row_hole_count -= 1;
+                        self.row_holes[index] = self.row_holes[self.row_hole_count];
+                        index -%= 1;
+                        continue;
+                    }
+                    if (hole.len != total) continue;
+                    self.row_hole_count -= 1;
+                    self.row_holes[index] = self.row_holes[self.row_hole_count];
+                    return .{ .cells = self.cells[hole.at..][0..total], .width = width, .at = hole.at };
+                }
+                if (self.cell_high - self.cell_low < total) return self.short(.work_cells);
+                self.cell_high -= total;
+                return .{ .cells = self.cells[self.cell_high..][0..total], .width = width, .at = self.cell_high };
+            }
+
+            fn giveRows(self: *Work, rows: *const TupleRows) void {
+                if (comptime !S.integral_enabled and !S.compact_enabled) return;
+                if (rows.cells.len == 0) return;
+                if (self.cell_high == rows.at) {
+                    self.cell_high += rows.cells.len;
+                    return;
+                }
+                if (rows.at < self.cell_high or self.row_hole_count == self.row_holes.len) return;
+                self.row_holes[self.row_hole_count] = .{ .at = rows.at, .len = rows.cells.len };
+                self.row_hole_count += 1;
+            }
 
             /// The statement value region: the bound scratch, else inline.
             pub fn valueBacking(self: *Work) []u8 {
@@ -524,6 +592,7 @@ pub fn Exec(comptime config: types.Config) type {
                 self.limit = .none;
                 self.holding = .none;
                 self.part_blocks = 0;
+                self.row_hole_count = 0;
                 for (&self.ctes) |*cte| cte.* = .{};
                 // Only the flags: the other fields are read once they say so.
                 for (&self.cache) |*entry| {
@@ -1819,8 +1888,8 @@ pub fn Exec(comptime config: types.Config) type {
                 return list;
             }
 
-            fn rowOf(self: *const Query, source: *const B.Source, handle: u32, scratch: *S.VersionRowScratch) [*]const V.Cell {
-                if (source.table) |index| return S.borrowVersionRow(&self.tables[index], handle, scratch);
+            fn rowOf(self: *const Query, source: *const B.Source, handle: u32, scratch: []V.Cell) [*]const V.Cell {
+                if (source.table) |index| return S.borrowRow(&self.tables[index], handle, scratch);
                 return self.row(handle);
             }
 
@@ -1828,7 +1897,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const base = tuples.start + index * tuples.width;
                 for (0..tuples.width) |position| {
                     const handle = self.work.refs[base + position];
-                    ctx.tuple[position] = if (handle == absent) null else self.rowOf(&p.sources[position], handle, &rows[position]);
+                    ctx.tuple[position] = if (handle == absent) null else self.rowOf(&p.sources[position], handle, rows.get(position));
                 }
             }
 
@@ -1980,7 +2049,8 @@ pub fn Exec(comptime config: types.Config) type {
                 self.joining = p;
                 defer self.joining = enclosing;
                 var ctx = self.context(outer);
-                var tuple_rows: TupleRows = undefined;
+                var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
+                defer self.work.giveRows(&tuple_rows);
                 if (p.source_count == 0) {
                     const kept = try keep(&ctx, p.where, null);
                     return .{ .start = @intCast(self.work.ref_low), .count = @intFromBool(kept), .width = 0 };
@@ -2065,7 +2135,7 @@ pub fn Exec(comptime config: types.Config) type {
                                 while (S.scanNext(table, source.probe_index, &scan)) |version| {
                                     try self.session.checkpoint();
                                     if (S.visibleAt(table, table.versions[version].rowSlot(), self.snap) != version) continue;
-                                    ctx.tuple[stage] = S.borrowVersionRow(table, version, &tuple_rows[stage]);
+                                    ctx.tuple[stage] = S.borrowRow(table, version, tuple_rows.get(stage));
                                     if (source.on != none and (try E.truth(&ctx, source.on)) != true) continue;
                                     any = true;
                                     if (try self.joinKeep(&ctx, p.where, stage, last, early)) try self.emit(&next, current, index, version);
@@ -2073,7 +2143,7 @@ pub fn Exec(comptime config: types.Config) type {
                             } else if (key != .null_value) {
                                 const table = &self.tables[source.table.?];
                                 if (S.lookupKeyAt(table, &key, self.snap)) |slot| if (S.visibleAt(table, slot, self.snap)) |version| {
-                                    ctx.tuple[stage] = S.borrowVersionRow(table, version, &tuple_rows[stage]);
+                                    ctx.tuple[stage] = S.borrowRow(table, version, tuple_rows.get(stage));
                                     if (source.on == none or (try E.truth(&ctx, source.on)) == true) {
                                         any = true;
                                         if (try self.joinKeep(&ctx, p.where, stage, last, early)) try self.emit(&next, current, index, version);
@@ -2082,7 +2152,7 @@ pub fn Exec(comptime config: types.Config) type {
                             }
                         } else for (self.handles(rows), 0..) |handle, position| {
                             try self.session.checkpoint();
-                            ctx.tuple[stage] = self.rowOf(source, handle, &tuple_rows[stage]);
+                            ctx.tuple[stage] = self.rowOf(source, handle, tuple_rows.get(stage));
                             if (stage != 0 and source.on != none and (try E.truth(&ctx, source.on)) != true) continue;
                             any = true;
                             if (tracks) self.work.refs[matched + position] = 1;
@@ -2097,7 +2167,7 @@ pub fn Exec(comptime config: types.Config) type {
                         for (self.handles(rows), 0..) |handle, position| {
                             if (self.work.refs[matched + position] != 0) continue;
                             for (0..stage) |slot| ctx.tuple[slot] = null;
-                            ctx.tuple[stage] = self.rowOf(source, handle, &tuple_rows[stage]);
+                            ctx.tuple[stage] = self.rowOf(source, handle, tuple_rows.get(stage));
                             if (try self.joinKeep(&ctx, p.where, stage, last, early)) try self.emit(&next, current, null, handle);
                         }
                     }
@@ -2192,7 +2262,7 @@ pub fn Exec(comptime config: types.Config) type {
                 if (base.tracks) for (self.handles(base.rows), 0..) |handle, position| {
                     if (self.work.refs[base.matched + position] != 0) continue;
                     for (0..base.stage) |slot| ctx.tuple[slot] = null;
-                    ctx.tuple[base.stage] = self.rowOf(base.source, handle, &tuple_rows[base.stage]);
+                    ctx.tuple[base.stage] = self.rowOf(base.source, handle, tuple_rows.get(base.stage));
                     if (try self.joinKeep(ctx, base.p.where, base.stage, base.last, base.early)) try self.emit(&out, base.current, null, handle);
                 };
                 return out;
@@ -2216,7 +2286,7 @@ pub fn Exec(comptime config: types.Config) type {
                     var part: List = .{ .start = @intCast(self.work.ref_low) };
                     for (self.handles(base.rows)) |handle| {
                         try self.session.checkpoint();
-                        ctx.tuple[stage] = self.rowOf(base.source, handle, &tuple_rows[stage]);
+                        ctx.tuple[stage] = self.rowOf(base.source, handle, tuple_rows.get(stage));
                         const code = (try keyCode(ctx, keys.build[0..keys.count])) orelse continue;
                         if (partOf(code, parts) == class) try self.push(&part, handle);
                     }
@@ -2230,7 +2300,7 @@ pub fn Exec(comptime config: types.Config) type {
                         @memset(self.work.refs[visit.matched..][0..count], 0);
                         var found: usize = 0;
                         for (self.handles(base.rows), 0..) |handle, position| {
-                            ctx.tuple[stage] = self.rowOf(base.source, handle, &tuple_rows[stage]);
+                            ctx.tuple[stage] = self.rowOf(base.source, handle, tuple_rows.get(stage));
                             const code = (try keyCode(ctx, keys.build[0..keys.count])) orelse continue;
                             if (partOf(code, parts) != class) continue;
                             self.work.refs[positions + found] = @intCast(position);
@@ -2242,7 +2312,7 @@ pub fn Exec(comptime config: types.Config) type {
                     var position = count;
                     while (position != 0) {
                         position -= 1;
-                        ctx.tuple[stage] = self.rowOf(base.source, self.work.refs[part.start + position], &tuple_rows[stage]);
+                        ctx.tuple[stage] = self.rowOf(base.source, self.work.refs[part.start + position], tuple_rows.get(stage));
                         if (try keyCode(ctx, keys.build[0..keys.count])) |code| {
                             build.table.insert(self.work.refs[0..], @intCast(position), code);
                         } else build.table.skip(self.work.refs[0..], @intCast(position));
@@ -2328,14 +2398,15 @@ pub fn Exec(comptime config: types.Config) type {
                 const table = &self.tables[first.table.?];
                 const last = p.source_count == 2;
                 var ctx = self.context(outer);
-                var tuple_rows: TupleRows = undefined;
+                var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
+                defer self.work.giveRows(&tuple_rows);
                 const rows = try self.sourceRows(second, outer, false, 1, none);
                 // The second item's rows that its own conjuncts keep.
                 const kept: u32 = @intCast(self.work.ref_low);
                 var kept_count: u32 = 0;
                 for (self.handles(rows)) |handle| {
                     try self.session.checkpoint();
-                    ctx.tuple[1] = self.rowOf(second, handle, &tuple_rows[1]);
+                    ctx.tuple[1] = self.rowOf(second, handle, tuple_rows.get(1));
                     if (!try self.earlyKeepWithin(&ctx, p.where, 1, 1, false)) continue;
                     self.work.refs[try self.refs(1)] = handle;
                     kept_count += 1;
@@ -2348,13 +2419,13 @@ pub fn Exec(comptime config: types.Config) type {
                     try self.session.checkpoint();
                     const handle = self.work.refs[kept + index];
                     ctx.tuple[0] = null;
-                    ctx.tuple[1] = self.rowOf(second, handle, &tuple_rows[1]);
+                    ctx.tuple[1] = self.rowOf(second, handle, tuple_rows.get(1));
                     const key = try E.eval(&ctx, first.reverse);
                     if (key == .null_value) continue;
                     self.work.stream_stats.probes += 1;
                     const slot = S.lookupKeyAt(table, &key, self.snap) orelse continue;
                     const version = S.visibleAt(table, slot, self.snap) orelse continue;
-                    ctx.tuple[0] = S.borrowVersionRow(table, version, &tuple_rows[0]);
+                    ctx.tuple[0] = S.borrowRow(table, version, tuple_rows.get(0));
                     if (second.on != none and (try E.truth(&ctx, second.on)) != true) continue;
                     if (!try self.joinKeep(&ctx, p.where, 1, last, true)) continue;
                     const at = try self.refs(3);
@@ -2566,7 +2637,8 @@ pub fn Exec(comptime config: types.Config) type {
             noinline fn hashGroup(self: *Query, p: *const B.Plan, tuples: Tuples, outer: ?*const E.Context) Error!List {
                 var ctx = self.context(outer);
                 ctx.row = null;
-                var tuple_rows: TupleRows = undefined;
+                var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
+                defer self.work.giveRows(&tuple_rows);
                 var groups = try self.groupsOpen(p, tuples.count);
                 for (0..tuples.count) |index| {
                     self.setTuple(p, &ctx, &tuple_rows, tuples, index);
@@ -2647,7 +2719,8 @@ pub fn Exec(comptime config: types.Config) type {
                 const left = second.join == .left;
                 var ctx = self.context(outer);
                 ctx.row = null;
-                var tuple_rows: TupleRows = undefined;
+                var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
+                defer self.work.giveRows(&tuple_rows);
                 var groups = try self.groupsOpen(p, @as(usize, read.row_high) + kept.row_high);
                 const words: usize = if (left) (@as(usize, kept.row_high) + 31) / 32 else 0;
                 const matched = try self.refs(words);
@@ -2658,13 +2731,13 @@ pub fn Exec(comptime config: types.Config) type {
                         try self.session.checkpoint();
                         const version = S.visibleAt(read, slot, self.snap) orelse continue;
                         ctx.tuple[0] = null;
-                        ctx.tuple[1] = self.rowOf(second, version, &tuple_rows[1]);
+                        ctx.tuple[1] = self.rowOf(second, version, tuple_rows.get(1));
                         ctx.row = null;
                         const key = try E.eval(&ctx, first.fold);
                         if (key == .null_value) continue;
                         self.work.stream_stats.dimension_probes += 1;
                         const pair = S.lookupVersionAt(kept, &key, self.snap) orelse continue;
-                        ctx.tuple[0] = S.borrowVersionRow(kept, pair, &tuple_rows[0]);
+                        ctx.tuple[0] = S.borrowRow(kept, pair, tuple_rows.get(0));
                         if (second.on != none and (try E.truth(&ctx, second.on)) != true) continue;
                         if (left) {
                             const kept_slot = kept.versions[pair].rowSlot();
@@ -2682,7 +2755,7 @@ pub fn Exec(comptime config: types.Config) type {
                             try self.session.checkpoint();
                             if (self.work.refs[matched + slot / 32] & (@as(u32, 1) << @intCast(slot % 32)) != 0) continue;
                             const version = S.visibleAt(kept, slot, self.snap) orelse continue;
-                            ctx.tuple[0] = S.borrowVersionRow(kept, version, &tuple_rows[0]);
+                            ctx.tuple[0] = S.borrowRow(kept, version, tuple_rows.get(0));
                             if (!try keep(&ctx, p.where, null)) continue;
                             try self.groupAdd(p, &ctx, &groups);
                         }
@@ -2867,7 +2940,7 @@ pub fn Exec(comptime config: types.Config) type {
                     while (position != 0) {
                         position -= 1;
                         try self.session.checkpoint();
-                        ctx.tuple[stage] = self.rowOf(source, self.work.refs[rows.start + position], &tuple_rows[stage]);
+                        ctx.tuple[stage] = self.rowOf(source, self.work.refs[rows.start + position], tuple_rows.get(stage));
                         if (try keyCode(ctx, keys.build[0..keys.count])) |code| {
                             out.table.insert(self.work.refs[0..], @intCast(position), code);
                         } else out.table.skip(self.work.refs[0..], @intCast(position));
@@ -2881,7 +2954,9 @@ pub fn Exec(comptime config: types.Config) type {
                 const scratch_mark = self.mark();
                 const scratch = try self.refs(n);
                 for (0..n) |position| self.work.refs[order + position] = @intCast(position);
-                var sorter: EquiKeySorter = .{ .query = self, .source = source, .rows = rows, .keys = keys.build[0..keys.count] };
+                const sorter_rows = try self.work.takeRows(self.tables, 2);
+                defer self.work.giveRows(&sorter_rows);
+                var sorter: EquiKeySorter = .{ .query = self, .source = source, .rows = rows, .keys = keys.build[0..keys.count], .scratch = sorter_rows };
                 _ = try sort_module.mergeSort(self.work.refs[order..][0..n], self.work.refs[scratch..][0..n], &sorter);
                 self.release(scratch_mark);
                 self.work.stream_stats.sorted_joins += 1;
@@ -2895,16 +2970,16 @@ pub fn Exec(comptime config: types.Config) type {
                 source: *const B.Source,
                 rows: List,
                 keys: []const u16,
-                left: S.VersionRowScratch = undefined,
-                right: S.VersionRowScratch = undefined,
+                /// Workspace rows of the holder (Work.takeRows, two rows).
+                scratch: TupleRows = .{},
 
-                fn cells(self: *EquiKeySorter, position: u32, scratch: *S.VersionRowScratch) [*]const V.Cell {
+                fn cells(self: *EquiKeySorter, position: u32, scratch: []V.Cell) [*]const V.Cell {
                     return self.query.rowOf(self.source, self.query.work.refs[self.rows.start + position], scratch);
                 }
 
                 pub fn order(self: *EquiKeySorter, a: u32, b: u32) Error!i8 {
-                    const left = self.cells(a, &self.left);
-                    const right = self.cells(b, &self.right);
+                    const left = self.cells(a, self.scratch.get(0));
+                    const right = self.cells(b, self.scratch.get(1));
                     for (self.keys) |id| {
                         const column = self.query.pool.nodes[id].column;
                         const c = V.compare(&left[column], &right[column]);
@@ -2915,7 +2990,7 @@ pub fn Exec(comptime config: types.Config) type {
 
                 /// Build position `a`'s key against probe values.
                 fn against(self: *EquiKeySorter, a: u32, probe: []const *const V.Cell) i8 {
-                    const left = self.cells(a, &self.left);
+                    const left = self.cells(a, self.scratch.get(0));
                     for (self.keys, probe) |id, value| {
                         const c = V.compare(&left[self.query.pool.nodes[id].column], value);
                         if (c != 0) return c;
@@ -2946,7 +3021,7 @@ pub fn Exec(comptime config: types.Config) type {
                     for (self.handles(base.rows), 0..) |handle, position| {
                         if (self.work.refs[base.matched + position] != 0) continue;
                         for (0..stage) |slot| ctx.tuple[slot] = null;
-                        ctx.tuple[stage] = self.rowOf(base.source, handle, &tuple_rows[stage]);
+                        ctx.tuple[stage] = self.rowOf(base.source, handle, tuple_rows.get(stage));
                         if (try self.joinKeep(ctx, p.where, stage, base.last, base.early)) try self.emit(&next, base.current, null, handle);
                     }
                 }
@@ -2975,7 +3050,9 @@ pub fn Exec(comptime config: types.Config) type {
                     probe[k] = try E.evalRef(ctx, id, &scratch);
                     if (probe[k].* == .null_value) return false;
                 }
-                var sorter: EquiKeySorter = .{ .query = self, .source = visit.source, .rows = visit.rows, .keys = build.keys.build[0..build.keys.count] };
+                const sorter_rows = try self.work.takeRows(self.tables, 2);
+                defer self.work.giveRows(&sorter_rows);
+                var sorter: EquiKeySorter = .{ .query = self, .source = visit.source, .rows = visit.rows, .keys = build.keys.build[0..build.keys.count], .scratch = sorter_rows };
                 var low: usize = 0;
                 var high: usize = build.count;
                 while (low < high) {
@@ -2995,7 +3072,7 @@ pub fn Exec(comptime config: types.Config) type {
             fn joinVisit(self: *Query, visit: *const JoinVisit, ctx: *E.Context, tuple_rows: *TupleRows, next: *Tuples, position: u32) Error!bool {
                 try self.session.checkpoint();
                 const handle = self.work.refs[visit.rows.start + position];
-                ctx.tuple[visit.stage] = self.rowOf(visit.source, handle, &tuple_rows[visit.stage]);
+                ctx.tuple[visit.stage] = self.rowOf(visit.source, handle, tuple_rows.get(visit.stage));
                 if (visit.source.on != none and (try E.truth(ctx, visit.source.on)) != true) return false;
                 if (visit.tracks) self.work.refs[visit.matched + position] = 1;
                 if (try self.joinKeep(ctx, visit.p.where, visit.stage, visit.last, visit.early)) try self.emit(next, visit.current, visit.index, handle);
@@ -3347,7 +3424,8 @@ pub fn Exec(comptime config: types.Config) type {
                 const tuples = try self.join(p, null);
                 var ctx = self.context(null);
                 ctx.row = null;
-                var tuple_rows: TupleRows = undefined;
+                var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
+                defer self.work.giveRows(&tuple_rows);
                 const work = self.work;
                 const n: usize = tuples.count;
                 if (p.range.exists) {
@@ -3587,14 +3665,16 @@ pub fn Exec(comptime config: types.Config) type {
                 const low: usize = cache.part_refs[0];
                 const room: usize = cache.part_refs[1] - cache.part_refs[0];
                 const keys = &cache.memo_keys;
-                var row_scratch: S.VersionRowScratch = undefined;
+                const row_scratch_rows = try self.work.takeRows(self.tables, 1);
+                defer self.work.giveRows(&row_scratch_rows);
+                const row_scratch = row_scratch_rows.get(0);
                 var n: usize = 0;
                 var scan = S.PhysicalScan.init(table, false);
                 while (scan.next(table, table.row_high)) |range| {
                     for (range.start..range.end) |slot| {
                         try self.session.checkpoint();
                         const version = S.visibleAt(table, slot, self.snap) orelse continue;
-                        ctx.tuple[0] = self.rowOf(source, version, &row_scratch);
+                        ctx.tuple[0] = self.rowOf(source, version, row_scratch);
                         if (((try keysClass(cache, ctx, keys.build[0..keys.count])) orelse continue) != class) continue;
                         if (n == room) return false;
                         slots[low + n] = version;
@@ -3606,7 +3686,7 @@ pub fn Exec(comptime config: types.Config) type {
                 var position = n;
                 while (position != 0) {
                     position -= 1;
-                    ctx.tuple[0] = self.rowOf(source, slots[low + position], &row_scratch);
+                    ctx.tuple[0] = self.rowOf(source, slots[low + position], row_scratch);
                     if (try keyCode(ctx, keys.build[0..keys.count])) |code| {
                         hashed.insert(slots, @intCast(position), code);
                     } else hashed.skip(slots, @intCast(position));
@@ -4044,12 +4124,14 @@ pub fn Exec(comptime config: types.Config) type {
                 const hashed = JH.Table.init(work.refs[0..], work.ref_high + n, n);
                 var ctx = self.context(outer);
                 ctx.row = null;
-                var row_scratch: S.VersionRowScratch = undefined;
+                const row_scratch_rows = try self.work.takeRows(self.tables, 1);
+                defer self.work.giveRows(&row_scratch_rows);
+                const row_scratch = row_scratch_rows.get(0);
                 var position = n;
                 while (position != 0) {
                     position -= 1;
                     try self.session.checkpoint();
-                    ctx.tuple[0] = self.rowOf(source, work.refs[rows.start + position], &row_scratch);
+                    ctx.tuple[0] = self.rowOf(source, work.refs[rows.start + position], row_scratch);
                     if (try keyCode(&ctx, keys.build[0..keys.count])) |code| {
                         hashed.insert(work.refs[0..], @intCast(position), code);
                     } else hashed.skip(work.refs[0..], @intCast(position));
@@ -4070,7 +4152,9 @@ pub fn Exec(comptime config: types.Config) type {
             /// Heap sort of cell handles by V.compare (NULLs first), in
             /// place: no reference beyond the handles themselves.
             fn sortCells(self: *Query, items: []u32) Error!void {
-                const values = self.work.cells;
+                // A slice: an inline workspace copied by value would be the
+                // whole workspace on the stack.
+                const values = self.work.cells[0..];
                 var end = items.len;
                 var start = end / 2;
                 while (end > 1) {
@@ -4171,7 +4255,8 @@ pub fn Exec(comptime config: types.Config) type {
             /// tree. No probe, early filter or streamed path applies.
             fn joinGeneral(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!Tuples {
                 var ctx = self.context(outer);
-                var tuple_rows: TupleRows = undefined;
+                var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
+                defer self.work.giveRows(&tuple_rows);
                 const tree = try self.joinRange(p, &ctx, &tuple_rows, outer, 0, p.source_count - 1);
                 if (p.where == none) return tree;
                 var out: Tuples = .{ .start = @intCast(self.work.ref_low), .count = 0, .width = tree.width };
@@ -4236,7 +4321,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const base = tuples.start + index * tuples.width;
                 for (first..last + 1) |slot| {
                     const handle = self.work.refs[base + slot];
-                    ctx.tuple[slot] = if (handle == absent) null else self.rowOf(&p.sources[slot], handle, &rows[slot]);
+                    ctx.tuple[slot] = if (handle == absent) null else self.rowOf(&p.sources[slot], handle, rows.get(slot));
                 }
             }
 
@@ -4304,7 +4389,7 @@ pub fn Exec(comptime config: types.Config) type {
                         for (self.handles(rows)) |handle| {
                             try self.session.checkpoint();
                             self.setTuple(p, ctx, tuple_rows, left, li);
-                            ctx.tuple[j] = self.rowOf(source, handle, &tuple_rows[j]);
+                            ctx.tuple[j] = self.rowOf(source, handle, tuple_rows.get(j));
                             if (source.on != none and (try E.truth(ctx, source.on)) != true) continue;
                             any = true;
                             try self.emitPair(&out, left, li, left, null, width);
@@ -4351,7 +4436,8 @@ pub fn Exec(comptime config: types.Config) type {
 
             fn projectBody(self: *Query, p: *const B.Plan, tuples: Tuples, outer: ?*const E.Context) Error!List {
                 var ctx = self.context(outer);
-                var tuple_rows: TupleRows = undefined;
+                var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
+                defer self.work.giveRows(&tuple_rows);
                 var out: List = .{ .start = @intCast(self.work.ref_low) };
                 // Without sorting, stop once OFFSET + LIMIT rows exist.
                 const lazy = p.order_count == 0 and p.distinct == .none;
@@ -4492,7 +4578,8 @@ pub fn Exec(comptime config: types.Config) type {
 
             fn groupBody(self: *Query, p: *const B.Plan, tuples: Tuples, outer: ?*const E.Context) Error!List {
                 var ctx = self.context(outer);
-                var tuple_rows: TupleRows = undefined;
+                var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
+                defer self.work.giveRows(&tuple_rows);
                 const n = tuples.count;
                 const key_width: u32 = @intCast(p.key_count);
                 const keys = try self.cells(@as(usize, n) * key_width);
@@ -5056,7 +5143,8 @@ pub fn Exec(comptime config: types.Config) type {
 
                 var ctx = self.context(outer);
                 ctx.row = null;
-                var scratch: [2]S.VersionRowScratch = undefined;
+                const scratch_rows = try self.work.takeRows(self.tables, 2);
+                defer self.work.giveRows(&scratch_rows);
                 var groups = try self.groupsOpen(p, rollup.used);
                 var rows: usize = 0;
                 entries: for (rollup.groups[0..rollup.used]) |*entry| {
@@ -5069,7 +5157,7 @@ pub fn Exec(comptime config: types.Config) type {
                         const cell = if (probe.relation == 0) &entry.key else try E.evalRef(&ctx, source.probe, &value);
                         if (cell.* == .null_value) continue :entries;
                         const version = S.lookupVersionAt(dimension, cell, self.snap) orelse continue :entries;
-                        ctx.tuple[stage] = S.borrowVersionRow(dimension, version, &scratch[stage - 1]);
+                        ctx.tuple[stage] = S.borrowRow(dimension, version, scratch_rows.get(stage - 1));
                     }
                     const states = try self.groupStates(p, &ctx, &groups);
                     try self.addSummaryStates(p, entry.columns, entry.rows, states);
@@ -5153,7 +5241,7 @@ pub fn Exec(comptime config: types.Config) type {
                 return true;
             }
 
-            inline fn addTransitions(transitions: []const Transition, states: []Accumulator, source_cells: *const [config.columns]V.Cell) Error!void {
+            inline fn addTransitions(transitions: []const Transition, states: []Accumulator, source_cells: [*]const V.Cell) Error!void {
                 for (transitions, states) |item, *state| {
                     if (item.kind == .count_star) { state.count += 1; continue; }
                     const value = &source_cells[item.column];
@@ -5194,12 +5282,14 @@ pub fn Exec(comptime config: types.Config) type {
                 var tickets: u32 = undefined;
                 var transitions: [config.block_aggregates]Transition = undefined;
                 const prepared = self.prepareTransitions(p, transitions[0..p.agg_count]);
-                var version_row: S.VersionRowScratch = undefined;
+                const version_row_rows = try self.work.takeRows(self.tables, 1);
+                defer self.work.giveRows(&version_row_rows);
+                const version_row = version_row_rows.get(0);
                 for (0..table.row_high) |slot| {
                     try self.session.checkpoint();
                     const version = S.visibleAt(table, slot, self.snap) orelse continue;
                     self.work.stream_stats.rows += 1;
-                    const source_cells = S.borrowVersionRow(table, version, &version_row);
+                    const source_cells = S.borrowRow(table, version, version_row);
                     ctx.tuple[0] = source_cells;
                     if (!try keep(&ctx, p.where, null)) continue;
                     if (groups == 0) {
@@ -5794,7 +5884,8 @@ pub fn Exec(comptime config: types.Config) type {
             /// Consume visible base-table versions directly. State grows with
             /// groups, not scanned rows. All output remains private until the
             const StreamCursor=struct {
-                version_rows: TupleRows = undefined,
+                /// Rows of the holder's takeRowsIf (StreamCursor.take).
+                version_rows: TupleRows = .{},
                 next:usize=0,
                 high:usize=0,
                 columns:?S.ColumnMask=null,
@@ -5806,10 +5897,19 @@ pub fn Exec(comptime config: types.Config) type {
                 cascade_count:usize=0,
                 all_live:bool=false,
                 all_nonnull:bool=false,
-                row:if(S.compact_enabled) [config.columns]V.Cell else [0]V.Cell=undefined,
+                /// The gathered compact row (the last of version_rows).
+                row: []V.Cell = &.{},
                 /// A joined top-N whose ORDER BY reads the fact row only:
                 /// rows that cannot enter its heap skip the dimension probes.
                 top:?*const TopGate=null,
+                /// Workspace rows for the plan's sources and the compact row;
+                /// the caller gives them back (Work.giveRows) when done.
+                fn take(cursor: *@This(), query: *Query, p: *const B.Plan) Error!TupleRows {
+                    const rows = try query.work.takeRowsIf(S.integral_enabled or S.compact_enabled, query.tables, @as(usize, p.source_count) + 1);
+                    cursor.version_rows = rows;
+                    cursor.row = rows.get(p.source_count);
+                    return rows;
+                }
             };
 
             fn prefixOperandSafe(self:*const Query,id:u16) bool {
@@ -5993,10 +6093,10 @@ pub fn Exec(comptime config: types.Config) type {
                         columns&=columns-1;
                     }
                     self.work.stream_stats.gathered_rows+=1;
-                    return &cursor.row;
+                    return cursor.row.ptr;
                 };
                 const version=S.visibleAt(table,slot,self.snap) orelse return null;
-                return S.borrowVersionRow(table, version, &cursor.version_rows[0]);
+                return S.borrowRow(table, version, cursor.version_rows.get(0));
             }
 
             /// Scan one fact row and resolve unique-key inner dimensions using
@@ -6065,7 +6165,7 @@ pub fn Exec(comptime config: types.Config) type {
                         const dimension=&self.tables[source.table.?];
                         self.work.stream_stats.dimension_probes+=1;
                         const visible=S.lookupVersionAt(dimension,key,self.snap) orelse {if(outer_join) continue;continue :scan;};
-                        ctx.tuple[stage]=S.borrowVersionRow(dimension,visible,&cursor.version_rows[stage]);
+                        ctx.tuple[stage]=S.borrowRow(dimension,visible,cursor.version_rows.get(stage));
                         if(source.on!=none and (try E.truth(ctx,source.on))!=true) {
                             if(!outer_join) continue :scan;
                             ctx.tuple[stage]=null;continue;
@@ -6164,7 +6264,9 @@ pub fn Exec(comptime config: types.Config) type {
                 if (!tested and dense and nonnull and try self.membershipSummary(table, target.column, predicates[0..used], bitmap, origin)) return false;
                 var ctx = self.context(null);
                 ctx.row = null;
-                var scratch: S.VersionRowScratch = undefined;
+                const scratch_rows = try self.work.takeRows(self.tables, 1);
+                defer self.work.giveRows(&scratch_rows);
+                const scratch = scratch_rows.get(0);
                 const base: u64 = @bitCast(origin);
                 var lane_stats: FactLaneStats = .{};
                 var has_null = false;
@@ -6195,7 +6297,7 @@ pub fn Exec(comptime config: types.Config) type {
                                 } else {
                                     if (row_cells == null) {
                                         const version = S.visibleAt(table, slot, self.snap) orelse return null;
-                                        row_cells = S.borrowVersionRow(table, version, &scratch);
+                                        row_cells = S.borrowRow(table, version, scratch);
                                         ctx.tuple[0] = row_cells;
                                     }
                                     const passes = (try E.truth(&ctx, test_.conjunct)) == true;
@@ -6210,7 +6312,7 @@ pub fn Exec(comptime config: types.Config) type {
                             if (generic_count == 0) continue;
                             if (row_cells == null) {
                                 const version = S.visibleAt(table, slot, self.snap) orelse return null;
-                                row_cells = S.borrowVersionRow(table, version, &scratch);
+                                row_cells = S.borrowRow(table, version, scratch);
                                 ctx.tuple[0] = row_cells;
                             }
                             for (generic[0..generic_count]) |id| {
@@ -7184,13 +7286,16 @@ pub fn Exec(comptime config: types.Config) type {
                         }
                     }
                 }
-                var ctx=self.context(outer);var fact:[config.columns]V.Cell=undefined;
-                var tuple_rows: TupleRows = undefined;
+                var ctx=self.context(outer);
+                // The fact row holds only its join key: one workspace row.
+                const fact_rows=try self.work.takeRowsIf(true,self.tables,1);defer self.work.giveRows(&fact_rows);const fact=fact_rows.get(0);
+                var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
+                defer self.work.giveRows(&tuple_rows);
                 var key_cells:[config.list_keys]*const V.Cell=undefined;
                 for(0..span) |key_index| {
                     const input=partial+key_index*stride;if(factorRows(input).*==0) continue;
                     self.work.stream_stats.factor_keys+=1;
-                    fact[join_key.column]=.{.integer=@intCast(@as(i128,bounds.low)+key_index)};ctx.row=null;ctx.tuple[0]=&fact;
+                    fact[join_key.column]=.{.integer=@intCast(@as(i128,bounds.low)+key_index)};ctx.row=null;ctx.tuple[0]=fact.ptr;
                     var matched=true;
                     for(p.sources[1..p.source_count],1..) |source,stage| {
                         try self.session.checkpoint();var temporary:V.Cell=undefined;
@@ -7199,7 +7304,7 @@ pub fn Exec(comptime config: types.Config) type {
                         self.work.stream_stats.dimension_probes+=1;
                         const dimension=&self.tables[source.table.?];
                         const visible=S.lookupVersionAt(dimension,key,self.snap) orelse {matched=false;break;};
-                        ctx.tuple[stage]=S.borrowVersionRow(dimension,visible,&tuple_rows[stage]);
+                        ctx.tuple[stage]=S.borrowRow(dimension,visible,tuple_rows.get(stage));
                         if(source.on!=none and (try E.truth(&ctx,source.on))!=true) {matched=false;break;}
                     }
                     if(!matched) continue;
@@ -8825,7 +8930,9 @@ pub fn Exec(comptime config: types.Config) type {
                 dimension.classes = 0;
                 var ctx = self.context(outer);
                 ctx.row = null;
-                var scratch: S.VersionRowScratch = undefined;
+                const scratch_rows = try self.work.takeRows(self.tables, 1);
+                defer self.work.giveRows(&scratch_rows);
+                const scratch = scratch_rows.get(0);
                 var record: [star_labels + star_max]V.Cell = undefined;
                 const keys = S.scanColumn(t, dimension.pk);
                 const dense = t.summary.rows == @as(i64, @intCast(t.scan_high));
@@ -8861,7 +8968,7 @@ pub fn Exec(comptime config: types.Config) type {
                             // A text code seen for the first time, or NULL.
                             if (row_cells == null) {
                                 const version = S.visibleAt(t, slot, self.snap) orelse continue :rows;
-                                row_cells = S.borrowVersionRow(t, version, &scratch);
+                                row_cells = S.borrowRow(t, version, scratch);
                                 ctx.tuple[index] = row_cells;
                             }
                             const passes = (try E.truth(&ctx, test_.conjunct)) == true;
@@ -8872,7 +8979,7 @@ pub fn Exec(comptime config: types.Config) type {
                         }
                         if (row_cells == null and (generic_count != 0 or dimension.label_count != 0)) {
                             const version = S.visibleAt(t, slot, self.snap) orelse continue;
-                            row_cells = S.borrowVersionRow(t, version, &scratch);
+                            row_cells = S.borrowRow(t, version, scratch);
                             ctx.tuple[index] = row_cells;
                         }
                         for (generic[0..generic_count]) |conjunct| {
@@ -9657,7 +9764,9 @@ pub fn Exec(comptime config: types.Config) type {
                     const labels = scan.laneLabels(index);
                     var ctx = scan.context;
                     var fact: [config.columns]V.Cell = undefined;
-                    var tuple_rows: TupleRows = undefined;
+                    var lane_rows: [config.relations]S.VersionRowScratch = undefined;
+                    const lane_width = @typeInfo(S.VersionRowScratch).array.len;
+                    const tuple_rows: TupleRows = .{ .cells = @as([*]V.Cell, @ptrCast(&lane_rows))[0 .. config.relations * lane_width], .width = lane_width };
                     var probes: usize = 0;
                     defer scan.probes[index] += probes;
                     const first = &scan.tables[scan.sources[1].table.?];
@@ -9674,7 +9783,7 @@ pub fn Exec(comptime config: types.Config) type {
                             probes += 1;
                             const dimension = &scan.tables[source.table.?];
                             const visible = S.lookupVersionAt(dimension, key, scan.snap) orelse continue :keys;
-                            ctx.tuple[stage] = S.borrowVersionRow(dimension, visible, &tuple_rows[stage]);
+                            ctx.tuple[stage] = S.borrowRow(dimension, visible, tuple_rows.get(stage));
                             switch (laneTruth(&ctx, scan.pool, source.on)) {
                                 .yes => {},
                                 .no, .unknown => continue :keys,
@@ -9788,10 +9897,10 @@ pub fn Exec(comptime config: types.Config) type {
                 count: usize = 0,
             };
 
-            fn dateGroupIndex(self: *Query, keys: *DateKeys, day_index: usize, value: V.Cell, expression: u16, column: *const ast.Node, ctx: *E.Context, row_values: *[config.columns]V.Cell) Error!usize {
+            fn dateGroupIndex(self: *Query, keys: *DateKeys, day_index: usize, value: V.Cell, expression: u16, column: *const ast.Node, ctx: *E.Context, row_values: []V.Cell) Error!usize {
                 const encoded = &self.work.refs[keys.days + day_index];
                 row_values[column.column] = value;
-                ctx.tuple[0] = row_values;
+                ctx.tuple[0] = row_values.ptr;
                 const formatted = try E.eval(ctx, expression);
                 self.work.stream_stats.dimension_date_keys += 1;
                 const hash = if (formatted == .null_value) @as(usize, 0x9e3779b9) else V.hash(&formatted);
@@ -9936,7 +10045,9 @@ pub fn Exec(comptime config: types.Config) type {
                 const dense = first.summary.rows == @as(i64, @intCast(first.scan_high));
                 const label_bit = S.columnBit(label.column);
                 const probe_bit = S.columnBit(second_probe);
-                var tuple_row: S.VersionRowScratch = undefined;
+                const tuple_row_rows = try self.work.takeRows(self.tables, 1);
+                defer self.work.giveRows(&tuple_row_rows);
+                const tuple_row = tuple_row_rows.get(0);
                 var block: usize = 0;
                 while (block < first.scan_high) : (block += 64) {
                     const count = @min(@as(usize, 64), first.scan_high - block);
@@ -9956,7 +10067,7 @@ pub fn Exec(comptime config: types.Config) type {
                                 const probe_key: V.Cell = .{ .integer = S.scanValue(first, second_probe, slot) };
                                 const visible = S.lookupVersionAt(dimension, &probe_key, self.snap);
                                 self.work.refs[at] = if (visible == null) absent else if (label.relation == 2) blk: {
-                                    const value = S.borrowVersionRow(dimension, visible.?, &tuple_row)[label.column];
+                                    const value = S.borrowRow(dimension, visible.?, tuple_row)[label.column];
                                     break :blk try self.internLabel(&value, capacity, record_cells, buckets, slots, dictionary, &group_ids);
                                 } else present_label;
                             }
@@ -10092,8 +10203,11 @@ pub fn Exec(comptime config: types.Config) type {
                     if (try self.laneDimensionMap(p, labels[0], join_column, keys, key_span, capacity, record_cells, mapping, buckets, slots, dictionary)) |lane_map| return lane_map;
                 }
                 const first_record=self.work.cell_low;
-                var ctx=self.context(null);var fact:[config.columns]V.Cell=undefined;ctx.row=null;ctx.tuple[0]=&fact;
-                var tuple_rows: TupleRows = undefined;
+                var ctx=self.context(null);
+                // The fact row holds only its join key: one workspace row.
+                const fact_rows=try self.work.takeRowsIf(true,self.tables,1);defer self.work.giveRows(&fact_rows);const fact=fact_rows.get(0);ctx.row=null;ctx.tuple[0]=fact.ptr;
+                var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
+                defer self.work.giveRows(&tuple_rows);
                 var values: [config.list_keys]*const V.Cell = undefined;
                 // With a proven class dictionary only class representatives
                 // are evaluated; spreadClasses maps the other keys after.
@@ -10120,7 +10234,7 @@ pub fn Exec(comptime config: types.Config) type {
                         self.work.stream_stats.dimension_probes+=1;
                         const dimension=&self.tables[source.table.?];
                         const visible=S.lookupVersionAt(dimension,key,self.snap) orelse {matched=false;break;};
-                        ctx.tuple[stage]=S.borrowVersionRow(dimension,visible,&tuple_rows[stage]);
+                        ctx.tuple[stage]=S.borrowRow(dimension,visible,tuple_rows.get(stage));
                         if(source.on!=none and (try E.truth(&ctx,source.on))!=true) {matched=false;break;}
                     }
                     if(!matched) continue;
@@ -10959,14 +11073,17 @@ pub fn Exec(comptime config: types.Config) type {
             /// read labels without evaluating SQL. A failed pre-evaluation
             /// leaves the value for the lazy path to resolve in scan order.
             fn resolveDateKeys(self: *Query, keys: *DateKeys, input: *const DimensionTransitions, scan: DimensionScan) bool {
-                var date_values: [config.columns]V.Cell = undefined;
+                // One workspace row: dateGroupIndex sets only the date key.
+                const date_rows = self.work.takeRowsIf(true, self.tables, 1) catch return false;
+                defer self.work.giveRows(&date_rows);
+                const date_values = date_rows.get(0);
                 var date_context = self.context(null);
                 for (0..scan.fact_span) |index| {
                     if (self.work.refs[keys.days + index] != absent) continue;
                     const null_bucket = index == scan.fact_span - 1;
                     if (null_bucket and scan.fact_nonnull) continue;
                     const value: V.Cell = if (null_bucket) .null_value else dimensionMemoValue(input.fact_key, @intCast(@as(i128, scan.fact_low) + index));
-                    _ = self.dateGroupIndex(keys, index, value, input.fact_key_id, &input.fact_key, &date_context, &date_values) catch return false;
+                    _ = self.dateGroupIndex(keys, index, value, input.fact_key_id, &input.fact_key, &date_context, date_values) catch return false;
                 }
                 return true;
             }
@@ -11108,7 +11225,10 @@ pub fn Exec(comptime config: types.Config) type {
                 const outer = &F.dictionaries[first];
                 const width = F.dictionaries[second].count;
                 const counts = entry.plane(0);
-                var date_values: [config.columns]V.Cell = undefined;
+                // One workspace row: dateGroupIndex sets only the date key.
+                const date_rows = try self.work.takeRowsIf(true, self.tables, 1);
+                defer self.work.giveRows(&date_rows);
+                const date_values = date_rows.get(0);
                 var date_context = self.context(null);
                 var grouped: usize = 0;
                 for (outer.representatives()[0..outer.count], 0..) |key, ordinal| {
@@ -11126,7 +11246,7 @@ pub fn Exec(comptime config: types.Config) type {
                             if (cached != absent) break :blk @as(usize, cached);
                             break :blk try self.dateGroupIndex(formatted_keys, fact_index,
                                 dimensionMemoValue(input.fact_key, @intCast(@as(i128, scan.fact_low) + fact_index)),
-                                input.fact_key_id, &input.fact_key, &date_context, &date_values);
+                                input.fact_key_id, &input.fact_key, &date_context, date_values);
                         } else fact_index;
                         const state = partial + value * scan.stride;
                         factorRows(state).* += rows;
@@ -11148,7 +11268,10 @@ pub fn Exec(comptime config: types.Config) type {
                 const join_column = input.join_column;
                 const fact_key = &input.fact_key;
                 const dense = table.summary.rows == @as(i64, @intCast(table.scan_high));
-                var date_values: [config.columns]V.Cell = undefined;
+                // One workspace row: dateGroupIndex sets only the date key.
+                const date_rows = try self.work.takeRowsIf(true, self.tables, 1);
+                defer self.work.giveRows(&date_rows);
+                const date_values = date_rows.get(0);
                 var date_context = self.context(null);
                 var start: usize = 0;
                 while (start < table.scan_high) : (start += 64) {
@@ -11173,7 +11296,7 @@ pub fn Exec(comptime config: types.Config) type {
                             const cached = self.work.refs[formatted_keys.days + fact_index];
                             if (cached != absent) break :blk @as(usize, cached);
                             break :blk try self.dateGroupIndex(formatted_keys, fact_index,
-                                if (has_key) dimensionMemoValue(fact_key.*, scalar) else .null_value, input.fact_key_id, fact_key, &date_context, &date_values);
+                                if (has_key) dimensionMemoValue(fact_key.*, scalar) else .null_value, input.fact_key_id, fact_key, &date_context, date_values);
                         } else fact_index;
                         const state = partial + value * scan.stride;
                         factorRows(state).* += 1;
@@ -11971,7 +12094,9 @@ pub fn Exec(comptime config: types.Config) type {
                 const representatives = entry.representatives();
                 const ids = entry.classIds();
                 const class_ordinals = entry.classOrdinals();
-                var scratch: S.VersionRowScratch = undefined;
+                const scratch_rows = try self.work.takeRows(self.tables, 1);
+                defer self.work.giveRows(&scratch_rows);
+                const scratch = scratch_rows.get(0);
                 var count: usize = 0;
                 for (ordinals, 0..) |*ordinal, offset| {
                     if (offset % 256 == 0) try self.session.checkpoint();
@@ -11987,7 +12112,7 @@ pub fn Exec(comptime config: types.Config) type {
                         count += 1;
                         continue;
                     }
-                    const fact_row = S.versionValues(dimension, version, &scratch);
+                    const fact_row = S.versionValues(dimension, version, scratch);
                     var id: u64 = 0;
                     var row_digits: [F.max_class_columns]u8 = @splat(0);
                     for (class_columns[0..class_count], 0..) |column, position| {
@@ -13771,6 +13896,8 @@ pub fn Exec(comptime config: types.Config) type {
                 // WHERE is judged on the complete row of an outer join.
                 const early=!outer_stream and p.source_count>1 and self.earlyAvailable(p.where,p.source_count-1) and self.prefixJoinsSafe(p);
                 var cursor:StreamCursor=.{.complete_filter=complete_filter};
+                const cursor_rows = try cursor.take(self, p);
+                defer self.work.giveRows(&cursor_rows);
                 self.prepareStreamCursor(p,&cursor,early);
                 if (p.key_count == 0) {
                     var states: [config.block_aggregates]Accumulator = undefined;
@@ -14141,7 +14268,8 @@ pub fn Exec(comptime config: types.Config) type {
             /// DISTINCT runs collapsed, and the fold runs in order.
             fn collectAggregate(self: *Query, p: *const B.Plan, agg: *const B.Agg, tuples: Tuples, order: u32, first: usize, end: usize, outer: ?*const E.Context) Error!V.Cell {
                 var ctx = self.context(outer);
-                var tuple_rows: TupleRows = undefined;
+                var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
+                defer self.work.giveRows(&tuple_rows);
                 const at = self.mark();
                 defer self.release(at);
                 // Up to 24 values (a hypothetical-set aggregate's direct
@@ -14283,7 +14411,8 @@ pub fn Exec(comptime config: types.Config) type {
             fn aggregate(self: *Query, p: *const B.Plan, agg: *const B.Agg, tuples: Tuples, order: u32, first: usize, end: usize, outer: ?*const E.Context) Error!V.Cell {
                 if (ast.collectingAggregate(agg.kind) or self.inputNode(agg.arg)) return self.collectAggregate(p, agg, tuples, order, first, end, outer);
                 var ctx = self.context(outer);
-                var tuple_rows: TupleRows = undefined;
+                var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
+                defer self.work.giveRows(&tuple_rows);
                 var acc: Accumulator = .{};
                 const at = self.mark();
                 defer self.release(at);
@@ -14396,7 +14525,7 @@ pub fn Exec(comptime config: types.Config) type {
                     if (comparison != 0) return comparison;
                     // Match the materialized stable sort when every SQL
                     // sort key ties, regardless of heap slot reuse.
-                    const row_cells = self.sorter.query.work.cells;
+                    const row_cells = self.sorter.query.work.cells[0..];
                     return V.compare(&row_cells[a + self.ordinal_column], &row_cells[b + self.ordinal_column]);
                 }
             };
@@ -14546,6 +14675,8 @@ pub fn Exec(comptime config: types.Config) type {
             fn streamProjection(self: *Query, p: *const B.Plan) Error!List {
                 var ctx = self.context(null);
                 var cursor: StreamCursor = .{};
+                const cursor_rows = try cursor.take(self, p);
+                defer self.work.giveRows(&cursor_rows);
                 // The admitted WHERE and join expressions can be checked
                 // early. Also allow a compact prefix to reject a whole
                 // block before the first tuple or dimension probe.
@@ -14734,7 +14865,8 @@ pub fn Exec(comptime config: types.Config) type {
             fn sortedGroupingSets(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!List {
                 const tuples = try self.join(p, outer);
                 var ctx = self.context(outer);
-                var tuple_rows: TupleRows = undefined;
+                var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
+                defer self.work.giveRows(&tuple_rows);
                 const n = tuples.count;
                 const key_width: u32 = @intCast(p.key_count);
                 const amount = @mulWithOverflow(@as(usize, n), @as(usize, key_width));
@@ -14829,6 +14961,8 @@ pub fn Exec(comptime config: types.Config) type {
                 const fold = streamed and self.rollupCanFold(p);
                 const first_prefix = if (fold) p.key_count else 0;
                 var ctx=self.context(outer);var cursor:StreamCursor=.{};var row_index:usize=0;
+                const cursor_rows = try cursor.take(self, p);
+                defer self.work.giveRows(&cursor_rows);
                 const early=streamed and p.source_count>1 and self.earlyAvailable(p.where,p.source_count-1) and self.prefixJoinsSafe(p);
                 if(streamed) self.prepareStreamCursor(p,&cursor,early);
                 while(true) {
@@ -14982,7 +15116,8 @@ pub fn Exec(comptime config: types.Config) type {
                     if (mask == 0) _ = try self.groupingSetRecord(p, keys[0..p.key_count], set, 0, buckets, slots, tickets, &groups, capacity, record_cells, ordinary_cells, &distinct);
                 }
                 var ctx = self.context(outer);
-                var tuple_rows: TupleRows = undefined;
+                var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
+                defer self.work.giveRows(&tuple_rows);
                 for (0..tuples.count) |row_index| {
                     try self.session.checkpoint();
                     self.setTuple(p, &ctx, &tuple_rows, tuples, row_index);
@@ -15639,7 +15774,8 @@ pub fn Exec(comptime config: types.Config) type {
             noinline fn lockedRows(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!List {
                 const tuples = try self.join(p, outer);
                 var ctx = self.context(outer);
-                var tuple_rows: TupleRows = undefined;
+                var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
+                defer self.work.giveRows(&tuple_rows);
                 const stride = p.width + p.carry_count + 1;
                 var list: List = .{ .start = @intCast(self.work.ref_low) };
                 for (0..tuples.count) |index| {
@@ -15786,7 +15922,8 @@ pub fn Exec(comptime config: types.Config) type {
                 }
                 if (c.function != none or c.values != none or c.correlated or c.decor.count != 0) return error.SerializationFailure;
                 var ctx = self.context(outer);
-                var tuple_rows: TupleRows = undefined;
+                var tuple_rows = try self.work.takeRows(self.tables, config.relations);
+                defer self.work.giveRows(&tuple_rows);
                 var cursor: usize = 0;
                 for (0..c.source_count) |index| {
                     const source = &c.sources[index];
@@ -15795,7 +15932,7 @@ pub fn Exec(comptime config: types.Config) type {
                         const cell = versions[cursor];
                         cursor += 1;
                         const version: u32 = if (cell == .integer) @truncate(@as(u64, @bitCast(cell.integer))) else 0;
-                        ctx.tuple[index] = if (cell == .integer) S.borrowVersionRow(&self.tables[table], version, &tuple_rows[index]) else null;
+                        ctx.tuple[index] = if (cell == .integer) S.borrowRow(&self.tables[table], version, tuple_rows.get(index)) else null;
                     } else {
                         const width = self.plans.items[source.plan].carry_count;
                         const row_at = (try self.rebuildRow(source.plan, versions[cursor..][0..width], outer)) orelse return null;
@@ -15893,7 +16030,8 @@ pub fn Exec(comptime config: types.Config) type {
                 const rows = try self.sourceRows(source, outer, false, 0, none);
                 const ids: []const u16 = if (child.decor.count != 0) child.decor.outer[0..child.decor.count] else cache.memo_keys.probe[0..cache.memo_keys.count];
                 var ctx = self.context(outer);
-                var tuple_rows: TupleRows = undefined;
+                var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
+                defer self.work.giveRows(&tuple_rows);
                 self.work.stream_stats.class_orders += 1;
                 // The first rows are read in table order until the subquery
                 // has built a class: only then is it known how many
@@ -15902,7 +16040,7 @@ pub fn Exec(comptime config: types.Config) type {
                 var settled: usize = 0;
                 while (settled < all.len and cache.part == no_part) : (settled += 1) {
                     try self.session.checkpoint();
-                    ctx.tuple[0] = self.rowOf(source, all[settled], &tuple_rows[0]);
+                    ctx.tuple[0] = self.rowOf(source, all[settled], tuple_rows.get(0));
                     ctx.row = null;
                     if (!try keep(&ctx, p.where, null)) continue;
                     self.groupAdd(p, &ctx, &groups) catch |err| return if (groups.full) null else err;
@@ -15912,7 +16050,7 @@ pub fn Exec(comptime config: types.Config) type {
                     const parts = cache.parts;
                     for (all[settled..]) |handle| {
                         try self.session.checkpoint();
-                        ctx.tuple[0] = self.rowOf(source, handle, &tuple_rows[0]);
+                        ctx.tuple[0] = self.rowOf(source, handle, tuple_rows.get(0));
                         ctx.row = null;
                         // The subquery's key for this row, as the subquery
                         // will read it; a NULL key asks nothing and goes
@@ -15981,7 +16119,8 @@ pub fn Exec(comptime config: types.Config) type {
                 const tuples = joined catch |err| return if (groups.full or self.reorderOf(p)) null else err;
                 var ctx = self.context(outer);
                 ctx.row = null;
-                var tuple_rows: TupleRows = undefined;
+                var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
+                defer self.work.giveRows(&tuple_rows);
                 for (0..tuples.count) |index| {
                     self.setTuple(p, &ctx, &tuple_rows, tuples, index);
                     self.groupAdd(p, &ctx, &groups) catch |err| return if (groups.full) null else err;
@@ -16021,7 +16160,9 @@ pub fn Exec(comptime config: types.Config) type {
             /// min / max of an index's first element: the first visible
             /// non-NULL entry from the end that holds it.
             fn indexExtreme(self: *Query, table: *const S.Table, agg: *const B.Agg, which: u8) Error!V.Cell {
-                var row_scratch: S.VersionRowScratch = undefined;
+                const row_scratch_rows = try self.work.takeRows(self.tables, 1);
+                defer self.work.giveRows(&row_scratch_rows);
+                const row_scratch = row_scratch_rows.get(0);
                 const index = &table.indexes[which];
                 const descending = index.options[0] & 1 != 0;
                 const backward = (agg.kind == .max) != descending;
@@ -16031,7 +16172,7 @@ pub fn Exec(comptime config: types.Config) type {
                 while (S.scanNext(table, which, &scan)) |version| {
                     try self.session.checkpoint();
                     if (S.visibleAt(table, table.versions[version].rowSlot(), self.snap) != version) continue;
-                    return S.borrowVersionRow(table, version, &row_scratch)[index.keys[0]];
+                    return S.borrowRow(table, version, row_scratch)[index.keys[0]];
                 }
                 return .null_value;
             }
@@ -16916,13 +17057,15 @@ pub fn Exec(comptime config: types.Config) type {
             var runner: Query = .{ .tables = tables, .source = source, .pool = pool, .plans = plans, .snap = snap, .session = &active, .work = work };
             runner.hook = .{ .ptr = &runner, .run = Query.subquery };
             var ctx = runner.context(null);
-            var scratch: S.VersionRowScratch = undefined;
+            const scratch_rows = try work.takeRows(tables, 1);
+            defer work.giveRows(&scratch_rows);
+            const scratch = scratch_rows.get(0);
             var found: usize = 0;
             const mark = work.values.used;
             for (0..table.row_high) |slot| {
                 try active.checkpoint();
                 const version = S.visibleAt(table, slot, snap) orelse continue;
-                ctx.tuple[0] = S.borrowVersionRow(table, version, &scratch);
+                ctx.tuple[0] = S.borrowRow(table, version, scratch);
                 const kept = try keep(&ctx, p.where, null);
                 work.values.used = mark;
                 if (!kept) continue;
@@ -16952,11 +17095,12 @@ pub fn Exec(comptime config: types.Config) type {
                 session: *const value_module.Session,
                 work: *Work,
                 ctx: *E.Context,
-                rows: *[2]S.VersionRowScratch,
+                /// Two workspace rows (Work.takeRows).
+                rows: *const TupleRows,
 
                 fn key(self: *const @This(), slot: u32, column: u16, which: usize) Error!V.Cell {
                     const version = S.visibleAt(self.table, slot, self.snap) orelse return error.InternalError;
-                    self.ctx.tuple[0] = S.borrowVersionRow(self.table, version, &self.rows[which]);
+                    self.ctx.tuple[0] = S.borrowRow(self.table, version, self.rows.get(which));
                     self.ctx.row = null;
                     return E.eval(self.ctx, self.p.targets[column]);
                 }
@@ -16981,7 +17125,8 @@ pub fn Exec(comptime config: types.Config) type {
                 }
             };
             var ctx = runner.context(null);
-            var rows: [2]S.VersionRowScratch = undefined;
+            const rows = try work.takeRows(tables, 2);
+            defer work.giveRows(&rows);
             const sorter: SlotSorter = .{ .p = p, .table = table, .snap = snap, .session = &active, .work = work, .ctx = &ctx, .rows = &rows };
             _ = try sort_module.mergeSort(items, scratch, &sorter);
         }
@@ -17137,7 +17282,7 @@ pub fn Exec(comptime config: types.Config) type {
         }
 
         /// WHERE keeps a row only when the predicate is TRUE.
-        pub fn keep(ctx: *E.Context, where: u16, row: ?*const E.Row) Error!bool {
+        pub fn keep(ctx: *E.Context, where: u16, row: ?[*]const V.Cell) Error!bool {
             if (where == none) return true;
             ctx.row = row;
             return (try E.truth(ctx, where)) == true;
@@ -17212,7 +17357,7 @@ pub fn Exec(comptime config: types.Config) type {
                 };
                 const slot: u1 = 1 - memo.last;
                 memo.versions[slot] = empty;
-                sorter.ctx.row = S.borrowVersionRow(sorter.table, version, sorter.row_scratch);
+                sorter.ctx.row = S.borrowRow(sorter.table, version, sorter.row_scratch);
                 for (sorter.query.order[0..sorter.query.order_count], 0..) |*key, index| {
                     if (sorter.ctx.pool.nodes[key.expr].kind != .column) memo.cells[slot][index] = try E.eval(sorter.ctx, key.expr);
                 }
@@ -17226,7 +17371,7 @@ pub fn Exec(comptime config: types.Config) type {
             ctx: *E.Context,
             table: *const S.Table,
             query: *const B.Select,
-            row_scratch: *S.VersionRowScratch,
+            row_scratch: []V.Cell,
             memo: ?*KeyMemo = null,
 
             pub fn order(self: *const Sorter, left: u32, right: u32) Error!i8 {
@@ -17236,12 +17381,12 @@ pub fn Exec(comptime config: types.Config) type {
                     var av: V.Cell = undefined;
                     var bv: V.Cell = undefined;
                     const a: *const V.Cell = if (node.kind == .column) S.borrowVersionCell(self.table, left, node.column, &av) else if (self.memo) |memo| &(try memo.row(self, left))[index] else blk: {
-                        self.ctx.row = S.borrowVersionRow(self.table, left, self.row_scratch);
+                        self.ctx.row = S.borrowRow(self.table, left, self.row_scratch);
                         av = try E.eval(self.ctx, key.expr);
                         break :blk &av;
                     };
                     const b: *const V.Cell = if (node.kind == .column) S.borrowVersionCell(self.table, right, node.column, &bv) else if (self.memo) |memo| &(try memo.row(self, right))[index] else blk: {
-                        self.ctx.row = S.borrowVersionRow(self.table, right, self.row_scratch);
+                        self.ctx.row = S.borrowRow(self.table, right, self.row_scratch);
                         bv = try E.eval(self.ctx, key.expr);
                         break :blk &bv;
                     };
@@ -17278,7 +17423,7 @@ pub fn Exec(comptime config: types.Config) type {
 
         const IntegerKey = struct { rank: u64, null_rank: bool };
         const IntegerEntry = struct {
-            keys: [config.columns]IntegerKey = undefined,
+            keys: [config.list_keys]IntegerKey = undefined,
             version: u32,
             ordinal: u32,
         };
@@ -17304,7 +17449,7 @@ pub fn Exec(comptime config: types.Config) type {
         fn integerOrder(pool: *const Ast.Pool, query: *const B.Select) bool {
             // Entries hold a rank per key in a row-wide array: a longer
             // list (a column repeated) sorts in the general path.
-            if (query.order_count > config.columns) return false;
+            if (query.order_count > config.list_keys) return false;
             for (query.order[0..query.order_count]) |key| {
                 const node = &pool.nodes[key.expr];
                 if (node.kind != .column or !value_module.integral(node.ty)) return false;
@@ -17407,9 +17552,8 @@ pub fn Exec(comptime config: types.Config) type {
 
         /// Integer top-K entries for OFFSET + LIMIT past the inline capacity,
         /// taken from the free workspace cells (the caller restores
-        /// cell_low): empty when they do not fit or the workspace is inline.
+        /// cell_low): empty when they do not fit.
         fn integerTopKSpill(work: *Work, limit: u64) []IntegerEntry {
-            if (comptime !config.external_workspace) return &.{};
             const free = work.cell_high -| work.cell_low;
             const wanted: usize = @intCast(@min(limit, @as(u64, free)) + 1);
             const bytes = wanted * @sizeOf(IntegerEntry);
@@ -17423,13 +17567,13 @@ pub fn Exec(comptime config: types.Config) type {
         /// A NOT NULL integer sort key after the first, read in place.
         const LaterKey = struct { column: S.ScanColumn, descending: bool, nulls_first: bool };
 
-        noinline fn integerTopK(ctx: *E.Context, table: *const S.Table, row_scratch: *S.VersionRowScratch, query: *const B.Select, snap: storage.Snapshot, indices: []u32, committed_only: bool, stats: *ReadStats, comptime projected: bool,
+        noinline fn integerTopK(ctx: *E.Context, table: *const S.Table, row_scratch: []V.Cell, query: *const B.Select, snap: storage.Snapshot, indices: []u32, committed_only: bool, stats: *ReadStats, comptime projected: bool,
             spill: []IntegerEntry) Error!usize {
             var inline_entries: [integer_topk_capacity + 1]IntegerEntry = undefined;
             // Past the inline capacity the caller lends workspace storage.
             const entries: []IntegerEntry = if (query.limit <= integer_topk_capacity) inline_entries[0..] else spill;
             if (query.limit > integer_topk_capacity and spill.len < query.limit + 1) return error.InternalError;
-            var keys: [config.columns]IntegerOrder = undefined;
+            var keys: [config.list_keys]IntegerOrder = undefined;
             const current = committed_only and table.summary.valid and table.summary.csn <= snap.csn;
             for (query.order[0..query.order_count], 0..) |key, column| {
                 const index = ctx.pool.nodes[key.expr].column;
@@ -17447,7 +17591,7 @@ pub fn Exec(comptime config: types.Config) type {
             var predicates: [config.predicates]Query.CompactPredicate = undefined;
             var predicate_count: usize = 0;
             if (projected and !Query.compactPredicates(ctx.pool, query.where, table, &predicates, &predicate_count, ctx.session)) return error.InternalError;
-            var later: [config.columns]LaterKey = undefined;
+            var later: [config.list_keys]LaterKey = undefined;
             const later_count: usize = if (projected) query.order_count - 1 else 0;
             for (keys[1..][0..later_count], later[0..later_count]) |key, *item| item.* = .{ .column = S.scanColumn(table, key.column), .descending = key.descending, .nulls_first = key.nulls_first };
             if (projected) {
@@ -17476,7 +17620,7 @@ pub fn Exec(comptime config: types.Config) type {
                     break :blk @intCast(slot);
                 } else blk: {
                     const visible = S.visibleAt(table, slot, snap) orelse continue;
-                    if (!try keep(ctx, query.where, S.borrowVersionRow(table, visible, row_scratch))) continue;
+                    if (!try keep(ctx, query.where, S.borrowRow(table, visible, row_scratch))) continue;
                     break :blk visible;
                 };
                 const candidate: u32 = if (used < count) @intCast(used) else spare;
@@ -17547,7 +17691,7 @@ pub fn Exec(comptime config: types.Config) type {
             if (!S.hasCompactScan(table) or !committed_only or !table.summary.valid or
                 table.summary.csn > snap.csn or table.scan_high != table.row_high or
                 table.truncate_csn > snap.csn or snap.own(table.pending_truncate.owner) or
-                query.order_count == 0 or query.order_count > config.columns or !topKFilterable(pool, table, query.where, session)) return false;
+                query.order_count == 0 or query.order_count > config.list_keys or !topKFilterable(pool, table, query.where, session)) return false;
             for (query.order[0..query.order_count]) |key| {
                 const column = pool.nodes[key.expr].column;
                 if (!table.columns[column].not_null and table.summary.columns[column].nonnull != table.summary.rows) return false;
@@ -17594,7 +17738,7 @@ pub fn Exec(comptime config: types.Config) type {
         /// density, regardless of physical layout. Probe in ORDER BY direction.
         /// A bounded failed speculation retries the ordinary scan, charging all
         /// work already done. Only repeatable plans may take this path.
-        noinline fn densePrimaryScan(ctx: *E.Context, table: *const S.Table, row_scratch: *S.VersionRowScratch, query: *const B.Select, snap: storage.Snapshot, indices: []u32, committed_only: bool, stats: *ReadStats) Error!?usize {
+        noinline fn densePrimaryScan(ctx: *E.Context, table: *const S.Table, row_scratch: []V.Cell, query: *const B.Select, snap: storage.Snapshot, indices: []u32, committed_only: bool, stats: *ReadStats) Error!?usize {
             if (config.ordered_probe_rows == 0 or !committed_only or !table.summary.valid or table.summary.csn > snap.csn) return null;
             const column = table.primary_column orelse return null;
             const key = &ctx.pool.nodes[query.order[0].expr];
@@ -17618,7 +17762,7 @@ pub fn Exec(comptime config: types.Config) type {
                 probes += 1;stats.key_probes += 1;
                 const value: V.Cell = .{ .integer = @intCast(current) };
                 const version = S.lookupVersionAt(table, &value, snap) orelse { stats.key_fallbacks += 1; return null; };
-                if (!try keep(ctx, query.where, S.borrowVersionRow(table, version, row_scratch))) continue;
+                if (!try keep(ctx, query.where, S.borrowRow(table, version, row_scratch))) continue;
                 indices[found] = version;found += 1;
                 if (found >= query.limit) break;
             }
@@ -17942,7 +18086,7 @@ pub fn Exec(comptime config: types.Config) type {
         /// Walks one span, appending the visible versions WHERE keeps. A
         /// backward walk restores heap order within runs of equal keys (a
         /// stable sort's tie order); `stop` ends at LIMIT rows.
-        fn walkSpan(ctx: *E.Context, table: *const S.Table, row_scratch: *S.VersionRowScratch, path: *const B.IndexPath, where: u16, snap: storage.Snapshot, span: *const S.Span, indices: []u32, found: *usize, stop: u64, session: *const value_module.Session, stats: *ReadStats) Error!void {
+        fn walkSpan(ctx: *E.Context, table: *const S.Table, row_scratch: []V.Cell, path: *const B.IndexPath, where: u16, snap: storage.Snapshot, span: *const S.Span, indices: []u32, found: *usize, stop: u64, session: *const value_module.Session, stats: *ReadStats) Error!void {
             const which: usize = path.which;
             const backward = path.backward;
             var scan = S.indexScan(table, which, span, backward);
@@ -17951,7 +18095,7 @@ pub fn Exec(comptime config: types.Config) type {
                 try session.checkpoint();
                 stats.index_entries += 1;
                 if (S.visibleAt(table, table.versions[version].rowSlot(), snap) != version) continue;
-                if (!try keep(ctx, where, S.borrowVersionRow(table, version, row_scratch))) continue;
+                if (!try keep(ctx, where, S.borrowRow(table, version, row_scratch))) continue;
                 if (backward and found.* != run_start and !S.sameIndexKey(table, which, indices[found.* - 1], version)) {
                     reverseRun(indices[run_start..found.*]);
                     if (found.* >= stop) return;
@@ -18039,7 +18183,7 @@ pub fn Exec(comptime config: types.Config) type {
 
         /// Equality through a hash index: the chain's visible versions
         /// WHERE keeps, in heap order.
-        fn hashCandidates(ctx: *E.Context, table: *const S.Table, row_scratch: *S.VersionRowScratch, which: usize, where: u16, snap: storage.Snapshot, span: *const S.Span, indices: []u32, session: *const value_module.Session, stats: *ReadStats) Error!usize {
+        fn hashCandidates(ctx: *E.Context, table: *const S.Table, row_scratch: []V.Cell, which: usize, where: u16, snap: storage.Snapshot, span: *const S.Span, indices: []u32, session: *const value_module.Session, stats: *ReadStats) Error!usize {
             var cells: [config.columns]V.Cell = @splat(.null_value);
             cells[table.indexes[which].keys[0]] = span.cells[0];
             var scan = S.hashScan(table, which, &cells);
@@ -18048,7 +18192,7 @@ pub fn Exec(comptime config: types.Config) type {
                 try session.checkpoint();
                 stats.index_entries += 1;
                 if (S.visibleAt(table, table.versions[version].rowSlot(), snap) != version) continue;
-                if (!try keep(ctx, where, S.borrowVersionRow(table, version, row_scratch))) continue;
+                if (!try keep(ctx, where, S.borrowRow(table, version, row_scratch))) continue;
                 if (found == indices.len) return error.WorkspaceCapacity;
                 indices[found] = version;
                 found += 1;
@@ -18060,7 +18204,7 @@ pub fn Exec(comptime config: types.Config) type {
         /// Candidates of a bound index path: in index order when it serves
         /// ORDER BY, else in heap order (a scan's order). Null when a bound
         /// cannot be evaluated: the caller scans, as without the index.
-        fn indexCandidates(ctx: *E.Context, table: *const S.Table, row_scratch: *S.VersionRowScratch, query: *const B.Select, snap: storage.Snapshot, indices: []u32, locking: bool, session: *const value_module.Session, stats: *ReadStats) Error!?usize {
+        fn indexCandidates(ctx: *E.Context, table: *const S.Table, row_scratch: []V.Cell, query: *const B.Select, snap: storage.Snapshot, indices: []u32, locking: bool, session: *const value_module.Session, stats: *ReadStats) Error!?usize {
             // Only an ordered walk without row locks can stop at LIMIT.
             const stop: u64 = if (query.index.ordered and !locking) query.limit else 0xffffffffffffffff;
             return pathCandidates(ctx, table, row_scratch, &query.index, query.where, stop, snap, indices, session, stats);
@@ -18091,7 +18235,7 @@ pub fn Exec(comptime config: types.Config) type {
         /// Candidates of index path `path`, WHERE `where` applied: in index
         /// order when the path serves ORDER BY (stopping at `stop` rows),
         /// else in heap order. Null when a bound cannot be evaluated.
-        fn pathCandidates(ctx: *E.Context, table: *const S.Table, row_scratch: *S.VersionRowScratch, path: *const B.IndexPath, where: u16, stop: u64, snap: storage.Snapshot, indices: []u32, session: *const value_module.Session, stats: *ReadStats) Error!?usize {
+        fn pathCandidates(ctx: *E.Context, table: *const S.Table, row_scratch: []V.Cell, path: *const B.IndexPath, where: u16, stop: u64, snap: storage.Snapshot, indices: []u32, session: *const value_module.Session, stats: *ReadStats) Error!?usize {
             var span: S.Span = .{};
             ctx.row = null;
             // Bounds are row-independent; a bound that fails to evaluate
@@ -18252,9 +18396,11 @@ pub fn Exec(comptime config: types.Config) type {
             // once as it is read, so a failing key fails the statement as
             // it does when every row is collected and sorted.
             const top_k = !locking and (column_order or repeatablePool(pool)) and query.order_count != 0 and query.limit <= indices.len and (query.limit < table.row_high / 2 or table.row_high > indices.len);
-            var row_scratch: S.VersionRowScratch = undefined;
+            const row_scratch_rows = try work.takeRows(tables, 1);
+            defer work.giveRows(&row_scratch_rows);
+            const row_scratch = row_scratch_rows.get(0);
             var key_memo: KeyMemo = .{};
-            const sorter: Sorter = .{ .ctx = &ctx, .table = table, .query = query, .row_scratch = &row_scratch, .memo = if (top_k and !column_order and query.order_count <= KeyMemo.width) &key_memo else null };
+            const sorter: Sorter = .{ .ctx = &ctx, .table = table, .query = query, .row_scratch = row_scratch, .memo = if (top_k and !column_order and query.order_count <= KeyMemo.width) &key_memo else null };
             const stable: StableSorter = .{ .base = &sorter };
             // `indices` hold live slots of a current projection, not versions.
             var slot_rows = false;
@@ -18265,7 +18411,7 @@ pub fn Exec(comptime config: types.Config) type {
                 .slot => |hit| {
                     if (comptime observing) observation.operation = .primary_lookup;
                     const version = hit.version;
-                    if (try keep(&ctx, query.where, S.borrowVersionRow(table, version, &row_scratch))) {
+                    if (try keep(&ctx, query.where, S.borrowRow(table, version, row_scratch))) {
                         indices[0] = version;
                         found = 1;
                     }
@@ -18277,7 +18423,7 @@ pub fn Exec(comptime config: types.Config) type {
                     stats.index_scans += 1;
                     if (comptime observing) observation.operation = .primary_lookup;
                     for (indices[0..count]) |version| {
-                        if (try keep(&ctx, query.where, S.borrowVersionRow(table, version, &row_scratch))) {
+                        if (try keep(&ctx, query.where, S.borrowRow(table, version, row_scratch))) {
                             indices[found] = version;
                             found += 1;
                         }
@@ -18285,7 +18431,7 @@ pub fn Exec(comptime config: types.Config) type {
                     break :scan;
                   }
                   if (query.index.which != B.no_index and S.hasIndexHash(table, query.index.which) and table.indexes[query.index.which].hash == query.index.hash) {
-                    if (try indexCandidates(&ctx, table, &row_scratch, query, snap, indices, locking, session, stats)) |count| {
+                    if (try indexCandidates(&ctx, table, row_scratch, query, snap, indices, locking, session, stats)) |count| {
                         if (comptime observing) observation.operation = indexOperation(&query.index);
                         found = count;
                         ordered = query.index.ordered;
@@ -18320,7 +18466,7 @@ pub fn Exec(comptime config: types.Config) type {
                         try session.checkpoint();
                         const slot = if (reverse) table.row_high - 1 - offset else offset;
                         const version = S.visibleAt(table, slot, snap) orelse continue;
-                        if (!try keep(&ctx, query.where, S.borrowVersionRow(table, version, &row_scratch))) continue;
+                        if (!try keep(&ctx, query.where, S.borrowRow(table, version, row_scratch))) continue;
                         if (found == indices.len) return work.shortOf(.matched_rows, indices.len);
                         indices[found] = version;
                         found += 1;
@@ -18329,7 +18475,7 @@ pub fn Exec(comptime config: types.Config) type {
                     break :scan;
                   }
                   if (!locking and column_order and query.order_count != 0 and query.limit <= indices.len) {
-                    if (try densePrimaryScan(&ctx, table, &row_scratch, query, snap, indices, committed_only, stats)) |count| {
+                    if (try densePrimaryScan(&ctx, table, row_scratch, query, snap, indices, committed_only, stats)) |count| {
                         if (comptime observing) observation.operation = .primary_walk;
                         found = count;ordered = true;break :scan;
                     }
@@ -18347,21 +18493,21 @@ pub fn Exec(comptime config: types.Config) type {
                   if (top_k and (query.limit <= integer_topk_capacity or spill.len != 0) and integerOrder(pool, query)) {
                     if (comptime observing) observation.operation = .integer_top_k;
                     found = if (canProjectIntegerTopK(table, pool, query, snap, committed_only, session))
-                        try integerTopK(&ctx, table, &row_scratch, query, snap, indices, committed_only, stats, true, spill)
+                        try integerTopK(&ctx, table, row_scratch, query, snap, indices, committed_only, stats, true, spill)
                     else
-                        try integerTopK(&ctx, table, &row_scratch, query, snap, indices, committed_only, stats, false, spill);
+                        try integerTopK(&ctx, table, row_scratch, query, snap, indices, committed_only, stats, false, spill);
                   } else {
                     var physical = S.PhysicalScan.init(table, synchronize_scan);
                     ranges: while (physical.next(table, table.row_high)) |range| {
                         for (range.start..range.end) |slot| {
                             try session.checkpoint();
                             const version = S.visibleAt(table, slot, snap) orelse continue;
-                            if (!try keep(&ctx, query.where, S.borrowVersionRow(table, version, &row_scratch))) continue;
+                            if (!try keep(&ctx, query.where, S.borrowRow(table, version, row_scratch))) continue;
                             if (top_k) {
                                 if (sorter.memo) |memo| {
                                     _ = try memo.row(&sorter, version);
                                 } else if (!column_order) {
-                                    ctx.row = S.borrowVersionRow(table, version, &row_scratch);
+                                    ctx.row = S.borrowRow(table, version, row_scratch);
                                     for (query.order[0..query.order_count]) |*key| if (!simple(pool, key.expr)) {
                                         _ = try E.eval(&ctx, key.expr);
                                     };
@@ -18390,7 +18536,7 @@ pub fn Exec(comptime config: types.Config) type {
                 // erroring key fails even when one row (or none) is compared.
                 for (query.order[0..query.order_count]) |*key| if (!simple(pool, key.expr)) {
                     for (indices[0..found]) |version| {
-                        ctx.row = S.borrowVersionRow(table, version, &row_scratch);
+                        ctx.row = S.borrowRow(table, version, row_scratch);
                         _ = try E.eval(&ctx, key.expr);
                     }
                 };
@@ -18410,7 +18556,7 @@ pub fn Exec(comptime config: types.Config) type {
                     if (kept >= query.limit) break;
                     const version = indices[position];
                     const newest = (try locker.lock(table_index, version)) orelse continue;
-                    if (newest != version and !try keep(&ctx, query.where, S.borrowVersionRow(table, newest, &row_scratch))) continue;
+                    if (newest != version and !try keep(&ctx, query.where, S.borrowRow(table, newest, row_scratch))) continue;
                     indices[kept] = newest;
                     kept += 1;
                 }
@@ -18426,7 +18572,7 @@ pub fn Exec(comptime config: types.Config) type {
             if (comptime observing) {
                 // Targets run once per output row, as they would publish.
                 if (!plain) for (indices[skipped..][0..rows]) |version| {
-                    ctx.row = S.borrowVersionRow(table, version, &row_scratch);
+                    ctx.row = S.borrowRow(table, version, row_scratch);
                     for (query.targets[0..query.count]) |id| _ = try E.eval(&ctx, id);
                 };
                 if (query.limit < 0xffffffffffffffff) observation.operation = .limit;
@@ -18464,7 +18610,7 @@ pub fn Exec(comptime config: types.Config) type {
             if (plain) {
                 writeHeader(query, result);
                 for (0..rows) |row_index| {
-                    const cells = S.borrowVersionRow(table, indices[skipped + row_index], &row_scratch);
+                    const cells = S.borrowRow(table, indices[skipped + row_index], row_scratch);
                     for (query.targets[0..width], 0..) |id, column| result.rows[row_index].cells[column] = cells[pool.nodes[id].column];
                 }
                 result.row_count = rows;
@@ -18478,7 +18624,7 @@ pub fn Exec(comptime config: types.Config) type {
                 work.cell_low = base + rows * width;
                 defer work.cell_low = base;
                 for (0..rows) |row_index| {
-                    const cells = S.borrowVersionRow(table, indices[skipped + row_index], &row_scratch);
+                    const cells = S.borrowRow(table, indices[skipped + row_index], row_scratch);
                     ctx.row = cells;
                     for (query.targets[0..width], 0..) |id, column| {
                         const n = &pool.nodes[id];
@@ -18493,7 +18639,7 @@ pub fn Exec(comptime config: types.Config) type {
             writeHeader(query, result);
             errdefer result.row_count = 0;
             for (0..rows) |row_index| {
-                const cells = S.borrowVersionRow(table, indices[skipped + row_index], &row_scratch);
+                const cells = S.borrowRow(table, indices[skipped + row_index], row_scratch);
                 ctx.row = cells;
                 for (query.targets[0..width], 0..) |id, column| {
                     const n = &pool.nodes[id];
@@ -18516,7 +18662,7 @@ pub fn Exec(comptime config: types.Config) type {
             for (0..table.row_high) |slot| {
                 try session.checkpoint();
                 const version = S.visibleAt(table, slot, snap) orelse continue;
-                if (!try keep(&ctx, query.where, S.borrowVersionRow(table, version, &row_scratch))) continue;
+                if (!try keep(&ctx, query.where, S.borrowRow(table, version, &row_scratch))) continue;
                 if (found == list.len) return null;
                 list[found] = version;
                 found += 1;
@@ -18535,7 +18681,7 @@ pub fn Exec(comptime config: types.Config) type {
             var row_scratch: S.VersionRowScratch = undefined;
             for (query.order[0..query.order_count]) |*key| if (!simple(pool, key.expr)) {
                 for (items) |version| {
-                    ctx.row = S.borrowVersionRow(table, version, &row_scratch);
+                    ctx.row = S.borrowRow(table, version, &row_scratch);
                     _ = try E.eval(&ctx, key.expr);
                 }
             };
@@ -18575,7 +18721,7 @@ pub fn Exec(comptime config: types.Config) type {
                     cursor.next += 1;
                     continue;
                 };
-                const cells = S.borrowVersionRow(table, version, &row_scratch);
+                const cells = S.borrowRow(table, version, &row_scratch);
                 if (!ordered and !try keep(&ctx, query.where, cells)) {
                     cursor.next += 1;
                     continue;

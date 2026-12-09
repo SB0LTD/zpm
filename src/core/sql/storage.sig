@@ -3970,6 +3970,18 @@ pub fn Storage(comptime config: types.Config) type {
             return rowAtVersion(table, version);
         }
 
+        /// borrowVersionRow into caller storage sized by the table (at least
+        /// column_count cells; workspace rows, not a config.columns array on
+        /// the stack). Integral banks decode only the table's columns; dense
+        /// versions lend their row and leave the scratch untouched.
+        pub inline fn borrowRow(table: *const Table, version: usize, scratch: []V.Cell) [*]const V.Cell {
+            if (comptime integral_enabled) if (integralBank(table)) {
+                for (scratch[0..table.column_count], 0..) |*cell, column| cell.* = readIntegral(table, version, column);
+                return scratch.ptr;
+            };
+            return rowAtVersion(table, version);
+        }
+
         /// Materialize a row the caller can modify or retain independently.
         pub inline fn copyVersionRow(table: *const Table, version: usize, destination: *VersionRow) void {
             if (comptime integral_enabled) if (integralBank(table)) {
@@ -4048,8 +4060,8 @@ pub fn Storage(comptime config: types.Config) type {
         }
 
         /// Logical values in storage column order, excluding dense padding.
-        pub inline fn versionValues(table: *const Table, version: usize, scratch: *VersionRowScratch) []const V.Cell {
-            return borrowVersionRow(table, version, scratch)[0..table.column_count];
+        pub inline fn versionValues(table: *const Table, version: usize, scratch: []V.Cell) []const V.Cell {
+            return borrowRow(table, version, scratch)[0..table.column_count];
         }
 
         pub inline fn versionCellEquals(table: *const Table, version: usize, column: usize, value: *const V.Cell) bool {
