@@ -4,12 +4,13 @@
 //! nested SELECTs, each answer checked against a model of the data.
 //!
 //! Each statement runs on a painted stack and its high-water mark is
-//! printed: the statement column lists live in the AST pool and the
-//! binders write their result in place, so the stack no longer grows with
-//! the table width the way it did (255 columns needed about 17 MiB in
-//! Debug for CREATE TABLE alone). The thread has 16 MiB in release modes
-//! and 32 MiB in Debug, whose frames copy whole unions on every tagged
-//! access (B.Bound is about 245 KB at this width).
+//! printed per statement kind. The statement column lists live in the AST
+//! pool and the binders write their result in place, so the stack no
+//! longer grows with the table width the way it did (255 columns needed
+//! about 17 MiB in Debug for CREATE TABLE alone). The thread has the
+//! default 16 MiB in every mode. Measured: 600 columns 1.7 MiB ReleaseSafe,
+//! 2.4 MiB Debug; the same workload at 1600 columns (expansion_bytes 65000,
+//! expr_nodes 16384) 4.1 MiB ReleaseSafe, 6.1 MiB Debug.
 const std = @import("std");
 const builtin = @import("builtin");
 const sql = @import("sql");
@@ -17,6 +18,14 @@ const sql = @import("sql");
 const width = 600;
 /// Columns of the created tables (ALTER TABLE ADD COLUMN takes one more).
 const created = width - 2;
+/// The last created column (renamed), the added one and the retyped one.
+const last = created - 1;
+const added = created;
+const typed = created - 2;
+const c_last = std.fmt.comptimePrint("c{d}", .{last});
+const z_last = std.fmt.comptimePrint("z{d}", .{last});
+const c_added = std.fmt.comptimePrint("c{d}", .{added});
+const c_typed = std.fmt.comptimePrint("c{d}", .{typed});
 const rows = 8;
 const depth = 8;
 
@@ -32,7 +41,7 @@ var db: DB = .{};
 var result: DB.Result = .{};
 var assertions: usize = 0;
 
-const stack_bytes: usize = if (builtin.mode == .debug) 32 << 20 else 16 << 20;
+const stack_bytes: usize = 16 << 20;
 /// What is painted below the statement's caller (the thread's own start
 /// frames and this harness stay above it).
 const painted: usize = stack_bytes - (1 << 20);
@@ -145,12 +154,13 @@ fn insertRow(w: *std.Io.Writer, name: []const u8, i: usize) !void {
     try w.writeAll(")");
 }
 
-/// UPDATE of the even columns c2..c598 (300 assignments) on one row.
+/// UPDATE of the even columns from c2 and the added column (300
+/// assignments at 600 columns) on one row.
 fn updateMany(w: *std.Io.Writer, key: usize) !void {
     try w.writeAll("UPDATE t SET c2 = c2 + 1");
     var k: usize = 4;
     while (k < created - 1) : (k += 2) try w.print(", c{d} = c{d} + 1", .{ k, k });
-    try w.print(", c598 = c598 + 1 WHERE c0 = {d}", .{key});
+    try w.print(", " ++ c_added ++ " = " ++ c_added ++ " + 1 WHERE c0 = {d}", .{key});
 }
 
 /// INSERT with an explicit list of every column of u.
@@ -211,7 +221,7 @@ fn uCell(i: usize, k: usize) ?i64 {
         // COPY FROM.
         8, 9 => cell(i, k),
         // INSERT ... SELECT c0 + 100, c2, z597 FROM t.
-        100, 101 => if (k == 1) cell(i - 100, 2) else if (k == 597) cell(i - 100, 597) else null,
+        100, 101 => if (k == 1) cell(i - 100, 2) else if (k == last) cell(i - 100, last) else null,
         else => unreachable,
     };
 }
@@ -245,44 +255,44 @@ fn aggregate(low: usize, high: usize, c3: bool) []const u8 {
 }
 
 fn workload() !void {
-    // CREATE TABLE (598 columns and a table constraint), INSERT.
+    // CREATE TABLE (width - 2 columns and a table constraint), INSERT.
     try run("CREATE TABLE", statement(createTable, .{"t"}));
     try run("CREATE TABLE", statement(createTable, .{"u"}));
     for (0..rows) |i| try run("INSERT VALUES", statement(insertRow, .{ "t", i }));
     for (0..rows / 2) |i| try run("INSERT column list", statement(insertList, .{i}));
-    try expect("SELECT", "SELECT count(*), sum(c1), sum(c597) FROM t", blk: {
+    try expect("SELECT", "SELECT count(*), sum(c1), sum(" ++ c_last ++ ") FROM t", blk: {
         var s1: i64 = 0;
-        var s597: i64 = 0;
+        var s_last: i64 = 0;
         for (0..rows) |i| {
             s1 += cell(i, 1);
-            s597 += cell(i, 597);
+            s_last += cell(i, last);
         }
-        break :blk print("{d}|{d}|{d}", .{ rows, s1, s597 });
+        break :blk print("{d}|{d}|{d}", .{ rows, s1, s_last });
     });
 
     // ALTER TABLE: ADD (column 599), RENAME, TYPE, DROP, ADD CONSTRAINT.
-    try run("ALTER ADD COLUMN", "ALTER TABLE t ADD COLUMN c598 INTEGER DEFAULT 7");
-    try expect("SELECT", "SELECT c0, c597, c598 FROM t WHERE c0 = 3", print("3|{d}|7", .{cell(3, 597)}));
-    try run("ALTER RENAME COLUMN", "ALTER TABLE t RENAME COLUMN c597 TO z597");
-    try expect("SELECT", "SELECT z597 FROM t WHERE c0 = 4", print("{d}", .{cell(4, 597)}));
-    try run("ALTER TYPE", "ALTER TABLE t ALTER COLUMN c596 TYPE BIGINT");
-    try expect("SELECT", "SELECT c596, c596 * 1000000000000 FROM t WHERE c0 = 5", print("{d}|{d}", .{ cell(5, 596), cell(5, 596) * 1000000000000 }));
+    try run("ALTER ADD COLUMN", "ALTER TABLE t ADD COLUMN " ++ c_added ++ " INTEGER DEFAULT 7");
+    try expect("SELECT", "SELECT c0, " ++ c_last ++ ", " ++ c_added ++ " FROM t WHERE c0 = 3", print("3|{d}|7", .{cell(3, last)}));
+    try run("ALTER RENAME COLUMN", "ALTER TABLE t RENAME COLUMN " ++ c_last ++ " TO " ++ z_last);
+    try expect("SELECT", "SELECT " ++ z_last ++ " FROM t WHERE c0 = 4", print("{d}", .{cell(4, last)}));
+    try run("ALTER TYPE", "ALTER TABLE t ALTER COLUMN " ++ c_typed ++ " TYPE BIGINT");
+    try expect("SELECT", "SELECT " ++ c_typed ++ ", " ++ c_typed ++ " * 1000000000000 FROM t WHERE c0 = 5", print("{d}|{d}", .{ cell(5, typed), cell(5, typed) * 1000000000000 }));
     try run("ALTER DROP COLUMN", "ALTER TABLE t DROP COLUMN c1");
     try expect("SELECT", "SELECT count(*) FROM information_schema.columns WHERE table_name = 't'", print("{d}", .{created}));
     try run("ALTER ADD CONSTRAINT", "ALTER TABLE t ADD CONSTRAINT t_c2 CHECK (c2 >= 0)");
     try check(db.execute("UPDATE t SET c2 = -1 WHERE c0 = 1", &result) == error.CheckViolation);
 
     // UPDATE of 300 columns, DELETE.
-    try run("UPDATE 300 columns", statement(updateMany, .{2}));
-    try expect("SELECT", "SELECT c2, c4, c300, c596, c598 FROM t WHERE c0 = 2", print("{d}|{d}|{d}|{d}|8", .{ cell(2, 2) + 1, cell(2, 4) + 1, cell(2, 300) + 1, cell(2, 596) + 1 }));
+    try run("UPDATE half the columns", statement(updateMany, .{2}));
+    try expect("SELECT", "SELECT c2, c4, c300, " ++ c_typed ++ ", " ++ c_added ++ " FROM t WHERE c0 = 2", print("{d}|{d}|{d}|{d}|8", .{ cell(2, 2) + 1, cell(2, 4) + 1, cell(2, 300) + 1, cell(2, typed) + 1 }));
     try run("DELETE", "DELETE FROM t WHERE c0 = 6");
     try expect("SELECT", "SELECT count(*) FROM t", print("{d}", .{rows - 1}));
 
     // INSERT ... SELECT, COPY FROM.
-    try run("INSERT SELECT", "INSERT INTO u (c0, c1, c597) SELECT c0 + 100, c2, z597 FROM t WHERE c0 < 2");
-    try expect("SELECT", "SELECT c0, c1, c2, c597 FROM u WHERE c0 >= 100 ORDER BY c0", print("100|{d}|NULL|{d};101|{d}|NULL|{d}", .{ cell(0, 2), cell(0, 597), cell(1, 2), cell(1, 597) }));
+    try run("INSERT SELECT", "INSERT INTO u (c0, c1, " ++ c_last ++ ") SELECT c0 + 100, c2, " ++ z_last ++ " FROM t WHERE c0 < 2");
+    try expect("SELECT", "SELECT c0, c1, c2, " ++ c_last ++ " FROM u WHERE c0 >= 100 ORDER BY c0", print("100|{d}|NULL|{d};101|{d}|NULL|{d}", .{ cell(0, 2), cell(0, last), cell(1, 2), cell(1, last) }));
     try copyRows();
-    try expect("SELECT", "SELECT c0, c1, c597 FROM u WHERE c0 >= 8 AND c0 < 100 ORDER BY c0", print("8|{d}|{d};9|{d}|{d}", .{ cell(8, 1), cell(8, 597), cell(9, 1), cell(9, 597) }));
+    try expect("SELECT", "SELECT c0, c1, " ++ c_last ++ " FROM u WHERE c0 >= 8 AND c0 < 100 ORDER BY c0", print("8|{d}|{d};9|{d}|{d}", .{ cell(8, 1), cell(8, last), cell(9, 1), cell(9, last) }));
 
     // MERGE: matched rows of u (0..3) get t's c5 + 1000 and c590, t's
     // other rows (4, 5, 7) are inserted with only c0, c5 and c590.
@@ -302,7 +312,7 @@ fn workload() !void {
         break :blk w.buffered();
     });
 
-    // Views and nested SELECTs over the 598 columns: the view chain keeps
+    // Views and nested SELECTs over the wide rows: the view chain keeps
     // 1 <= c0 < 100, the derived tables c0 > 2, the IN chain c0 > 1.
     try run("CREATE VIEW", "CREATE VIEW v0 AS SELECT * FROM u WHERE c0 < 100");
     var buffer: [128]u8 = undefined;
@@ -317,7 +327,7 @@ fn workload() !void {
 fn body() !void {
     try workload();
     std.debug.print("wide ddl, {d} columns, {s}, {d} MiB thread; deepest stack per statement:\n", .{ width, @tagName(builtin.mode), stack_bytes >> 20 });
-    for (kinds[0..kind_count]) |*kind| std.debug.print("  {s:<22} {d} KiB\n", .{ kind.label, kind.kib });
+    for (kinds[0..kind_count]) |*kind| std.debug.print("  {s:<24} {d} KiB\n", .{ kind.label, kind.kib });
     std.debug.print("wide ddl contract: {d} assertions\n", .{assertions});
 }
 
