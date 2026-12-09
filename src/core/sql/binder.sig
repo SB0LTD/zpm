@@ -9210,7 +9210,15 @@ pub fn Binder(comptime config: types.Config) type {
             return out;
         }
 
-        fn bindCreateIndex(context: *const Context, create: *const Ast.CreateIndex) Error!Bound {
+        /// alterOf written into `out` (a Bound's payload): no AlterTable
+        /// passes through the stack.
+        fn alterOfInto(context: *const Context, index: usize, tag: types.CommandTag, out: *AlterTable) void {
+            const entry = &context.tables[index];
+            out.* = .{ .table = index, .name = entry.name, .columns = entry.columns, .count = entry.column_count, .constraints = entry.constraints, .constraint_count = entry.constraint_count, .sources = undefined, .extras = S.extrasOf(entry), .command = tag };
+            for (0..config.columns) |column| out.sources[column] = @intCast(column);
+        }
+
+        fn bindCreateIndex(context: *const Context, create: *const Ast.CreateIndex, bound: *Bound) Error!void {
             const index = try resolveQualified(context, create.table.schema, create.table.name);
             const entry = &context.tables[index];
             switch (entry.relkind) {
@@ -9287,16 +9295,18 @@ pub fn Binder(comptime config: types.Config) type {
                 definition.name = toName(context, ident);
                 if (relationNameTaken(context, entry.namespace, definition.name.slice())) {
                     const described = relationExists(context, definition.name.slice(), create.if_not_exists);
-                    if (create.if_not_exists) return .{ .noop = .create_index };
+                    if (create.if_not_exists) { bound.* = .{ .noop = .create_index }; return; }
                     return described;
                 }
             } else definition.name = chooseIndexName(context, entry.name.slice(), entry.namespace, entry.columns[0..entry.column_count], definition.keyColumns(), definition.expressions.slice(), entry.indexes[0..entry.index_count]);
             if (entry.index_count == S.index_capacity or !S.index_storage) return overList(context, "indexes on one table", if (S.index_storage) S.index_capacity else 0, error.IndexCapacity);
-            var out = alterOf(context, index, .create_index);
+            bound.* = .{ .alter_table = undefined };
+            const out = &bound.alter_table;
+            alterOfInto(context, index, .create_index, out);
             out.extras.indexes[out.extras.index_count] = definition;
             if (create.unique) out.check_index = out.extras.index_count;
             out.extras.index_count += 1;
-            return .{ .alter_table = out };
+            return;
         }
 
         /// The operator class of an index element (B11 wave 7, functions
@@ -9384,11 +9394,11 @@ pub fn Binder(comptime config: types.Config) type {
             return true;
         }
 
-        fn bindDropIndex(context: *const Context, drop: *const Ast.Drop) Error!Bound {
+        fn bindDropIndex(context: *const Context, drop: *const Ast.Drop, bound: *Bound) Error!void {
             const namespace = indexPathNamespace(context, drop.schema, drop.name) catch |err| {
                 if (err == error.UndefinedSchema) {
                     const described = relationAbsent(context, drop.schema, drop.name, "index", error.UndefinedObject, drop.if_exists);
-                    if (drop.if_exists) return .{ .noop = .drop_index };
+                    if (drop.if_exists) { bound.* = .{ .noop = .drop_index }; return; }
                     return described;
                 }
                 return err;
@@ -9401,18 +9411,20 @@ pub fn Binder(comptime config: types.Config) type {
                 if (entry.namespace != namespace) continue;
                 for (entry.indexes[0..entry.index_count], 0..) |*index, position| {
                     if (!types.same(index.name.slice(), wanted.slice())) continue;
-                    var out = alterOf(context, slot, .drop_index);
+                    bound.* = .{ .alter_table = undefined };
+                    const out = &bound.alter_table;
+                    alterOfInto(context, slot, .drop_index, out);
                     var at = position;
                     while (at + 1 < out.extras.index_count) : (at += 1) out.extras.indexes[at] = out.extras.indexes[at + 1];
                     out.extras.index_count -= 1;
-                    return .{ .alter_table = out };
+                    return;
                 }
             }
             // A constraint's index is dropped with the constraint (2BP01).
             if (indexNameTaken(context, namespace, wanted.slice())) return error.DependentObjects;
             if (context.catalog.findIn(namespace, wanted.slice(), context.snapshot)) |found| return wrongRelationKind(context, drop.name, "an index", found.kind);
             const described = relationAbsent(context, drop.schema, drop.name, "index", error.UndefinedObject, drop.if_exists);
-            if (drop.if_exists) return .{ .noop = .drop_index };
+            if (drop.if_exists) { bound.* = .{ .noop = .drop_index }; return; }
             return described;
         }
 
@@ -15897,12 +15909,13 @@ pub fn Binder(comptime config: types.Config) type {
                     if (create.invalid_definition) return error.Syntax;
                     const on_commit: u8 = if (create.on_commit) |action| @intFromEnum(action) else 0;
                     if (create.as_query != none or create.partition_of != null) {
-                        var bound_create = if (create.partition_of) |parent| try bindPartitionOf(context, create, table_name, namespace, parent) else try bindCreateAs(context, create, table_name, namespace);
-                        if (bound_create == .create_table) bound_create.create_table.extras.on_commit = on_commit;
-                        return setBoundValue(bound, bound_create);
+                        if (create.partition_of) |parent| try bindPartitionOf(context, create, table_name, namespace, parent, bound) else try bindCreateAs(context, create, table_name, namespace, bound);
+                        if (bound.* == .create_table) bound.create_table.extras.on_commit = on_commit;
+                        return;
                     }
                     if (create.inherits != null and (create.like != null or create.partition_by != .none)) return error.UnsupportedStatement;
-                    var out: Create = .{ .name = table_name, .columns = @splat(.{}), .count = create.columns.len, .namespace = namespace, .plain_definition = plain };
+                    bound.* = .{ .create_table = .{ .name = table_name, .columns = @splat(.{}), .count = create.columns.len, .namespace = namespace, .plain_definition = plain } };
+                    const out = &bound.create_table;
                     if (namespace != catalog.public_namespace) for (context.pool.columnDefsOf(create.columns)) |*definition| {
                         if (definition.default_kind == .mysql_auto_increment) return error.UnsupportedStatement;
                     };
@@ -15925,7 +15938,7 @@ pub fn Binder(comptime config: types.Config) type {
                         if (definition.serial != 0) {
                             // PostgreSQL: multiple default values (42601).
                             if (definition.default_kind != .none) return error.Syntax;
-                            const seq_name = try serialSequence(context, &out, column.name);
+                            const seq_name = try serialSequence(context, out, column.name);
                             column.not_null = true;
                             column.default_kind = .default;
                             // A temporary table's sequence resolves through the
@@ -15962,7 +15975,7 @@ pub fn Binder(comptime config: types.Config) type {
                         }
                         out.columns[index] = column;
                     }
-                    if (create.like) |*like| try bindLike(context, like, &out);
+                    if (create.like) |*like| try bindLike(context, like, out);
                     if (create.inherits) |parent| {
                         // INHERITS: the parent's columns first (NOT NULL, DEFAULT,
                         // generation) and its CHECK constraints. A column
@@ -15973,9 +15986,9 @@ pub fn Binder(comptime config: types.Config) type {
                         // Not a partitioned table or a partition (42809).
                         if (parent_entry.relkind != 'r' or parent_entry.partition.bound != .none) return error.WrongObjectType;
                         var merged: [config.columns]?V.Column = @splat(null);
-                        try mergeInherited(parent_entry, &out, &merged);
+                        try mergeInherited(parent_entry, out, &merged);
                         const like: Ast.Like = .{ .table = parent, .position = 0, .defaults = true, .constraints = true, .generated = true };
-                        try bindLike(context, &like, &out);
+                        try bindLike(context, &like, out);
                         for (merged[0..parent_entry.column_count], out.columns[0..parent_entry.column_count]) |local, *column| {
                             const own = local orelse continue;
                             column.not_null = column.not_null or own.not_null;
@@ -15988,7 +16001,7 @@ pub fn Binder(comptime config: types.Config) type {
                         }
                         out.extras.parent = parent_entry.oid;
                     }
-                    try bindTableConstraints(context, create.constraints[0..create.constraint_count], &out, false);
+                    try bindTableConstraints(context, create.constraints[0..create.constraint_count], &createDraft(out), false);
                     for (out.sequences[0..out.sequence_count]) |seq| {
                         const key = &out.columns[seq.column];
                         if (key.default_kind == .mysql_auto_increment and (!key.primary_key or out.sequence_count != 1))
@@ -16019,7 +16032,7 @@ pub fn Binder(comptime config: types.Config) type {
                         out.extras.partition = .{ .strategy = if (create.partition_by == .range) .range else .list, .key = key };
                     }
                     out.extras.on_commit = on_commit;
-                    return setBound(bound, .create_table, out);
+                    return;
 
                 },
                 .drop_table => {
@@ -16100,14 +16113,15 @@ pub fn Binder(comptime config: types.Config) type {
                             if (first >= 1 and first < @as(i64, @intCast(count))) count = @intCast(first);
                         }
                     }
-                    var out: Insert = .{ .table = index, .count = count, .rows = insert.rows, .row_count = insert.row_count, .replace = insert.replace };
+                    bound.* = .{ .insert = .{ .table = index, .count = count, .rows = insert.rows, .row_count = insert.row_count, .replace = insert.replace } };
+                    const out = &bound.insert;
                     for (0..count) |position| out.mapping[position] = @intCast(mapping[position]);
                     switch (insert.source) {
-                        .values => try bindValues(context, entry, &out, insert.overriding),
-                        .query => try bindInsertQuery(context, entry, insert.query, &out, insert.overriding, insert.explicit_columns),
+                        .values => try bindValues(context, entry, out, insert.overriding),
+                        .query => try bindInsertQuery(context, entry, insert.query, out, insert.overriding, insert.explicit_columns),
                         .default_values => if (insert.explicit_columns) return error.Syntax,
                     }
-                    const needed = insertedDefaults(context, &out);
+                    const needed = insertedDefaults(context, out);
                     try bindDefaults(context, index, entry, &needed, &out.defaults, &out.generated);
                     try bindChecks(context, index, entry, &out.checks);
                     if (insert.conflict) |*conflict| {
@@ -16117,7 +16131,7 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     if (insert.returning.output and insert.conflict != null) return error.UnsupportedStatement;
                     out.returning = try bindReturning(context, index, &insert.returning, insert.alias, .insert);
-                    return setBound(bound, .insert, out);
+                    return;
                 },
                 .select => {
                     const index = statement.select;
@@ -16171,7 +16185,8 @@ pub fn Binder(comptime config: types.Config) type {
                     // An inheritance parent's UPDATE reaches its children
                     // through Database.familyMutation, one member at a time.
                     if (!family and !update.only and hasChildren(context, entry.oid)) return error.UnsupportedStatement;
-                    var out: Update = .{ .table = index, .values = @splat(none), .where = none, .key = none };
+                    bound.* = .{ .update = .{ .table = index, .values = @splat(none), .where = none, .key = none } };
+                    const out = &bound.update;
                     var with_env: CteEnv = .{};
                     scope.ctes = try bindDmlWith(context, update.with, &with_env);
                     if (update.from != none) try bindSources(context, update.from, &scope, &out.from, &out.offsets);
@@ -16199,7 +16214,7 @@ pub fn Binder(comptime config: types.Config) type {
                     try bindChecks(context, index, entry, &out.checks);
                     if (update.returning.output and out.from != none) return error.UnsupportedStatement;
                     out.returning = try bindReturning(context, index, &update.returning, if (family) update.alias orelse update.table else update.alias, .update);
-                    return setBound(bound, .update, out);
+                    return;
                 },
                 .delete => {
                     const delete = &statement.delete;
@@ -16213,7 +16228,8 @@ pub fn Binder(comptime config: types.Config) type {
                         scope.rels[0].aliased = true;
                     }
                     if (!family and !delete.only and hasChildren(context, context.tables[index].oid)) return error.UnsupportedStatement;
-                    var out: Delete = .{ .table = index, .where = none, .key = none };
+                    bound.* = .{ .delete = .{ .table = index, .where = none, .key = none } };
+                    const out = &bound.delete;
                     var with_env: CteEnv = .{};
                     scope.ctes = try bindDmlWith(context, delete.with, &with_env);
                     if (delete.using != none) try bindSources(context, delete.using, &scope, &out.using, &out.offsets);
@@ -16223,7 +16239,7 @@ pub fn Binder(comptime config: types.Config) type {
                     out.returning = try bindReturning(context, index, &delete.returning, if (family) delete.alias orelse delete.table else delete.alias, .delete);
                     if (out.using == none) out.key = primaryKey(context, &context.tables[index], out.where);
                     if (out.key == none and out.current_of == null) out.index = planIndex(context, index, out.where);
-                    return setBound(bound, .delete, out);
+                    return;
                 },
                 .control => {
                     const control = statement.control;
@@ -16241,7 +16257,7 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 .alter_table => {
                     const alter = &statement.alter_table;
-                    return setBoundValue(bound, try bindAlter(context, alter));
+                    return bindAlter(context, alter, bound);
                 },
                 .create_schema => {
                     const create = &statement.create_schema;
@@ -16276,31 +16292,31 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 .create_index => {
                     const create = &statement.create_index;
-                    return setBoundValue(bound, try bindCreateIndex(context, create));
+                    return bindCreateIndex(context, create, bound);
                 },
                 .drop_index => {
                     const drop = &statement.drop_index;
-                    return setBoundValue(bound, try bindDropIndex(context, drop));
+                    return bindDropIndex(context, drop, bound);
                 },
                 .create_view => {
                     const create = &statement.create_view;
-                    return setBoundValue(bound, try bindCreateView(context, create));
+                    return bindCreateView(context, create, bound);
                 },
                 .drop_view => {
                     const drop = &statement.drop_view;
-                    return setBoundValue(bound, try bindDropView(context, &drop.drop, drop.materialized));
+                    return bindDropView(context, &drop.drop, drop.materialized, bound);
                 },
                 .refresh_view => {
                     const refresh = &statement.refresh_view;
-                    return setBoundValue(bound, try bindRefresh(context, refresh));
+                    return bindRefresh(context, refresh, bound);
                 },
                 .merge => {
                     const merge = &statement.merge;
-                    return setBoundValue(bound, try bindMerge(context, merge));
+                    return bindMerge(context, merge, bound);
                 },
                 .set_constraints => {
                     const set = &statement.set_constraints;
-                    return setBoundValue(bound, try bindSetConstraints(context, set));
+                    return bindSetConstraints(context, set, bound);
                 },
                 .alter_sequence => {
                     const alter = &statement.alter_sequence;
@@ -16797,10 +16813,12 @@ pub fn Binder(comptime config: types.Config) type {
         /// SET SCHEMA and the view options. Views keep their stored text,
         /// which names the relations it reads: a view another view reads
         /// cannot be renamed or moved (0A000, as for tables here).
-        fn bindAlterView(context: *const Context, alter: *const Ast.AlterTable, index: usize) Error!Bound {
+        fn bindAlterView(context: *const Context, alter: *const Ast.AlterTable, index: usize, bound: *Bound) Error!void {
             const entry = &context.tables[index];
             if (entry.relkind != 'v') return error.WrongObjectType;
-            var out = alterOf(context, index, if (alter.view) .alter_view else .alter_table);
+            bound.* = .{ .alter_table = undefined };
+            const out = &bound.alter_table;
+            alterOfInto(context, index, if (alter.view) .alter_view else .alter_table, out);
             out.rewrite_source = context.source;
             const dependents = dependentViews(context, entry.oid);
             for (context.pool.actionsOf(alter.actions)) |*action| switch (action.*) {
@@ -16814,12 +16832,12 @@ pub fn Binder(comptime config: types.Config) type {
                     if (dependents) return error.UnsupportedStatement;
                     const from = toName(context, rename.from);
                     const to = toName(context, rename.to);
-                    const position = alterColumn(&out, from.slice()) orelse return error.ColumnNotFound;
-                    if (alterColumn(&out, to.slice()) != null) return error.DuplicateColumn;
+                    const position = alterColumn(out, from.slice()) orelse return error.ColumnNotFound;
+                    if (alterColumn(out, to.slice()) != null) return error.DuplicateColumn;
                     out.columns[position].name = to;
                 },
                 .set_default => |*set| {
-                    const position = alterColumn(&out, toName(context, set.column).slice()) orelse return error.ColumnNotFound;
+                    const position = alterColumn(out, toName(context, set.column).slice()) orelse return error.ColumnNotFound;
                     const text = set.expression.slice(context.source);
                     if (text.len > config.text_bytes) return error.TextCapacity;
                     var candidate = out.columns[position];
@@ -16830,7 +16848,7 @@ pub fn Binder(comptime config: types.Config) type {
                     out.columns[position] = candidate;
                 },
                 .drop_default => |ident| {
-                    const position = alterColumn(&out, toName(context, ident).slice()) orelse return error.ColumnNotFound;
+                    const position = alterColumn(out, toName(context, ident).slice()) orelse return error.ColumnNotFound;
                     out.columns[position].default_kind = .none;
                     out.columns[position].expression = .{};
                 },
@@ -16854,7 +16872,7 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 else => return error.WrongObjectType,
             };
-            return .{ .alter_table = out };
+            return;
         }
 
         /// View flags after SET / RESET of security_barrier and
@@ -16868,27 +16886,27 @@ pub fn Binder(comptime config: types.Config) type {
             return flags;
         }
 
-        fn bindAlter(context: *const Context, alter: *const Ast.AlterTable) Error!Bound {
+        fn bindAlter(context: *const Context, alter: *const Ast.AlterTable, bound: *Bound) Error!void {
             const wanted = toName(context, alter.table.name);
             const namespace = relationPathNamespace(context, alter.table.schema, alter.table.name) catch |err| {
                 if (err == error.UndefinedSchema or err == error.TableNotFound) {
                     const described = relationAbsent(context, alter.table.schema, alter.table.name, "relation", error.TableNotFound, alter.if_exists);
-                    if (alter.if_exists) return .{ .noop = if (alter.view) .alter_view else .alter_table };
+                    if (alter.if_exists) { bound.* = .{ .noop = if (alter.view) .alter_view else .alter_table }; return; }
                     return described;
                 }
                 return err;
             };
             const found = context.catalog.findIn(namespace, wanted.slice(), context.snapshot) orelse {
                 const described = relationAbsent(context, alter.table.schema, alter.table.name, "relation", error.TableNotFound, alter.if_exists);
-                if (alter.if_exists) return .{ .noop = if (alter.view) .alter_view else .alter_table };
+                if (alter.if_exists) { bound.* = .{ .noop = if (alter.view) .alter_view else .alter_table }; return; }
                 return described;
             };
             // A descendant of an ALTER COLUMN TYPE recursion (wave 6).
             const index = context.family_target orelse found.slot;
             const kind = if (context.family_target) |target| context.tables[target].relkind else found.kind;
             if (alter.actions.len == 1 and context.family_target == null) switch (context.pool.actionsOf(alter.actions)[0]) {
-                .attach_partition => |*attach| return bindAttach(context, index, attach.table, &attach.bound),
-                .detach_partition => |*detach| return bindDetach(context, index, detach.table),
+                .attach_partition => |*attach| return bindAttach(context, index, attach.table, &attach.bound, bound),
+                .detach_partition => |*detach| return bindDetach(context, index, detach.table, bound),
                 else => {},
             };
             // A partitioned table takes ALTER COLUMN TYPE (it recurses into
@@ -16919,11 +16937,11 @@ pub fn Binder(comptime config: types.Config) type {
                     };
                     break :blk null;
                 };
-                return .{ .legacy_attribute_options = .{ .table = index, .validation = validation } };
+                { bound.* = .{ .legacy_attribute_options = .{ .table = index, .validation = validation } }; return; }
             }
             // ALTER VIEW, and the ALTER TABLE forms a view accepts (B11 wave 6).
             if (alter.view and kind != 'v') return error.WrongObjectType;
-            if (kind == 'v') return bindAlterView(context, alter, index);
+            if (kind == 'v') return bindAlterView(context, alter, index, bound);
             for (context.pool.actionsOf(alter.actions)) |*action| switch (action.*) {
                 .set_schema => if (kind == 'r') return error.UnsupportedStatement,
                 .view_options => return error.WrongObjectType,
@@ -16934,7 +16952,9 @@ pub fn Binder(comptime config: types.Config) type {
             if (entry.relkind != 'r' and !(entry.relkind == 'p' and type_only)) return error.WrongObjectType;
             for (entry.columns[0..entry.column_count]) |column| if (column.default_kind == .mysql_auto_increment)
                 return error.UnsupportedStatement;
-            var out = alterOf(context, index, .alter_table);
+            bound.* = .{ .alter_table = undefined };
+            const out = &bound.alter_table;
+            alterOfInto(context, index, .alter_table, out);
             out.sets_defaults = sets_defaults;
             // Inheritance and partition definitions keep their column lists:
             // ADD COLUMN and RENAME COLUMN on a family root recurse into
@@ -16970,7 +16990,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .add_column => |*add| {
                     const definition = &add.column;
                     const name = toName(context, definition.name);
-                    if (alterColumn(&out, name.slice()) != null) {
+                    if (alterColumn(out, name.slice()) != null) {
                         if (add.if_not_exists) {
                             skipNotice(context, "42701", "column \"{s}\" of relation \"{s}\" already exists, skipping", .{ name.slice(), out.name.slice() });
                             continue;
@@ -17006,7 +17026,7 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 .drop_column => |*drop| {
                     const name = toName(context, drop.name);
-                    const position = alterColumn(&out, name.slice()) orelse {
+                    const position = alterColumn(out, name.slice()) orelse {
                         if (drop.if_exists) {
                             skipNotice(context, "00000", "column \"{s}\" of relation \"{s}\" does not exist, skipping", .{ name.slice(), out.name.slice() });
                             continue;
@@ -17014,13 +17034,13 @@ pub fn Binder(comptime config: types.Config) type {
                         return fail(context, error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ name.slice(), out.name.slice() }).raise();
                     };
                     if (drop.cascade) out.drop_cascade = true;
-                    try dropAlterColumn(context, entry, &out, position, drop.cascade);
+                    try dropAlterColumn(context, entry, out, position, drop.cascade);
                 },
                 .rename_column => |*rename| {
                     const from = toName(context, rename.from);
                     const to = toName(context, rename.to);
-                    const position = alterColumn(&out, from.slice()) orelse return fail(context, error.ColumnNotFound).message("column \"{s}\" does not exist", .{from.slice()}).raise();
-                    if (alterColumn(&out, to.slice()) != null) return error.DuplicateColumn;
+                    const position = alterColumn(out, from.slice()) orelse return fail(context, error.ColumnNotFound).message("column \"{s}\" does not exist", .{from.slice()}).raise();
+                    if (alterColumn(out, to.slice()) != null) return error.DuplicateColumn;
                     // A NOT NULL constraint keeps the name it was created with.
                     freezeNotNullName(out.name, &out.columns[position]);
                     out.columns[position].name = to;
@@ -17036,7 +17056,7 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                 },
                 .set_default => |*set| {
-                    const position = alterColumn(&out, toName(context, set.column).slice()) orelse return error.ColumnNotFound;
+                    const position = alterColumn(out, toName(context, set.column).slice()) orelse return error.ColumnNotFound;
                     const column = &out.columns[position];
                     if (column.data_type == .mysql_bigint_unsigned) return error.UnsupportedStatement;
                     if (column.default_kind != .none and column.default_kind != .default) return error.Syntax;
@@ -17052,7 +17072,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .add_identity => |*definition| {
                     if (context.dialect != .postgres or alter.actions.len != 1 or
                         entry.parent != 0 or hasChildren(context, entry.oid)) return error.UnsupportedStatement;
-                    const position = alterColumn(&out, toName(context, definition.column).slice()) orelse return error.ColumnNotFound;
+                    const position = alterColumn(out, toName(context, definition.column).slice()) orelse return error.ColumnNotFound;
                     const column = &out.columns[position];
                     if (!column.not_null or column.default_kind != .none) return error.ObjectNotInPrerequisiteState;
                     if (!integerColumn(column.data_type)) return error.TypeMismatch;
@@ -17069,20 +17089,20 @@ pub fn Binder(comptime config: types.Config) type {
                     column.default_kind = if (definition.always) .identity_always else .identity_by_default;
                 },
                 .drop_default => |ident| {
-                    const position = alterColumn(&out, toName(context, ident).slice()) orelse return error.ColumnNotFound;
+                    const position = alterColumn(out, toName(context, ident).slice()) orelse return error.ColumnNotFound;
                     const column = &out.columns[position];
                     if (column.default_kind != .none and column.default_kind != .default) return error.Syntax;
                     column.default_kind = .none;
                     column.expression = .{};
                 },
                 .set_not_null => |ident| {
-                    const position = alterColumn(&out, toName(context, ident).slice()) orelse return error.ColumnNotFound;
+                    const position = alterColumn(out, toName(context, ident).slice()) orelse return error.ColumnNotFound;
                     if (!out.columns[position].not_null) out.check_not_null[position] = true;
                     out.columns[position].not_null = true;
                 },
                 .drop_not_null => |ident| {
-                    const position = alterColumn(&out, toName(context, ident).slice()) orelse return error.ColumnNotFound;
-                    if (inPrimaryKey(&out, position)) return error.InvalidTableDefinition;
+                    const position = alterColumn(out, toName(context, ident).slice()) orelse return error.ColumnNotFound;
+                    if (inPrimaryKey(out, position)) return error.InvalidTableDefinition;
                     switch (out.columns[position].default_kind) {
                         .identity_always, .identity_by_default => return error.Syntax,
                         else => {},
@@ -17105,23 +17125,24 @@ pub fn Binder(comptime config: types.Config) type {
                         const name = toName(context, ident);
                         for (out.constraints[0..out.constraint_count]) |*constraint| if (types.same(constraint.name.slice(), name.slice())) return error.DuplicateObject;
                     }
-                    var staged: Create = .{ .name = out.name, .namespace = entry.namespace, .columns = out.columns, .count = out.count,
-                        .constraints = out.constraints, .constraint_count = out.constraint_count };
-                    try bindTableConstraints(context, (definition)[0..1], &staged, true);
-                    if (staged.constraint_count != out.constraint_count + 1) return error.UnsupportedStatement;
-                    for (staged.columns[0..staged.count], out.columns[0..out.count], 0..) |*after, *before, column| {
-                        if (after.not_null and !before.not_null) out.check_not_null[column] = true;
+                    // Bound in place (a failure fails the statement); only
+                    // the NOT NULL flags are kept to see which it sets.
+                    const added = out.constraint_count;
+                    var was_not_null: std.StaticBitSet(config.columns) = .empty;
+                    for (out.columns[0..out.count], 0..) |*column, position| if (column.not_null) was_not_null.set(position);
+                    const draft: TableDraft = .{ .name = out.name, .namespace = entry.namespace, .columns = out.columns[0..out.count], .constraints = &out.constraints, .constraint_count = &out.constraint_count };
+                    try bindTableConstraints(context, (definition)[0..1], &draft, true);
+                    if (out.constraint_count != added + 1) return error.UnsupportedStatement;
+                    for (out.columns[0..out.count], 0..) |*after, column| {
+                        if (after.not_null and !was_not_null.isSet(column)) out.check_not_null[column] = true;
                     }
-                    out.columns = staged.columns;
-                    out.constraints = staged.constraints;
                     // NOT VALID: existing rows are not checked (CHECK and
                     // FOREIGN KEY only, 0A000 otherwise; ddl-dml, wave 4).
                     if (definition.not_valid) {
                         if (definition.kind != .check and definition.kind != .foreign) return error.UnsupportedStatement;
-                        out.constraints[out.constraint_count].not_valid = true;
+                        out.constraints[added].not_valid = true;
                     }
-                    out.check_constraint[out.constraint_count] = !definition.not_valid and !definition.not_enforced;
-                    out.constraint_count += 1;
+                    out.check_constraint[added] = !definition.not_valid and !definition.not_enforced;
                 },
                 .drop_constraint => |*drop| {
                     const name = toName(context, drop.name);
@@ -17131,7 +17152,7 @@ pub fn Binder(comptime config: types.Config) type {
                         if (constraint.kind == .primary) for (out.columns[0..out.count]) |*column| {
                             column.primary_key = false;
                         };
-                        removeConstraint(&out, at);
+                        removeConstraint(out, at);
                         dropped = true;
                         break;
                     }
@@ -17147,7 +17168,7 @@ pub fn Binder(comptime config: types.Config) type {
                     // NOT NULL, refused for a primary key column (42P16).
                     if (!dropped) for (out.columns[0..out.count], 0..) |*column, position| {
                         if (!column.not_null or !types.same(notNullName(out.name, column).slice(), name.slice())) continue;
-                        if (inPrimaryKey(&out, position)) return error.InvalidTableDefinition;
+                        if (inPrimaryKey(out, position)) return error.InvalidTableDefinition;
                         switch (column.default_kind) {
                             .identity_always, .identity_by_default => return error.Syntax,
                             else => {},
@@ -17188,7 +17209,7 @@ pub fn Binder(comptime config: types.Config) type {
                 // ddl-dml (wave 4): identity and generated columns. A column
                 // of another kind is 55000 (IF EXISTS: nothing to do).
                 .set_generated => |*set| {
-                    const position = alterColumn(&out, toName(context, set.column).slice()) orelse return error.ColumnNotFound;
+                    const position = alterColumn(out, toName(context, set.column).slice()) orelse return error.ColumnNotFound;
                     const column = &out.columns[position];
                     switch (column.default_kind) {
                         .identity_always, .identity_by_default => column.default_kind = if (set.always) .identity_always else .identity_by_default,
@@ -17196,7 +17217,7 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                 },
                 .drop_identity => |*drop| {
-                    const position = alterColumn(&out, toName(context, drop.column).slice()) orelse return error.ColumnNotFound;
+                    const position = alterColumn(out, toName(context, drop.column).slice()) orelse return error.ColumnNotFound;
                     const column = &out.columns[position];
                     switch (column.default_kind) {
                         .identity_always, .identity_by_default => {},
@@ -17207,7 +17228,7 @@ pub fn Binder(comptime config: types.Config) type {
                     out.drop_identity = @intCast(position);
                 },
                 .drop_expression => |*drop| {
-                    const position = alterColumn(&out, toName(context, drop.column).slice()) orelse return error.ColumnNotFound;
+                    const position = alterColumn(out, toName(context, drop.column).slice()) orelse return error.ColumnNotFound;
                     const column = &out.columns[position];
                     if (column.default_kind != .generated) {
                         if (drop.if_exists) continue;
@@ -17219,7 +17240,7 @@ pub fn Binder(comptime config: types.Config) type {
                     column.expression = .{};
                 },
                 .restart_identity => |*restart| {
-                    const position = alterColumn(&out, toName(context, restart.column).slice()) orelse return error.ColumnNotFound;
+                    const position = alterColumn(out, toName(context, restart.column).slice()) orelse return error.ColumnNotFound;
                     switch (out.columns[position].default_kind) {
                         .identity_always, .identity_by_default => {},
                         else => return error.ObjectNotInPrerequisiteState,
@@ -17255,7 +17276,7 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 // ddl-alter (wave 5): ALTER COLUMN TYPE, column storage
                 // options and ALTER CONSTRAINT [NOT] DEFERRABLE.
-                .alter_type => |*change| try bindAlterType(context, entry, index, &out, change, alter),
+                .alter_type => |*change| try bindAlterType(context, entry, index, out, change, alter),
                 .column_option => |*option| try checkColumnOption(context, out.columns[0..out.count], option),
                 .alter_deferrable => |*timing| {
                     // PostgreSQL 18 changes the timing of foreign keys only
@@ -17351,7 +17372,7 @@ pub fn Binder(comptime config: types.Config) type {
                 },
             };
             if (has_legacy_options) try checkLegacyAttributeColumns(context, alter, out.columns[0..out.count]);
-            return .{ .alter_table = out };
+            return;
         }
 
         /// CREATE TABLE ... INHERITS: local columns named like a parent
@@ -17399,7 +17420,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// every parent CHECK constraint by name and text (42804). The bound
         /// must not overlap a sibling's (42P17). Rows are checked when the
         /// statement runs (23514).
-        fn bindAttach(context: *const Context, parent_index: usize, reference: Ast.TableRef, spec: *const Ast.PartitionBound) Error!Bound {
+        fn bindAttach(context: *const Context, parent_index: usize, reference: Ast.TableRef, spec: *const Ast.PartitionBound, result: *Bound) Error!void {
             const parent = &context.tables[parent_index];
             if (parent.relkind != 'p') return error.WrongObjectType;
             const index = try resolveQualified(context, reference.schema, reference.name);
@@ -17445,7 +17466,9 @@ pub fn Binder(comptime config: types.Config) type {
                 if (S.partitionsOverlap(&sibling.partition, &bound)) return error.InvalidObjectDefinition;
                 if (sibling.partition.bound == .default) default_sibling = slot;
             }
-            var out = alterOf(context, index, .alter_table);
+            result.* = .{ .alter_table = undefined };
+            const out = &result.alter_table;
+            alterOfInto(context, index, .alter_table, out);
             // The parent's PRIMARY KEY / UNIQUE constraints: the partition
             // keeps an equivalent one or gets a copy checked over its rows.
             var keys: [config.table_constraints + 1]S.Constraint = undefined;
@@ -17516,26 +17539,28 @@ pub fn Binder(comptime config: types.Config) type {
             out.partition_parent = parent_index;
             out.attach = true;
             out.partition_default = default_sibling;
-            return .{ .alter_table = out };
+            return;
         }
 
         /// ALTER TABLE parent DETACH PARTITION table: the partition becomes
         /// a standalone table keeping its rows and constraints (42P01 when
         /// it is not a partition of `parent`).
-        fn bindDetach(context: *const Context, parent_index: usize, reference: Ast.TableRef) Error!Bound {
+        fn bindDetach(context: *const Context, parent_index: usize, reference: Ast.TableRef, bound: *Bound) Error!void {
             const parent = &context.tables[parent_index];
             if (parent.relkind != 'p') return error.WrongObjectType;
             const index = try resolveQualified(context, reference.schema, reference.name);
             const entry = &context.tables[index];
             if (entry.parent != parent.oid or entry.partition.bound == .none) return error.TableNotFound;
-            var out = alterOf(context, index, .alter_table);
+            bound.* = .{ .alter_table = undefined };
+            const out = &bound.alter_table;
+            alterOfInto(context, index, .alter_table, out);
             out.extras.parent = 0;
             out.extras.partition.bound = .none;
             out.extras.partition.count = 0;
             out.extras.partition.unbounded = 0;
             out.extras.partition.values = @splat(.null_value);
             out.partition_parent = parent_index;
-            return .{ .alter_table = out };
+            return;
         }
 
         fn std_eql(comptime T: type, a: []const T, b: []const T) bool {
@@ -17657,8 +17682,22 @@ pub fn Binder(comptime config: types.Config) type {
         /// key columns become NOT NULL. Explicit duplicate names are 42710,
         /// index names already used by a relation 42P07, more than
         /// Config.table_constraints entries ColumnCapacity (54000).
-        fn bindTableConstraints(context: *const Context, definitions: []const Ast.ConstraintDef, out: *Create, retain_single_primary: bool) Error!void {
-            const columns = out.columns[0..out.count];
+        /// The parts of a table definition its constraints bind against
+        /// (CREATE TABLE's Create, ALTER TABLE's AlterTable, in place).
+        const TableDraft = struct {
+            name: V.Name,
+            namespace: u32,
+            columns: []V.Column,
+            constraints: *[config.table_constraints]S.Constraint,
+            constraint_count: *usize,
+        };
+
+        fn createDraft(out: *Create) TableDraft {
+            return .{ .name = out.name, .namespace = out.namespace, .columns = out.columns[0..out.count], .constraints = &out.constraints, .constraint_count = &out.constraint_count };
+        }
+
+        fn bindTableConstraints(context: *const Context, definitions: []const Ast.ConstraintDef, out: *const TableDraft, retain_single_primary: bool) Error!void {
+            const columns = out.columns;
             // Explicit names first, so generated names avoid them.
             for (definitions, 0..) |*definition, position| if (definition.name) |ident| {
                 const name = toName(context, ident);
@@ -17743,7 +17782,7 @@ pub fn Binder(comptime config: types.Config) type {
                         .foreign => "fkey",
                         .exclusion => "excl",
                     };
-                    const taken = out.constraints[0..out.constraint_count];
+                    const taken = out.constraints[0..out.constraint_count.*];
                     entry.name = if (definition.kind == .primary)
                         objectName(out.name.slice(), "", label)
                     else blk: {
@@ -17754,9 +17793,9 @@ pub fn Binder(comptime config: types.Config) type {
                         break :blk chooseName(context, out.namespace, out.name.slice(), name2[0..name2_len], label, avoid[0 .. taken.len + named_count], definition.kind != .check and definition.kind != .foreign);
                     };
                 }
-                if (out.constraint_count == config.table_constraints) return over(context, .table_constraints, error.ColumnCapacity);
-                out.constraints[out.constraint_count] = entry;
-                out.constraint_count += 1;
+                if (out.constraint_count.* == config.table_constraints) return over(context, .table_constraints, error.ColumnCapacity);
+                out.constraints[out.constraint_count.*] = entry;
+                out.constraint_count.* += 1;
             }
         }
 
@@ -17765,8 +17804,8 @@ pub fn Binder(comptime config: types.Config) type {
         /// key or non-deferrable UNIQUE constraint or index of it (42830);
         /// the column types must match (42804). A reference to the table
         /// being created keeps ref_oid 0 until CREATE assigns its OID.
-        fn bindForeignKey(context: *const Context, definition: *const Ast.ConstraintDef, out: *Create, entry: *S.Constraint, name2: *[256]u8, name2_len: *usize) Error!void {
-            const columns = out.columns[0..out.count];
+        fn bindForeignKey(context: *const Context, definition: *const Ast.ConstraintDef, out: *const TableDraft, entry: *S.Constraint, name2: *[256]u8, name2_len: *usize) Error!void {
+            const columns = out.columns;
             for (entry.keyColumns(), 0..) |column, position| {
                 if (position != 0) {
                     name2[name2_len.*] = '_';
@@ -17844,7 +17883,7 @@ pub fn Binder(comptime config: types.Config) type {
                         unique = unique or exact;
                     }
                 }
-                for (out.constraints[0..out.constraint_count]) |*constraint| {
+                for (out.constraints[0..out.constraint_count.*]) |*constraint| {
                     if ((constraint.kind == .unique or constraint.kind == .primary) and !constraint.deferrable and sameColumnSet(constraint.keyColumns(), &used)) unique = true;
                 }
             }
@@ -17861,7 +17900,7 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// EXCLUDE [USING gist | btree | hash] (column WITH op, ...): `=` over
         /// any comparable type, `&&` over range columns (42883 otherwise).
-        fn bindExclusion(context: *const Context, definition: *const Ast.ConstraintDef, out: *Create, entry: *S.Constraint, name2: *[256]u8, name2_len: *usize) Error!void {
+        fn bindExclusion(context: *const Context, definition: *const Ast.ConstraintDef, out: *const TableDraft, entry: *S.Constraint, name2: *[256]u8, name2_len: *usize) Error!void {
             for (entry.keyColumns(), context.pool.nameTagsOf(definition.columns), 0..) |column, operator, position| {
                 if (position != 0 and name2_len.* < name2.len) {
                     name2[name2_len.*] = '_';
@@ -17931,7 +17970,26 @@ pub fn Binder(comptime config: types.Config) type {
         /// renames them) and stored as text, expanded again by each reader.
         /// Dependencies are the tables its plans read (and the views the
         /// statement expanded, added by the caller).
-        fn bindCreateView(context: *const Context, create: *const Ast.CreateView) Error!Bound {
+        /// CREATE OR REPLACE VIEW over an existing view: the CREATE VIEW
+        /// definition in `bound` becomes an ALTER of the view (its own
+        /// frame: the AlterTable is built apart from the definition).
+        noinline fn replaceView(context: *const Context, slot: usize, bound: *Bound) Error!void {
+            const out = &bound.create_table;
+            const old = &context.tables[slot];
+            var replacement = alterOf(context, slot, .create_view);
+            replacement.extras.check_option = out.extras.check_option;
+            replacement.extras.query = out.extras.query;
+            replacement.extras.depends = out.extras.depends;
+            replacement.extras.depend_count = out.extras.depend_count;
+            for (old.column_count..out.count) |index| {
+                replacement.columns[index] = out.columns[index];
+                replacement.sources[index] = S.added_column;
+            }
+            replacement.count = out.count;
+            bound.* = .{ .alter_table = replacement };
+        }
+
+        fn bindCreateView(context: *const Context, create: *const Ast.CreateView, bound: *Bound) Error!void {
             const name = toName(context, create.name.name);
             const namespace = try creationNamespace(context, create.name.schema, create.temporary, true);
             if (namespace == catalog.catalog_namespace or namespace == catalog.information_namespace or namespace == catalog.toast_namespace) return error.UnsupportedStatement;
@@ -17940,7 +17998,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (relationNameTaken(context, namespace, name.slice())) {
                 if (create.if_not_exists) {
                     if (relationExists(context, name.slice(), true) == error.TableExists) {}
-                    return .{ .noop = tag };
+                    { bound.* = .{ .noop = tag }; return; }
                 }
                 if (!create.replace) return relationExists(context, name.slice(), false);
                 // PostgreSQL also requires CREATE in the target namespace;
@@ -17963,7 +18021,8 @@ pub fn Binder(comptime config: types.Config) type {
                 for (top.targets[0..top.count]) |*target| star = star or target.star;
                 if (star) return error.UnsupportedStatement;
             }
-            var out: Create = .{ .name = name, .columns = @splat(.{}), .count = plan.count, .namespace = namespace, .command = tag, .qualified = create.name.schema != null };
+            bound.* = .{ .create_table = .{ .name = name, .columns = @splat(.{}), .count = plan.count, .namespace = namespace, .command = tag, .qualified = create.name.schema != null } };
+            const out = &bound.create_table;
             if (plan.count > config.columns) return over(context, .columns, error.ColumnCapacity);
             for (0..plan.count) |index| {
                 const typmod = if (plan.typmods[index] == ast.mysql_unsigned_sum_typmod) -1 else plan.typmods[index];
@@ -18014,19 +18073,9 @@ pub fn Binder(comptime config: types.Config) type {
                 // their projections are frozen, an added column must not
                 // silently change an existing dependent view's row shape.
                 if (out.count != old.column_count and dependentViews(context, old.oid)) return error.UnsupportedStatement;
-                var replacement = alterOf(context, found.slot, .create_view);
-                replacement.extras.check_option = out.extras.check_option;
-                replacement.extras.query = out.extras.query;
-                replacement.extras.depends = out.extras.depends;
-                replacement.extras.depend_count = out.extras.depend_count;
-                for (old.column_count..out.count) |index| {
-                    replacement.columns[index] = out.columns[index];
-                    replacement.sources[index] = S.added_column;
-                }
-                replacement.count = out.count;
-                return .{ .alter_table = replacement };
+                return replaceView(context, found.slot, bound);
             };
-            return .{ .create_table = out };
+            return;
         }
 
         /// WITH CHECK OPTION needs an automatically updatable view
@@ -18076,13 +18125,13 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         /// DROP VIEW / DROP MATERIALIZED VIEW (42809 for another kind).
-        fn bindDropView(context: *const Context, drop: *const Ast.Drop, materialized: bool) Error!Bound {
+        fn bindDropView(context: *const Context, drop: *const Ast.Drop, materialized: bool, bound: *Bound) Error!void {
             const tag: types.CommandTag = if (materialized) .drop_materialized_view else .drop_view;
             const kind = if (materialized) "materialized view" else "view";
             const namespace = relationPathNamespace(context, drop.schema, drop.name) catch |err| {
                 if (err == error.UndefinedSchema or err == error.TableNotFound) {
                     const described = relationAbsent(context, drop.schema, drop.name, kind, error.TableNotFound, drop.if_exists);
-                    if (drop.if_exists) return .{ .noop = tag };
+                    if (drop.if_exists) { bound.* = .{ .noop = tag }; return; }
                     return described;
                 }
                 return err;
@@ -18090,17 +18139,17 @@ pub fn Binder(comptime config: types.Config) type {
             const wanted = toName(context, drop.name);
             const found = context.catalog.findIn(namespace, wanted.slice(), context.snapshot) orelse {
                 const described = relationAbsent(context, drop.schema, drop.name, kind, error.TableNotFound, drop.if_exists);
-                if (drop.if_exists) return .{ .noop = tag };
+                if (drop.if_exists) { bound.* = .{ .noop = tag }; return; }
                 return described;
             };
             if (found.kind != @as(u8, if (materialized) 'm' else 'v'))
                 return if (materialized) wrongRelationKind(context, drop.name, "a materialized view", found.kind) else wrongRelationKind(context, drop.name, "a view", found.kind);
-            return .{ .drop_relation = .{ .slot = found.slot, .cascade = drop.cascade, .command = tag } };
+            { bound.* = .{ .drop_relation = .{ .slot = found.slot, .cascade = drop.cascade, .command = tag } }; return; }
         }
 
         /// REFRESH MATERIALIZED VIEW: the stored query (parsed by the facade)
         /// must still produce the view's columns.
-        fn bindRefresh(context: *const Context, refresh: *const Ast.Refresh) Error!Bound {
+        fn bindRefresh(context: *const Context, refresh: *const Ast.Refresh, bound: *Bound) Error!void {
             const index = try resolveQualified(context, refresh.name.schema, refresh.name.name);
             const entry = &context.tables[index];
             if (entry.relkind != 'm') return error.WrongObjectType;
@@ -18116,12 +18165,12 @@ pub fn Binder(comptime config: types.Config) type {
             for (0..plan.count) |column| {
                 if (dataType(plan.tys[column]) != entry.columns[column].data_type) return error.InvalidObjectDefinition;
             }
-            return .{ .refresh_view = .{ .slot = index, .plan = root, .with_data = refresh.with_data, .concurrently = refresh.concurrently } };
+            { bound.* = .{ .refresh_view = .{ .slot = index, .plan = root, .with_data = refresh.with_data, .concurrently = refresh.concurrently } }; return; }
         }
 
         /// CREATE TABLE ... AS query [WITH [NO] DATA]: the columns are the
         /// query's output columns (renamed by a column list).
-        fn bindCreateAs(context: *const Context, create: *const Ast.CreateTable, name: V.Name, namespace: u32) Error!Bound {
+        fn bindCreateAs(context: *const Context, create: *const Ast.CreateTable, name: V.Name, namespace: u32, bound: *Bound) Error!void {
             if (create.partition_of != null or create.inherits != null or create.partition_by != .none) return error.Syntax;
             const plans = context.plans orelse return error.UnsupportedStatement;
             plans.reset();
@@ -18132,7 +18181,8 @@ pub fn Binder(comptime config: types.Config) type {
             const plan = &plans.items[root];
             if (create.as_columns.len > plan.count) return error.Syntax;
             if (plan.count > config.columns) return over(context, .columns, error.ColumnCapacity);
-            var out: Create = .{ .name = name, .columns = @splat(.{}), .count = plan.count, .namespace = namespace, .command = .create_table_as };
+            bound.* = .{ .create_table = .{ .name = name, .columns = @splat(.{}), .count = plan.count, .namespace = namespace, .command = .create_table_as } };
+            const out = &bound.create_table;
             for (0..plan.count) |index| {
                 const typmod = if (plan.typmods[index] == ast.mysql_unsigned_sum_typmod) -1 else plan.typmods[index];
                 // PostgreSQL: column has pseudo-type record (42P16).
@@ -18145,7 +18195,7 @@ pub fn Binder(comptime config: types.Config) type {
                 out.columns[index] = column;
             }
             if (create.with_data) out.plan = root;
-            return .{ .create_table = out };
+            return;
         }
 
         /// LIKE source [INCLUDING ...]: the source's columns (types, NOT NULL
@@ -18251,7 +18301,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// MERGE: the target is relation 0, the USING source relation 1 (a
         /// `SELECT * FROM source` plan, like UPDATE FROM); ON and every WHEN
         /// condition, SET and INSERT value bind over both.
-        fn bindMerge(context: *const Context, merge: *const Ast.Merge) Error!Bound {
+        fn bindMerge(context: *const Context, merge: *const Ast.Merge, result: *Bound) Error!void {
             const index = try modifyingTable(context, try resolveQualified(context, merge.table.schema, merge.table.name), false);
             const entry = &context.tables[index];
             if (entry.primary_column) |key| if (entry.columns[key].default_kind == .mysql_auto_increment)
@@ -18261,7 +18311,8 @@ pub fn Binder(comptime config: types.Config) type {
                 scope.rels[0].name = toName(context, alias);
                 scope.rels[0].aliased = true;
             }
-            var out: Merge = .{ .table = index, .source = none, .on = none };
+            result.* = .{ .merge = .{ .table = index, .source = none, .on = none } };
+            const out = &result.merge;
             try bindSources(context, merge.source, &scope, &out.source, &out.offsets);
             out.on = try bindWhere(context, &scope, merge.on);
             try bindChecks(context, index, entry, &out.checks);
@@ -18319,13 +18370,14 @@ pub fn Binder(comptime config: types.Config) type {
                 out.whens[out.when_count] = bound;
                 out.when_count += 1;
             }
-            return .{ .merge = out };
+            return;
         }
 
         /// SET CONSTRAINTS names: every visible constraint with the name
         /// (42704 when none, 42809 when one is not deferrable).
-        fn bindSetConstraints(context: *const Context, set: *const Ast.SetConstraints) Error!Bound {
-            var out: SetConstraints = .{ .all = set.all, .deferred = set.deferred };
+        fn bindSetConstraints(context: *const Context, set: *const Ast.SetConstraints, bound: *Bound) Error!void {
+            bound.* = .{ .set_constraints = .{ .all = set.all, .deferred = set.deferred } };
+            const out = &bound.set_constraints;
             var slots: [K.relation_rows]usize = undefined;
             const count = visibleTables(context, &slots);
             for (set.names[0..set.count]) |ident| {
@@ -18353,22 +18405,23 @@ pub fn Binder(comptime config: types.Config) type {
                 };
                 if (!found) return error.UndefinedObject;
             }
-            return .{ .set_constraints = out };
+            return;
         }
 
         /// CREATE TABLE name PARTITION OF parent FOR VALUES ...: the parent's
         /// columns and CHECK constraints, a constant bound of its strategy
         /// (42P16 otherwise) that is not empty and overlaps no sibling
         /// partition (42P17); at most one DEFAULT partition.
-        fn bindPartitionOf(context: *const Context, create: *const Ast.CreateTable, name: V.Name, namespace: u32, parent: Ast.TableRef) Error!Bound {
+        fn bindPartitionOf(context: *const Context, create: *const Ast.CreateTable, name: V.Name, namespace: u32, parent: Ast.TableRef, result: *Bound) Error!void {
             const parent_index = try resolveQualified(context, parent.schema, parent.name);
             const entry = &context.tables[parent_index];
             if (entry.relkind != 'p') return error.WrongObjectType;
-            var out: Create = .{ .name = name, .columns = @splat(.{}), .count = 0, .namespace = namespace };
+            result.* = .{ .create_table = .{ .name = name, .columns = @splat(.{}), .count = 0, .namespace = namespace } };
+            const out = &result.create_table;
             // The partition's own PRIMARY KEY / UNIQUE constraints enforce
             // the partitioned table's (ddl-dml, wave 4).
             const like: Ast.Like = .{ .table = parent, .position = 0, .defaults = true, .constraints = true, .generated = true, .indexes = true };
-            try bindLike(context, &like, &out);
+            try bindLike(context, &like, out);
             out.extras.parent = entry.oid;
             const bound = try partitionSpec(context, entry, &create.bound);
             var slots: [K.relation_rows]usize = undefined;
@@ -18379,7 +18432,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (S.partitionsOverlap(&sibling.partition, &bound)) return error.InvalidObjectDefinition;
             }
             out.extras.partition = bound;
-            return .{ .create_table = out };
+            return;
         }
 
         /// FOR VALUES ... / DEFAULT of a partition of `entry` (CREATE TABLE

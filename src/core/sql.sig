@@ -5404,7 +5404,7 @@ pub fn Database(comptime config: Config) type {
             return self.runBoundMutation(slot, source, &bound, snap, result);
         }
 
-        fn runBoundMutation(self: *Self, slot: u16, source: []const u8, bound: *const B.Bound, snap: Snapshot, result: *Result) Error!void {
+        fn runBoundMutation(self: *Self, slot: u16, source: []const u8, bound: *B.Bound, snap: Snapshot, result: *Result) Error!void {
             const saved_ri_base = self.ri_base;
             self.ri_base = self.ri_len;
             defer {
@@ -5414,8 +5414,9 @@ pub fn Database(comptime config: Config) type {
             const affected: usize = switch (bound.*) {
                 .noop => 0,
                 .create_table => |*create| blk: {
-                    var definition = create.*;
-                    // Views depend on the views they expanded, too.
+                    const definition = create;
+                    // Views depend on the views they expanded, too (recorded
+                    // in the bound definition itself, not a copy).
                     if (definition.extras.relkind == 'v' or definition.extras.relkind == 'm') {
                         for (self.workspace.expanded[0..self.workspace.expanded_count]) |oid| {
                             var known = false;
@@ -5425,8 +5426,8 @@ pub fn Database(comptime config: Config) type {
                             definition.extras.depend_count += 1;
                         }
                     }
-                    try self.temporaryView(&definition, snap);
-                    break :blk try self.createTable(slot, &definition, snap, source);
+                    try self.temporaryView(definition, snap);
+                    break :blk try self.createTable(slot, definition, snap, source);
                 },
                 .drop_table => |index| try self.dropTable(slot, index, false, snap),
                 .create_sequence => |*create| blk: {
@@ -5505,7 +5506,7 @@ pub fn Database(comptime config: Config) type {
                     break :blk 0;
                 },
                 .alter_table => |*alter| blk: {
-                    var definition = alter.*;
+                    const definition = alter;
                     if (definition.command == .create_view) {
                         for (self.workspace.expanded[0..self.workspace.expanded_count]) |dependency| {
                             var known = false;
@@ -5519,7 +5520,7 @@ pub fn Database(comptime config: Config) type {
                             try self.lockTable(slot, self.visibleTableSlot(dependency, snap) orelse return error.TableNotFound, .access_share);
                         }
                     }
-                    try self.alterTable(slot, &definition, snap);
+                    try self.alterTable(slot, definition, snap);
                     if (definition.family_type) try self.familyAlterType(slot, source, definition.table, snap);
                     break :blk 0;
                 },
