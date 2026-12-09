@@ -14,6 +14,9 @@
 //! raw bytes. Pure Sig, no allocation: callers own every buffer.
 const std = @import("std");
 const unicode = @import("functions_unicode.sig");
+/// Scalar UTF-8 validation: std.unicode's uses @reduce, which the SB0
+/// native compiler does not implement.
+const sig_text = @import("../sig_text.sig");
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
@@ -191,7 +194,7 @@ pub fn saslprep(password: []const u8, scratch: *[4 * max_password_bytes]u8) []co
     var ascii = true;
     for (password) |byte| ascii = ascii and byte < 0x80;
     if (ascii) return password;
-    if (!std.unicode.utf8ValidateSlice(password)) return password;
+    if (!sig_text.utf8ValidateSlice(password)) return password;
     // Mapping into the first half, NFKC into the second.
     const mapped_out = scratch[0 .. 2 * max_password_bytes];
     var mapped: usize = 0;
@@ -218,6 +221,16 @@ pub fn saslprep(password: []const u8, scratch: *[4 * max_password_bytes]u8) []co
         if (inRanges(code, &prohibited) or nonCharacter(code)) return password;
     }
     return prepared;
+}
+
+test "SASLprep maps, keeps invalid UTF-8 and prohibited input as is" {
+    var scratch: [4 * max_password_bytes]u8 = undefined;
+    // RFC 4013 examples: SOFT HYPHEN maps to nothing; ASCII passes through.
+    try std.testing.expectEqualStrings("IX", saslprep("I\xc2\xadX", &scratch));
+    try std.testing.expectEqualStrings("user", saslprep("user", &scratch));
+    // Invalid UTF-8 and a prohibited control character: used unprepared.
+    try std.testing.expectEqualStrings("a\xffb", saslprep("a\xffb", &scratch));
+    try std.testing.expectEqualStrings("\xc3\xa9\x07", saslprep("\xc3\xa9\x07", &scratch));
 }
 
 test "PostgreSQL SCRAM secret of a known salt" {
