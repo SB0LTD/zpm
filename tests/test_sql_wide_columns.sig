@@ -16,7 +16,7 @@ const sql = @import("sql");
 const config: sql.Config = .{
     .external_storage = true, .external_workspace = true, .external_results = true,
     .split_external_versions = true, .integral_external_versions = true,
-    .tables = 8, .columns = 130, .rows_per_table = 2, .text_bytes = 24, .name_bytes = 32, .workspace_row_cells = 16,
+    .tables = 8, .columns = 130, .list_keys = 130, .block_aggregates = 130, .rows_per_table = 2, .text_bytes = 24, .name_bytes = 32, .workspace_row_cells = 16,
     .integer_bits = 32, .work_rows = 8192, .result_rows = 2048, .tx_writes = 16384,
     .compact_integral_scans = true, .block_presence_filters = true, .factorized_aggregates = true,
     .typed_grouped_aggregates = true, .dimension_group_ids = true, .dimension_distinct_groups = true,

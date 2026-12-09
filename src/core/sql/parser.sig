@@ -4175,7 +4175,7 @@ pub fn Parser(comptime config: types.Config) type {
                 if (block.order_count != 0) return error.Syntax;
                 try self.expectWord("BY");
                 while (true) {
-                    if (block.order_count == config.columns) return self.over(.columns, error.ColumnCapacity);
+                    if (block.order_count == config.list_keys) return self.over(.list_keys, error.ColumnCapacity);
                     var key: Ast.OrderKey = .{ .expr = try self.expression() };
                     if (try self.takeWord("DESC")) key.descending = true else _ = try self.takeWord("ASC");
                     if (try self.takeWord("NULLS")) {
@@ -4525,12 +4525,12 @@ pub fn Parser(comptime config: types.Config) type {
 
         /// Appends `id` as a grouping key and returns its bit.
         fn groupBit(self: *Self, out: *Ast.Select, id: u16) Error!u64 {
-            if (out.group_count == config.columns) return self.over(.columns, error.ColumnCapacity);
+            if (out.group_count == config.list_keys) return self.over(.list_keys, error.ColumnCapacity);
             self.pool.nodes[id].next = none;
             out.group[out.group_count] = id;
             out.group_count += 1;
             // Set masks cover the first 64 keys: a plain GROUP BY may have
-            // more (up to the columns limit) and uses no mask; grouping
+            // more (up to the list_keys limit) and uses no mask; grouping
             // sets, ROLLUP and CUBE beyond 64 keys are refused below.
             if (out.group_count > 64) return 0;
             return @as(u64, 1) << @intCast(out.group_count - 1);
@@ -4567,10 +4567,10 @@ pub fn Parser(comptime config: types.Config) type {
                 .rollup, .cube => {
                     try self.advance();
                     try self.expectSymbol(.lparen);
-                    var items: [config.columns]u64 = undefined;
+                    var items: [config.list_keys]u64 = undefined;
                     var count: usize = 0;
                     while (true) {
-                        if (count == config.columns) return self.over(.columns, error.ColumnCapacity);
+                        if (count == config.list_keys) return self.over(.list_keys, error.ColumnCapacity);
                         items[count] = try self.groupingItem(out, simple);
                         count += 1;
                         if (!try self.takeSymbol(.comma)) break;
@@ -4716,7 +4716,7 @@ pub fn Parser(comptime config: types.Config) type {
                 if (try self.takeWord("ON")) {
                     try self.expectSymbol(.lparen);
                     while (true) {
-                        if (out.distinct_on_count == config.columns) return self.over(.columns, error.ColumnCapacity);
+                        if (out.distinct_on_count == config.list_keys) return self.over(.list_keys, error.ColumnCapacity);
                         out.distinct_on[out.distinct_on_count] = try self.expression();
                         out.distinct_on_count += 1;
                         if (!try self.takeSymbol(.comma)) break;

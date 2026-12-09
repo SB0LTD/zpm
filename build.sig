@@ -142,6 +142,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     // B12 wave 7 capacity lane: runtime write sets, snapshot-interval
     // reclamation, per-session pool quotas and Config capacities.
     _ = try addContract(ctx, test_sql, "contract-sql-capacity", "tests/test_sql_capacity.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-wide-lists", "tests/test_sql_wide_lists.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-split-versions", "tests/test_sql_split_versions.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-integral-versions", "tests/test_sql_integral_versions.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-compact-version-stamps", "tests/test_sql_compact_version_stamps.sig", &.{importEntry("sql", "src/core/sql.sig")});

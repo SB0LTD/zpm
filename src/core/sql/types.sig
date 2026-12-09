@@ -182,6 +182,16 @@ pub const Config = struct {
     /// Window functions of one query block, and the keys they share.
     block_windows: usize = 8,
     block_window_keys: usize = 64,
+    /// GROUP BY, ORDER BY, DISTINCT ON and WITH TIES keys of one query
+    /// block (also the items of one ROLLUP or CUBE). More raise
+    /// ColumnCapacity (54000), as the columns limit did. Independent of
+    /// table width; GROUPING SETS, ROLLUP and CUBE still cover at most 64
+    /// keys (the group_keys limit). Defaults are small so embedded
+    /// configs stay within their workspace budget; servers set their own.
+    list_keys: usize = 16,
+    /// Aggregate calls of one query block (equal calls count once). More
+    /// raise StatementTooComplex (54001). Independent of table width.
+    block_aggregates: usize = 16,
     /// Common table expressions per statement (StatementTooComplex beyond).
     ctes: usize = 4,
     /// COPY FROM: longest data row (text/CSV line or binary tuple) a codec
@@ -2287,8 +2297,8 @@ pub const Limit = enum(u8) {
     /// Config.relations: FROM items of one query block.
     relations,
     /// Config.columns: columns of a table, and every list sized like
-    /// one (GROUP BY, ORDER BY, DISTINCT ON, PARTITION BY, USING,
-    /// column lists, aggregates and windows of one block).
+    /// one (column lists of CREATE TABLE, INSERT, COPY and UPDATE, USING,
+    /// index and constraint keys, CTE and view column names).
     columns,
     /// Config.projection_columns: output columns of one query block.
     projection_columns,
@@ -2330,6 +2340,11 @@ pub const Limit = enum(u8) {
     /// Config.window_keys / window_key_pool / block_window_keys: keys of
     /// one window, of a statement's windows, of one block's windows.
     window_keys,
+    /// Config.list_keys: GROUP BY, ORDER BY, DISTINCT ON and WITH TIES
+    /// keys of one query block.
+    list_keys,
+    /// Config.block_aggregates: aggregate calls of one query block.
+    aggregates,
 };
 
 /// What a stage of the executor was holding when the query workspace

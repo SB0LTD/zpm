@@ -296,6 +296,8 @@ pub fn Database(comptime config: Config) type {
     if (config.ctes > 256 or config.relations > 253 or config.routine_records > 255) @compileError("ctes, relations and routine_records exceed their byte-sized ids");
     if (config.subqueries >= 0xffff or config.routine_variables >= 0xffff or config.windows >= 0xffff or
         config.window_key_pool >= 0xffff or config.block_window_keys >= 0xffff) @compileError("subqueries, routine_variables, window definitions and window keys must fit 16-bit ids");
+    if (config.list_keys == 0 or config.block_aggregates == 0) @compileError("list_keys and block_aggregates must be positive");
+    if (config.list_keys + config.block_aggregates >= 0xffff) @compileError("list_keys and block_aggregates must fit 16-bit grouped-row positions (keys, then aggregates)");
     if (config.windows == 0 or config.block_windows == 0 or config.window_keys == 0 or
         config.window_key_pool < config.window_keys or config.block_window_keys < config.window_keys) @compileError("window limits: windows, block_windows and window_keys must be positive and each key pool must hold one window's keys");
 
@@ -30871,7 +30873,9 @@ pub fn Database(comptime config: Config) type {
                 .plans => report.message("the statement has more than {d} query blocks (the subqueries limit): the statement, each WITH query, derived table, subquery, set operation and set-operation branch is one", .{config.subqueries}),
                 .ctes => report.message("the statement has more than {d} WITH queries (the ctes limit)", .{config.ctes}),
                 .relations => report.message("a query block has more than {d} FROM items (the relations limit, a build option)", .{config.relations}),
-                .columns => report.message("a list in the statement has more than {d} entries (the columns limit, a build option): a table's columns, each column list, GROUP BY, ORDER BY, DISTINCT ON, PARTITION BY and USING list, and the aggregates and windows of one query block hold that many", .{config.columns}),
+                .columns => report.message("a list in the statement has more than {d} entries (the columns limit, a build option): a table's columns, each column list, USING list and index or constraint key list hold that many", .{config.columns}),
+                .list_keys => report.message("a query block has more than {d} GROUP BY, ORDER BY or DISTINCT ON keys in one list (the list_keys limit, a build option)", .{config.list_keys}),
+                .aggregates => report.message("a query block has more than {d} different aggregate calls (the block_aggregates limit, a build option)", .{config.block_aggregates}),
                 .projection_columns => report.message("a query block needs more than {d} output columns (the projection_columns limit, a build option): its select list and set-returning calls, and up to as many hidden columns for ORDER BY and GROUP BY", .{types.projectionColumns(config)}),
                 .tables => report.message("the statement names more than {d} tables (the tables limit, a build option)", .{config.tables}),
                 .table_constraints => report.message("a table has more than {d} constraints (the table_constraints limit, a build option)", .{config.table_constraints}),

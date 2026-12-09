@@ -440,7 +440,7 @@ pub fn Binder(comptime config: types.Config) type {
             where: u16,
             /// Constant expression equal to the primary key (index probe), or none.
             key: u16,
-            order: [config.columns]Key,
+            order: [config.list_keys]Key,
             order_count: usize,
             limit: u64,
             lock: ast.Locking = .{},
@@ -1267,11 +1267,11 @@ pub fn Binder(comptime config: types.Config) type {
             where: u16 = none,
             grouped: bool = false,
             rollup:bool=false,
-            keys: [config.columns]u16 = undefined,
+            keys: [config.list_keys]u16 = undefined,
             key_count: usize = 0,
-            aggs: [config.columns]Agg = undefined,
+            aggs: [config.block_aggregates]Agg = undefined,
             agg_count: usize = 0,
-            aggregate_required:[config.columns]bool=@splat(true),
+            aggregate_required:[config.block_aggregates]bool=@splat(true),
             /// Conservatively retain aggregates registered from named WINDOW
             /// clauses, including definitions with no consuming WindowAgg.
             window_aggregate_count:usize=0,
@@ -1300,7 +1300,7 @@ pub fn Binder(comptime config: types.Config) type {
             order: [2 * types.projectionColumns(config)]SortKey = undefined,
             order_count: usize = 0,
             distinct: Distinct = .none,
-            distinct_on: [config.columns]u16 = undefined,
+            distinct_on: [config.list_keys]u16 = undefined,
             distinct_on_count: usize = 0,
             limit: u64 = 0xffffffffffffffff,
             offset: u64 = 0,
@@ -1335,7 +1335,7 @@ pub fn Binder(comptime config: types.Config) type {
             dml: u8 = no_dml,
             with_ties: bool = false,
             ties_limit: u64 = 0xffffffffffffffff,
-            tie_keys: [config.columns]SortKey = undefined,
+            tie_keys: [config.list_keys]SortKey = undefined,
             tie_key_count: usize = 0,
             /// Row locking in the general engine (B12 wave 7, ddl-compat;
             /// PostgreSQL LockRows): per FROM item, the strength this plan
@@ -12043,8 +12043,9 @@ pub fn Binder(comptime config: types.Config) type {
                 // A column whose rows' collations conflict has none: sorting
                 // it is 42P22 (B11 wave 6).
                 if (collation.collatable(p.tys[index]) and p.collations[index] == collation.none_oid) return error.IndeterminateCollation;
-                p.order[p.order_count] = .{ .column = @intCast(index), .descending = key.descending, .nulls_first = nullsFirst(key) };
-                p.order_count += 1;
+                // A repeated column sorts nothing more: the list stays
+                // within the plan's columns however long ORDER BY is.
+                appendKey(p, .{ .column = @intCast(index), .descending = key.descending, .nulls_first = nullsFirst(key) });
             }
             try checkCounts(q, p);
             try bindCounts(context, &scope, q, p);
@@ -12471,7 +12472,7 @@ pub fn Binder(comptime config: types.Config) type {
         fn bindGroupingSets(context: *const Context, q: *const Ast.Select, p: *Plan) Error!void {
             var canonical: [64]u6 = undefined;
             var kept: usize = 0;
-            var unique: [config.columns]u16 = undefined;
+            var unique: [64]u16 = undefined;
             if (p.key_count > 64) return over(context, .group_keys, error.StatementTooComplex);
             for (p.keys[0..p.key_count], 0..) |key, index| {
                 var found: ?usize = null;
@@ -12623,8 +12624,9 @@ pub fn Binder(comptime config: types.Config) type {
                 // A UNION ALL column whose branches' collations conflict has
                 // none: sorting it is 42P22 (B11 wave 6).
                 if (collation.collatable(p.tys[index]) and p.collations[index] == collation.none_oid) return error.IndeterminateCollation;
-                p.order[p.order_count] = .{ .column = @intCast(index), .descending = key.descending, .nulls_first = nullsFirst(key) };
-                p.order_count += 1;
+                // A repeated column sorts nothing more: the list stays
+                // within the plan's columns however long ORDER BY is.
+                appendKey(p, .{ .column = @intCast(index), .descending = key.descending, .nulls_first = nullsFirst(key) });
             }
             try checkCounts(q, p);
             var count_scope: Scope = .{ .parent = parent, .plan = id, .ctes = env };
@@ -12823,7 +12825,7 @@ pub fn Binder(comptime config: types.Config) type {
             for (p.aggs[0..p.agg_count], 0..) |*agg, index| {
                 if (agg.kind == n.agg and agg.variant == variant and agg.distinct == n.distinct and sameExpr(context, agg.arg, n.a) and sameExpr(context, agg.filter, n.c)) return index;
             }
-            if (p.agg_count == config.columns) return over(context, .columns, error.StatementTooComplex);
+            if (p.agg_count == p.aggs.len) return over(context, .aggregates, error.StatementTooComplex);
             p.aggs[p.agg_count] = .{ .kind = n.agg, .arg = n.a, .filter = n.c, .distinct = n.distinct, .arg_ty = if (n.a == none) .unknown else context.node(n.a).ty, .ty = n.ty, .variant = variant, .typmod = n.typmod,
                 .indeterminate = n.input_ctype == .indeterminate };
             p.agg_count += 1;
@@ -14788,9 +14790,9 @@ pub fn Binder(comptime config: types.Config) type {
                 p.having = q.having;
             }
             scope.windows=true;
-            var order_refs: [config.columns]OrderRef = undefined;
+            var order_refs: [config.list_keys]OrderRef = undefined;
             for (q.order[0..q.order_count], 0..) |*key, index| order_refs[index] = try orderRef(context, &scope, p, key.expr, "ORDER BY");
-            var on_refs: [config.columns]OrderRef = undefined;
+            var on_refs: [config.list_keys]OrderRef = undefined;
             for (q.distinct_on[0..q.distinct_on_count], 0..) |expr_id, index| on_refs[index] = try orderRef(context, &scope, p, expr_id, "DISTINCT ON");
             // Preserve diagnostics before lowering, separately for each output.
             // Child plans are validated later, after output demand is known.
@@ -14864,7 +14866,7 @@ pub fn Binder(comptime config: types.Config) type {
                 }
             }
             const plain_distinct = q.distinct and q.distinct_on_count == 0;
-            var order: [config.columns]SortKey = undefined;
+            var order: [config.list_keys]SortKey = undefined;
             for (q.order[0..q.order_count], 0..) |*key, index| {
                 const column = try refColumn(context, p, order_refs[index], plain_distinct);
                 try orderableType(planColumnType(p, context, column));
@@ -15096,7 +15098,7 @@ pub fn Binder(comptime config: types.Config) type {
 
         fn windowInput(context:*const Context,input:*Plan,id:u16) Error!u16 {
             if(repeatableWindowInput(context,id)) for(input.targets[0..input.count],0..) |old,i| if(sameExpr(context,old,id)) return @intCast(i);
-            if (input.count==config.columns) return over(context, .columns, error.StatementTooComplex);
+            if (input.count==input.names.len) return over(context, .projection_columns, error.StatementTooComplex);
             const index=input.count;input.count+=1;input.targets[index]=try cloneTree(context,id);input.window_origins[index]=none;
             input.tys[index]=context.node(id).ty;input.typmods[index]=outputTypmod(context,id);
             input.names[index]=literalName("window_input");return @intCast(index);
@@ -15120,7 +15122,7 @@ pub fn Binder(comptime config: types.Config) type {
                 n.*=.{.kind=.column,.relation=0,.column=column,.ty=ty,.next=next};return;
             }
             if(n.window!=none) {
-                if (p.window_count==config.columns) return over(context, .columns, error.StatementTooComplex);
+                if (p.window_count==p.windows.len) return over(context, .windows, error.StatementTooComplex);
                 const spec=&context.pool.windows[n.window];
                 var win:Window=.{.frame=spec.frame,.start=spec.start,.end=spec.end,.exclude=spec.exclude,.output_node=id};
                 const name=toName(context,n.name);
@@ -15414,7 +15416,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (p.grouped or p.rollup or p.grouping_sets != none or p.window_count != 0 or p.distinct != .none or p.unnest_column != none or
                 p.set_call_count != 0 or p.with_ties or p.limit_expr != none or p.offset_expr != none or
                 p.locking or p.carry or p.correlated or p.decor.count != 0) return;
-            if (p.count == 0 or p.count > config.columns or p.order_count > config.columns) return;
+            if (p.count == 0 or p.count > config.columns or p.order_count > config.list_keys) return;
             // OFFSET n LIMIT k reads the first n + k rows of the order and
             // returns the last k of them; without a LIMIT there is no bound
             // to give the scan, and the block stays as it is.

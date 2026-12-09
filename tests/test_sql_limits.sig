@@ -13,6 +13,7 @@ const config: sql.Config = .{
     .tables = 4,
     .columns = 6,
     .projection_columns = 8,
+    .list_keys = 6,
     .rows_per_table = 256,
     .work_rows = 32,
     .result_rows = 16,
@@ -164,10 +165,10 @@ fn statementShape() !void {
     try refused("SELECT * FROM t x, t y, t z", error.ColumnCapacity, &.{"more than 8 output columns (the projection_columns limit, a build option)"});
     phase = "grouping keys";
     try run("SELECT count(*) FROM t GROUP BY a, b, c, d, a + b, a + c");
-    try refused("SELECT count(*) FROM t GROUP BY a, b, c, d, a + b, a + c, a + d", error.ColumnCapacity, &.{"more than 6 entries (the columns limit, a build option)"});
+    try refused("SELECT count(*) FROM t GROUP BY a, b, c, d, a + b, a + c, a + d", error.ColumnCapacity, &.{"more than 6 GROUP BY, ORDER BY or DISTINCT ON keys in one list (the list_keys limit, a build option)"});
     phase = "ordering keys";
     try run("SELECT a FROM t ORDER BY a, b, c, d, a + b, a + c");
-    try refused("SELECT a FROM t ORDER BY a, b, c, d, a + b, a + c, a + d", error.ColumnCapacity, &.{"more than 6 entries (the columns limit, a build option)"});
+    try refused("SELECT a FROM t ORDER BY a, b, c, d, a + b, a + c, a + d", error.ColumnCapacity, &.{"more than 6 GROUP BY, ORDER BY or DISTINCT ON keys in one list (the list_keys limit, a build option)"});
     phase = "table columns";
     try refused("CREATE TABLE wide (c1 int, c2 int, c3 int, c4 int, c5 int, c6 int, c7 int)", error.ColumnCapacity, &.{"more than 6 entries (the columns limit, a build option)"});
     phase = "table constraints";
@@ -298,7 +299,7 @@ fn readContext() !void {
     try detached("SELECT count(*) FROM t x, t y, t z, t u", error.StatementTooComplex, "(the relations limit, a build option)");
     try detached("SELECT 1, 2, 3, 4, 5, 6, 7, 8, 9", error.ColumnCapacity, "(the projection_columns limit, a build option)");
     try detached("SELECT * FROM t x, t y, t z", error.ColumnCapacity, "(the projection_columns limit, a build option)");
-    try detached("SELECT count(*) FROM t GROUP BY a, b, c, d, a + b, a + c, a + d", error.ColumnCapacity, "(the columns limit, a build option)");
+    try detached("SELECT count(*) FROM t GROUP BY a, b, c, d, a + b, a + c, a + d", error.ColumnCapacity, "(the list_keys limit, a build option)");
     phase = "read context: query blocks";
     try detached("SELECT (SELECT 1) + (SELECT 2) + (SELECT 3) + (SELECT 4)", error.StatementTooComplex, "more than 4 query blocks (the subqueries limit)");
     try detached("SELECT (SELECT 1) + (SELECT 1) + (SELECT 1) + (SELECT 1) + (SELECT 1) + (SELECT 1) + (SELECT 1) + (SELECT 1)", error.StatementTooComplex, "more than 8 query blocks (twice the subqueries limit)");
