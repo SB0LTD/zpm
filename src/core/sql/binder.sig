@@ -1240,9 +1240,18 @@ pub fn Binder(comptime config: types.Config) type {
             // arguments from CASE. Report only if this plan remains reachable.
             planned_checked:bool=false,
             planned_error:?Error=null,
-            planned_targets:[2 * types.projectionColumns(config)]?Error=@splat(null),
-            prunable:[2 * types.projectionColumns(config)]bool=@splat(false),
-            required:[2 * types.projectionColumns(config)]bool=@splat(true),
+            // Per-column arrays are runs of the statement's column pools
+            // (Plans.grow): `targets`, `planned_targets`, `prunable`,
+            // `required`, `constant_known`, `window_late`, `window_origins`
+            // and `order` hold the plan's width (hidden columns included,
+            // at most 2 x projection_columns), the others its output
+            // columns and set-returning calls (projection_columns). Their
+            // lengths are the room the plan has, not what it uses. They
+            // were [projection_columns] arrays in every plan of the
+            // statement.
+            planned_targets:[]?Error=&.{},
+            prunable:[]bool=&.{},
+            required:[]bool=&.{},
             demanded:bool=false,
             constant_source_safe:bool=false,
             /// Where the plan's constant outputs are kept: `width` cells of
@@ -1250,14 +1259,14 @@ pub fn Binder(comptime config: types.Config) type {
             /// here, or none when the statement's pool had no room, in
             /// which case no output of the plan is known constant.
             constant_at:u16=none,
-            constant_known:[2 * types.projectionColumns(config)]bool=@splat(false),
+            constant_known:[]bool=&.{},
 
             windows:[config.block_windows]Window=undefined,window_count:usize=0,
             /// The windows' keys, each window's contiguous.
             window_partition:[config.block_window_keys]u16=undefined,window_partition_len:usize=0,
             window_order:[config.block_window_keys]SortKey=undefined,window_order_len:usize=0,
-            window_late:[2 * types.projectionColumns(config)]bool=.{false}**(2 * types.projectionColumns(config)),
-            window_origins:[2 * types.projectionColumns(config)]u16=.{none}**(2 * types.projectionColumns(config)),
+            window_late:[]bool=&.{},
+            window_origins:[]u16=&.{},
             set_op: ast.SetOp = .none,
             set_all: bool = false,
             left: u16 = none,
@@ -1276,7 +1285,7 @@ pub fn Binder(comptime config: types.Config) type {
             /// clauses, including definitions with no consuming WindowAgg.
             window_aggregate_count:usize=0,
             having: u16 = none,
-            targets: [2 * types.projectionColumns(config)]u16 = undefined,
+            targets: []u16 = &.{},
             /// The first target holding a set-returning call (ProjectSet),
             /// expanded after WHERE.
             unnest_column: u16 = none,
@@ -1285,19 +1294,19 @@ pub fn Binder(comptime config: types.Config) type {
             /// jsonb_path_query, user set-returning routines), anywhere in a
             /// target: they run in lockstep, as PostgreSQL 10's ProjectSet,
             /// and exhausted ones yield NULL (B11 wave 5, composite lane).
-            set_calls: [types.projectionColumns(config)]u16 = undefined,
+            set_calls: []u16 = &.{},
             set_call_count: usize = 0,
             count: usize = 0,
             width: usize = 0,
-            names: [types.projectionColumns(config)]V.Name = undefined,
-            tys: [types.projectionColumns(config)]ast.Type = undefined,
-            typmods: [types.projectionColumns(config)]i32 = undefined,
+            names: []V.Name = &.{},
+            tys: []ast.Type = &.{},
+            typmods: []i32 = &.{},
             /// Output column collations (B11 wave 6): an OID, 0 when the
             /// inputs conflict (PostgreSQL's InvalidOid: no collation), or
             /// plan_collation_unset for the type's own.
-            collations: [types.projectionColumns(config)]u32 = @splat(plan_collation_unset),
+            collations: []u32 = &.{},
             non_null_columns: std.StaticBitSet(types.projectionColumns(config)) = .empty,
-            order: [2 * types.projectionColumns(config)]SortKey = undefined,
+            order: []SortKey = &.{},
             order_count: usize = 0,
             distinct: Distinct = .none,
             distinct_on: [config.list_keys]u16 = undefined,
@@ -1545,8 +1554,156 @@ pub fn Binder(comptime config: types.Config) type {
             constant_deps: [constant_pool][config.ctes]bool = undefined,
             constant_len: usize = 0,
             shared_count: usize = 0,
+            /// The plans' per-column arrays (Plan.names ...): runs of
+            /// Config.statement_targets output columns and twice as many
+            /// width columns (hidden sort and window inputs), each plan's
+            /// grown as it binds (grow).
+            column_names: [column_pool]V.Name = undefined,
+            column_tys: [column_pool]ast.Type = undefined,
+            column_typmods: [column_pool]i32 = undefined,
+            column_collations: [column_pool]u32 = undefined,
+            column_set_calls: [column_pool]u16 = undefined,
+            column_len: usize = 0,
+            width_targets: [width_pool]u16 = undefined,
+            width_planned: [width_pool]?Error = undefined,
+            width_prunable: [width_pool]bool = undefined,
+            width_required: [width_pool]bool = undefined,
+            width_constant_known: [width_pool]bool = undefined,
+            width_window_late: [width_pool]bool = undefined,
+            width_window_origins: [width_pool]u16 = undefined,
+            width_order: [width_pool]SortKey = undefined,
+            width_len: usize = 0,
+
+            pub const column_pool = types.statementTargets(config);
+            pub const width_pool = 2 * column_pool;
+            /// Columns one plan may have, and with its hidden columns.
+            pub const plan_columns = types.projectionColumns(config);
+            pub const plan_width = 2 * plan_columns;
+
+            /// Where the column pools end (restoreColumns).
+            pub const ColumnMark = struct { columns: usize, width: usize };
+            pub fn markColumns(self: *const Plans) ColumnMark {
+                return .{ .columns = self.column_len, .width = self.width_len };
+            }
+            /// Drops columns taken after `mark` (plans dropped with them).
+            pub fn restoreColumns(self: *Plans, mark: ColumnMark) void {
+                self.column_len = mark.columns;
+                self.width_len = mark.width;
+            }
+
+            /// Room in `p` for `columns` output columns (and set-returning
+            /// calls) and `width` columns with its hidden ones. A run that
+            /// is the last of its pool grows in place; another moves to the
+            /// end (its old place is not reused before the statement ends).
+            /// Growth doubles, up to the per-plan limit. False when a
+            /// limit or the pool is met (`full` says which).
+            pub fn grow(self: *Plans, p: *Plan, columns: usize, width: usize, full: *types.Limit) bool {
+                if (columns > plan_columns or width > plan_width) {
+                    full.* = .projection_columns;
+                    return false;
+                }
+                if (columns > p.names.len and !self.growColumns(p, columns)) {
+                    full.* = .statement_targets;
+                    return false;
+                }
+                if (width > p.targets.len and !self.growWidth(p, width)) {
+                    full.* = .statement_targets;
+                    return false;
+                }
+                return true;
+            }
+
+            fn runStart(comptime T: type, pool: []const T, run: []const T) usize {
+                return if (run.len == 0) 0 else (@intFromPtr(run.ptr) - @intFromPtr(pool.ptr)) / @sizeOf(T);
+            }
+
+            /// The new room: `need` at least, doubling, within `limit` and
+            /// what the pool has left from where the run will be (`free`).
+            fn roomFor(have: usize, need: usize, limit: usize, free: usize) ?usize {
+                if (need > free) return null;
+                return @min(@max(need, 2 * have, 8), limit, free);
+            }
+
+            fn growColumns(self: *Plans, p: *Plan, need: usize) bool {
+                const have = p.names.len;
+                const start = runStart(V.Name, &self.column_names, p.names);
+                const last = have != 0 and start + have == self.column_len;
+                const base = if (last) start else self.column_len;
+                const room = roomFor(have, need, plan_columns, column_pool - base) orelse return false;
+                if (!last) for (0..have) |i| {
+                    self.column_names[base + i] = p.names[i];
+                    self.column_tys[base + i] = p.tys[i];
+                    self.column_typmods[base + i] = p.typmods[i];
+                    self.column_collations[base + i] = p.collations[i];
+                    self.column_set_calls[base + i] = p.set_calls[i];
+                };
+                @memset(self.column_collations[base + have ..][0 .. room - have], plan_collation_unset);
+                p.names = self.column_names[base..][0..room];
+                p.tys = self.column_tys[base..][0..room];
+                p.typmods = self.column_typmods[base..][0..room];
+                p.collations = self.column_collations[base..][0..room];
+                p.set_calls = self.column_set_calls[base..][0..room];
+                self.column_len = base + room;
+                return true;
+            }
+
+            fn growWidth(self: *Plans, p: *Plan, need: usize) bool {
+                const have = p.targets.len;
+                const start = runStart(u16, &self.width_targets, p.targets);
+                const last = have != 0 and start + have == self.width_len;
+                const base = if (last) start else self.width_len;
+                const room = roomFor(have, need, plan_width, width_pool - base) orelse return false;
+                if (!last) for (0..have) |i| {
+                    self.width_targets[base + i] = p.targets[i];
+                    self.width_planned[base + i] = p.planned_targets[i];
+                    self.width_prunable[base + i] = p.prunable[i];
+                    self.width_required[base + i] = p.required[i];
+                    self.width_constant_known[base + i] = p.constant_known[i];
+                    self.width_window_late[base + i] = p.window_late[i];
+                    self.width_window_origins[base + i] = p.window_origins[i];
+                    self.width_order[base + i] = p.order[i];
+                };
+                const fresh = base + have;
+                const added = room - have;
+                @memset(self.width_planned[fresh..][0..added], null);
+                @memset(self.width_prunable[fresh..][0..added], false);
+                @memset(self.width_required[fresh..][0..added], true);
+                @memset(self.width_constant_known[fresh..][0..added], false);
+                @memset(self.width_window_late[fresh..][0..added], false);
+                @memset(self.width_window_origins[fresh..][0..added], none);
+                p.targets = self.width_targets[base..][0..room];
+                p.planned_targets = self.width_planned[base..][0..room];
+                p.prunable = self.width_prunable[base..][0..room];
+                p.required = self.width_required[base..][0..room];
+                p.constant_known = self.width_constant_known[base..][0..room];
+                p.window_late = self.width_window_late[base..][0..room];
+                p.window_origins = self.width_window_origins[base..][0..room];
+                p.order = self.width_order[base..][0..room];
+                self.width_len = base + room;
+                return true;
+            }
+
+            /// `p` (a copy of another plan) gets column runs of its own,
+            /// empty: it shared the other plan's.
+            pub fn detachColumns(p: *Plan) void {
+                p.names = &.{};
+                p.tys = &.{};
+                p.typmods = &.{};
+                p.collations = &.{};
+                p.set_calls = &.{};
+                p.targets = &.{};
+                p.planned_targets = &.{};
+                p.prunable = &.{};
+                p.required = &.{};
+                p.constant_known = &.{};
+                p.window_late = &.{};
+                p.window_origins = &.{};
+                p.order = &.{};
+            }
 
             pub fn reset(self: *Plans) void {
+                self.column_len = 0;
+                self.width_len = 0;
                 self.len = 0;
                 self.cte_len = 0;
                 self.dml_len = 0;
@@ -1649,6 +1806,20 @@ pub fn Binder(comptime config: types.Config) type {
         /// one gives its plan back: typeSubquery.)
         fn newPlan(context: *const Context) Error!u16 {
             return plansOf(context).add() catch |err| return fail(context, over(context, .plans, err)).message("the statement has more than {d} query blocks (the subqueries limit): the statement, each WITH query, derived table, subquery, set operation and set-operation branch is one", .{config.subqueries}).raise();
+        }
+
+        /// Room in plan `p` for `columns` output columns and `width`
+        /// columns with its hidden ones (Plans.grow): 54000 past
+        /// projection_columns in one plan, 54001 past statement_targets.
+        fn planRoom(context: *const Context, p: *Plan, columns: usize, width: usize) Error!void {
+            var full: types.Limit = .none;
+            if (plansOf(context).grow(p, columns, width, &full)) return;
+            return if (full == .projection_columns) over(context, .projection_columns, error.ColumnCapacity) else over(context, .statement_targets, error.StatementTooComplex);
+        }
+
+        /// Room for `count` output columns (and as many width columns).
+        fn roomColumns(context: *const Context, p: *Plan, count: usize) Error!void {
+            return planRoom(context, p, count, count);
         }
 
         /// A capacity refusal, with the limit that was met recorded for
@@ -2450,7 +2621,7 @@ pub fn Binder(comptime config: types.Config) type {
                         while (item != none) : (item = context.node(item).next) {
                             if (setCallIn(context, item) != none) return error.UnsupportedStatement;
                         }
-                        if (p.set_call_count == p.set_calls.len) return over(context, .projection_columns, error.ColumnCapacity);
+                        try planRoom(context, p, @max(p.count, p.set_call_count + 1), p.width);
                         p.set_calls[p.set_call_count] = id;
                         p.set_call_count += 1;
                         return;
@@ -2880,7 +3051,7 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         fn jsonSetColumn(context: *const Context, p: *Plan, column: usize, column_name: V.Name, ty: ast.Type, typmod: i32) Error!void {
-            if (column >= p.names.len) return over(context, .projection_columns, error.ColumnCapacity);
+            try roomColumns(context, p, column + 1);
             p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = ty, .typmod = typmod, .constant = true });
             p.names[column] = column_name;
             p.tys[column] = ty;
@@ -11738,6 +11909,7 @@ pub fn Binder(comptime config: types.Config) type {
                 else => .in,
             };
             const first_plan = plans.len;
+            const first_columns = plans.markColumns();
             const bound = bindPlan(context, @intCast(n.integer), scope, scope.ctes, false);
             plans.sublink = .none;
             plans.sublink_depth -= 1;
@@ -11753,6 +11925,7 @@ pub fn Binder(comptime config: types.Config) type {
                 } else null;
                 if (twin_of) |earlier| {
                     plans.len = first_plan;
+                    plans.restoreColumns(first_columns);
                     plan_id = earlier;
                 } else {
                     plans.shared[plans.shared_count] = plan_id;
@@ -11825,7 +11998,7 @@ pub fn Binder(comptime config: types.Config) type {
             const plans = plansOf(context);
             const id = try newPlan(context);
             const p = &plans.items[id];
-            if (table.column_count > p.names.len) return over(context, .projection_columns, error.ColumnCapacity);
+            try roomColumns(context, p, table.column_count);
             p.series = .transition;
             p.function = try context.pool.add(.{ .kind = .int_literal, .integer = @intCast(code), .ty = .int8, .constant = true });
             for (table.columns[0..table.column_count], 0..) |*column, index| {
@@ -11984,6 +12157,7 @@ pub fn Binder(comptime config: types.Config) type {
                 first = false;
             }
             const p = &plans.items[id];
+            try roomColumns(context, p, width);
             p.values = q.values;
             // Rows live in `values`; only targets[0] names an item. The other
             // target slots must not stay undefined, because planned-expression
@@ -12115,6 +12289,7 @@ pub fn Binder(comptime config: types.Config) type {
                 p.set_op = .@"union";
                 p.set_all = body.set_all;
                 p.left = left;
+                try roomColumns(context, p, l.count);
                 p.count = l.count;
                 p.width = l.count;
                 for (0..l.count) |column| {
@@ -12219,6 +12394,7 @@ pub fn Binder(comptime config: types.Config) type {
             };
             const plan_id = try newPlan(context);
             const p = &plans.items[plan_id];
+            try roomColumns(context, p, returning.count);
             p.dml = @intCast(k);
             for (0..returning.count) |column| {
                 const ty = types.typeOfData(returning.types[column]);
@@ -12256,6 +12432,7 @@ pub fn Binder(comptime config: types.Config) type {
 
         fn appendColumn(context: *const Context, p: *Plan, target: u16, name: V.Name, ty: ast.Type) Error!void {
             if (p.count == config.columns) return over(context, .columns, error.ColumnCapacity);
+            try roomColumns(context, p, p.count + 1);
             p.targets[p.count] = target;
             p.names[p.count] = name;
             p.tys[p.count] = ty;
@@ -12591,6 +12768,7 @@ pub fn Binder(comptime config: types.Config) type {
             p.set_all = q.set_all;
             p.left = left;
             p.right = right;
+            try roomColumns(context, p, l.count);
             p.count = l.count;
             p.width = l.count;
             adoptOuter(p, l);
@@ -12706,7 +12884,8 @@ pub fn Binder(comptime config: types.Config) type {
                         return @intCast(index);
                     };
                     if (forbid_resjunk) return error.InvalidColumnReference;
-                    if (p.width == p.targets.len) return over(context, .projection_columns, error.StatementTooComplex);
+                    if (p.width == Plans.plan_width) return over(context, .projection_columns, error.StatementTooComplex);
+                    try planRoom(context, p, p.count, p.width + 1);
                     p.targets[p.width] = id;
                     p.width += 1;
                     return @intCast(p.width - 1);
@@ -13057,7 +13236,7 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         fn addTarget(context: *const Context, p: *Plan, id: u16, name: V.Name) Error!void {
-            if (p.count == p.names.len) return over(context, .projection_columns, error.ColumnCapacity);
+            try roomColumns(context, p, @max(p.count + 1, p.width));
             p.targets[p.count] = id;
             p.names[p.count] = name;
             p.tys[p.count] = context.node(id).ty;
@@ -13445,6 +13624,7 @@ pub fn Binder(comptime config: types.Config) type {
                     try typeExpr(context, inner, slot.*);
                     slot.* = try convert(context, slot.*, ty, typmod, .assignment);
                 };
+                try roomColumns(context, p, count.* + 1);
                 p.names[count.*] = name;
                 p.tys[count.*] = ty;
                 p.typmods[count.*] = typmod;
@@ -13504,6 +13684,7 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 const name = toName(context, n.name);
                 for (p.names[0..count]) |previous| if (types.same(previous.slice(), name.slice())) return error.Syntax;
+                try roomColumns(context, p, count + 1);
                 p.names[count] = name;
                 p.tys[count] = ty;
                 p.typmods[count] = typmod;
@@ -13852,6 +14033,7 @@ pub fn Binder(comptime config: types.Config) type {
             p.ordinality = item.ordinality;
             // A series has no per-row expression; planning validation sees a
             // typed NULL placeholder (the generator reads `function`).
+            try roomColumns(context, p, 1);
             p.targets[0] = if (series == .none) item.function else try context.pool.add(.{ .kind = .null_literal, .ty = ty, .constant = true });
             p.names[0] = if (item.alias) |alias| toName(context, alias) else name;
             p.tys[0] = ty;
@@ -13866,7 +14048,7 @@ pub fn Binder(comptime config: types.Config) type {
                     var fields = rowFields(context, @intCast(typmod)) orelse return error.UndefinedObject;
                     var column: usize = 0;
                     while (fields.next()) |field| : (column += 1) {
-                        if (column + @intFromBool(item.ordinality) >= p.names.len) return over(context, .projection_columns, error.ColumnCapacity);
+                        try roomColumns(context, p, column + @intFromBool(item.ordinality) + 1);
                         const typed = types.oidType(field.oid, field.typmod) orelse return error.UnsupportedStatement;
                         p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = typed.ty, .typmod = typed.typmod, .constant = true });
                         p.tys[column] = typed.ty;
@@ -13879,7 +14061,7 @@ pub fn Binder(comptime config: types.Config) type {
             }
             if (series == .unnest and unnest_count > 1) {
                 // Several arrays: every column is named unnest.
-                if (unnest_count > p.names.len) return over(context, .projection_columns, error.ColumnCapacity);
+                try roomColumns(context, p, unnest_count);
                 p.names[0] = literalName("unnest");
                 for (1..unnest_count) |column| {
                     p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = unnest_types[column], .constant = true });
@@ -13890,7 +14072,7 @@ pub fn Binder(comptime config: types.Config) type {
                 p.count = unnest_count;
             }
             if (series == .acl_explode) {
-                if (comptime p.names.len < 4) return over(context, .projection_columns, error.ColumnCapacity);
+                try roomColumns(context, p, 4);
                 const names = [_][]const u8{ "grantor", "grantee", "privilege_type", "is_grantable" };
                 const column_types = [_]ast.Type{ .oid, .oid, .text, .boolean };
                 p.names[0] = literalName(names[0]);
@@ -13903,7 +14085,7 @@ pub fn Binder(comptime config: types.Config) type {
                 p.count = 4;
             }
             if (series == .options_to_table) {
-                if (comptime p.names.len < 2) return over(context, .projection_columns, error.ColumnCapacity);
+                try roomColumns(context, p, 2);
                 p.names[0] = literalName("option_name");
                 p.targets[1] = try context.pool.add(.{ .kind = .null_literal, .ty = .text, .constant = true });
                 p.names[1] = literalName("option_value");
@@ -13913,7 +14095,7 @@ pub fn Binder(comptime config: types.Config) type {
             }
             if (item.ordinality) {
                 const column = p.count;
-                if (column == p.names.len) return over(context, .projection_columns, error.ColumnCapacity);
+                try roomColumns(context, p, column + 1);
                 p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = .int8, .constant = true });
                 p.names[column] = literalName("ordinality");
                 p.tys[column] = .int8;
@@ -13939,7 +14121,7 @@ pub fn Binder(comptime config: types.Config) type {
                 var fields = rowFields(context, routine.return_oid) orelse return error.UndefinedObject;
                 var column: usize = 0;
                 while (fields.next()) |field| : (column += 1) {
-                    if (column + @intFromBool(item.ordinality) >= p.names.len) return over(context, .projection_columns, error.ColumnCapacity);
+                    try roomColumns(context, p, column + @intFromBool(item.ordinality) + 1);
                     const typed = types.oidType(field.oid, field.typmod) orelse return error.UnsupportedStatement;
                     p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = typed.ty, .typmod = typed.typmod, .constant = true });
                     p.tys[column] = typed.ty;
@@ -13950,7 +14132,7 @@ pub fn Binder(comptime config: types.Config) type {
                 p.split_record = true;
             } else {
                 const columns: usize = if (routine.out_count != 0) routine.out_count else 1;
-                if (columns + @intFromBool(item.ordinality) > p.names.len) return over(context, .projection_columns, error.ColumnCapacity);
+                try roomColumns(context, p, columns + @intFromBool(item.ordinality));
                 for (0..columns) |column| {
                     const oid = if (routine.out_count != 0) routine.out_oids[column] else routine.return_oid;
                     const typmod = if (routine.out_count != 0) routine.out_typmods[column] else routine.return_typmod;
@@ -13988,7 +14170,7 @@ pub fn Binder(comptime config: types.Config) type {
             p.series = .none;
             p.ordinality = item.ordinality;
             p.split_record = true;
-            if (SD.field_count + @intFromBool(item.ordinality) > p.names.len) return over(context, .projection_columns, error.ColumnCapacity);
+            try roomColumns(context, p, SD.field_count + @intFromBool(item.ordinality));
             for (0..SD.field_count) |column| {
                 const ty = SD.fieldType(column);
                 p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = ty, .typmod = -1, .constant = true });
@@ -14532,8 +14714,8 @@ pub fn Binder(comptime config: types.Config) type {
                 break :blk target.ty != .unknown and !target.planned_null and JHP.hashableType(target.ty) and target.collation_state != .conflict;
             };
             if (plain_exists) {
-                if (keys > p.names.len) return;
-            } else if (p.count + keys > p.targets.len) return;
+                if (keys > Plans.plan_columns) return;
+            } else if (p.count + keys > Plans.plan_width) return;
             if ((grouped or plain_exists or value_set) and p.key_count + keys + 1 > p.keys.len) return;
             p.decor = .{ .count = @intCast(keys), .where = p.where, .empty_group = grouped and p.key_count == 0 };
             for (0..keys) |index| p.decor.outer[index] = outer[index];
@@ -14550,6 +14732,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (plain_exists) {
                 // EXISTS reads no output column: the block keeps its keys.
                 p.count = 0;
+                try roomColumns(context, p, keys);
                 for (0..keys) |index| {
                     p.prunable[index] = false;
                     p.constant_known[index] = false;
@@ -14578,6 +14761,8 @@ pub fn Binder(comptime config: types.Config) type {
         fn decorOutputs(context: *const Context, p: *Plan, user_keys: usize, inner: *const [decor_capacity]u16) Error!void {
             if (inner[0] == none) return;
             p.decor.column = @intCast(p.width);
+            if (p.width + p.decor.count > Plans.plan_width) return over(context, .projection_columns, error.StatementTooComplex);
+            try planRoom(context, p, p.count, p.width + p.decor.count);
             for (0..p.decor.count) |index| {
                 const column = context.node(inner[index]);
                 const id = if (p.grouped)
@@ -15118,7 +15303,8 @@ pub fn Binder(comptime config: types.Config) type {
 
         fn windowInput(context:*const Context,input:*Plan,id:u16) Error!u16 {
             if(repeatableWindowInput(context,id)) for(input.targets[0..input.count],0..) |old,i| if(sameExpr(context,old,id)) return @intCast(i);
-            if (input.count==input.names.len) return over(context, .projection_columns, error.StatementTooComplex);
+            if (input.count==Plans.plan_columns) return over(context, .projection_columns, error.StatementTooComplex);
+            try roomColumns(context,input,input.count+1);
             const index=input.count;input.count+=1;input.targets[index]=try cloneTree(context,id);input.window_origins[index]=none;
             input.tys[index]=context.node(id).ty;input.typmods[index]=outputTypmod(context,id);
             input.names[index]=literalName("window_input");return @intCast(index);
@@ -15295,14 +15481,16 @@ pub fn Binder(comptime config: types.Config) type {
             for(p.targets[0..p.width]) |target| active=active or containsWindow(context,target);
             if(!active) return;
             for(p.targets[0..p.width]) |target| {if(generatedConstant(context,target)) _=try generatedValue(context,target);}
-            const child=try newPlan(context);const input=&plans.items[child];input.*=p.*;
-            input.planned_checked=true;input.planned_error=null;input.planned_targets=@splat(null);input.constant_known=@splat(false);
+            const child=try newPlan(context);const input=&plans.items[child];input.*=p.*;Plans.detachColumns(input);
+            input.planned_checked=true;input.planned_error=null;@memset(input.planned_targets,null);@memset(input.constant_known,false);
             input.count=0;input.width=0;input.window_count=0;input.order_count=0;input.distinct=.none;
             input.limit=0xffffffffffffffff;input.offset=0;
             for(p.targets[0..p.width]) |*target| {
                 target.*=try cloneTree(context,target.*);try lowerWindowTree(context,p,input,target.*);
             }
             input.width=input.count+p.window_count;
+            if(input.width>Plans.plan_width) return over(context, .projection_columns, error.StatementTooComplex);
+            try planRoom(context,input,input.count,input.width);
             for(p.windows[0..p.window_count],0..) |*win,index| {
                 win.result=@intCast(input.count+index);context.node(win.output_node).column=win.result;
                 input.targets[win.result]=try context.pool.add(.{.kind=.null_literal,.ty=.unknown,.constant=true});
@@ -15591,7 +15779,7 @@ pub fn Binder(comptime config: types.Config) type {
             // B11 composition plans keep every output (no demand pruning).
             for(plans.items[0..plans.len]) |*p| conservative=conservative or p.values!=none or p.general_join or p.limit_expr!=none or p.offset_expr!=none or p.with_ties or p.grouping_sets!=none or p.function!=none or p.unnest_column!=none or (p.source_count!=0 and p.sources[0].sample_method!=0);
             for(plans.ctes[0..plans.cte_len]) |*def| conservative=conservative or def.search or def.cycle or def.dml!=no_dml;
-            for(plans.items[0..plans.len]) |*p| {p.demanded=conservative;p.required=@splat(conservative);p.aggregate_required=@splat(conservative);}
+            for(plans.items[0..plans.len]) |*p| {p.demanded=conservative;@memset(p.required,conservative);p.aggregate_required=@splat(conservative);}
             if(conservative) return;
             var cte_references:[config.ctes]usize=@splat(0);
             for(plans.items[0..plans.len]) |*consumer| for(consumer.sources[0..consumer.source_count]) |source| {if(source.cte!=no_cte) cte_references[source.cte]+=1;};

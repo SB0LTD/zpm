@@ -32375,7 +32375,7 @@ pub fn Database(comptime config: Config) type {
             const list = try X.queryRows(self.tables[0..], source, &self.workspace.nodes, plans, root, snap, &self.session, work);
             const plan = &plans.items[root];
             const sink = sink_or_null orelse return;
-            try sink.columns(sink.context, plan.count, @ptrCast(&plan.names), &plan.tys, &plan.typmods);
+            try sink.columns(sink.context, plan.count, @ptrCast(plan.names.ptr), plan.tys.ptr, plan.typmods.ptr);
             for (0..list.count) |index| {
                 try self.session.checkpoint();
                 try sink.row(sink.context, @ptrCast(X.rowAt(work, list, index)));

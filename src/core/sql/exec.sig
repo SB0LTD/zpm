@@ -4975,7 +4975,7 @@ pub fn Exec(comptime config: types.Config) type {
             const TopGroupSorter = top_n.TieBroken(RowSorter, V.Cell, V.compare);
 
             fn topGroupSorter(self: *const Query, p: *const B.Plan) TopGroupSorter {
-                return .{ .base = .{ .query = self, .keys = &p.order, .key_count = p.order_count },
+                return .{ .base = .{ .query = self, .keys = p.order.ptr, .key_count = p.order_count },
                     .cells = self.cellBase(), .tie_column = p.width, .tie_width = p.key_count };
             }
 
@@ -14629,7 +14629,7 @@ pub fn Exec(comptime config: types.Config) type {
                 var candidate = try self.cells((capacity + 1) * stride);
                 const heap_start = try self.refs(capacity);
                 const sorter: JoinedTopSorter = .{
-                    .sorter = .{ .query = self, .keys = &p.order, .key_count = p.order_count },
+                    .sorter = .{ .query = self, .keys = p.order.ptr, .key_count = p.order_count },
                     .ordinal_column = p.width,
                 };
                 const heap = self.work.refs[heap_start..][0..capacity];
@@ -15466,12 +15466,16 @@ pub fn Exec(comptime config: types.Config) type {
                     const tuples:Tuples=.{.start=rows.start,.count=rows.count,.width=1};
                     return self.finish(p,try self.project(p,tuples,outer));
                 }
-                var sort_plan=p.*;var mapped=true;
-                for(p.order[0..p.order_count],0..) |key,index| {
+                // The copy sorts by input columns: its own keys (the plan's
+                // are a run of the statement's column pool, shared by a copy).
+                var sort_plan=p.*;var mapped=p.order_count<=config.list_keys;
+                var sort_keys:[config.list_keys]B.SortKey=undefined;
+                if(mapped) for(p.order[0..p.order_count],0..) |key,index| {
                     const target=self.pool.nodes[p.targets[key.column]];
                     if(target.kind!=.column or target.relation!=0 or target.level!=0){mapped=false;break;}
-                    sort_plan.order[index].column=target.column;
-                }
+                    sort_keys[index]=key;sort_keys[index].column=target.column;
+                };
+                sort_plan.order=sort_keys[0..@min(p.order_count,config.list_keys)];
                 // Only trivial projections can move across a sort without
                 // changing error timing. PG16 and PG18 themselves differ for
                 // unselected throwing expressions; retain the eager path.
@@ -15484,9 +15488,12 @@ pub fn Exec(comptime config: types.Config) type {
                     var projection=p.*;projection.order_count=0;projection.offset=0;projection.limit=0xffffffffffffffff;
                     return self.project(&projection,.{.start=selected.start,.count=selected.count,.width=1},outer);
                 }
-                var late=p.window_late;
-                for(p.order[0..p.order_count]) |key| late[key.column]=false;
-                var deferred=false;for(late[0..p.width]) |flag| deferred=deferred or flag;
+                // The plan's window_late, less its sort keys (a set: the
+                // plan's array is its own, in the statement's column pool).
+                var late:@import("std").StaticBitSet(2 * types.projectionColumns(config))=.empty;
+                for(p.window_late[0..p.width],0..) |flag,column| if(flag) late.set(column);
+                for(p.order[0..p.order_count]) |key| late.unset(key.column);
+                const deferred=late.count()!=0;
                 if(deferred) {
                     // Preserve input handles while sorting projected output.
                     // Contiguous output cells recover each selected input's
@@ -15497,13 +15504,13 @@ pub fn Exec(comptime config: types.Config) type {
                     for(inputs,0..) |at,index| {
                         try self.session.checkpoint();ctx.tuple[0]=self.row(at);
                         const target=base+index*p.width;
-                        for(p.targets[0..p.width],0..) |id,column| self.work.cells[target+column]=if(late[column]) .{.null_value={}} else try E.eval(&ctx,id);
+                        for(p.targets[0..p.width],0..) |id,column| self.work.cells[target+column]=if(late.isSet(column)) .{.null_value={}} else try E.eval(&ctx,id);
                         try self.push(&out,@intCast(target));
                     }
                     const selected=try self.finish(p,out);
                     for(self.handles(selected)) |at| {
                         try self.session.checkpoint();const index=(at-base)/p.width;ctx.tuple[0]=self.row(inputs[index]);
-                        for(p.targets[0..p.width],0..) |id,column| if(late[column]) {self.work.cells[at+column]=try E.eval(&ctx,id);};
+                        for(p.targets[0..p.width],0..) |id,column| if(late.isSet(column)) {self.work.cells[at+column]=try E.eval(&ctx,id);};
                     }
                     return selected;
                 }
@@ -16487,7 +16494,7 @@ pub fn Exec(comptime config: types.Config) type {
             /// depth (bigint) and the search columns (a record cell, B11
             /// wave 5 composite lane).
             noinline fn breadthRecord(self: *Query, definition: *const B.CteDef, row_cells: []const V.Cell, depth: i64) Error!V.Cell {
-                const tys = &self.plans.items[definition.plan].tys;
+                const tys = self.plans.items[definition.plan].tys;
                 var out: V.Text = .{};
                 var builder = try V.Records.Builder.begin(&out, types.record_oid);
                 try builder.append(.integer, -1, &.{ .integer = depth });
@@ -16502,7 +16509,7 @@ pub fn Exec(comptime config: types.Config) type {
             /// then this row's, so `o > ARRAY[ROW(1)]` and the other record[]
             /// operators behave as PostgreSQL's.
             noinline fn depthPath(self: *Query, definition: *const B.CteDef, row_cells: []V.Cell, parent: ?u32) Error!void {
-                const tys = &self.plans.items[definition.plan].tys;
+                const tys = self.plans.items[definition.plan].tys;
                 var element: V.Text = .{};
                 var builder = try V.Records.Builder.begin(&element, types.record_oid);
                 for (definition.search_columns[0..definition.search_count]) |column| {
