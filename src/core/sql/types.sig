@@ -111,6 +111,9 @@ pub const Config = struct {
     tables: usize = 4,
     columns: usize = 8,
     /// Bounded SELECT output width. Zero matches the stored table width.
+    /// At most 1664 (PostgreSQL's target-list limit). Per-statement
+    /// binder and AST arrays grow with it (about 7 MB of query workspace
+    /// structures at 1600); result rows do not: see result_width.
     projection_columns: usize = 0,
     /// Cells per row that a query workspace sized in rows (work_rows,
     /// queryWorkspaceBytes) counts; 0 counts rows of `columns` cells. Rows
@@ -486,8 +489,8 @@ pub fn TableSlot(comptime config: Config) type {
 
 pub fn projectionColumns(comptime config: Config) usize {
     if (config.projection_columns == 0) return config.columns;
-    if (config.projection_columns < config.columns or config.projection_columns > 255)
-        @compileError("projection_columns must cover stored columns and fit the SQL column index");
+    if (config.projection_columns < config.columns or config.projection_columns > 1664)
+        @compileError("projection_columns must cover stored columns and stay within PostgreSQL's 1664 target columns");
     return config.projection_columns;
 }
 

@@ -12,6 +12,9 @@
 //!   does a statement wider than the whole binding;
 //! - a wide result is read in batches through a result stream and through
 //!   a cursor (FETCH), each batch no larger than the cells allow.
+//! A second build keeps 8 stored columns and allows 1600 output columns
+//! (projection_columns above 255): 1600-expression SELECT, DISTINCT and
+//! GROUP BY lists over a two-column table, results sized at 8 cells.
 const std = @import("std");
 const sql = @import("sql");
 
@@ -30,6 +33,16 @@ const config: sql.Config = .{
     .cursor_rows = 16, .nulls_first_ascending = false,
 };
 const DB = sql.Database(config);
+
+/// Narrow tables, wide select lists: 8 stored columns, 1600 output columns,
+/// results sized at 8 cells per row.
+const Narrow = sql.Database(.{ .tables = 2, .columns = 8, .projection_columns = width, .rows_per_table = 64, .work_rows = 1024,
+    .result_rows = 64, .result_width = 8, .external_results = true,
+    .text_bytes = 24, .name_bytes = 32, .integer_bits = 64, .expr_nodes = 16384, .expr_depth = 128, .expansion_bytes = 65000,
+    .nulls_first_ascending = false });
+var narrow_db: Narrow = .{};
+var narrow_schema_result: Narrow.Result = .{};
+var narrow_schema_bytes: [Narrow.Result.rowBytes(1024) catch unreachable]u8 align(64) = undefined;
 
 var db: DB = .{};
 var result: DB.Result = .{};
@@ -95,6 +108,34 @@ fn checkRow(r: *const DB.Result, at: usize, i: usize) !void {
     }
 }
 
+/// 1600 expressions over a two-column table: SELECT, GROUP BY, DISTINCT.
+fn narrowSchema() !void {
+    const r = &narrow_schema_result;
+    try r.bindMemory(&narrow_schema_bytes, 1024);
+    try check(r.rowCapacityFor(width) == 1024 * 8 / width);
+    try narrow_db.execute("CREATE TABLE t (a BIGINT, b BIGINT)", r);
+    try narrow_db.execute("INSERT INTO t VALUES (1, 2), (3, 4), (1, 2), (5, 6)", r);
+    inline for (.{ "SELECT ", "SELECT DISTINCT " }, .{ " FROM t ORDER BY a", " FROM t ORDER BY 1" }, .{ 4, 3 }) |head, tail, count| {
+        var w: std.Io.Writer = .fixed(&text);
+        try w.writeAll(head);
+        for (0..width) |k| try w.print("{s}a * {d} + b", .{ if (k == 0) "" else ",", k });
+        try w.writeAll(tail);
+        try narrow_db.execute(w.buffered(), r);
+        try check(r.column_count == width and r.row_count == count);
+        const first = r.row(0);
+        for (first, 0..) |cell, k| try check(cell.integer == @as(i64, @intCast(k)) + 2);
+        try check(r.row(count - 1)[width - 1].integer == 5 * (width - 1) + 6);
+    }
+    var w: std.Io.Writer = .fixed(&text);
+    try w.writeAll("SELECT a");
+    for (1..width) |k| try w.print(",count(b) + {d}", .{k});
+    try w.writeAll(" FROM t GROUP BY a ORDER BY a");
+    try narrow_db.execute(w.buffered(), r);
+    try check(r.column_count == width and r.row_count == 3);
+    try check(r.row(0)[0].integer == 1 and r.row(0)[1].integer == 3 and r.row(0)[width - 1].integer == 2 + width - 1);
+    try check(r.row(2)[0].integer == 5 and r.row(2)[width - 1].integer == 1 + width - 1);
+}
+
 fn runOn(outcome: *?anyerror) void {
     body() catch |err| {
         outcome.* = err;
@@ -102,6 +143,7 @@ fn runOn(outcome: *?anyerror) void {
 }
 
 fn body() !void {
+    try narrowSchema();
     try db.bindMemory(&storage, 16, 64, 65536);
     try db.bindWorkspaceMemory(&workspace, work_rows);
     try result.bindMemory(&result_bytes, bound_rows);
