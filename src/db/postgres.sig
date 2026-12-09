@@ -298,6 +298,14 @@ pub const StartupAdmission = struct {
     user: []const u8,
     database: []const u8,
     payload: []const u8,
+    /// The session authenticated with role binding (configureRoleAuthentication
+    /// or configureRoleCredentials): the adapter binds `user` as the
+    /// session's login role (DB.bindAuthenticatedRole) in the routed store
+    /// before it applies any startup option, and fails the admission when
+    /// it cannot. NOLOGIN (RoleCannotLogin), CONNECTION LIMIT
+    /// (TooManyConnectionsForRole) and missing CONNECT
+    /// (InsufficientPrivilege) are reported after AuthenticationOk.
+    bind_role: bool = false,
 
     pub fn parameters(self: StartupAdmission) StartupParameters {
         return .{ .reader = .{ .bytes = self.payload } };
@@ -782,6 +790,17 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             /// Optional cluster utility dispatch for one simple-query frame.
             /// The returned slice is a static PostgreSQL command tag.
             utility: ?*const fn (*anyopaque, *DB, []const u8) anyerror!?[]const u8 = null,
+            /// Role logins (configureRoleAuthentication or
+            /// configureRoleCredentials): the startup user's verifier from
+            /// the store the request routes to, found before SCRAM starts
+            /// and without admitting the client. `fallback` is the
+            /// configured source (credentials or the single verifier); a
+            /// user the routed store does not know must come back with
+            /// `found` false and a stand-in verifier (the fallback's), so
+            /// unknown users and wrong passwords take one path. Required
+            /// with role authentication: without it a routed role login
+            /// fails.
+            lookup: ?*const fn (*anyopaque, *DB, StartupAdmission, scram.Source, *scram.Lookup) void = null,
         };
 
         pub fn configureStartupAdmission(self: *Self, hook: AdmissionHook) !void {
@@ -1711,7 +1730,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 if (self.authentication != null) {
                     @memcpy(self.startupScratch()[0..payload.len], payload);
                     self.admission.len = payload.len;
-                    try self.offerScram(db, startup_request.user, w);
+                    try self.offerScram(db, startup_request.user, startup_request, w);
                     return false;
                 }
                 if (!try self.admitStartup(db, startup_request, w, null)) return true;
@@ -1742,7 +1761,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     @memcpy(self.copy.sql[0..payload.len], payload);
                     self.deferred_startup = payload.len;
                 }
-                try self.offerScram(db, user.?, w);
+                try self.offerScram(db, user.?, null, w);
             } else {
                 // Trusted: AuthenticationOk, then the settings (a refused
                 // one is FATAL after it, as InitPostgres reports it).
@@ -1758,9 +1777,21 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             return false;
         }
 
-        fn offerScram(self: *Self, db: *DB, user: []const u8, w: *Writer) !void {
+        fn offerScram(self: *Self, db: *DB, user: []const u8, route: ?StartupAdmission, w: *Writer) !void {
             const auth = &self.authentication.?;
-            if (self.role_catalog) {
+            if (route != null and self.role_authentication) {
+                // A routed role login: the role and its password come from
+                // the database the client asked for (the adapter's lookup).
+                const hook: AdmissionHook = if (comptime external_admission) (self.admission.external orelse return error.AuthenticationFailed) else return error.AuthenticationFailed;
+                const lookup_fn = hook.lookup orelse return error.AuthenticationFailed;
+                var lookup: scram.Lookup = .{};
+                defer std.crypto.secureZero(u8, std.mem.asBytes(&lookup));
+                const configured = auth.verifier;
+                const fallback = if (self.role_credentials) |credentials| scram.Source.fromCredentials(credentials) else scram.Source.fromVerifier(&configured);
+                lookup_fn(hook.context, db, route.?, fallback, &lookup);
+                self.role_credentials = null;
+                try auth.selectLookup(&lookup);
+            } else if (self.role_catalog) {
                 var lookup: scram.Lookup = .{};
                 defer std.crypto.secureZero(u8, std.mem.asBytes(&lookup));
                 if (self.role_credentials) |credentials| {
@@ -1788,6 +1819,24 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             self.invokeAdmission(db, startup_request) catch |err| {
                 self.admission.rejected = true;
                 if (self.authentication) |*auth| auth.state = .failed;
+                // A role refused by InitPostgres after its password was
+                // verified: SASLFinal, AuthenticationOk, then the FATAL
+                // (NOLOGIN 28000, CONNECTION LIMIT 53300, no CONNECT 42501).
+                if (startup_request.bind_role and scram_final != null and (err == error.RoleCannotLogin or
+                    err == error.TooManyConnectionsForRole or err == error.InsufficientPrivilege))
+                {
+                    const p = try w.begin('R');
+                    try w.u32be(12);
+                    try w.append(scram_final.?);
+                    w.end(p);
+                    const ok = try w.begin('R');
+                    try w.u32be(0);
+                    w.end(ok);
+                    if (err == error.InsufficientPrivilege) {
+                        try connectDenied(w, startup_request.database);
+                    } else try roleRefused(w, err, startup_request.user);
+                    return false;
+                }
                 // A refused startup setting is reported after authentication,
                 // as PostgreSQL applies startup options in InitPostgres:
                 // SASLFinal (SCRAM), AuthenticationOk, then the FATAL.
@@ -1863,7 +1912,8 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             } else if (auth.state == .challenge) {
                 const final = try auth.finish(payload, &message);
                 if (has_admission and self.routing()) {
-                    const startup_request = try inspectRoutedStartup(self.startupScratch()[0..self.admission.len], .scram);
+                    var startup_request = try inspectRoutedStartup(self.startupScratch()[0..self.admission.len], .scram);
+                    startup_request.bind_role = self.role_authentication;
                     self.admission.len = 0;
                     if (!try self.admitStartup(db, startup_request, w, final)) return true;
                 } else if (self.role_authentication) {

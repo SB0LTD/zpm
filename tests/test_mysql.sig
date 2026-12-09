@@ -966,7 +966,7 @@ fn catalogEntropy(out: []u8) bool {
     return true;
 }
 var catalog_sessions: usize = 0;
-fn catalogSessions(_: u32) usize {
+fn catalogSessions(_: *const Store, _: u32) usize {
     return catalog_sessions;
 }
 
