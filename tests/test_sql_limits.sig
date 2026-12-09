@@ -197,13 +197,15 @@ fn statementShape() !void {
 }
 
 fn workspace() !void {
-    // The result: room for 16 rows, from the single-table path and from
-    // the general one.
+    // The result: room for 16 rows of 8 cells (result_rows at the full
+    // output width), from the single-table path and from the general one.
+    // Narrower rows take fewer cells: one-column rows fit 128 times.
     phase = "result rows";
-    try run("SELECT id FROM big WHERE id < 16");
-    try refused("SELECT id FROM big WHERE id < 17", error.WorkspaceCapacity, &.{result});
-    try run("SELECT x.id FROM big x, t WHERE x.id < 16 AND t.a = 1");
-    try refused("SELECT x.id FROM big x, t WHERE x.id < 17 AND t.a = 1", error.RowCapacity, &.{result});
+    try run("SELECT id, v, w, id, v, w, id, v FROM big WHERE id < 16");
+    try refused("SELECT id, v, w, id, v, w, id, v FROM big WHERE id < 17", error.RowCapacity, &.{result});
+    try run("SELECT id FROM big WHERE id < 17");
+    try run("SELECT x.id, x.id, x.id, x.id, x.id, x.id, x.id, x.id FROM big x, t WHERE x.id < 16 AND t.a = 1");
+    try refused("SELECT x.id, x.id, x.id, x.id, x.id, x.id, x.id, x.id FROM big x, t WHERE x.id < 17 AND t.a = 1", error.RowCapacity, &.{result});
     try refused("DELETE FROM big WHERE id >= 0 RETURNING id", error.RowCapacity, &.{result});
     // A single-table query holds every row it matched: work_rows of them.
     phase = "work rows: matched rows";
@@ -245,7 +247,7 @@ fn workspace() !void {
     // it names the result.
     phase = "no stale record";
     try run("SELECT count(*) FROM big");
-    try refused("SELECT id FROM big WHERE id < 17", error.WorkspaceCapacity, &.{result});
+    try refused("SELECT id, v, w, id, v, w, id, v FROM big WHERE id < 17", error.RowCapacity, &.{result});
 }
 
 fn fromTheError() !void {
@@ -306,8 +308,8 @@ fn readContext() !void {
     try detached("SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3", error.StatementTooComplex, "more than 4 query blocks (the subqueries limit)");
     try detached("WITH p AS (SELECT 1 AS v), q AS (SELECT 2 AS v), s AS (SELECT 3 AS v) SELECT p.v FROM p, q, s", error.StatementTooComplex, "more than 2 WITH queries (the ctes limit)");
     phase = "read context: result rows";
-    try detached("SELECT id FROM big WHERE id < 17", error.WorkspaceCapacity, result);
-    try detached("SELECT x.id FROM big x, t WHERE x.id < 17 AND t.a = 1", error.RowCapacity, result);
+    try detached("SELECT id, v, w, id, v, w, id, v FROM big WHERE id < 17", error.RowCapacity, result);
+    try detached("SELECT x.id, x.id, x.id, x.id, x.id, x.id, x.id, x.id FROM big x, t WHERE x.id < 17 AND t.a = 1", error.RowCapacity, result);
     phase = "read context: work rows";
     try detached("SELECT id FROM big", error.WorkspaceCapacity, "matched more than 32 rows");
     try detached("SELECT id, v FROM big WHERE w > 3 ORDER BY v", error.WorkspaceCapacity, "matched more than 32 rows");
@@ -327,7 +329,7 @@ fn readContext() !void {
     phase = "read context: no stale record";
     try context.execute(&db, "SELECT count(*) FROM big", .{ .csn = db.csn }, &read);
     try check(context.errorReport(error.WorkspaceCapacity) == null and read.row(0)[0].integer == 240);
-    try detached("SELECT id FROM big WHERE id < 17", error.WorkspaceCapacity, result);
+    try detached("SELECT id, v, w, id, v, w, id, v FROM big WHERE id < 17", error.RowCapacity, result);
 }
 
 pub fn main(init: std.process.Init) !void {
