@@ -1198,7 +1198,10 @@ pub fn ChangeLog(comptime config: types.Config) type {
             oid: u32 = 0,
             name: V.Name = .{},
             column_count: usize = 0,
-            columns: [config.columns]V.Column = undefined,
+            /// The definition's columns: a base table's own (external_schema
+            /// reads them in place; the database does not change while a
+            /// record validates), or a copy (setVColumns).
+            columns: S.PerColumn(V.Column) = if (S.dynamic_schema) &.{} else undefined,
             primary: ?usize = null,
             base_next_rowid: u64 = 0,
             next_rowid: u64 = 0,
@@ -1355,7 +1358,41 @@ pub fn ChangeLog(comptime config: types.Config) type {
             large_pages: PageOverlay = .{},
             /// Value-heap units the record's out-of-line values need.
             value_units: usize = 0,
+            /// external_schema: the columns of the definitions a record
+            /// creates or alters, one table's worth inline and more in a
+            /// caller pool (bindColumns, sized by the columns of the largest
+            /// record, a base image's whole schema for checkpoints). Past it
+            /// a record is WorkspaceCapacity (54000) and changes nothing.
+            column_inline: if (S.dynamic_schema) [config.columns]V.Column else void = if (S.dynamic_schema) undefined else {},
+            column_pool: if (S.dynamic_schema) []V.Column else void = if (S.dynamic_schema) &.{} else {},
+            column_used: if (S.dynamic_schema) usize else void = if (S.dynamic_schema) 0 else {},
+            inline_used: if (S.dynamic_schema) bool else void = if (S.dynamic_schema) false else {},
+
+            /// Binds the column pool of an external_schema replay overlay.
+            pub fn bindColumns(self: *Scratch, columns: []V.Column) void {
+                if (comptime !S.dynamic_schema) @compileError("bindColumns requires external_schema");
+                self.column_pool = columns;
+                self.column_used = 0;
+            }
         };
+
+        /// A virtual table's columns become `columns` (create, alter).
+        fn setVColumns(scratch: *Scratch, vt: *VTable, columns: []const V.Column) Error!void {
+            vt.column_count = columns.len;
+            if (comptime !S.dynamic_schema) {
+                @memcpy(vt.columns[0..columns.len], columns);
+                return;
+            }
+            const out: []V.Column = if (columns.len <= scratch.column_pool.len - scratch.column_used) pooled: {
+                defer scratch.column_used += columns.len;
+                break :pooled scratch.column_pool[scratch.column_used..][0..columns.len];
+            } else if (!scratch.inline_used) inline_copy: {
+                scratch.inline_used = true;
+                break :inline_copy scratch.column_inline[0..columns.len];
+            } else return error.WorkspaceCapacity;
+            @memcpy(out, columns);
+            vt.columns = out;
+        }
 
         /// What object ops (routine_catalog.validateOp) may ask the overlay.
         fn ObjectChecks(comptime D: type) type {
@@ -2336,6 +2373,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 if (constraint.initially_deferred and !constraint.deferrable) return error.InvalidChangeRecord;
                 const key_count = try reader.number(wide);
                 if (key_count > out.count) return error.InvalidChangeRecord;
+                if (key_count > S.key_capacity) return error.ChangeRecordConflict;
                 constraint.column_count = @intCast(key_count);
                 for (0..key_count) |position| {
                     const column = try reader.number(wide);
@@ -2432,6 +2470,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 if (index.method >= index_catalog.method_count or (index.hash and index.method != 0)) return error.InvalidChangeRecord;
                 const key_count = try reader.number(wide);
                 if (key_count == 0 or key_count > config.columns) return error.InvalidChangeRecord;
+                if (key_count > S.key_capacity) return error.ChangeRecordConflict;
                 index.key_count = @intCast(key_count);
                 // An expression element: 0xff (0xffff in format 10).
                 for (index.keys[0..key_count]) |*key| {
@@ -2463,6 +2502,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 }
                 const include_count = try reader.number(wide);
                 if (include_count > config.columns) return error.InvalidChangeRecord;
+                if (include_count > S.key_capacity) return error.ChangeRecordConflict;
                 index.include_count = @intCast(include_count);
                 if (index.method != 0 and index.include_count != 0) return error.InvalidChangeRecord;
                 for (index.includes[0..include_count]) |*include| {
@@ -2493,7 +2533,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
             if (populated > 1) return error.InvalidChangeRecord;
             extras.populated = populated == 1;
             extras.depend_count = try reader.number(wide);
-            if (extras.depend_count > config.tables) return error.ChangeRecordConflict;
+            if (extras.depend_count > S.depend_capacity) return error.ChangeRecordConflict;
             for (extras.depends[0..extras.depend_count]) |*oid| oid.* = try reader.int(u32);
             extras.parent = try reader.int(u32);
             const partition = &extras.partition;
@@ -2893,6 +2933,10 @@ pub fn ChangeLog(comptime config: types.Config) type {
             if (comptime external_overlay) if (scratch.rows.len == 0) return error.WorkspaceCapacity;
             scratch.epoch +%= 1;
             scratch.value_units = 0;
+            if (comptime S.dynamic_schema) {
+                scratch.column_used = 0;
+                scratch.inline_used = false;
+            }
             if (scratch.epoch == 0) {
                 @memset(scratch.rows[0..], .{});
                 @memset(scratch.keys[0..], .{});
@@ -2908,7 +2952,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 vt.namespace = table.namespace;
                 vt.name = table.name;
                 vt.column_count = table.column_count;
-                vt.columns = S.columnArray(table);
+                vt.columns = table.columns;
                 vt.primary = table.primary_column;
                 vt.base_next_rowid = table.next_rowid;
                 vt.next_rowid = table.next_rowid;
@@ -3015,7 +3059,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         try validateDefaultOids(scratch, &definition, null, &.{});
                         purge(scratch, @intCast(index));
                         const vt = &scratch.tables[index];
-                        vt.* = .{ .live = true, .mutated = true, .keyed = definition.keyed(), .primary_index_oid = definition.primary_index_oid, .namespace = definition.namespace, .oid = definition.oid, .name = definition.name, .column_count = definition.count, .columns = definition.columns, .next_rowid = 1, .relkind = definition.extras.relkind };
+                        vt.* = .{ .live = true, .mutated = true, .keyed = definition.keyed(), .primary_index_oid = definition.primary_index_oid, .namespace = definition.namespace, .oid = definition.oid, .name = definition.name, .next_rowid = 1, .relkind = definition.extras.relkind };
+                        try setVColumns(scratch, vt, definition.columns[0..definition.count]);
                         for (definition.columns[0..definition.count], 0..) |column, position| if (column.primary_key) {
                             vt.primary = position;
                         };
@@ -3136,8 +3181,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                             if (seq.owner_column >= definition.count or sources[seq.owner_column] != seq.owner_column) return error.ChangeRecordConflict;
                         }
                         vt.name = definition.name;
-                        vt.columns = definition.columns;
-                        vt.column_count = definition.count;
+                        try setVColumns(scratch, vt, definition.columns[0..definition.count]);
                         vt.primary = primary;
                         vt.keyed = definition.keyed();
                         vt.primary_index_oid = definition.primary_index_oid;

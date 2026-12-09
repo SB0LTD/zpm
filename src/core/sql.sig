@@ -5527,7 +5527,8 @@ pub fn Database(comptime config: Config) type {
                         for (self.workspace.expanded[0..self.workspace.expanded_count]) |oid| {
                             var known = false;
                             for (definition.extras.depends[0..definition.extras.depend_count]) |existing| known = known or existing == oid;
-                            if (known or definition.extras.depend_count == config.tables) continue;
+                            if (known) continue;
+                            if (definition.extras.depend_count == S.depend_capacity) return error.TableCapacity;
                             definition.extras.depends[definition.extras.depend_count] = oid;
                             definition.extras.depend_count += 1;
                         }
@@ -5618,7 +5619,7 @@ pub fn Database(comptime config: Config) type {
                             var known = false;
                             for (definition.extras.depends[0..definition.extras.depend_count]) |existing| known = known or existing == dependency;
                             if (known) continue;
-                            if (definition.extras.depend_count == config.tables) return error.TableCapacity;
+                            if (definition.extras.depend_count == S.depend_capacity) return error.TableCapacity;
                             definition.extras.depends[definition.extras.depend_count] = dependency;
                             definition.extras.depend_count += 1;
                         }

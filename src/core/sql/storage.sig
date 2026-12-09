@@ -643,6 +643,10 @@ pub fn Storage(comptime config: types.Config) type {
         /// UNIQUE and composite PRIMARY KEY list their key columns and are
         /// enforced by uniqueCheck over every version (no secondary index).
         pub const constraint_capacity: usize = config.table_constraints;
+        /// Key columns of one constraint or index (Config.key_columns).
+        pub const key_capacity: usize = if (config.key_columns == 0) config.columns else @min(config.key_columns, config.columns);
+        /// Relations one view depends on (Config.view_dependencies).
+        pub const depend_capacity: usize = if (config.view_dependencies == 0) config.tables else @min(config.view_dependencies, config.tables);
         pub const ConstraintKind = enum(u8) { check = 1, unique = 2, primary = 3, foreign = 4, exclusion = 5 };
         /// FOREIGN KEY referential actions (pg_constraint confdeltype letters).
         pub const ForeignAction = enum(u8) { no_action = 0, restrict = 1, cascade = 2, set_null = 3, set_default = 4 };
@@ -657,7 +661,7 @@ pub fn Storage(comptime config: types.Config) type {
             oid: u32 = 0,
             nulls_not_distinct: bool = false,
             column_count: ColumnNumber = 0,
-            columns: [config.columns]ColumnNumber = @splat(0),
+            columns: [key_capacity]ColumnNumber = @splat(0),
             expression: V.Text = .{},
             /// DEFERRABLE [INITIALLY DEFERRED] (UNIQUE, PRIMARY KEY, FOREIGN
             /// KEY, EXCLUDE): checked at COMMIT while deferred.
@@ -666,11 +670,11 @@ pub fn Storage(comptime config: types.Config) type {
             /// FOREIGN KEY: referenced table OID and its key columns (a
             /// primary key or UNIQUE constraint of that table), MATCH SIMPLE.
             ref_oid: u32 = 0,
-            ref_columns: [config.columns]ColumnNumber = @splat(0),
+            ref_columns: [key_capacity]ColumnNumber = @splat(0),
             on_delete: ForeignAction = .no_action,
             on_update: ForeignAction = .no_action,
             /// EXCLUDE: operator of each key column.
-            operators: [config.columns]ExclusionOperator = @splat(.equal),
+            operators: [key_capacity]ExclusionOperator = @splat(.equal),
             /// ADD ... NOT VALID CHECK / FOREIGN KEY whose existing rows
             /// were not checked (pg_constraint.convalidated false) until
             /// VALIDATE CONSTRAINT (ddl-dml, wave 4).
@@ -800,11 +804,11 @@ pub fn Storage(comptime config: types.Config) type {
             unique: bool = false,
             nulls_not_distinct: bool = false,
             key_count: ColumnNumber = 0,
-            keys: [config.columns]ColumnNumber = @splat(0),
+            keys: [key_capacity]ColumnNumber = @splat(0),
             /// DESC per key element (bit 0) and NULLS FIRST (bit 1).
-            options: [config.columns]u8 = @splat(0),
+            options: [key_capacity]u8 = @splat(0),
             include_count: ColumnNumber = 0,
-            includes: [config.columns]ColumnNumber = @splat(0),
+            includes: [key_capacity]ColumnNumber = @splat(0),
             /// Expression elements' source texts in key order, NUL-separated.
             expressions: V.Text = .{},
             /// Partial-index WHERE source text (empty: none).
@@ -824,7 +828,7 @@ pub fn Storage(comptime config: types.Config) type {
             method: u8 = 0,
             /// Non-default operator class per key element
             /// (index_catalog.Opclass; 0: the type's default).
-            opclasses: [config.columns]u8 = @splat(0),
+            opclasses: [key_capacity]u8 = @splat(0),
 
             /// A catalog-only index (gin, gist, brin, spgist).
             pub fn catalogOnly(self: *const Index) bool {
@@ -923,7 +927,7 @@ pub fn Storage(comptime config: types.Config) type {
             view_flags: u8 = 0,
             /// OIDs of the relations a view reads (DROP dependency checks).
             depend_count: usize = 0,
-            depends: [config.tables]u32 = @splat(0),
+            depends: [depend_capacity]u32 = @splat(0),
             /// INHERITS / PARTITION OF parent table OID (0: none).
             parent: u32 = 0,
             partition: Partition = .{},
@@ -1184,7 +1188,7 @@ pub fn Storage(comptime config: types.Config) type {
             query: QueryText = .{},
             populated: bool = true,
             depend_count: usize = 0,
-            depends: [config.tables]u32 = @splat(0),
+            depends: [depend_capacity]u32 = @splat(0),
             parent: u32 = 0,
             partition: Partition = .{},
             check_option: u8 = 0,

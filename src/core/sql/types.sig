@@ -225,6 +225,16 @@ pub const Config = struct {
     /// Secondary indexes per table (CREATE INDEX). More raise IndexCapacity
     /// (54000) and change nothing.
     table_indexes: usize = 4,
+    /// Key columns of one index or constraint (UNIQUE, PRIMARY KEY, FOREIGN
+    /// KEY, EXCLUDE) and INCLUDE columns of one index; PostgreSQL's
+    /// INDEX_MAX_KEYS is 32. 0 selects `columns`. Each table slot keeps
+    /// table_constraints + table_indexes of these lists, so a wide `columns`
+    /// limit need not widen them. More raise ColumnCapacity (54000).
+    key_columns: usize = 0,
+    /// Relations one view or materialized view depends on (the relations
+    /// and views it reads); 0 selects `tables`. Each table slot keeps the
+    /// list. More raise TableCapacity (54000).
+    view_dependencies: usize = 0,
     /// Entries one secondary index can hold: every row version of its table
     /// (pending and dead ones until reclaimed). 0 selects the version arena
     /// capacity (versions_per_table) with inline storage. External storage

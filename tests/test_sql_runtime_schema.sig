@@ -22,7 +22,7 @@ const config: sql.Config = .{
     .split_external_versions = true, .integral_external_versions = true, .external_schema = true,
     .tables = max_tables, .columns = max_columns, .rows_per_table = 2, .text_bytes = 16, .name_bytes = 32,
     .workspace_row_cells = 16, .integer_bits = 32, .work_rows = 256, .result_rows = 64, .tx_writes = 8192,
-    .nulls_first_ascending = false, .expr_nodes = 8192, .expansion_bytes = 16384,
+    .nulls_first_ascending = false, .expr_nodes = 8192, .expansion_bytes = 16384, .key_columns = 32, .view_dependencies = 64,
 };
 /// The same build with static definitions, for the size comparison.
 const static_config: sql.Config = blk: {
@@ -41,21 +41,50 @@ var primary: Db = .{};
 var fresh: Db = .{};
 var copy: Db = .{};
 var tiny: Db = .{};
+var restored: Db = .{};
+var replay: Db.ReplayScratch = .{};
+var replay_columns: [budget.columns]Db.Column = undefined;
 var result: Db.Result = .{};
 var probe: Db.Result = .{};
 var scratch: Db.ReplayScratch = .{};
 
 const budget: Db.SchemaBudget = .{ .tables = max_tables, .columns = 12_000 };
-var schema_memory: [3][Db.schemaBytes(budget) catch unreachable]u8 align(64) = undefined;
+var schema_memory: [4][Db.schemaBytes(budget) catch unreachable]u8 align(64) = undefined;
 var tiny_schema: [Db.schemaBytes(.{ .tables = 4, .columns = 64 }) catch unreachable]u8 align(64) = undefined;
-var storage: [4][1 << 20]u8 align(64) = undefined;
-var workspace: [4][2 << 20]u8 align(64) = undefined;
+var storage: [5][1 << 20]u8 align(64) = undefined;
+var workspace: [5][2 << 20]u8 align(64) = undefined;
 var result_memory: [2][64 * @sizeOf(Db.Row)]u8 align(64) = undefined;
 
 /// Typed row memory (TableBudget.typed_rows) from a word arena per database.
-var row_words: [4][2 << 20]u64 = undefined;
-var row_arena: [4]sql.WordArena = undefined;
-var row_arenas: [4]Db.RowArenas = undefined;
+var row_words: [5][2 << 20]u64 = undefined;
+var row_arena: [5]sql.WordArena = undefined;
+var row_arenas: [5]Db.RowArenas = undefined;
+
+/// A base snapshot image in memory (BaseSnapshot sink and source).
+const Image = struct {
+    bytes: [16 << 20]u8 = undefined,
+    used: usize = 0,
+
+    pub fn appendAll(self: *Image, bytes: []const u8) !void {
+        if (bytes.len > self.bytes.len - self.used) return error.ImageCapacity;
+        @memcpy(self.bytes[self.used..][0..bytes.len], bytes);
+        self.used += bytes.len;
+    }
+
+    pub fn length(self: *const Image) !u64 {
+        return self.used;
+    }
+
+    pub fn readAt(self: *const Image, offset: u64, bytes: []u8) !usize {
+        if (offset >= self.used) return 0;
+        const start: usize = @intCast(offset);
+        const n = @min(bytes.len, self.used - start);
+        @memcpy(bytes[0..n], self.bytes[start..][0..n]);
+        return n;
+    }
+};
+var image: Image = .{};
+var image_scratch: [1 << 20]u8 = undefined;
 
 fn acquireRows(context: *anyopaque, words: usize) ?[]u64 {
     const arena: *sql.WordArena = @ptrCast(@alignCast(context));
@@ -289,6 +318,20 @@ fn body() !void {
     try sameDatabase(&primary, &copy);
     try check(copy.schemaUsage().blocks == primary.schemaUsage().blocks);
     try check(try scalar(&copy, "SELECT COUNT(*) FROM w1 WHERE c1599 IS NULL") == 1);
+
+    // ---- checkpoint: a base snapshot image restores the same database -------
+    try Db.BaseSnapshot.write(&primary, &image, &image_scratch);
+    try bind(&restored, 4, &schema_memory[3], budget);
+    replay.bindColumns(&replay_columns);
+    Db.BaseSnapshot.restore(&restored, &image, primary.csn, &image_scratch, &replay) catch |err| return trace("restore", err);
+    try sameDatabase(&primary, &restored);
+    try check(restored.schemaUsage().blocks == primary.schemaUsage().blocks);
+    report("checkpoint image {d} bytes", .{image.used});
+
+    // ---- key lists keep their own limit (key_columns 32) -------------------
+    try fails(&primary, "ALTER TABLE w1 ADD CONSTRAINT w1_wide UNIQUE (c1,c2,c3,c4,c5,c6,c7,c8,c9,c10,c11,c12,c13,c14,c15,c16,c17,c18,c19,c20,c21,c22,c23,c24,c25,c26,c27,c28,c29,c30,c31,c32,c33)", error.ColumnCapacity);
+    try run("ALTER TABLE w1 ADD CONSTRAINT w1_keys UNIQUE (c1,c2,c3,c4,c5,c6,c7,c8,c9,c10,c11,c12,c13,c14,c15,c16,c17,c18,c19,c20,c21,c22,c23,c24,c25,c26,c27,c28,c29,c30,c31,c32)");
+    try check(try scalar(&primary, "SELECT COUNT(*) FROM w1 WHERE c1 = 10") == 1);
 
     report("{{\"suite\":\"runtime-schema\",\"passed\":true,\"assertions\":{d},\"image_bytes\":{d},\"static_image_bytes\":{d},\"narrow_table_bytes\":{d},\"wide_table_bytes\":{d},\"column_bytes\":{d}}}",
         .{ assertions, @sizeOf(Db), @sizeOf(StaticDb), narrow_words * 8, wide_words * 8, per_column });

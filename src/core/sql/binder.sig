@@ -9269,6 +9269,7 @@ pub fn Binder(comptime config: types.Config) type {
                     expressions.len += text.len;
                     key_type = context.node(try bindIndexText(context, text, index, false)).ty;
                 }
+                if (definition.key_count == S.key_capacity) return error.ColumnCapacity;
                 definition.opclasses[definition.key_count] = try resolveOpclass(context, create, element, key_type);
                 definition.keys[definition.key_count] = column;
                 definition.options[definition.key_count] = @as(u8, @intFromBool(element.descending)) | (@as(u8, @intFromBool(element.nulls_first orelse element.descending)) << 1);
@@ -9278,6 +9279,7 @@ pub fn Binder(comptime config: types.Config) type {
             for (context.pool.namesOf(create.includes)) |ident| {
                 const column: S.ColumnNumber = @intCast(try columnIndex(context, entry, ident));
                 for (definition.includes[0..definition.include_count]) |previous| if (previous == column) return error.DuplicateColumn;
+                if (definition.include_count == S.key_capacity) return error.ColumnCapacity;
                 definition.includes[definition.include_count] = column;
                 definition.include_count += 1;
             }
@@ -17726,6 +17728,7 @@ pub fn Binder(comptime config: types.Config) type {
                     const column = definitionColumn(columns, wanted.slice()) orelse return error.ColumnNotFound;
                     for (entry.keyColumns()) |previous| if (previous == column) return error.DuplicateColumn;
                     if (out.columns[column].data_type == .json) return error.UndefinedFunction;
+                    if (entry.column_count == S.key_capacity) return error.ColumnCapacity;
                     entry.columns[entry.column_count] = column;
                     entry.column_count += 1;
                 }
@@ -18056,6 +18059,7 @@ pub fn Binder(comptime config: types.Config) type {
                 var known = false;
                 for (out.extras.depends[0..out.extras.depend_count]) |existing| known = known or existing == oid;
                 if (known) continue;
+                if (out.extras.depend_count == S.depend_capacity) return error.TableCapacity;
                 out.extras.depends[out.extras.depend_count] = oid;
                 out.extras.depend_count += 1;
             };
