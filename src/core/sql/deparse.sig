@@ -308,6 +308,15 @@ pub fn Deparse(comptime config: types.Config) type {
                     // SQL-syntax calls (TRIM(... FROM x), POSITION(a IN b), ...)
                     // keep their source text rather than a misleading call form.
                     if (types.same(name, "trim") or types.same(name, "position") or types.same(name, "substring") or types.same(name, "overlay")) return error.UnsupportedStatement;
+                    // CURRENT_USER, CURRENT_ROLE, SESSION_USER, USER and CURRENT_CATALOG
+                    // are keywords only: `current_user()` does not exist.
+                    if (n.b == none and (types.same(name, "current_user") or types.same(name, "current_role") or
+                        types.same(name, "session_user") or types.same(name, "user") or types.same(name, "current_catalog")))
+                    {
+                        for (raw, 0..) |byte, index| lowered[index] = if (byte >= 'a' and byte <= 'z') byte - 32 else byte;
+                        try w.bytes(lowered[0..raw.len]);
+                        return;
+                    }
                     if (types.same(name, "current_timestamp") or types.same(name, "current_date") or types.same(name, "current_time") or
                         types.same(name, "localtime") or types.same(name, "localtimestamp"))
                     {

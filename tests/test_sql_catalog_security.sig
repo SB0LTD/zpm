@@ -1148,6 +1148,23 @@ fn rowSecurity() !void {
     try as("ramsql");
     try expect("SELECT * FROM tdd_a ORDER BY id", "1|1|10;2|1|21;4|2|NULL;6|6|61;7|7|701");
     try sameState();
+    // Policies on the session's identity store the keywords, not calls:
+    // `current_user()` does not exist (it failed with 42883 under SET ROLE).
+    try run("CREATE TABLE tdd_own (id INTEGER PRIMARY KEY, owner TEXT)");
+    try run("INSERT INTO tdd_own VALUES (1, 'alice'), (2, 'bob'), (3, 'ramsql')");
+    try run("GRANT SELECT ON tdd_own TO alice, bob");
+    try run("ALTER TABLE tdd_own ENABLE ROW LEVEL SECURITY");
+    try run("CREATE POLICY own_rows ON tdd_own FOR SELECT USING (owner = current_user OR owner = CURRENT_ROLE)");
+    try run("CREATE POLICY session_rows ON tdd_own FOR SELECT TO bob USING (owner = session_user)");
+    try expect("SELECT policyname, qual FROM pg_policies WHERE tablename = 'tdd_own' ORDER BY policyname",
+        "own_rows|((owner = (CURRENT_USER)::text) OR (owner = (CURRENT_ROLE)::text));session_rows|(owner = (SESSION_USER)::text)");
+    try as("alice");
+    try expect("SELECT id FROM tdd_own ORDER BY id", "1");
+    try as("bob");
+    try expect("SELECT id FROM tdd_own ORDER BY id", "2;3");
+    try as("ramsql");
+    try run("DROP TABLE tdd_own");
+    try sameState();
     // Rejected statements change nothing.
     try as("alice");
     try fails("UPDATE tdd_a SET id = id - 10", error.InsufficientPrivilege);
