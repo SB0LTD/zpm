@@ -329,10 +329,12 @@ pub const Config = struct {
     /// (inline in the Database; 0 selects result_rows).
     cursors: usize = 4,
     cursor_rows: usize = 64,
-    /// Cursor rows, their rowids and value bytes are a caller-bound runtime
-    /// budget (capacity lane, B12 wave 7, LIM-14): Database.bindCursorMemory
-    /// carves them (cursorBytes counts them), so a server sizes the shared
-    /// cursor pool from its startup options instead of cursor_rows. Until
+    /// Cursor cells, their rows' rowids and value bytes are a caller-bound
+    /// runtime budget (capacity lane, B12 wave 7, LIM-14): Database.
+    /// bindCursorMemory carves them (cursorBytes counts them), so a server
+    /// sizes the shared cursor pool from its startup options instead of
+    /// cursor_rows. The pool is a cell budget: a cursor's row takes its
+    /// own column count of cells, so narrow cursors hold many rows. Until
     /// bound every DECLARE is SessionCapacity (54000).
     external_cursors: bool = false,
     /// Placeholder (`prefix.name`) settings per session, and the bytes of

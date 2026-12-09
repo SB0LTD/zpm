@@ -3834,40 +3834,35 @@ pub fn Database(comptime config: Config) type {
             self.workspace.query.cell_high = cells.len;
         }
 
-        /// Bytes bindCursorMemory needs for `rows` shared cursor rows, their
-        /// rowids and the pool's value area (Config.external_cursors).
-        /// Any region start works: the binding aligns inside the slack.
-        pub fn cursorBytes(rows: usize) Error!usize {
-            if (rows == 0 or rows > 0x7fffffff) return error.InvalidParameterValue;
+        /// Bytes bindCursorMemory needs for a shared cursor pool of `cells`
+        /// cells (Config.external_cursors): the cells every cursor's rows
+        /// share (a cursor's row takes its own column count of them), a
+        /// rowid per row (at most one row per cell) and the pool's value
+        /// area. Any region start works: the binding aligns inside the slack.
+        pub fn cursorBytes(cells: usize) Error!usize {
+            if (cells == 0 or cells > 0x7fffffff) return error.InvalidParameterValue;
             var cursor: usize = 0;
-            _ = try appendLayout(&cursor, Sess.Row, rows);
-            _ = try appendLayout(&cursor, u64, rows);
-            _ = try appendLayout(&cursor, u8, try cursorValueBytes(rows));
-            return cursor + @alignOf(Sess.Row);
-        }
-
-        /// Out-of-cell value bytes of the pool (catalog arrays and other
-        /// indirect values): the same area as the inline pool.
-        fn cursorValueBytes(rows: usize) Error!usize {
-            _ = rows;
-            return Sess.cursor_value_bytes;
+            _ = try appendLayout(&cursor, V.Cell, cells);
+            _ = try appendLayout(&cursor, u64, cells);
+            _ = try appendLayout(&cursor, u8, Sess.cursor_value_bytes);
+            return cursor + @alignOf(V.Cell);
         }
 
         /// Bind the shared cursor pool (Config.external_cursors) while no
         /// cursor is open. The region must stay in place and not overlap
         /// the database or its other bound storage.
-        pub fn bindCursorMemory(self: *Self, bytes: []u8, rows: usize) Error!void {
+        pub fn bindCursorMemory(self: *Self, bytes: []u8, cells: usize) Error!void {
             if (comptime !config.external_cursors) @compileError("bindCursorMemory requires external_cursors");
-            if (bytes.len < try cursorBytes(rows)) return error.WorkspaceCapacity;
+            if (bytes.len < try cursorBytes(cells)) return error.WorkspaceCapacity;
             if (self.cursors.openCount() != 0) return error.InvalidParameterValue;
             const base = @intFromPtr(bytes.ptr);
-            const skip = ((base + @alignOf(Sess.Row) - 1) & ~@as(usize, @alignOf(Sess.Row) - 1)) - base;
+            const skip = ((base + @alignOf(V.Cell) - 1) & ~@as(usize, @alignOf(V.Cell) - 1)) - base;
             const aligned = bytes[skip..];
-            const required = try cursorBytes(rows) - @alignOf(Sess.Row);
+            const required = try cursorBytes(cells) - @alignOf(V.Cell);
             var cursor: usize = 0;
-            const row_offset = try appendLayout(&cursor, Sess.Row, rows);
-            const rowid_offset = try appendLayout(&cursor, u64, rows);
-            const value_offset = try appendLayout(&cursor, u8, try cursorValueBytes(rows));
+            const cell_offset = try appendLayout(&cursor, V.Cell, cells);
+            const rowid_offset = try appendLayout(&cursor, u64, cells);
+            const value_offset = try appendLayout(&cursor, u8, Sess.cursor_value_bytes);
             const region = try StorageSpan.of(aligned[0..required]);
             const own: StorageSpan = .{ .start = @intFromPtr(self), .end = @intFromPtr(self) + @sizeOf(Self) };
             if (region.overlaps(own)) return error.InvalidParameterValue;
@@ -3881,10 +3876,11 @@ pub fn Database(comptime config: Config) type {
                     if (region.overlaps(try StorageSpan.of(@field(table, field)))) return error.InvalidParameterValue;
                 };
             }
-            self.cursors.rows = try storageView(Sess.Row, aligned, row_offset, rows);
-            self.cursors.rowids = try storageView(u64, aligned, rowid_offset, rows);
+            self.cursors.cells = try storageView(V.Cell, aligned, cell_offset, cells);
+            self.cursors.rowids = try storageView(u64, aligned, rowid_offset, cells);
             self.cursors.value_backing = aligned[value_offset..][0 .. required - value_offset];
             self.cursors.used_rows = 0;
+            self.cursors.used_cells = 0;
             self.cursors.value_used = 0;
         }
 
@@ -4111,6 +4107,17 @@ pub fn Database(comptime config: Config) type {
             if (comptime !S.dynamic_banks) @compileError("tableBankWords requires external_banks");
             if (!policy.valid()) return error.InvalidParameterValue;
             return S.tableBankWords(&policy, rows, if (versions != 0) versions else policy.versionsFor(rows), indexes);
+        }
+
+        /// GROUP BY synopses of a banked table (Config.external_banks): a
+        /// block of the arena taken with the first group, holding this many
+        /// groups per rollup at first and doubling up to summary_groups.
+        pub const rollup_first_groups = S.rollup_first_groups;
+
+        /// Arena words `keys` rollups of `groups` groups each take for a
+        /// definition of `width` columns (Config.external_banks).
+        pub fn rollupBankWords(keys: usize, groups: usize, width: usize) ?usize {
+            return std.math.mul(usize, keys, S.rollupWordsFor(groups, width) orelse return null) catch null;
         }
 
         /// Binds table storage to a fresh database (Config.external_banks):
@@ -4628,6 +4635,7 @@ pub fn Database(comptime config: Config) type {
             self.cursors.slots = @splat(.{});
             self.cursors.slot_end = 0;
             self.cursors.used_rows = 0;
+            self.cursors.used_cells = 0;
             self.cursors.value_used = 0;
             mem_init_module.initInPlace(Sess.Notify, &self.notify);
             mem_init_module.initInPlace(SSI, &self.ssi);
@@ -26336,14 +26344,13 @@ pub fn Database(comptime config: Config) type {
             }
             const rows = result.row_count;
             if (capture.table != null and capture.count != rows) capture.table = null;
-            if (rows > self.cursors.rows.len - self.cursors.used_rows) return error.SessionCapacity;
-            if (!self.cursors.admit(state.id, rows)) return error.SessionCapacity;
             const columns = result.column_count;
+            if (!self.cursors.admit(state.id, rows, columns)) return error.SessionCapacity;
             var values: types.ValueBytes = .{ .bytes = self.cursors.value_backing[0..], .used = self.cursors.value_used };
             const value_base = values.used;
             if (result.values.used > values.available().len) return error.SessionCapacity;
             for (0..rows) |row| {
-                const destination = self.cursors.rows[self.cursors.used_rows + row].cells[0..columns];
+                const destination = self.cursors.cells[self.cursors.used_cells + row * columns ..][0..columns];
                 const input = result.row(row)[0..columns];
                 // Stored values (value-heap lane) are copied too: a cursor
                 // row never keeps a heap or statement handle.
@@ -26360,7 +26367,7 @@ pub fn Database(comptime config: Config) type {
             _ = values.copy(source) catch return error.SessionCapacity;
             const cursor = &self.cursors.slots[index];
             self.cursors.occupy(index);
-            cursor.* = .{ .used = true, .session = state.id, .hold = declare.hold, .scroll = declare.scroll orelse true, .epoch = tx.epoch, .slot = slot, .depth = tx.userSavepoints(), .column_count = columns, .base = self.cursors.used_rows, .count = rows, .value_base = value_base, .value_len = values.used - value_base, .serial = self.cursors.takeSerial() };
+            cursor.* = .{ .used = true, .session = state.id, .hold = declare.hold, .scroll = declare.scroll orelse true, .epoch = tx.epoch, .slot = slot, .depth = tx.userSavepoints(), .column_count = columns, .base = self.cursors.used_rows, .cell_base = self.cursors.used_cells, .count = rows, .value_base = value_base, .value_len = values.used - value_base, .serial = self.cursors.takeSerial() };
             @memcpy(cursor.name.bytes[0..name.len], name.slice());
             cursor.name.len = name.len;
             @memcpy(cursor.names[0..columns], result.column_names[0..columns]);
@@ -26376,6 +26383,7 @@ pub fn Database(comptime config: Config) type {
             cursor.statement_len = source.len;
             cursor.created_us = self.session.statement_us orelse if (self.session.clock) |clock| clock() else null;
             self.cursors.used_rows += rows;
+            self.cursors.used_cells += rows * columns;
             self.cursors.value_used = values.used;
             result.clear(0);
             self.outcome = .{ .command = .declare_cursor };
@@ -26470,7 +26478,7 @@ pub fn Database(comptime config: Config) type {
             for (0..step.rows) |row| {
                 const at = if (step.backward) step.first - row else step.first + row;
                 const output = result.rowMut(row)[0..columns];
-                const input = self.cursors.rows[cursor.base + at - 1].cells[0..columns];
+                const input = self.cursors.rowCells(cursor, at - 1);
                 if (cursor.value_len != 0) try result.copyCells(output, input) else @memcpy(output, input);
             }
             result.row_count = step.rows;
@@ -26621,7 +26629,7 @@ pub fn Database(comptime config: Config) type {
         fn declareStreamed(self: *Self, slot: u16, index: usize, source: []const u8, declare: anytype, name: []const u8, result: *Result, stream: *CursorStream) Error!void {
             const tx = &self.txs[slot];
             const state = self.sessionState();
-            if (!self.cursors.admit(state.id, 0)) return error.SessionCapacity;
+            if (!self.cursors.admit(state.id, 0, 0)) return error.SessionCapacity;
             var values: types.ValueBytes = .{ .bytes = self.cursors.value_backing[0..], .used = self.cursors.value_used };
             const value_base = values.used;
             _ = values.copy(source) catch return error.SessionCapacity;
@@ -26630,7 +26638,7 @@ pub fn Database(comptime config: Config) type {
             if (self.cursor_stream_serial == 0) self.cursor_stream_serial = 1;
             const cursor = &self.cursors.slots[index];
             self.cursors.occupy(index);
-            cursor.* = .{ .used = true, .session = state.id, .scroll = declare.scroll orelse true, .epoch = tx.epoch, .slot = slot, .depth = tx.userSavepoints(), .column_count = columns, .base = self.cursors.used_rows, .count = 0, .value_base = value_base, .value_len = values.used - value_base, .serial = self.cursors.takeSerial(), .stream = self.cursor_stream_serial };
+            cursor.* = .{ .used = true, .session = state.id, .scroll = declare.scroll orelse true, .epoch = tx.epoch, .slot = slot, .depth = tx.userSavepoints(), .column_count = columns, .base = self.cursors.used_rows, .cell_base = self.cursors.used_cells, .count = 0, .value_base = value_base, .value_len = values.used - value_base, .serial = self.cursors.takeSerial(), .stream = self.cursor_stream_serial };
             @memcpy(cursor.name.bytes[0..name.len], name);
             cursor.name.len = name.len;
             @memcpy(cursor.names[0..columns], result.column_names[0..columns]);
@@ -26665,8 +26673,8 @@ pub fn Database(comptime config: Config) type {
             if (always) return true;
             const bound: u64 = @min(@as(u64, self.tables[select.table.?].row_high), select.limit);
             const rows: usize = @intCast(bound);
-            if (rows > capacity or rows > self.cursors.rows.len - @min(self.cursors.used_rows, self.cursors.rows.len)) return true;
-            return !self.cursors.admit(self.sessionState().id, rows);
+            if (rows > capacity or !self.cursors.fits(rows, select.count)) return true;
+            return !self.cursors.admit(self.sessionState().id, rows, select.count);
         }
 
         /// The stream of open cursor `index`, if it streams.
@@ -32255,13 +32263,12 @@ pub fn Database(comptime config: Config) type {
                 .returned => |returned| returned.rows,
                 .result => |result| result.row_count,
             };
-            if (count > self.cursors.rows.len - self.cursors.used_rows) return error.SessionCapacity;
-            if (!self.cursors.admit(state.id, count)) return error.SessionCapacity;
+            if (!self.cursors.admit(state.id, count, width)) return error.SessionCapacity;
             var values: types.ValueBytes = .{ .bytes = self.cursors.value_backing[0..], .used = self.cursors.value_used };
             const value_base = values.used;
             for (0..count) |row| {
                 try self.session.checkpoint();
-                const destination = self.cursors.rows[self.cursors.used_rows + row].cells[0..width];
+                const destination = self.cursors.cells[self.cursors.used_cells + row * width ..][0..width];
                 for (destination, 0..) |*to, column| {
                     const from = switch (rows) {
                         .list => |list| X.rowAt(work, list, row)[column],
@@ -32292,7 +32299,7 @@ pub fn Database(comptime config: Config) type {
             self.cursors.next_sequence += 1;
             const cursor = &self.cursors.slots[index];
             self.cursors.occupy(index);
-            cursor.* = .{ .used = true, .session = state.id, .scroll = scroll, .epoch = tx.epoch, .slot = self.routine_slot, .depth = tx.userSavepoints(), .column_count = width, .base = self.cursors.used_rows, .count = count, .value_base = value_base, .value_len = values.used - value_base, .sequence = sequence, .pinned = out.pinned, .serial = self.cursors.takeSerial() };
+            cursor.* = .{ .used = true, .session = state.id, .scroll = scroll, .epoch = tx.epoch, .slot = self.routine_slot, .depth = tx.userSavepoints(), .column_count = width, .base = self.cursors.used_rows, .cell_base = self.cursors.used_cells, .count = count, .value_base = value_base, .value_len = values.used - value_base, .sequence = sequence, .pinned = out.pinned, .serial = self.cursors.takeSerial() };
             @memcpy(cursor.name.bytes[0..out.name.len], out.name);
             cursor.name.len = out.name.len;
             for (0..width) |column| {
@@ -32308,6 +32315,7 @@ pub fn Database(comptime config: Config) type {
             cursor.statement_len = out.text.len;
             cursor.created_us = self.session.statement_us orelse if (self.session.clock) |clock| clock() else null;
             self.cursors.used_rows += count;
+            self.cursors.used_cells += count * width;
             self.cursors.value_used = values.used;
             out.done = true;
             out.index = index;
@@ -32363,9 +32371,9 @@ pub fn Database(comptime config: Config) type {
                 out.count = cursor.column_count;
                 out.rows = @min(step.rows, 1);
                 if (step.rows != 0) {
-                    const row = &self.cursors.rows[cursor.base + step.first - 1];
+                    const row = self.cursors.rowCells(cursor, step.first - 1);
                     for (0..cursor.column_count) |column| {
-                        out.cells[column] = try ownCell(row.cells[column]);
+                        out.cells[column] = try ownCell(row[column]);
                         out.tys[column] = types.typeOfData(cursor.column_types[column]);
                         out.names[column] = cursor.names[column];
                     }
@@ -32503,7 +32511,7 @@ pub fn Database(comptime config: Config) type {
             for (0..step.rows) |row| {
                 try self.session.checkpoint();
                 const at = if (step.backward) step.first - row else step.first + row;
-                try sink.row(sink.context, @ptrCast(&self.cursors.rows[cursor.base + at - 1].cells));
+                try sink.row(sink.context, @ptrCast(self.cursors.rowCells(cursor, at - 1).ptr));
             }
             cursor.position = step.position;
         }

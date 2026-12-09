@@ -23,7 +23,7 @@ const small_count: usize = 2100;
 const config: sql.Config = .{
     .external_storage = true, .external_workspace = true, .external_results = true,
     .split_external_versions = true, .integral_external_versions = true, .external_schema = true, .external_banks = true,
-    .compact_integral_scans = true, .block_presence_filters = true, .summary_groups = 4, .rollup_columns = 2,
+    .compact_integral_scans = true, .block_presence_filters = true, .summary_groups = 16, .rollup_columns = 2,
     .tables = max_tables, .columns = max_columns, .rows_per_table = 2, .text_bytes = 16, .name_bytes = 32,
     .workspace_row_cells = 16, .integer_bits = 32, .work_rows = 256, .result_rows = 64, .tx_writes = 8192,
     .nulls_first_ascending = false, .expr_nodes = 8192, .expansion_bytes = 16384, .key_columns = 32, .view_dependencies = 64,
@@ -283,9 +283,34 @@ fn body() !void {
         try run(try std.fmt.bufPrint(&buffer, "INSERT INTO {s} VALUES ({d}, {d}), ({d}, {d})", .{ table_name, index, index * 2, index + 100000, 1 }));
     }
     const small_usage = primary.bankUsage();
+    const s7 = &primary.tables[slotIndex(&primary, "s7").?];
     const small_words = primary.tableBankHeld(slotIndex(&primary, "s7").?);
-    try check(small_usage.blocks >= small_count and small_words == first_table);
+    // GROUP BY synopses take a block of their own, sized for the groups
+    // the table has (two rows: the first 8 groups per rollup).
+    const first_rollups = Db.rollupBankWords(2, Db.rollup_first_groups, 2).?;
+    if (small_words != first_table + first_rollups) report("small table: {d} words, bank {d} + rollups {d}", .{ small_words, first_table, first_rollups });
+    try check(small_usage.blocks >= small_count and small_words == first_table + first_rollups);
+    try check(s7.rollup_capacity == Db.rollup_first_groups and s7.rollups[0].valid and s7.rollups[0].used == 2 and s7.rollups[1].valid);
     try check(try scalar(&primary, "SELECT SUM(v) FROM s1999") == 3999);
+
+    // A synopsis grows with its groups and stays exact; past
+    // summary_groups it is dropped and its block returned.
+    try run("CREATE TABLE grouped (k INT, v INT, w TEXT)");
+    for (0..12) |round| {
+        var buffer: [256]u8 = undefined;
+        try run(try std.fmt.bufPrint(&buffer, "INSERT INTO grouped SELECT g % {d}, g, 'x' FROM generate_series(1, 120) AS s(g)", .{round + 1}));
+    }
+    const grouped = &primary.tables[slotIndex(&primary, "grouped").?];
+    try check(grouped.rollup_capacity == 16 and grouped.rollups[0].valid and grouped.rollups[0].used == 12 and !grouped.rollups[1].valid);
+    try exec(&primary, "SELECT k, COUNT(*), SUM(v) FROM grouped GROUP BY k ORDER BY k");
+    try check(result.row_count == 12 and result.row(0)[1].integer == 371 and result.row(11)[0].integer == 11);
+    var grouped_sum: i64 = 0;
+    for (0..result.row_count) |row| grouped_sum += result.row(row)[2].integer;
+    try check(grouped_sum == 12 * 120 * 121 / 2);
+    try run("INSERT INTO grouped SELECT g, g, 'y' FROM generate_series(100, 110) AS s(g)");
+    try check(!grouped.rollups[0].valid and grouped.rollup_words.len == 0 and grouped.rollup_capacity == 0);
+    try check(try scalar(&primary, "SELECT COUNT(*) FROM (SELECT k FROM grouped GROUP BY k) AS t") == 23);
+    try run("DROP TABLE grouped");
 
     try run("CREATE TABLE big (id INT PRIMARY KEY, v INT)");
     var inserted: usize = 0;

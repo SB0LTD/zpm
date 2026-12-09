@@ -627,11 +627,37 @@ pub fn Storage(comptime config: types.Config) type {
         /// u64 words of one rollup of a table with `width` columns (with
         /// room to align its parts).
         pub fn rollupWords(width: usize) ?usize {
+            return rollupWordsFor(config.summary_groups, width);
+        }
+
+        /// u64 words of one rollup of `groups` groups of a table with
+        /// `width` columns.
+        pub fn rollupWordsFor(groups: usize, width: usize) ?usize {
             if (comptime config.summary_groups == 0) return 0;
-            const sums = math.mul(usize, config.summary_groups, math.mul(usize, width, @sizeOf(ColumnSummary)) catch return null) catch return null;
-            const fixed = config.summary_groups * @sizeOf(SummaryGroup) + rollup_buckets * @sizeOf(u32) + 3 * 16;
+            const sums = math.mul(usize, groups, math.mul(usize, width, @sizeOf(ColumnSummary)) catch return null) catch return null;
+            const fixed = groups * @sizeOf(SummaryGroup) + pow2(groups * 2) * @sizeOf(u32) + 3 * 16;
             const bytes = math.add(usize, sums, fixed) catch return null;
             return (bytes + 7) / 8;
+        }
+
+        /// Config.external_banks: a table's rollups share one block of the
+        /// bank arena sized for the groups they hold, taken when the first
+        /// group appears and moved to a block of twice the groups when one
+        /// fills (up to summary_groups). When the arena cannot supply it the
+        /// rollup is dropped (readers scan, results stay exact); the write
+        /// never fails for it.
+        pub const lazy_rollups = dynamic_banks and config.summary_groups != 0;
+        /// Groups of a table's first rollup block (lazy_rollups).
+        pub const rollup_first_groups: usize = if (config.summary_groups == 0) 0 else @min(config.summary_groups, 8);
+        /// Summary cells (rollups x columns) each group position of a
+        /// table's rollups may carry (lazy_rollups): a table wider than
+        /// 128 columns keeps fewer rollups than rollup_keys, at least one.
+        pub const rollup_cells: usize = rollup_keys * 128;
+
+        /// Rollups a table of `width` columns keeps at most (lazy_rollups).
+        pub fn rollupKeyLimit(width: usize) usize {
+            if (comptime !lazy_rollups) return rollup_keys;
+            return @max(1, @min(rollup_keys, rollup_cells / @max(width, 1)));
         }
 
         /// Rollups a definition keeps: its first rollup_keys columns of a
@@ -664,11 +690,11 @@ pub fn Storage(comptime config: types.Config) type {
             return out[0..count];
         }
 
-        fn carveRollup(rollup: *Rollup, words: []u64, width: usize) void {
+        fn carveRollup(rollup: *Rollup, words: []u64, width: usize, count: usize) void {
             var bytes: []u8 = mem.sliceAsBytes(words);
-            const groups = takeAligned(SummaryGroup, &bytes, config.summary_groups);
-            const sums = takeAligned(ColumnSummary, &bytes, config.summary_groups * width);
-            const buckets = takeAligned(u32, &bytes, rollup_buckets);
+            const groups = takeAligned(SummaryGroup, &bytes, count);
+            const sums = takeAligned(ColumnSummary, &bytes, count * width);
+            const buckets = takeAligned(u32, &bytes, pow2(count * 2));
             for (groups, 0..) |*group, index| group.* = .{ .columns = sums[index * width ..][0..width] };
             @memset(buckets, 0);
             rollup.* = .{ .valid = true, .groups = groups, .buckets = buckets };
@@ -989,6 +1015,9 @@ pub fn Storage(comptime config: types.Config) type {
             rollup_words: []u64 = &.{},
             rollup_static: if (!config.external_storage and config.summary_groups != 0) [rollupBackingWords().?]u64 else void =
                 if (!config.external_storage and config.summary_groups != 0) undefined else {},
+            /// Groups each rollup of rollup_words holds (lazy_rollups; 0:
+            /// no block yet).
+            rollup_capacity: if (lazy_rollups) usize else void = if (lazy_rollups) 0 else {},
             // TRUNCATE replaces the relation's contents even for older
             // snapshots that did not already lock the table.
             truncate_csn: u64 = 0,
@@ -3816,7 +3845,8 @@ pub fn Storage(comptime config: types.Config) type {
                 if (comptime zones_enabled) layout.zones = scan_zones.words(slots, columns.len) orelse return null;
                 layout.total = math.add(usize, rows, layout.values + layout.presence + layout.zones) catch return null;
             };
-            layout.rollups = rollupMemoryWords(columns) orelse return null;
+            // Banked rollups take their own block (lazy_rollups).
+            layout.rollups = if (comptime dynamic_banks) 0 else rollupMemoryWords(columns) orelse return null;
             layout.total = math.add(usize, layout.total, layout.rollups) catch return null;
             return layout;
         }
@@ -3826,8 +3856,10 @@ pub fn Storage(comptime config: types.Config) type {
             table.integral_rows = memory[0..layout.rows];
             table.scan_columns = columns;
             // The rollups end the block; resetRollups carves them.
-            @memset(table.rollups[0..], .{});
-            table.rollup_words = memory[layout.total - layout.rollups .. layout.total];
+            if (comptime lazy_rollups) releaseRollups(table) else {
+                @memset(table.rollups[0..], .{});
+                table.rollup_words = memory[layout.total - layout.rollups .. layout.total];
+            }
             if (comptime compact_enabled) if (table.scan_wanted) {
                 var at = layout.rows;
                 table.scan_values = @ptrCast(memory[at..][0..layout.values]);
@@ -4047,7 +4079,7 @@ pub fn Storage(comptime config: types.Config) type {
             if (comptime compact_enabled) if (table.scan_wanted) {
                 words += table.scan_values.len + table.scan_presence.len + table.scan_zones.len;
             };
-            words += table.rollup_words.len;
+            if (comptime !lazy_rollups) words += table.rollup_words.len;
             return table.integral_rows.ptr[0..words];
         }
 
@@ -4068,8 +4100,10 @@ pub fn Storage(comptime config: types.Config) type {
             table.scan_values = &.{};
             table.scan_presence = &.{};
             table.scan_zones = &.{};
-            @memset(table.rollups[0..], .{});
-            table.rollup_words = &.{};
+            if (comptime lazy_rollups) releaseRollups(table) else {
+                @memset(table.rollups[0..], .{});
+                table.rollup_words = &.{};
+            }
             table.scan_high = 0;
             table.scan_columns = 0;
             // No version of the gone table is read again (value marking
@@ -4194,7 +4228,7 @@ pub fn Storage(comptime config: types.Config) type {
                 .scan_rows = scan_rows,
                 .presence = if (presence_enabled) try presenceWords(lane_rows) else 0,
                 .zones = if (zones_enabled) try zoneWords(lane_rows) else 0,
-                .rollups = if (policy.typed_rows) 0 else rollupBackingWords() orelse return error.InvalidParameterValue,
+                .rollups = if (lazy_rollups or policy.typed_rows) 0 else rollupBackingWords() orelse return error.InvalidParameterValue,
             };
         }
 
@@ -4277,6 +4311,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// The storage a slot keeps empty without a table.
         fn clearBank(table: *Table) void {
             if (comptime !dynamic_banks) return;
+            releaseRollups(table);
             table.rows = &.{};
             table.versions = &.{};
             if (comptime split_versions) table.version_rows = &.{};
@@ -4323,7 +4358,7 @@ pub fn Storage(comptime config: types.Config) type {
                 table.scan_values = values;
                 table.scan_presence = presence;
                 table.scan_zones = zones;
-                table.rollup_words = rollups;
+                if (comptime !lazy_rollups) table.rollup_words = rollups;
             }
             table.bank_block = block;
         }
@@ -4376,7 +4411,8 @@ pub fn Storage(comptime config: types.Config) type {
         /// Words of bank memory a slot holds (its bank and index runs).
         pub fn bankHeld(table: *const Table) usize {
             if (comptime !dynamic_banks) return 0;
-            return table.bank_block.len + table.run_block.len;
+            const rollups = if (comptime lazy_rollups) table.rollup_words.len else 0;
+            return table.bank_block.len + table.run_block.len + rollups;
         }
 
         /// Index runs for `count` indexes on a banked slot whose definition
@@ -4511,7 +4547,7 @@ pub fn Storage(comptime config: types.Config) type {
                 const layout = growth.layout.?;
                 const memory = growth.typed;
                 table.integral_rows = memory[0..layout.rows];
-                table.rollup_words = memory[layout.total - layout.rollups .. layout.total];
+                if (comptime !lazy_rollups) table.rollup_words = memory[layout.total - layout.rollups .. layout.total];
                 if (comptime compact_enabled) if (table.scan_wanted) {
                     var at = layout.rows;
                     table.scan_values = @ptrCast(memory[at..][0..layout.values]);
@@ -4565,7 +4601,8 @@ pub fn Storage(comptime config: types.Config) type {
         /// Rollups whose memory moved: the same words at a new place, so
         /// each slice into them moves by the same distance.
         fn moveRollups(table: *Table, old: []const u64) void {
-            if (comptime config.summary_groups == 0) return;
+            // Banked rollups keep their own block (lazy_rollups).
+            if (comptime config.summary_groups == 0 or lazy_rollups) return;
             if (old.len == 0 or table.rollup_words.len != old.len) {
                 resetRollups(table);
                 for (table.rollups[0..]) |*rollup| rollup.valid = false;
@@ -5109,6 +5146,20 @@ pub fn Storage(comptime config: types.Config) type {
         /// rollup_keys of a supported type; the others stay invalid.
         fn resetRollups(table: *Table) void {
             if (comptime config.summary_groups == 0) return;
+            if (comptime lazy_rollups) {
+                // Valid and empty; memory comes with the first group.
+                releaseRollups(table);
+                const width = table.column_count;
+                const limit = rollupKeyLimit(width);
+                var keys: usize = 0;
+                for (table.columns[0..width], table.rollups[0..width]) |definition, *rollup| {
+                    if (keys == limit) break;
+                    if (!summaryKeyType(definition.data_type)) continue;
+                    keys += 1;
+                    rollup.valid = true;
+                }
+                return;
+            }
             if (comptime !config.external_storage) table.rollup_words = &table.rollup_static;
             @memset(table.rollups[0..], .{});
             const width = table.column_count;
@@ -5120,7 +5171,7 @@ pub fn Storage(comptime config: types.Config) type {
                 if (!summaryKeyType(definition.data_type)) continue;
                 keys += 1;
                 if (table.rollup_words.len - at < per) break;
-                carveRollup(rollup, table.rollup_words[at..][0..per], width);
+                carveRollup(rollup, table.rollup_words[at..][0..per], width, config.summary_groups);
                 at += per;
             }
         }
@@ -5129,6 +5180,17 @@ pub fn Storage(comptime config: types.Config) type {
         fn copyRollups(destination: *Table, source: *const Table) void {
             if (comptime config.summary_groups == 0) return;
             resetRollups(destination);
+            // Banked: the copy's block holds the source's valid rollups.
+            if (comptime lazy_rollups) {
+                const shared = @min(destination.rollups.len, source.rollups.len);
+                for (destination.rollups[0..shared], source.rollups[0..shared]) |*into, *from| {
+                    if (!from.valid) into.valid = false;
+                }
+                if (source.rollup_capacity != 0 and !resizeRollups(destination, source.rollup_capacity)) {
+                    for (destination.rollups[0..]) |*rollup| rollup.valid = false;
+                    return;
+                }
+            }
             const width = @min(destination.rollups.len, source.rollups.len);
             for (destination.rollups[0..width], source.rollups[0..width]) |*into, *from| {
                 if (!into.valid) continue;
@@ -5148,6 +5210,89 @@ pub fn Storage(comptime config: types.Config) type {
             }
         }
 
+        /// Returns a table's rollup block to its bank arena; every rollup
+        /// is invalid until resetRollups (lazy_rollups).
+        fn releaseRollups(table: *Table) void {
+            if (comptime !lazy_rollups) return;
+            @memset(table.rollups[0..], .{});
+            if (table.bank_pool) |pool| pool.arena.release(table.rollup_words);
+            table.rollup_words = &.{};
+            table.rollup_capacity = 0;
+        }
+
+        /// Moves a table's valid rollups to a block of `groups` groups each
+        /// (lazy_rollups): their groups keep their positions (rollupGroupIndex
+        /// codes stay), the buckets are rebuilt. False, changing nothing,
+        /// when the bank arena cannot supply it. Rollup memory changes only
+        /// at publication and replay, when no reader holds it, so the old
+        /// block returns at once.
+        fn resizeRollups(table: *Table, groups: usize) bool {
+            if (comptime !lazy_rollups) return false;
+            const pool = table.bank_pool orelse return false;
+            const width = table.column_count;
+            var keys: usize = 0;
+            for (table.rollups[0..]) |*rollup| {
+                if (!rollup.valid) continue;
+                if (rollup.used > groups) return false;
+                keys += 1;
+            }
+            if (keys == 0) return false;
+            const per = rollupWordsFor(groups, width) orelse return false;
+            const words = math.mul(usize, keys, per) catch return false;
+            const block = pool.arena.acquire(words) orelse {
+                pool.refused += 1;
+                return false;
+            };
+            var at: usize = 0;
+            for (table.rollups[0..]) |*rollup| {
+                if (!rollup.valid) continue;
+                const previous = rollup.*;
+                carveRollup(rollup, block[at..][0..per], width, groups);
+                at += per;
+                for (rollup.groups[0..previous.used], previous.groups[0..previous.used], 0..) |*group, *from, index| {
+                    group.key = from.key;
+                    group.rows = from.rows;
+                    const shared = @min(group.columns.len, from.columns.len);
+                    @memcpy(group.columns[0..shared], from.columns[0..shared]);
+                    insertBucket(rollup, index);
+                }
+                rollup.used = previous.used;
+            }
+            pool.arena.release(table.rollup_words);
+            table.rollup_words = block;
+            table.rollup_capacity = groups;
+            return true;
+        }
+
+        /// Returns the block of a table none of whose rollups is valid any
+        /// more (lazy_rollups).
+        fn releaseIdleRollups(table: *Table) void {
+            if (table.rollup_words.len == 0) return;
+            for (table.rollups[0..]) |*rollup| if (rollup.valid) return;
+            releaseRollups(table);
+        }
+
+        /// Room for one more group in a table's rollups (lazy_rollups).
+        fn growRollups(table: *Table) bool {
+            if (comptime !lazy_rollups) return false;
+            const current = table.rollup_capacity;
+            if (current >= config.summary_groups) return false;
+            const groups = if (current == 0) rollup_first_groups else @min(config.summary_groups, current * 2);
+            return resizeRollups(table, groups);
+        }
+
+        fn rollupHash(key: *const V.Cell) usize {
+            return if (key.* == .null_value) 0x9e3779b9 else V.hash(key);
+        }
+
+        /// Files group `index` (not in the buckets yet) under its key.
+        fn insertBucket(rollup: *Rollup, index: usize) void {
+            const mask = rollup.buckets.len - 1;
+            var bucket = rollupHash(&rollup.groups[index].key) & mask;
+            while (rollup.buckets[bucket] != 0) bucket = (bucket + 1) & mask;
+            rollup.buckets[bucket] = @intCast(index + 1);
+        }
+
         /// Equality must also preserve the displayed representative. NUMERIC
         /// scale, float signed zero and equivalent interval forms need more
         /// representative tracking, so retain ordinary grouping for those.
@@ -5162,25 +5307,26 @@ pub fn Storage(comptime config: types.Config) type {
         fn summarizeGroups(table: *Table, cells: []const V.Cell, add: bool) void {
             if (comptime config.summary_groups != 0) {
                 const sign: i64 = if (add) 1 else -1;
+                var dropped = false;
+                defer if (comptime lazy_rollups) if (dropped) releaseIdleRollups(table);
                 for (table.columns[0..table.column_count], table.rollups[0..table.column_count], 0..) |definition, *rollup, key_column| {
                     if (!rollup.valid) continue;
                     if (!summaryKeyType(definition.data_type)) continue;
                     const key = &cells[key_column];
-                    const hash: usize = if (key.* == .null_value) 0x9e3779b9 else V.hash(key);
-                    const mask = rollup.buckets.len - 1;
-                    var bucket = hash & mask;
-                    while (rollup.buckets[bucket] != 0 and V.compare(&rollup.groups[rollup.buckets[bucket] - 1].key, key) != 0) bucket = (bucket + 1) & mask;
-                    const at: usize = if (rollup.buckets[bucket] == 0) rollup.used else rollup.buckets[bucket] - 1;
-                    if (rollup.buckets[bucket] == 0) {
-                        if (!add or at == rollup.groups.len) { rollup.valid = false; continue; }
+                    const at = rollupGroupIndex(rollup, key) orelse rollup.used;
+                    if (at == rollup.used) {
+                        // A new group: a full rollup grows (lazy_rollups) or
+                        // is dropped, and so is one that loses an unknown row.
+                        if (!add) { rollup.valid = false; dropped = true; continue; }
+                        if (at == rollup.groups.len and !growRollups(table)) { rollup.valid = false; dropped = true; continue; }
                         rollup.groups[at].key = key.*;
                         rollup.groups[at].rows = 0;
                         @memset(rollup.groups[at].columns, .{});
-                        rollup.buckets[bucket] = @intCast(at + 1);
+                        insertBucket(rollup, at);
                         rollup.used += 1;
                     }
                     const group = &rollup.groups[at];
-                    if (!add and group.rows == 0) { rollup.valid = false; continue; }
+                    if (!add and group.rows == 0) { rollup.valid = false; dropped = true; continue; }
                     group.rows += sign;
                     for (cells, group.columns[0..table.column_count]) |*cell, *column| {
                         if (cell.* == .null_value) continue;
@@ -5195,9 +5341,9 @@ pub fn Storage(comptime config: types.Config) type {
         /// it as an exact, stable code for a committed column value.
         pub fn rollupGroupIndex(rollup: *const Rollup, key: *const V.Cell) ?usize {
             if (comptime config.summary_groups == 0) return null;
-            const hash: usize = if (key.* == .null_value) 0x9e3779b9 else V.hash(key);
+            if (rollup.buckets.len == 0) return null;
             const mask = rollup.buckets.len - 1;
-            var bucket = hash & mask;
+            var bucket = rollupHash(key) & mask;
             while (rollup.buckets[bucket] != 0) : (bucket = (bucket + 1) & mask) {
                 const at = rollup.buckets[bucket] - 1;
                 if (V.compare(&rollup.groups[at].key, key) == 0) return at;
