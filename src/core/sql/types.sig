@@ -192,6 +192,13 @@ pub const Config = struct {
     /// Aggregate calls of one query block (equal calls count once). More
     /// raise StatementTooComplex (54001). Independent of table width.
     block_aggregates: usize = 16,
+    /// Entries of the column-name and SET lists one statement holds
+    /// together (Ast.Pool names and assignments: CREATE TABLE AS, view,
+    /// CTE, INSERT, COPY and ON CONFLICT column lists, constraint keys,
+    /// USING lists, index INCLUDE columns, UPDATE / ON CONFLICT / MERGE
+    /// SET items). Each list still holds at most `columns` entries. 0
+    /// selects 4 x columns + 64. More raise StatementTooComplex (54001).
+    statement_lists: usize = 0,
     /// Common table expressions per statement (StatementTooComplex beyond).
     ctes: usize = 4,
     /// COPY FROM: longest data row (text/CSV line or binary tuple) a codec
@@ -452,6 +459,11 @@ pub fn projectionColumns(comptime config: Config) usize {
     if (config.projection_columns < config.columns or config.projection_columns > 255)
         @compileError("projection_columns must cover stored columns and fit the SQL column index");
     return config.projection_columns;
+}
+
+/// Pooled list entries of one statement (Config.statement_lists).
+pub fn statementLists(comptime config: Config) usize {
+    return if (config.statement_lists == 0) 4 * config.columns + 64 else config.statement_lists;
 }
 
 pub fn resultRows(comptime config: Config) usize {
@@ -2359,6 +2371,9 @@ pub const Limit = enum(u8) {
     list_keys,
     /// Config.block_aggregates: aggregate calls of one query block.
     aggregates,
+    /// Config.statement_lists: column-name and SET list entries of one
+    /// statement together.
+    statement_lists,
 };
 
 /// What a stage of the executor was holding when the query workspace

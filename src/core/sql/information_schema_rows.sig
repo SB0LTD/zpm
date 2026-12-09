@@ -884,10 +884,12 @@ pub fn Rows(comptime config: types.Config) type {
                 fn autoUpdatable(self: *Self, table: *const S.Table) ?AutoShape {
                     const pool = self.pool;
                     const saved = .{ pool.len, pool.query_len, pool.window_len, pool.complex };
+                    const lists = pool.markLists();
                     defer {
                         pool.len = saved[0];
                         pool.query_len = saved[1];
                         pool.truncateWindows(saved[2]);
+                        pool.restoreLists(lists);
                         pool.complex = saved[3];
                     }
                     const source = table.query.slice();
@@ -1448,10 +1450,12 @@ pub fn Rows(comptime config: types.Config) type {
                 fn expressionColumns(self: *Self, table: *const S.Table, source: []const u8) u256 {
                     const pool = self.pool;
                     const saved = .{ pool.len, pool.query_len, pool.window_len, pool.complex };
+                    const lists = pool.markLists();
                     defer {
                         pool.len = saved[0];
                         pool.query_len = saved[1];
                         pool.truncateWindows(saved[2]);
+                        pool.restoreLists(lists);
                         pool.complex = saved[3];
                     }
                     const first = pool.len;
@@ -1965,10 +1969,12 @@ pub fn Rows(comptime config: types.Config) type {
                 fn typedDefault(self: *Self, source: []const u8, oid: u32) Cell {
                     const pool = self.pool;
                     const saved = .{ pool.len, pool.query_len, pool.window_len, pool.complex };
+                    const lists = pool.markLists();
                     defer {
                         pool.len = saved[0];
                         pool.query_len = saved[1];
                         pool.truncateWindows(saved[2]);
+                        pool.restoreLists(lists);
                         pool.complex = saved[3];
                     }
                     const fallback = self.text(source) catch Cell.null_value;
@@ -2474,10 +2480,12 @@ pub fn Rows(comptime config: types.Config) type {
                 fn viewReferences(self: *Self, view: *const S.Table, direct: *[config.tables]u32, used: *[config.tables]u256) usize {
                     const pool = self.pool;
                     const saved = .{ pool.len, pool.query_len, pool.window_len, pool.complex };
+                    const lists = pool.markLists();
                     defer {
                         pool.len = saved[0];
                         pool.query_len = saved[1];
                         pool.truncateWindows(saved[2]);
+                        pool.restoreLists(lists);
                         pool.complex = saved[3];
                     }
                     const source = view.query.slice();

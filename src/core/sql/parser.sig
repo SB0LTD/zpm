@@ -921,7 +921,7 @@ pub fn Parser(comptime config: types.Config) type {
             if (self.tokens.dialect == .mysql and try self.takeRaw("replace")) {
                 _ = try self.takeWord("INTO");
                 var replacement = try self.insertTarget();
-                if (replacement.source != .values or replacement.conflict != null or replacement.returning.count != 0 or
+                if (replacement.source != .values or replacement.conflict != null or replacement.returning.targets.len != 0 or
                     replacement.overriding != .none or replacement.alias != null) return error.UnsupportedStatement;
                 replacement.replace = true;
                 dest.* = .{ .insert = replacement };
@@ -1226,7 +1226,7 @@ pub fn Parser(comptime config: types.Config) type {
             }
             try self.expectSymbol(.lparen);
             while (true) {
-                if (out.count == config.columns) return self.over(.columns, error.ColumnCapacity);
+                if (out.elements.len == config.columns) return self.over(.columns, error.ColumnCapacity);
                 var element: Ast.IndexElement = .{};
                 const open_at = self.tokenStart();
                 if (try self.takeSymbol(.lparen)) {
@@ -1276,17 +1276,15 @@ pub fn Parser(comptime config: types.Config) type {
                         element.nulls_first = false;
                     }
                 }
-                out.elements[out.count] = element;
-                out.count += 1;
+                try self.pool.pushIndexElement(&out.elements, element);
                 if (!try self.takeSymbol(.comma)) break;
             }
             try self.expectSymbol(.rparen);
             if (try self.takeRaw("include")) {
                 try self.expectSymbol(.lparen);
                 while (true) {
-                    if (out.include_count == config.columns) return self.over(.columns, error.ColumnCapacity);
-                    out.includes[out.include_count] = try self.identifier();
-                    out.include_count += 1;
+                    if (out.includes.len == config.columns) return self.over(.columns, error.ColumnCapacity);
+                    try self.pool.pushName(&out.includes, try self.identifier(), 0);
                     if (!try self.takeSymbol(.comma)) break;
                 }
                 try self.expectSymbol(.rparen);
@@ -1307,9 +1305,8 @@ pub fn Parser(comptime config: types.Config) type {
             out.name = try self.qualifiedName();
             if (try self.takeSymbol(.lparen)) {
                 while (true) {
-                    if (out.column_count == config.columns) return self.over(.columns, error.ColumnCapacity);
-                    out.columns[out.column_count] = try self.identifier();
-                    out.column_count += 1;
+                    if (out.columns.len == config.columns) return self.over(.columns, error.ColumnCapacity);
+                    try self.pool.pushName(&out.columns, try self.identifier(), 0);
                     if (!try self.takeSymbol(.comma)) break;
                 }
                 try self.expectSymbol(.rparen);
@@ -1411,7 +1408,7 @@ pub fn Parser(comptime config: types.Config) type {
                         try self.expectWord("SET");
                         when.action = .update;
                         while (true) {
-                            try self.setItem(&when.assignments, &when.count);
+                            try self.setItem(&when.assignments);
                             if (!try self.takeSymbol(.comma)) break;
                         }
                     } else if (try self.takeWord("DELETE")) {
@@ -1422,9 +1419,8 @@ pub fn Parser(comptime config: types.Config) type {
                     when.action = .insert;
                     if (try self.takeSymbol(.lparen)) {
                         while (true) {
-                            if (when.column_count == config.columns) return self.over(.columns, error.ColumnCapacity);
-                            when.columns[when.column_count] = try self.identifier();
-                            when.column_count += 1;
+                            if (when.columns.len == config.columns) return self.over(.columns, error.ColumnCapacity);
+                            try self.pool.pushName(&when.columns, try self.identifier(), 0);
                             if (!try self.takeSymbol(.comma)) break;
                         }
                         try self.expectSymbol(.rparen);
@@ -1498,9 +1494,8 @@ pub fn Parser(comptime config: types.Config) type {
         }
 
         fn pushAction(self: *Self, out: *Ast.AlterTable, action: Ast.AlterAction) Error!void {
-            if (out.count == out.actions.len) return self.over(.columns, error.ColumnCapacity);
-            out.actions[out.count] = action;
-            out.count += 1;
+            if (out.actions.len == config.columns) return self.over(.columns, error.ColumnCapacity);
+            try self.pool.pushAction(&out.actions, &action);
         }
 
         /// ALTER VIEW [IF EXISTS] name RENAME [COLUMN] a TO b | RENAME TO n |
@@ -1972,9 +1967,8 @@ pub fn Parser(comptime config: types.Config) type {
                 if (try self.takeSymbol(.lparen)) {
                     out.explicit_columns = true;
                     while (true) {
-                        if (out.column_count == config.columns) return self.over(.columns, error.ColumnCapacity);
-                        out.columns[out.column_count] = try self.identifier();
-                        out.column_count += 1;
+                        if (out.columns.len == config.columns) return self.over(.columns, error.ColumnCapacity);
+                        try self.pool.pushName(&out.columns, try self.identifier(), 0);
                         if (!try self.takeSymbol(.comma)) break;
                     }
                     try self.expectSymbol(.rparen);
@@ -2090,16 +2084,15 @@ pub fn Parser(comptime config: types.Config) type {
         }
 
         fn copyForceQuote(self: *Self, copy: *Ast.Copy, legacy: bool) Error!void {
-            if (copy.force_quote_all or copy.force_quote_count != 0) return error.Syntax;
+            if (copy.force_quote_all or copy.force_quote_columns.len != 0) return error.Syntax;
             if (try self.takeSymbol(.star)) {
                 copy.force_quote_all = true;
                 return;
             }
             if (!legacy and !try self.takeSymbol(.lparen)) return error.InvalidParameterValue;
             while (true) {
-                if (copy.force_quote_count == config.columns) return self.over(.columns, error.ColumnCapacity);
-                const name = &copy.force_quote_columns[copy.force_quote_count];
-                name.* = .{};
+                if (copy.force_quote_columns.len == config.columns) return self.over(.columns, error.ColumnCapacity);
+                const name = try self.pool.pushQuoteName(&copy.force_quote_columns);
                 const token = self.current;
                 if (!legacy and token.kind == .string) {
                     if (token.len > name.bytes.len) return error.NameCapacity;
@@ -2114,7 +2107,6 @@ pub fn Parser(comptime config: types.Config) type {
                         lexer.decodeQuotedIdentifier(self.source, .{ .start = ident.span.start, .end = ident.span.start + ident.span.len, .len = ident.len }, &name.bytes);
                     } else for (ident.span.slice(self.source), 0..) |byte, i| name.bytes[i] = types.lower(byte);
                 }
-                copy.force_quote_count += 1;
                 if (!try self.takeSymbol(.comma)) break;
             }
             if (!legacy) try self.expectSymbol(.rparen);
@@ -3392,9 +3384,8 @@ pub fn Parser(comptime config: types.Config) type {
         fn keyColumns(self: *Self, out: *Ast.ConstraintDef) Error!void {
             try self.expectSymbol(.lparen);
             while (true) {
-                if (out.column_count == config.columns) return self.over(.columns, error.ColumnCapacity);
-                out.columns[out.column_count] = try self.identifier();
-                out.column_count += 1;
+                if (out.columns.len == config.columns) return self.over(.columns, error.ColumnCapacity);
+                try self.pool.pushName(&out.columns, try self.identifier(), 0);
                 if (!try self.takeSymbol(.comma)) break;
             }
             try self.expectSymbol(.rparen);
@@ -3480,15 +3471,11 @@ pub fn Parser(comptime config: types.Config) type {
                 }
                 try self.expectSymbol(.lparen);
                 while (true) {
-                    if (out.column_count == config.columns) return self.over(.columns, error.ColumnCapacity);
-                    out.columns[out.column_count] = try self.identifier();
+                    if (out.columns.len == config.columns) return self.over(.columns, error.ColumnCapacity);
+                    const column = try self.identifier();
                     try self.expectWord("WITH");
-                    if (try self.takeSymbol(.eq)) {
-                        out.operators[out.column_count] = 1;
-                    } else if (try self.takeSymbol(.overlap)) {
-                        out.operators[out.column_count] = 2;
-                    } else return error.UnsupportedStatement;
-                    out.column_count += 1;
+                    const operator: u8 = if (try self.takeSymbol(.eq)) 1 else if (try self.takeSymbol(.overlap)) 2 else return error.UnsupportedStatement;
+                    try self.pool.pushName(&out.columns, column, operator);
                     if (!try self.takeSymbol(.comma)) break;
                 }
                 try self.expectSymbol(.rparen);
@@ -3539,9 +3526,8 @@ pub fn Parser(comptime config: types.Config) type {
             out.ref_table = try self.qualifiedName();
             if (try self.takeSymbol(.lparen)) {
                 while (true) {
-                    if (out.ref_count == config.columns) return self.over(.columns, error.ColumnCapacity);
-                    out.ref_columns[out.ref_count] = try self.identifier();
-                    out.ref_count += 1;
+                    if (out.ref_columns.len == config.columns) return self.over(.columns, error.ColumnCapacity);
+                    try self.pool.pushName(&out.ref_columns, try self.identifier(), 0);
                     if (!try self.takeSymbol(.comma)) break;
                 }
                 try self.expectSymbol(.rparen);
@@ -3670,8 +3656,8 @@ pub fn Parser(comptime config: types.Config) type {
                     column.primary_key = true;
                     column.not_null = true;
                     if (name != null) {
-                        var definition: Ast.ConstraintDef = .{ .name = name, .kind = .primary, .column_count = 1 };
-                        definition.columns[0] = column.name;
+                        var definition: Ast.ConstraintDef = .{ .name = name, .kind = .primary };
+                        try self.pool.pushName(&definition.columns, column.name, 0);
                         try self.pushConstraint(sink, definition);
                     }
                 } else if (self.mode == .standard and try self.takeRaw("check")) {
@@ -3679,13 +3665,13 @@ pub fn Parser(comptime config: types.Config) type {
                     try self.enforceability(&definition);
                     try self.pushConstraint(sink, definition);
                 } else if (self.mode == .standard and try self.takeRaw("unique")) {
-                    var definition: Ast.ConstraintDef = .{ .name = name, .kind = .unique, .nulls_not_distinct = try self.nullsDistinct(), .column_count = 1 };
-                    definition.columns[0] = column.name;
+                    var definition: Ast.ConstraintDef = .{ .name = name, .kind = .unique, .nulls_not_distinct = try self.nullsDistinct() };
+                    try self.pool.pushName(&definition.columns, column.name, 0);
                     try self.deferrability(&definition);
                     try self.pushConstraint(sink, definition);
                 } else if (self.mode == .standard and try self.takeRaw("references")) {
-                    var definition: Ast.ConstraintDef = .{ .name = name, .kind = .foreign, .column_count = 1 };
-                    definition.columns[0] = column.name;
+                    var definition: Ast.ConstraintDef = .{ .name = name, .kind = .foreign };
+                    try self.pool.pushName(&definition.columns, column.name, 0);
                     try self.references(&definition);
                     try self.enforceability(&definition);
                     try self.pushConstraint(sink, definition);
@@ -3731,9 +3717,8 @@ pub fn Parser(comptime config: types.Config) type {
                         if (named and (copy.isSymbol(.comma) or copy.isSymbol(.rparen))) {
                             try self.advance();
                             while (true) {
-                                if (out.as_column_count == config.columns) return self.over(.columns, error.ColumnCapacity);
-                                out.as_columns[out.as_column_count] = try self.identifier();
-                                out.as_column_count += 1;
+                                if (out.as_columns.len == config.columns) return self.over(.columns, error.ColumnCapacity);
+                                try self.pool.pushName(&out.as_columns, try self.identifier(), 0);
                                 if (!try self.takeSymbol(.comma)) break;
                             }
                             try self.expectSymbol(.rparen);
@@ -3753,7 +3738,7 @@ pub fn Parser(comptime config: types.Config) type {
                 if (self.mode == .standard and self.isWord("LIKE")) {
                     try self.advance();
                     if (out.like != null) return error.UnsupportedStatement;
-                    var like: Ast.Like = .{ .table = try self.qualifiedName(), .position = out.count };
+                    var like: Ast.Like = .{ .table = try self.qualifiedName(), .position = out.columns.len };
                     while (self.rawWord("including") or self.rawWord("excluding")) {
                         const including = try self.takeRaw("including");
                         if (!including) try self.advance();
@@ -3788,9 +3773,9 @@ pub fn Parser(comptime config: types.Config) type {
                     }
                     try self.pushConstraint(sink, constraint);
                 } else {
-                    if (out.count == config.columns) return self.over(.columns, error.ColumnCapacity);
-                    out.columns[out.count] = try self.columnDef(out.if_not_exists, &out.invalid_definition, &has_primary, sink);
-                    out.count += 1;
+                    if (out.columns.len == config.columns) return self.over(.columns, error.ColumnCapacity);
+                    const column = try self.columnDef(out.if_not_exists, &out.invalid_definition, &has_primary, sink);
+                    try self.pool.pushColumnDef(&out.columns, &column);
                 }
                 if (!try self.takeSymbol(.comma)) break;
             }
@@ -3880,9 +3865,8 @@ pub fn Parser(comptime config: types.Config) type {
             if (try self.takeSymbol(.lparen)) {
                 out.explicit_columns = true;
                 while (true) {
-                    if (out.column_count == config.columns) return self.over(.columns, error.ColumnCapacity);
-                    out.columns[out.column_count] = try self.identifier();
-                    out.column_count += 1;
+                    if (out.columns.len == config.columns) return self.over(.columns, error.ColumnCapacity);
+                    try self.pool.pushName(&out.columns, try self.identifier(), 0);
                     if (!try self.takeSymbol(.comma)) break;
                 }
                 try self.expectSymbol(.rparen);
@@ -3930,18 +3914,15 @@ pub fn Parser(comptime config: types.Config) type {
                 var conflict: Ast.OnConflict = .{};
                 if (try self.takeSymbol(.lparen)) {
                     while (true) {
-                        if (conflict.column_count + conflict.expression_count == config.columns) return self.over(.columns, error.ColumnCapacity);
+                        if (conflict.columns.len + conflict.expressions.len == config.columns) return self.over(.columns, error.ColumnCapacity);
                         // index_elem: a column, `(expression)` or a call.
                         if (try self.takeSymbol(.lparen)) {
-                            conflict.expressions[conflict.expression_count] = try self.expression();
-                            conflict.expression_count += 1;
+                            try self.pool.pushNodeList(&conflict.expressions, try self.expression());
                             try self.expectSymbol(.rparen);
                         } else if (self.current.kind == .word and (try self.peek()).kind == .symbol and (try self.peek()).symbol == .lparen) {
-                            conflict.expressions[conflict.expression_count] = try self.expression();
-                            conflict.expression_count += 1;
+                            try self.pool.pushNodeList(&conflict.expressions, try self.expression());
                         } else {
-                            conflict.columns[conflict.column_count] = try self.identifier();
-                            conflict.column_count += 1;
+                            try self.pool.pushName(&conflict.columns, try self.identifier(), 0);
                         }
                         if (!try self.takeSymbol(.comma)) break;
                     }
@@ -3957,7 +3938,7 @@ pub fn Parser(comptime config: types.Config) type {
                     try self.expectWord("UPDATE");
                     try self.expectWord("SET");
                     while (true) {
-                        try self.setItem(&conflict.assignments, &conflict.count);
+                        try self.setItem(&conflict.assignments);
                         if (!try self.takeSymbol(.comma)) break;
                     }
                     conflict.where = try self.where();
@@ -3994,7 +3975,7 @@ pub fn Parser(comptime config: types.Config) type {
 
         fn returningTargets(self: *Self, out: *Ast.Returning) Error!void {
             while (true) {
-                if (out.count == config.columns) return self.over(.columns, error.ColumnCapacity);
+                if (out.targets.len == config.columns) return self.over(.columns, error.ColumnCapacity);
                 var target: Ast.Target = .{};
                 if (try self.takeSymbol(.star)) {
                     target.star = true;
@@ -4003,8 +3984,7 @@ pub fn Parser(comptime config: types.Config) type {
                     const n = &self.pool.nodes[target.expr];
                     if (n.kind == .column and n.star) target.star = true else target.alias = try self.bareAlias();
                 }
-                out.targets[out.count] = target;
-                out.count += 1;
+                try self.pool.pushReturning(&out.targets, target);
                 if (!try self.takeSymbol(.comma)) break;
             }
         }
@@ -4106,9 +4086,8 @@ pub fn Parser(comptime config: types.Config) type {
                     var cte: Ast.Cte = .{ .name = try self.identifier() };
                     if (try self.takeSymbol(.lparen)) {
                         while (true) {
-                            if (cte.column_count == config.columns) return self.over(.columns, error.ColumnCapacity);
-                            cte.columns[cte.column_count] = try self.identifier();
-                            cte.column_count += 1;
+                            if (cte.columns.len == config.columns) return self.over(.columns, error.ColumnCapacity);
+                            try self.pool.pushName(&cte.columns, try self.identifier(), 0);
                             if (!try self.takeSymbol(.comma)) break;
                         }
                         try self.expectSymbol(.rparen);
@@ -4885,9 +4864,8 @@ pub fn Parser(comptime config: types.Config) type {
             } else if (try self.takeWord("USING")) {
                 try self.expectSymbol(.lparen);
                 while (true) {
-                    if (item.using_count == config.columns) return self.over(.columns, error.ColumnCapacity);
-                    item.using[item.using_count] = try self.identifier();
-                    item.using_count += 1;
+                    if (item.using.len == config.columns) return self.over(.columns, error.ColumnCapacity);
+                    try self.pool.pushName(&item.using, try self.identifier(), 0);
                     if (!try self.takeSymbol(.comma)) break;
                 }
                 try self.expectSymbol(.rparen);
@@ -5061,14 +5039,14 @@ pub fn Parser(comptime config: types.Config) type {
         /// One SET item: `column = value`, or a multiple-column assignment
         /// `(a, b) = (v1, v2)` / `= ROW(...)` expanded into one item per
         /// column (42601 when the counts differ; a sub-SELECT source is 0A000).
-        fn setItem(self: *Self, items: *[config.columns]Ast.Assignment, count: *usize) Error!void {
+        fn setItem(self: *Self, items: *ast.Run) Error!void {
             if (self.mode != .standard or !self.isSymbol(.lparen)) {
-                if (count.* == config.columns) return error.DuplicateColumn;
+                if (items.len == config.columns) return error.DuplicateColumn;
                 const column = try self.identifier();
-                if (self.mode == .standard and self.isSymbol(.lbracket)) return self.subscriptedSetItem(items, count, column);
+                if (self.mode == .standard and self.isSymbol(.lbracket)) return self.subscriptedSetItem(items, column);
                 try self.expectSymbol(.eq);
                 // A plain assignment after a subscripted one: 42601.
-                if (self.mode == .standard) for (items[0..count.*]) |*item| {
+                if (self.mode == .standard) for (self.pool.assignmentsOf(items.*)) |*item| {
                     const previous = &self.pool.nodes[item.value];
                     if (previous.kind != .function or previous.func != .array_set) continue;
                     var a: [64]u8 = undefined;
@@ -5077,19 +5055,18 @@ pub fn Parser(comptime config: types.Config) type {
                     const right = identText(self.source, column, &b) orelse continue;
                     if (types.same(left, right)) return error.Syntax;
                 };
-                items[count.*] = .{ .column = column, .value = try self.valueItem() };
-                count.* += 1;
-                return;
+                const value = try self.valueItem();
+                return self.pool.pushAssignment(items, .{ .column = column, .value = value });
             }
             try self.advance();
-            var columns: [config.columns]ast.Ident = undefined;
-            var width: usize = 0;
+            // The target columns, kept in the statement's name list.
+            var names: ast.Run = .{};
             while (true) {
-                if (width == config.columns) return error.DuplicateColumn;
-                columns[width] = try self.identifier();
-                width += 1;
+                if (names.len == config.columns) return error.DuplicateColumn;
+                try self.pool.pushName(&names, try self.identifier(), 0);
                 if (!try self.takeSymbol(.comma)) break;
             }
+            const width: usize = names.len;
             try self.expectSymbol(.rparen);
             try self.expectSymbol(.eq);
             const row = try self.takeWord("ROW");
@@ -5102,7 +5079,8 @@ pub fn Parser(comptime config: types.Config) type {
                 const saved_peeked = self.peeked;
                 const saved_after = self.after_peek;
                 const saved_has = self.has_peek;
-                for (columns[0..width], 0..) |column, index| {
+                for (0..width) |index| {
+                    const column = self.pool.names[names.start + index];
                     if (index != 0) {
                         self.tokens = saved_tokens;
                         self.current = saved_current;
@@ -5114,21 +5092,21 @@ pub fn Parser(comptime config: types.Config) type {
                     const query_index = try self.query();
                     try self.expectSymbol(.rparen);
                     self.pool.complex = true;
-                    if (count.* == config.columns) return error.DuplicateColumn;
+                    if (items.len == config.columns) return error.DuplicateColumn;
                     const node = try self.pool.add(.{ .kind = .scalar_subquery, .integer = query_index, .boolean = true, .column = @intCast(index), .relation = @intCast(width) });
-                    items[count.*] = .{ .column = column, .value = node };
-                    count.* += 1;
+                    try self.pool.pushAssignment(items, .{ .column = column, .value = node });
                 }
                 return;
             }
             // `(a) = (v)` is a parenthesized scalar, not a row: 42601.
             if (!row and width == 1) return error.Syntax;
             try self.expectSymbol(.lparen);
-            for (columns[0..width], 0..) |column, index| {
+            for (0..width) |index| {
+                const column = self.pool.names[names.start + index];
                 if (index != 0) try self.expectSymbol(.comma);
-                if (count.* == config.columns) return error.DuplicateColumn;
-                items[count.*] = .{ .column = column, .value = try self.valueItem() };
-                count.* += 1;
+                if (items.len == config.columns) return error.DuplicateColumn;
+                const value = try self.valueItem();
+                try self.pool.pushAssignment(items, .{ .column = column, .value = value });
             }
             try self.expectSymbol(.rparen);
         }
@@ -5136,7 +5114,7 @@ pub fn Parser(comptime config: types.Config) type {
         /// `column[...] = value` (B11 wave 4): the column becomes
         /// array_set(column, value, subscripts...). Further subscripted
         /// assignments to the same column apply to the previous result.
-        fn subscriptedSetItem(self: *Self, items: *[config.columns]Ast.Assignment, count: *usize, column: ast.Ident) Error!void {
+        fn subscriptedSetItem(self: *Self, items: *ast.Run, column: ast.Ident) Error!void {
             const base = try self.pool.add(.{ .kind = .column, .name = column });
             const node = try self.subscriptTail(base);
             try self.expectSymbol(.eq);
@@ -5148,7 +5126,7 @@ pub fn Parser(comptime config: types.Config) type {
             try self.pool.raise(node, assigned);
             var wanted_buffer: [64]u8 = undefined;
             const wanted = identText(self.source, column, &wanted_buffer);
-            for (items[0..count.*]) |*item| {
+            for (self.pool.assignmentsMut(items.*)) |*item| {
                 var buffer: [64]u8 = undefined;
                 const name = identText(self.source, item.column, &buffer);
                 if (wanted == null or name == null or !types.same(wanted.?, name.?)) continue;
@@ -5161,8 +5139,7 @@ pub fn Parser(comptime config: types.Config) type {
                 item.value = node;
                 return;
             }
-            items[count.*] = .{ .column = column, .value = node };
-            count.* += 1;
+            try self.pool.pushAssignment(items, .{ .column = column, .value = node });
         }
 
         /// An xml_attribute node: `expr [AS name]`; without AS the value must
@@ -5304,7 +5281,7 @@ pub fn Parser(comptime config: types.Config) type {
             if (self.mode == .standard) out.alias = try self.targetAlias();
             try self.expectWord("SET");
             while (true) {
-                try self.setItem(&out.assignments, &out.count);
+                try self.setItem(&out.assignments);
                 if (!try self.takeSymbol(.comma)) break;
             }
             try self.outputClause(&out.returning);

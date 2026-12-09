@@ -14794,8 +14794,8 @@ pub fn Database(comptime config: Config) type {
             const role = self.session.role;
             if (self.privilegedRole(snap)) return source;
             const goal: struct { schema: ?ast.Ident, table: ast.Ident, where: *u16, command: CO.Command, reads: bool, only: bool } = switch (statement_copy.*) {
-                .update => |*update| .{ .schema = update.schema, .table = update.table, .where = &update.security, .command = .update, .reads = update.where != ast.none or update.returning.count != 0, .only = update.only },
-                .delete => |*delete| .{ .schema = delete.schema, .table = delete.table, .where = &delete.security, .command = .delete, .reads = delete.where != ast.none or delete.returning.count != 0, .only = delete.only },
+                .update => |*update| .{ .schema = update.schema, .table = update.table, .where = &update.security, .command = .update, .reads = update.where != ast.none or update.returning.targets.len != 0, .only = update.only },
+                .delete => |*delete| .{ .schema = delete.schema, .table = delete.table, .where = &delete.security, .command = .delete, .reads = delete.where != ast.none or delete.returning.targets.len != 0, .only = delete.only },
                 else => return source,
             };
             const schema_name = if (goal.schema) |qualifier| identName(source, qualifier) else Name{};
@@ -17580,10 +17580,12 @@ pub fn Database(comptime config: Config) type {
             const query_len = pool.query_len;
             const window_len = pool.window_len;
             const complex = pool.complex;
+            const lists = pool.markLists();
             defer {
                 pool.len = node_len;
                 pool.query_len = query_len;
                 pool.truncateWindows(window_len);
+                pool.restoreLists(lists);
                 pool.complex = complex;
             }
             const source = column.expression.slice();
@@ -19124,10 +19126,12 @@ pub fn Database(comptime config: Config) type {
             const query_len = pool.query_len;
             const window_len = pool.window_len;
             const complex = pool.complex;
+            const lists = pool.markLists();
             defer {
                 pool.len = node_len;
                 pool.query_len = query_len;
                 pool.truncateWindows(window_len);
+                pool.restoreLists(lists);
                 pool.complex = complex;
             }
             _ = P.parseExpression(source, pool) catch return out[0..0];
@@ -19426,16 +19430,17 @@ pub fn Database(comptime config: Config) type {
             return .{ .name = column.name.slice(), .oid = types.typeOid(column.data_type), .typmod = column.typmod };
         }
 
-        const DeparseMark = struct { len: usize, query_len: usize, window_len: usize, complex: bool };
+        const DeparseMark = struct { len: usize, query_len: usize, window_len: usize, complex: bool, lists: A.Pool.ListMark };
 
         fn markPool(pool: *const A.Pool) DeparseMark {
-            return .{ .len = pool.len, .query_len = pool.query_len, .window_len = pool.window_len, .complex = pool.complex };
+            return .{ .len = pool.len, .query_len = pool.query_len, .window_len = pool.window_len, .complex = pool.complex, .lists = pool.markLists() };
         }
 
         fn resetPool(pool: *A.Pool, mark: DeparseMark) void {
             pool.len = @intCast(mark.len);
             pool.query_len = @intCast(mark.query_len);
             pool.truncateWindows(@intCast(mark.window_len));
+            pool.restoreLists(mark.lists);
             pool.complex = mark.complex;
         }
 
@@ -19630,10 +19635,12 @@ pub fn Database(comptime config: Config) type {
             const query_len = pool.query_len;
             const window_len = pool.window_len;
             const complex = pool.complex;
+            const lists = pool.markLists();
             defer {
                 pool.len = node_len;
                 pool.query_len = query_len;
                 pool.truncateWindows(window_len);
+                pool.restoreLists(lists);
                 pool.complex = complex;
             }
             const root = try P.parseQueryAt(source, 0, source.len, pool);
@@ -22713,7 +22720,7 @@ pub fn Database(comptime config: Config) type {
                     out.escape = given.escape.bytes[0];
                 }
             }
-            if ((copy.force_quote_all or copy.force_quote_count != 0) and (!csv or direction != .to)) return error.UnsupportedStatement;
+            if ((copy.force_quote_all or copy.force_quote_columns.len != 0) and (!csv or direction != .to)) return error.UnsupportedStatement;
             for (null_text) |byte| if (byte == out.delimiter) return error.InvalidParameterValue;
             if (csv) for (null_text) |byte| if (byte == out.quote) return error.InvalidParameterValue;
             return out;
@@ -22756,10 +22763,11 @@ pub fn Database(comptime config: Config) type {
                 snap = .{ .csn = self.csn, .slot = owner, .epoch = self.txs[owner].epoch, .cid = self.txs[owner].cid +% 1 };
             };
             if (copy.query) |span| {
-                if (copy.force_quote_count != 0) info.force_quote = .{ .names = .{
-                    .columns = copy.force_quote_columns,
-                    .count = copy.force_quote_count,
-                } };
+                if (copy.force_quote_columns.len != 0) {
+                    const names = self.workspace.nodes.quoteNamesOf(copy.force_quote_columns);
+                    info.force_quote = .{ .names = .{ .columns = undefined, .count = names.len } };
+                    @memcpy(info.force_quote.names.columns[0..names.len], names);
+                }
                 var used: usize = 0;
                 try appendText(select, &used, span.slice(source));
                 info.select_len = used;
@@ -22767,7 +22775,7 @@ pub fn Database(comptime config: Config) type {
             }
             const context = self.bindContext(source, .standard, snap);
             const bound = try B.bindCopy(&context, &copy, false);
-            if (copy.force_quote_count != 0) info.force_quote = .{ .fields = bound.force_quote };
+            if (copy.force_quote_columns.len != 0) info.force_quote = .{ .fields = bound.force_quote };
             const table = &self.tables[bound.table];
             info.count = bound.count;
             for (bound.mapping[0..bound.count], 0..) |column, field| {
@@ -26553,16 +26561,17 @@ pub fn Database(comptime config: Config) type {
         const tg = routine_catalog;
 
         /// Statement-pool state a routine expression restores.
-        const PoolMark = struct { len: usize, query_len: usize, window_len: usize, complex: bool, discarded: bool, planned: bool };
+        const PoolMark = struct { len: usize, query_len: usize, window_len: usize, complex: bool, discarded: bool, planned: bool, lists: A.Pool.ListMark };
 
         fn poolMark(pool: *const A.Pool) PoolMark {
-            return .{ .len = pool.len, .query_len = pool.query_len, .window_len = pool.window_len, .complex = pool.complex, .discarded = pool.discarded_row_constants, .planned = pool.planned_nulls };
+            return .{ .len = pool.len, .query_len = pool.query_len, .window_len = pool.window_len, .complex = pool.complex, .discarded = pool.discarded_row_constants, .planned = pool.planned_nulls, .lists = pool.markLists() };
         }
 
         fn poolRestore(pool: *A.Pool, mark: PoolMark) void {
             pool.len = mark.len;
             pool.query_len = mark.query_len;
             pool.truncateWindows(mark.window_len);
+            pool.restoreLists(mark.lists);
             pool.complex = mark.complex;
             pool.discarded_row_constants = mark.discarded;
             pool.planned_nulls = mark.planned;
@@ -30525,9 +30534,9 @@ pub fn Database(comptime config: Config) type {
             const plan: ViewPlan = .{ .triggers = self.insteadTriggers(view, event, snap), .rules = self.ruleKind(view, rule_event, snap), .rule_event = rule_event };
             if (!plan.triggers and plan.rules != .everything) return if (self.anyRuleFor(view, event, snap)) error.UnsupportedStatement else error.ObjectNotInPrerequisiteState;
             const returning_count: usize = switch (parsed.*) {
-                .insert => |*insert| insert.returning.count,
-                .update => |*update| update.returning.count,
-                .delete => |*delete| delete.returning.count,
+                .insert => |*insert| insert.returning.targets.len,
+                .update => |*update| update.returning.targets.len,
+                .delete => |*delete| delete.returning.targets.len,
                 else => 0,
             };
             _ = try self.insteadNothing(view, rule_event, returning_count != 0, snap);
@@ -30883,6 +30892,7 @@ pub fn Database(comptime config: Config) type {
                 .columns => report.message("a list in the statement has more than {d} entries (the columns limit, a build option): a table's columns, each column list, USING list and index or constraint key list hold that many", .{config.columns}),
                 .list_keys => report.message("a query block has more than {d} GROUP BY, ORDER BY or DISTINCT ON keys in one list (the list_keys limit, a build option)", .{config.list_keys}),
                 .aggregates => report.message("a query block has more than {d} different aggregate calls (the block_aggregates limit, a build option)", .{config.block_aggregates}),
+                .statement_lists => report.message("the statement's column-name and SET lists have more than {d} entries together (the statement_lists limit, a build option)", .{types.statementLists(config)}),
                 .projection_columns => report.message("a query block needs more than {d} output columns (the projection_columns limit, a build option): its select list and set-returning calls, and up to as many hidden columns for ORDER BY and GROUP BY", .{types.projectionColumns(config)}),
                 .tables => report.message("the statement names more than {d} tables (the tables limit, a build option)", .{config.tables}),
                 .table_constraints => report.message("a table has more than {d} constraints (the table_constraints limit, a build option)", .{config.table_constraints}),
@@ -31348,12 +31358,14 @@ pub fn Database(comptime config: Config) type {
         /// A RETURNING list over the view: `*` becomes the view's columns,
         /// every reference reads the base relation.
         fn rewriteReturning(self: *Self, text: *RewriteText, view: usize, shape: *const ViewShape, names: []const ast.Ident, list: *A.Returning) Error!void {
-            if (list.count == 0) return;
+            if (list.targets.len == 0) return;
             if (list.output) return error.UnsupportedStatement;
-            var out: [config.columns]A.Target = undefined;
-            var count: usize = 0;
+            // The rewritten list, as a new run of the statement's targets.
+            const pool = &self.workspace.nodes;
+            var out: ast.Run = .{};
             const table = &self.tables[view];
-            for (list.targets[0..list.count]) |item_target| {
+            for (0..list.targets.len) |position| {
+                const item_target = pool.returning_targets[list.targets.start + position];
                 if (item_target.star) {
                     if (item_target.expr != ast.none) {
                         const n = &self.workspace.nodes.nodes[item_target.expr];
@@ -31364,26 +31376,23 @@ pub fn Database(comptime config: Config) type {
                         }
                     }
                     for (0..shape.count) |column| {
-                        if (count == config.columns) return error.ColumnCapacity;
+                        if (out.len == config.columns) return error.ColumnCapacity;
                         const expr = if (shape.plain[column]) try self.workspace.nodes.add(self.workspace.nodes.nodes[shape.columns[column]]) else try copyTree(&self.workspace.nodes, shape.columns[column]);
                         self.workspace.nodes.nodes[expr].next = ast.none;
-                        out[count] = .{ .expr = expr, .alias = try text.ident(table.columns[column].name.slice()) };
-                        count += 1;
+                        try pool.pushReturning(&out, .{ .expr = expr, .alias = try text.ident(table.columns[column].name.slice()) });
                     }
                     continue;
                 }
-                if (count == config.columns) return error.ColumnCapacity;
+                if (out.len == config.columns) return error.ColumnCapacity;
                 var copy = item_target;
                 // An unaliased column keeps the view column's name.
                 if (copy.alias == null and item_target.expr != ast.none) {
                     if (try self.viewColumnOf(text.bytes[0..text.len], view, &self.workspace.nodes.nodes[item_target.expr], names)) |column| copy.alias = try text.ident(table.columns[column].name.slice());
                 }
                 try self.substituteView(text.bytes[0..text.len], view, shape, names, copy.expr);
-                out[count] = copy;
-                count += 1;
+                try pool.pushReturning(&out, copy);
             }
-            @memcpy(list.targets[0..count], out[0..count]);
-            list.count = count;
+            list.targets = out;
         }
 
         /// The base column a view column assignment or INSERT target names
@@ -31404,21 +31413,21 @@ pub fn Database(comptime config: Config) type {
             var positions: [config.columns]?usize = @splat(null);
             var listed: usize = 0;
             if (insert.explicit_columns) {
-                for (insert.columns[0..insert.column_count], 0..) |ident, at| {
+                for (pool.namesOf(insert.columns), 0..) |ident, at| {
                     const wanted = identName(text.bytes[0..text.len], ident);
                     for (table.columns[0..table.column_count], 0..) |*column, index| {
                         if (types.same(column.name.slice(), wanted.slice())) positions[at] = index;
                     }
                 }
-                listed = insert.column_count;
+                listed = insert.columns.len;
             } else {
                 if (insert.source == .values and insert.rows != ast.none) listed = @intCast(@max(pool.nodes[insert.rows].integer, 0));
                 if (listed > table.column_count) listed = table.column_count;
+                insert.columns = .{};
                 for (0..listed) |at| {
                     positions[at] = at;
-                    insert.columns[at] = try text.ident(table.columns[at].name.slice());
+                    try pool.pushName(&insert.columns, try text.ident(table.columns[at].name.slice()), 0);
                 }
-                insert.column_count = listed;
                 insert.explicit_columns = listed != 0;
             }
             if (insert.source == .default_values) {
@@ -31448,9 +31457,8 @@ pub fn Database(comptime config: Config) type {
                 var present = false;
                 for (positions[0..listed]) |position| present = present or position == index;
                 if (present) continue;
-                if (insert.column_count == config.columns) return error.ColumnCapacity;
-                insert.columns[insert.column_count] = try text.ident(column.name.slice());
-                insert.column_count += 1;
+                if (insert.columns.len == config.columns) return error.ColumnCapacity;
+                try pool.pushName(&insert.columns, try text.ident(column.name.slice()), 0);
                 insert.explicit_columns = true;
                 row = insert.rows;
                 while (row != ast.none) : (row = pool.nodes[row].next) {
@@ -31537,27 +31545,27 @@ pub fn Database(comptime config: Config) type {
                         if (insert.alias) |alias| {
                             names[0] = alias;
                         }
-                        var columns: [config.columns]ast.Ident = undefined;
-                        var count: usize = 0;
+                        // The base columns, as a new name list of the statement.
+                        const name_pool = &self.workspace.nodes;
+                        var columns: ast.Run = .{};
                         if (insert.explicit_columns) {
-                            for (insert.columns[0..insert.column_count]) |ident| {
-                                columns[count] = try self.viewTargetColumn(current, view, &shape, ident);
-                                count += 1;
+                            for (0..insert.columns.len) |position| {
+                                const ident = name_pool.names[insert.columns.start + position];
+                                try name_pool.pushName(&columns, try self.viewTargetColumn(current, view, &shape, ident), 0);
                             }
                         } else {
-                            count = shape.count;
+                            var count: usize = shape.count;
                             if (insert.source == .values and insert.rows != ast.none) {
                                 const first = self.workspace.nodes.nodes[insert.rows].integer;
                                 if (first >= 1 and first < @as(i64, @intCast(count))) count = @intCast(first);
                             } else if (insert.source == .default_values) count = 0;
                             for (0..count) |column| {
                                 if (!shape.plain[column]) return self.columnError();
-                                columns[column] = self.workspace.nodes.nodes[shape.columns[column]].name;
+                                try name_pool.pushName(&columns, name_pool.nodes[shape.columns[column]].name, 0);
                             }
                         }
-                        @memcpy(insert.columns[0..count], columns[0..count]);
-                        insert.column_count = count;
-                        insert.explicit_columns = count != 0;
+                        insert.columns = columns;
+                        insert.explicit_columns = columns.len != 0;
                         insert.schema = shape.item.schema;
                         insert.table = shape.item.name;
                         insert.alias = shape.item.alias;
@@ -31566,7 +31574,7 @@ pub fn Database(comptime config: Config) type {
                     .update => |*update| {
                         names[0] = update.alias orelse update.table;
                         name_count = 1;
-                        for (update.assignments[0..update.count]) |*item| {
+                        for (self.workspace.nodes.assignmentsMut(update.assignments)) |*item| {
                             item.column = try self.viewTargetColumn(current, view, &shape, item.column);
                             try self.substituteView(current, view, &shape, names[0..name_count], item.value);
                         }

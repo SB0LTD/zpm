@@ -370,7 +370,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
         fn blockScope(self: *const Self, block: *const Ast.Select, parent: ?*const Scope, scope: *Scope) Error!void {
             scope.* = .{ .parent = parent, .block = block };
             for (block.items[0..block.item_count], 0..) |*item, index| {
-                if (item.function != none or item.group_end != none or item.natural or item.using_count != 0 or item.lateral or item.sample_method != 0) return error.UnsupportedStatement;
+                if (item.function != none or item.group_end != none or item.natural or item.using.len != 0 or item.lateral or item.sample_method != 0) return error.UnsupportedStatement;
                 var rte: Rte = .{ .item = index, .aliases = item.column_aliases };
                 if (item.query != none) {
                     const sub = &self.pool.queries[item.query];
@@ -435,8 +435,8 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     var alias = rte.aliases;
                     var position: usize = 0;
                     if (rte.cte) |cte| {
-                        if (index < cte.column_count) {
-                            name.* = self.ident(cte.columns[index]);
+                        if (index < cte.columns.len) {
+                            name.* = self.ident(self.pool.namesOf(cte.columns)[index]);
                             alias = none;
                             position = index + 1;
                         }
@@ -1714,9 +1714,9 @@ pub fn Ruleutils(comptime config: types.Config) type {
             for (block.ctes[0..block.cte_count], 0..) |*cte, index| {
                 try printer.add(if (index == 0) "WITH " else ", ");
                 try printer.quote(self.ident(cte.name).slice());
-                if (cte.column_count != 0) {
+                if (cte.columns.len != 0) {
                     try printer.out.byte('(');
-                    for (cte.columns[0..cte.column_count], 0..) |column, position| {
+                    for (self.pool.namesOf(cte.columns), 0..) |column, position| {
                         if (position != 0) try printer.add(", ");
                         try printer.quote(self.ident(column).slice());
                     }
@@ -2025,7 +2025,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
         /// listed, each value coerced to its column.
         pub fn ruleInsert(env: *const Env, pool: *Ast.Pool, source: []const u8, insert: *const Ast.Insert, owner: Owner, flags: Flags, out: *Out) Error!void {
             var self: Self = .{ .env = env, .pool = pool, .source = source };
-            if (insert.source != .values or insert.row_count != 1 or insert.conflict != null or insert.returning.count != 0 or insert.overriding != .none) return error.UnsupportedStatement;
+            if (insert.source != .values or insert.row_count != 1 or insert.conflict != null or insert.returning.targets.len != 0 or insert.overriding != .none) return error.UnsupportedStatement;
             var target: Relation = .{};
             const schema = if (insert.schema) |qualifier| self.ident(qualifier) else Name{};
             if (!env.relation(env.ptr, if (insert.schema != null) schema.slice() else null, self.ident(insert.table).slice(), &target)) return error.UnsupportedStatement;
@@ -2045,8 +2045,8 @@ pub fn Ruleutils(comptime config: types.Config) type {
             while (item != none) : (item = self.node(item).next) {
                 if (count == columns.len) return error.UnsupportedStatement;
                 if (insert.explicit_columns) {
-                    if (count >= insert.column_count) return error.UnsupportedStatement;
-                    const wanted = self.ident(insert.columns[count]);
+                    if (count >= insert.columns.len) return error.UnsupportedStatement;
+                    const wanted = self.ident(self.pool.namesOf(insert.columns)[count]);
                     var scratch: Name = .{};
                     var found: ?usize = null;
                     for (0..target.width) |position| {
