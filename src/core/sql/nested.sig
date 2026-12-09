@@ -74,8 +74,12 @@ fn listed(comptime skip: []const []const u8, comptime name: []const u8) bool {
 /// statement scalars (its cells, refs and value bytes stay in place).
 pub fn workspace(stream: *Stream, ws: anytype) void {
     const pool = &ws.nodes;
-    stream.fieldsExcept(pool, &.{ "windows", "nodes", "queries", "ctes", "cte_at" });
+    stream.fieldsExcept(pool, &.{ "windows", "nodes", "queries", "ctes", "cte_at", "window_partition", "window_partition_origin", "window_order", "window_order_origin" });
     stream.prefix(&pool.windows, pool.window_len);
+    stream.prefix(&pool.window_partition, pool.window_partition_len);
+    stream.prefix(&pool.window_partition_origin, pool.window_partition_len);
+    stream.prefix(&pool.window_order, pool.window_order_len);
+    stream.prefix(&pool.window_order_origin, pool.window_order_len);
     stream.prefix(&pool.nodes, pool.len);
     stream.prefix(&pool.queries, pool.query_len);
     // The statement's WITH list and the list lengths its blocks were

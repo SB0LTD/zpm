@@ -829,8 +829,16 @@ pub fn Ast(comptime config: types.Config) type {
         pub const chain_step: usize = @min(8, chain_run);
 
         pub const Pool = struct {
-            windows:[config.columns*config.subqueries]Window=undefined,
+            windows:[config.windows]Window=undefined,
             window_len:usize=0,
+            /// PARTITION BY and ORDER BY keys of the windows, each window's
+            /// keys contiguous (Window.partition_start / order_start).
+            window_partition:[config.window_key_pool]u16=undefined,
+            window_partition_origin:[config.window_key_pool]u16=undefined,
+            window_partition_len:usize=0,
+            window_order:[config.window_key_pool]OrderKey=undefined,
+            window_order_origin:[config.window_key_pool]u16=undefined,
+            window_order_len:usize=0,
             nodes: [config.expr_nodes]Node = undefined,
             len: usize = 0,
             /// Query blocks of the statement (top query, subqueries, CTE
@@ -886,9 +894,36 @@ pub fn Ast(comptime config: types.Config) type {
             syntax_end: usize = 0,
             syntax_kind: SyntaxKind = .none,
 
+            pub fn partitionOf(self:*const Pool,w:*const Window) []const u16 {return self.window_partition[w.partition_start..][0..w.partition_count];}
+            pub fn partitionOriginOf(self:*const Pool,w:*const Window) []const u16 {return self.window_partition_origin[w.partition_start..][0..w.partition_count];}
+            pub fn orderOf(self:*const Pool,w:*const Window) []const OrderKey {return self.window_order[w.order_start..][0..w.order_count];}
+            pub fn orderMut(self:*Pool,w:*const Window) []OrderKey {return self.window_order[w.order_start..][0..w.order_count];}
+            pub fn orderOriginOf(self:*const Pool,w:*const Window) []const u16 {return self.window_order_origin[w.order_start..][0..w.order_count];}
+
+            /// Append one window's keys contiguously; false when the
+            /// statement's key pool is full.
+            pub fn commitWindowKeys(self:*Pool,w:*Window,partition:[]const u16,partition_origin:[]const u16,order:[]const OrderKey,order_origin:[]const u16) bool {
+                if(partition.len>self.window_partition.len-self.window_partition_len or order.len>self.window_order.len-self.window_order_len) return false;
+                const p=self.window_partition_len;const o=self.window_order_len;
+                @memcpy(self.window_partition[p..][0..partition.len],partition);@memcpy(self.window_partition_origin[p..][0..partition.len],partition_origin);
+                @memcpy(self.window_order[o..][0..order.len],order);@memcpy(self.window_order_origin[o..][0..order.len],order_origin);
+                w.partition_start=@intCast(p);w.partition_count=partition.len;w.order_start=@intCast(o);w.order_count=order.len;
+                self.window_partition_len+=partition.len;self.window_order_len+=order.len;
+                return true;
+            }
+
+            /// Drop the windows from `len` on (a speculative parse undone)
+            /// and the keys only they used.
+            pub fn truncateWindows(self:*Pool,len:usize) void {
+                self.window_len=len;
+                var p:usize=0;var o:usize=0;
+                for(self.windows[0..len]) |*w| {p=@max(p,w.partition_start+w.partition_count);o=@max(o,w.order_start+w.order_count);}
+                self.window_partition_len=p;self.window_order_len=o;
+            }
+
             pub fn reset(self: *Pool) void {
                 self.syntax_kind = .none;
-                self.window_len=0;
+                self.window_len=0;self.window_partition_len=0;self.window_order_len=0;
                 self.truncated = null;
                 self.len = 0;
                 self.query_len = 0;
@@ -1353,9 +1388,9 @@ pub fn Ast(comptime config: types.Config) type {
         pub const Window=struct {
             definition:?Ident=null,base:?Ident=null,direct:bool=false,framed:bool=false,next:u16=none,
             partition_typed:bool=false,order_typed:bool=false,bounds_typed:bool=false,
-            partition_origin:[config.columns]u16=undefined,order_origin:[config.columns]u16=undefined,
-            partition:[config.columns]u16=undefined,partition_count:usize=0,
-            order:[config.columns]OrderKey=undefined,order_count:usize=0,
+            /// Keys live in the statement's Pool (partitionOf, orderOf).
+            partition_start:u16=0,partition_count:usize=0,
+            order_start:u16=0,order_count:usize=0,
             frame:Frame=.default,
             start:FrameBound=.{.kind=.unbounded_preceding},end:FrameBound=.{},
             exclude:Exclusion=.no_others,

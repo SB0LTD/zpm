@@ -172,6 +172,16 @@ pub const Config = struct {
     /// Query blocks per statement (subqueries, CTE bodies, set-operation
     /// branches); more raise StatementTooComplex (54001).
     subqueries: usize = 16,
+    /// Window definitions of one statement (each OVER and WINDOW entry),
+    /// and the PARTITION BY and ORDER BY keys they share. More raise
+    /// StatementTooComplex (54001). Independent of table width.
+    windows: usize = 32,
+    window_key_pool: usize = 256,
+    /// PARTITION BY keys, and ORDER BY keys, of one window.
+    window_keys: usize = 32,
+    /// Window functions of one query block, and the keys they share.
+    block_windows: usize = 8,
+    block_window_keys: usize = 64,
     /// Common table expressions per statement (StatementTooComplex beyond).
     ctes: usize = 4,
     /// COPY FROM: longest data row (text/CSV line or binary tuple) a codec
@@ -2290,7 +2300,8 @@ pub const Limit = enum(u8) {
     statement_parameters,
     /// Config.predicates: leaf predicates of one WHERE.
     predicates,
-    /// Config.columns x Config.subqueries: window definitions.
+    /// Config.windows: window definitions of a statement, and
+    /// Config.block_windows: window functions of one query block.
     windows,
     /// 64 GROUP BY keys (fixed).
     group_keys,
@@ -2316,6 +2327,9 @@ pub const Limit = enum(u8) {
     /// A list with no option of its own (Ast.Pool.limit_what names it,
     /// limit_max is its size).
     fixed,
+    /// Config.window_keys / window_key_pool / block_window_keys: keys of
+    /// one window, of a statement's windows, of one block's windows.
+    window_keys,
 };
 
 /// What a stage of the executor was holding when the query workspace

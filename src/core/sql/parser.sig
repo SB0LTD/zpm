@@ -6589,8 +6589,13 @@ pub fn Parser(comptime config: types.Config) type {
             self.pool.window_len += 1;
             self.pool.windows[index] = .{};
             const spec = &self.pool.windows[index];
+            // Keys collect here and enter the pool together: an argument may
+            // hold windows of its own whose keys must not interleave.
+            var order: [config.window_keys]Ast.OrderKey = undefined;
+            var origin: [config.window_keys]u16 = undefined;
+            var count: usize = 0;
             while (true) {
-                if (spec.order_count == config.columns) return self.over(.columns, error.ColumnCapacity);
+                if (count == config.window_keys) return self.over(.window_keys, error.StatementTooComplex);
                 const item = try self.expression();
                 try self.pool.raise(owner, item);
                 var key: Ast.OrderKey = .{ .expr = item };
@@ -6601,11 +6606,12 @@ pub fn Parser(comptime config: types.Config) type {
                         key.nulls_first = false;
                     }
                 }
-                spec.order[spec.order_count] = key;
-                spec.order_origin[spec.order_count] = item;
-                spec.order_count += 1;
+                order[count] = key;
+                origin[count] = item;
+                count += 1;
                 if (!try self.takeSymbol(.comma)) break;
             }
+            if (!self.pool.commitWindowKeys(spec, &.{}, &.{}, order[0..count], origin[0..count])) return self.over(.window_keys, error.StatementTooComplex);
             self.pool.complex = true;
             return @intCast(index);
         }
@@ -6619,29 +6625,34 @@ pub fn Parser(comptime config: types.Config) type {
             }
             try self.expectSymbol(.lparen);
             if((self.current.kind==.word or self.current.kind==.quoted_word) and !self.isWord("PARTITION") and !self.isWord("ORDER") and !self.isWord("ROWS") and !self.isWord("RANGE") and !self.isWord("GROUPS")) spec.base=try self.identifier();
+                // Keys collect here and enter the pool together (a key may
+                // hold windows of its own).
+                var partition:[config.window_keys]u16=undefined;var partition_count:usize=0;
+                var order:[config.window_keys]Ast.OrderKey=undefined;var order_origin:[config.window_keys]u16=undefined;var order_count:usize=0;
                 if(try self.takeWord("PARTITION")) {
                     try self.expectWord("BY");
                     while(true) {
-                        if (spec.partition_count==config.columns) return self.over(.columns, error.ColumnCapacity);
+                        if (partition_count==config.window_keys) return self.over(.window_keys, error.StatementTooComplex);
                         const item=try self.expression();try self.pool.raise(owner,item);
-                        spec.partition[spec.partition_count]=item;spec.partition_origin[spec.partition_count]=item;spec.partition_count+=1;
+                        partition[partition_count]=item;partition_count+=1;
                         if(!try self.takeSymbol(.comma)) break;
                     }
                 }
                 if(try self.takeWord("ORDER")) {
                     try self.expectWord("BY");
                     while(true) {
-                        if (spec.order_count==config.columns) return self.over(.columns, error.ColumnCapacity);
+                        if (order_count==config.window_keys) return self.over(.window_keys, error.StatementTooComplex);
                         const item=try self.expression();try self.pool.raise(owner,item);
                         var key:Ast.OrderKey=.{.expr=item};
                         if(try self.takeWord("DESC")) key.descending=true else _=try self.takeWord("ASC");
                         if(try self.takeWord("NULLS")) {
                             if(try self.takeWord("FIRST")) key.nulls_first=true else {try self.expectWord("LAST");key.nulls_first=false;}
                         }
-                        spec.order[spec.order_count]=key;spec.order_origin[spec.order_count]=item;spec.order_count+=1;
+                        order[order_count]=key;order_origin[order_count]=item;order_count+=1;
                         if(!try self.takeSymbol(.comma)) break;
                     }
                 }
+                if(!self.pool.commitWindowKeys(spec,partition[0..partition_count],partition[0..partition_count],order[0..order_count],order_origin[0..order_count])) return self.over(.window_keys, error.StatementTooComplex);
                 if(self.isWord("ROWS") or self.isWord("GROUPS") or self.isWord("RANGE")) {
                     spec.framed=true;spec.frame=if(self.isWord("ROWS")) .rows else if(self.isWord("GROUPS")) .groups else .range;
                     try self.advance();const between=try self.takeWord("BETWEEN");

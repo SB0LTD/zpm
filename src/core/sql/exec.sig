@@ -15071,9 +15071,9 @@ pub fn Exec(comptime config: types.Config) type {
                 const item=&self.work.cells[at+win.argument];
                 if(item.*!=.null_value) try self.accumulate(&win.aggregate,acc,item);
             }
-            fn windowPeers(self:*const Query,a:u32,b:u32,win:*const B.Window) Error!bool {
+            fn windowPeers(self:*const Query,p:*const B.Plan,a:u32,b:u32,win:*const B.Window) Error!bool {
                 try self.session.checkpoint();
-                for(win.order[0..win.order_count]) |key| if(V.compare(&self.work.cells[a+key.column],&self.work.cells[b+key.column])!=0) return false;
+                for(p.windowOrder(win)) |key| if(V.compare(&self.work.cells[a+key.column],&self.work.cells[b+key.column])!=0) return false;
                 return true;
             }
             fn frameOffset(self:*Query,bound:Ast.FrameBound,outer:?*const E.Context) Error!u64 {
@@ -15098,18 +15098,18 @@ pub fn Exec(comptime config: types.Config) type {
             fn frameSelected(index:usize,current:usize,peer_first:usize,peer_end:usize,exclude:Ast.Exclusion) bool {
                 return switch(exclude){.no_others=>true,.current_row=>index!=current,.group=>index<peer_first or index>=peer_end,.ties=>index==current or index<peer_first or index>=peer_end};
             }
-            fn rangePosition(self:*Query,win:*const B.Window,row_handles:[]const u32,bound:Ast.FrameBound,offset:u64,current:usize,
+            fn rangePosition(self:*Query,p:*const B.Plan,win:*const B.Window,row_handles:[]const u32,bound:Ast.FrameBound,offset:u64,current:usize,
                 first:usize,end:usize,nonnull_first:usize,nonnull_end:usize,peer_first:usize,peer_end:usize,ending:bool) Error!usize {
                 switch(bound.kind){.unbounded_preceding=>return first,.unbounded_following=>return end,.current_row=>return if(ending) peer_end else peer_first,else=>{}}
-                const key=&self.work.cells[row_handles[current]+win.order[0].column];
+                const key=&self.work.cells[row_handles[current]+p.windowOrder(win)[0].column];
                 if(key.*==.null_value) return if(ending) peer_end else peer_first;
-                const subtract=(bound.kind==.preceding)!=win.order[0].descending;
+                const subtract=(bound.kind==.preceding)!=p.windowOrder(win)[0].descending;
                 const target=@as(i128,key.integer)+(if(subtract) -@as(i128,offset) else @as(i128,offset));
                 var left=nonnull_first;var right=nonnull_end;
                 while(left<right) {
                     try self.session.checkpoint();self.work.stream_stats.window_range_probes+=1;
-                    const middle=left+(right-left)/2;const candidate=@as(i128,self.work.cells[row_handles[middle]+win.order[0].column].integer);
-                    const advance=if(win.order[0].descending) (if(ending) candidate>=target else candidate>target) else (if(ending) candidate<=target else candidate<target);
+                    const middle=left+(right-left)/2;const candidate=@as(i128,self.work.cells[row_handles[middle]+p.windowOrder(win)[0].column].integer);
+                    const advance=if(p.windowOrder(win)[0].descending) (if(ending) candidate>=target else candidate>target) else (if(ending) candidate<=target else candidate<target);
                     if(advance) left=middle+1 else right=middle;
                 }
                 return left;
@@ -15200,7 +15200,7 @@ pub fn Exec(comptime config: types.Config) type {
                 };
             }
 
-            fn boundedWindow(self:*Query,rows:List,win:*const B.Window,start_offset:u64,end_offset:u64,outer:?*const E.Context,demand:u64) Error!void {
+            fn boundedWindow(self:*Query,p:*const B.Plan,rows:List,win:*const B.Window,start_offset:u64,end_offset:u64,outer:?*const E.Context,demand:u64) Error!void {
                 if(rows.count==0) return;
                 const row_handles=self.handles(rows);
                 const demand_end:usize=if(win.offset_prefix) @intCast(@min(@as(u64,row_handles.len),demand)) else row_handles.len;
@@ -15228,11 +15228,11 @@ pub fn Exec(comptime config: types.Config) type {
                 while(first<row_handles.len) {
                     if(first>=demand_end) break;
                     var end=first+1;
-                    while(end<row_handles.len){try self.session.checkpoint();if(!self.equalColumns(row_handles[first],row_handles[end],win.partition[0..win.partition_count])) break;end+=1;}
+                    while(end<row_handles.len){try self.session.checkpoint();if(!self.equalColumns(row_handles[first],row_handles[end],p.windowPartition(win))) break;end+=1;}
                     var group_count:usize=1;
                     if(peer_needed) {
                         self.work.refs[peers]=@intCast(first);
-                        for(first+1..end) |index| if(!try self.windowPeers(row_handles[index-1],row_handles[index],win)) {
+                        for(first+1..end) |index| if(!try self.windowPeers(p,row_handles[index-1],row_handles[index],win)) {
                             self.work.refs[peers+group_count]=@intCast(index);group_count+=1;
                         };
                         self.work.refs[peers+group_count]=@intCast(end);
@@ -15240,8 +15240,8 @@ pub fn Exec(comptime config: types.Config) type {
                     const range_offsets=win.frame==.range and (win.start.offset!=none or win.end.offset!=none);
                     var nonnull_first=first;var nonnull_end=end;
                     if(range_offsets) {
-                        if(self.work.cells[row_handles[first]+win.order[0].column]==.null_value) nonnull_first=self.work.refs[peers+1];
-                        if(self.work.cells[row_handles[end-1]+win.order[0].column]==.null_value) nonnull_end=self.work.refs[peers+group_count-1];
+                        if(self.work.cells[row_handles[first]+p.windowOrder(win)[0].column]==.null_value) nonnull_first=self.work.refs[peers+1];
+                        if(self.work.cells[row_handles[end-1]+p.windowOrder(win)[0].column]==.null_value) nonnull_end=self.work.refs[peers+group_count-1];
                     }
                     if(fast) {
                         prefix[0]=.{};
@@ -15278,10 +15278,10 @@ pub fn Exec(comptime config: types.Config) type {
                         const peer_first:usize=if(peer_needed) self.work.refs[peers+peer_index] else current;
                         const peer_end:usize=if(peer_needed) self.work.refs[peers+peer_index+1] else current+1;
                         const a=if(win.frame==.rows) framePosition(win.start.kind,start_offset,current,first,end,false) else if(range_offsets)
-                            try self.rangePosition(win,row_handles,win.start,start_offset,current,first,end,nonnull_first,nonnull_end,peer_first,peer_end,false) else
+                            try self.rangePosition(p,win,row_handles,win.start,start_offset,current,first,end,nonnull_first,nonnull_end,peer_first,peer_end,false) else
                             self.work.refs[peers+framePosition(win.start.kind,start_offset,peer_index,0,group_count,false)];
                         const b=if(win.frame==.rows) framePosition(win.end.kind,end_offset,current,first,end,true) else if(range_offsets)
-                            try self.rangePosition(win,row_handles,win.end,end_offset,current,first,end,nonnull_first,nonnull_end,peer_first,peer_end,true) else
+                            try self.rangePosition(p,win,row_handles,win.end,end_offset,current,first,end,nonnull_first,nonnull_end,peer_first,peer_end,true) else
                             self.work.refs[peers+framePosition(win.end.kind,end_offset,peer_index,0,group_count,true)];
                         if(win.kind==.first_value or win.kind==.last_value or win.kind==.nth_value) {
                             self.work.cells[row_handles[current]+win.result]=try self.frameValue(win,row_handles,current,a,b,peer_first,peer_end,outer);
@@ -15383,12 +15383,12 @@ pub fn Exec(comptime config: types.Config) type {
                     const scratch_mark=self.mark();defer self.release(scratch_mark);
                     const start_offset=if(win.kind==.aggregate or win.kind==.lag or win.kind==.lead or win.kind==.first_value or win.kind==.last_value or win.kind==.nth_value) try self.frameOffset(win.start,outer) else 0;
                     const end_offset=if(win.kind==.aggregate or win.kind==.lag or win.kind==.lead or win.kind==.first_value or win.kind==.last_value or win.kind==.nth_value) try self.frameOffset(win.end,outer) else 0;
-                    var order:[2 * types.projectionColumns(config)]B.SortKey=undefined;var count:usize=0;
-                    for(win.partition[0..win.partition_count]) |column| {order[count]=.{.column=column,.descending=false,.nulls_first=false};count+=1;}
-                    for(win.order[0..win.order_count]) |key| {order[count]=key;count+=1;}
+                    var order:[2 * config.window_keys]B.SortKey=undefined;var count:usize=0;
+                    for(p.windowPartition(win)) |column| {order[count]=.{.column=column,.descending=false,.nulls_first=false};count+=1;}
+                    for(p.windowOrder(win)) |key| {order[count]=key;count+=1;}
                     try self.sortRows(rows,order[0..count]);
                     if((win.kind==.aggregate or win.kind==.first_value or win.kind==.last_value or win.kind==.nth_value) and (win.frame==.rows or win.frame==.groups or win.frame==.range)) {
-                        try self.boundedWindow(rows,win,start_offset,end_offset,outer,p.offset+|p.limit);continue;
+                        try self.boundedWindow(p,rows,win,start_offset,end_offset,outer,p.offset+|p.limit);continue;
                     }
                     const row_handles=self.handles(rows);var first:usize=0;
                     const demand_end:usize=if(win.offset_prefix) @intCast(@min(@as(u64,row_handles.len),p.offset+|p.limit)) else row_handles.len;
@@ -15396,13 +15396,13 @@ pub fn Exec(comptime config: types.Config) type {
                         if((win.kind==.lag or win.kind==.lead or win.kind==.ntile) and first>=demand_end) break;
                         var end=first+1;
                         while(end<row_handles.len) {
-                            try self.session.checkpoint();if(!self.equalColumns(row_handles[first],row_handles[end],win.partition[0..win.partition_count])) break;end+=1;
+                            try self.session.checkpoint();if(!self.equalColumns(row_handles[first],row_handles[end],p.windowPartition(win))) break;end+=1;
                         }
                         if(win.kind==.cume_dist) {
                             var begin=first;
                             while(begin<end) {
                                 var peer_end=begin+1;
-                                while(peer_end<end and try self.windowPeers(row_handles[begin],row_handles[peer_end],win)) : (peer_end+=1) {}
+                                while(peer_end<end and try self.windowPeers(p,row_handles[begin],row_handles[peer_end],win)) : (peer_end+=1) {}
                                 const value:f64=@as(f64,@floatFromInt(peer_end-first))/@as(f64,@floatFromInt(end-first));
                                 for(row_handles[begin..peer_end]) |at| {try self.session.checkpoint();self.work.cells[at+win.result]=.{.float8=value};}
                                 begin=peer_end;
@@ -15452,7 +15452,7 @@ pub fn Exec(comptime config: types.Config) type {
                             var rank:usize=1;var dense:usize=1;
                             for(first..end) |i| {
                                 try self.session.checkpoint();
-                                if(i!=first and !try self.windowPeers(row_handles[i-1],row_handles[i],win)){rank=i-first+1;dense+=1;}
+                                if(i!=first and !try self.windowPeers(p,row_handles[i-1],row_handles[i],win)){rank=i-first+1;dense+=1;}
                                 self.work.cells[row_handles[i]+win.result]=if(win.kind==.percent_rank)
                                     .{.float8=if(end-first<=1) 0 else @as(f64,@floatFromInt(rank-1))/@as(f64,@floatFromInt(end-first-1))}
                                     else .{.integer=@intCast(switch(win.kind){.rank=>rank,.dense_rank=>dense,.row_number=>i-first+1,else=>unreachable})};
@@ -15468,7 +15468,7 @@ pub fn Exec(comptime config: types.Config) type {
                                 var begin=first;
                                 while(begin<end) {
                                     var peer_end=begin+1;
-                                    if(win.frame==.default) while(peer_end<end and try self.windowPeers(row_handles[begin],row_handles[peer_end],win)):(peer_end+=1) {};
+                                    if(win.frame==.default) while(peer_end<end and try self.windowPeers(p,row_handles[begin],row_handles[peer_end],win)):(peer_end+=1) {};
                                     for(row_handles[begin..peer_end]) |at| try self.windowAccumulate(win,&state,at,outer);
                                     const value=try self.finishAggregate(&win.aggregate,&state);
                                     for(row_handles[begin..peer_end]) |at| {try self.session.checkpoint();self.work.cells[at+win.result]=value;}

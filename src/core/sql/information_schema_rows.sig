@@ -887,7 +887,7 @@ pub fn Rows(comptime config: types.Config) type {
                     defer {
                         pool.len = saved[0];
                         pool.query_len = saved[1];
-                        pool.window_len = saved[2];
+                        pool.truncateWindows(saved[2]);
                         pool.complex = saved[3];
                     }
                     const source = table.query.slice();
@@ -1451,7 +1451,7 @@ pub fn Rows(comptime config: types.Config) type {
                     defer {
                         pool.len = saved[0];
                         pool.query_len = saved[1];
-                        pool.window_len = saved[2];
+                        pool.truncateWindows(saved[2]);
                         pool.complex = saved[3];
                     }
                     const first = pool.len;
@@ -1968,7 +1968,7 @@ pub fn Rows(comptime config: types.Config) type {
                     defer {
                         pool.len = saved[0];
                         pool.query_len = saved[1];
-                        pool.window_len = saved[2];
+                        pool.truncateWindows(saved[2]);
                         pool.complex = saved[3];
                     }
                     const fallback = self.text(source) catch Cell.null_value;
@@ -2477,7 +2477,7 @@ pub fn Rows(comptime config: types.Config) type {
                     defer {
                         pool.len = saved[0];
                         pool.query_len = saved[1];
-                        pool.window_len = saved[2];
+                        pool.truncateWindows(saved[2]);
                         pool.complex = saved[3];
                     }
                     const source = view.query.slice();

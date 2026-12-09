@@ -56,7 +56,7 @@ fn resources() !void {
  var limit:u64=1;while(limit<work):(limit+=1){control.reset(limit);try rejects(query,error.QueryWorkLimit);}
  control.reset(0);control.poll=cancel;try rejects(query,error.QueryCanceled);
 }
-const Small=sql.Database(.{.tables=1,.columns=4,.rows_per_table=2,.expr_nodes=32,.subqueries=4,.work_rows=32});
+const Small=sql.Database(.{.tables=1,.columns=4,.rows_per_table=2,.expr_nodes=32,.subqueries=4,.work_rows=32,.windows=16,.window_keys=8,.window_key_pool=16,.block_windows=4,.block_window_keys=8});
 var small:Small=.{};var small_result:Small.Result=.{};
 fn capacities() !void {
  var source:[2048]u8=undefined;var at:usize=0;

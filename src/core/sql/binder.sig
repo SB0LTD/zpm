@@ -1196,8 +1196,9 @@ pub fn Binder(comptime config: types.Config) type {
             offset_arg:u16=none,default_arg:u16=none,offset_repeatable:bool=true,offset_total:bool=true,offset_prefix:bool=false,
             /// string_agg's delimiter as a window aggregate (B11 wave 4).
             second_arg:u16=none,
-            partition:[config.columns]u16=undefined,partition_count:usize=0,
-            order:[config.columns]SortKey=undefined,order_count:usize=0,
+            /// Keys live in the plan (Plan.windowPartition, windowOrder).
+            partition_start:u16=0,partition_count:usize=0,
+            order_start:u16=0,order_count:usize=0,
             frame:Ast.Frame=.default,
             start:Ast.FrameBound=.{.kind=.unbounded_preceding},end:Ast.FrameBound=.{},
             exclude:Ast.Exclusion=.no_others,
@@ -1233,6 +1234,8 @@ pub fn Binder(comptime config: types.Config) type {
         /// materialized rows are `width` cells: the `count` visible output
         /// columns, then resjunk sort keys.
         pub const Plan = struct {
+            pub fn windowPartition(self:*const Plan,win:*const Window) []const u16 {return self.window_partition[win.partition_start..][0..win.partition_count];}
+            pub fn windowOrder(self:*const Plan,win:*const Window) []const SortKey {return self.window_order[win.order_start..][0..win.order_count];}
             // Preserve validation before aggregate/window lowering detaches
             // arguments from CASE. Report only if this plan remains reachable.
             planned_checked:bool=false,
@@ -1249,9 +1252,12 @@ pub fn Binder(comptime config: types.Config) type {
             constant_at:u16=none,
             constant_known:[2 * types.projectionColumns(config)]bool=@splat(false),
 
-            windows:[config.columns]Window=undefined,window_count:usize=0,
+            windows:[config.block_windows]Window=undefined,window_count:usize=0,
+            /// The windows' keys, each window's contiguous.
+            window_partition:[config.block_window_keys]u16=undefined,window_partition_len:usize=0,
+            window_order:[config.block_window_keys]SortKey=undefined,window_order_len:usize=0,
             window_late:[2 * types.projectionColumns(config)]bool=.{false}**(2 * types.projectionColumns(config)),
-            window_origins:[config.columns]u16=.{none}**config.columns,
+            window_origins:[2 * types.projectionColumns(config)]u16=.{none}**(2 * types.projectionColumns(config)),
             set_op: ast.SetOp = .none,
             set_all: bool = false,
             left: u16 = none,
@@ -3455,7 +3461,7 @@ pub fn Binder(comptime config: types.Config) type {
                 const spec = &context.pool.windows[n.order];
                 if (spec.order_count > 24) return overList(context, "ORDER BY keys in one aggregate call", 24, error.ColumnCapacity);
                 layout.keys = spec.order_count;
-                for (spec.order[0..spec.order_count], 0..) |*key, index| {
+                for (context.pool.orderMut(spec), 0..) |*key, index| {
                     try typeExpr(context, inner, key.expr);
                     if (context.node(key.expr).ty == .unknown) try coerce(context, key.expr, .text);
                     try orderableType(context.node(key.expr).ty);
@@ -3539,10 +3545,10 @@ pub fn Binder(comptime config: types.Config) type {
                 if (spec.order_count != 1) return error.UndefinedFunction;
                 if (direct_count != @as(usize, if (kind == .mode) 0 else 1)) return error.UndefinedFunction;
             }
-            for (spec.order[0..spec.order_count]) |*key| try typeExpr(context, &inner, key.expr);
+            for (context.pool.orderMut(spec)) |*key| try typeExpr(context, &inner, key.expr);
             var result: ast.Type = .unknown;
             if (hypothetical) {
-                for (spec.order[0..spec.order_count], direct[0..direct_count]) |*key, *arg| {
+                for (context.pool.orderMut(spec), direct[0..direct_count]) |*key, *arg| {
                     var target: ast.Type = .unknown;
                     try unifyInto(&target, context.node(arg.*).ty);
                     try unifyInto(&target, context.node(key.expr).ty);
@@ -3553,7 +3559,7 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 result = if (kind == .hypothetical_rank or kind == .hypothetical_dense_rank) .int8 else .float8;
             } else {
-                const key = &spec.order[0];
+                const key = &context.pool.orderMut(spec)[0];
                 const key_ty = context.node(key.expr).ty;
                 switch (kind) {
                     .percentile_cont => {
@@ -3587,7 +3593,7 @@ pub fn Binder(comptime config: types.Config) type {
                 tail = arg;
             }
             var layout: ast.AggregateInput = .{ .values = direct_count, .keys = spec.order_count };
-            for (spec.order[0..spec.order_count], 0..) |*key, index| {
+            for (context.pool.orderMut(spec), 0..) |*key, index| {
                 const bit = @as(u64, 1) << @intCast(index);
                 if (key.descending) layout.descending |= bit;
                 if (key.nulls_first orelse (config.nulls_first_ascending != key.descending)) layout.nulls_first |= bit;
@@ -3952,12 +3958,20 @@ pub fn Binder(comptime config: types.Config) type {
             const name=spec.base orelse return;
             const parent=(try findWindow(context,head,stop,name)) orelse return error.UndefinedObject;
             if(!spec.direct and (parent.framed or spec.partition_count!=0 or (parent.order_count!=0 and spec.order_count!=0))) return error.WindowingError;
-            spec.partition_count=parent.partition_count;spec.partition_typed=parent.partition_typed;
-            for(parent.partition[0..parent.partition_count],0..) |id,index| {spec.partition[index]=try cloneTree(context,id);spec.partition_origin[index]=parent.partition_origin[index];}
-            if(spec.direct or spec.order_count==0) {
-                spec.order_count=parent.order_count;spec.order_typed=parent.order_typed;
-                for(parent.order[0..parent.order_count],0..) |key,index| {spec.order[index]=key;spec.order[index].expr=try cloneTree(context,key.expr);spec.order_origin[index]=parent.order_origin[index];}
+            // The copies collect here and enter the pool together (a cloned
+            // key may hold windows of its own).
+            var partition:[config.window_keys]u16=undefined;var partition_origin:[config.window_keys]u16=undefined;
+            for(context.pool.partitionOf(parent),context.pool.partitionOriginOf(parent),0..) |id,origin,index| {partition[index]=try cloneTree(context,id);partition_origin[index]=origin;}
+            spec.partition_typed=parent.partition_typed;
+            var order:[config.window_keys]Ast.OrderKey=undefined;var order_origin:[config.window_keys]u16=undefined;var order_count:usize=0;
+            const inherit_order=spec.direct or spec.order_count==0;
+            if(inherit_order) {
+                spec.order_typed=parent.order_typed;
+                for(context.pool.orderOf(parent),context.pool.orderOriginOf(parent)) |key,origin| {order[order_count]=key;order[order_count].expr=try cloneTree(context,key.expr);order_origin[order_count]=origin;order_count+=1;}
+            } else {
+                for(context.pool.orderOf(spec),context.pool.orderOriginOf(spec)) |key,origin| {order[order_count]=key;order_origin[order_count]=origin;order_count+=1;}
             }
+            if(!context.pool.commitWindowKeys(spec,partition[0..parent.partition_count],partition_origin[0..parent.partition_count],order[0..order_count],order_origin[0..order_count])) return over(context,.window_keys,error.StatementTooComplex);
             if(spec.direct) {
                 spec.frame=parent.frame;spec.framed=parent.framed;spec.start=parent.start;spec.end=parent.end;spec.exclude=parent.exclude;spec.bounds_typed=parent.bounds_typed;
                 spec.start.offset=try cloneTree(context,parent.start.offset);spec.end.offset=try cloneTree(context,parent.end.offset);
@@ -3973,20 +3987,20 @@ pub fn Binder(comptime config: types.Config) type {
         }
         fn typeWindowSpec(context:*const Context,scope:*const Scope,spec:*Ast.Window) Error!void {
             var inner=scope.*;inner.windows=false;inner.inside_window=true;
-            if(!spec.partition_typed) for(spec.partition[0..spec.partition_count]) |id| {try valueExpr(context,&inner,id);try sortableType(context.node(id).ty);try keyCollation(context,id,false);};
-            if(!spec.order_typed) for(spec.order[0..spec.order_count]) |key| {try valueExpr(context,&inner,key.expr);try orderableType(context.node(key.expr).ty);try keyCollation(context,key.expr,true);};
+            if(!spec.partition_typed) for(context.pool.partitionOf(spec)) |id| {try valueExpr(context,&inner,id);try sortableType(context.node(id).ty);try keyCollation(context,id,false);};
+            if(!spec.order_typed) for(context.pool.orderOf(spec)) |key| {try valueExpr(context,&inner,key.expr);try orderableType(context.node(key.expr).ty);try keyCollation(context,key.expr,true);};
             if(spec.frame==.groups and spec.order_count==0) return error.WindowingError;
             if(spec.frame==.range and (spec.start.offset!=none or spec.end.offset!=none)) {
                 if(spec.order_count!=1) return error.WindowingError;
-                if(!value.integral(context.node(spec.order[0].expr).ty)) return error.UnsupportedStatement;
+                if(!value.integral(context.node(context.pool.orderOf(spec)[0].expr).ty)) return error.UnsupportedStatement;
             }
             if(!spec.bounds_typed) {try typeFrameOffset(context,scope,&spec.start);try typeFrameOffset(context,scope,&spec.end);}
             if(spec.exclude==.no_others and spec.start.kind==.unbounded_preceding) {
                 if(spec.end.kind==.unbounded_following) spec.frame=.full
                 else if(spec.end.kind==.current_row and spec.frame!=.default) spec.frame=if(spec.frame==.rows or spec.frame==.rows_prefix) .rows_prefix else .default;
             }
-            if(!spec.partition_typed) for(spec.partition[0..spec.partition_count]) |id| if(generatedConstant(context,id)) {_=try generatedValue(context,id);};
-            if(!spec.order_typed) for(spec.order[0..spec.order_count]) |key| if(generatedConstant(context,key.expr)) {_=try generatedValue(context,key.expr);};
+            if(!spec.partition_typed) for(context.pool.partitionOf(spec)) |id| if(generatedConstant(context,id)) {_=try generatedValue(context,id);};
+            if(!spec.order_typed) for(context.pool.orderOf(spec)) |key| if(generatedConstant(context,key.expr)) {_=try generatedValue(context,key.expr);};
             spec.partition_typed=true;spec.order_typed=true;spec.bounds_typed=true;
         }
 
@@ -6910,8 +6924,8 @@ pub fn Binder(comptime config: types.Config) type {
             }
             if(n.window!=none) {
                 const spec=&context.pool.windows[n.window];
-                for(spec.partition[0..spec.partition_count]) |item| try validateDiscardedConstants(context,item);
-                for(spec.order[0..spec.order_count]) |key| try validateDiscardedConstants(context,key.expr);
+                for(context.pool.partitionOf(spec)) |item| try validateDiscardedConstants(context,item);
+                for(context.pool.orderOf(spec)) |key| try validateDiscardedConstants(context,key.expr);
                 try validateDiscardedConstants(context,spec.start.offset);try validateDiscardedConstants(context,spec.end.offset);
             }
             if (n.kind == .case_expr) {
@@ -12851,8 +12865,8 @@ pub fn Binder(comptime config: types.Config) type {
             }
             if(n.window!=none) {
                 const spec=&context.pool.windows[n.window];
-                for(spec.partition[0..spec.partition_count]) |item| try validateDiscardedGroup(context,p,item);
-                for(spec.order[0..spec.order_count]) |key| try validateDiscardedGroup(context,p,key.expr);
+                for(context.pool.partitionOf(spec)) |item| try validateDiscardedGroup(context,p,item);
+                for(context.pool.orderOf(spec)) |key| try validateDiscardedGroup(context,p,key.expr);
             }
             switch (n.kind) {
                 // Binding already validated aggregate arguments and nesting.
@@ -12915,8 +12929,8 @@ pub fn Binder(comptime config: types.Config) type {
             }
             if(n.window!=none) {
                 const spec=&context.pool.windows[n.window];
-                for(spec.partition[0..spec.partition_count]) |item| try groupify(context,p,item);
-                for(spec.order[0..spec.order_count]) |key| try groupify(context,p,key.expr);
+                for(context.pool.partitionOf(spec)) |item| try groupify(context,p,item);
+                for(context.pool.orderOf(spec)) |key| try groupify(context,p,key.expr);
             }
             for (p.keys[0..p.key_count], 0..) |key, index| {
                 if (sameExpr(context, id, key)) return groupColumn(n, index, context.node(key).typmod);
@@ -14831,8 +14845,8 @@ pub fn Binder(comptime config: types.Config) type {
                 window_def=q.window_defs;
                 while(window_def!=none) : (window_def=context.pool.windows[window_def].next) {
                     const spec=&context.pool.windows[window_def];
-                    for(spec.partition[0..spec.partition_count]) |item| try groupify(context,p,item);
-                    for(spec.order[0..spec.order_count]) |key| try groupify(context,p,key.expr);
+                    for(context.pool.partitionOf(spec)) |item| try groupify(context,p,item);
+                    for(context.pool.orderOf(spec)) |key| try groupify(context,p,key.expr);
                 }
                 p.window_aggregate_count=p.agg_count;
                 for (p.targets[0..p.count]) |target| try groupify(context, p, target);
@@ -15203,14 +15217,22 @@ pub fn Binder(comptime config: types.Config) type {
                         else {win.deferred_filter=try cloneTree(context,n.c);try lowerWindowTree(context,p,input,win.deferred_filter);}
                     }
                 }
-                for(spec.partition[0..spec.partition_count],0..) |item,key_index| {
+                var partition:[config.window_keys]u16=undefined;var order:[config.window_keys]SortKey=undefined;
+                for(context.pool.partitionOf(spec),context.pool.partitionOriginOf(spec),0..) |item,origin,key_index| {
                     win.mutable_keys=win.mutable_keys or !repeatableWindowInput(context,item);
-                    win.partition[win.partition_count]=try windowKeyInput(context,input,item,spec.partition_origin[key_index]);win.partition_count+=1;
+                    partition[key_index]=try windowKeyInput(context,input,item,origin);
                 }
-                for(spec.order[0..spec.order_count],0..) |key,key_index| {
+                for(context.pool.orderOf(spec),context.pool.orderOriginOf(spec),0..) |key,origin,key_index| {
                     win.mutable_keys=win.mutable_keys or !repeatableWindowInput(context,key.expr);
-                    win.order[win.order_count]=.{.column=try windowKeyInput(context,input,key.expr,spec.order_origin[key_index]),.descending=key.descending,.nulls_first=nullsFirst(&key)};win.order_count+=1;
+                    order[key_index]=.{.column=try windowKeyInput(context,input,key.expr,origin),.descending=key.descending,.nulls_first=nullsFirst(&key)};
                 }
+                const partition_count=spec.partition_count;const order_count=spec.order_count;
+                if(p.window_count==p.windows.len) return over(context,.windows,error.StatementTooComplex);
+                if(partition_count>p.window_partition.len-p.window_partition_len or order_count>p.window_order.len-p.window_order_len) return over(context,.window_keys,error.StatementTooComplex);
+                win.partition_start=@intCast(p.window_partition_len);win.partition_count=partition_count;
+                @memcpy(p.window_partition[p.window_partition_len..][0..partition_count],partition[0..partition_count]);p.window_partition_len+=partition_count;
+                win.order_start=@intCast(p.window_order_len);win.order_count=order_count;
+                @memcpy(p.window_order[p.window_order_len..][0..order_count],order[0..order_count]);p.window_order_len+=order_count;
                 const next=n.next;const ty=n.ty;
                 n.*=.{.kind=.column,.relation=0,.ty=ty,.next=next};
                 p.windows[p.window_count]=win;p.window_count+=1;return;
@@ -15235,8 +15257,8 @@ pub fn Binder(comptime config: types.Config) type {
                 const target=context.node(p.targets[key.column]);
                 if(target.kind!=.column or target.level!=0 or target.relation!=0) return false;
                 const expected:SortKey=if(index<win.partition_count)
-                    .{.column=win.partition[index],.descending=false,.nulls_first=false}
-                    else win.order[index-win.partition_count];
+                    .{.column=p.windowPartition(win)[index],.descending=false,.nulls_first=false}
+                    else p.windowOrder(win)[index-win.partition_count];
                 if(target.column!=expected.column or key.descending!=expected.descending or key.nulls_first!=expected.nulls_first) return false;
             }
             if(p.order_count!=0) for(p.targets[0..p.width],0..) |id,index| {
@@ -15588,8 +15610,8 @@ pub fn Binder(comptime config: types.Config) type {
         // unused named specification produces no WindowAgg. Its value/filter
         // arguments, in contrast, stay attached to the owning expression.
         fn validatePlannedWindowSpec(context:*const Context,seen:*PlannedValidation,spec:*const Ast.Window) Error!void {
-            for(spec.partition[0..spec.partition_count]) |id| try validatePlannedTree(context,seen,id);
-            for(spec.order[0..spec.order_count]) |key| try validatePlannedTree(context,seen,key.expr);
+            for(context.pool.partitionOf(spec)) |id| try validatePlannedTree(context,seen,id);
+            for(context.pool.orderOf(spec)) |key| try validatePlannedTree(context,seen,key.expr);
             try validatePlannedTree(context,seen,spec.start.offset);try validatePlannedTree(context,seen,spec.end.offset);
         }
 

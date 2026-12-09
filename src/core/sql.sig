@@ -294,7 +294,10 @@ pub fn Database(comptime config: Config) type {
     if (config.table_constraints > 255 or config.table_indexes > 255) @compileError("table_constraints and table_indexes must be at most 255: change records count them in a byte");
     if (config.routine_args > 64) @compileError("routine_args must be at most 64: cursor arguments are a 64-bit set");
     if (config.ctes > 256 or config.relations > 253 or config.routine_records > 255) @compileError("ctes, relations and routine_records exceed their byte-sized ids");
-    if (config.subqueries >= 0xffff or config.routine_variables >= 0xffff or config.columns * config.subqueries >= 0xffff) @compileError("subqueries, routine_variables and window definitions must fit 16-bit ids");
+    if (config.subqueries >= 0xffff or config.routine_variables >= 0xffff or config.windows >= 0xffff or
+        config.window_key_pool >= 0xffff or config.block_window_keys >= 0xffff) @compileError("subqueries, routine_variables, window definitions and window keys must fit 16-bit ids");
+    if (config.windows == 0 or config.block_windows == 0 or config.window_keys == 0 or
+        config.window_key_pool < config.window_keys or config.block_window_keys < config.window_keys) @compileError("window limits: windows, block_windows and window_keys must be positive and each key pool must hold one window's keys");
 
     const V = types.Values(config);
     const S = storage.Storage(config);
@@ -17571,7 +17574,7 @@ pub fn Database(comptime config: Config) type {
             defer {
                 pool.len = node_len;
                 pool.query_len = query_len;
-                pool.window_len = window_len;
+                pool.truncateWindows(window_len);
                 pool.complex = complex;
             }
             const source = column.expression.slice();
@@ -19115,7 +19118,7 @@ pub fn Database(comptime config: Config) type {
             defer {
                 pool.len = node_len;
                 pool.query_len = query_len;
-                pool.window_len = window_len;
+                pool.truncateWindows(window_len);
                 pool.complex = complex;
             }
             _ = P.parseExpression(source, pool) catch return out[0..0];
@@ -19423,7 +19426,7 @@ pub fn Database(comptime config: Config) type {
         fn resetPool(pool: *A.Pool, mark: DeparseMark) void {
             pool.len = @intCast(mark.len);
             pool.query_len = @intCast(mark.query_len);
-            pool.window_len = @intCast(mark.window_len);
+            pool.truncateWindows(@intCast(mark.window_len));
             pool.complex = mark.complex;
         }
 
@@ -19621,7 +19624,7 @@ pub fn Database(comptime config: Config) type {
             defer {
                 pool.len = node_len;
                 pool.query_len = query_len;
-                pool.window_len = window_len;
+                pool.truncateWindows(window_len);
                 pool.complex = complex;
             }
             const root = try P.parseQueryAt(source, 0, source.len, pool);
@@ -26550,7 +26553,7 @@ pub fn Database(comptime config: Config) type {
         fn poolRestore(pool: *A.Pool, mark: PoolMark) void {
             pool.len = mark.len;
             pool.query_len = mark.query_len;
-            pool.window_len = mark.window_len;
+            pool.truncateWindows(mark.window_len);
             pool.complex = mark.complex;
             pool.discarded_row_constants = mark.discarded;
             pool.planned_nulls = mark.planned;
@@ -30874,7 +30877,8 @@ pub fn Database(comptime config: Config) type {
                 .table_constraints => report.message("a table has more than {d} constraints (the table_constraints limit, a build option)", .{config.table_constraints}),
                 .statement_parameters => report.message("PREPARE declares more than {d} parameters (the statement_parameters limit, a build option)", .{config.statement_parameters}),
                 .predicates => report.message("a WHERE clause has more than {d} leaf predicates (the predicates limit, a build option)", .{config.predicates}),
-                .windows => report.message("the statement has more than {d} window definitions (the columns limit times the subqueries limit, build options)", .{config.columns * config.subqueries}),
+                .windows => report.message("the statement has more than {d} window definitions, or a query block more than {d} window functions (the windows and block_windows limits, build options)", .{ config.windows, config.block_windows }),
+                .window_keys => report.message("a window has more than {d} PARTITION BY or ORDER BY keys, or the windows of the statement more than {d} keys together, or those of one query block more than {d} (the window_keys, window_key_pool and block_window_keys limits, build options)", .{ config.window_keys, config.window_key_pool, config.block_window_keys }),
                 .group_keys => report.message("GROUPING SETS, ROLLUP or CUBE over more than 64 keys (a limit of the engine with no option of its own)", .{}),
                 .grouping_sets => report.message("GROUP BY expands to more than 4096 grouping sets (a limit of the engine with no option of its own)", .{}),
                 .fixed => report.message("the statement has more than {d} {s} (a limit of the engine with no option of its own)", .{ pool.limit_max, pool.limit_what }),
