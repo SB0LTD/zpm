@@ -3225,7 +3225,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         if (findRow(scratch, index, rowid) != null) return error.ChangeRecordConflict;
                         var key_offset: u32 = 0;
                         try decodeRow(&reader, vt, &row, &key_offset, &scratch.value_units, op_tag.wide);
-                        if (vt.live_rows >= db.tables[index].rows.len) return error.ChangeRecordConflict;
+                        if (vt.live_rows >= S.rowLimit(&db.tables[index])) return error.ChangeRecordConflict;
                         if (vt.primary) |column| {
                             if (try keyTaken(db, scratch, record, index, &row.cells[column], 0)) return error.ChangeRecordConflict;
                             try putKey(scratch, index, V.hash(&row.cells[column]), rowid);
@@ -3648,6 +3648,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         const columns = definition.columns[0..definition.count];
                         for (db.tables[0..], 0..) |*table, index| if (!table.live and S.createBankFits(table, columns, definition.extras.index_count)) {
                             if (!S.indexFits(table, definition.extras.index_count, 0)) return error.ChangeRecordConflict;
+                            S.planCreate(table, &definition.extras);
                             try S.prepareTypedRows(table, columns, definition.extras.query.len);
                             S.reset(table, definition.oid, definition.name, columns);
                             table.namespace = definition.namespace;

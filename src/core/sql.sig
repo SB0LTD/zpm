@@ -2265,6 +2265,10 @@ pub fn Database(comptime config: Config) type {
                 if (comptime config.external_storage) {
                     if (db.contiguous_backing) |backing| {
                         if (!overlaps(bounds, backing)) return;
+                        // Banked tables move inside their whole region.
+                        if (comptime S.dynamic_banks) for (parts) |part| {
+                            if (overlaps(part, backing)) return error.InvalidParameterValue;
+                        };
                         // Worker scratch and results can straddle the backing
                         // in address space without either touching it.
                         for (parts) |part| {
@@ -3296,6 +3300,9 @@ pub fn Database(comptime config: Config) type {
         /// Definition blocks of the table slots (Config.external_schema),
         /// over the words bindSchemaMemory binds.
         schema_arena: if (S.dynamic_schema) S.SchemaArena else void = if (S.dynamic_schema) .{} else {},
+        /// Table storage (Config.external_banks): the arena bindBankMemory
+        /// binds, its policy and the blocks tables moved out of.
+        bank_pool: if (S.dynamic_banks) S.BankPool else void = if (S.dynamic_banks) .{} else {},
         /// Roles, grants, policies, comments, wrappers, servers and
         /// publications (catalog_objects.sig, B11 wave 3).
         catalog_objects: O = .{},
@@ -3814,6 +3821,7 @@ pub fn Database(comptime config: Config) type {
             if (comptime config.external_storage) {
                 const refs = try StorageSpan.of(self.workspace.query.refs);
                 if (refs.start < refs.end and region.start < refs.end and refs.start < region.end) return error.InvalidParameterValue;
+                if (comptime S.dynamic_banks) if (self.contiguous_backing) |bank| if (region.overlaps(bank)) return error.InvalidParameterValue;
                 for (self.tables[0..]) |*table| inline for (storage_fields) |field| {
                     const part = try StorageSpan.of(@field(table, field));
                     if (part.start < part.end and region.start < part.end and part.start < region.end) return error.InvalidParameterValue;
@@ -3868,6 +3876,7 @@ pub fn Database(comptime config: Config) type {
             }
             if (comptime config.external_storage) {
                 if (region.overlaps(try StorageSpan.of(self.workspace.query.refs))) return error.InvalidParameterValue;
+                if (comptime S.dynamic_banks) if (self.contiguous_backing) |bank| if (region.overlaps(bank)) return error.InvalidParameterValue;
                 for (self.tables[0..]) |*table| inline for (storage_fields) |field| {
                     if (region.overlaps(try StorageSpan.of(@field(table, field)))) return error.InvalidParameterValue;
                 };
@@ -3930,6 +3939,7 @@ pub fn Database(comptime config: Config) type {
             }
             if (comptime config.external_storage) {
                 if (region.overlaps(try StorageSpan.of(self.workspace.query.refs))) return error.InvalidParameterValue;
+                if (comptime S.dynamic_banks) if (self.contiguous_backing) |bank| if (region.overlaps(bank)) return error.InvalidParameterValue;
                 for (self.tables[0..]) |*table| inline for (storage_fields) |field| {
                     if (region.overlaps(try StorageSpan.of(@field(table, field)))) return error.InvalidParameterValue;
                 };
@@ -4035,6 +4045,7 @@ pub fn Database(comptime config: Config) type {
             if (region.overlaps(own)) return error.InvalidParameterValue;
             if (self.workspace.query.refs.len != 0 and region.overlaps(try StorageSpan.of(self.workspace.query.refs))) return error.InvalidParameterValue;
             if (comptime config.external_workspace) if (self.workspace.query.cells.len != 0 and region.overlaps(try StorageSpan.of(self.workspace.query.cells))) return error.InvalidParameterValue;
+            if (comptime S.dynamic_banks) if (self.contiguous_backing) |bank| if (region.overlaps(bank)) return error.InvalidParameterValue;
             for (self.tables[0..]) |*table| inline for (storage_fields) |field| {
                 if (region.overlaps(try StorageSpan.of(@field(table, field)))) return error.InvalidParameterValue;
             };
@@ -4078,6 +4089,107 @@ pub fn Database(comptime config: Config) type {
             return S.definitionHeld(&self.tables[slot]);
         }
 
+        /// Storage of the tables created later (Config.external_banks):
+        /// the row slots and versions a table starts with, the most one
+        /// table grows to, and the slot kind (as TableBudget).
+        pub const BankPolicy = S.BankPolicy;
+
+        /// Bytes bindBankMemory needs for `refs` query references and an
+        /// arena of `arena_words` words of table storage (any region start:
+        /// the binding aligns inside the slack).
+        pub fn bankBytes(refs: usize, arena_words: usize) Error!usize {
+            if (comptime !S.dynamic_banks) @compileError("bankBytes requires external_banks");
+            if (refs == 0 or refs > 0x7fffffff) return error.InvalidParameterValue;
+            const words = std.math.mul(usize, arena_words, 8) catch return error.InvalidParameterValue;
+            return std.math.add(usize, refs * @sizeOf(u32) + 16, words) catch error.InvalidParameterValue;
+        }
+
+        /// Arena words one table of `rows` row slots, `versions` versions
+        /// (0: the policy's proportion) and `indexes` indexes takes; a plan
+        /// sums these over the tables it expects (Config.external_banks).
+        pub fn tableBankWords(policy: BankPolicy, rows: usize, versions: usize, indexes: usize) Error!usize {
+            if (comptime !S.dynamic_banks) @compileError("tableBankWords requires external_banks");
+            if (!policy.valid()) return error.InvalidParameterValue;
+            return S.tableBankWords(&policy, rows, if (versions != 0) versions else policy.versionsFor(rows), indexes);
+        }
+
+        /// Binds table storage to a fresh database (Config.external_banks):
+        /// the query references take the front of `bytes`, the rest is the
+        /// arena every table takes its storage from at CREATE and grows in.
+        /// No slot holds storage until a table is created. `bytes` must
+        /// outlive the database, stay where it is, and not overlap the
+        /// database or its other bound memory. Replaces bindMemoryFor.
+        pub fn bindBankMemory(self: *Self, bytes: []u8, policy: BankPolicy, refs: usize) Error!void {
+            if (comptime !S.dynamic_banks) @compileError("bindBankMemory requires external_banks");
+            if (!policy.valid() or refs == 0 or refs > 0x7fffffff) return error.InvalidParameterValue;
+            if (self.csn != 0 or self.large_pages != null) return error.InvalidParameterValue;
+            for (self.tables[0..]) |*table| if (table.live or S.bankHeld(table) != 0) return error.InvalidParameterValue;
+            for (&self.txs) |*tx| if (tx.active) return error.InvalidParameterValue;
+            const base = @intFromPtr(bytes.ptr);
+            const start = std.mem.alignForward(usize, base, @alignOf(u32)) - base;
+            const ref_bytes = refs * @sizeOf(u32);
+            if (start > bytes.len or bytes.len - start < ref_bytes) return error.WorkspaceCapacity;
+            const words_at = std.mem.alignForward(usize, base + start + ref_bytes, 8) - base;
+            if (words_at > bytes.len) return error.WorkspaceCapacity;
+            const region = try StorageSpan.of(bytes[start..]);
+            const own: StorageSpan = .{ .start = @intFromPtr(self), .end = @intFromPtr(self) + @sizeOf(Self) };
+            if (region.overlaps(own)) return error.InvalidParameterValue;
+            if (comptime config.external_workspace) if (self.workspace.query.cells.len != 0 and region.overlaps(try StorageSpan.of(self.workspace.query.cells))) return error.InvalidParameterValue;
+            if (comptime S.dynamic_schema) if (self.schema_arena.words.len != 0 and region.overlaps(try StorageSpan.of(self.schema_arena.words))) return error.InvalidParameterValue;
+            const words: []u64 = @as([*]u64, @ptrCast(@alignCast(bytes.ptr + words_at)))[0 .. (bytes.len - words_at) / 8];
+            self.workspace.query.refs = try storageView(u32, bytes, start, refs);
+            self.workspace.query.ref_high = refs;
+            self.bank_pool = .{ .arena = S.SchemaArena.init(words), .policy = policy };
+            for (self.tables[0..]) |*table| S.bindBankPool(table, &self.bank_pool);
+            self.contiguous_backing = region;
+        }
+
+        /// Table storage in use (Config.external_banks): the bound bytes,
+        /// the arena's words in use and at most, its free shape, blocks
+        /// waiting for the running statement to end, and table moves.
+        pub const BankUsage = struct {
+            region_bytes: usize,
+            arena_words: usize,
+            used_words: usize,
+            peak_words: usize,
+            blocks: usize,
+            free_pieces: usize,
+            largest_free_words: usize,
+            retired_blocks: usize,
+            grown: u64,
+            refused: u64,
+        };
+
+        pub fn bankUsage(self: *const Self) BankUsage {
+            if (comptime !S.dynamic_banks) @compileError("bankUsage requires external_banks");
+            const pool = &self.bank_pool;
+            const shape = pool.arena.shape();
+            const region = self.contiguous_backing orelse StorageSpan{ .start = 0, .end = 0 };
+            return .{
+                .region_bytes = region.end - region.start,
+                .arena_words = pool.arena.capacity(),
+                .used_words = pool.arena.used,
+                .peak_words = pool.arena.peak,
+                .blocks = pool.arena.blocks,
+                .free_pieces = shape.pieces,
+                .largest_free_words = shape.largest,
+                .retired_blocks = pool.retired_count,
+                .grown = pool.grown,
+                .refused = pool.refused,
+            };
+        }
+
+        /// Bank words a table slot holds (Config.external_banks).
+        pub fn tableBankHeld(self: *const Self, slot: usize) usize {
+            return S.bankHeld(&self.tables[slot]);
+        }
+
+        /// Returns the blocks tables moved out of during a statement once
+        /// no statement code can read them (a top-level boundary).
+        fn releaseMovedBanks(self: *Self) void {
+            if (comptime S.dynamic_banks) if (self.nested_depth == 0) self.bank_pool.releaseRetired();
+        }
+
         /// Carve only the declared typed buffers from one caller-owned region.
         /// No allocator interface, hidden growth, or platform imports.
         pub fn bindMemory(self: *Self, bytes: []u8, rows: usize, versions: usize, refs: usize) Error!void {
@@ -4086,6 +4198,7 @@ pub fn Database(comptime config: Config) type {
 
         pub fn bindMemoryFor(self: *Self, bytes: []u8, budgets: [config.tables]TableBudget, refs: usize) Error!void {
             if (comptime !config.external_storage) @compileError("bindMemory requires external_storage");
+            if (comptime S.dynamic_banks) @compileError("external_banks binds table storage with bindBankMemory");
             const layout = try backingLayoutFor(budgets, refs);
             if (bytes.len < layout.bytes) return error.WorkspaceCapacity;
             const span = try StorageSpan.of(bytes[0..layout.bytes]);
@@ -4144,6 +4257,7 @@ pub fn Database(comptime config: Config) type {
         /// Validation completes before any binding is changed.
         pub fn bindStorage(self: *Self, backings: [config.tables]StorageBacking, refs: []u32) Error!void {
             if (comptime !config.external_storage) @compileError("bindStorage requires external_storage");
+            if (comptime S.dynamic_banks) @compileError("external_banks binds table storage with bindBankMemory");
             if (self.csn != 0 or self.large_pages != null or refs.len == 0 or refs.len > 0x7fffffff) return error.InvalidParameterValue;
             for (self.tables[0..]) |*table| if (table.live) return error.InvalidParameterValue;
             for (&self.txs) |*tx| if (tx.active) return error.InvalidParameterValue;
@@ -4184,6 +4298,7 @@ pub fn Database(comptime config: Config) type {
             const workspace = if (comptime config.external_workspace) try StorageSpan.of(self.workspace.query.cells) else StorageSpan{ .start = 0, .end = 0 };
             for (spans, 0..) |span, i| {
                 if (span.overlaps(instance) or span.overlaps(refs) or span.overlaps(workspace)) return error.InvalidParameterValue;
+                if (comptime S.dynamic_banks) if (self.contiguous_backing) |region| if (span.overlaps(region)) return error.InvalidParameterValue;
                 for (spans[i + 1 ..]) |other| if (span.overlaps(other)) return error.InvalidParameterValue;
                 for (self.tables[0..]) |*table| {
                     const bank = S.backingOf(table);
@@ -4271,7 +4386,10 @@ pub fn Database(comptime config: Config) type {
             var spans: CopySpans = undefined;
             spans[0] = .{ .start = @intFromPtr(self), .end = @intFromPtr(self) + @sizeOf(Self) };
             // The instance span already covers inline references and banks.
-            spans[1] = if (comptime config.external_storage) try StorageSpan.of(self.workspace.query.refs) else .{ .start = 0, .end = 0 };
+            // A bank region (external_banks) covers the references and
+            // every block its tables can take.
+            spans[1] = if (comptime S.dynamic_banks) (self.contiguous_backing orelse try StorageSpan.of(self.workspace.query.refs))
+                else if (comptime config.external_storage) try StorageSpan.of(self.workspace.query.refs) else .{ .start = 0, .end = 0 };
             spans[spans.len - 1] = if (comptime config.external_workspace) try StorageSpan.of(self.workspace.query.cells) else .{ .start = 0, .end = 0 };
             if (comptime config.external_storage) {
                 for (self.tables[0..], 0..) |*table, bank| {
@@ -4333,7 +4451,9 @@ pub fn Database(comptime config: Config) type {
                     if (part.overlaps(other)) return error.InvalidParameterValue;
                 };
             }
-            if (comptime S.integral_enabled) {
+            if (comptime S.dynamic_banks) {
+                try self.copyBanks(source);
+            } else if (comptime S.integral_enabled) {
                 try self.rebindCopyBanks(source);
                 for (self.tables[0..], source.tables[0..]) |*dst, *src| {
                     if (src.live) try S.prepareTypedRows(dst, src.columns[0..src.column_count], src.query.len) else S.releaseTypedRows(dst);
@@ -4342,7 +4462,7 @@ pub fn Database(comptime config: Config) type {
                 if (src.live and !copyBankFits(dst, src)) return error.WorkspaceCapacity;
             }
             if (!self.catalog.copyFits(&source.catalog)) return error.WorkspaceCapacity;
-            if (comptime S.dynamic_schema and !S.integral_enabled) try self.copyDefinitions(source);
+            if (comptime S.dynamic_schema and !S.integral_enabled and !S.dynamic_banks) try self.copyDefinitions(source);
             if (self.large_pages) |*pages| {
                 if (source.large_pages) |*origin| {
                     pages.copyCommitted(origin, source.csn);
@@ -4350,6 +4470,30 @@ pub fn Database(comptime config: Config) type {
             }
             self.copyState(source);
             try self.copyValues(source);
+        }
+
+        /// The copy's table storage (external_banks): every slot returns
+        /// what it held, then each table of the source takes the size it
+        /// has there. A copy that does not fit holds no table.
+        fn copyBanks(self: *Self, source: *const Self) Error!void {
+            const targets = try self.boundCopySpans();
+            const sources = try source.boundCopySpans();
+            for (targets) |destination| for (sources) |origin| {
+                if (destination.overlaps(origin)) return error.InvalidParameterValue;
+            };
+            self.bank_pool.releaseRetired();
+            for (self.tables[0..]) |*table| {
+                table.live = false;
+                S.releaseTypedRows(table);
+            }
+            for (self.tables[0..], source.tables[0..]) |*dst, *src| {
+                if (!src.live) continue;
+                S.planBank(dst, .{ .rows = src.rows.len, .versions = src.versions.len, .runs = src.index_count });
+                S.prepareTypedRows(dst, src.columns[0..src.column_count], src.query.len) catch |err| {
+                    for (self.tables[0..]) |*table| S.releaseTypedRows(table);
+                    return err;
+                };
+            }
         }
 
         /// The copy's definition blocks (external_schema): the old ones are
@@ -5279,9 +5423,11 @@ pub fn Database(comptime config: Config) type {
                 defer if (top) {
                     self.session.value_bytes = null;
                 };
+                defer self.releaseMovedBanks();
                 self.statementBody(slot, source, result, options) catch |err| return self.limited(err, result.boundRows());
                 return VS.ownResult(result);
             }
+            defer self.releaseMovedBanks();
             return self.statementBody(slot, source, result, options) catch |err| self.limited(err, result.boundRows());
         }
 
@@ -6960,7 +7106,26 @@ pub fn Database(comptime config: Config) type {
         noinline fn reclaimForVersions(self: *const Self, table: *S.Table, count: usize) Error!void {
             var points: SnapshotPoints = undefined;
             self.snapshotPoints(&points);
-            try S.ensureVersionsAt(table, count, points.horizon());
+            S.ensureVersionsAt(table, count, points.horizon()) catch |err| {
+                // A banked table moves to a larger block (external_banks).
+                if (comptime S.dynamic_banks) if (err == error.VersionCapacity and self.bankMovable(table)) {
+                    try S.growBank(table, 0, table.versions.len + count, true);
+                    if (S.versionsFit(table, count)) return;
+                };
+                return err;
+            };
+        }
+
+        /// Whether a banked table may move now: no statement suspended
+        /// under a nested one, result scan or cursor stream reads it (they
+        /// keep their place across calls).
+        fn bankMovable(self: *const Self, table: *const S.Table) bool {
+            const table_index = (@intFromPtr(table) - @intFromPtr(&self.tables[0])) / @sizeOf(S.Table);
+            if (self.nested_depth != 0 and self.suspendedTable(table_index)) return false;
+            for (&self.txs) |*reader| {
+                if (reader.active) if (reader.result_scan) |scan| if (scan.table == table_index) return false;
+            }
+            return !self.cursorStreamOn(table_index, null);
         }
 
         /// One new row slot fits in a user table (RB-13 reclamation).
@@ -6972,7 +7137,11 @@ pub fn Database(comptime config: Config) type {
         noinline fn reclaimForRowSlot(self: *const Self, table: *S.Table) Error!void {
             var points: SnapshotPoints = undefined;
             self.snapshotPoints(&points);
-            try S.ensureRowSlotAt(table, points.horizon());
+            S.ensureRowSlotAt(table, points.horizon()) catch |err| {
+                if (comptime S.dynamic_banks) if (err == error.RowCapacity and self.bankMovable(table))
+                    return S.growBank(table, table.rows.len + 1, 0, true);
+                return err;
+            };
         }
 
         fn reclaimTables(self: *Self, at: u64) void {
@@ -20638,6 +20807,7 @@ pub fn Database(comptime config: Config) type {
             if (self.oid_counter >= row_types.table_type_base - change_log.first_oid) return self.oidsSpent();
             const table = &self.tables[index];
             if (!S.indexFits(table, create.extras.index_count, 0)) return error.IndexCapacity;
+            S.planCreate(table, &create.extras);
             try S.prepareTypedRows(table, columns, create.extras.query.len);
             S.reset(table, change_log.first_oid + self.oid_counter, create.name, columns);
             table.namespace = create.namespace;
@@ -21050,6 +21220,11 @@ pub fn Database(comptime config: Config) type {
                     const candidate = &self.tables[index];
                     if (candidate.live) continue;
                     if (fallback == null) fallback = index;
+                    // Banked slots are alike: the copy takes the source's size.
+                    if (comptime S.dynamic_banks) {
+                        destination = index;
+                        break;
+                    }
                     // The smallest free bank the copy fits (PERF-13): an
                     // earlier, smaller bank no longer refuses the rewrite.
                     if (candidate.rows.len < source.row_high or candidate.versions.len < source.version_high or
@@ -21072,7 +21247,7 @@ pub fn Database(comptime config: Config) type {
                 if (seq.owner_column >= alter.count or alter.sources[seq.owner_column] != seq.owner_column) return error.UnsupportedStatement;
             }
             const copy = &self.tables[index];
-            if (copy.rows.len < source.row_high or copy.versions.len < source.version_high) return error.TableCapacity;
+            if (!S.dynamic_banks and (copy.rows.len < source.row_high or copy.versions.len < source.version_high)) return error.TableCapacity;
             var fills: [config.columns]Cell = @splat(.null_value);
             for (alter.columns[0..alter.count], 0..) |*column, position| {
                 if (alter.sources[position] != S.added_column) continue;
@@ -21097,6 +21272,7 @@ pub fn Database(comptime config: Config) type {
                 const created = &alter.extras.indexes[alter.extras.index_count - 1];
                 if (!S.keysFit(source, created)) return if (S.oversizedKey(source, created)) |bytes| self.indexRowSize(created, bytes) else error.IndexCapacity;
             }
+            S.planBank(copy, .{ .rows = source.rows.len, .versions = source.versions.len, .runs = alter.extras.index_count });
             try S.prepareTypedRows(copy, alter.columns[0..alter.count], alter.extras.query.len);
             S.reset(copy, source.oid, alter.name, alter.columns[0..alter.count]);
             copy.namespace = alter.namespace orelse source.namespace;
@@ -23268,6 +23444,7 @@ pub fn Database(comptime config: Config) type {
         /// caller); calling again with the same row re-checks it (inserted,
         /// or 23505 once the other inserter committed).
         pub fn copyInsert(self: *Self, slot: u16, row: *const Row) Error!void {
+            defer self.releaseMovedBanks();
             self.copyInsertRow(slot, row) catch |err| {
                 // A row holding spilled values cannot wait for a key: the
                 // statement value region is reused while it is parked.

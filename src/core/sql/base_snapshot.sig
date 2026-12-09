@@ -242,10 +242,12 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
                 // Earlier committed banks are installed first. An earlier
                 // vacant compatible bank would change first-fit placement
                 // on restore and could change where WAL suffix DDL lands.
-                for (db.tables[0..bank]) |*earlier| {
+                // Banked slots (external_banks) are alike: the image numbers
+                // its tables in order and restore packs them.
+                if (comptime !S.dynamic_banks) for (db.tables[0..bank]) |*earlier| {
                     if (!durableTable(db, earlier) and S.createBankFits(earlier, table.columns[0..table.column_count], 0))
                         return error.SnapshotUnsupportedState;
-                }
+                };
                 if (count == 0) first_bank = bank;
                 count += 1;
             }
@@ -341,7 +343,7 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
             if (!with_pages and selected.count == 1 and sequence_count == 0 and schema_count == 0 and !with_defaults) {
                 @memcpy(header[0..8], single_magic);
                 const table = &db.tables[selected.first_bank];
-                writeTableHeader(header[16..24], selected.first_bank, table);
+                writeTableHeader(header[16..24], if (comptime S.dynamic_banks) 0 else selected.first_bank, table);
                 try sink.appendAll(&header);
                 try writeTable(table, sink, scratch);
             } else {
@@ -372,10 +374,12 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
                         try appendPart(sink, .create_schema, scratch[0..try definition.finish()]);
                     }
                 }
+                var ordinal: usize = 0;
                 for (db.tables[0..], 0..) |*table, bank| {
                     if (!durableTable(db, table)) continue;
                     var table_header: [table_header_size]u8 = undefined;
-                    writeTableHeader(&table_header, bank, table);
+                    writeTableHeader(&table_header, if (comptime S.dynamic_banks) ordinal else bank, table);
+                    ordinal += 1;
                     try sink.appendAll(&table_header);
                     try writeTable(table, sink, scratch);
                 }
@@ -441,7 +445,9 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
             const bank = std.mem.readInt(u32, header[0..4], .little);
             const rows = std.mem.readInt(u32, header[4..8], .little);
             if (bank >= db.tables.len or (previous_bank != null and bank <= previous_bank.?) or
-                rows > db.tables[bank].rows.len or rows > db.tables[bank].versions.len) return error.InvalidSnapshotImage;
+                rows > S.rowLimit(&db.tables[bank]) or (!S.dynamic_banks and rows > db.tables[bank].versions.len)) return error.InvalidSnapshotImage;
+            // A banked slot (external_banks) takes room for the image's rows at once.
+            if (comptime S.dynamic_banks) S.planBank(&db.tables[bank], .{ .rows = @max(rows, db.bank_pool.policy.rows) });
             const definition = try readPart(file, offset, length, scratch, .create_table);
             try C.applyBaseImageRecord(db, definition, replay, .{ .csn = csn, .op = .create_table, .bank = bank, .with_defaults = with_defaults, .with_schemas = with_schemas });
             var remaining = rows;
