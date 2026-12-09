@@ -1061,16 +1061,40 @@ pub fn Ast(comptime config: types.Config) type {
                     self.limit_error = error.ColumnCapacity;
                     return error.ColumnCapacity;
                 }
-                var run: Run = .{ .start = if (q.targets.len == 0) 0 else self.targetStart(q.targets), .len = @intCast(q.targets.len) };
-                if (!pushRun(Target, &self.targets, &self.target_len, &run, item)) return self.over(.statement_targets);
-                q.targets = self.targets[run.start..][0..run.len];
-                q.count = run.len;
+                const len = q.targets.len;
+                var start: usize = if (len == 0) self.target_len else self.targetStart(q.targets);
+                if (len >= q.target_room) {
+                    if (len == 0 or start + q.target_room == self.target_len) {
+                        // The last run of the list: it grows in place.
+                        if (self.target_len == self.targets.len) return self.over(.statement_targets);
+                        self.target_len += 1;
+                        q.target_room = @intCast(len + 1);
+                    } else {
+                        // Another block's list follows (a subquery in a
+                        // select list): the run moves to the end with
+                        // room to grow, so a list of n subqueries moves
+                        // about log n times, not n.
+                        const free = self.targets.len - self.target_len;
+                        var room = @min(@max(2 * len, 8), types.projectionColumns(config));
+                        if (room > free) room = len + 1;
+                        if (room > free) return self.over(.statement_targets);
+                        const at = self.target_len;
+                        for (0..len) |i| self.targets[at + i] = self.targets[start + i];
+                        start = at;
+                        self.target_len += room;
+                        q.target_room = @intCast(room);
+                    }
+                }
+                self.targets[start + len] = item;
+                q.targets = self.targets[start..][0 .. len + 1];
+                q.count = len + 1;
             }
             /// Gives block `q` (a copy of another block) a select list of
             /// its own, equal to the one it shares.
             pub fn ownTargets(self: *Pool, q: *Select) Error!void {
                 const shared = q.targets;
                 q.targets = &.{};
+                q.target_room = 0;
                 q.count = 0;
                 for (shared) |item| try self.pushTarget(q, item);
             }
@@ -1678,6 +1702,9 @@ pub fn Ast(comptime config: types.Config) type {
             /// in every block of the pool. A VALUES block has none (its
             /// `count` is its width).
             targets: []Target = &.{},
+            /// Entries of Pool.targets reserved for `targets` from its
+            /// start (pushTarget).
+            target_room: u32 = 0,
             count: usize = 0,
             /// The single FROM table of a simple statement.
             from: ?TableRef = null,

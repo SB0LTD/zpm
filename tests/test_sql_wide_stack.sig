@@ -20,6 +20,10 @@ const depth = 12;
 const shared: sql.Config = .{
     .tables = 16, .columns = width, .text_bytes = 24, .name_bytes = 32, .integer_bits = 64,
     .subqueries = 40, .relations = 4, .expr_nodes = 8192, .expr_depth = 128, .expansion_bytes = 32768,
+    // Twelve nested levels of 255-column blocks (and joins of two) take
+    // more select-list entries and plan columns than the default's four
+    // full lists.
+    .statement_targets = 24 * width,
     .nulls_first_ascending = false,
 };
 const plain_config: sql.Config = blk: {

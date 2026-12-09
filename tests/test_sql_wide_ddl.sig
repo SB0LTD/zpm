@@ -33,6 +33,9 @@ const config: sql.Config = .{
     .tables = 16, .columns = width, .rows_per_table = 16, .work_rows = 256, .result_rows = 16,
     .text_bytes = 24, .name_bytes = 32, .integer_bits = 64, .subqueries = 24, .relations = 4,
     .expr_nodes = 8192, .expr_depth = 128, .expansion_bytes = 32768, .tx_writes = 4096,
+    // Eight nested views of 600 columns (each level a full plan) take more
+    // select-list entries and plan columns than the default's four.
+    .statement_targets = 16 * width,
     .nulls_first_ascending = false,
 };
 const DB = sql.Database(config);

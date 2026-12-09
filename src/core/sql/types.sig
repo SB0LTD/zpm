@@ -111,9 +111,11 @@ pub const Config = struct {
     tables: usize = 4,
     columns: usize = 8,
     /// Bounded SELECT output width. Zero matches the stored table width.
-    /// At most 1664 (PostgreSQL's target-list limit). Per-statement
-    /// binder and AST arrays grow with it (about 7 MB of query workspace
-    /// structures at 1600); result rows do not: see result_width.
+    /// At most 1664 (PostgreSQL's target-list limit). Select lists and
+    /// plan columns come from statement pools (statement_targets), so a
+    /// wide build costs little more than a narrow one for narrow
+    /// statements; Result column metadata (names, types, typmods) is still
+    /// [projection_columns] per result. Result rows: see result_width.
     projection_columns: usize = 0,
     /// Cells per row that a query workspace sized in rows (work_rows,
     /// queryWorkspaceBytes) counts; 0 counts rows of `columns` cells. Rows
@@ -228,7 +230,9 @@ pub const Config = struct {
     /// a plan's hidden sort and window inputs taking twice as many). One
     /// block still holds at most projection_columns of them. Memory
     /// follows the statement's real width, not projection_columns for
-    /// every block. 0 selects 4 x projection_columns + 16 x subqueries.
+    /// every block. 0 selects 4 x projection_columns + 4 x subqueries;
+    /// statements that nest many full-width blocks (a stack of SELECT *
+    /// views over a wide table: depth x width) need more.
     /// More raise StatementTooComplex (54001).
     statement_targets: usize = 0,
     /// Common table expressions per statement (StatementTooComplex beyond).
@@ -511,9 +515,11 @@ pub fn statementLists(comptime config: Config) usize {
 /// Select-list entries and plan output columns of one statement
 /// (Config.statement_targets).
 pub fn statementTargets(comptime config: Config) usize {
-    if (config.statement_targets == 0) return 4 * projectionColumns(config) + 16 * config.subqueries;
-    if (config.statement_targets < projectionColumns(config)) @compileError("statement_targets must hold one full select list (projection_columns)");
-    return config.statement_targets;
+    const targets = comptime if (config.statement_targets == 0) 4 * projectionColumns(config) + 4 * config.subqueries else config.statement_targets;
+    comptime {
+        if (targets < projectionColumns(config)) @compileError("statement_targets must hold one full select list (projection_columns)");
+    }
+    return targets;
 }
 
 /// Cells per row that result memory is sized at (Config.result_width).
