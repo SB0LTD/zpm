@@ -91,6 +91,7 @@ pub fn builtinFunction(name: []const u8) ast.Func {
         .{ .name = "to_regtype", .func = .to_regtype },
         .{ .name = "to_regclass", .func = .to_regclass },
         .{ .name = "to_regnamespace", .func = .to_regnamespace },
+        .{ .name = "to_regrole", .func = .to_regrole },
         .{ .name = "to_regprocedure", .func = .to_regprocedure },
         .{ .name = "to_regproc", .func = .to_regproc },
         .{ .name = "format_type", .func = .format_type },
@@ -2485,6 +2486,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (try expandArrayCall(context, scope, n)) return true;
             if (n.qualifier.len != 0 and !types.same(toName(context, n.qualifier).slice(), "pg_catalog")) return false;
             const name = toName(context, n.name);
+            if (types.same(name.slice(), "aclexplode")) return aclExplodeCall(context, scope, n);
             const series = types.same(name.slice(), "generate_series");
             const unnest = types.same(name.slice(), "unnest");
             const subscripts = types.same(name.slice(), "generate_subscripts");
@@ -2534,6 +2536,31 @@ pub fn Binder(comptime config: types.Config) type {
             seen.* +|= 1;
             return true;
         }
+
+        /// aclexplode(aclitem[]) in a select list: a set-returning call
+        /// returning the anonymous record (grantor oid, grantee oid,
+        /// privilege_type text, is_grantable bool), one per privilege.
+        fn aclExplodeCall(context: *const Context, scope: *const Scope, n: *ast.Node) Error!bool {
+            if (n.window != none) return error.WindowingError;
+            const seen = scope.set_calls orelse return error.UnsupportedStatement;
+            if (n.star or n.distinct or n.c != none or n.order != none or n.b == none or context.node(n.b).next != none) return error.UndefinedFunction;
+            try typeExpr(context, scope, n.b);
+            // Not planned NULL: aclexplode(NULL) is no row, not a NULL one.
+            try bindSignature(context, n, &.{types.arrayType(.aclitem).?}, .record, false);
+            n.typmod = -1;
+            n.func = .srf_aclexplode;
+            n.constant = false;
+            seen.* +|= 1;
+            return true;
+        }
+
+        /// The fields of aclexplode's record (pg_proc's OUT parameters).
+        const acl_explode_fields = [_]struct { name: []const u8, ty: ast.Type }{
+            .{ .name = "grantor", .ty = .oid },
+            .{ .name = "grantee", .ty = .oid },
+            .{ .name = "privilege_type", .ty = .text },
+            .{ .name = "is_grantable", .ty = .boolean },
+        };
 
         const SeriesKind = struct { ty: ast.Type, series: Series };
 
@@ -4241,7 +4268,7 @@ pub fn Binder(comptime config: types.Config) type {
             if(types.same(window_name.slice(),"ntile")) {try typeNtileArgument(context,scope,n);return error.WrongObjectType;}
             switch (n.func) {
                 // Bound internally (identity defaults, reg casts): already typed.
-                .identity_next, .regclass_in, .regtype_in, .regclass_out, .regtype_out, .regnamespace_in, .regnamespace_out, .regprocedure_in, .regprocedure_out => {
+                .identity_next, .regclass_in, .regtype_in, .regclass_out, .regtype_out, .regnamespace_in, .regnamespace_out, .regprocedure_in, .regprocedure_out, .regrole_in, .regrole_out => {
                     n.constant = false;
                     return;
                 },
@@ -4289,7 +4316,7 @@ pub fn Binder(comptime config: types.Config) type {
             extFunctionOverload(context, n, count);
             switch (n.func) {
                 // Select-list set-returning built-ins are typed when bound.
-                .srf_series, .srf_unnest, .srf_subscripts, .srf_expandarray => {},
+                .srf_series, .srf_unnest, .srf_subscripts, .srf_expandarray, .srf_aclexplode => {},
                 // Wave-7 built-ins are typed by typeBuiltinScalar.
                 .builtin_immutable, .builtin_stable, .builtin_volatile, .json_set_call => {},
                 .grouping => {
@@ -4463,13 +4490,13 @@ pub fn Binder(comptime config: types.Config) type {
                     n.constant = false;
                 },
                 .pg_encoding_to_char => try bindSignature(context, n, &.{.int4}, .name, true),
-                .to_regtype, .to_regclass, .to_regnamespace, .to_regprocedure => {
+                .to_regtype, .to_regclass, .to_regnamespace, .to_regprocedure, .to_regrole => {
                     if (count != 1) return error.UndefinedFunction;
                     const ty = context.node(n.b).ty;
                     if (ty == .unknown) try coerce(context, n.b, .text) else if (ty != .text and ty != .name) return error.UndefinedFunction;
                     n.ty = .oid;
                     // PostgreSQL returns regtype / regclass: `::text` prints the name.
-                    n.reg = switch (n.func) { .to_regtype => .regtype, .to_regclass => .regclass, .to_regnamespace => .regnamespace, .to_regprocedure => .regprocedure, else => unreachable };
+                    n.reg = switch (n.func) { .to_regtype => .regtype, .to_regclass => .regclass, .to_regnamespace => .regnamespace, .to_regprocedure => .regprocedure, .to_regrole => .regrole, else => unreachable };
                     n.constant = false;
                 },
                 .to_regproc => {
@@ -4520,7 +4547,7 @@ pub fn Binder(comptime config: types.Config) type {
                     try bindSignature(context, n, &.{.oid}, if (n.func == .pg_relation_is_publishable) .boolean else .text, true);
                     n.constant = false;
                 },
-                .identity_next, .regclass_in, .regtype_in, .regclass_out, .regtype_out, .regnamespace_in, .regnamespace_out, .regprocedure_in, .regprocedure_out => unreachable,
+                .identity_next, .regclass_in, .regtype_in, .regclass_out, .regtype_out, .regnamespace_in, .regnamespace_out, .regprocedure_in, .regprocedure_out, .regrole_in, .regrole_out => unreachable,
                 .pg_partition_ancestors, .array_subquery => return error.UnsupportedStatement,
                 .lower, .upper, .initcap, .casefold, .char_length, .octet_length, .bit_length, .substring, .btrim, .ltrim, .rtrim, .strpos, .replace,
                 .left, .right, .repeat, .reverse, .lpad, .rpad, .split_part, .starts_with, .ascii, .chr, .translate, .concat, .concat_ws, .quote_ident, .quote_literal,
@@ -4709,6 +4736,7 @@ pub fn Binder(comptime config: types.Config) type {
                         .regclass => 2205,
                         .regtype => 2206,
                         .regnamespace => 4089,
+                        .regrole => 4096,
                         .regprocedure => 2202,
                         .none => if (argument.ty == .unknown) 705 else if (argument.ty == .record) types.recordTypeOid(argument.typmod) else if (types.recordArray(argument.ty)) row_types.recordArrayTypeOid(argument.typmod) else if (types.enumType(argument.ty) and outputTypmod(context, n.b) > 0)
                             // An enum (or its array) type (domains lane).
@@ -6151,7 +6179,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (from == .unknown or from == .text or from == .name) {
                 if (from == .unknown) try coerce(context, n.a, .text);
                 n.kind = .function;
-                n.func = switch (reg) { .regclass => .regclass_in, .regtype => .regtype_in, .regnamespace => .regnamespace_in, .regprocedure => .regprocedure_in, .none => unreachable };
+                n.func = switch (reg) { .regclass => .regclass_in, .regtype => .regtype_in, .regnamespace => .regnamespace_in, .regprocedure => .regprocedure_in, .regrole => .regrole_in, .none => unreachable };
                 n.b = n.a;
                 n.a = none;
                 n.ty = .oid;
@@ -7872,7 +7900,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (target == .text and reg != .none) {
                         // regclass/regtype output: the relation or type name.
                         n.kind = .function;
-                        n.func = switch (reg) { .regclass => .regclass_out, .regtype => .regtype_out, .regnamespace => .regnamespace_out, .regprocedure => .regprocedure_out, .none => unreachable };
+                        n.func = switch (reg) { .regclass => .regclass_out, .regtype => .regtype_out, .regnamespace => .regnamespace_out, .regprocedure => .regprocedure_out, .regrole => .regrole_out, .none => unreachable };
                         n.b = n.a;
                         n.a = none;
                         n.ty = .text;
@@ -8713,15 +8741,15 @@ pub fn Binder(comptime config: types.Config) type {
                 .function => blk: {
                     switch (n.func) {
                         // Converted casts: `x::regclass::text` is named like a cast.
-                        .regclass_out, .regtype_out, .regnamespace_out, .regprocedure_out => {
+                        .regclass_out, .regtype_out, .regnamespace_out, .regprocedure_out, .regrole_out => {
                             const inner = figure(context, n.b, buffer);
                             if (inner.strength > 1) break :blk inner;
                             break :blk .{ .name = "text", .strength = 1 };
                         },
-                        .regclass_in, .regtype_in, .regnamespace_in, .regprocedure_in => {
+                        .regclass_in, .regtype_in, .regnamespace_in, .regprocedure_in, .regrole_in => {
                             const inner = figure(context, n.b, buffer);
                             if (inner.strength > 1) break :blk inner;
-                            const label = switch (n.func) { .regclass_in => "regclass", .regtype_in => "regtype", .regnamespace_in => "regnamespace", .regprocedure_in => "regprocedure", else => unreachable };
+                            const label = switch (n.func) { .regclass_in => "regclass", .regtype_in => "regtype", .regnamespace_in => "regnamespace", .regprocedure_in => "regprocedure", .regrole_in => "regrole", else => unreachable };
                             break :blk .{ .name = label, .strength = 1 };
                         },
                         // TRIM(...) calls btrim/ltrim/rtrim, named after them.
@@ -8797,6 +8825,11 @@ pub fn Binder(comptime config: types.Config) type {
                         buffer.* = toName(context, n.name);
                         break :blk .{ .name = buffer.slice(), .strength = 1 };
                     }
+                    // `10::regrole` is named after the reg type, not oid.
+                    if (n.cast_type == .oid) switch (if (n.reg != .none) n.reg else ast.regKind(n.typmod)) {
+                        .none => {},
+                        else => |reg| break :blk .{ .name = @tagName(reg), .strength = 1 },
+                    };
                     const named_type = types.elementType(n.cast_type) orelse n.cast_type;
                     break :blk .{ .name = types.typeInfo(types.dataTypeOf(named_type)).name, .strength = 1 };
                 },
@@ -9403,6 +9436,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .regtype => return ast.regtype_typmod,
                 .regnamespace => return ast.regnamespace_typmod,
                 .regprocedure => return ast.regprocedure_typmod,
+                .regrole => return ast.regrole_typmod,
                 .none => {
                     if (n.kind == .scalar_subquery and ast.regKind(n.typmod) != .none) return n.typmod;
                     if (n.kind == .case_expr) {
@@ -10054,6 +10088,22 @@ pub fn Binder(comptime config: types.Config) type {
                 return switch (index) {
                     0 => .{ .index = 0, .ty = n.cast_type, .typmod = -1, .name = "x" },
                     1 => .{ .index = 1, .ty = .int4, .typmod = -1, .name = "n" },
+                    else => null,
+                };
+            }
+            if (n.kind == .function and n.func == .srf_aclexplode) {
+                for (acl_explode_fields, 0..) |field, index| {
+                    const hit = if (name) |wanted| types.same(field.name, wanted) else index == want;
+                    if (hit) return .{ .index = index, .ty = field.ty, .typmod = -1, .name = field.name };
+                }
+                return null;
+            }
+            // json[b]_each[_text]'s OUT key, OUT value in a select list.
+            if (n.kind == .function and n.func == .json_set_call and JS.shape(JS.of(n)) == .key_value) {
+                const index: usize = if (name) |wanted| (if (types.same(wanted, "key")) 0 else if (types.same(wanted, "value")) 1 else return null) else want;
+                return switch (index) {
+                    0 => .{ .index = 0, .ty = .text, .typmod = -1, .name = "key" },
+                    1 => .{ .index = 1, .ty = JS.valueType(JS.of(n)), .typmod = -1, .name = "value" },
                     else => null,
                 };
             }

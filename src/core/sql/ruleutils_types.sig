@@ -52,6 +52,7 @@ pub const UUID: u32 = 2950;
 pub const JSONB: u32 = 3802;
 pub const REGNAMESPACE: u32 = 4089;
 pub const REGPROCEDURE: u32 = 2202;
+pub const REGROLE: u32 = 4096;
 /// "any" (pg_proc's VARIADIC "any"); never an expression's type.
 pub const ANY: u32 = 2276;
 
@@ -59,7 +60,7 @@ pub const ANY: u32 = 2276;
 pub fn category(oid: u32) u8 {
     return switch (oid) {
         BOOL => 'B',
-        INT2, INT4, INT8, NUMERIC, FLOAT4, FLOAT8, OID, REGPROC, REGCLASS, REGTYPE, REGNAMESPACE, MONEY => 'N',
+        INT2, INT4, INT8, NUMERIC, FLOAT4, FLOAT8, OID, REGPROC, REGCLASS, REGTYPE, REGNAMESPACE, REGROLE, MONEY => 'N',
         TEXT, VARCHAR, BPCHAR, NAME => 'S',
         DATE, TIME, TIMESTAMP, TIMESTAMPTZ, TIMETZ => 'D',
         INTERVAL => 'T',
@@ -106,16 +107,16 @@ pub fn implicitCast(source: u32, target: u32) Method {
         CHAR => if (target == TEXT) .function else .none,
         NAME => if (target == TEXT) .function else .none,
         INT8 => switch (target) {
-            REGPROC, OID, FLOAT4, FLOAT8, NUMERIC, REGCLASS, REGTYPE, REGNAMESPACE, REGPROCEDURE => .function,
+            REGPROC, OID, FLOAT4, FLOAT8, NUMERIC, REGCLASS, REGTYPE, REGNAMESPACE, REGPROCEDURE, REGROLE => .function,
             else => .none,
         },
         INT2 => switch (target) {
-            INT8, INT4, REGPROC, OID, FLOAT4, FLOAT8, NUMERIC, REGCLASS, REGTYPE, REGNAMESPACE, REGPROCEDURE => .function,
+            INT8, INT4, REGPROC, OID, FLOAT4, FLOAT8, NUMERIC, REGCLASS, REGTYPE, REGNAMESPACE, REGPROCEDURE, REGROLE => .function,
             else => .none,
         },
         INT4 => switch (target) {
             INT8, FLOAT4, FLOAT8, NUMERIC => .function,
-            REGPROC, OID, REGCLASS, REGTYPE, REGNAMESPACE, REGPROCEDURE => .binary,
+            REGPROC, OID, REGCLASS, REGTYPE, REGNAMESPACE, REGPROCEDURE, REGROLE => .binary,
             else => .none,
         },
         REGPROC => if (target == OID or target == REGPROCEDURE) .binary else .none,
@@ -125,7 +126,7 @@ pub fn implicitCast(source: u32, target: u32) Method {
             else => .none,
         },
         OID => switch (target) {
-            REGPROC, REGCLASS, REGTYPE, REGNAMESPACE, REGPROCEDURE => .binary,
+            REGPROC, REGCLASS, REGTYPE, REGNAMESPACE, REGPROCEDURE, REGROLE => .binary,
             else => .none,
         },
         PG_NODE_TREE => if (target == TEXT) .binary else .none,
@@ -146,7 +147,7 @@ pub fn implicitCast(source: u32, target: u32) Method {
         BIT => if (target == VARBIT) .binary else .none,
         VARBIT => if (target == BIT) .binary else .none,
         NUMERIC => if (target == FLOAT4 or target == FLOAT8) .function else .none,
-        REGCLASS, REGTYPE, REGNAMESPACE => if (target == OID) .binary else .none,
+        REGCLASS, REGTYPE, REGNAMESPACE, REGROLE => if (target == OID) .binary else .none,
         REGPROCEDURE => if (target == OID or target == REGPROC) .binary else .none,
         else => .none,
     };

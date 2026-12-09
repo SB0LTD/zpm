@@ -710,6 +710,7 @@ pub fn Database(comptime config: Config) type {
                     ast.regtype_typmod => if (data_type == .oid) .{ .oid = 2206, .len = 4, .representation = .regtype } else null,
                     ast.regnamespace_typmod => if (data_type == .oid) .{ .oid = 4089, .len = 4, .representation = .regnamespace } else null,
                     ast.regprocedure_typmod => if (data_type == .oid) .{ .oid = 2202, .len = 4, .representation = .regprocedure } else null,
+                    ast.regrole_typmod => if (data_type == .oid) .{ .oid = 4096, .len = 4, .representation = .regrole } else null,
                     ast.int2vector_typmod => if (data_type == comptime types.arrayData(.smallint).?) .{ .oid = 22, .len = -1, .representation = .vector } else null,
                     ast.oidvector_typmod => if (data_type == comptime types.arrayData(.oid).?) .{ .oid = 30, .len = -1, .representation = .vector } else null,
                     ast.pg_node_tree_typmod => if (data_type == .text) .{ .oid = 194, .len = -1 } else null,
@@ -738,6 +739,7 @@ pub fn Database(comptime config: Config) type {
                         .regclass => if (hook.relation_display_name) |name| try name(hook.ptr, oid, out) else null,
                         .regnamespace => if (hook.namespace_name) |name| try name(hook.ptr, oid, out) else null,
                         .regprocedure => if (hook.procedure_name) |name| try name(hook.ptr, oid, out) else null,
+                        .regrole => if (hook.role_name) |name| try name(hook.ptr, oid, out) else null,
                         else => null,
                     };
                     if (found) |used| return used;
@@ -761,7 +763,7 @@ pub fn Database(comptime config: Config) type {
                 const identity = self.nominalColumnType(column) orelse return null;
                 switch (identity.representation) {
                     .scalar, .vector => return null,
-                    .regclass, .regtype, .regnamespace, .regprocedure => {
+                    .regclass, .regtype, .regnamespace, .regprocedure, .regrole => {
                         if (cell.* != .integer) return null;
                         return try regText(identity.representation, @intCast(cell.integer & 0xffff_ffff), session, out);
                     },
@@ -2391,6 +2393,7 @@ pub fn Database(comptime config: Config) type {
                         .pg_get_function_arguments,.pg_get_function_identity_arguments,.pg_get_function_result,.pg_get_function_sqlbody,.pg_get_functiondef,
                         .to_regnamespace,.regnamespace_in,.regnamespace_out,.to_regproc=>return error.UnsupportedStatement,
                         .to_regprocedure,.regprocedure_in,.regprocedure_out=>return error.UnsupportedStatement,
+                        .to_regrole,.regrole_in,.regrole_out,.srf_aclexplode=>return error.UnsupportedStatement,
                         .pg_get_statisticsobjdef_columns,.pg_relation_is_publishable,.pg_get_partkeydef,.acldefault,.current_schemas=>return error.UnsupportedStatement,
                         .obj_description,.col_description,.shobj_description,.current_user,.session_user=>return error.UnsupportedStatement,
                         .current_setting,.set_config,.pg_backend_pid,.pg_is_in_recovery,.pg_my_temp_schema,.pg_is_other_temp_schema,.pg_cancel_backend,.pg_terminate_backend,
@@ -16835,6 +16838,32 @@ pub fn Database(comptime config: Config) type {
             return null;
         }
 
+        /// regrolein / to_regrole (RamSQL 0.5.0 roles): `-` or digits are
+        /// an OID; any other text is one identifier (case-folded unless
+        /// quoted) naming a role. regrolein raises 42602 / 42704 and
+        /// to_regrole reads NULL for either (PUBLIC is no role).
+        fn postgresRoleLookup(ptr: *anyopaque, text: []const u8, strict: bool) Error!?u32 {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            const raw = std.mem.trim(u8, text, " \t\r\n");
+            if (numericRegOid(raw) catch |err| return if (strict) err else null) |oid| return oid;
+            const name = namespaceIdentifier(raw) catch |err| {
+                if (!strict) return null;
+                if (err == error.InvalidName) return self.raiseWith(error.InvalidName).message("invalid name syntax", .{}).raise();
+                return err;
+            };
+            if (self.catalog_objects.roleByName(name.slice(), self.seq_snap)) |oid| return oid;
+            if (!strict) return null;
+            return self.raiseWith(error.UndefinedObject).message("role \"{s}\" does not exist", .{name.slice()}).raise();
+        }
+
+        /// regroleout: the role's name as an identifier; null (the number)
+        /// when no role has the OID.
+        fn postgresRoleName(ptr: *anyopaque, oid: u32, out: []u8) Error!?usize {
+            const self: *const Self = @ptrCast(@alignCast(ptr));
+            const name = self.catalog_objects.roleName(oid, self.seq_snap) orelse return null;
+            return try self.writeNamespaceName(name, out);
+        }
+
         fn builtinShadowsRoutine(routine: *const RC.Routine) bool {
             for (operator_catalog.functions) |op| {
                 if (!types.same(op.function_name, routine.name.slice())) continue;
@@ -22861,7 +22890,7 @@ pub fn Database(comptime config: Config) type {
         /// and regtype text; the Store's wire session has no statement
         /// hooks then; S071, B11 wave 5).
         pub fn installOutputHooks(self: *Self) void {
-            self.output_hook = .{ .ptr = self, .call = &sequenceCall, .relation_name = &relationName, .relation_display_name = &relationDisplayName, .namespace_name = &postgresNamespaceName, .routine_name = &postgresRoutineName, .type_name = &postgresTypeName, .composite_layout = &compositeLayoutHook, .type_oid = &postgresTypeOid, .procedure_name = &postgresProcedureName };
+            self.output_hook = .{ .ptr = self, .call = &sequenceCall, .relation_name = &relationName, .relation_display_name = &relationDisplayName, .namespace_name = &postgresNamespaceName, .routine_name = &postgresRoutineName, .type_name = &postgresTypeName, .composite_layout = &compositeLayoutHook, .type_oid = &postgresTypeOid, .procedure_name = &postgresProcedureName, .role_name = &postgresRoleName };
             self.session.sequences = &self.output_hook;
             // Enum labels format after the statement too (domains lane).
             self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook };
@@ -22869,7 +22898,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn statementHooks(self: *Self, slot: u16, snap: Snapshot) void {
-            self.seq_hook = .{ .ptr = self, .call = &sequenceCall, .large_object = &largeObjectCall, .large_object_data = &largeObjectDataCall, .large_object_truncate = &truncateLargeObject, .large_object_file = .{ .authorize = &authorizeLargeObjectFile, .call = &largeObjectFileCall }, .relation_name = &relationName, .relation_display_name = &relationDisplayName, .catalog_text = &catalogText, .schema_path = &catalogSchemaPath, .serial_sequence = &serialSequence, .relation_visible = &relationVisible, .function_visible = &functionVisible, .type_visible = &typeVisible, .index_definition = &postgresIndexDefinition, .constraint_definition = &postgresConstraintDefinition, .view_definition = &postgresViewDefinition, .expression_text = &postgresExpressionText, .trigger_definition = &postgresTriggerDefinition, .rule_definition = &postgresRuleDefinition, .statistics_columns = &postgresStatisticsColumns, .relation_publishable = &relationPublishable, .partition_key_definition = &postgresPartitionKey, .partition_ancestors = &postgresPartitionAncestors, .namespace_lookup = &postgresNamespaceLookup, .namespace_name = &postgresNamespaceName, .routine_lookup = &postgresRoutineLookup, .routine_name = &postgresRoutineName, .privilege = &privilegeInquiry, .role_oid = &roleOidHook, .xml_query = &xmlQuery, .xml_cursor = &xmlCursor, .type_name = &postgresTypeName, .composite_layout = &compositeLayoutHook, .type_oid = &postgresTypeOid, .procedure_lookup = &postgresProcedureLookup, .procedure_name = &postgresProcedureName, .sequence_data = &sequenceData };
+            self.seq_hook = .{ .ptr = self, .call = &sequenceCall, .large_object = &largeObjectCall, .large_object_data = &largeObjectDataCall, .large_object_truncate = &truncateLargeObject, .large_object_file = .{ .authorize = &authorizeLargeObjectFile, .call = &largeObjectFileCall }, .relation_name = &relationName, .relation_display_name = &relationDisplayName, .catalog_text = &catalogText, .schema_path = &catalogSchemaPath, .serial_sequence = &serialSequence, .relation_visible = &relationVisible, .function_visible = &functionVisible, .type_visible = &typeVisible, .index_definition = &postgresIndexDefinition, .constraint_definition = &postgresConstraintDefinition, .view_definition = &postgresViewDefinition, .expression_text = &postgresExpressionText, .trigger_definition = &postgresTriggerDefinition, .rule_definition = &postgresRuleDefinition, .statistics_columns = &postgresStatisticsColumns, .relation_publishable = &relationPublishable, .partition_key_definition = &postgresPartitionKey, .partition_ancestors = &postgresPartitionAncestors, .namespace_lookup = &postgresNamespaceLookup, .namespace_name = &postgresNamespaceName, .routine_lookup = &postgresRoutineLookup, .routine_name = &postgresRoutineName, .privilege = &privilegeInquiry, .role_oid = &roleOidHook, .xml_query = &xmlQuery, .xml_cursor = &xmlCursor, .type_name = &postgresTypeName, .composite_layout = &compositeLayoutHook, .type_oid = &postgresTypeOid, .procedure_lookup = &postgresProcedureLookup, .procedure_name = &postgresProcedureName, .role_lookup = &postgresRoleLookup, .role_name = &postgresRoleName, .sequence_data = &sequenceData };
             self.session.sequences = &self.seq_hook;
             // Evaluation describes its errors here (messages lane).
             self.messageStorage();

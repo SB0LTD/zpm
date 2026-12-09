@@ -2858,7 +2858,7 @@ pub fn Parser(comptime config: types.Config) type {
 
         fn typeWord(token: Token) bool {
             return switch (token.keyword) {
-                .integer, .int, .int4, .bigint, .int8, .smallint, .int2, .boolean, .@"bool", .text, .numeric, .decimal, .real, .float4, .float8, .float, .double, .name, .oid, .date, .timestamp, .timestamptz, .interval, .json, .jsonb, .regclass, .regtype, .regnamespace, .regproc, .regprocedure => true,
+                .integer, .int, .int4, .bigint, .int8, .smallint, .int2, .boolean, .@"bool", .text, .numeric, .decimal, .real, .float4, .float8, .float, .double, .name, .oid, .date, .timestamp, .timestamptz, .interval, .json, .jsonb, .regclass, .regtype, .regnamespace, .regproc, .regprocedure, .regrole => true,
                 .varchar, .character, .char, .bpchar, .uuid, .bytea, .time, .timetz, .bit, .varbit, .money => true,
                 .pg_lsn, .xid8, .int4range, .int8range, .numrange, .daterange, .tsrange, .tstzrange, .inet, .cidr, .macaddr, .point, .box, .xml, .jsonpath, .tsvector, .tsquery => true,
                 .void, .macaddr8, .lseg, .line, .path, .polygon, .circle => true,
@@ -3021,6 +3021,7 @@ pub fn Parser(comptime config: types.Config) type {
             if (types.same(name, "regclass")) return ast.regclass_typmod;
             if (types.same(name, "regnamespace")) return ast.regnamespace_typmod;
             if (types.same(name, "regprocedure")) return ast.regprocedure_typmod;
+            if (types.same(name, "regrole")) return ast.regrole_typmod;
             if (types.same(name, "regtype")) return ast.regtype_typmod;
             return null;
         }
@@ -3149,6 +3150,7 @@ pub fn Parser(comptime config: types.Config) type {
                 .regclass => .{ .ty = .oid, .typmod = ast.regclass_typmod },
                 .regnamespace => .{ .ty = .oid, .typmod = ast.regnamespace_typmod },
                 .regprocedure => .{ .ty = .oid, .typmod = ast.regprocedure_typmod },
+                .regrole => .{ .ty = .oid, .typmod = ast.regrole_typmod },
                 .regtype => .{ .ty = .oid, .typmod = ast.regtype_typmod },
                 .varchar => .{ .ty = .varchar, .typmod = try self.characterLength(false) },
                 .bpchar => .{ .ty = .bpchar, .typmod = try self.characterLength(false) },
@@ -7297,7 +7299,7 @@ pub fn Parser(comptime config: types.Config) type {
                 const name = identText(self.source, n.name, &buf) orelse continue;
                 if (types.same(name, "generate_series") or types.same(name, "unnest") or types.same(name, "generate_subscripts") or
                     types.same(name, "regexp_matches") or types.same(name, "regexp_split_to_table") or types.same(name, "jsonb_path_query") or
-                    types.same(name, "_pg_expandarray") or @import("json_sets.sig").lookup(name) != null) return true;
+                    types.same(name, "_pg_expandarray") or types.same(name, "aclexplode") or @import("json_sets.sig").lookup(name) != null) return true;
             }
             return false;
         }

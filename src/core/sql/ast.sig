@@ -260,6 +260,11 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     json_build_object, jsonb_build_object, json_build_array, jsonb_build_array,
     // regprocedure input and output, to_regprocedure (B11 wave 6).
     to_regprocedure, regprocedure_in, regprocedure_out,
+    // regrole input and output, to_regrole (RamSQL 0.5.0 roles).
+    to_regrole, regrole_in, regrole_out,
+    // aclexplode(aclitem[]) in a select list -> setof (grantor,
+    // grantee, privilege_type, is_grantable).
+    srf_aclexplode,
     // Backend signals (B12 wave 7, ddl-compat; activity.sig).
     pg_cancel_backend, pg_terminate_backend,
     // Built-ins of B11 wave 7 (functions lane, functions_builtin.sig): md5,
@@ -429,6 +434,7 @@ pub fn strictFunction(func: Func) bool {
         .pg_advisory_lock, .pg_advisory_lock_shared, .pg_advisory_xact_lock, .pg_advisory_xact_lock_shared,
         .regclass_in, .regtype_in, .regclass_out, .regtype_out, .to_regnamespace, .regnamespace_in, .regnamespace_out => true,
         .to_regprocedure, .regprocedure_in, .regprocedure_out => true,
+        .to_regrole, .regrole_in, .regrole_out => true,
         .lower, .upper, .initcap, .casefold, .char_length, .octet_length, .bit_length, .substring, .btrim, .ltrim, .rtrim, .strpos, .replace,
         .left, .right, .repeat, .reverse, .lpad, .rpad, .split_part, .starts_with, .ascii, .chr, .translate, .overlay, .to_hex => true,
         .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2, .gcd, .lcm, .scale, .min_scale, .trim_scale,
@@ -466,7 +472,7 @@ pub fn setFunction(func: Func) bool {
 /// and user set-returning routines (`boolean`).
 pub fn selectSetCall(n: *const Node) bool {
     if (n.kind != .function) return false;
-    return setFunction(n.func) or n.func == .srf_series or n.func == .srf_unnest or n.func == .srf_subscripts or n.func == .srf_expandarray or (n.func == .routine and n.boolean);
+    return setFunction(n.func) or n.func == .srf_series or n.func == .srf_unnest or n.func == .srf_subscripts or n.func == .srf_expandarray or n.func == .srf_aclexplode or (n.func == .routine and n.boolean);
 }
 
 /// Cast typmods marking `::regclass` / `::regtype` (OID-valued casts).
@@ -488,12 +494,14 @@ pub const oidvector_typmod: i32 = -9;
 pub const pg_node_tree_typmod: i32 = -10;
 /// `::regprocedure` (B11 wave 6): an OID that prints as `name(argtypes)`.
 pub const regprocedure_typmod: i32 = -11;
+/// `::regrole` (RamSQL 0.5.0 roles): an OID that prints as the role name.
+pub const regrole_typmod: i32 = -12;
 
 /// Node.reg: an OID-valued expression known to be a regclass / regtype.
-pub const Reg = enum(u8) { none, regclass, regtype, regnamespace, regprocedure };
+pub const Reg = enum(u8) { none, regclass, regtype, regnamespace, regprocedure, regrole };
 
 pub fn regKind(typmod: i32) Reg {
-    return switch (typmod) { regclass_typmod => .regclass, regtype_typmod => .regtype, regnamespace_typmod => .regnamespace, regprocedure_typmod => .regprocedure, else => .none };
+    return switch (typmod) { regclass_typmod => .regclass, regtype_typmod => .regtype, regnamespace_typmod => .regnamespace, regprocedure_typmod => .regprocedure, regrole_typmod => .regrole, else => .none };
 }
 
 pub const Test = enum { is_null, is_not_null, is_true, is_not_true, is_false, is_not_false, is_unknown, is_not_unknown };

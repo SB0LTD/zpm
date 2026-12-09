@@ -187,6 +187,7 @@ pub fn formatType(oid: u32, typmod: i32, out: *Out) Error!void {
         R.REGTYPE => return out.add("regtype"),
         R.REGNAMESPACE => return out.add("regnamespace"),
         R.REGPROCEDURE => return out.add("regprocedure"),
+        R.REGROLE => return out.add("regrole"),
         R.UNKNOWN => return out.add("unknown"),
         R.PG_NODE_TREE => return out.add("pg_node_tree"),
         else => {},
@@ -294,6 +295,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 .regtype => R.REGTYPE,
                 .regnamespace => R.REGNAMESPACE,
                 .regprocedure => R.REGPROCEDURE,
+                .regrole => R.REGROLE,
                 .none => R.OID,
             };
             return types.typeOid(types.dataTypeOf(n.ty));
@@ -309,12 +311,13 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     n.ty = .unknown;
                     n.typmod = -1;
                 },
-                R.REGCLASS, R.REGTYPE, R.REGNAMESPACE, R.REGPROCEDURE => {
+                R.REGCLASS, R.REGTYPE, R.REGNAMESPACE, R.REGPROCEDURE, R.REGROLE => {
                     n.ty = .oid;
                     n.typmod = switch (oid) {
                         R.REGCLASS => ast.regclass_typmod,
                         R.REGTYPE => ast.regtype_typmod,
                         R.REGPROCEDURE => ast.regprocedure_typmod,
+                        R.REGROLE => ast.regrole_typmod,
                         else => ast.regnamespace_typmod,
                     };
                 },
@@ -334,6 +337,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 .regtype => R.REGTYPE,
                 .regnamespace => R.REGNAMESPACE,
                 .regprocedure => R.REGPROCEDURE,
+                .regrole => R.REGROLE,
                 .none => R.OID,
             };
             return types.typeOid(types.dataTypeOf(n.cast_type));
@@ -581,7 +585,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
             const cast = self.node(wrapped);
             try setType(cast, target, typmod);
             cast.cast_type = cast.ty;
-            cast.typmod = if (target == R.REGCLASS or target == R.REGTYPE or target == R.REGNAMESPACE or target == R.REGPROCEDURE) cast.typmod else typmod;
+            cast.typmod = if (target == R.REGCLASS or target == R.REGTYPE or target == R.REGNAMESPACE or target == R.REGPROCEDURE or target == R.REGROLE) cast.typmod else typmod;
             slot.* = wrapped;
         }
 

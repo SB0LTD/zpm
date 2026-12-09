@@ -1328,6 +1328,7 @@ pub fn Exec(comptime config: types.Config) type {
                     .srf_unnest => unnestSetRows(ctx, n, sink),
                     .srf_subscripts => subscriptSetRows(ctx, n, sink),
                     .srf_expandarray => expandArraySetRows(ctx, n, sink),
+                    .srf_aclexplode => aclExplodeSetRows(ctx, n, sink),
                     .json_set_call => json_sets.Rows(config, E).selectRows(ctx, n, sink),
                     else => error.UnsupportedStatement,
                 };
@@ -1420,6 +1421,38 @@ pub fn Exec(comptime config: types.Config) type {
                     try builder.append(.integer, -1, &.{ .integer = ordinal });
                     const cell: V.Cell = .{ .record = out };
                     if (!try sink.row(sink.context, &cell)) return;
+                }
+            }
+
+            /// aclexplode(aclitem[]) in a select list: the rows aclRows
+            /// gives in FROM, each as the record (grantor, grantee,
+            /// privilege_type, is_grantable).
+            fn aclExplodeSetRows(ctx: *const E.Context, call: *const ast.Node, sink: regex_eval.RegexEval(config, E).Sink) Error!void {
+                const CatalogAcl = @import("catalog_acl.sig");
+                const acl = try E.eval(ctx, call.b);
+                if (acl == .null_value) return;
+                const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                const lookup = hook.role_oid orelse return error.UnsupportedStatement;
+                var reader = V.Arrays.Reader.init(acl.array.slice());
+                var entry: V.Cell = undefined;
+                while (reader.next(&entry)) {
+                    try ctx.session.checkpoint();
+                    if (entry == .null_value) return error.NullValueNotAllowed;
+                    const item = CatalogAcl.splitItem(entry.text.slice()) orelse return error.InvalidTextRepresentation;
+                    const grantee = try Query.aclRole(lookup, hook.ptr, item.grantee);
+                    const grantor = try Query.aclRole(lookup, hook.ptr, item.grantor);
+                    for (CatalogAcl.letters, CatalogAcl.letter_names) |letter, word| {
+                        const at_letter = @import("std").mem.indexOfScalar(u8, item.privileges, letter) orelse continue;
+                        const grantable = at_letter + 1 < item.privileges.len and item.privileges[at_letter + 1] == '*';
+                        var out: V.Text = .{};
+                        var builder = try V.Records.Builder.begin(&out, types.record_oid);
+                        try builder.append(.oid, -1, &.{ .integer = grantor });
+                        try builder.append(.oid, -1, &.{ .integer = grantee });
+                        try builder.append(.text, -1, &(try E.textCell(word)));
+                        try builder.append(.boolean, -1, &.{ .boolean = grantable });
+                        const cell: V.Cell = .{ .record = out };
+                        if (!try sink.row(sink.context, &cell)) return;
+                    }
                 }
             }
 
