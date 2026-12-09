@@ -49,6 +49,23 @@
 //!                     (zero table and column detach an automatic dependency)
 //!    24 create_scoped_serial_sequence: op 21 layout for an automatic dependency
 //!                     (checkpoint images also use it for an explicit attachment)
+//!    26 insert_wide / 27 update_wide: ops 3 / 4 with count u16, written only
+//!                     for a row of more than 255 cells (16-bit column
+//!                     numbers); narrower rows keep ops 3 and 4 byte for byte.
+//!    28 delete_wide   prepared-transaction envelopes only (never a change
+//!                     record; apply() rejects it as an unknown op): a delete
+//!                     whose before-image has more than 255 cells. Envelopes
+//!                     write ops 26 / 27 / 28 with u16 cell counts whenever
+//!                     an image has more than 255 cells.
+//!    29 catalog_counters_wide: next_oid u32, count u32, (oid u32,
+//!                     next_rowid u64)*, next constraint OID u32, next default
+//!                     OID u32 (op 20 with a wider count), written only for
+//!                     more than 255 committed tables.
+//!    30 create_sequence_wide: the op u8 it stands for (7, 13, 21 or 24), then
+//!                     that op's fields with the owner column u16; written
+//!                     only for an owner column past 255.
+//!    31 alter_sequence_ownership_wide: op 23 with the column u16 (likewise).
+//!                     25 and 32-59 stay unassigned.
 //!    60-65 routines, triggers and rules (B11 wave 3): payload_len u32 +
 //!                     payload, decoded by routine_catalog.sig: 60
 //!                     create_routine, 61 drop_routine, 62 create_trigger,
@@ -113,6 +130,19 @@
 //!   Definition version 5 adds one nonzero primary-index OID immediately
 //!   after the version-4 identity fields. Versions 1-4 retain the implicit
 //!   table OID + 1 alias for a primary key. Version 5 requires a primary key.
+//!   Definition version 10 (16-bit column numbers): version 9's layout where
+//!   column_count, constraint_count, each constraint's key column_count and
+//!   key columns, FOREIGN KEY referenced columns, index_count, each index's
+//!   key_count and keys (0xffff for an expression), include_count and
+//!   INCLUDE columns, the dependency count and the partition key column are
+//!   u16. After a version-10 definition, op 12 / op 105 sources are u16 too
+//!   (0xffff: added, then its fill value; 0xfffe: rewritten, then the old
+//!   column u16). Written only when a number does not fit a byte: more than
+//!   255 columns, constraints, indexes or dependencies, a referenced column
+//!   past 255, or an ALTER source at or past the byte sentinels (255 for op
+//!   12, 254 for op 105); every other definition keeps versions 1-9 byte for
+//!   byte. Op 105 rows count their cells in u16 when the definition has more
+//!   than 255 columns.
 //!   name: len u8 + bytes. value: 0 null | 1 i64 | 2 bool u8 | 3 len u32 + bytes
 //!   | 4 f32 bits u32 | 5 f64 bits u64 | 6 numeric {special u8, negative u8,
 //!   dscale u16, coefficient 4 x u64} | 7 date i32 | 8 timestamp i64
@@ -158,6 +188,7 @@
 //! ChangeRecordConflict. A create needs an unused OID at or above first_oid,
 //! not an ascending one: OIDs are taken when CREATE runs, so concurrent DDL
 //! commits out of OID order. The OID counter keeps the maximum seen.
+const std = @import("std");
 const types = @import("types.sig");
 const index_catalog = @import("index_catalog.sig");
 const collation_module = @import("collation.sig");
@@ -219,9 +250,15 @@ pub const column_extension_format_version: u16 = 8;
 /// column entries are always present (all flags may be 0). Written only
 /// for a table with such a column: older definitions stay byte-identical.
 pub const enum_column_format_version: u16 = 9;
+/// 16-bit column numbers and counts (see the header): written only for a
+/// definition whose numbers do not fit a byte.
+pub const wide_format_version: u16 = 10;
 const enum_array_type: u32 = 0xffff_fffc;
 
-pub const Op = enum(u8) { create_table = 1, drop_table = 2, insert = 3, update = 4, delete = 5, catalog_counters = 6, create_sequence = 7, drop_sequence = 8, sequence = 9, truncate = 11, alter_table = 12, create_sequence_cached = 13, alter_sequence = 14, create_schema = 15, drop_schema = 16, catalog_counters_with_constraints = 17, create_owned_schema = 18, create_private_schema = 19, catalog_counters_with_defaults = 20, create_scoped_identity_sequence = 21, create_scoped_sequence = 22, alter_sequence_ownership = 23, create_scoped_serial_sequence = 24, create_routine = 60, drop_routine = 61, create_trigger = 62, drop_trigger = 63, create_rule = 64, drop_rule = 65, object_create = 70, object_drop = 71, large_object_page = 72, create_routine_extended = 80, create_rule_action = 85, alter_table_rewrite = 105, view_check_option = 115, create_trigger_extended = 120,
+pub const Op = enum(u8) { create_table = 1, drop_table = 2, insert = 3, update = 4, delete = 5, catalog_counters = 6, create_sequence = 7, drop_sequence = 8, sequence = 9, truncate = 11, alter_table = 12, create_sequence_cached = 13, alter_sequence = 14, create_schema = 15, drop_schema = 16, catalog_counters_with_constraints = 17, create_owned_schema = 18, create_private_schema = 19, catalog_counters_with_defaults = 20, create_scoped_identity_sequence = 21, create_scoped_sequence = 22, alter_sequence_ownership = 23, create_scoped_serial_sequence = 24,
+    // 16-bit table and column numbers (written only when a byte cannot hold them).
+    insert_wide = 26, update_wide = 27, delete_wide = 28, catalog_counters_wide = 29, create_sequence_wide = 30, alter_sequence_ownership_wide = 31,
+    create_routine = 60, drop_routine = 61, create_trigger = 62, drop_trigger = 63, create_rule = 64, drop_rule = 65, object_create = 70, object_drop = 71, large_object_page = 72, create_routine_extended = 80, create_rule_action = 85, alter_table_rewrite = 105, view_check_option = 115, create_trigger_extended = 120,
     // B11 wave 5 (composite lane): user casts.
     create_cast = 121, drop_cast = 122,
     // B11 wave 6 (routines lane): view options beyond WITH CHECK OPTION.
@@ -297,6 +334,11 @@ pub const Writer = struct {
         try self.bytes(value);
     }
 
+    /// A column number or count: u16 in a wide (16-bit) layout, else a byte.
+    pub fn number(self: *Writer, wide: bool, value: usize) Error!void {
+        if (wide) try self.int(u16, @intCast(value)) else try self.int(u8, @intCast(value));
+    }
+
     pub fn op(self: *Writer, tag: Op) Error!void {
         try self.int(u8, @intFromEnum(tag));
         self.ops += 1;
@@ -361,7 +403,44 @@ const Reader = struct {
         const len = try self.int(u8);
         return self.take(len);
     }
+
+    /// Writer.number's counterpart.
+    fn number(self: *Reader, wide: bool) Error!u16 {
+        return if (wide) self.int(u16) else try self.int(u8);
+    }
 };
+
+/// An op tag with its 16-bit variant (ops 26, 27, 30, 31) folded into the
+/// op it widens: `wide` then marks u16 cell counts or column numbers.
+const OpTag = struct { tag: u8, wide: bool = false };
+
+fn readOp(reader: *Reader) Error!OpTag {
+    const tag = try reader.int(u8);
+    return switch (tag) {
+        @intFromEnum(Op.insert_wide) => .{ .tag = @intFromEnum(Op.insert), .wide = true },
+        @intFromEnum(Op.update_wide) => .{ .tag = @intFromEnum(Op.update), .wide = true },
+        @intFromEnum(Op.alter_sequence_ownership_wide) => .{ .tag = @intFromEnum(Op.alter_sequence_ownership), .wide = true },
+        @intFromEnum(Op.create_sequence_wide) => blk: {
+            const variant = try reader.int(u8);
+            switch (variant) {
+                @intFromEnum(Op.create_sequence), @intFromEnum(Op.create_sequence_cached), @intFromEnum(Op.create_scoped_identity_sequence), @intFromEnum(Op.create_scoped_serial_sequence) => {},
+                else => return error.InvalidChangeRecord,
+            }
+            break :blk .{ .tag = variant, .wide = true };
+        },
+        else => .{ .tag = tag },
+    };
+}
+
+/// The 16-bit op that widens a row op (prepared envelopes also widen deletes).
+fn wideRowOp(tag: Op) Op {
+    return switch (tag) {
+        .insert => .insert_wide,
+        .update => .update_wide,
+        .delete => .delete_wide,
+        else => unreachable,
+    };
+}
 
 pub fn ChangeLog(comptime config: types.Config) type {
     const V = types.Values(config);
@@ -376,6 +455,9 @@ pub fn ChangeLog(comptime config: types.Config) type {
     };
     const RC = routine_catalog.Catalog(config);
     const O = catalog_objects.Objects(config);
+    const Column = S.ColumnNumber;
+    // A table slot in the validation overlay (wider than a byte past 256 tables).
+    const TableSlot = if (config.tables <= 256) u8 else u16;
     return struct {
         // ----- encoding -------------------------------------------------
 
@@ -711,7 +793,24 @@ pub fn ChangeLog(comptime config: types.Config) type {
         }
 
         pub fn encodeDefinition(writer: *Writer, table: *const S.Table) Error!void {
-            var v9 = false;
+            return encodeDefinitionWith(writer, table, false);
+        }
+
+        /// Whether a definition needs format 10: a column number or count
+        /// that does not fit a byte (key and INCLUDE columns are below the
+        /// column count; a referenced column belongs to another table).
+        fn wideDefinition(table: *const S.Table) bool {
+            if (table.column_count > 0xff or table.constraint_count > 0xff or table.index_count > 0xff or table.depend_count > 0xff) return true;
+            for (table.constraints[0..table.constraint_count]) |*constraint| {
+                if (constraint.kind == .foreign) for (constraint.refColumns()) |column| if (column > 0xff) return true;
+            }
+            return false;
+        }
+
+        /// `force_wide`: ALTER sources that need format 10 (encodeAlter).
+        fn encodeDefinitionWith(writer: *Writer, table: *const S.Table, force_wide: bool) Error!void {
+            const wide = force_wide or wideDefinition(table);
+            var v9 = wide;
             for (table.columns[0..table.column_count]) |*column| v9 = v9 or enumColumn(column.data_type);
             var v8 = v9;
             for (table.columns[0..table.column_count]) |*column| v8 = v8 or columnExtended(column);
@@ -724,8 +823,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
             const v3 = v4 or S.extended(table);
             const extended = v3 or table.namespace != public_namespace or table.constraint_count != 0;
             try writer.name(table.name.slice());
-            try writer.int(u16, if (v9) enum_column_format_version else if (v8) column_extension_format_version else if (v7) not_valid_format_version else if (v6) default_identity_format_version else if (v5) primary_index_identity_format_version else if (v4) constraint_identity_format_version else if (v3) extensions_format_version else if (extended) definition_format_version else expr_format_version);
-            try writer.int(u8, @intCast(table.column_count));
+            try writer.int(u16, if (wide) wide_format_version else if (v9) enum_column_format_version else if (v8) column_extension_format_version else if (v7) not_valid_format_version else if (v6) default_identity_format_version else if (v5) primary_index_identity_format_version else if (v4) constraint_identity_format_version else if (v3) extensions_format_version else if (extended) definition_format_version else expr_format_version);
+            try writer.number(wide, table.column_count);
             for (table.columns[0..table.column_count]) |*column| {
                 try writer.name(column.name.slice());
                 try writer.int(u32, if (column.data_type == .mysql_bigint_unsigned) mysql_unsigned_type else if (types.elementData(column.data_type) == .enum_value) enum_array_type else types.typeOid(column.data_type));
@@ -738,20 +837,20 @@ pub fn ChangeLog(comptime config: types.Config) type {
             }
             if (!extended) return;
             try writer.int(u32, table.namespace);
-            try writer.int(u8, @intCast(table.constraint_count));
+            try writer.number(wide, table.constraint_count);
             for (table.constraints[0..table.constraint_count]) |*constraint| {
                 try writer.int(u8, @intFromEnum(constraint.kind));
                 try writer.name(constraint.name.slice());
                 try writer.int(u8, @as(u8, @intFromBool(constraint.nulls_not_distinct)) | (@as(u8, @intFromBool(constraint.deferrable)) << 1) | (@as(u8, @intFromBool(constraint.initially_deferred)) << 2) | (@as(u8, @intFromBool(constraint.not_valid)) << 3) | (@as(u8, @intFromBool(constraint.not_enforced)) << 4) | (@as(u8, @intFromBool(constraint.match_full)) << 5));
-                try writer.int(u8, constraint.column_count);
-                try writer.bytes(constraint.keyColumns());
+                try writer.number(wide, constraint.column_count);
+                for (constraint.keyColumns()) |column| try writer.number(wide, column);
                 const text = constraint.expression.slice();
                 try writer.int(u16, try shortLength(text.len));
                 try writer.bytes(text);
                 switch (constraint.kind) {
                     .foreign => {
                         try writer.int(u32, constraint.ref_oid);
-                        try writer.bytes(constraint.refColumns());
+                        for (constraint.refColumns()) |column| try writer.number(wide, column);
                         try writer.int(u8, @intFromEnum(constraint.on_delete));
                         try writer.int(u8, @intFromEnum(constraint.on_update));
                     },
@@ -761,7 +860,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
             }
             if (!v3) return;
             try writer.int(u8, table.relkind);
-            try writer.int(u8, @intCast(table.index_count));
+            try writer.number(wide, table.index_count);
             for (table.indexes[0..table.index_count]) |*index| {
                 try writer.int(u32, index.oid);
                 try writer.name(index.name.slice());
@@ -773,12 +872,12 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 for (index.opclasses[0..index.key_count]) |code| classes = classes or code != 0;
                 try writer.int(u8, @as(u8, @intFromBool(index.unique)) | (@as(u8, @intFromBool(index.nulls_not_distinct)) << 1) | (@as(u8, @intFromBool(index.hash)) << 2) |
                     (@as(u8, @intFromBool(classes)) << 3) | (index.method << 4));
-                try writer.int(u8, index.key_count);
-                try writer.bytes(index.keyColumns());
+                try writer.number(wide, index.key_count);
+                for (index.keyColumns()) |column| try writer.number(wide, if (column != S.expression_key) @as(usize, column) else if (wide) 0xffff else 0xff);
                 try writer.bytes(index.options[0..index.key_count]);
                 if (classes) try writer.bytes(index.opclasses[0..index.key_count]);
-                try writer.int(u8, index.include_count);
-                try writer.bytes(index.includes[0..index.include_count]);
+                try writer.number(wide, index.include_count);
+                for (index.includes[0..index.include_count]) |column| try writer.number(wide, column);
                 for ([_][]const u8{ index.expressions.slice(), index.predicate.slice() }) |text| {
                     try writer.int(u16, try shortLength(text.len));
                     try writer.bytes(text);
@@ -788,12 +887,12 @@ pub fn ChangeLog(comptime config: types.Config) type {
             try writer.int(u16, @intCast(query.len));
             try writer.bytes(query);
             try writer.int(u8, @intFromBool(table.populated));
-            try writer.int(u8, @intCast(table.depend_count));
+            try writer.number(wide, table.depend_count);
             for (table.depends[0..table.depend_count]) |oid| try writer.int(u32, oid);
             try writer.int(u32, table.parent);
             const partition = &table.partition;
             try writer.int(u8, @intFromEnum(partition.strategy));
-            try writer.int(u8, partition.key);
+            try writer.number(wide, partition.key);
             try writer.int(u8, @intFromEnum(partition.bound));
             try writer.int(u8, partition.count);
             try writer.int(u8, partition.unbounded);
@@ -829,7 +928,12 @@ pub fn ChangeLog(comptime config: types.Config) type {
             const operation: Op = if (scoped)
                 if (seq.owner == 0) .create_scoped_sequence else if (serial) .create_scoped_serial_sequence else .create_scoped_identity_sequence
             else if (seq.spec.cache != 1) .create_sequence_cached else .create_sequence;
-            try writer.op(operation);
+            // An owner column past 255: op 30 names the op it widens.
+            const wide = seq.owner_column > 0xff;
+            if (wide) {
+                try writer.op(.create_sequence_wide);
+                try writer.int(u8, @intFromEnum(operation));
+            } else try writer.op(operation);
             try writer.int(u32, seq.oid);
             try writer.name(seq.name.slice());
             try writer.int(u32, seq.spec.type_oid);
@@ -839,7 +943,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
             try writer.int(i64, seq.spec.start);
             try writer.int(u8, @intFromBool(seq.spec.cycle));
             try writer.int(u32, seq.owner);
-            try writer.int(u8, seq.owner_column);
+            try writer.number(wide, seq.owner_column);
             if (scoped or seq.spec.cache != 1) try writer.int(i64, seq.spec.cache);
             if (scoped) try writer.int(u32, seq.namespace);
         }
@@ -858,7 +962,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
         }
 
         pub fn encodeAlterSequence(writer: *Writer, seq: anytype, ownership_changed: bool) Error!void {
-            try writer.op(if (ownership_changed) .alter_sequence_ownership else .alter_sequence);
+            const wide = ownership_changed and seq.owner_column > 0xff;
+            try writer.op(if (wide) .alter_sequence_ownership_wide else if (ownership_changed) .alter_sequence_ownership else .alter_sequence);
             try writer.int(u32, seq.oid);
             try writer.int(u32, seq.spec.type_oid);
             try writer.int(i64, seq.spec.increment);
@@ -871,7 +976,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
             try writer.int(u8, @intFromBool(seq.is_called));
             if (ownership_changed) {
                 try writer.int(u32, seq.owner);
-                try writer.int(u8, seq.owner_column);
+                try writer.number(wide, seq.owner_column);
             }
         }
 
@@ -899,50 +1004,70 @@ pub fn ChangeLog(comptime config: types.Config) type {
 
         /// ALTER TABLE: the definition after the statement and how each new
         /// column is obtained from the previous one.
-        pub fn encodeAlter(writer: *Writer, table: *const S.Table, sources: []const u8, fills: []const V.Cell) Error!void {
+        pub fn encodeAlter(writer: *Writer, table: *const S.Table, sources: []const Column, fills: []const V.Cell) Error!void {
             try writer.op(.alter_table);
             try writer.int(u32, table.oid);
-            try encodeDefinition(writer, table);
+            const wide = wideSources(table, sources, 0xff);
+            try encodeDefinitionWith(writer, table, wide);
             for (sources, 0..) |origin, column| {
-                try writer.int(u8, origin);
-                if (origin == 0xff) try encodeValue(writer, &fills[column]);
+                try writer.number(wide, sourceCode(wide, origin));
+                if (origin == S.added_column) try encodeValue(writer, &fills[column]);
             }
             try encodeViewOptions(writer, table);
+        }
+
+        /// Format 10 for an ALTER: the definition needs it, or a source
+        /// reaches the byte sentinels (`limit`: 0xff for op 12, 0xfe for op
+        /// 105, whose 0xfe marks a rewritten column).
+        fn wideSources(table: *const S.Table, sources: []const Column, limit: u16) bool {
+            if (wideDefinition(table)) return true;
+            for (sources) |origin| if (origin != S.added_column and origin >= limit) return true;
+            return false;
+        }
+
+        /// A source as logged: the old column, or the added-column sentinel.
+        fn sourceCode(wide: bool, origin: Column) u16 {
+            return if (origin != S.added_column) origin else if (wide) 0xffff else 0xff;
         }
 
         /// ALTER COLUMN TYPE (op 105): the definition, each new column's
         /// source (0xfe + old index for a rewritten one) and the row count;
         /// encodeRewriteRow follows for each of the `rows` rows.
-        pub fn encodeAlterRewrite(writer: *Writer, table: *const S.Table, sources: []const u8, fills: []const V.Cell, rewritten: []const bool, rows: u32) Error!void {
+        pub fn encodeAlterRewrite(writer: *Writer, table: *const S.Table, sources: []const Column, fills: []const V.Cell, rewritten: []const bool, rows: u32) Error!void {
             try writer.op(.alter_table_rewrite);
             try writer.int(u32, table.oid);
-            try encodeDefinition(writer, table);
+            const wide = wideSources(table, sources, 0xfe);
+            try encodeDefinitionWith(writer, table, wide);
             for (sources, 0..) |origin, column| {
                 if (rewritten[column]) {
-                    try writer.int(u8, 0xfe);
-                    try writer.int(u8, origin);
+                    try writer.number(wide, if (wide) 0xfffe else 0xfe);
+                    try writer.number(wide, origin);
                     continue;
                 }
-                try writer.int(u8, origin);
-                if (origin == 0xff) try encodeValue(writer, &fills[column]);
+                try writer.number(wide, sourceCode(wide, origin));
+                if (origin == S.added_column) try encodeValue(writer, &fills[column]);
             }
             try writer.int(u32, rows);
         }
 
+        /// An op 105 row: its cell count is u16 past 255 cells (the
+        /// definition then has more than 255 columns).
         pub fn encodeRewriteRow(writer: *Writer, rowid: u64, cells: []const V.Cell) Error!void {
             try writer.int(u64, rowid);
-            try encodeCells(writer, cells);
+            try encodeCells(writer, cells, cells.len > 0xff);
         }
 
+        /// Ops 3 / 4, or 26 / 27 for a row of more than 255 cells.
         pub fn encodeRow(writer: *Writer, tag: Op, oid: u32, rowid: u64, cells: []const V.Cell) Error!void {
-            try writer.op(tag);
+            const wide = cells.len > 0xff;
+            try writer.op(if (wide) wideRowOp(tag) else tag);
             try writer.int(u32, oid);
             try writer.int(u64, rowid);
-            try encodeCells(writer, cells);
+            try encodeCells(writer, cells, wide);
         }
 
-        fn encodeCells(writer: *Writer, cells: []const V.Cell) Error!void {
-            try writer.int(u8, @intCast(cells.len));
+        fn encodeCells(writer: *Writer, cells: []const V.Cell, wide: bool) Error!void {
+            try writer.number(wide, cells.len);
             for (cells) |*cell| try encodeValue(writer, cell);
         }
 
@@ -950,11 +1075,12 @@ pub fn ChangeLog(comptime config: types.Config) type {
         /// Its separate envelope also records before-images for exact replay
         /// against the committed state at the decision or end of recovery.
         pub fn encodePreparedRow(writer: *Writer, tag: Op, oid: u32, rowid: u64, old: []const V.Cell, new: []const V.Cell) Error!void {
-            try writer.op(tag);
+            const wide = (tag != .insert and old.len > 0xff) or (tag != .delete and new.len > 0xff);
+            try writer.op(if (wide) wideRowOp(tag) else tag);
             try writer.int(u32, oid);
             try writer.int(u64, rowid);
-            if (tag != .insert) try encodeCells(writer, old);
-            if (tag != .delete) try encodeCells(writer, new);
+            if (tag != .insert) try encodeCells(writer, old, wide);
+            if (tag != .delete) try encodeCells(writer, new, wide);
         }
 
         pub const PreparedRow = struct {
@@ -978,22 +1104,24 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     if (self.reader.position != self.reader.bytes.len) return error.InvalidChangeRecord;
                     return null;
                 }
-                const tag: Op = switch (try self.reader.int(u8)) {
-                    @intFromEnum(Op.insert) => .insert,
-                    @intFromEnum(Op.update) => .update,
-                    @intFromEnum(Op.delete) => .delete,
+                const raw = try self.reader.int(u8);
+                const tag: Op = switch (raw) {
+                    @intFromEnum(Op.insert), @intFromEnum(Op.insert_wide) => .insert,
+                    @intFromEnum(Op.update), @intFromEnum(Op.update_wide) => .update,
+                    @intFromEnum(Op.delete), @intFromEnum(Op.delete_wide) => .delete,
                     else => return error.InvalidChangeRecord,
                 };
+                const wide = raw == @intFromEnum(Op.insert_wide) or raw == @intFromEnum(Op.update_wide) or raw == @intFromEnum(Op.delete_wide);
                 var row: PreparedRow = .{ .tag = tag, .oid = try self.reader.int(u32), .rowid = try self.reader.int(u64) };
                 if (row.oid == 0 or row.rowid == 0 or row.rowid == 0xffffffffffffffff) return error.InvalidChangeRecord;
-                if (tag != .insert) row.old_count = try self.readCells(old);
-                if (tag != .delete) row.new_count = try self.readCells(new);
+                if (tag != .insert) row.old_count = try self.readCells(old, wide);
+                if (tag != .delete) row.new_count = try self.readCells(new, wide);
                 self.remaining -= 1;
                 return row;
             }
 
-            fn readCells(self: *PreparedReader, row: *V.Row) Error!usize {
-                const count = try self.reader.int(u8);
+            fn readCells(self: *PreparedReader, row: *V.Row, wide: bool) Error!usize {
+                const count = try self.reader.number(wide);
                 if (count == 0 or count > config.columns) return error.InvalidChangeRecord;
                 row.* = .{};
                 for (row.cells[0..count]) |*cell| cell.* = (try decodeValue(&self.reader)).cell;
@@ -1018,28 +1146,30 @@ pub fn ChangeLog(comptime config: types.Config) type {
         pub fn encodeDurableCounters(writer: *Writer, next_oid: u32, next_constraint_oid: u32, next_default_oid: u32, tables: *const [config.tables]S.Table, skip: *const [config.tables]bool) Error!void {
             const tag: Op = if (next_default_oid != first_oid) .catalog_counters_with_defaults else
                 if (next_constraint_oid != first_oid) .catalog_counters_with_constraints else .catalog_counters;
-            try writer.op(tag);
-            try writer.int(u32, next_oid);
             // Committed tables only: a dropped or ALTERed slot awaiting
             // reclamation, or an uncommitted one, has no replayed OID.
-            var count: u8 = 0;
+            var count: u32 = 0;
             for (tables, skip) |*table, skipped| if (S.committedTable(table) and !skipped) {
                 count += 1;
             };
-            try writer.int(u8, count);
+            // More than 255 tables: op 29 counts them in u32 (with both OIDs).
+            const wide = count > 0xff;
+            try writer.op(if (wide) .catalog_counters_wide else tag);
+            try writer.int(u32, next_oid);
+            if (wide) try writer.int(u32, count) else try writer.int(u8, @intCast(count));
             for (tables, skip) |*table, skipped| if (S.committedTable(table) and !skipped) {
                 try writer.int(u32, table.oid);
                 try writer.int(u64, table.next_rowid);
             };
-            if (tag != .catalog_counters) try writer.int(u32, next_constraint_oid);
-            if (tag == .catalog_counters_with_defaults) try writer.int(u32, next_default_oid);
+            if (wide or tag != .catalog_counters) try writer.int(u32, next_constraint_oid);
+            if (wide or tag == .catalog_counters_with_defaults) try writer.int(u32, next_default_oid);
         }
 
         // ----- validation overlay ---------------------------------------
 
         const RowEntry = struct {
             epoch: u32 = 0,
-            table: u8 = 0,
+            table: TableSlot = 0,
             live: bool = false,
             has_key: bool = false,
             /// Listed by the current op 105 (each row once, ddl-alter).
@@ -1050,7 +1180,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
 
         const KeyEntry = struct {
             epoch: u32 = 0,
-            table: u8 = 0,
+            table: TableSlot = 0,
             hash: usize = 0,
             rowid: u64 = 0,
         };
@@ -1116,7 +1246,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
             namespace: u32 = public_namespace,
             name: V.Name = .{},
             owner: u32 = 0,
-            owner_column: u8 = 0,
+            owner_column: Column = 0,
             identity: bool = false,
         };
         const VSchema = struct { live: bool = false, oid: u32 = 0, owner: u32 = catalog_objects.bootstrap_role, private_usage: bool = false, name: V.Name = .{} };
@@ -1386,9 +1516,10 @@ pub fn ChangeLog(comptime config: types.Config) type {
             };
         }
 
-        const SequenceDefinition = struct { oid: u32, name: V.Name, spec: sequence.Spec, owner: u32, owner_column: u8, namespace: u32 = public_namespace };
+        const SequenceDefinition = struct { oid: u32, name: V.Name, spec: sequence.Spec, owner: u32, owner_column: Column, namespace: u32 = public_namespace };
 
-        fn decodeCreateSequence(reader: *Reader, tag: u8) Error!SequenceDefinition {
+        /// `wide`: op 30 (a u16 owner column).
+        fn decodeCreateSequence(reader: *Reader, tag: u8, wide: bool) Error!SequenceDefinition {
             var out: SequenceDefinition = .{ .oid = try reader.int(u32), .name = .{}, .spec = .{}, .owner = 0, .owner_column = 0 };
             const seq_name = try reader.name();
             if (!validName(seq_name)) return error.InvalidChangeRecord;
@@ -1403,7 +1534,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
             if (cycle > 1) return error.InvalidChangeRecord;
             out.spec.cycle = cycle == 1;
             out.owner = try reader.int(u32);
-            out.owner_column = try reader.int(u8);
+            out.owner_column = std.math.cast(Column, try reader.number(wide)) orelse return error.ChangeRecordConflict;
             if (tag == @intFromEnum(Op.create_sequence_cached)) {
                 out.spec.cache = try reader.int(i64);
                 if (out.spec.cache <= 1) return error.InvalidChangeRecord;
@@ -1520,11 +1651,11 @@ pub fn ChangeLog(comptime config: types.Config) type {
             return if (comptime external_overlay) scratch.rows.len - 1 else mask;
         }
 
-        fn rowHome(scratch: *const Scratch, table: u8, rowid: u64) usize {
+        fn rowHome(scratch: *const Scratch, table: TableSlot, rowid: u64) usize {
             return storage.mix(rowid ^ (@as(u64, table) << 56)) & maskOf(scratch);
         }
 
-        fn keyHome(scratch: *const Scratch, table: u8, hash: usize) usize {
+        fn keyHome(scratch: *const Scratch, table: TableSlot, hash: usize) usize {
             return storage.mix(@as(u64, hash) ^ (@as(u64, table) << 56)) & maskOf(scratch);
         }
 
@@ -1566,7 +1697,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
             scratch.epoch = 0;
         }
 
-        fn findRow(scratch: *Scratch, table: u8, rowid: u64) ?usize {
+        fn findRow(scratch: *Scratch, table: TableSlot, rowid: u64) ?usize {
             var position = rowHome(scratch, table, rowid);
             while (true) {
                 const entry = &scratch.rows[position];
@@ -1606,7 +1737,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
             scratch.rows[hole].epoch = scratch.epoch -% 1;
         }
 
-        fn putKey(scratch: *Scratch, table: u8, hash: usize, rowid: u64) Error!void {
+        fn putKey(scratch: *Scratch, table: TableSlot, hash: usize, rowid: u64) Error!void {
             var position = keyHome(scratch, table, hash);
             var probes: usize = 0;
             while (scratch.keys[position].epoch == scratch.epoch) : (position = (position + 1) & maskOf(scratch)) {
@@ -1632,7 +1763,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
             scratch.keys[hole].epoch = scratch.epoch -% 1;
         }
 
-        fn removeKey(scratch: *Scratch, table: u8, hash: usize, rowid: u64) void {
+        fn removeKey(scratch: *Scratch, table: TableSlot, hash: usize, rowid: u64) void {
             var position = keyHome(scratch, table, hash);
             while (scratch.keys[position].epoch == scratch.epoch) : (position = (position + 1) & maskOf(scratch)) {
                 const entry = &scratch.keys[position];
@@ -1646,7 +1777,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
         /// Removes every overlay entry of a dropped table slot. Backward
         /// shifts only move entries into the current or a later hole, so
         /// re-checking the same position visits every entry.
-        fn purge(scratch: *Scratch, table: u8) void {
+        fn purge(scratch: *Scratch, table: TableSlot) void {
             var position: usize = 0;
             while (position < scratch.rows.len) {
                 const entry = &scratch.rows[position];
@@ -2141,6 +2272,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
             primary_constraint_oid: u32 = 0,
             primary_index_oid: u32 = 0,
             extras: S.Extras = .{},
+            /// Format 10: 16-bit column numbers (also in the ALTER sources).
+            wide: bool = false,
 
             fn keyed(self: *const Definition) bool {
                 for (self.columns[0..self.count]) |*column| if (column.primary_key) return true;
@@ -2170,7 +2303,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
         fn decodeConstraints(reader: *Reader, out: *Definition, version: u16) Error!void {
             const v3 = version >= extensions_format_version;
             out.namespace = try reader.int(u32);
-            const count = try reader.int(u8);
+            const wide = out.wide;
+            const count = try reader.number(wide);
             if (count > S.constraint_capacity) return error.ChangeRecordConflict;
             var primary_entries: usize = 0;
             var flagged: ?usize = null;
@@ -2200,13 +2334,14 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 if (constraint.match_full and constraint.kind != .foreign) return error.InvalidChangeRecord;
                 if ((constraint.not_valid or constraint.not_enforced) and constraint.kind != .check and constraint.kind != .foreign) return error.InvalidChangeRecord;
                 if (constraint.initially_deferred and !constraint.deferrable) return error.InvalidChangeRecord;
-                constraint.column_count = try reader.int(u8);
-                if (constraint.column_count > out.count) return error.InvalidChangeRecord;
-                const columns = try reader.take(constraint.column_count);
-                for (columns, 0..) |column, position| {
+                const key_count = try reader.number(wide);
+                if (key_count > out.count) return error.InvalidChangeRecord;
+                constraint.column_count = @intCast(key_count);
+                for (0..key_count) |position| {
+                    const column = try reader.number(wide);
                     if (column >= out.count) return error.InvalidChangeRecord;
-                    for (columns[0..position]) |previous| if (previous == column) return error.InvalidChangeRecord;
-                    constraint.columns[position] = column;
+                    for (constraint.columns[0..position]) |previous| if (previous == column) return error.InvalidChangeRecord;
+                    constraint.columns[position] = @intCast(column);
                 }
                 const text_len = try reader.int(u16);
                 if (text_len > config.text_bytes) return error.ChangeRecordConflict;
@@ -2220,9 +2355,11 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         if (constraint.column_count == 0 or text_len != 0 or constraint.nulls_not_distinct) return error.InvalidChangeRecord;
                         constraint.ref_oid = try reader.int(u32);
                         if (constraint.ref_oid < first_oid) return error.InvalidChangeRecord;
-                        const referenced = try reader.take(constraint.column_count);
-                        @memcpy(constraint.ref_columns[0..constraint.column_count], referenced);
-                        for (referenced) |column| if (column >= config.columns) return error.InvalidChangeRecord;
+                        for (constraint.ref_columns[0..constraint.column_count]) |*referenced| {
+                            const column = try reader.number(wide);
+                            if (column >= config.columns) return error.InvalidChangeRecord;
+                            referenced.* = @intCast(column);
+                        }
                         const on_delete = try reader.int(u8);
                         const on_update = try reader.int(u8);
                         if (on_delete > 4 or on_update > 4) return error.InvalidChangeRecord;
@@ -2271,7 +2408,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 'r', 'v', 'm', 'p' => {},
                 else => return error.InvalidChangeRecord,
             }
-            const index_count = try reader.int(u8);
+            const wide = out.wide;
+            const index_count = try reader.number(wide);
             if (index_count > S.index_capacity) return error.ChangeRecordConflict;
             extras.index_count = index_count;
             for (extras.indexes[0..index_count], 0..) |*index, position| {
@@ -2292,9 +2430,14 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 index.hash = flags & 4 != 0;
                 index.method = flags >> 4;
                 if (index.method >= index_catalog.method_count or (index.hash and index.method != 0)) return error.InvalidChangeRecord;
-                index.key_count = try reader.int(u8);
-                if (index.key_count == 0 or index.key_count > config.columns) return error.InvalidChangeRecord;
-                @memcpy(index.keys[0..index.key_count], try reader.take(index.key_count));
+                const key_count = try reader.number(wide);
+                if (key_count == 0 or key_count > config.columns) return error.InvalidChangeRecord;
+                index.key_count = @intCast(key_count);
+                // An expression element: 0xff (0xffff in format 10).
+                for (index.keys[0..key_count]) |*key| {
+                    const column = try reader.number(wide);
+                    key.* = if (column == @as(u16, if (wide) 0xffff else 0xff)) S.expression_key else if (column < out.count) @intCast(column) else return error.InvalidChangeRecord;
+                }
                 @memcpy(index.options[0..index.key_count], try reader.take(index.key_count));
                 index.opclasses = @splat(0);
                 if (flags & 8 != 0) {
@@ -2318,11 +2461,15 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     if (option > 3) return error.InvalidChangeRecord;
                     if (column == S.expression_key) expressions += 1 else if (column >= out.count) return error.InvalidChangeRecord;
                 }
-                index.include_count = try reader.int(u8);
-                if (index.include_count > config.columns) return error.InvalidChangeRecord;
+                const include_count = try reader.number(wide);
+                if (include_count > config.columns) return error.InvalidChangeRecord;
+                index.include_count = @intCast(include_count);
                 if (index.method != 0 and index.include_count != 0) return error.InvalidChangeRecord;
-                @memcpy(index.includes[0..index.include_count], try reader.take(index.include_count));
-                for (index.includes[0..index.include_count]) |column| if (column >= out.count) return error.InvalidChangeRecord;
+                for (index.includes[0..include_count]) |*include| {
+                    const column = try reader.number(wide);
+                    if (column >= out.count) return error.InvalidChangeRecord;
+                    include.* = @intCast(column);
+                }
                 try decodeText(reader, &index.expressions);
                 try decodeText(reader, &index.predicate);
                 var parts: usize = if (index.expressions.len == 0) 0 else 1;
@@ -2345,13 +2492,13 @@ pub fn ChangeLog(comptime config: types.Config) type {
             const populated = try reader.int(u8);
             if (populated > 1) return error.InvalidChangeRecord;
             extras.populated = populated == 1;
-            extras.depend_count = try reader.int(u8);
+            extras.depend_count = try reader.number(wide);
             if (extras.depend_count > config.tables) return error.ChangeRecordConflict;
             for (extras.depends[0..extras.depend_count]) |*oid| oid.* = try reader.int(u32);
             extras.parent = try reader.int(u32);
             const partition = &extras.partition;
             const strategy = try reader.int(u8);
-            partition.key = try reader.int(u8);
+            partition.key = std.math.cast(Column, try reader.number(wide)) orelse return error.InvalidChangeRecord;
             const bound = try reader.int(u8);
             partition.count = try reader.int(u8);
             partition.unbounded = try reader.int(u8);
@@ -2370,8 +2517,9 @@ pub fn ChangeLog(comptime config: types.Config) type {
             out.name.len = table_name.len;
             @memcpy(out.name.bytes[0..table_name.len], table_name);
             const version = try reader.int(u16);
-            if (version < expr_format_version or version > enum_column_format_version) return error.UnsupportedLogVersion;
-            out.count = try reader.int(u8);
+            if (version < expr_format_version or version > wide_format_version) return error.UnsupportedLogVersion;
+            out.wide = version >= wide_format_version;
+            out.count = try reader.number(out.wide);
             if (out.count == 0) return error.InvalidChangeRecord;
             if (out.count > config.columns) return error.ChangeRecordConflict;
             var has_primary = false;
@@ -2476,7 +2624,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
             }
         }
 
-        pub fn assignDefaultOids(columns: []V.Column, previous: []const V.Column, sources: []const u8, next: *u32) Error!void {
+        pub fn assignDefaultOids(columns: []V.Column, previous: []const V.Column, sources: []const Column, next: *u32) Error!void {
             for (columns, 0..) |*column, index| {
                 column.default_oid = 0;
                 if (column.default_kind != .default and column.default_kind != .generated) continue;
@@ -2493,7 +2641,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
             }
         }
 
-        fn resolveDefaultOids(definition: *Definition, previous: []const V.Column, sources: []const u8, next: *u32) Error!void {
+        fn resolveDefaultOids(definition: *Definition, previous: []const V.Column, sources: []const Column, next: *u32) Error!void {
             const columns = definition.columns[0..definition.count];
             // A version with persisted identities encodes all expressions.
             for (columns) |*column| {
@@ -2504,7 +2652,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
             try assignDefaultOids(columns, previous, sources, next);
         }
 
-        fn validateDefaultOids(scratch: *const Scratch, definition: *const Definition, replaced: ?usize, sources: []const u8) Error!void {
+        fn validateDefaultOids(scratch: *const Scratch, definition: *const Definition, replaced: ?usize, sources: []const Column) Error!void {
             for (definition.columns[0..definition.count], 0..) |*column, position| {
                 if (column.default_oid == 0) continue;
                 for (&scratch.tables, 0..) |*table, index| {
@@ -2566,14 +2714,15 @@ pub fn ChangeLog(comptime config: types.Config) type {
             return true;
         }
 
-        fn findVTable(scratch: *Scratch, oid: u32) Error!u8 {
+        fn findVTable(scratch: *Scratch, oid: u32) Error!TableSlot {
             for (&scratch.tables, 0..) |*table, index| if (table.live and table.oid == oid) return @intCast(index);
             return error.ChangeRecordConflict;
         }
 
         /// Decodes `count` values for the table into row, checking types.
-        fn decodeRow(reader: *Reader, table: *const VTable, row: *V.Row, key_offset: *u32, value_units: *usize) Error!void {
-            const count = try reader.int(u8);
+        /// `wide`: a u16 cell count (ops 26 / 27, op 105 rows past 255 cells).
+        fn decodeRow(reader: *Reader, table: *const VTable, row: *V.Row, key_offset: *u32, value_units: *usize, wide: bool) Error!void {
+            const count = try reader.number(wide);
             if (count != table.column_count) return error.ChangeRecordConflict;
             // Each row's long arrays and records are rebuilt afresh (only
             // this row's checks read them).
@@ -2591,7 +2740,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
             value_units.* = @addWithOverflow(value_units.*, try outOfLineUnits(row.cells[0..count]))[0];
         }
 
-        fn rowExists(db: anytype, scratch: *Scratch, table: u8, rowid: u64) bool {
+        fn rowExists(db: anytype, scratch: *Scratch, table: TableSlot, rowid: u64) bool {
             if (findRow(scratch, table, rowid)) |position| return scratch.rows[position].live;
             const vt = &scratch.tables[table];
             if (!vt.base or rowid >= vt.base_next_rowid) return false;
@@ -2600,7 +2749,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
             return S.visible(entry, slot) != null;
         }
 
-        fn keyTaken(db: anytype, scratch: *Scratch, record: []const u8, table: u8, key: *const V.Cell, exclude: u64) Error!bool {
+        fn keyTaken(db: anytype, scratch: *Scratch, record: []const u8, table: TableSlot, key: *const V.Cell, exclude: u64) Error!bool {
             const vt = &scratch.tables[table];
             if (vt.base) {
                 const entry = &db.tables[table];
@@ -2642,7 +2791,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
         /// each once, complete and typed by the new definition, with unique
         /// keys. A rewritten key column leaves the database's key index
         /// stale, so the overlay then holds every row and key of the table.
-        fn validateRewriteRows(db: anytype, scratch: *Scratch, record: []const u8, reader: *Reader, index: u8, rewritten: *const [config.columns]bool, row: *V.Row, extras: *const S.Extras) Error!void {
+        fn validateRewriteRows(db: anytype, scratch: *Scratch, record: []const u8, reader: *Reader, index: TableSlot, rewritten: *const [config.columns]bool, row: *V.Row, extras: *const S.Extras) Error!void {
             const vt = &scratch.tables[index];
             var any = false;
             for (rewritten[0..vt.column_count]) |flag| any = any or flag;
@@ -2670,7 +2819,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 const existing = findRow(scratch, index, rowid);
                 if (existing) |position| if (scratch.rows[position].rewritten) return error.InvalidChangeRecord;
                 var key_offset: u32 = 0;
-                try decodeRow(reader, vt, row, &key_offset, &scratch.value_units);
+                try decodeRow(reader, vt, row, &key_offset, &scratch.value_units, vt.column_count > 0xff);
                 // Each ordered index entry fits this database's index_key_bytes.
                 for (extras.indexes[0..extras.index_count]) |*entry| if (!S.entryFits(entry, row.cells[0..vt.column_count])) return error.ChangeRecordConflict;
                 if (vt.primary) |column| {
@@ -2690,7 +2839,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
             if (rekey) vt.base = false;
         }
 
-        fn validateLatePrimary(db: anytype, scratch: *Scratch, record: []const u8, index: usize, columns: []const u8, definitions: []const V.Column) Error!void {
+        fn validateLatePrimary(db: anytype, scratch: *Scratch, record: []const u8, index: usize, columns: []const Column, definitions: []const V.Column) Error!void {
             if (!db.replayQuiescent()) return error.ChangeRecordConflict;
             const table = &db.tables[index];
             const bank = table.key_index[0..];
@@ -2822,7 +2971,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
             var check_collations = false;
             var image_sequence: SequenceDefinition = undefined;
             for (0..count) |part| {
-                const tag = try reader.int(u8);
+                const op_tag = try readOp(&reader);
+                const tag = op_tag.tag;
                 if (comptime base_image) {
                     const required = if (base_sequence and part == 1) Op.sequence else image.op;
                     const cached_definition = base_sequence and part == 0 and tag == @intFromEnum(Op.create_sequence_cached);
@@ -2900,23 +3050,25 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         try compositeColumns(scratch, &definition);
                         if (!types.same(definition.name.slice(), vt.name.slice()) and nameTaken(scratch, definition.name.slice(), vt.namespace)) return error.ChangeRecordConflict;
                         // ALTER COLUMN TYPE (op 105, ddl-alter): 0xfe marks a
-                        // rewritten column, followed by its old position.
+                        // rewritten column, followed by its old position;
+                        // 0xff an added one (0xfffe / 0xffff in format 10).
                         const rewrite = tag == @intFromEnum(Op.alter_table_rewrite);
+                        const wide = definition.wide;
                         var rewritten: [config.columns]bool = @splat(false);
-                        var sources: [config.columns]u8 = undefined;
+                        var sources: [config.columns]Column = undefined;
                         var used: [config.columns]bool = @splat(false);
                         for (definition.columns[0..definition.count], 0..) |*column, position| {
-                            var origin = try reader.int(u8);
-                            if (rewrite and origin == 0xfe) {
-                                origin = try reader.int(u8);
+                            var origin = try reader.number(wide);
+                            if (rewrite and origin == @as(u16, if (wide) 0xfffe else 0xfe)) {
+                                origin = try reader.number(wide);
                                 if (origin >= vt.column_count or used[origin]) return error.ChangeRecordConflict;
                                 used[origin] = true;
-                                sources[position] = origin;
+                                sources[position] = @intCast(origin);
                                 rewritten[position] = true;
                                 continue;
                             }
-                            sources[position] = origin;
-                            if (origin == 0xff) {
+                            if (origin == @as(u16, if (wide) 0xffff else 0xff)) {
+                                sources[position] = S.added_column;
                                 const fill = (try decodeValue(&reader)).cell;
                                 V.validate(column, &fill) catch |err| {
                                     // A NULL fill under NOT NULL is valid only for an empty table.
@@ -2926,6 +3078,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                             }
                             if (origin >= vt.column_count or used[origin]) return error.ChangeRecordConflict;
                             used[origin] = true;
+                            sources[position] = @intCast(origin);
                             const previous = &vt.columns[origin];
                             if (previous.data_type != column.data_type or previous.typmod != column.typmod) return error.ChangeRecordConflict;
                         }
@@ -2950,7 +3103,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                             for (sources[0..definition.count], 0..) |source, column| {
                                 if (source != column or !types.same(vt.columns[column].name.slice(), definition.columns[column].name.slice())) return error.ChangeRecordConflict;
                             }
-                            const scalar = [1]u8{@intCast(primary orelse 0)};
+                            const scalar = [1]Column{@intCast(primary orelse 0)};
                             const columns = if (primary != null) &scalar else blk: {
                                 for (definition.constraints[0..definition.constraint_count]) |*constraint| {
                                     if (constraint.kind == .primary) break :blk constraint.keyColumns();
@@ -3027,7 +3180,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         if (rowid == 0 or rowid == 0xffffffffffffffff or rowExists(db, scratch, index, rowid)) return error.ChangeRecordConflict;
                         if (findRow(scratch, index, rowid) != null) return error.ChangeRecordConflict;
                         var key_offset: u32 = 0;
-                        try decodeRow(&reader, vt, &row, &key_offset, &scratch.value_units);
+                        try decodeRow(&reader, vt, &row, &key_offset, &scratch.value_units, op_tag.wide);
                         if (vt.live_rows >= db.tables[index].rows.len) return error.ChangeRecordConflict;
                         if (vt.primary) |column| {
                             if (try keyTaken(db, scratch, record, index, &row.cells[column], 0)) return error.ChangeRecordConflict;
@@ -3044,7 +3197,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         const rowid = try reader.int(u64);
                         if (!rowExists(db, scratch, index, rowid)) return error.ChangeRecordConflict;
                         var key_offset: u32 = 0;
-                        try decodeRow(&reader, vt, &row, &key_offset, &scratch.value_units);
+                        try decodeRow(&reader, vt, &row, &key_offset, &scratch.value_units, op_tag.wide);
                         if (vt.primary) |column| {
                             if (try keyTaken(db, scratch, record, index, &row.cells[column], rowid)) return error.ChangeRecordConflict;
                             if (findRow(scratch, index, rowid)) |position| {
@@ -3074,12 +3227,13 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         if (!created) try putRow(scratch, .{ .epoch = scratch.epoch, .table = index, .live = false, .rowid = rowid });
                         vt.live_rows -= 1;
                     },
-                    @intFromEnum(Op.catalog_counters), @intFromEnum(Op.catalog_counters_with_constraints), @intFromEnum(Op.catalog_counters_with_defaults) => {
+                    @intFromEnum(Op.catalog_counters), @intFromEnum(Op.catalog_counters_with_constraints), @intFromEnum(Op.catalog_counters_with_defaults), @intFromEnum(Op.catalog_counters_wide) => {
+                        const wide = tag == @intFromEnum(Op.catalog_counters_wide);
                         const counter = try reader.int(u32);
                         // next_oid is the maximum so far; a counter never lowers it.
                         if (counter < next_oid) return error.ChangeRecordConflict;
                         next_oid = counter;
-                        const tables = try reader.int(u8);
+                        const tables: u32 = if (wide) try reader.int(u32) else try reader.int(u8);
                         if (comptime base_image) if (tables != image.table_count) return error.InvalidChangeRecord;
                         if (tables > config.tables) return error.ChangeRecordConflict;
                         var seen: if (base_image) [config.tables]bool else void = if (base_image) @splat(false) else {};
@@ -3098,7 +3252,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                             if (constraint_counter < next_constraint_oid) return error.ChangeRecordConflict;
                             next_constraint_oid = constraint_counter;
                         }
-                        if (tag == @intFromEnum(Op.catalog_counters_with_defaults)) {
+                        if (wide or tag == @intFromEnum(Op.catalog_counters_with_defaults)) {
                             const default_counter = try reader.int(u32);
                             if (default_counter < next_default_oid) return error.ChangeRecordConflict;
                             next_default_oid = default_counter;
@@ -3118,7 +3272,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                                 }
                             }
                             const owner = try reader.int(u32);
-                            const column = try reader.int(u8);
+                            const column = try reader.number(op_tag.wide);
                             if (owner != 0) {
                                 const target = &scratch.tables[try findVTable(scratch, owner)];
                                 if ((target.relkind != 'r' and target.relkind != 'p') or
@@ -3130,7 +3284,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                                 }
                             } else if (column != 0) return error.InvalidChangeRecord;
                             seq.owner = owner;
-                            seq.owner_column = column;
+                            seq.owner_column = @intCast(column);
                         }
                     },
                     @intFromEnum(Op.create_schema), @intFromEnum(Op.create_owned_schema), @intFromEnum(Op.create_private_schema) => {
@@ -3163,7 +3317,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         check_routine_references = true;
                     },
                     @intFromEnum(Op.create_sequence), @intFromEnum(Op.create_sequence_cached), @intFromEnum(Op.create_scoped_identity_sequence), @intFromEnum(Op.create_scoped_sequence), @intFromEnum(Op.create_scoped_serial_sequence) => {
-                        const definition = try decodeCreateSequence(&reader, tag);
+                        const definition = try decodeCreateSequence(&reader, tag, op_tag.wide);
                         if (base_sequence) {
                             if ((definition.owner == 0 and definition.owner_column != 0) or
                                 (!image.with_defaults and definition.owner != 0)) return error.InvalidChangeRecord;
@@ -3398,7 +3552,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     .role, .large_object, .large_object_acl, .large_object_default_acl, .builtin_routine_acl, .routine_default_acl, .comment => {},
                     else => return error.InvalidChangeRecord,
                 },
-                .catalog_counters, .catalog_counters_with_constraints, .catalog_counters_with_defaults => if (image.table_count > config.tables) return error.InvalidChangeRecord,
+                .catalog_counters, .catalog_counters_with_constraints, .catalog_counters_with_defaults, .catalog_counters_wide => if (image.table_count > config.tables) return error.InvalidChangeRecord,
                 else => return error.InvalidChangeRecord,
             }
             return applyRecord(db, record, scratch, image);
@@ -3440,7 +3594,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
             var region: types.ValueBytes = .{ .bytes = replayRegion(db) };
             var row: V.Row = .{};
             for (0..count) |_| {
-                const tag = try reader.int(u8);
+                const op_tag = try readOp(&reader);
+                const tag = op_tag.tag;
                 switch (tag) {
                     @intFromEnum(Op.create_table) => {
                         var definition = try decodeCreate(&reader);
@@ -3470,19 +3625,21 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         const prior = ConstraintIdentities.from(table.primary_constraint_oid, table.constraints[0..table.constraint_count]);
                         try resolveConstraintOids(&definition, &prior, &db.next_constraint_oid);
                         const rewrite = tag == @intFromEnum(Op.alter_table_rewrite);
-                        var sources: [config.columns]u8 = undefined;
+                        const wide = definition.wide;
+                        var sources: [config.columns]Column = undefined;
                         // A rewritten column starts NULL; op 105's rows set it.
-                        var layout: [config.columns]u8 = undefined;
+                        var layout: [config.columns]Column = undefined;
                         var fills: [config.columns]V.Cell = @splat(.null_value);
                         for (0..definition.count) |position| {
-                            sources[position] = try reader.int(u8);
-                            layout[position] = sources[position];
-                            if (rewrite and sources[position] == 0xfe) {
-                                sources[position] = try reader.int(u8);
-                                layout[position] = 0xff;
+                            const origin = try reader.number(wide);
+                            if (rewrite and origin == @as(u16, if (wide) 0xfffe else 0xfe)) {
+                                sources[position] = @intCast(try reader.number(wide));
+                                layout[position] = S.added_column;
                                 continue;
                             }
-                            if (sources[position] == 0xff) fills[position] = (try decodeValue(&reader)).cell;
+                            sources[position] = if (origin == @as(u16, if (wide) 0xffff else 0xff)) S.added_column else @intCast(origin);
+                            layout[position] = sources[position];
+                            if (sources[position] == S.added_column) fills[position] = (try decodeValue(&reader)).cell;
                         }
                         try resolveDefaultOids(&definition, table.columns[0..table.column_count], sources[0..definition.count], &db.next_default_oid);
                         const old_count = table.column_count;
@@ -3505,7 +3662,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                             const rows = try reader.int(u32);
                             for (0..rows) |_| {
                                 const rowid = try reader.int(u64);
-                                const columns = try reader.int(u8);
+                                const columns = try reader.number(definition.count > 0xff);
                                 row = .{};
                                 region.used = 0;
                                 reader.values = &region;
@@ -3556,7 +3713,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     @intFromEnum(Op.insert), @intFromEnum(Op.update) => {
                         const table = try tableByOid(db, try reader.int(u32));
                         const rowid = try reader.int(u64);
-                        const columns = try reader.int(u8);
+                        const columns = try reader.number(op_tag.wide);
                         row = .{};
                         region.used = 0;
                         reader.values = &region;
@@ -3586,15 +3743,16 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         S.scanPublish(table, old, false);
                         retire(db, table, old, csn);
                     },
-                    @intFromEnum(Op.catalog_counters), @intFromEnum(Op.catalog_counters_with_constraints), @intFromEnum(Op.catalog_counters_with_defaults) => {
+                    @intFromEnum(Op.catalog_counters), @intFromEnum(Op.catalog_counters_with_constraints), @intFromEnum(Op.catalog_counters_with_defaults), @intFromEnum(Op.catalog_counters_wide) => {
+                        const wide = tag == @intFromEnum(Op.catalog_counters_wide);
                         db.oid_counter = (try reader.int(u32)) - first_oid;
-                        const tables = try reader.int(u8);
+                        const tables: u32 = if (wide) try reader.int(u32) else try reader.int(u8);
                         for (0..tables) |_| {
                             const table = try tableByOid(db, try reader.int(u32));
                             table.next_rowid = try reader.int(u64);
                         }
                         if (tag != @intFromEnum(Op.catalog_counters)) db.next_constraint_oid = try reader.int(u32);
-                        if (tag == @intFromEnum(Op.catalog_counters_with_defaults)) db.next_default_oid = try reader.int(u32);
+                        if (wide or tag == @intFromEnum(Op.catalog_counters_with_defaults)) db.next_default_oid = try reader.int(u32);
                     },
                     @intFromEnum(Op.alter_sequence), @intFromEnum(Op.alter_sequence_ownership) => {
                         const index = try seqByOid(db, try reader.int(u32));
@@ -3603,7 +3761,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         sequence.Sequences(config).restore(&db.seqs[index], state.last_value, state.is_called);
                         if (tag == @intFromEnum(Op.alter_sequence_ownership)) {
                             db.seqs[index].owner = try reader.int(u32);
-                            db.seqs[index].owner_column = try reader.int(u8);
+                            db.seqs[index].owner_column = @intCast(try reader.number(op_tag.wide));
                         }
                     },
                     @intFromEnum(Op.create_schema), @intFromEnum(Op.create_owned_schema), @intFromEnum(Op.create_private_schema) => {
@@ -3631,7 +3789,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         try db.replayObject(tag, payload, csn);
                     },
                     @intFromEnum(Op.create_sequence), @intFromEnum(Op.create_sequence_cached), @intFromEnum(Op.create_scoped_identity_sequence), @intFromEnum(Op.create_scoped_sequence), @intFromEnum(Op.create_scoped_serial_sequence) => {
-                        const definition = try decodeCreateSequence(&reader, tag);
+                        const definition = try decodeCreateSequence(&reader, tag, op_tag.wide);
                         for (&db.seqs, 0..) |*seq, index| if (!seq.live) {
                             sequence.Sequences(config).init(seq, definition.oid, definition.name, definition.spec, definition.owner, definition.owner_column);
                             seq.namespace = definition.namespace;

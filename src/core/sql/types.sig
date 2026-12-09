@@ -433,6 +433,20 @@ pub fn workRowCells(comptime config: Config) usize {
     return config.workspace_row_cells;
 }
 
+/// A stored column's number where catalogs keep one (keys, INCLUDE
+/// columns, partition keys, ALTER TABLE sources, sequence owners, trigger
+/// column lists): a byte up to 255 columns (its top values are sentinels),
+/// 16 bits beyond (change-log definition format 10).
+pub fn ColumnNumber(comptime config: Config) type {
+    return if (config.columns <= 255) u8 else u16;
+}
+
+/// A table slot where transactions keep one (write sets, waits, locks): a
+/// byte up to 256 tables, 16 bits beyond.
+pub fn TableSlot(comptime config: Config) type {
+    return if (config.tables <= 256) u8 else u16;
+}
+
 pub fn projectionColumns(comptime config: Config) usize {
     if (config.projection_columns == 0) return config.columns;
     if (config.projection_columns < config.columns or config.projection_columns > 255)

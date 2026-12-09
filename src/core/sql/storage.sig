@@ -137,6 +137,14 @@ pub fn Storage(comptime config: types.Config) type {
         /// One bit per column of a row's scan_nonnull flags: a u64 up to 64
         /// columns, wider (whole 64-bit words) for wider schemas.
         pub const ColumnMask = if (config.columns <= 64) u64 else @Int(.unsigned, 64 * ((config.columns + 63) / 64));
+        /// A stored column's number where definitions keep one (constraint
+        /// and index keys, INCLUDE columns, a partition key, ALTER TABLE
+        /// sources) and their counts: a byte while every number stays below
+        /// the byte sentinels (config.columns <= 255), 16 bits for wider
+        /// schemas (change-log definition format 10).
+        pub const ColumnNumber = types.ColumnNumber(config);
+        /// ALTER TABLE source of an added column (taken from `fills`).
+        pub const added_column: ColumnNumber = math.maxInt(ColumnNumber);
         pub inline fn columnBit(column: usize) ColumnMask {
             return @as(ColumnMask, 1) << @intCast(column);
         }
@@ -635,8 +643,8 @@ pub fn Storage(comptime config: types.Config) type {
             /// an implicit single-column primary key with no Constraint entry.
             oid: u32 = 0,
             nulls_not_distinct: bool = false,
-            column_count: u8 = 0,
-            columns: [config.columns]u8 = @splat(0),
+            column_count: ColumnNumber = 0,
+            columns: [config.columns]ColumnNumber = @splat(0),
             expression: V.Text = .{},
             /// DEFERRABLE [INITIALLY DEFERRED] (UNIQUE, PRIMARY KEY, FOREIGN
             /// KEY, EXCLUDE): checked at COMMIT while deferred.
@@ -645,7 +653,7 @@ pub fn Storage(comptime config: types.Config) type {
             /// FOREIGN KEY: referenced table OID and its key columns (a
             /// primary key or UNIQUE constraint of that table), MATCH SIMPLE.
             ref_oid: u32 = 0,
-            ref_columns: [config.columns]u8 = @splat(0),
+            ref_columns: [config.columns]ColumnNumber = @splat(0),
             on_delete: ForeignAction = .no_action,
             on_update: ForeignAction = .no_action,
             /// EXCLUDE: operator of each key column.
@@ -662,11 +670,11 @@ pub fn Storage(comptime config: types.Config) type {
             /// constraint flag bit 5 (foreign keys only).
             match_full: bool = false,
 
-            pub fn keyColumns(self: *const Constraint) []const u8 {
+            pub fn keyColumns(self: *const Constraint) []const ColumnNumber {
                 return self.columns[0..self.column_count];
             }
 
-            pub fn refColumns(self: *const Constraint) []const u8 {
+            pub fn refColumns(self: *const Constraint) []const ColumnNumber {
                 return self.ref_columns[0..self.column_count];
             }
         };
@@ -762,7 +770,7 @@ pub fn Storage(comptime config: types.Config) type {
             if (config.external_indexes > config.table_indexes) @compileError("external_indexes exceeds table_indexes");
         }
         /// Key element that is an expression (its text is in `expressions`).
-        pub const expression_key: u8 = 0xff;
+        pub const expression_key: ColumnNumber = math.maxInt(ColumnNumber);
         /// Compiled expression elements of ordered indexes (B11 wave 6).
         pub const Keys = KeyPrograms;
 
@@ -778,12 +786,12 @@ pub fn Storage(comptime config: types.Config) type {
             name: V.Name = .{},
             unique: bool = false,
             nulls_not_distinct: bool = false,
-            key_count: u8 = 0,
-            keys: [config.columns]u8 = @splat(0),
+            key_count: ColumnNumber = 0,
+            keys: [config.columns]ColumnNumber = @splat(0),
             /// DESC per key element (bit 0) and NULLS FIRST (bit 1).
             options: [config.columns]u8 = @splat(0),
-            include_count: u8 = 0,
-            includes: [config.columns]u8 = @splat(0),
+            include_count: ColumnNumber = 0,
+            includes: [config.columns]ColumnNumber = @splat(0),
             /// Expression elements' source texts in key order, NUL-separated.
             expressions: V.Text = .{},
             /// Partial-index WHERE source text (empty: none).
@@ -810,7 +818,7 @@ pub fn Storage(comptime config: types.Config) type {
                 return self.method != 0;
             }
 
-            pub fn keyColumns(self: *const Index) []const u8 {
+            pub fn keyColumns(self: *const Index) []const ColumnNumber {
                 return self.keys[0..self.key_count];
             }
 
@@ -844,7 +852,7 @@ pub fn Storage(comptime config: types.Config) type {
         pub const partition_values: usize = 4;
         pub const Partition = struct {
             strategy: PartitionStrategy = .none,
-            key: u8 = 0,
+            key: ColumnNumber = 0,
             bound: PartitionBound = .none,
             /// RANGE: values[0] FROM, values[1] TO; bit 0 / bit 1 of
             /// `unbounded` mark MINVALUE / MAXVALUE. LIST: `count` values.
@@ -1560,7 +1568,7 @@ pub fn Storage(comptime config: types.Config) type {
             return null;
         }
 
-        fn sameColumns(columns: []const u8, left: *const [config.columns]V.Cell, right: *const [config.columns]V.Cell) bool {
+        fn sameColumns(columns: []const ColumnNumber, left: *const [config.columns]V.Cell, right: *const [config.columns]V.Cell) bool {
             for (columns) |column| {
                 if (column == expression_key) continue;
                 if (V.compare(&left[column], &right[column]) != 0) return false;
@@ -2593,27 +2601,27 @@ pub fn Storage(comptime config: types.Config) type {
             return null;
         }
 
-        fn relayoutVersion(destination: *Table, source: *const Table, version: usize, sources: []const u8, fills: []const V.Cell) void {
+        fn relayoutVersion(destination: *Table, source: *const Table, version: usize, sources: []const ColumnNumber, fills: []const V.Cell) void {
             var old: [config.columns]V.Cell = undefined;
             copyVersionRow(source, version, &old);
             if (comptime integral_enabled) if (integralBank(destination)) {
                 var row: [config.columns]V.Cell = @splat(.null_value);
-                for (sources, 0..) |origin, column| row[column] = if (origin == 0xff) fills[column] else old[origin];
+                for (sources, 0..) |origin, column| row[column] = if (origin == added_column) fills[column] else old[origin];
                 retypedAsNull(destination.columns[0..destination.column_count], &row);
                 writeIntegral(destination, version, &row);
                 return;
             };
             const cells = mutableVersionRow(destination, version);
-            for (sources, 0..) |origin, column| cells[column] = if (origin == 0xff) fills[column] else old[origin];
+            for (sources, 0..) |origin, column| cells[column] = if (origin == added_column) fills[column] else old[origin];
             for (cells[sources.len..]) |*cell| cell.* = .null_value;
         }
 
         /// ALTER TABLE: copies every row slot and version of `source` into
         /// `destination` (reset with the new definition), keeping rowids,
         /// generations and MVCC headers; new column i reads old column
-        /// sources[i], or fills[i] when sources[i] is 0xff. The caller checked
+        /// sources[i], or fills[i] when sources[i] is added_column. The caller checked
         /// capacity. Committed summaries are rebuilt at publication.
-        pub fn copyRelayout(destination: *Table, source: *const Table, sources: []const u8, fills: []const V.Cell) void {
+        pub fn copyRelayout(destination: *Table, source: *const Table, sources: []const ColumnNumber, fills: []const V.Cell) void {
             destination.truncate_csn = source.truncate_csn;
             destination.pending_truncate = source.pending_truncate;
             destination.seqscan_hint.slot = 0;
@@ -2638,7 +2646,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// index rebuild. The caller rewrites the converted cells of each
         /// row's kept version (setVersionCell), drops every other version
         /// (pruneRow) and then calls finishRelayout.
-        pub fn copyRelayoutPending(destination: *Table, source: *const Table, sources: []const u8, fills: []const V.Cell) void {
+        pub fn copyRelayoutPending(destination: *Table, source: *const Table, sources: []const ColumnNumber, fills: []const V.Cell) void {
             destination.truncate_csn = source.truncate_csn;
             destination.pending_truncate = source.pending_truncate;
             destination.seqscan_hint.slot = 0;
@@ -2712,7 +2720,7 @@ pub fn Storage(comptime config: types.Config) type {
 
         /// Replay of ALTER COLUMN TYPE (op 105): redefine without the index
         /// rebuild; the rewritten rows are set next, then finishRelayout.
-        pub fn redefinePending(table: *Table, name: V.Name, columns: []const V.Column, constraints: []const Constraint, extras: *const Extras, sources: []const u8, fills: []const V.Cell) Error!void {
+        pub fn redefinePending(table: *Table, name: V.Name, columns: []const V.Column, constraints: []const Constraint, extras: *const Extras, sources: []const ColumnNumber, fills: []const V.Cell) Error!void {
             if (typedSlot(table)) {
                 try relayoutTypedInPlace(table, columns, sources, fills);
             } else for (table.versions[0..table.version_high], 0..) |*entry, version| {
@@ -2731,7 +2739,7 @@ pub fn Storage(comptime config: types.Config) type {
 
         /// Replay of ALTER TABLE in place (replay keeps no old snapshots):
         /// relayout every version, install the definition, rebuild indexes.
-        pub fn redefine(table: *Table, name: V.Name, columns: []const V.Column, constraints: []const Constraint, extras: *const Extras, sources: []const u8, fills: []const V.Cell) Error!void {
+        pub fn redefine(table: *Table, name: V.Name, columns: []const V.Column, constraints: []const Constraint, extras: *const Extras, sources: []const ColumnNumber, fills: []const V.Cell) Error!void {
             if (typedSlot(table)) {
                 try relayoutTypedInPlace(table, columns, sources, fills);
             } else for (table.versions[0..table.version_high], 0..) |*entry, version| {
@@ -2826,7 +2834,7 @@ pub fn Storage(comptime config: types.Config) type {
             return scanUnique(table, constraint.keyColumns(), cells, own_slot, snap, null) catch unreachable;
         }
 
-        fn scanUnique(table: *const Table, columns: []const u8, cells: *const [config.columns]V.Cell, own_slot: u32, snap: Snapshot, control: anytype) Error!KeyState {
+        fn scanUnique(table: *const Table, columns: []const ColumnNumber, cells: *const [config.columns]V.Cell, own_slot: u32, snap: Snapshot, control: anytype) Error!KeyState {
             var row_scratch: VersionRowScratch = undefined;
             var waiting: ?u16 = null;
             for (table.versions[0..table.version_high], 0..) |*version, entry| {
@@ -3772,7 +3780,7 @@ pub fn Storage(comptime config: types.Config) type {
 
         /// Replay of an ALTER in place on a schema-sized slot: every version
         /// moves to memory of the new layout; the old memory is returned.
-        fn relayoutTypedInPlace(table: *Table, columns: []const V.Column, sources: []const u8, fills: []const V.Cell) Error!void {
+        fn relayoutTypedInPlace(table: *Table, columns: []const V.Column, sources: []const ColumnNumber, fills: []const V.Cell) Error!void {
             const memory = try acquireTypedRows(table, columns);
             const old_block = typedBlock(table);
             const layout = IntegralLayout.forColumns(columns, true).?;
@@ -3782,7 +3790,7 @@ pub fn Storage(comptime config: types.Config) type {
                 var old: [config.columns]V.Cell = undefined;
                 copyVersionRow(table, version, &old);
                 var cells: [config.columns]V.Cell = @splat(.null_value);
-                for (sources, 0..) |origin, column| cells[column] = if (origin == 0xff) fills[column] else old[origin];
+                for (sources, 0..) |origin, column| cells[column] = if (origin == added_column) fills[column] else old[origin];
                 retypedAsNull(columns, &cells);
                 writeIntegralWith(&layout, columns, mem.sliceAsBytes(memory[version * words ..][0..words]), cells[0..columns.len]);
             }
@@ -4071,7 +4079,7 @@ pub fn Storage(comptime config: types.Config) type {
 
         /// An exclusive DDL or replay caller may borrow an empty scalar
         /// index bank to validate an entire primary key without query scratch.
-        pub fn validatePrimaryColumns(table: *Table, columns: []const u8, definitions: []const V.Column, snap: Snapshot, control: ?*types.ExecutionControl) types.Error!void {
+        pub fn validatePrimaryColumns(table: *Table, columns: []const ColumnNumber, definitions: []const V.Column, snap: Snapshot, control: ?*types.ExecutionControl) types.Error!void {
             const bank = table.key_index[0..];
             if (columns.len == 0 or bank.len == 0 or bank.len & (bank.len - 1) != 0) return error.IndexCapacity;
             for (bank) |entry| if (entry != 0) return error.IndexCapacity;

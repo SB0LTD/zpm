@@ -95,7 +95,7 @@ pub fn Mvcc(comptime config: types.Config) type {
 
         /// `table` is the table slot (catalog relation, sequence slot);
         /// `old`/`new` are version indices.
-        pub const Write = struct { kind: WriteKind, table: u8, old: u32 = 0, new: u32 = 0 };
+        pub const Write = struct { kind: WriteKind, table: types.TableSlot(config), old: u32 = 0, new: u32 = 0 };
 
         pub const Sub = struct {
             name: V.Name = .{},
@@ -105,11 +105,11 @@ pub fn Mvcc(comptime config: types.Config) type {
             statement: bool = false,
         };
 
-        pub const TableWait = struct { table: u8, mode: locks.TableMode, seq: u64 };
+        pub const TableWait = struct { table: types.TableSlot(config), mode: locks.TableMode, seq: u64 };
 
         /// The row a parked statement waits for (table slot, rowid, the
         /// strength it requests) and its place in the wait order.
-        pub const RowWait = struct { table: u8, rowid: u64, mode: locks.RowMode, seq: u64 };
+        pub const RowWait = struct { table: types.TableSlot(config), rowid: u64, mode: locks.RowMode, seq: u64 };
 
         /// A SET CONSTRAINTS name: the table OID and constraint name.
         pub const ConstraintMode = struct { oid: u32, name: V.Name, deferred: bool };
@@ -320,7 +320,7 @@ pub fn Mvcc(comptime config: types.Config) type {
                         if (db.oid_counter + types_first_oid == schema.oid + 1) db.oid_counter -= 1;
                     },
                     .drop_schema => db.schemas[entry.table].pending_drop = false,
-                    .create_object, .drop_object => db.undoObject(entry.kind == .create_object, entry.new, entry.table),
+                    .create_object, .drop_object => db.undoObject(entry.kind == .create_object, entry.new, @intCast(entry.table)),
                     .object_insert => {
                         const object = &db.catalog_objects.items[entry.new];
                         // `table` 1: this version took a fresh OID.
@@ -459,7 +459,7 @@ pub fn Mvcc(comptime config: types.Config) type {
                         schema.pending_drop = false;
                         schema.dead_csn = csn;
                     },
-                    .create_object, .drop_object => db.stampObject(entry.kind == .create_object, entry.new, entry.table, csn),
+                    .create_object, .drop_object => db.stampObject(entry.kind == .create_object, entry.new, @intCast(entry.table), csn),
                     .object_insert => db.catalog_objects.stampInsert(entry.new, csn),
                     .object_delete => db.catalog_objects.stampDelete(entry.old, csn),
                     .large_object_page => {

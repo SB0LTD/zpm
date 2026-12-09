@@ -574,6 +574,7 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
             const counter_op: change_log.Op = if (counters.len <= 8) .catalog_counters else switch (counters[8]) {
                 @intFromEnum(change_log.Op.catalog_counters_with_constraints) => .catalog_counters_with_constraints,
                 @intFromEnum(change_log.Op.catalog_counters_with_defaults) => .catalog_counters_with_defaults,
+                @intFromEnum(change_log.Op.catalog_counters_wide) => .catalog_counters_wide,
                 else => .catalog_counters,
             };
             return C.applyBaseImageRecord(db, counters, replay, .{ .csn = csn, .op = counter_op, .table_count = table_count });

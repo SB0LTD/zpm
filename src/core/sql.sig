@@ -285,7 +285,10 @@ pub fn Database(comptime config: Config) type {
         config.name_bytes == 0 or config.text_bytes == 0 or config.predicates == 0 or
         config.expr_nodes == 0 or config.expr_depth == 0 or config.transactions == 0)
         @compileError("SQL capacities must be non-zero");
-    if (config.tables > 255 or config.columns > 255 or config.name_bytes > 255) @compileError("SQL catalog capacities must fit change records");
+    // Change records number tables and columns in 16 bits once a schema is
+    // wider than a byte (definition format 10, change_log.sig); names keep
+    // their byte length prefix.
+    if (config.tables > 65534 or config.columns > 65534 or config.name_bytes > 255) @compileError("SQL catalog capacities must fit change records: tables and columns at most 65534, name_bytes at most 255");
     // Node ids are u16 and 0xffff means none (B12 wave 7, LIM-36).
     if (config.expr_nodes > ast.none) @compileError("expr_nodes must be at most 65535: expression node ids are 16-bit");
     // Narrow fields that hold Config-bounded indexes (B12 wave 7, RB-10):
@@ -1392,7 +1395,7 @@ pub fn Database(comptime config: Config) type {
         pub const AlterRecord = struct {
             fold_created_primary: bool = false,
             foldable_defaults: bool = false,
-            sources: [config.columns]u8 = @splat(0),
+            sources: [config.columns]S.ColumnNumber = @splat(0),
             fills: [config.columns]V.Cell = @splat(.null_value),
             /// ALTER COLUMN TYPE (ddl-alter, wave 5): the columns this ALTER
             /// rewrote; encoded as op 105 with the rewritten rows.
@@ -7587,7 +7590,7 @@ pub fn Database(comptime config: Config) type {
 
         /// ALTER TABLE moved or dropped columns: column comments follow
         /// their column (`sources[new] = old`), or go with it.
-        fn remapColumnComments(self: *Self, slot: u16, oid: u32, sources: []const u8, snap: Snapshot) Error!void {
+        fn remapColumnComments(self: *Self, slot: u16, oid: u32, sources: []const S.ColumnNumber, snap: Snapshot) Error!void {
             var count: usize = 0;
             for (&self.catalog_objects.items) |*o| {
                 if (o.kind != .comment or o.grantee != CO.class_relation or o.target != oid or o.sub == 0 or !O.visible(o, snap) or o.xmax.epoch != 0) continue;
@@ -7601,7 +7604,7 @@ pub fn Database(comptime config: Config) type {
                 // Only versions that existed before this statement move.
                 if (o.xmin_csn == 0 and o.xmin_cid == snap.cid) continue;
                 var moved: ?usize = null;
-                for (sources, 0..) |origin, position| if (origin != 0xff and @as(i32, origin) + 1 == o.sub) {
+                for (sources, 0..) |origin, position| if (origin != S.added_column and @as(i32, origin) + 1 == o.sub) {
                     moved = position;
                 };
                 if (moved) |position| if (@as(i32, @intCast(position)) + 1 == o.sub) continue;
@@ -7615,8 +7618,8 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// ALTER TABLE moved or dropped columns: column grants follow their
-        /// column (`sources[new] = old`, 0xff for a new column) or go with it.
-        fn remapColumnAcls(self: *Self, slot: u16, oid: u32, sources: []const u8, snap: Snapshot) Error!void {
+        /// column (`sources[new] = old`, S.added_column for a new column) or go with it.
+        fn remapColumnAcls(self: *Self, slot: u16, oid: u32, sources: []const S.ColumnNumber, snap: Snapshot) Error!void {
             var count: usize = 0;
             for (&self.catalog_objects.items) |*o| {
                 if (o.kind == .column_acl and o.target == oid and O.visible(o, snap) and o.xmax.epoch == 0 and !(o.xmin_csn == 0 and o.xmin_cid == snap.cid)) count += 1;
@@ -7630,7 +7633,7 @@ pub fn Database(comptime config: Config) type {
                 var bytes: [2 * config.columns]u8 = @splat(0);
                 var used: usize = 0;
                 for (sources, 0..) |origin, position| {
-                    if (origin == 0xff or 2 * @as(usize, origin) + 1 >= o.text_len) continue;
+                    if (origin == S.added_column or 2 * @as(usize, origin) + 1 >= o.text_len) continue;
                     bytes[2 * position] = o.text[2 * @as(usize, origin)];
                     bytes[2 * position + 1] = o.text[2 * @as(usize, origin) + 1];
                     if (bytes[2 * position] != 0) used = 2 * position + 2;
@@ -7653,7 +7656,7 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
-        fn remapStatistics(self: *Self, slot: u16, oid: u32, sources: []const u8, snap: Snapshot) Error!void {
+        fn remapStatistics(self: *Self, slot: u16, oid: u32, sources: []const S.ColumnNumber, snap: Snapshot) Error!void {
             var latest = snap;
             latest.csn = self.csn;
             for (0..self.catalog_objects.items.len) |index| {
@@ -7665,7 +7668,9 @@ pub fn Database(comptime config: Config) type {
                 var cols: [CO.statistics_columns]u8 = undefined;
                 var count: usize = 0;
                 for (sources, 0..) |old, position| {
-                    if (std.mem.indexOfScalar(u8, o.textSlice(), old) == null) continue;
+                    // Statistics keep byte column numbers (CREATE STATISTICS
+                    // refuses columns past 255): one moving past them drops.
+                    if (old > 0xff or position > 0xff or std.mem.indexOfScalar(u8, o.textSlice(), @intCast(old)) == null) continue;
                     cols[count] = @intCast(position);
                     count += 1;
                 }
@@ -14476,6 +14481,8 @@ pub fn Database(comptime config: Config) type {
             var count: usize = 0;
             for (chosen, 0..) |include, position| {
                 if (!include) continue;
+                // Statistics objects keep byte column numbers.
+                if (position > 0xff) return error.ProgramLimitExceeded;
                 columns[count] = @intCast(position);
                 count += 1;
             }
@@ -14738,7 +14745,7 @@ pub fn Database(comptime config: Config) type {
                     // A new composite column, or one changing type, needs
                     // USAGE on its type.
                     for (alter.columns[0..alter.count], alter.sources[0..alter.count]) |*column, from| {
-                        if (from != 0xff and from < table.column_count and table.columns[from].data_type == column.data_type and table.columns[from].typmod == column.typmod and
+                        if (from != S.added_column and from < table.column_count and table.columns[from].data_type == column.data_type and table.columns[from].typmod == column.typmod and
                             table.columns[from].domain == column.domain) continue;
                         try self.columnTypeUsage(column, snap);
                     }
@@ -16490,7 +16497,7 @@ pub fn Database(comptime config: Config) type {
             return error.UndefinedSchema;
         }
 
-        fn createSequence(self: *Self, slot: u16, namespace: u32, name: Name, spec: sequence_module.Spec, owner: u32, owner_column: u8, serial: bool, snap: Snapshot) Error!void {
+        fn createSequence(self: *Self, slot: u16, namespace: u32, name: Name, spec: sequence_module.Spec, owner: u32, owner_column: S.ColumnNumber, serial: bool, snap: Snapshot) Error!void {
             try self.checkNamespaceForCreate(slot, namespace);
             try self.checkTemporaryCapacity(namespace, snap);
             const tx = &self.txs[slot];
@@ -16640,7 +16647,7 @@ pub fn Database(comptime config: Config) type {
             copy.spec = altered.spec;
             if (ownership) |dependency| {
                 copy.owner = dependency.table;
-                copy.owner_column = dependency.column;
+                copy.owner_column = @intCast(dependency.column);
             }
             // The copy logs again before handing out a value.
             copy.log_cnt = 0;
@@ -17341,7 +17348,7 @@ pub fn Database(comptime config: Config) type {
                 }
                 if (oid != 0 and S.primaryIndexOid(table) == oid) {
                     // The primary-key index: its attributes are the key columns.
-                    var key_columns: [config.columns]u8 = undefined;
+                    var key_columns: [config.columns]S.ColumnNumber = undefined;
                     for (primaryColumns(table, &key_columns)) |index| if (types.same(table.columns[index].name.slice(), column)) return null;
                     return error.ColumnNotFound;
                 }
@@ -17906,7 +17913,7 @@ pub fn Database(comptime config: Config) type {
                 if (S.keyed(table) and table.primary_constraint_oid != 0) {
                     const primary_index = S.primaryIndexOid(table);
                     try dependencyRow(sink, relation, primary_index, constraint_class, table.primary_constraint_oid, 0, 'i');
-                    var keys: [config.columns]u8 = undefined;
+                    var keys: [config.columns]S.ColumnNumber = undefined;
                     for (primaryColumns(table, &keys)) |column| {
                         try dependencyRow(sink, constraint_class, table.primary_constraint_oid, relation, table.oid, @as(i64, column) + 1, 'a');
                     }
@@ -18498,11 +18505,11 @@ pub fn Database(comptime config: Config) type {
             name: []const u8,
             primary: bool = false,
             unique: bool = true,
-            keys: []const u8,
+            keys: []const S.ColumnNumber,
             index: ?*const S.Index = null,
             constraint: ?*const S.Constraint = null,
 
-            fn includes(self: *const IndexEntry) []const u8 {
+            fn includes(self: *const IndexEntry) []const S.ColumnNumber {
                 return if (self.index) |index| index.includes[0..index.include_count] else &.{};
             }
 
@@ -18547,7 +18554,7 @@ pub fn Database(comptime config: Config) type {
         const IndexEntries = struct {
             table: *const S.Table,
             primary_name: Name = .{},
-            primary_keys: [config.columns]u8 = undefined,
+            primary_keys: [config.columns]S.ColumnNumber = undefined,
             primary_count: usize = 0,
             step: usize = 0,
 
@@ -18590,9 +18597,9 @@ pub fn Database(comptime config: Config) type {
         /// The type, typmod and collation of an index key element.
         /// An index key: its type and collation, and either the table
         /// column it reads (`attribute`) or its expression text.
-        const IndexKey = struct { data_type: DataType, typmod: i32 = -1, collation: u32 = 0, expression: []const u8 = "", attribute: ?u8 = null };
+        const IndexKey = struct { data_type: DataType, typmod: i32 = -1, collation: u32 = 0, expression: []const u8 = "", attribute: ?S.ColumnNumber = null };
 
-        fn indexKey(self: *const Self, table: *const S.Table, column: u8, expressions: *[]const u8) IndexKey {
+        fn indexKey(self: *const Self, table: *const S.Table, column: S.ColumnNumber, expressions: *[]const u8) IndexKey {
             if (column != S.expression_key) return columnIndexKey(table, column, null);
             const element = self.indexElement(table, takeIndexExpression(expressions));
             if (element.attribute) |attribute| return columnIndexKey(table, attribute, element.collation);
@@ -18602,7 +18609,7 @@ pub fn Database(comptime config: Config) type {
             return .{ .data_type = data_type, .typmod = found.typmod, .collation = element.collation orelse collation.typeCollation(types.typeOfData(data_type)), .expression = source };
         }
 
-        fn columnIndexKey(table: *const S.Table, column: u8, explicit: ?u32) IndexKey {
+        fn columnIndexKey(table: *const S.Table, column: S.ColumnNumber, explicit: ?u32) IndexKey {
             const definition = &table.columns[column];
             const default_collation = collation.typeCollation(types.typeOfData(definition.data_type));
             const declared = if (definition.collation != 0) definition.collation else default_collation;
@@ -18879,7 +18886,7 @@ pub fn Database(comptime config: Config) type {
         /// column as written or the deparsed expression, then its COLLATE
         /// clause when `decorate` (the whole definition: PostgreSQL's
         /// one-column form prints no decorations).
-        fn writeIndexKey(self: *const Self, table: *const S.Table, column: u8, expressions: *[]const u8, pretty: bool, decorate: bool, text: *CatalogTextWriter) void {
+        fn writeIndexKey(self: *const Self, table: *const S.Table, column: S.ColumnNumber, expressions: *[]const u8, pretty: bool, decorate: bool, text: *CatalogTextWriter) void {
             if (column != S.expression_key) return text.ident(table.columns[column].name.slice());
             const element = takeIndexExpression(expressions);
             if (indexCollateAt(element)) |at| {
@@ -19100,7 +19107,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// An int2[] of attnums (pg_constraint.conkey / confkey).
-        fn attnumArray(columns: []const u8) Error!V.Cell {
+        fn attnumArray(columns: []const S.ColumnNumber) Error!V.Cell {
             var out: V.Text = .{};
             var shape: array_module.Shape = .{ .element = .smallint, .ndim = 1 };
             shape.dims[0] = @intCast(columns.len);
@@ -19112,7 +19119,7 @@ pub fn Database(comptime config: Config) type {
         /// The columns a CHECK expression names, each once in order of
         /// first appearance (StoreRelCheck's pull_var_clause), parsed into
         /// the pool above its live nodes.
-        fn checkColumns(table: *const S.Table, source: []const u8, pool: *A.Pool, out: *[config.columns]u8) []const u8 {
+        fn checkColumns(table: *const S.Table, source: []const u8, pool: *A.Pool, out: *[config.columns]S.ColumnNumber) []const S.ColumnNumber {
             const node_len = pool.len;
             const query_len = pool.query_len;
             const window_len = pool.window_len;
@@ -19130,7 +19137,7 @@ pub fn Database(comptime config: Config) type {
                 const wanted = identName(source, node.name);
                 for (table.columns[0..table.column_count], 0..) |*column, index| {
                     if (!types.same(column.name.slice(), wanted.slice())) continue;
-                    if (std.mem.indexOfScalar(u8, out[0..count], @intCast(index)) != null) break;
+                    if (std.mem.indexOfScalar(S.ColumnNumber, out[0..count], @intCast(index)) != null) break;
                     out[count] = @intCast(index);
                     count += 1;
                     break;
@@ -19149,8 +19156,8 @@ pub fn Database(comptime config: Config) type {
             const enforced = if (constraint) |item| !item.not_enforced else true;
             const foreign = if (kind == .foreign) constraint else null;
             const index = if (kind == .primary) S.primaryIndexOid(table) else if (foreign) |item| self.referencedConstraintIndex(item, snapshot) else if (kind == .unique) index_catalog.uniqueIndexOid(constraint.?.oid) else 0;
-            var key_buffer: [config.columns]u8 = undefined;
-            const keys: []const u8 = switch (kind) {
+            var key_buffer: [config.columns]S.ColumnNumber = undefined;
+            const keys: []const S.ColumnNumber = switch (kind) {
                 .primary => primaryColumns(table, &key_buffer),
                 .check => if (constraint) |item| checkColumns(table, item.expression.slice(), pool, &key_buffer) else key_buffer[0..0],
                 else => if (constraint) |item| item.keyColumns() else key_buffer[0..0],
@@ -19212,7 +19219,7 @@ pub fn Database(comptime config: Config) type {
                 .{ .pg_internal_char = ' ' }, .{ .pg_internal_char = ' ' }, .{ .pg_internal_char = ' ' },
                 boolCell(true), intCell(0), boolCell(false), boolCell(false),
                 // conkey {attnum}; no referenced columns.
-                try attnumArray(&[1]u8{@intCast(attnum - 1)}), .null_value,
+                try attnumArray(&[1]S.ColumnNumber{@intCast(attnum - 1)}), .null_value,
                 .null_value, .null_value, .null_value, .null_value, .null_value, .null_value,
             });
         }
@@ -19227,10 +19234,10 @@ pub fn Database(comptime config: Config) type {
             return true;
         }
 
-        fn sameIndexKeys(expected: []const u8, actual: []const u8) bool {
+        fn sameIndexKeys(expected: []const S.ColumnNumber, actual: []const S.ColumnNumber) bool {
             if (expected.len != actual.len) return false;
             for (expected) |column| {
-                if (std.mem.indexOfScalar(u8, actual, column) == null) return false;
+                if (std.mem.indexOfScalar(S.ColumnNumber, actual, column) == null) return false;
             }
             return true;
         }
@@ -19247,7 +19254,7 @@ pub fn Database(comptime config: Config) type {
             return 0;
         }
 
-        fn writeConstraintColumns(table: *const S.Table, columns: []const u8, text: *CatalogTextWriter) void {
+        fn writeConstraintColumns(table: *const S.Table, columns: []const S.ColumnNumber, text: *CatalogTextWriter) void {
             text.add("(");
             for (columns, 0..) |column, position| {
                 if (position != 0) text.add(", ");
@@ -19874,7 +19881,7 @@ pub fn Database(comptime config: Config) type {
             var text: CatalogTextWriter = .{ .out = out, .quote_all = self.session.quote_all_identifiers };
             switch (kind) {
                 .primary => {
-                    var keys: [config.columns]u8 = undefined;
+                    var keys: [config.columns]S.ColumnNumber = undefined;
                     text.add("PRIMARY KEY ");
                     writeConstraintColumns(table, primaryColumns(table, &keys), &text);
                 },
@@ -20028,7 +20035,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// Primary-key columns in key order (empty without a primary key).
-        fn primaryColumns(table: *const S.Table, out: *[config.columns]u8) []const u8 {
+        fn primaryColumns(table: *const S.Table, out: *[config.columns]S.ColumnNumber) []const S.ColumnNumber {
             if (table.primary_column) |column| {
                 out[0] = @intCast(column);
                 return out[0..1];
@@ -20039,7 +20046,7 @@ pub fn Database(comptime config: Config) type {
             return out[0..keys.len];
         }
 
-        fn legacyIndexCatalogRow(sink: *X.RowSink, oid: u32, table: i64, keys: []const u8, index: ?*const S.Index) Error!void {
+        fn legacyIndexCatalogRow(sink: *X.RowSink, oid: u32, table: i64, keys: []const S.ColumnNumber, index: ?*const S.Index) Error!void {
             const included = if (index) |item| item.includes[0..item.include_count] else &.{};
             var key_buffer: [8 * config.columns]u8 = undefined;
             var key: CatalogTextWriter = .{ .out = &key_buffer };
@@ -20847,7 +20854,7 @@ pub fn Database(comptime config: Config) type {
             if (copy.rows.len < source.row_high or copy.versions.len < source.version_high) return error.TableCapacity;
             var fills: [config.columns]Cell = @splat(.null_value);
             for (alter.columns[0..alter.count], 0..) |*column, position| {
-                if (alter.sources[position] != 0xff) continue;
+                if (alter.sources[position] != S.added_column) continue;
                 if (alter.fills[position] == ast.none) {
                     // A new domain column takes the domain's DEFAULT; its
                     // constraints check every existing row's value (domains
@@ -21036,7 +21043,7 @@ pub fn Database(comptime config: Config) type {
             var kept: [config.columns]bool = @splat(false);
             var retyped: [config.columns]bool = @splat(false);
             for (alter.sources[0..alter.count], 0..) |origin, column| {
-                if (origin == 0xff) continue;
+                if (origin == S.added_column) continue;
                 kept[origin] = true;
                 if (alter.rewrites[column] != ast.none) retyped[origin] = true;
             }
@@ -21096,7 +21103,7 @@ pub fn Database(comptime config: Config) type {
         noinline fn dropReferencingKeys(self: *Self, slot: u16, alter: *const B.AlterTable, snap: Snapshot) Error!void {
             const source = &self.tables[alter.table];
             var kept: [config.columns]bool = @splat(false);
-            for (alter.sources[0..alter.count]) |origin| if (origin != 0xff) {
+            for (alter.sources[0..alter.count]) |origin| if (origin != S.added_column) {
                 kept[origin] = true;
             };
             var relations: [K.relation_rows]K.Found = undefined;
@@ -21602,7 +21609,7 @@ pub fn Database(comptime config: Config) type {
 
         /// BuildIndexValueDescription: `(a, b)=(1, 2)` (quote_identifier
         /// names) of `columns` with the values of `cells[values[i]]`.
-        fn appendKey(self: *Self, table: *const S.Table, columns: []const u8, cells: *const E.Row, values: []const u8) void {
+        fn appendKey(self: *Self, table: *const S.Table, columns: []const S.ColumnNumber, cells: *const E.Row, values: []const S.ColumnNumber) void {
             const report = &self.messages;
             report.append(.detail, "(");
             for (columns, 0..) |column, index| {
@@ -21650,9 +21657,9 @@ pub fn Database(comptime config: Config) type {
         noinline fn uniqueViolation(self: *Self, table_index: usize, hit: UniqueHit, cells: *const E.Row) Error {
             const table = &self.tables[table_index];
             var primary_name: Name = .{};
-            var single: [1]u8 = undefined;
+            var single: [1]S.ColumnNumber = undefined;
             var name: []const u8 = "";
-            var columns: []const u8 = &.{};
+            var columns: []const S.ColumnNumber = &.{};
             switch (hit) {
                 .primary => {
                     primary_name = indexName(table) catch return error.PrimaryKeyViolation;
@@ -21916,7 +21923,7 @@ pub fn Database(comptime config: Config) type {
         /// a committed live row or one this transaction wrote; another
         /// transaction's uncommitted insert is invisible, a row it is
         /// deleting or updating means waiting for it.
-        fn liveKey(table: *const S.Table, columns: []const u8, key: *const E.Row, key_columns: []const u8, snap: Snapshot) KeyLookup {
+        fn liveKey(table: *const S.Table, columns: []const S.ColumnNumber, key: *const E.Row, key_columns: []const S.ColumnNumber, snap: Snapshot) KeyLookup {
             var waiting: ?u16 = null;
             for (table.versions[0..table.version_high], 0..) |*version, index| {
                 if (version.rowLink() == 0) continue;
@@ -30016,7 +30023,7 @@ pub fn Database(comptime config: Config) type {
             if (kind & tg.tg_truncate != 0 and row) return error.UnsupportedStatement;
             // The TRIGGER privilege (owners hold it; privileges lane).
             if (!self.catalog_objects.tablePrivileges(self.session.role, table.oid, CO.priv_trigger, snap)) return error.InsufficientPrivilege;
-            var columns: [config.columns]u8 = undefined;
+            var columns: [config.columns]S.ColumnNumber = undefined;
             for (definition.columns[0..definition.column_count], 0..) |*column_name, position| {
                 var found: ?usize = null;
                 for (table.columns[0..table.column_count], 0..) |*column, index| {

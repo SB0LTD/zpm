@@ -17,7 +17,7 @@ const Error = types.Error;
 pub const log_values: i64 = 32;
 
 /// A table column dependency. Table OID zero detaches the sequence.
-pub const Ownership = struct { table: u32 = 0, column: u8 = 0 };
+pub const Ownership = struct { table: u32 = 0, column: u16 = 0 };
 
 /// Parsed CREATE SEQUENCE / identity options (null: not given).
 pub const Options = struct {
@@ -151,10 +151,10 @@ pub fn Sequences(comptime config: types.Config) type {
             logged_called: bool = false,
             /// Identity owner: table OID (0 none) and column index.
             owner: u32 = 0,
-            owner_column: u8 = 0,
+            owner_column: types.ColumnNumber(config) = 0,
         };
 
-        pub fn init(seq: *Seq, oid: u32, name: V.Name, spec: Spec, owner: u32, owner_column: u8) void {
+        pub fn init(seq: *Seq, oid: u32, name: V.Name, spec: Spec, owner: u32, owner_column: types.ColumnNumber(config)) void {
             seq.* = .{ .live = true, .oid = oid, .name = name, .spec = spec, .last_value = spec.start, .logged_value = spec.start, .owner = owner, .owner_column = owner_column };
         }
 

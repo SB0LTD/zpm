@@ -344,7 +344,7 @@ pub fn Binder(comptime config: types.Config) type {
         pub const integer_type: types.DataType = if (config.integer_bits == 32) .integer32 else .integer;
 
         /// A column-owned sequence created with its table definition.
-        pub const OwnedSequence = struct { column: u8, name: V.Name, spec: sequence.Spec };
+        pub const OwnedSequence = struct { column: S.ColumnNumber, name: V.Name, spec: sequence.Spec };
 
         pub const Create = struct {
             name: V.Name,
@@ -409,7 +409,7 @@ pub fn Binder(comptime config: types.Config) type {
             table: usize,
             rows: u16 = none,
             row_count: usize = 0,
-            mapping: [config.columns]u8 = undefined,
+            mapping: [config.columns]S.ColumnNumber = undefined,
             count: usize = 0,
             plan: u16 = none,
             values: [config.columns]u16 = @splat(none),
@@ -656,7 +656,7 @@ pub fn Binder(comptime config: types.Config) type {
             return error.InvalidColumnReference;
         }
 
-        fn sameColumnSet(columns: []const u8, used: *const [config.columns]bool) bool {
+        fn sameColumnSet(columns: []const S.ColumnNumber, used: *const [config.columns]bool) bool {
             var count: usize = 0;
             for (used) |flag| {
                 if (flag) count += 1;
@@ -718,7 +718,7 @@ pub fn Binder(comptime config: types.Config) type {
         pub const DropSchema = struct { slot: usize, oid: u32, cascade: bool };
 
         /// ALTER TABLE: the complete new definition of table `table`. New
-        /// column i reads old column sources[i], or is added (0xff) and
+        /// column i reads old column sources[i], or is added (S.added_column) and
         /// filled with the once-evaluated DEFAULT `fills[i]` (text: its
         /// expression) or NULL. Existing rows are re-checked for the flagged
         /// NOT NULL columns and constraints.
@@ -730,7 +730,7 @@ pub fn Binder(comptime config: types.Config) type {
             count: usize,
             constraints: [config.table_constraints]S.Constraint,
             constraint_count: usize,
-            sources: [config.columns]u8,
+            sources: [config.columns]S.ColumnNumber,
             fills: [config.columns]u16 = @splat(none),
             identity: ?OwnedSequence = null,
             check_not_null: [config.columns]bool = @splat(false),
@@ -780,7 +780,7 @@ pub fn Binder(comptime config: types.Config) type {
         pub const CreateSchema = struct { name: V.Name, owner: ?V.Name = null, owner_special: u8 = 0, elements: []const u8 = "" };
 
         /// TRUNCATE targets: distinct table slots in statement order.
-        pub const Truncate = struct { tables: [config.tables]u8 = undefined, count: usize = 0, restart_identity: bool = false };
+        pub const Truncate = struct { tables: [config.tables]types.TableSlot(config) = undefined, count: usize = 0, restart_identity: bool = false };
 
         pub const NamespaceUsage = struct {
             ptr: *const anyopaque,
@@ -9146,7 +9146,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// of its text (`lower`, a cast's column, `coalesce`, else `expr`),
         /// and a name equal to an earlier one gets the first free number
         /// (lower, lower1).
-        fn chooseIndexName(context: *const Context, table_name: []const u8, namespace: u32, table_columns: []const V.Column, columns: []const u8, expression_texts: []const u8, taken: []const S.Index) V.Name {
+        fn chooseIndexName(context: *const Context, table_name: []const u8, namespace: u32, table_columns: []const V.Column, columns: []const S.ColumnNumber, expression_texts: []const u8, taken: []const S.Index) V.Name {
             var name2: [256]u8 = undefined;
             var length: usize = 0;
             var names: [config.columns]V.Name = undefined;
@@ -9241,7 +9241,7 @@ pub fn Binder(comptime config: types.Config) type {
             }
             var expressions: V.Text = .{};
             for (create.elements[0..create.count]) |*element| {
-                var column: u8 = S.expression_key;
+                var column: S.ColumnNumber = S.expression_key;
                 var key_type: ast.Type = .unknown;
                 if (element.column) |ident| {
                     column = @intCast(try columnIndex(context, entry, ident));
@@ -9268,7 +9268,7 @@ pub fn Binder(comptime config: types.Config) type {
             }
             definition.expressions = expressions;
             for (create.includes[0..create.include_count]) |ident| {
-                const column: u8 = @intCast(try columnIndex(context, entry, ident));
+                const column: S.ColumnNumber = @intCast(try columnIndex(context, entry, ident));
                 for (definition.includes[0..definition.include_count]) |previous| if (previous == column) return error.DuplicateColumn;
                 definition.includes[definition.include_count] = column;
                 definition.include_count += 1;
@@ -16576,7 +16576,7 @@ pub fn Binder(comptime config: types.Config) type {
             const origin = out.sources[position];
             // A column added by this statement: PostgreSQL resolves ALTER
             // TYPE before ADD COLUMN runs, so it does not exist yet (42703).
-            if (origin == 0xff) return error.ColumnNotFound;
+            if (origin == S.added_column) return error.ColumnNotFound;
             // "cannot alter type of column twice" (0A000).
             if (out.rewrites[position] != none) return error.UnsupportedStatement;
             // Inheritance (wave 6 planner): "cannot alter inherited column"
@@ -16733,7 +16733,7 @@ pub fn Binder(comptime config: types.Config) type {
             }
             // Other tables' foreign keys referencing it: 2BP01 (CASCADE:
             // the engine drops those constraints, ddl-alter).
-            if (!cascade and out.sources[position] != 0xff and referencedColumn(context, entry, out.sources[position])) return error.DependentObjects;
+            if (!cascade and out.sources[position] != S.added_column and referencedColumn(context, entry, out.sources[position])) return error.DependentObjects;
             // Indexes over the column go with it (PostgreSQL drops them).
             var kept: usize = 0;
             for (out.extras.indexes[0..out.extras.index_count]) |*candidate| {
@@ -16999,7 +16999,7 @@ pub fn Binder(comptime config: types.Config) type {
                         if (volatileDefault(context, id)) return error.UnsupportedStatement;
                         out.fills[out.count] = id;
                     }
-                    out.sources[out.count] = 0xff;
+                    out.sources[out.count] = S.added_column;
                     out.check_not_null[out.count] = column.not_null;
                     out.columns[out.count] = column;
                     out.count += 1;
@@ -17431,7 +17431,7 @@ pub fn Binder(comptime config: types.Config) type {
                 var matched = false;
                 for (entry.constraints[0..entry.constraint_count]) |*own| {
                     if (own.kind == .check and types.same(own.name.slice(), constraint.name.slice()) and
-                        std_eql(own.expression.slice(), constraint.expression.slice())) matched = true;
+                        std_eql(u8, own.expression.slice(), constraint.expression.slice())) matched = true;
                 }
                 if (!matched) return error.TypeMismatch;
             }
@@ -17465,7 +17465,7 @@ pub fn Binder(comptime config: types.Config) type {
                 var present = constraint.column_count == 1 and out.columns[constraint.columns[0]].primary_key;
                 for (out.constraints[0..out.constraint_count]) |*own| {
                     if ((own.kind == .primary or own.kind == .unique) and own.nulls_not_distinct == constraint.nulls_not_distinct and
-                        std_eql(own.keyColumns(), constraint.keyColumns())) present = true;
+                        std_eql(S.ColumnNumber, own.keyColumns(), constraint.keyColumns())) present = true;
                 }
                 if (present) continue;
                 if (out.constraint_count == config.table_constraints) return over(context, .table_constraints, error.ColumnCapacity);
@@ -17538,7 +17538,7 @@ pub fn Binder(comptime config: types.Config) type {
             return .{ .alter_table = out };
         }
 
-        fn std_eql(a: []const u8, b: []const u8) bool {
+        fn std_eql(comptime T: type, a: []const T, b: []const T) bool {
             if (a.len != b.len) return false;
             for (a, b) |x, y| if (x != y) return false;
             return true;
@@ -17630,7 +17630,7 @@ pub fn Binder(comptime config: types.Config) type {
             }
         }
 
-        fn definitionColumn(columns: []const V.Column, name: []const u8) ?u8 {
+        fn definitionColumn(columns: []const V.Column, name: []const u8) ?S.ColumnNumber {
             for (columns, 0..) |*column, index| if (types.same(column.name.slice(), name)) return @intCast(index);
             return null;
         }
@@ -17805,7 +17805,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (entry.column_count != 1) return error.InvalidForeignKey;
                 };
                 if (!found) {
-                    const keys: []const u8 = if (parent) |table| (if (S.primaryConstraint(table)) |index| table.constraints[index].keyColumns() else &.{}) else &.{};
+                    const keys: []const S.ColumnNumber = if (parent) |table| (if (S.primaryConstraint(table)) |index| table.constraints[index].keyColumns() else &.{}) else &.{};
                     if (keys.len == 0 or keys.len != entry.column_count) return error.InvalidForeignKey;
                     for (keys, 0..) |key, position| {
                         entry.ref_columns[position] = key;
@@ -18022,7 +18022,7 @@ pub fn Binder(comptime config: types.Config) type {
                 replacement.extras.depend_count = out.extras.depend_count;
                 for (old.column_count..out.count) |index| {
                     replacement.columns[index] = out.columns[index];
-                    replacement.sources[index] = 0xff;
+                    replacement.sources[index] = S.added_column;
                 }
                 replacement.count = out.count;
                 return .{ .alter_table = replacement };
@@ -18474,7 +18474,7 @@ pub fn Binder(comptime config: types.Config) type {
             // ONLY names keep their children unless another item names them.
             var only: [config.tables]bool = @splat(false);
             for (truncate.tables[0..truncate.count], truncate.only[0..truncate.count]) |reference, only_item| {
-                const index: u8 = @intCast(try resolveRelationTable(context, reference));
+                const index: types.TableSlot(config) = @intCast(try resolveRelationTable(context, reference));
                 // A partitioned table holds no rows: ONLY is 42809.
                 if (only_item and context.tables[index].relkind == 'p') return error.WrongObjectType;
                 for (out.tables[0..out.count], 0..) |previous, position| {
@@ -18539,7 +18539,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// columns are computed. COPY TO lists the columns it emits.
         pub const Copy = struct {
             table: usize,
-            mapping: [config.columns]u8 = undefined,
+            mapping: [config.columns]S.ColumnNumber = undefined,
             count: usize = 0,
             force_quote: [config.columns]bool = @splat(false),
             defaults: [config.columns]u16 = @splat(none),
