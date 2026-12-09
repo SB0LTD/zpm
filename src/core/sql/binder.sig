@@ -16347,11 +16347,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// A SERIAL column's sequence `<table>_<column>_seq` (ChooseRelationName
         /// numbering when taken) and its DEFAULT text nextval('name'::regclass).
         fn serialSequence(context: *const Context, out: *const Create, column: V.Name) Error!V.Name {
-            var taken: [config.columns]S.Constraint = undefined;
-            for (taken[0..out.sequence_count], out.sequences[0..out.sequence_count]) |*entry, seq| {
-                entry.* = .{ .name = seq.name };
-            }
-            return chooseName(context, out.namespace, out.name.slice(), column.slice(), "seq", taken[0..out.sequence_count], true);
+            return chooseName(context, out.namespace, out.name.slice(), column.slice(), "seq", out.sequences[0..out.sequence_count], true);
         }
 
         pub fn serialDefault(schema: ?[]const u8, name: V.Name) Error!V.Text {
@@ -17616,7 +17612,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// A constraint name already used by this definition, by another
         /// visible table's constraint (PostgreSQL names are per schema) or,
         /// for index-backed kinds, by a relation.
-        fn constraintNameUsed(context: *const Context, namespace: u32, table_name: []const u8, taken: []const S.Constraint, name: []const u8, relation: bool) bool {
+        fn constraintNameUsed(context: *const Context, namespace: u32, table_name: []const u8, taken: anytype, name: []const u8, relation: bool) bool {
             for (taken) |*constraint| if (types.same(constraint.name.slice(), name)) return true;
             if (relation) {
                 if (types.same(table_name, name)) return true;
@@ -17635,7 +17631,8 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// ChooseConstraintName / ChooseRelationName: label, then label1,
         /// label2, ... until unused.
-        fn chooseName(context: *const Context, namespace: u32, table_name: []const u8, name2: []const u8, label: []const u8, taken: []const S.Constraint, relation: bool) V.Name {
+        /// `taken`: a slice of entries with a `name` (constraints, sequences).
+        fn chooseName(context: *const Context, namespace: u32, table_name: []const u8, name2: []const u8, label: []const u8, taken: anytype, relation: bool) V.Name {
             var pass: usize = 0;
             while (true) : (pass += 1) {
                 var buffer: [24]u8 = undefined;
