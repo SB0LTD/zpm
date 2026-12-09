@@ -15985,7 +15985,7 @@ pub fn Binder(comptime config: types.Config) type {
                         const parent_entry = &context.tables[parent_index];
                         // Not a partitioned table or a partition (42809).
                         if (parent_entry.relkind != 'r' or parent_entry.partition.bound != .none) return error.WrongObjectType;
-                        var merged: [config.columns]?V.Column = @splat(null);
+                        var merged: [config.columns]?InheritedLocal = @splat(null);
                         try mergeInherited(parent_entry, out, &merged);
                         const like: Ast.Like = .{ .table = parent, .position = 0, .defaults = true, .constraints = true, .generated = true };
                         try bindLike(context, &like, out);
@@ -17380,10 +17380,14 @@ pub fn Binder(comptime config: types.Config) type {
         /// the merge after the parent's columns are laid out. The types
         /// (and typmods) must match (42804); merging identity or generated
         /// columns is outside the subset (0A000).
-        fn mergeInherited(parent: *const S.Table, out: *Create, merged: *[config.columns]?V.Column) Error!void {
+        /// What a local column named like a parent column keeps when it
+        /// merges into the inherited one (not the whole column).
+        const InheritedLocal = struct { not_null: bool, primary_key: bool, default_kind: @FieldType(V.Column, "default_kind"), expression: @FieldType(V.Column, "expression") };
+
+        fn mergeInherited(parent: *const S.Table, out: *Create, merged: *[config.columns]?InheritedLocal) Error!void {
             var kept: usize = 0;
             for (0..out.count) |index| {
-                const column = out.columns[index];
+                const column = &out.columns[index];
                 if (findColumnIndex(parent, column.name.slice())) |at| {
                     const inherited = &parent.columns[at];
                     if (inherited.data_type != column.data_type or inherited.typmod != column.typmod) return error.TypeMismatch;
@@ -17396,13 +17400,13 @@ pub fn Binder(comptime config: types.Config) type {
                         else => return error.UnsupportedStatement,
                     }
                     for (out.sequences[0..out.sequence_count]) |seq| if (seq.column == index) return error.UnsupportedStatement;
-                    merged[at] = column;
+                    merged[at] = .{ .not_null = column.not_null, .primary_key = column.primary_key, .default_kind = column.default_kind, .expression = column.expression };
                     continue;
                 }
                 for (out.sequences[0..out.sequence_count]) |*seq| if (seq.column == index) {
                     seq.column = @intCast(kept);
                 };
-                out.columns[kept] = column;
+                if (kept != index) out.columns[kept] = column.*;
                 kept += 1;
             }
             out.count = kept;

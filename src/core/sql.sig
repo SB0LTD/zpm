@@ -21545,10 +21545,11 @@ pub fn Database(comptime config: Config) type {
             // Row security checks the new row before NOT NULL and CHECK
             // constraints (ddl-dml, wave 4).
             const secured_row = self.securedTarget(insert.table);
-            var cells = if (auto) |column| blk: {
+            var cells: E.Row = undefined;
+            if (auto) |column| {
                 const replacement = try self.mysqlInsertValue(slot, ctx, insert.table, column, values[column]);
-                break :blk try D.insertedRowWithValue(ctx, target_table, values, derived, replacement);
-            } else if (hooked or secured_row) try D.insertedRowDeferred(ctx, target_table, values, derived) else try D.insertedRow(ctx, target_table, values, derived);
+                try D.insertedRowWithValue(ctx, target_table, values, derived, replacement, &cells);
+            } else if (hooked or secured_row) try D.insertedRowDeferred(ctx, target_table, values, derived, &cells) else try D.insertedRow(ctx, target_table, values, derived, &cells);
             if (hooked and try self.ruleSkips(insert.table, '3', &cells, null, snap)) return 0;
             // A partitioned table routes the row to its partition.
             const table_index = try self.routeRow(slot, insert.table, &cells, snap);
@@ -23009,7 +23010,8 @@ pub fn Database(comptime config: Config) type {
             // BEFORE ROW triggers between the defaults and NOT NULL,
             // generated columns and CHECK (B11 wave 5; COPY applies no rules).
             if (self.beforeRowTriggers(table_index, routine_catalog.tg_insert, snap)) {
-                var cells = try D.copiedRowDeferred(&ctx, table, &provided, derived);
+                var cells: E.Row = undefined;
+                try D.copiedRowDeferred(&ctx, table, &provided, derived, &cells);
                 self.routine_result = self.copy_result;
                 self.statement_start = tx.subs[tx.sub_len - 1].write_start;
                 if (!(self.beforeRow(table_index, routine_catalog.tg_insert, &cells, null, null, snap) catch |err| return if (err == error.WouldBlock) error.LockNotAvailable else err)) {
@@ -23022,7 +23024,7 @@ pub fn Database(comptime config: Config) type {
                 out.cells = cells;
                 return;
             }
-            out.cells = try D.copiedRow(&ctx, table, &provided, derived);
+            try D.copiedRow(&ctx, table, &provided, derived, &out.cells);
         }
 
         /// Whether table `index` (or a partitioned ancestor) has BEFORE ROW
@@ -23426,7 +23428,8 @@ pub fn Database(comptime config: Config) type {
             // Row security checks the new row before NOT NULL and CHECK
             // constraints (ddl-dml, wave 4).
             const secured_row = self.securedTarget(update.table);
-            var cells = if (hooked or secured_row) try D.updatedRowDeferred(ctx, table, &update.values, unchecked, old_cells) else try D.updatedRow(ctx, table, &update.values, unchecked, old_cells);
+            var cells: E.Row = undefined;
+            if (hooked or secured_row) try D.updatedRowDeferred(ctx, table, &update.values, unchecked, old_cells, &cells) else try D.updatedRow(ctx, table, &update.values, unchecked, old_cells, &cells);
             if (hooked) {
                 if (try self.ruleSkips(update.table, '2', &cells, old_cells, snap)) return false;
                 if (!try self.beforeRow(update.table, routine_catalog.tg_update, &cells, old_cells, &update.values, snap)) return false;
@@ -30374,11 +30377,13 @@ pub fn Database(comptime config: Config) type {
                 for (0..rows.count) |index| {
                     try self.session.checkpoint();
                     ctx.tuple[1] = X.rowAt(work, rows, index);
-                    var cells = try D.insertedRowDeferred(&ctx, table, &insert.values, derived);
+                    var cells: E.Row = undefined;
+                    try D.insertedRowDeferred(&ctx, table, &insert.values, derived, &cells);
                     try self.applyRuleActions(insert.table, '3', &cells, null, '3', &count, snap);
                 }
             } else if (insert.rows == ast.none) {
-                var cells = try D.insertedRowDeferred(&ctx, table, &insert.values, derived);
+                var cells: E.Row = undefined;
+                try D.insertedRowDeferred(&ctx, table, &insert.values, derived, &cells);
                 try self.applyRuleActions(insert.table, '3', &cells, null, '3', &count, snap);
             } else {
                 const nodes = &self.workspace.nodes.nodes;
@@ -30392,7 +30397,8 @@ pub fn Database(comptime config: Config) type {
                         values[insert.mapping[item_index]] = item;
                         item_index += 1;
                     }
-                    var cells = try D.insertedRowDeferred(&ctx, table, &values, derived);
+                    var cells: E.Row = undefined;
+                    try D.insertedRowDeferred(&ctx, table, &values, derived, &cells);
                     try self.applyRuleActions(insert.table, '3', &cells, null, '3', &count, snap);
                 }
             }
@@ -30418,7 +30424,8 @@ pub fn Database(comptime config: Config) type {
                 if (values) |assigned| {
                     const bound = update.?;
                     const derived: D.Derived = .{ .defaults = &bound.defaults, .generated = &bound.generated, .checks = &bound.checks };
-                    var new = try D.updatedRowDeferred(&ctx, table, assigned, derived, &old);
+                    var new: E.Row = undefined;
+                    try D.updatedRowDeferred(&ctx, table, assigned, derived, &old, &new);
                     try self.applyRuleActions(table_index, event, &new, &old, event, &count, snap);
                 } else try self.applyRuleActions(table_index, event, null, &old, event, &count, snap);
             }
@@ -30707,13 +30714,15 @@ pub fn Database(comptime config: Config) type {
                 for (0..rows.count) |index| {
                     try self.session.checkpoint();
                     ctx.tuple[1] = X.rowAt(work, rows, index);
-                    var cells = try D.insertedRow(&ctx, table, &insert.values, derived);
+                    var cells: E.Row = undefined;
+                    try D.insertedRow(&ctx, table, &insert.values, derived, &cells);
                     if (!try self.viewRow(view, tg.tg_insert, &cells, null, plan, count, snap)) continue;
                     affected += 1;
                     try self.stageReturning(source, &insert.returning, &cells, staged, capacity);
                 }
             } else if (insert.rows == ast.none) {
-                var cells = try D.insertedRow(&ctx, table, &insert.values, derived);
+                var cells: E.Row = undefined;
+                try D.insertedRow(&ctx, table, &insert.values, derived, &cells);
                 if (try self.viewRow(view, tg.tg_insert, &cells, null, plan, count, snap)) {
                     affected += 1;
                     try self.stageReturning(source, &insert.returning, &cells, staged, capacity);
@@ -30730,7 +30739,8 @@ pub fn Database(comptime config: Config) type {
                         values[insert.mapping[item_index]] = item;
                         item_index += 1;
                     }
-                    var cells = try D.insertedRow(&ctx, table, &values, derived);
+                    var cells: E.Row = undefined;
+                    try D.insertedRow(&ctx, table, &values, derived, &cells);
                     if (!try self.viewRow(view, tg.tg_insert, &cells, null, plan, count, snap)) continue;
                     affected += 1;
                     try self.stageReturning(source, &insert.returning, &cells, staged, capacity);
@@ -30752,7 +30762,8 @@ pub fn Database(comptime config: Config) type {
                 const row = X.rowAt(&self.workspace.query, rows, index);
                 for (0..table.column_count) |column| old[column] = row[column];
                 if (!try self.keepJoined(&ctx, update.where, joined, &old)) continue;
-                var new = try D.updatedRow(&ctx, table, &update.values, derived, &old);
+                var new: E.Row = undefined;
+                try D.updatedRow(&ctx, table, &update.values, derived, &old, &new);
                 if (!try self.viewRow(view, tg.tg_update, &new, &old, plan, count, snap)) continue;
                 affected += 1;
                 try self.stageReturning(source, &update.returning, &new, staged, capacity);

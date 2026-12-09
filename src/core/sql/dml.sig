@@ -202,15 +202,15 @@ pub fn Dml(comptime config: types.Config) type {
         }
 
         /// `values[c]` none or a default_value node takes the column default.
-        pub fn insertedRow(ctx: *E.Context, table: *const S.Table, values: *const [config.columns]u16, derived: Derived) Error!E.Row {
-            return insertedRowWithValue(ctx, table, values, derived, {});
+        pub fn insertedRow(ctx: *E.Context, table: *const S.Table, values: *const [config.columns]u16, derived: Derived, cells: *E.Row) Error!void {
+            return insertedRowWithValue(ctx, table, values, derived, {}, cells);
         }
 
         pub const InsertValue = struct { column: usize, value: i64 };
 
         /// An engine-owned explicit value, checked with the other assignments.
-        pub fn insertedRowWithValue(ctx: *E.Context, table: *const S.Table, values: *const [config.columns]u16, derived: Derived, replacement: anytype) Error!E.Row {
-            var cells: E.Row = @splat(.null_value);
+        pub fn insertedRowWithValue(ctx: *E.Context, table: *const S.Table, values: *const [config.columns]u16, derived: Derived, replacement: anytype, cells: *E.Row) Error!void {
+            cells.* = @splat(.null_value);
             ctx.row = null;
             for (table.columns[0..table.column_count], 0..) |*column, index| {
                 if (column.default_kind == .generated) continue;
@@ -223,10 +223,9 @@ pub fn Dml(comptime config: types.Config) type {
                 const evaluated: V.Cell = if (isDefault(ctx, values[index])) try defaultCell(ctx, table, derived, index) else try E.eval(ctx, values[index]);
                 cells[index] = try storeNullable(column, evaluated, ctx.session);
             }
-            try computeGenerated(ctx, table, derived, &cells);
-            try requireNotNull(ctx.session, table, &cells);
-            try checkConstraints(ctx, table, derived, &cells);
-            return cells;
+            try computeGenerated(ctx, table, derived, cells);
+            try requireNotNull(ctx.session, table, cells);
+            try checkConstraints(ctx, table, derived, cells);
         }
 
         /// store() with a NULL kept for the NOT NULL check of the whole
@@ -251,48 +250,45 @@ pub fn Dml(comptime config: types.Config) type {
         /// COPY FROM: `provided[c]` holds column c's input-function value;
         /// null takes the column default. Stored like an INSERT value
         /// (typmod, NOT NULL, ranges), then generated columns are computed.
-        pub fn copiedRow(ctx: *E.Context, table: *const S.Table, provided: *const [config.columns]?V.Cell, derived: Derived) Error!E.Row {
-            var cells: E.Row = @splat(.null_value);
+        pub fn copiedRow(ctx: *E.Context, table: *const S.Table, provided: *const [config.columns]?V.Cell, derived: Derived, cells: *E.Row) Error!void {
+            cells.* = @splat(.null_value);
             ctx.row = null;
             for (table.columns[0..table.column_count], 0..) |*column, index| {
                 if (column.default_kind == .generated) continue;
                 const evaluated: V.Cell = if (provided[index]) |cell| cell else try defaultCell(ctx, table, derived, index);
                 cells[index] = try storeNullable(column, evaluated, ctx.session);
             }
-            try computeGenerated(ctx, table, derived, &cells);
-            try requireNotNull(ctx.session, table, &cells);
-            try checkConstraints(ctx, table, derived, &cells);
-            return cells;
+            try computeGenerated(ctx, table, derived, cells);
+            try requireNotNull(ctx.session, table, cells);
+            try checkConstraints(ctx, table, derived, cells);
         }
 
         /// copiedRow up to the BEFORE ROW triggers (B11 wave 5: COPY FROM
         /// fires them): inputs and defaults stored, NOT NULL, generated
         /// columns and CHECKs left to finishRow.
-        pub fn copiedRowDeferred(ctx: *E.Context, table: *const S.Table, provided: *const [config.columns]?V.Cell, derived: Derived) Error!E.Row {
-            var cells: E.Row = @splat(.null_value);
+        pub fn copiedRowDeferred(ctx: *E.Context, table: *const S.Table, provided: *const [config.columns]?V.Cell, derived: Derived, cells: *E.Row) Error!void {
+            cells.* = @splat(.null_value);
             ctx.row = null;
             for (table.columns[0..table.column_count], 0..) |*column, index| {
                 if (column.default_kind == .generated) continue;
                 const evaluated: V.Cell = if (provided[index]) |cell| cell else try defaultCell(ctx, table, derived, index);
                 cells[index] = try storeRelaxed(column, evaluated, ctx.session);
             }
-            return cells;
         }
 
         /// Every SET expression sees the old row, never a partly updated one.
-        pub fn updatedRow(ctx: *E.Context, table: *const S.Table, values: *const [config.columns]u16, derived: Derived, old: *const E.Row) Error!E.Row {
-            var cells = old.*;
+        pub fn updatedRow(ctx: *E.Context, table: *const S.Table, values: *const [config.columns]u16, derived: Derived, old: *const E.Row, cells: *E.Row) Error!void {
+            cells.* = old.*;
             ctx.row = old;
             for (table.columns[0..table.column_count], 0..) |*column, index| {
                 if (values[index] == none or column.default_kind == .generated) continue;
                 const evaluated: V.Cell = if (isDefault(ctx, values[index])) try defaultCell(ctx, table, derived, index) else try E.eval(ctx, values[index]);
                 cells[index] = try storeNullable(column, evaluated, ctx.session);
             }
-            try computeGenerated(ctx, table, derived, &cells);
-            try requireNotNull(ctx.session, table, &cells);
-            try checkConstraints(ctx, table, derived, &cells);
+            try computeGenerated(ctx, table, derived, cells);
+            try requireNotNull(ctx.session, table, cells);
+            try checkConstraints(ctx, table, derived, cells);
             ctx.row = old;
-            return cells;
         }
 
         // ---- rows with BEFORE triggers or rules (B11 wave 3) -------------
@@ -307,20 +303,19 @@ pub fn Dml(comptime config: types.Config) type {
 
         /// insertedRow up to the BEFORE ROW triggers: values and defaults
         /// stored, NOT NULL, generated columns and CHECKs left to finishRow.
-        pub fn insertedRowDeferred(ctx: *E.Context, table: *const S.Table, values: *const [config.columns]u16, derived: Derived) Error!E.Row {
-            var cells: E.Row = @splat(.null_value);
+        pub fn insertedRowDeferred(ctx: *E.Context, table: *const S.Table, values: *const [config.columns]u16, derived: Derived, cells: *E.Row) Error!void {
+            cells.* = @splat(.null_value);
             ctx.row = null;
             for (table.columns[0..table.column_count], 0..) |*column, index| {
                 if (column.default_kind == .generated) continue;
                 const evaluated: V.Cell = if (isDefault(ctx, values[index])) try defaultCell(ctx, table, derived, index) else try E.eval(ctx, values[index]);
                 cells[index] = try storeRelaxed(column, evaluated, ctx.session);
             }
-            return cells;
         }
 
         /// updatedRow up to the BEFORE ROW triggers (see insertedRowDeferred).
-        pub fn updatedRowDeferred(ctx: *E.Context, table: *const S.Table, values: *const [config.columns]u16, derived: Derived, old: *const E.Row) Error!E.Row {
-            var cells = old.*;
+        pub fn updatedRowDeferred(ctx: *E.Context, table: *const S.Table, values: *const [config.columns]u16, derived: Derived, old: *const E.Row, cells: *E.Row) Error!void {
+            cells.* = old.*;
             ctx.row = old;
             for (table.columns[0..table.column_count], 0..) |*column, index| {
                 if (values[index] == none or column.default_kind == .generated) continue;
@@ -328,7 +323,6 @@ pub fn Dml(comptime config: types.Config) type {
                 cells[index] = try storeRelaxed(column, evaluated, ctx.session);
             }
             ctx.row = old;
-            return cells;
         }
 
         /// Row security (ddl-dml, wave 4): PostgreSQL computes stored
