@@ -433,6 +433,27 @@ pub fn Session(comptime DB: type) type {
             return close;
         }
 
+        /// Walk LOGIN7's FeatureExt block (MS-TDS 2.2.6.4): ibExtension points
+        /// to a DWORD offset of FEATUREEXT entries (id, DWORD length, data)
+        /// ending in 0xFF. Report whether FEDAUTH (0x02) is among them; other
+        /// features go unacknowledged, which tells the client they are off.
+        fn requestsFedAuth(source: []const u8) Error!bool {
+            const pointer: usize = @intCast(le(source[56..58]));
+            if (@as(usize, @intCast(le(source[58..60]))) < 4 or pointer < 94 or pointer > source.len - 4) return error.MalformedPacket;
+            var at: usize = @intCast(le(source[pointer..][0..4]));
+            if (at < 94) return error.MalformedPacket;
+            while (true) {
+                if (at >= source.len) return error.MalformedPacket;
+                const feature = source[at];
+                if (feature == 0xff) return false;
+                if (source.len - at < 5) return error.MalformedPacket;
+                const length: usize = @intCast(le(source[at + 1 ..][0..4]));
+                if (length > source.len - at - 5) return error.MalformedPacket;
+                if (feature == 0x02) return true;
+                at += 5 + length;
+            }
+        }
+
         fn loginField(source: []const u8, offset: usize) Error![]const u8 {
             const start: usize = @intCast(le(source[offset..][0..2]));
             const count: usize = @intCast(le(source[offset + 2 ..][0..2]));
@@ -486,8 +507,12 @@ pub fn Session(comptime DB: type) type {
             }
             // Bound every variable-length field before accessing any contents.
             inline for (.{ 36, 40, 44, 48, 52, 60, 64, 68, 82, 86 }) |offset| _ = try loginField(source, offset);
-            const integrated = source[25] & 0x80 != 0 or source[27] & 0x11 != 0 or le(source[80..82]) != 0 or le(source[90..94]) != 0 or
-                (try loginField(source, 86)).len != 0;
+            // OptionFlags2 0x80 is integrated security and OptionFlags3 0x01 a
+            // password change; OptionFlags3 0x10 (fExtension) only announces a
+            // FeatureExt block, where FEDAUTH is the federated login.
+            const extension = source[27] & 0x10 != 0;
+            const integrated = source[25] & 0x80 != 0 or source[27] & 0x01 != 0 or le(source[80..82]) != 0 or le(source[90..94]) != 0 or
+                (try loginField(source, 86)).len != 0 or (extension and try requestsFedAuth(source));
             const password = try loginField(source, 44);
             if (self.auth == null and (integrated or password.len != 0)) {
                 try writer.failure(18456, "RAMSQL local trust requires empty password; integrated and federated authentication are unavailable");
@@ -532,13 +557,12 @@ pub fn Session(comptime DB: type) type {
                 try writer.failure(4060, "Unknown database; use ramsql");
                 return true;
             }
-            const requested: usize = @intCast(le(source[8..12]));
-            if (requested < 512 or requested > 32767) {
-                try writer.failure(18456, "Packet size must be between 512 and 32767 bytes");
-                return true;
-            }
+            // As SQL Server: 0 asks for the server default; other sizes are
+            // clamped to 512..32767 and the chosen size is reported below.
+            const requested: u64 = le(source[8..12]);
+            const packet_size: usize = if (requested == 0) 4096 else @intCast(std.math.clamp(requested, 512, 32767));
             self.version = version;
-            self.packet_size = requested;
+            self.packet_size = packet_size;
             // Keep this login response within the original 4096-byte packet.
             try writer.byte(0xad);
             try writer.number(22, 2); // fixed 10 + 6 UTF-16 product characters
@@ -554,6 +578,22 @@ pub fn Session(comptime DB: type) type {
             try writer.byte(6);
             try writer.unicode("ramsql");
             try writer.byte(0);
+            // Packet-size ENVCHANGE (type 4), new then old size in characters.
+            {
+                var new_text: [10]u8 = undefined;
+                var old_text: [10]u8 = undefined;
+                const new_size = std.fmt.bufPrint(&new_text, "{d}", .{packet_size}) catch unreachable;
+                const old_size = std.fmt.bufPrint(&old_text, "{d}", .{requested}) catch unreachable;
+                try writer.byte(0xe3);
+                try writer.number(3 + 2 * (new_size.len + old_size.len), 2);
+                try writer.byte(4);
+                try writer.byte(@intCast(new_size.len));
+                try writer.unicode(new_size);
+                try writer.byte(@intCast(old_size.len));
+                try writer.unicode(old_size);
+            }
+            // FEATUREEXTACK with no features: every requested extension is off.
+            if (extension) try writer.bytes(&.{ 0xae, 0xff });
             try writer.done(0, 0);
             self.state = .ready;
             return false;

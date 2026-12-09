@@ -83,6 +83,60 @@ fn login(buffer: []u8, password_chars: usize, database: []const u8) []const u8 {
     return buffer[0..length];
 }
 
+/// LOGIN7 for "ramsql" with a requested packet size and, when given, a
+/// FeatureExt block (fExtension, ibExtension -> DWORD offset -> features).
+fn loginWithFeatures(buffer: []u8, packet_size: u32, features: []const u8) []const u8 {
+    var length = login(buffer, 0, "ramsql").len;
+    number(buffer[8..12], packet_size);
+    if (features.len != 0) {
+        buffer[27] |= 0x10;
+        number(buffer[56..58], length);
+        number(buffer[58..60], 4);
+        number(buffer[length..][0..4], length + 4);
+        @memcpy(buffer[length + 4 ..][0..features.len], features);
+        length += 4 + features.len;
+        number(buffer[0..4], length);
+    }
+    return buffer[0..length];
+}
+
+fn loginWith(session: *Session, db: *DB, packet_size: u32, features: []const u8) ![]const u8 {
+    session.* = .{};
+    try check(try session.begin(&output) == 0);
+    _ = try session.handle(db, packet(0x12, 1, 0, &prelogin), &output);
+    var buffer: [256]u8 = undefined;
+    return flatten(try session.handle(db, packet(0x10, 1, 1, loginWithFeatures(&buffer, packet_size, features)), &output));
+}
+
+/// Microsoft's drivers set fExtension for UTF-8 and other features and may
+/// ask for any packet size: features are acknowledged as off, FEDAUTH is a
+/// refused federated login, and sizes are clamped and reported (ENVCHANGE 4).
+fn loginExtensionsAndPacketSize() !void {
+    store = .{};
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    db.* = .{ .store = &store, .id = 1 };
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    const utf8 = [_]u8{ 0x0a, 1, 0, 0, 0, 1, 0x01, 0, 0, 0, 0, 0xff }; // UTF8_SUPPORT, SESSIONRECOVERY (empty)
+    const accepted = try loginWith(session, db, 0, &utf8);
+    try check(accepted[0] == 0xad and session.packet_size == 4096);
+    try check(accepted[accepted.len - 15] == 0xae and accepted[accepted.len - 14] == 0xff and accepted[accepted.len - 13] == 0xfd);
+    // ENVCHANGE 4: new "4096", old "0".
+    const envchange = [_]u8{ 0xe3, 13, 0, 4, 4, '4', 0, '0', 0, '9', 0, '6', 0, 1, '0', 0 };
+    try check(std.mem.indexOf(u8, accepted, &envchange) != null);
+    try check(session.state == .ready);
+    _ = try loginWith(session, db, 100, &.{});
+    try check(session.packet_size == 512 and session.state == .ready);
+    const large = try loginWith(session, db, 100000, &.{});
+    try check(session.packet_size == 32767 and large[large.len - 13] == 0xfd and large[large.len - 15] != 0xae);
+    const fedauth = [_]u8{ 0x02, 2, 0, 0, 0, 0x02, 0x00, 0xff };
+    const refused = try loginWith(session, db, 4096, &fedauth);
+    try check(refused[0] == 0xaa and session.state != .ready);
+    // A FeatureExt block that runs past the packet, or has no terminator, is malformed.
+    for ([_][]const u8{ &.{ 0x0a, 9, 0, 0, 0, 1 }, &.{ 0x0a, 1, 0, 0, 0, 1 }, &.{0x0a} }) |bad| {
+        if (loginWith(session, db, 4096, bad)) |_| try check(false) else |err| try check(err == error.MalformedPacket);
+    }
+}
+
 fn connect(session: *Session, db: *DB) !void {
     try check(try session.begin(&output) == 0);
     const pre = try session.handle(db, packet(0x12, 1, 0, &prelogin), &output);
@@ -1161,6 +1215,7 @@ pub fn main(init: std.process.Init) !void {
     try passwordAuthentication();
     try catalogLogins();
     try loginAndFragmentation();
+    try loginExtensionsAndPacketSize();
     try typedRowsAndErrors();
     try dateResults();
     try nativeIdentifiersAndTop();
