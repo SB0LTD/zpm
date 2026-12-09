@@ -2067,7 +2067,7 @@ fn catalogClock() ?i64 {
     return catalog_now;
 }
 var catalog_sessions: usize = 0;
-fn catalogSessions(_: u32) usize {
+fn catalogSessions(_: *const Store, _: u32) usize {
     return catalog_sessions;
 }
 var catalog_entropy: u8 = 0;
