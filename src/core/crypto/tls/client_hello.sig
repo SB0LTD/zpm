@@ -38,6 +38,12 @@ pub const Hello = struct {
     /// The client's share for `group`; only the first shareBytes() are used.
     key_share: [65]u8,
     alpn_match: ?bool = null,
+    /// No share for any supported listed group: `group` names the group a
+    /// HelloRetryRequest must ask for and `key_share` is unused.
+    retry: bool = false,
+    /// KeyShareEntry count in key_share, for every group (RFC 8446 4.1.4:
+    /// the second ClientHello carries exactly one, for the requested group).
+    share_count: usize = 0,
 };
 
 const Cursor = struct {
@@ -82,7 +88,7 @@ fn offered(input: []const u8, id: u16) Error!bool {
     return found;
 }
 
-const Shares = struct { x25519: ?[32]u8 = null, secp256r1: ?[65]u8 = null };
+const Shares = struct { x25519: ?[32]u8 = null, secp256r1: ?[65]u8 = null, count: usize = 0 };
 
 fn keyShare(input: []const u8) Error!Shares {
     var list: Cursor = .{ .remaining = input };
@@ -93,6 +99,7 @@ fn keyShare(input: []const u8) Error!Shares {
         try mark(&seen, group);
         const public_key = try list.vector(u16);
         if (public_key.len == 0) return error.DecodeError;
+        shares.count += 1;
         if (group == x25519_group) {
             if (public_key.len != 32) return error.IllegalParameter;
             shares.x25519 = public_key[0..32].*;
@@ -177,12 +184,19 @@ pub fn parseWithAlpn(body: []const u8, protocol: ?[]const u8) Error!Hello {
     // X25519 when the client sent its share, else P-256 (FIPS-configured
     // clients such as Windows Server 2025 Schannel offer only NIST curves).
     // A share only counts for a group named in supported_groups.
-    var result: Hello = .{ .session_id = session_id, .key_share = @splat(0), .alpn_match = alpn_match };
+    // A supported group listed without its share asks for a HelloRetryRequest
+    // (RFC 8446 4.1.4), X25519 first.
+    var result: Hello = .{ .session_id = session_id, .key_share = @splat(0), .alpn_match = alpn_match, .share_count = shares.count };
     if (x25519 and shares.x25519 != null) {
         result.key_share[0..32].* = shares.x25519.?;
     } else if (secp256r1 and shares.secp256r1 != null) {
         result.group = .secp256r1;
         result.key_share = shares.secp256r1.?;
+    } else if (x25519) {
+        result.retry = true;
+    } else if (secp256r1) {
+        result.group = .secp256r1;
+        result.retry = true;
     } else return error.NoUsableKeyShare;
     return result;
 }
@@ -190,6 +204,11 @@ pub fn parseWithAlpn(body: []const u8, protocol: ?[]const u8) Error!Hello {
 /// A minimal TLS 1.3 ClientHello body: AES-128-GCM, ECDSA P-256, the given
 /// supported_groups and key_share entries (group, share length, fill byte).
 fn testHello(out: []u8, groups: []const u16, shares: []const [3]u16) []const u8 {
+    return testHelloWith(out, "", aes_128_gcm_sha256, groups, shares);
+}
+
+/// testHello with a legacy_session_id and a single offered cipher suite.
+pub fn testHelloWith(out: []u8, session_id: []const u8, cipher: u16, groups: []const u16, shares: []const [3]u16) []const u8 {
     var n: usize = 0;
     const put = struct {
         fn u16be(buf: []u8, at: *usize, v: u16) void {
@@ -200,10 +219,12 @@ fn testHello(out: []u8, groups: []const u16, shares: []const [3]u16) []const u8 
     put(out, &n, 0x0303);
     @memset(out[n..][0..32], 7);
     n += 32;
-    out[n] = 0;
+    out[n] = @intCast(session_id.len);
     n += 1;
+    @memcpy(out[n..][0..session_id.len], session_id);
+    n += session_id.len;
     put(out, &n, 2);
-    put(out, &n, aes_128_gcm_sha256);
+    put(out, &n, cipher);
     out[n] = 1;
     out[n + 1] = 0;
     n += 2;
@@ -249,10 +270,22 @@ test "key share: X25519 preferred, P-256 when it is the only usable share" {
     try testing.expectEqual(Group.secp256r1, nist.group);
     try testing.expectEqual(@as(u8, 4), nist.key_share[0]);
     try testing.expectEqual(@as(usize, 65), nist.group.shareBytes());
+    try testing.expect(!nist.retry);
+    try testing.expectEqual(@as(usize, 2), nist.share_count);
     // A share is only usable for a group the client also lists.
     try testing.expectError(error.NoUsableKeyShare, parse(testHello(&buffer, &.{0x0018}, &.{.{ secp256r1_group, 65, 9 }})));
-    // P-256 listed but no share for it (would need HelloRetryRequest).
-    try testing.expectError(error.NoUsableKeyShare, parse(testHello(&buffer, &.{ 0x0018, secp256r1_group }, &.{.{ 0x0018, 97, 4 }})));
+    // P-256 listed but no share for it: HelloRetryRequest for P-256.
+    const retry_nist = try parse(testHello(&buffer, &.{ 0x0018, secp256r1_group }, &.{.{ 0x0018, 97, 4 }}));
+    try testing.expect(retry_nist.retry);
+    try testing.expectEqual(Group.secp256r1, retry_nist.group);
+    try testing.expectEqual(@as(usize, 1), retry_nist.share_count);
+    // Both listed, no usable share: X25519 is asked for; an empty key_share too.
+    const retry_both = try parse(testHello(&buffer, &.{ 0x0018, secp256r1_group, x25519_group }, &.{}));
+    try testing.expect(retry_both.retry);
+    try testing.expectEqual(Group.x25519, retry_both.group);
+    try testing.expectEqual(@as(usize, 0), retry_both.share_count);
+    // Nothing supported listed: no retry can help.
+    try testing.expectError(error.NoUsableKeyShare, parse(testHello(&buffer, &.{0x0018}, &.{})));
     // Compressed or truncated P-256 points are refused.
     try testing.expectError(error.IllegalParameter, parse(testHello(&buffer, &.{secp256r1_group}, &.{.{ secp256r1_group, 33, 2 }})));
     try testing.expectError(error.IllegalParameter, parse(testHello(&buffer, &.{secp256r1_group}, &.{.{ secp256r1_group, 65, 3 }})));
