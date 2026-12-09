@@ -232,7 +232,7 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
             var count: usize = 0;
             var first_bank: usize = 0;
             var with_defaults = false;
-            for (&db.tables, 0..) |*table, bank| {
+            for (db.tables[0..], 0..) |*table, bank| {
                 // Temporary tables are never durable (B11 wave 5).
                 if (!durableTable(db, table)) continue;
                 if (!C.supportsBaseImage(table) or !liveNamespace(db, table.namespace)) return error.SnapshotUnsupportedState;
@@ -274,7 +274,7 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
         }
 
         fn ownerBank(db: *const Database, oid: u32) ?usize {
-            for (&db.tables, 0..) |*table, bank| {
+            for (db.tables[0..], 0..) |*table, bank| {
                 if (S.committedTable(table) and table.oid == oid) return bank;
             }
             return null;
@@ -300,7 +300,7 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
                     linked[bank].set(seq.owner_column);
                 }
             }
-            for (&db.tables, &linked) |*table, *set| {
+            for (db.tables[0..], &linked) |*table, *set| {
                 if (!durableTable(db, table)) continue;
                 for (table.columns[0..table.column_count], 0..) |*column, index| {
                     if ((column.default_kind == .identity_always or column.default_kind == .identity_by_default) and
@@ -372,7 +372,7 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
                         try appendPart(sink, .create_schema, scratch[0..try definition.finish()]);
                     }
                 }
-                for (&db.tables, 0..) |*table, bank| {
+                for (db.tables[0..], 0..) |*table, bank| {
                     if (!durableTable(db, table)) continue;
                     var table_header: [table_header_size]u8 = undefined;
                     writeTableHeader(&table_header, bank, table);
@@ -402,7 +402,7 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
             }
             var counters = try change_log.Writer.init(scratch, 0);
             const temporary = db.temporaryTables();
-            try C.encodeDurableCounters(&counters, change_log.first_oid + db.oid_counter, db.next_constraint_oid, db.next_default_oid, &db.tables, &temporary);
+            try C.encodeDurableCounters(&counters, change_log.first_oid + db.oid_counter, db.next_constraint_oid, db.next_default_oid, db.tables[0..], &temporary);
             try appendPart(sink, .catalog_counters, scratch[0..try counters.finish()]);
         }
 
@@ -462,7 +462,7 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
             if (empty.hasObjects() or empty.pages != 0) return error.SnapshotUnsupportedState;
             if (db.csn != 0 or db.oid_counter != 0 or db.next_constraint_oid != change_log.first_oid or db.next_default_oid != change_log.first_oid) return error.SnapshotUnsupportedState;
             for (&db.schemas) |*schema| if (schema.live) return error.SnapshotUnsupportedState;
-            for (&db.tables) |*table| if (table.live) return error.SnapshotUnsupportedState;
+            for (db.tables[0..]) |*table| if (table.live) return error.SnapshotUnsupportedState;
             for (&db.seqs) |*seq| if (seq.live) return error.SnapshotUnsupportedState;
             if (comptime config.external_storage) if (db.workspace.query.refs.len == 0) return error.InvalidParameterValue;
             if (comptime config.external_workspace) if (db.workspace.query.cells.len == 0) return error.InvalidParameterValue;

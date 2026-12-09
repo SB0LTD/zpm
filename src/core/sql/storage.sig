@@ -182,6 +182,17 @@ pub fn Storage(comptime config: types.Config) type {
             }
         };
 
+        /// A table's stored view text with external_schema: the tail of
+        /// its definition block, sized by the text.
+        pub const StoredText = struct {
+            bytes: []u8 = &.{},
+            len: usize = 0,
+
+            pub fn slice(self: *const StoredText) []const u8 {
+                return self.bytes[0..self.len];
+            }
+        };
+
         pub fn presenceWords(rows:usize) Error!usize {
             return presenceWordsFor(rows, config.columns);
         }
@@ -381,6 +392,28 @@ pub fn Storage(comptime config: types.Config) type {
             acquire: *const fn (context: *anyopaque, words: usize) ?[]u64,
             release: *const fn (context: *anyopaque, words: []u64) void,
         };
+
+        /// A table's packed-row layout: inline arrays, or (external_schema)
+        /// slices of its definition block sized by its column count.
+        const StoredLayout = if (dynamic_schema) struct {
+            offsets: []usize = &.{},
+            wide_columns: []bool = &.{},
+            bytes: usize = 0,
+            out_of_line: bool = false,
+        } else IntegralLayout;
+
+        /// Installs `layout` (computed for the table's current definition).
+        fn storeLayout(table: *Table, layout: *const IntegralLayout) void {
+            if (comptime !dynamic_schema) {
+                table.integral_layout = layout.*;
+                return;
+            }
+            const count = table.integral_layout.offsets.len;
+            @memcpy(table.integral_layout.offsets, layout.offsets[0..count]);
+            @memcpy(table.integral_layout.wide_columns, layout.wide_columns[0..count]);
+            table.integral_layout.bytes = layout.bytes;
+            table.integral_layout.out_of_line = layout.out_of_line;
+        }
 
         const IntegralLayout = struct {
             offsets: [config.columns]usize = undefined,
@@ -894,6 +927,9 @@ pub fn Storage(comptime config: types.Config) type {
             /// state carved from it, taken from `schema_arena` by
             /// prepareTypedRows / redefine and returned by releaseTypedRows.
             schema_block: if (dynamic_schema) []u64 else void = if (dynamic_schema) &.{} else {},
+            /// The per-column part of the ALTER that made this slot's table
+            /// (Database.AlterRecord), carved with its definition.
+            alter_parts: if (dynamic_schema) AlterParts else void = if (dynamic_schema) .{} else {},
             schema_arena: if (dynamic_schema) ?*SchemaArena else void = if (dynamic_schema) null else {},
             /// Schema OID (cat_namespaces); public unless created in a schema.
             namespace: u32 = 2200,
@@ -913,7 +949,7 @@ pub fn Storage(comptime config: types.Config) type {
             /// Words of each bound index run (Backing.indexStride).
             index_stride: if (config.external_storage) usize else void = if (config.external_storage) 0 else {},
             /// View / materialized view defining query (SELECT text).
-            query: QueryText = .{},
+            query: if (dynamic_schema) StoredText else QueryText = .{},
             /// A materialized view created WITH NO DATA is unpopulated.
             populated: bool = true,
             /// A view's WITH CHECK OPTION (F311-04, F751, B11 wave 5): 0
@@ -981,7 +1017,7 @@ pub fn Storage(comptime config: types.Config) type {
             integral_rows: if (integral_enabled) []u64 else void = if (integral_enabled) &.{} else {},
             integral_row_words: if (integral_enabled) usize else void = if (integral_enabled) 0 else {},
             mixed_version_rows: if (integral_enabled) bool else void = if (integral_enabled) false else {},
-            integral_layout: if (integral_enabled) IntegralLayout else void = if (integral_enabled) .{} else {},
+            integral_layout: if (integral_enabled) StoredLayout else void = if (integral_enabled) .{} else {},
             /// Schema-sized typed slot (Backing.typed_rows) and its memory source.
             typed_rows: if (integral_enabled) bool else void = if (integral_enabled) false else {},
             row_arenas: if (integral_enabled) ?*const RowArenas else void = if (integral_enabled) null else {},
@@ -1204,6 +1240,12 @@ pub fn Storage(comptime config: types.Config) type {
         pub const view_invoker_on: u8 = 8;
 
         pub fn extrasOf(table: *const Table) Extras {
+            if (comptime dynamic_schema) {
+                var out: Extras = .{ .relkind = table.relkind, .index_count = table.index_count, .indexes = table.indexes, .populated = table.populated, .depend_count = table.depend_count, .depends = table.depends, .parent = table.parent, .partition = table.partition, .check_option = table.check_option, .on_commit = table.on_commit, .view_flags = table.view_flags };
+                @memcpy(out.query.bytes[0..table.query.len], table.query.slice());
+                out.query.len = table.query.len;
+                return out;
+            }
             return .{ .relkind = table.relkind, .index_count = table.index_count, .indexes = table.indexes, .query = table.query, .populated = table.populated, .depend_count = table.depend_count, .depends = table.depends, .parent = table.parent, .partition = table.partition, .check_option = table.check_option, .on_commit = table.on_commit, .view_flags = table.view_flags };
         }
 
@@ -1218,7 +1260,12 @@ pub fn Storage(comptime config: types.Config) type {
             // table's entries. Callers checked indexFits; a rebuild or copy
             // fills them.
             if (comptime index_storage) for (0..activeHashCount(table)) |which| clearIndex(table, which);
-            table.query = extras.query;
+            // With external_schema the definition block was sized for the
+            // text (prepareTypedRows / redefine).
+            if (comptime dynamic_schema) {
+                @memcpy(table.query.bytes[0..extras.query.len], extras.query.slice());
+                table.query.len = extras.query.len;
+            } else table.query = extras.query;
             table.populated = extras.populated;
             table.depend_count = extras.depend_count;
             table.depends = extras.depends;
@@ -2743,14 +2790,17 @@ pub fn Storage(comptime config: types.Config) type {
         /// Replay of ALTER COLUMN TYPE (op 105): redefine without the index
         /// rebuild; the rewritten rows are set next, then finishRelayout.
         pub fn redefinePending(table: *Table, name: V.Name, columns: []const V.Column, constraints: []const Constraint, extras: *const Extras, sources: []const ColumnNumber, fills: []const V.Cell) Error!void {
-            const block = try takeRedefinition(table, columns.len);
+            const block = try takeRedefinition(table, columns.len, extras.query.len);
             errdefer if (comptime dynamic_schema) table.schema_arena.?.release(block);
             if (typedSlot(table)) {
                 try relayoutTypedInPlace(table, columns, sources, fills);
             } else for (table.versions[0..table.version_high], 0..) |*entry, version| {
                 if (entry.rowLink() != 0) relayoutVersion(table, table, version, sources, fills);
             }
-            installRedefinition(table, block, columns.len);
+            installRedefinition(table, block, columns.len, extras.query.len);
+            if (comptime dynamic_schema and integral_enabled) if (integralBank(table)) {
+                if (IntegralLayout.forColumns(columns, table.mixed_version_rows)) |layout| storeLayout(table, &layout);
+            };
             table.name = name;
             table.column_count = columns.len;
             @memcpy(table.columns[0..columns.len], columns);
@@ -2765,14 +2815,17 @@ pub fn Storage(comptime config: types.Config) type {
         /// Replay of ALTER TABLE in place (replay keeps no old snapshots):
         /// relayout every version, install the definition, rebuild indexes.
         pub fn redefine(table: *Table, name: V.Name, columns: []const V.Column, constraints: []const Constraint, extras: *const Extras, sources: []const ColumnNumber, fills: []const V.Cell) Error!void {
-            const block = try takeRedefinition(table, columns.len);
+            const block = try takeRedefinition(table, columns.len, extras.query.len);
             errdefer if (comptime dynamic_schema) table.schema_arena.?.release(block);
             if (typedSlot(table)) {
                 try relayoutTypedInPlace(table, columns, sources, fills);
             } else for (table.versions[0..table.version_high], 0..) |*entry, version| {
                 if (entry.rowLink() != 0) relayoutVersion(table, table, version, sources, fills);
             }
-            installRedefinition(table, block, columns.len);
+            installRedefinition(table, block, columns.len, extras.query.len);
+            if (comptime dynamic_schema and integral_enabled) if (integralBank(table)) {
+                if (IntegralLayout.forColumns(columns, table.mixed_version_rows)) |layout| storeLayout(table, &layout);
+            };
             table.name = name;
             table.column_count = columns.len;
             @memcpy(table.columns[0..columns.len], columns);
@@ -2880,7 +2933,7 @@ pub fn Storage(comptime config: types.Config) type {
             table.oid = oid;
             table.name = name;
             if (comptime integral_enabled) if (integralBank(table)) {
-                table.integral_layout = IntegralLayout.forColumns(columns, table.mixed_version_rows).?;
+                storeLayout(table, &IntegralLayout.forColumns(columns, table.mixed_version_rows).?);
             };
             table.column_count = columns.len;
             @memcpy(table.columns[0..columns.len], columns);
@@ -2924,7 +2977,7 @@ pub fn Storage(comptime config: types.Config) type {
             destination.column_count = source.column_count;
             @memcpy(destination.columns[0..source.column_count], source.columns[0..source.column_count]);
             if (comptime integral_enabled) if (integralBank(destination)) {
-                destination.integral_layout = IntegralLayout.forColumns(destination.columns[0..destination.column_count], destination.mixed_version_rows).?;
+                storeLayout(destination, &IntegralLayout.forColumns(destination.columns[0..destination.column_count], destination.mixed_version_rows).?);
             };
             destination.namespace = source.namespace;
             destination.primary_constraint_oid = source.primary_constraint_oid;
@@ -3565,7 +3618,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// Fixed integral banks of different sizes make CREATE placement
         /// depend on the schema, so table DDL is fenced and serialized.
         /// Dense and schema-sized slots take any schema (first free slot).
-        pub fn heterogeneousBanks(tables: *const [config.tables]Table) bool {
+        pub fn heterogeneousBanks(tables: []const Table) bool {
             if (comptime integral_enabled) for (tables) |*table| {
                 if (!table.typed_rows and table.integral_row_words != 0) return true;
             };
@@ -3695,7 +3748,7 @@ pub fn Storage(comptime config: types.Config) type {
             };
         }
 
-        pub fn anyIntegralBank(tables: *const [config.tables]Table) bool {
+        pub fn anyIntegralBank(tables: []const Table) bool {
             if (comptime integral_enabled) for (tables) |*table| {
                 if (integralBank(table)) return true;
             };
@@ -3769,13 +3822,21 @@ pub fn Storage(comptime config: types.Config) type {
 
         const DefinitionBlock = if (dynamic_schema) []u64 else void;
 
+        /// Column sources, fills and rewrite flags of an ALTER copy.
+        pub const AlterParts = struct {
+            sources: []ColumnNumber = &.{},
+            fills: []V.Cell = &.{},
+            rewritten: []bool = &.{},
+        };
+
         /// Per-column parts of a definition block, in carving order.
-        const definition_parts = .{ V.Column, OrderProof, IntegerBounds, Rollup, ScanCodec, ColumnSummary };
+        const definition_parts = .{ V.Column, OrderProof, IntegerBounds, Rollup, ScanCodec, ColumnSummary, ColumnNumber, V.Cell, bool } ++
+            (if (integral_enabled) .{ usize, bool } else .{});
 
         /// u64 words of the definition block of a table with `count`
         /// columns: each part's entries plus room to align it.
-        pub fn definitionWords(count: usize) usize {
-            var words: usize = 0;
+        pub fn definitionWords(count: usize, text: usize) usize {
+            var words: usize = (text + 7) / 8;
             inline for (definition_parts) |T| {
                 words += (count * @sizeOf(T) + 7) / 8;
                 if (@alignOf(T) > 8) words += @alignOf(T) / 8;
@@ -3801,7 +3862,7 @@ pub fn Storage(comptime config: types.Config) type {
 
         /// Points a table's columns and per-column state at `block`,
         /// `count` entries each, all set to their empty values.
-        fn carveDefinition(table: *Table, block: []u64, count: usize) void {
+        fn carveDefinition(table: *Table, block: []u64, count: usize, text: usize) void {
             var bytes: []u8 = mem.sliceAsBytes(block);
             table.columns = takeAligned(V.Column, &bytes, count);
             table.column_order = takeAligned(OrderProof, &bytes, count);
@@ -3809,6 +3870,20 @@ pub fn Storage(comptime config: types.Config) type {
             table.rollups = takeAligned(Rollup, &bytes, count);
             table.scan_codec = takeAligned(ScanCodec, &bytes, count);
             table.summary.columns = takeAligned(ColumnSummary, &bytes, count);
+            table.alter_parts = .{
+                .sources = takeAligned(ColumnNumber, &bytes, count),
+                .fills = takeAligned(V.Cell, &bytes, count),
+                .rewritten = takeAligned(bool, &bytes, count),
+            };
+            if (comptime integral_enabled) {
+                table.integral_layout = .{
+                    .offsets = takeAligned(usize, &bytes, count),
+                    .wide_columns = takeAligned(bool, &bytes, count),
+                };
+                @memset(table.integral_layout.offsets, 0);
+                @memset(table.integral_layout.wide_columns, false);
+            }
+            table.query = .{ .bytes = bytes[0..text] };
             @memset(table.columns, .{});
             @memset(table.column_order, .{});
             @memset(table.integer_bounds, .{});
@@ -3818,19 +3893,19 @@ pub fn Storage(comptime config: types.Config) type {
             table.schema_block = block;
         }
 
-        fn acquireDefinition(table: *const Table, count: usize) Error![]u64 {
+        fn acquireDefinition(table: *const Table, count: usize, text: usize) Error![]u64 {
             const arena = table.schema_arena orelse return error.CatalogCapacity;
-            return arena.acquire(definitionWords(count)) orelse error.CatalogCapacity;
+            return arena.acquire(definitionWords(count, text)) orelse error.CatalogCapacity;
         }
 
         /// Gives a slot an empty definition block for `count` columns
         /// (dynamic_schema), returning the block it held. Out of schema
         /// memory: CatalogCapacity (53200) and the slot keeps its block.
-        pub fn prepareDefinition(table: *Table, count: usize) Error!void {
+        pub fn prepareDefinition(table: *Table, count: usize, text: usize) Error!void {
             if (comptime !dynamic_schema) return;
-            const block = try acquireDefinition(table, count);
+            const block = try acquireDefinition(table, count, text);
             releaseDefinition(table);
-            carveDefinition(table, block, count);
+            carveDefinition(table, block, count, text);
         }
 
         /// Returns a slot's definition block to the schema arena; the slot
@@ -3845,6 +3920,9 @@ pub fn Storage(comptime config: types.Config) type {
             table.rollups = &.{};
             table.scan_codec = &.{};
             table.summary.columns = &.{};
+            table.alter_parts = .{};
+            table.query = .{};
+            if (comptime integral_enabled) table.integral_layout = .{};
         }
 
         /// A table's column definitions as a config.columns array (statement
@@ -3870,22 +3948,23 @@ pub fn Storage(comptime config: types.Config) type {
         /// In-place redefinition (replay): the new definition's block is
         /// taken before the old one is read for the relayout, and swapped
         /// in by installRedefinition.
-        fn takeRedefinition(table: *const Table, count: usize) Error!DefinitionBlock {
+        fn takeRedefinition(table: *const Table, count: usize, text: usize) Error!DefinitionBlock {
             if (comptime !dynamic_schema) return;
-            return acquireDefinition(table, count);
+            return acquireDefinition(table, count, text);
         }
 
-        fn installRedefinition(table: *Table, block: DefinitionBlock, count: usize) void {
+        fn installRedefinition(table: *Table, block: DefinitionBlock, count: usize, text: usize) void {
             if (comptime !dynamic_schema) return;
             releaseDefinition(table);
-            carveDefinition(table, block, count);
+            carveDefinition(table, block, count, text);
         }
 
         /// Gives a schema-sized slot the memory of a new definition, before
         /// reset/copyTable/copyRelayout install it. Any earlier memory of
         /// the slot is returned first. Other slots are unchanged.
-        pub fn prepareTypedRows(table: *Table, columns: []const V.Column) Error!void {
-            if (comptime dynamic_schema) try prepareDefinition(table, columns.len);
+        /// `text`: bytes of the view text setExtras installs next.
+        pub fn prepareTypedRows(table: *Table, columns: []const V.Column, text: usize) Error!void {
+            if (comptime dynamic_schema) try prepareDefinition(table, columns.len, text);
             errdefer if (comptime dynamic_schema) releaseDefinition(table);
             if (comptime !integral_enabled) return;
             if (!table.typed_rows) return;
@@ -3894,7 +3973,7 @@ pub fn Storage(comptime config: types.Config) type {
             carveTyped(table, memory, typedLayout(table, columns).?, columns.len);
             table.integral_row_words = packedRowWords(columns, true).?;
             table.mixed_version_rows = true;
-            table.integral_layout = IntegralLayout.forColumns(columns, true).?;
+            storeLayout(table, &IntegralLayout.forColumns(columns, true).?);
         }
 
         /// The whole block a schema-sized slot holds: rows, then scan arrays.
@@ -3961,7 +4040,9 @@ pub fn Storage(comptime config: types.Config) type {
             // The scan projection is rebuilt from the new rows (rebuildCommitted).
             carveTyped(table, memory, typedLayout(table, columns).?, columns.len);
             table.integral_row_words = words;
-            table.integral_layout = layout;
+            // With external_schema the caller installs the layout once the
+            // new definition block is in place (installRedefinition).
+            if (comptime !dynamic_schema) table.integral_layout = layout;
         }
 
         /// The bound bank size and schema must agree before a table is installed.
@@ -4092,13 +4173,13 @@ pub fn Storage(comptime config: types.Config) type {
             writeCellWith(&table.integral_layout, table.columns[0..table.column_count], bytes, column, cell);
         }
 
-        fn writeIntegralWith(layout: *const IntegralLayout, columns: []const V.Column, bytes: []u8, cells: []const V.Cell) void {
+        fn writeIntegralWith(layout: anytype, columns: []const V.Column, bytes: []u8, cells: []const V.Cell) void {
             @memset(bytes[0 .. (columns.len + 7) / 8], 0);
             for (cells[0..columns.len], 0..) |*cell, column| if (cell.* != .null_value)
                 writeCellWith(layout, columns, bytes, column, cell);
         }
 
-        fn writeCellWith(layout: *const IntegralLayout, columns: []const V.Column, bytes: []u8, column: usize, cell: *const V.Cell) void {
+        fn writeCellWith(layout: anytype, columns: []const V.Column, bytes: []u8, column: usize, cell: *const V.Cell) void {
             const bit: u8 = @as(u8, 1) << @as(u3, @truncate(column));
             if (cell.* == .null_value) {
                 bytes[column / 8] &= ~bit;

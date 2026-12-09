@@ -355,7 +355,7 @@ pub fn Radix(comptime config: types.Config) type {
         }
 
         /// A grouped block of two base tables joined on equality keys.
-        pub fn joinShape(pool: *const Ast.Pool, tables: *const [config.tables]S.Table, session: *const value_module.Session, p: *const B.Plan) ?Shape {
+        pub fn joinShape(pool: *const Ast.Pool, tables: []const S.Table, session: *const value_module.Session, p: *const B.Plan) ?Shape {
             if (!p.grouped or !plainBlock(p) or p.correlated or p.source_count != 2) return null;
             const first = &p.sources[0];
             const second = &p.sources[1];
@@ -384,7 +384,7 @@ pub fn Radix(comptime config: types.Config) type {
         /// EXISTS, NOT EXISTS, IN or NOT IN over a subquery of one base
         /// table (decorrelated on equality keys for EXISTS, uncorrelated
         /// for IN), the other conjuncts filtering the table.
-        pub fn semiShape(pool: *const Ast.Pool, plans: *const B.Plans, tables: *const [config.tables]S.Table, session: *const value_module.Session, p: *const B.Plan) ?Shape {
+        pub fn semiShape(pool: *const Ast.Pool, plans: *const B.Plans, tables: []const S.Table, session: *const value_module.Session, p: *const B.Plan) ?Shape {
             if (!p.grouped or !plainBlock(p) or p.correlated or p.source_count != 1 or p.where == none) return null;
             if (!plainSource(&p.sources[0])) return null;
             var shape: Shape = .{ .pool = pool };

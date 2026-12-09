@@ -180,6 +180,12 @@ fn committed(table: anytype) bool {
 }
 
 /// Every committed table agrees, definition and rows.
+/// The stored text of a view of the primary database.
+fn viewText(name: []const u8) []const u8 {
+    for (primary.tables[0..]) |*table| if (committed(table) and std.mem.eql(u8, table.name.slice(), name)) return table.query.slice();
+    return "";
+}
+
 fn sameDatabase(a: *Db, b: *Db) !void {
     var tables: usize = 0;
     for (&a.tables) |*left| {
@@ -196,6 +202,8 @@ fn sameDatabase(a: *Db, b: *Db) !void {
             try check(std.mem.eql(u8, x.name.slice(), y.name.slice()) and x.data_type == y.data_type and x.not_null == y.not_null and x.primary_key == y.primary_key);
         }
         try check(left.constraint_count == right.constraint_count and left.index_count == right.index_count);
+        try check(left.relkind == right.relkind and std.mem.eql(u8, left.query.slice(), right.query.slice()));
+        if (left.relkind == 'v') continue;
         var buffer: [128]u8 = undefined;
         const query = try std.fmt.bufPrint(&buffer, "SELECT COUNT(*), COALESCE(SUM(id), 0) FROM {s}", .{left.name.slice()});
         a.execute(query, &probe) catch |err| {
@@ -270,6 +278,9 @@ fn body() !void {
     report("schema: image {d} bytes (static definitions {d}); narrow table {d} bytes, 1600-column table {d} bytes, {d} bytes per column; catalog relations {d} bytes",
         .{ @sizeOf(Db), @sizeOf(StaticDb), narrow_words * 8, wide_words * 8, per_column, wide_usage.catalog_bytes });
     try check(narrow_words * 8 < 4096 and wide_words < Db.schemaArenaWords(.{ .tables = 1, .columns = max_columns }) catch unreachable);
+    // A view's stored text lives in its definition block too.
+    try run("CREATE VIEW nview AS SELECT id, v FROM n1 WHERE v >= 0");
+    try check(std.mem.endsWith(u8, viewText("nview"), "WHERE v >= 0"));
 
     // ---- repeated DDL cycles return every block ----------------------------
     try run("CREATE TABLE cycle (id INT PRIMARY KEY, a INT)");
@@ -283,6 +294,7 @@ fn body() !void {
         try run("ALTER TABLE cycle ADD COLUMN c TEXT");
         try run("UPDATE cycle SET b = 2, c = 'x'");
         try run("ALTER TABLE cycle DROP COLUMN a");
+        try run("ALTER TABLE cycle ALTER COLUMN b TYPE BIGINT");
         try check(try scalar(&primary, "SELECT b FROM cycle") == 2);
         try run(try wideTable("wcycle", if (round % 2 == 0) 1200 else 300));
         try run("ALTER TABLE wcycle ADD COLUMN extra INT");
@@ -320,6 +332,8 @@ fn body() !void {
     try check(try scalar(&copy, "SELECT COUNT(*) FROM w1 WHERE c1599 IS NULL") == 1);
 
     // ---- checkpoint: a base snapshot image restores the same database -------
+    // Base images hold tables only (views stay in the change log).
+    try run("DROP VIEW nview");
     try Db.BaseSnapshot.write(&primary, &image, &image_scratch);
     try bind(&restored, 4, &schema_memory[3], budget);
     replay.bindColumns(&replay_columns);

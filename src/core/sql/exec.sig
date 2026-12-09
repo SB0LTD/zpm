@@ -505,12 +505,12 @@ pub fn Exec(comptime config: types.Config) type {
             /// `count` decoded rows of the widest table's width from the top of
             /// the workspace (TupleRows), given back with giveRows in reverse
             /// order of taking (a defer right after the take).
-            fn takeRows(self: *Work, tables: *const [config.tables]S.Table, count: usize) Error!TupleRows {
+            fn takeRows(self: *Work, tables: []const S.Table, count: usize) Error!TupleRows {
                 return self.takeRowsIf(S.integral_enabled, tables, count);
             }
 
             /// takeRows where the build needs the rows (`enabled`), else none.
-            fn takeRowsIf(self: *Work, comptime enabled: bool, tables: *const [config.tables]S.Table, count: usize) Error!TupleRows {
+            fn takeRowsIf(self: *Work, comptime enabled: bool, tables: []const S.Table, count: usize) Error!TupleRows {
                 if (comptime !enabled) return .{};
                 var width: usize = 0;
                 for (tables) |*table| width = @max(width, table.column_count);
@@ -686,7 +686,7 @@ pub fn Exec(comptime config: types.Config) type {
         /// subqueries, CTEs, set operations). Every row is computed in the
         /// workspace first; `result` is written only after success.
         pub const Query = struct {
-            tables: *const [config.tables]S.Table,
+            tables: []const S.Table,
             source: []const u8,
             pool: *const Ast.Pool,
             plans: *const B.Plans,
@@ -9733,7 +9733,7 @@ pub fn Exec(comptime config: types.Config) type {
             /// shared mapping receives (lane << 16 | lane label) per key; the
             /// statement's thread then interns every lane label once.
             const MapLanes = struct {
-                tables: *const [config.tables]S.Table,
+                tables: []const S.Table,
                 pool: *const Ast.Pool,
                 sources: []const B.Source,
                 snap: storage.Snapshot,
@@ -16809,7 +16809,7 @@ pub fn Exec(comptime config: types.Config) type {
         }
 
         /// Runs the plan `root` and writes its rows into `result`.
-        pub fn runQuery(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, result: anytype, session: *const value_module.Session, work: *Work, committed_only: bool) Error!void {
+        pub fn runQuery(tables: []const S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, result: anytype, session: *const value_module.Session, work: *Work, committed_only: bool) Error!void {
             var settled: Settled = .{};
             defer settled.restore(pool);
             const literal = try settle(tables, source, pool, plans, root, snap, session, work, committed_only, &settled);
@@ -16866,7 +16866,7 @@ pub fn Exec(comptime config: types.Config) type {
             runner: Query = undefined,
             active: value_module.Session = undefined,
 
-            pub fn install(self: *StatementQueries, tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, fresh: bool, ctx: *E.Context) void {
+            pub fn install(self: *StatementQueries, tables: []const S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, fresh: bool, ctx: *E.Context) void {
                 if (fresh) {
                     work.reset();
                     self.active = work.setupValues(session);
@@ -16882,7 +16882,7 @@ pub fn Exec(comptime config: types.Config) type {
 
         /// Runs a bound general query and leaves its output rows in `work`
         /// (INSERT ... SELECT); read them with rowAt until the next reset.
-        pub fn queryRows(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work) Error!List {
+        pub fn queryRows(tables: []const S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work) Error!List {
             return executeQuery(tables, source, pool, plans, root, snap, session, work, false);
         }
 
@@ -16918,7 +16918,7 @@ pub fn Exec(comptime config: types.Config) type {
         /// its rows (sorting, grouping, DISTINCT, windows, LIMIT/OFFSET,
         /// set operations, right or full joins, data-modifying WITH, a
         /// first item that is not a base table or a series).
-        pub fn windowEnd(tables: *const [config.tables]S.Table, plans: *const B.Plans, root: u16) ?WindowShape {
+        pub fn windowEnd(tables: []const S.Table, plans: *const B.Plans, root: u16) ?WindowShape {
             if (plans.dml_len != 0) return null;
             if (blockWindowEnd(tables, plans, root, 0)) |end| return .{ .end = end };
             // ORDER BY over one base table, its sort keys evaluated
@@ -16937,7 +16937,7 @@ pub fn Exec(comptime config: types.Config) type {
         /// A derived first item (a subquery in FROM, a view's or a row
         /// security policy's expansion) passes the window on to its own
         /// first item when it, too, reads in windows.
-        fn blockWindowEnd(tables: *const [config.tables]S.Table, plans: *const B.Plans, root: u16, depth: usize) ?u64 {
+        fn blockWindowEnd(tables: []const S.Table, plans: *const B.Plans, root: u16, depth: usize) ?u64 {
             if (root == none or root >= plans.len or depth > 4) return null;
             const p = &plans.items[root];
             if (!windowFree(p)) return null;
@@ -17034,7 +17034,7 @@ pub fn Exec(comptime config: types.Config) type {
 
         /// The rows of one window of `root` (windowEnd), left in `work`
         /// like queryRows; `window.next` is where the next one starts.
-        pub fn queryWindow(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, window: *Window) Error!List {
+        pub fn queryWindow(tables: []const S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, window: *Window) Error!List {
             var settled: Settled = .{};
             defer settled.restore(pool);
             const literal = try settle(tables, source, pool, plans, root, snap, session, work, false, &settled);
@@ -17049,7 +17049,7 @@ pub fn Exec(comptime config: types.Config) type {
         /// A sorted window's first half: the slots of the rows of `root`'s
         /// one base table its WHERE keeps, in scan order, into `list` (at
         /// least the table's row high long). Needs repeatablePool.
-        pub fn collectWindow(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, list: []u32) Error!usize {
+        pub fn collectWindow(tables: []const S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, list: []u32) Error!usize {
             const p = &plans.items[root];
             const table = &tables[p.sources[0].table orelse return error.InternalError];
             work.reset();
@@ -17080,7 +17080,7 @@ pub fn Exec(comptime config: types.Config) type {
         /// put in the block's ORDER BY order by a stable merge sort, as
         /// the block's own sort orders rows read in scan order; each
         /// comparison evaluates the sort keys of its two rows.
-        pub fn sortWindow(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, items: []u32, scratch: []u32) Error!void {
+        pub fn sortWindow(tables: []const S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, items: []u32, scratch: []u32) Error!void {
             if (items.len < 2) return;
             const p = &plans.items[root];
             const table = &tables[p.sources[0].table orelse return error.InternalError];
@@ -17132,19 +17132,19 @@ pub fn Exec(comptime config: types.Config) type {
         }
 
         /// Execute ordinary plan operators and observe the completed root.
-        pub fn observeQuery(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, committed_only: bool) Error!SelectObservation {
+        pub fn observeQuery(tables: []const S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, committed_only: bool) Error!SelectObservation {
             const list = try executeQuery(tables, source, pool, plans, root, snap, session, work, committed_only);
             return .{ .operation = .query_plan, .rows = list.count };
         }
 
-        fn executeQuery(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, committed_only: bool) Error!List {
+        fn executeQuery(tables: []const S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, committed_only: bool) Error!List {
             var settled: Settled = .{};
             defer settled.restore(pool);
             const literal = try settle(tables, source, pool, plans, root, snap, session, work, committed_only, &settled);
             return executeSettled(tables, source, pool, plans, root, snap, session, work, committed_only, literal);
         }
 
-        fn executeSettled(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, committed_only: bool, literal: bool) Error!List {
+        fn executeSettled(tables: []const S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, committed_only: bool, literal: bool) Error!List {
             work.reset();
             const active = work.setupValues(session);
             var runner: Query = .{ .tables = tables, .source = source, .pool = pool, .plans = plans, .snap = snap, .session = &active, .work = work, .committed_only = committed_only, .memo_allowed = true, .settled_root = if (literal) root else none };
@@ -17203,7 +17203,7 @@ pub fn Exec(comptime config: types.Config) type {
         /// literal. A subquery that fails here, or yields NULL or a value
         /// with no integer form, is left as it is: the block decides when
         /// (and whether) it is evaluated, as before.
-        fn settle(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, committed_only: bool, settled: *Settled) Error!bool {
+        fn settle(tables: []const S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, committed_only: bool, settled: *Settled) Error!bool {
             if (plans.constant_root != root or plans.constant_count == 0 or work.written_only) return false;
             work.reset();
             const active = work.setupValues(session);
@@ -18329,11 +18329,11 @@ pub fn Exec(comptime config: types.Config) type {
         /// PostgreSQL's LockRows does: it returns the version to emit (the
         /// newest committed one, whose WHERE is re-checked here when it
         /// changed), null to skip the row, or WouldBlock to park.
-        pub fn select(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, snap: storage.Snapshot, result: anytype, locker: anytype, session: *const value_module.Session, committed_only: bool, stats: *ReadStats, work: *Work) Error!void {
+        pub fn select(tables: []const S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, snap: storage.Snapshot, result: anytype, locker: anytype, session: *const value_module.Session, committed_only: bool, stats: *ReadStats, work: *Work) Error!void {
             return selectMode(tables, source, pool, query, snap, result, locker, session, committed_only, stats, work, null, 0) catch |err| work.matched(err);
         }
 
-        pub fn observeSelect(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, snap: storage.Snapshot, locker: anytype, session: *const value_module.Session, committed_only: bool, stats: *ReadStats, work: *Work) Error!SelectObservation {
+        pub fn observeSelect(tables: []const S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, snap: storage.Snapshot, locker: anytype, session: *const value_module.Session, committed_only: bool, stats: *ReadStats, work: *Work) Error!SelectObservation {
             var observation: SelectObservation = .{ .operation = .limit };
             try selectMode(tables, source, pool, query, snap, {}, locker, session, committed_only, stats, work, &observation, 0);
             return observation;
@@ -18343,7 +18343,7 @@ pub fn Exec(comptime config: types.Config) type {
         /// returned (the OFFSET of a single-table twin, whose `query.limit`
         /// already counts them: the scan keeps OFFSET + LIMIT rows, never
         /// the whole input).
-        fn selectMode(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, snap: storage.Snapshot, result: anytype, locker: anytype, session: *const value_module.Session, committed_only: bool, stats: *ReadStats, work: *Work, observation: anytype, skip: u64) Error!void {
+        fn selectMode(tables: []const S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, snap: storage.Snapshot, result: anytype, locker: anytype, session: *const value_module.Session, committed_only: bool, stats: *ReadStats, work: *Work, observation: anytype, skip: u64) Error!void {
             const observing = @TypeOf(observation) != @TypeOf(null);
             try session.checkpoint();
             var ctx: E.Context = .{ .source = source, .pool = pool, .session = session };
@@ -18653,7 +18653,7 @@ pub fn Exec(comptime config: types.Config) type {
         /// (result scans, Database.ResultOrderMemory) that `snap` sees and
         /// WHERE keeps, in heap order, in `list`. Null: more rows matched
         /// than `list` holds.
-        pub fn collectMatches(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, snap: storage.Snapshot, session: *const value_module.Session, list: []u32) Error!?usize {
+        pub fn collectMatches(tables: []const S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, snap: storage.Snapshot, session: *const value_module.Session, list: []u32) Error!?usize {
             try session.checkpoint();
             var ctx: E.Context = .{ .source = source, .pool = pool, .session = session };
             const table = &tables[query.table.?];
@@ -18675,7 +18675,7 @@ pub fn Exec(comptime config: types.Config) type {
         /// as many entries as `items`. Sort keys are evaluated for every
         /// row first, as the bounded executor does, so a failing key fails
         /// the statement.
-        pub fn sortMatches(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, session: *const value_module.Session, items: []u32, scratch: []u32) Error!void {
+        pub fn sortMatches(tables: []const S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, session: *const value_module.Session, items: []u32, scratch: []u32) Error!void {
             var ctx: E.Context = .{ .source = source, .pool = pool, .session = session };
             const table = &tables[query.table.?];
             var row_scratch: S.VersionRowScratch = undefined;
@@ -18705,7 +18705,7 @@ pub fn Exec(comptime config: types.Config) type {
         /// returned row and its values copied into `result`; a row whose
         /// values do not fit there ends the batch before it (the next batch
         /// evaluates it again), unless it is the batch's first.
-        pub fn selectBatch(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, snap: storage.Snapshot, result: anytype, session: *const value_module.Session, cursor: anytype, ordered: bool, order: []const u32, maximum: usize) Error!void {
+        pub fn selectBatch(tables: []const S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, snap: storage.Snapshot, result: anytype, session: *const value_module.Session, cursor: anytype, ordered: bool, order: []const u32, maximum: usize) Error!void {
             try session.checkpoint();
             var ctx: E.Context = .{ .source = source, .pool = pool, .session = session };
             const table = &tables[query.table.?];

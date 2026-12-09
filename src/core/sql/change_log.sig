@@ -1136,14 +1136,14 @@ pub fn ChangeLog(comptime config: types.Config) type {
         }
 
         /// Catalog counters and every live table's next rowid.
-        pub fn encodeCounters(writer: *Writer, next_oid: u32, next_constraint_oid: u32, next_default_oid: u32, tables: *const [config.tables]S.Table) Error!void {
+        pub fn encodeCounters(writer: *Writer, next_oid: u32, next_constraint_oid: u32, next_default_oid: u32, tables: []const S.Table) Error!void {
             const none: [config.tables]bool = @splat(false);
             return encodeDurableCounters(writer, next_oid, next_constraint_oid, next_default_oid, tables, &none);
         }
 
         /// encodeCounters without the table slots `skip` marks (temporary
         /// tables, B11 wave 5: nothing durable names them).
-        pub fn encodeDurableCounters(writer: *Writer, next_oid: u32, next_constraint_oid: u32, next_default_oid: u32, tables: *const [config.tables]S.Table, skip: *const [config.tables]bool) Error!void {
+        pub fn encodeDurableCounters(writer: *Writer, next_oid: u32, next_constraint_oid: u32, next_default_oid: u32, tables: []const S.Table, skip: *const [config.tables]bool) Error!void {
             const tag: Op = if (next_default_oid != first_oid) .catalog_counters_with_defaults else
                 if (next_constraint_oid != first_oid) .catalog_counters_with_constraints else .catalog_counters;
             // Committed tables only: a dropped or ALTERed slot awaiting
@@ -1666,11 +1666,11 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 if (overlaps(vt.oid, 1, oid, width) or overlaps(S.primaryIndexAlias(vt.oid, vt.keyed, vt.primary_index_oid), 1, oid, width)) return true;
                 for (vt.index_oids[0..vt.index_count]) |index_oid| if (overlaps(index_oid, 1, oid, width)) return true;
             };
-            for (&db.tables) |*table| if (table.live) for (table.indexes[0..table.index_count]) |*index| {
+            for (db.tables[0..]) |*table| if (table.live) for (table.indexes[0..table.index_count]) |*index| {
                 if (overlaps(index.oid, 1, oid, width)) return true;
             };
             for (&scratch.seqs) |*vs| if (vs.live and overlaps(vs.oid, 1, oid, width)) return true;
-            for (&db.tables) |*table| if (table.live) {
+            for (db.tables[0..]) |*table| if (table.live) {
                 if (overlaps(table.oid, 1, oid, width) or overlaps(S.primaryIndexOid(table), 1, oid, width)) return true;
             };
             for (&db.seqs) |*seq| if (seq.live and overlaps(seq.oid, 1, oid, width)) return true;
@@ -2942,7 +2942,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 @memset(scratch.keys[0..], .{});
                 scratch.epoch = 1;
             }
-            for (&scratch.tables, &db.tables) |*vt, *table| {
+            for (&scratch.tables, db.tables[0..]) |*vt, *table| {
                 const committed = S.committedTable(table);
                 vt.* = .{ .live = committed, .base = committed };
                 if (!committed) continue;
@@ -3081,7 +3081,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     },
                     @intFromEnum(Op.alter_table), @intFromEnum(Op.alter_table_rewrite) => {
                         const index = try findVTable(scratch, try reader.int(u32));
-                        if (S.heterogeneousBanks(&db.tables)) return error.ChangeRecordConflict;
+                        if (S.heterogeneousBanks(db.tables[0..])) return error.ChangeRecordConflict;
                         const vt = &scratch.tables[index];
                         var definition: Definition = .{ .oid = vt.oid, .name = .{}, .columns = @splat(.{}), .count = 0 };
                         try decodeDefinition(&reader, &definition);
@@ -3554,7 +3554,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
         // ----- application (infallible after validation) ----------------
 
         fn tableByOid(db: anytype, oid: u32) Error!*S.Table {
-            for (&db.tables) |*table| if (S.committedTable(table) and table.oid == oid) return table;
+            for (db.tables[0..]) |*table| if (S.committedTable(table) and table.oid == oid) return table;
             return error.ChangeRecordConflict;
         }
 
@@ -3606,7 +3606,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
             const scratch_start = @intFromPtr(scratch);
             if (rangesOverlap(scratch_start, @sizeOf(Scratch), @intFromPtr(db), @sizeOf(@TypeOf(db.*))) or
                 rangesOverlap(scratch_start, @sizeOf(Scratch), @intFromPtr(record.ptr), record.len)) return error.InvalidParameterValue;
-            if (comptime config.external_storage) for (&db.tables) |*table| {
+            if (comptime config.external_storage) for (db.tables[0..]) |*table| {
                 const bank = table.key_index;
                 if (rangesOverlap(scratch_start, @sizeOf(Scratch), @intFromPtr(bank.ptr), bank.len * @sizeOf(u32))) return error.InvalidParameterValue;
             };
@@ -3646,9 +3646,9 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         try resolveConstraintOids(&definition, &.{}, &db.next_constraint_oid);
                         try resolveDefaultOids(&definition, &.{}, &.{}, &db.next_default_oid);
                         const columns = definition.columns[0..definition.count];
-                        for (&db.tables, 0..) |*table, index| if (!table.live and S.createBankFits(table, columns, definition.extras.index_count)) {
+                        for (db.tables[0..], 0..) |*table, index| if (!table.live and S.createBankFits(table, columns, definition.extras.index_count)) {
                             if (!S.indexFits(table, definition.extras.index_count, 0)) return error.ChangeRecordConflict;
-                            try S.prepareTypedRows(table, columns);
+                            try S.prepareTypedRows(table, columns, definition.extras.query.len);
                             S.reset(table, definition.oid, definition.name, columns);
                             table.namespace = definition.namespace;
                             table.primary_constraint_oid = definition.primary_constraint_oid;

@@ -805,7 +805,7 @@ pub fn Binder(comptime config: types.Config) type {
             column_usage: ?*ColumnUsage = null,
             view_qualifiers: []const ViewQualifier = &.{},
             source: []const u8,
-            tables: *const [config.tables]S.Table,
+            tables: []const S.Table,
             catalog: *const K,
             /// Present only when binding an independent top-level SQL read.
             user_type_catalog: ?*const catalog_objects.Objects(config) = null,

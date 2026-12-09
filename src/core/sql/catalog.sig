@@ -1571,7 +1571,9 @@ pub fn Catalog(comptime config: types.Config) type {
         /// tables until reclaimed included); cat_sequences one per sequence.
         /// Each relation keeps two versions per row (an update or a drop in
         /// flight) and vacuums at the horizon when they are used up.
-        pub const Budget = struct { tables: usize, columns: usize };
+        /// Schema memory for `tables` tables with `columns` columns in all
+        /// and `view_bytes` bytes of stored view text in all.
+        pub const Budget = struct { tables: usize, columns: usize, view_bytes: usize = 0 };
 
         pub fn relationRows(budget: Budget, which: Relation) usize {
             return switch (which) {

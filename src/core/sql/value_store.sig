@@ -36,7 +36,7 @@ pub fn Store(comptime config: types.Config) type {
             // drives value reclamation.
             db.reclaimForValues();
             const heap: *Heap = &db.value_heap;
-            for (&db.tables) |*table| S.markValues(table, heap);
+            for (db.tables[0..]) |*table| S.markValues(table, heap);
             heap.sweep();
         }
 
@@ -149,7 +149,7 @@ pub fn Store(comptime config: types.Config) type {
                     value.* = V.relocated(value, kept);
                 }
             };
-            for (&db.tables) |*table| {
+            for (db.tables[0..]) |*table| {
                 if (!table.live) continue;
                 try S.moveKeptValues(table, Move{ .db = db, .source = source }, Move.cell);
                 var index: usize = 0;
