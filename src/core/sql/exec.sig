@@ -13909,7 +13909,7 @@ pub fn Exec(comptime config: types.Config) type {
                         self.work.stream_stats.distinct_bitmap_bytes+=distinct.words*8;
                     }
                     if (complete_filter.len == 0 and self.summaryEligible(p, table)) {
-                        try self.addSummaryStates(p, &table.summary.columns, table.summary.rows, states[0..p.agg_count]);
+                        try self.addSummaryStates(p, table.summary.columns[0..], table.summary.rows, states[0..p.agg_count]);
                         self.work.stream_stats.summary_rows += @intCast(table.summary.rows);
                         self.work.stream_stats.summary_plans += 1;
                     } else {

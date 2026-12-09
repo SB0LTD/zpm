@@ -151,6 +151,9 @@ pub const Tokenizer = lexer.Tokenizer;
 pub const PostgresStatements = lexer.PostgresStatements;
 pub const Config = types.Config;
 pub const HashLoad = storage.HashLoad;
+/// Coalescing word arena over caller memory (schema memory; also usable
+/// as the RowArenas source of schema-sized typed slots).
+pub const WordArena = @import("sql/schema_arena.sig").Arena;
 /// Caller-backed MVCC storage for PostgreSQL large-object payload pages.
 pub const large_object_pages = @import("sql/large_object_pages.sig");
 pub const large_object_command = @import("sql/large_object_command.sig");
@@ -3189,6 +3192,9 @@ pub fn Database(comptime config: Config) type {
         /// User schemas (Config.schemas); visibility is the catalog's.
         schemas: [config.schemas]Schema = @splat(.{}),
         catalog: K = .{},
+        /// Definition blocks of the table slots (Config.external_schema),
+        /// over the words bindSchemaMemory binds.
+        schema_arena: if (S.dynamic_schema) S.SchemaArena else void = if (S.dynamic_schema) .{} else {},
         /// Roles, grants, policies, comments, wrappers, servers and
         /// publications (catalog_objects.sig, B11 wave 3).
         catalog_objects: O = .{},
@@ -3888,6 +3894,88 @@ pub fn Database(comptime config: Config) type {
             };
         }
 
+        /// Schema memory plan (Config.external_schema): table definitions
+        /// alive at once (counting the copy an ALTER builds and dropped
+        /// tables until reclaimed) and their columns together.
+        pub const SchemaBudget = K.Budget;
+
+        /// Bytes bindSchemaMemory needs for `budget`: the catalog relations
+        /// and the definition blocks (schemaArenaWords) of that many tables
+        /// and columns.
+        pub fn schemaBytes(budget: SchemaBudget) Error!usize {
+            if (comptime !S.dynamic_schema) @compileError("schemaBytes requires external_schema");
+            const catalog_bytes = try K.relationBytes(budget);
+            const words = try schemaArenaWords(budget);
+            const head = std.math.add(usize, catalog_bytes, 16) catch return error.InvalidParameterValue;
+            return std.math.add(usize, head, std.math.mul(usize, words, 8) catch return error.InvalidParameterValue) catch error.InvalidParameterValue;
+        }
+
+        /// Definition-block words of `budget`: a fixed part per table and
+        /// S.definitionColumnBytes per column.
+        pub fn schemaArenaWords(budget: SchemaBudget) Error!usize {
+            const fixed = std.math.mul(usize, budget.tables, S.definitionFixedWords()) catch return error.InvalidParameterValue;
+            const column_bytes = std.math.mul(usize, budget.columns, S.definitionColumnBytes()) catch return error.InvalidParameterValue;
+            return std.math.add(usize, fixed, column_bytes / 8 + 1) catch error.InvalidParameterValue;
+        }
+
+        /// Binds schema memory to a fresh database (Config.external_schema):
+        /// the catalog relations take the front of `bytes` and the rest is
+        /// the arena of table definition blocks. Bind before the first CREATE
+        /// or replay; `bytes` must outlive the database, stay where it is,
+        /// and not overlap the database or its other bound storage.
+        pub fn bindSchemaMemory(self: *Self, bytes: []u8, budget: SchemaBudget) Error!void {
+            if (comptime !S.dynamic_schema) @compileError("bindSchemaMemory requires external_schema");
+            if (self.csn != 0 or bytes.len == 0) return error.InvalidParameterValue;
+            for (&self.tables) |*table| if (table.live or table.schema_block.len != 0) return error.InvalidParameterValue;
+            for (&self.txs) |*tx| if (tx.active) return error.InvalidParameterValue;
+            const region = try StorageSpan.of(bytes);
+            const own: StorageSpan = .{ .start = @intFromPtr(self), .end = @intFromPtr(self) + @sizeOf(Self) };
+            if (region.overlaps(own)) return error.InvalidParameterValue;
+            if (self.workspace.query.refs.len != 0 and region.overlaps(try StorageSpan.of(self.workspace.query.refs))) return error.InvalidParameterValue;
+            if (comptime config.external_workspace) if (self.workspace.query.cells.len != 0 and region.overlaps(try StorageSpan.of(self.workspace.query.cells))) return error.InvalidParameterValue;
+            for (&self.tables) |*table| inline for (storage_fields) |field| {
+                if (region.overlaps(try StorageSpan.of(@field(table, field)))) return error.InvalidParameterValue;
+            };
+            const start = std.mem.alignForward(usize, @intFromPtr(bytes.ptr), 16) - @intFromPtr(bytes.ptr);
+            if (start >= bytes.len) return error.WorkspaceCapacity;
+            const used = try self.catalog.bindRelations(bytes[start..], budget);
+            const words_at = std.mem.alignForward(usize, @intFromPtr(bytes.ptr) + start + used, 8) - @intFromPtr(bytes.ptr);
+            const words: []u64 = if (words_at >= bytes.len) &.{} else @as([*]u64, @ptrCast(@alignCast(bytes.ptr + words_at)))[0 .. (bytes.len - words_at) / 8];
+            self.schema_arena = S.SchemaArena.init(words);
+            for (&self.tables) |*table| table.schema_arena = &self.schema_arena;
+        }
+
+        /// Schema memory in use (Config.external_schema): the catalog
+        /// relations' bound bytes and the definition arena's words.
+        pub const SchemaUsage = struct {
+            catalog_bytes: usize,
+            arena_words: usize,
+            used_words: usize,
+            peak_words: usize,
+            blocks: usize,
+            free_pieces: usize,
+            largest_free_words: usize,
+        };
+
+        pub fn schemaUsage(self: *const Self) SchemaUsage {
+            if (comptime !S.dynamic_schema) @compileError("schemaUsage requires external_schema");
+            const shape = self.schema_arena.shape();
+            return .{
+                .catalog_bytes = self.catalog.boundBytes(),
+                .arena_words = self.schema_arena.capacity(),
+                .used_words = self.schema_arena.used,
+                .peak_words = self.schema_arena.peak,
+                .blocks = self.schema_arena.blocks,
+                .free_pieces = shape.pieces,
+                .largest_free_words = shape.largest,
+            };
+        }
+
+        /// Definition words a table slot holds (Config.external_schema).
+        pub fn definitionWords(self: *const Self, slot: usize) usize {
+            return S.definitionHeld(&self.tables[slot]);
+        }
+
         /// Carve only the declared typed buffers from one caller-owned region.
         /// No allocator interface, hidden growth, or platform imports.
         pub fn bindMemory(self: *Self, bytes: []u8, rows: usize, versions: usize, refs: usize) Error!void {
@@ -4151,6 +4239,8 @@ pub fn Database(comptime config: Config) type {
             } else for (&self.tables, &source.tables) |*dst, *src| {
                 if (src.live and !copyBankFits(dst, src)) return error.WorkspaceCapacity;
             }
+            if (!self.catalog.copyFits(&source.catalog)) return error.WorkspaceCapacity;
+            if (comptime S.dynamic_schema and !S.integral_enabled) try self.copyDefinitions(source);
             if (self.large_pages) |*pages| {
                 if (source.large_pages) |*origin| {
                     pages.copyCommitted(origin, source.csn);
@@ -4158,6 +4248,22 @@ pub fn Database(comptime config: Config) type {
             }
             self.copyState(source);
             try self.copyValues(source);
+        }
+
+        /// The copy's definition blocks (external_schema): the old ones are
+        /// returned first; a copy that does not fit holds no table.
+        fn copyDefinitions(self: *Self, source: *const Self) Error!void {
+            for (&self.tables) |*table| S.releaseDefinition(table);
+            for (&self.tables, &source.tables) |*dst, *src| {
+                if (!src.live) continue;
+                S.prepareDefinition(dst, src.column_count) catch |err| {
+                    for (&self.tables) |*table| {
+                        table.live = false;
+                        S.releaseDefinition(table);
+                    }
+                    return err;
+                };
+            }
         }
 
         fn copyState(self: *Self, source: *const Self) void {
@@ -4171,7 +4277,7 @@ pub fn Database(comptime config: Config) type {
             self.csn = source.csn;
             self.cid = source.cid;
             self.epoch = source.epoch;
-            self.catalog = source.catalog;
+            self.catalog.copyFrom(&source.catalog);
             self.catalog_objects = source.catalog_objects;
             self.seqs = source.seqs;
             self.schemas = source.schemas;
@@ -25661,7 +25767,8 @@ pub fn Database(comptime config: Config) type {
             // and historical integer bounds have their own maintenance rules.
             if (!table.summary.valid) return error.UnsupportedStatement;
             const committed: Snapshot = .{ .csn = self.csn };
-            var summary: S.Summary = .{ .valid = true, .csn = committed.csn };
+            var summary_columns: S.SummaryColumns = undefined;
+            var summary = S.freshSummary(committed.csn, &summary_columns, table.column_count);
             var first: usize = 0;
             var row_scratch: S.VersionRowScratch = undefined;
             while (first < table.row_high) {
@@ -25673,7 +25780,7 @@ pub fn Database(comptime config: Config) type {
                 }
                 first += count;
             }
-            table.summary = summary;
+            S.installSummary(table, &summary);
         }
 
         fn runSession(self: *Self, slot: u16, source: []const u8, command: *const A.SessionCommand, snap: Snapshot, result: *Result, mode: ParseMode) Error!void {

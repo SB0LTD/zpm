@@ -24,6 +24,7 @@
 //! reclamation horizon.
 const types = @import("types.sig");
 const storage = @import("storage.sig");
+const math = @import("std").math;
 const Error = types.Error;
 
 pub const Relation = enum(u8) { relations = 0, attributes = 1, attrdef = 2, sequences = 3 };
@@ -1221,7 +1222,13 @@ pub fn bootstrapRelationOid(view: View) ?u32 {
 }
 
 pub fn Catalog(comptime config: types.Config) type {
-    const rows = @max(config.tables * config.columns, config.tables + config.sequences + config.schemas);
+    // Relation rows (tables, sequences and schemas) visible at once: one
+    // row id each.
+    const relation_capacity = config.tables + config.sequences + config.schemas;
+    // Inline catalogs hold one attribute row for every column of every
+    // table slot. With external_schema the relations are bound at run time
+    // (bindRelations) and sized by the schema budget instead.
+    const rows = if (config.external_schema) 1 else @max(config.tables * config.columns, relation_capacity);
     const cat_config: types.Config = .{
         .tables = 1,
         .columns = 6,
@@ -1230,6 +1237,7 @@ pub fn Catalog(comptime config: types.Config) type {
         .text_bytes = @max(config.name_bytes, 8),
         .integer_bits = 64,
         .tx_writes = 1,
+        .external_storage = config.external_schema,
     };
     const CV = types.Values(cat_config);
     const SC = storage.Storage(cat_config);
@@ -1313,7 +1321,7 @@ pub fn Catalog(comptime config: types.Config) type {
         }
 
         /// Every user schema visible to `snap`, in catalog row order.
-        pub fn visibleSchemas(self: *const Self, snap: storage.Snapshot, out: *[rows]SchemaFound) usize {
+        pub fn visibleSchemas(self: *const Self, snap: storage.Snapshot, out: *[relation_rows]SchemaFound) usize {
             const relations = self.relationConst(.relations);
             var row_scratch: SC.VersionRowScratch = undefined;
             var count: usize = 0;
@@ -1373,7 +1381,8 @@ pub fn Catalog(comptime config: types.Config) type {
             return count;
         }
 
-        pub const relation_rows = rows;
+        /// Relations (tables, sequences, schemas) one snapshot can see.
+        pub const relation_rows = relation_capacity;
 
         /// Whether sequence slot `slot`'s relation row is visible to
         /// `snap` (one hashed row probe; pg_get_sequence_data).
@@ -1383,7 +1392,7 @@ pub fn Catalog(comptime config: types.Config) type {
 
         /// Every relation (table or sequence) visible to `snap`, in
         /// catalog row order. Schemas are listed by visibleSchemas.
-        pub fn visibleRelations(self: *const Self, snap: storage.Snapshot, out: *[rows]Found) usize {
+        pub fn visibleRelations(self: *const Self, snap: storage.Snapshot, out: *[relation_rows]Found) usize {
             const relations = self.relationConst(.relations);
             var row_scratch: SC.VersionRowScratch = undefined;
             var count: usize = 0;
@@ -1552,6 +1561,125 @@ pub fn Catalog(comptime config: types.Config) type {
             var count: usize = 0;
             for (&self.relations) |*table| count += SC.stats(table).pending;
             return count;
+        }
+
+        // ---- runtime-bound relations (Config.external_schema) --------------
+
+        /// Row capacity of each catalog relation: cat_relations holds a row
+        /// per table, sequence and schema; cat_attributes one per column
+        /// of every table definition (the copy an ALTER builds and dropped
+        /// tables until reclaimed included); cat_sequences one per sequence.
+        /// Each relation keeps two versions per row (an update or a drop in
+        /// flight) and vacuums at the horizon when they are used up.
+        pub const Budget = struct { tables: usize, columns: usize };
+
+        pub fn relationRows(budget: Budget, which: Relation) usize {
+            return switch (which) {
+                .relations => @max(1, @min(budget.tables, config.tables) + config.sequences + config.schemas),
+                .attributes => @max(1, budget.columns),
+                .attrdef => 1,
+                .sequences => @max(1, config.sequences),
+            };
+        }
+
+        const relation_parts = 4;
+
+        fn appendPart(cursor: *usize, comptime T: type, count: usize) Error!usize {
+            const aligned = math.add(usize, cursor.*, @alignOf(T) - 1) catch return error.InvalidParameterValue;
+            const offset = aligned & ~(@as(usize, @alignOf(T)) - 1);
+            const size = math.mul(usize, count, @sizeOf(T)) catch return error.InvalidParameterValue;
+            cursor.* = math.add(usize, offset, size) catch return error.InvalidParameterValue;
+            return offset;
+        }
+
+        fn view(comptime T: type, bytes: []u8, offset: usize, count: usize) []T {
+            return @as([*]T, @ptrCast(@alignCast(bytes.ptr + offset)))[0..count];
+        }
+
+        const Layout = struct { offsets: [4][relation_parts]usize, rows: [4]usize, slots: [4][2]usize, bytes: usize };
+
+        fn layout(budget: Budget, base: usize) Error!Layout {
+            var out: Layout = undefined;
+            var cursor = base;
+            for (0..4) |which| {
+                const count = relationRows(budget, @enumFromInt(which));
+                if (count > 0x3fffffff) return error.InvalidParameterValue;
+                const version_count = 2 * count;
+                out.rows[which] = count;
+                out.slots[which] = .{ try storage.HashLoad.half.slotsFor(count), try storage.HashLoad.half.slotsFor(version_count) };
+                out.offsets[which][0] = try appendPart(&cursor, SC.RowSlot, count);
+                out.offsets[which][1] = try appendPart(&cursor, SC.Version, version_count);
+                out.offsets[which][2] = try appendPart(&cursor, u32, out.slots[which][0]);
+                out.offsets[which][3] = try appendPart(&cursor, u32, out.slots[which][1]);
+            }
+            out.bytes = cursor - base;
+            return out;
+        }
+
+        /// Bytes bindRelations takes for `budget` (from a 16-byte aligned start).
+        pub fn relationBytes(budget: Budget) Error!usize {
+            if (comptime !config.external_schema) return 0;
+            return (try layout(budget, 0)).bytes;
+        }
+
+        /// Binds the four catalog relations to the front of `bytes` (fresh
+        /// catalog only; returns the bytes used). Inline catalogs bind none.
+        pub fn bindRelations(self: *Self, bytes: []u8, budget: Budget) Error!usize {
+            if (comptime !config.external_schema) return 0;
+            for (&self.relations) |*table| if (table.version_used != 0 or table.row_used != 0) return error.InvalidParameterValue;
+            const plan = try layout(budget, @intFromPtr(bytes.ptr));
+            if (bytes.len < plan.bytes) return error.WorkspaceCapacity;
+            const base = @intFromPtr(bytes.ptr);
+            for (&self.relations, 0..) |*table, which| {
+                const offsets = plan.offsets[which];
+                const count = plan.rows[which];
+                const backing: SC.Backing = .{
+                    .rows = view(SC.RowSlot, bytes, offsets[0] - base, count),
+                    .versions = view(SC.Version, bytes, offsets[1] - base, 2 * count),
+                    .row_index = view(u32, bytes, offsets[2] - base, plan.slots[which][0]),
+                    .key_index = view(u32, bytes, offsets[3] - base, plan.slots[which][1]),
+                };
+                if (!backing.valid()) return error.InvalidParameterValue;
+                SC.bindBacking(table, backing);
+                @memset(table.row_index, 0);
+                @memset(table.key_index, 0);
+            }
+            return plan.bytes;
+        }
+
+        /// Whether `source`'s rows fit this catalog's bound relations.
+        pub fn copyFits(self: *const Self, source: *const Self) bool {
+            if (comptime !config.external_schema) return true;
+            for (&self.relations, &source.relations) |*into, *from| {
+                if (into.rows.len < from.row_high or into.versions.len < from.version_high or into.row_index.len == 0) return false;
+            }
+            return true;
+        }
+
+        /// A copy of `source` in this catalog's own memory (checked with
+        /// copyFits for runtime-bound relations).
+        pub fn copyFrom(self: *Self, source: *const Self) void {
+            if (comptime !config.external_schema) {
+                self.* = source.*;
+                return;
+            }
+            self.databases = source.databases;
+            for (&self.relations, &source.relations) |*into, *from| {
+                into.live = from.live;
+                into.pending_create = from.pending_create;
+                into.pending_drop = from.pending_drop;
+                into.dead_csn = from.dead_csn;
+                SC.copyTable(into, from);
+            }
+        }
+
+        /// Bytes of the bound relations' storage (diagnostics).
+        pub fn boundBytes(self: *const Self) usize {
+            if (comptime !config.external_schema) return 0;
+            var bytes: usize = 0;
+            for (&self.relations) |*table| bytes += table.rows.len * @sizeOf(SC.RowSlot) + table.versions.len * @sizeOf(SC.Version) +
+                (table.row_index.len + table.key_index.len) * @sizeOf(u32);
+            return bytes;
         }
 
     };

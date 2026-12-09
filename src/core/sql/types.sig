@@ -41,6 +41,17 @@ pub const Config = struct {
     integral_external_versions: bool = false,
     /// Query cells are a separately bound caller-owned runtime budget.
     external_workspace: bool = false,
+    /// Schema memory is caller-owned (requires external_storage): the
+    /// catalog relations and each table's column definitions and
+    /// per-column state come from the region Database.bindSchemaMemory
+    /// binds (schemaBytes sizes it from a SchemaBudget), so memory follows
+    /// the schema actually defined instead of tables x columns. A table
+    /// takes its definition block at CREATE (and the ALTER copy) and returns
+    /// it when the slot is reclaimed; when the region is full the statement
+    /// fails with CatalogCapacity (53200) and changes nothing. Until bound
+    /// every CREATE is CatalogCapacity. `tables` and `columns` stay the
+    /// compiled maximums. Off: static arrays sized by tables x columns.
+    external_schema: bool = false,
     /// Fact-summary storage is caller-owned: `fact_summaries` is the most
     /// dictionary/summary pairs, and Database.bindFactSummaryMemory binds the
     /// runtime region (factSummaryBytes) that holds them. Off: static arrays.

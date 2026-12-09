@@ -2908,7 +2908,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 vt.namespace = table.namespace;
                 vt.name = table.name;
                 vt.column_count = table.column_count;
-                vt.columns = table.columns;
+                vt.columns = S.columnArray(table);
                 vt.primary = table.primary_column;
                 vt.base_next_rowid = table.next_rowid;
                 vt.next_rowid = table.next_rowid;

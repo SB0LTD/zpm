@@ -29,6 +29,7 @@ const value_heap = @import("value_heap.sig");
 const character = @import("character.sig");
 const index_key = @import("index_key.sig");
 const scan_zones = @import("scan_zones.sig");
+const schema_arena = @import("schema_arena.sig");
 const mem = @import("std").mem;
 const math = @import("std").math;
 const Error = types.Error;
@@ -157,6 +158,18 @@ pub fn Storage(comptime config: types.Config) type {
         pub const integral_enabled = split_versions and config.integral_external_versions;
         const compact_stamps = config.compact_external_version_stamps;
         pub const VersionRow = [config.columns]V.Cell;
+        /// Config.external_schema: a table's column definitions and their
+        /// per-column state are slices of one block of the bound schema
+        /// arena (schema_arena.sig) sized by the definition's column count;
+        /// otherwise arrays of config.columns entries inside the slot.
+        pub const dynamic_schema = config.external_schema;
+        pub const SchemaArena = schema_arena.Arena;
+        pub fn PerColumn(comptime T: type) type {
+            return if (dynamic_schema) []T else [config.columns]T;
+        }
+        comptime {
+            if (config.external_schema and !config.external_storage) @compileError("external_schema requires external_storage");
+        }
         /// Stored SQL belongs to the query-expansion budget, not to the
         /// inline size of a user data cell. The existing WAL uses u16 bytes.
         pub const query_capacity = @min(@max(config.text_bytes, config.expansion_bytes), 0xffff);
@@ -551,7 +564,7 @@ pub fn Storage(comptime config: types.Config) type {
             csn: u64 = 0,
             rows: i64 = 0,
             primary_bounds: IntegerBounds = .{},
-            columns: [config.columns]ColumnSummary = @splat(.{}),
+            columns: PerColumn(ColumnSummary) = if (dynamic_schema) &.{} else @splat(.{}),
         };
         pub const SummaryGroup = struct {
             key: V.Cell = .null_value,
@@ -872,7 +885,12 @@ pub fn Storage(comptime config: types.Config) type {
             oid: u32 = 0,
             name: V.Name = .{},
             column_count: usize = 0,
-            columns: [config.columns]V.Column = @splat(.{}),
+            columns: PerColumn(V.Column) = if (dynamic_schema) &.{} else @splat(.{}),
+            /// The definition block (dynamic_schema): columns and per-column
+            /// state carved from it, taken from `schema_arena` by
+            /// prepareTypedRows / redefine and returned by releaseTypedRows.
+            schema_block: if (dynamic_schema) []u64 else void = if (dynamic_schema) &.{} else {},
+            schema_arena: if (dynamic_schema) ?*SchemaArena else void = if (dynamic_schema) null else {},
             /// Schema OID (cat_namespaces); public unless created in a schema.
             namespace: u32 = 2200,
             primary_constraint_oid: u32 = 0,
@@ -913,11 +931,11 @@ pub fn Storage(comptime config: types.Config) type {
             primary_directory: PrimaryDirectory = .{},
             /// Conservative strict non-NULL order over physical row slots.
             /// Updates/aborts may discard a proof, never invent one. Not persisted.
-            column_order: [config.columns]OrderProof = @splat(.{}),
+            column_order: PerColumn(OrderProof) = if (dynamic_schema) &.{} else @splat(.{}),
             summary: Summary = .{},
             /// Conservative bounds on integer cells and DATE day numbers.
-            integer_bounds: [config.columns]IntegerBounds = @splat(.{}),
-            rollups: [config.columns]Rollup = @splat(.{}),
+            integer_bounds: PerColumn(IntegerBounds) = if (dynamic_schema) &.{} else @splat(.{}),
+            rollups: PerColumn(Rollup) = if (dynamic_schema) &.{} else @splat(.{}),
             /// Memory of the rollups (resetRollups carves it): a typed slot's
             /// share of its block, or the storage backing's.
             rollup_words: []u64 = &.{},
@@ -952,7 +970,7 @@ pub fn Storage(comptime config: types.Config) type {
             /// Value hull per zone and column (scan_zones.sig).
             scan_zones: []i64 = &.{},
             /// Narrow encoding of each column's region of scan_values (ScanCodec).
-            scan_codec: [config.columns]ScanCodec = @splat(.{}),
+            scan_codec: PerColumn(ScanCodec) = if (dynamic_schema) &.{} else @splat(.{}),
             rows: if (config.external_storage) []RowSlot else [config.rows_per_table]RowSlot = if (config.external_storage) &.{} else @splat(.{}),
             versions: if (config.external_storage) []Version else [versions_capacity]Version = if (config.external_storage) &.{} else @splat(.{}),
             version_rows: if (split_versions) []VersionRow else void = if (split_versions) &.{} else {},
@@ -1075,7 +1093,7 @@ pub fn Storage(comptime config: types.Config) type {
             table.scan_presence = backing.scan_presence;
             table.scan_zones = backing.scan_zones;
             table.rollup_words = backing.rollup_words;
-            table.rollups = @splat(.{});
+            @memset(table.rollups[0..], .{});
             table.index_slots = backing.index_slots;
             table.scan_index_limit = backing.scan_index_limit;
             table.index_stride = backing.indexStride();
@@ -1132,14 +1150,14 @@ pub fn Storage(comptime config: types.Config) type {
         /// a relayout: value bounds, no order proof, no dense key directory.
         pub fn rebuildHints(table: *Table) void {
             var row_scratch: VersionRowScratch = undefined;
-            table.integer_bounds = @splat(.{});
+            @memset(table.integer_bounds[0..], .{});
             for (table.versions[0..table.version_high], 0..) |*version, index| {
                 if (version.rowLink() == 0) continue;
                 for (versionValues(table, index, &row_scratch), table.integer_bounds[0..table.column_count]) |*cell, *bounds| {
                     observeBounds(bounds, cell);
                 }
             }
-            table.column_order = @splat(.{ .state = .unordered });
+            @memset(table.column_order[0..], .{ .state = .unordered });
             table.primary_directory.state = .disabled;
         }
 
@@ -2721,11 +2739,14 @@ pub fn Storage(comptime config: types.Config) type {
         /// Replay of ALTER COLUMN TYPE (op 105): redefine without the index
         /// rebuild; the rewritten rows are set next, then finishRelayout.
         pub fn redefinePending(table: *Table, name: V.Name, columns: []const V.Column, constraints: []const Constraint, extras: *const Extras, sources: []const ColumnNumber, fills: []const V.Cell) Error!void {
+            const block = try takeRedefinition(table, columns.len);
+            errdefer if (comptime dynamic_schema) table.schema_arena.?.release(block);
             if (typedSlot(table)) {
                 try relayoutTypedInPlace(table, columns, sources, fills);
             } else for (table.versions[0..table.version_high], 0..) |*entry, version| {
                 if (entry.rowLink() != 0) relayoutVersion(table, table, version, sources, fills);
             }
+            installRedefinition(table, block, columns.len);
             table.name = name;
             table.column_count = columns.len;
             @memcpy(table.columns[0..columns.len], columns);
@@ -2740,11 +2761,14 @@ pub fn Storage(comptime config: types.Config) type {
         /// Replay of ALTER TABLE in place (replay keeps no old snapshots):
         /// relayout every version, install the definition, rebuild indexes.
         pub fn redefine(table: *Table, name: V.Name, columns: []const V.Column, constraints: []const Constraint, extras: *const Extras, sources: []const ColumnNumber, fills: []const V.Cell) Error!void {
+            const block = try takeRedefinition(table, columns.len);
+            errdefer if (comptime dynamic_schema) table.schema_arena.?.release(block);
             if (typedSlot(table)) {
                 try relayoutTypedInPlace(table, columns, sources, fills);
             } else for (table.versions[0..table.version_high], 0..) |*entry, version| {
                 if (entry.rowLink() != 0) relayoutVersion(table, table, version, sources, fills);
             }
+            installRedefinition(table, block, columns.len);
             table.name = name;
             table.column_count = columns.len;
             @memcpy(table.columns[0..columns.len], columns);
@@ -2880,10 +2904,10 @@ pub fn Storage(comptime config: types.Config) type {
             table.version_free = 0;
             table.scan_high = 0;
             resetCodecs(table);
-            table.column_order = @splat(.{});
+            @memset(table.column_order[0..], .{});
             table.primary_directory = .{};
-            table.summary = .{};
-            table.integer_bounds = @splat(.{});
+            clearSummary(table, false, 0);
+            @memset(table.integer_bounds[0..], .{});
             resetRollups(table);
             @memset(table.row_index[0..], 0);
             if (table.primary_column != null) @memset(table.key_index[0..], 0);
@@ -2909,9 +2933,19 @@ pub fn Storage(comptime config: types.Config) type {
             if (comptime !config.external_storage) destination.index_slots = source.index_slots;
             destination.primary_column = source.primary_column;
             destination.primary_directory = source.primary_directory;
-            destination.column_order = source.column_order;
-            destination.summary = source.summary;
-            destination.integer_bounds = source.integer_bounds;
+            if (comptime dynamic_schema) {
+                const width = source.column_count;
+                @memcpy(destination.column_order[0..width], source.column_order[0..width]);
+                const columns = destination.summary.columns;
+                destination.summary = source.summary;
+                destination.summary.columns = columns;
+                @memcpy(columns[0..width], source.summary.columns[0..width]);
+                @memcpy(destination.integer_bounds[0..width], source.integer_bounds[0..width]);
+            } else {
+                destination.column_order = source.column_order;
+                destination.summary = source.summary;
+                destination.integer_bounds = source.integer_bounds;
+            }
             copyRollups(destination, source);
             destination.truncate_csn = source.truncate_csn;
             destination.pending_truncate = source.pending_truncate;
@@ -2930,8 +2964,10 @@ pub fn Storage(comptime config: types.Config) type {
             if (copy_projection) {
                 destination.scan_high = source.scan_high;
                 // The i64 element copy below covers each narrow column's bytes.
-                destination.scan_codec = source.scan_codec;
-                for (&destination.scan_codec) |*codec| if (codec.dict == .active) {
+                if (comptime dynamic_schema) {
+                    @memcpy(destination.scan_codec[0..source.column_count], source.scan_codec[0..source.column_count]);
+                } else destination.scan_codec = source.scan_codec;
+                for (destination.scan_codec[0..]) |*codec| if (codec.dict == .active) {
                     codec.dict = .failed;
                 };
                 @memcpy(destination.scan_live[0..source.scan_high], source.scan_live[0..source.scan_high]);
@@ -2996,7 +3032,7 @@ pub fn Storage(comptime config: types.Config) type {
                 scan_zones.zoneCount(table.scan_high), scan_zones.zoneCount(high));
             @memset(table.scan_live[table.scan_high..high], 0);
             @memset(table.scan_nonnull[table.scan_high..high], 0);
-            for (0..table.scan_columns) |column| {
+            for (0..scanLanes(table)) |column| {
                 const width = slotWidth(table, column);
                 @memset(columnBytes(table, column)[table.scan_high * width .. high * width], 0);
             }
@@ -3285,12 +3321,12 @@ pub fn Storage(comptime config: types.Config) type {
         /// The projection is rebuilt from nothing: every column restarts at
         /// one byte with an empty hull.
         fn resetCodecs(table: *Table) void {
-            table.scan_codec = @splat(.{});
+            @memset(table.scan_codec[0..], .{});
         }
 
         /// Copy one slot's encoded value to another slot of the same column.
         fn moveScanSlot(table: *Table, from: usize, to: usize) void {
-            for (0..table.scan_columns) |column| {
+            for (0..scanLanes(table)) |column| {
                 if (table.scan_codec[column].dict == .active) {
                     const codes: [*]u16 = @ptrCast(@alignCast(columnBytes(table, column)));
                     codes[to] = codes[from];
@@ -3302,7 +3338,7 @@ pub fn Storage(comptime config: types.Config) type {
         }
 
         fn clearScanSlot(table: *Table, slot: usize) void {
-            for (0..table.scan_columns) |column| scanStoreNull(table, column, slot);
+            for (0..scanLanes(table)) |column| scanStoreNull(table, column, slot);
         }
 
         /// Publication: record `value` for `slot` of `column`, re-encoding the
@@ -3701,7 +3737,7 @@ pub fn Storage(comptime config: types.Config) type {
             table.integral_rows = memory[0..layout.rows];
             table.scan_columns = columns;
             // The rollups end the block; resetRollups carves them.
-            table.rollups = @splat(.{});
+            @memset(table.rollups[0..], .{});
             table.rollup_words = memory[layout.total - layout.rollups .. layout.total];
             if (comptime compact_enabled) if (table.scan_wanted) {
                 var at = layout.rows;
@@ -3725,13 +3761,131 @@ pub fn Storage(comptime config: types.Config) type {
             return memory[0..total];
         }
 
+        // ---- definition blocks (Config.external_schema) ---------------------
+
+        const DefinitionBlock = if (dynamic_schema) []u64 else void;
+
+        /// Per-column parts of a definition block, in carving order.
+        const definition_parts = .{ V.Column, OrderProof, IntegerBounds, Rollup, ScanCodec, ColumnSummary };
+
+        /// u64 words of the definition block of a table with `count`
+        /// columns: each part's entries plus room to align it.
+        pub fn definitionWords(count: usize) usize {
+            var words: usize = 0;
+            inline for (definition_parts) |T| {
+                words += (count * @sizeOf(T) + 7) / 8;
+                if (@alignOf(T) > 8) words += @alignOf(T) / 8;
+            }
+            return SchemaArena.rounded(words);
+        }
+
+        /// Bytes of definition blocks per column and per table at most:
+        /// a set of tables with `columns` columns together takes no more
+        /// than tables x definitionFixedWords + columns x
+        /// definitionColumnBytes / 8 (+ one word per part and table).
+        pub fn definitionColumnBytes() usize {
+            var bytes: usize = 0;
+            inline for (definition_parts) |T| bytes += @sizeOf(T);
+            return bytes;
+        }
+
+        pub fn definitionFixedWords() usize {
+            var words: usize = SchemaArena.min_words;
+            inline for (definition_parts) |T| words += 1 + if (@alignOf(T) > 8) @alignOf(T) / 8 else 0;
+            return words;
+        }
+
+        /// Points a table's columns and per-column state at `block`,
+        /// `count` entries each, all set to their empty values.
+        fn carveDefinition(table: *Table, block: []u64, count: usize) void {
+            var bytes: []u8 = mem.sliceAsBytes(block);
+            table.columns = takeAligned(V.Column, &bytes, count);
+            table.column_order = takeAligned(OrderProof, &bytes, count);
+            table.integer_bounds = takeAligned(IntegerBounds, &bytes, count);
+            table.rollups = takeAligned(Rollup, &bytes, count);
+            table.scan_codec = takeAligned(ScanCodec, &bytes, count);
+            table.summary.columns = takeAligned(ColumnSummary, &bytes, count);
+            @memset(table.columns, .{});
+            @memset(table.column_order, .{});
+            @memset(table.integer_bounds, .{});
+            @memset(table.rollups, .{});
+            @memset(table.scan_codec, .{});
+            @memset(table.summary.columns, .{});
+            table.schema_block = block;
+        }
+
+        fn acquireDefinition(table: *const Table, count: usize) Error![]u64 {
+            const arena = table.schema_arena orelse return error.CatalogCapacity;
+            return arena.acquire(definitionWords(count)) orelse error.CatalogCapacity;
+        }
+
+        /// Gives a slot an empty definition block for `count` columns
+        /// (dynamic_schema), returning the block it held. Out of schema
+        /// memory: CatalogCapacity (53200) and the slot keeps its block.
+        pub fn prepareDefinition(table: *Table, count: usize) Error!void {
+            if (comptime !dynamic_schema) return;
+            const block = try acquireDefinition(table, count);
+            releaseDefinition(table);
+            carveDefinition(table, block, count);
+        }
+
+        /// Returns a slot's definition block to the schema arena; the slot
+        /// then holds no columns (dynamic_schema).
+        pub fn releaseDefinition(table: *Table) void {
+            if (comptime !dynamic_schema) return;
+            if (table.schema_block.len != 0) if (table.schema_arena) |arena| arena.release(table.schema_block);
+            table.schema_block = &.{};
+            table.columns = &.{};
+            table.column_order = &.{};
+            table.integer_bounds = &.{};
+            table.rollups = &.{};
+            table.scan_codec = &.{};
+            table.summary.columns = &.{};
+        }
+
+        /// A table's column definitions as a config.columns array (statement
+        /// and replay copies of a definition).
+        pub fn columnArray(table: *const Table) [config.columns]V.Column {
+            if (comptime !dynamic_schema) return table.columns;
+            var out: [config.columns]V.Column = @splat(.{});
+            @memcpy(out[0..table.column_count], table.columns[0..table.column_count]);
+            return out;
+        }
+
+        /// Words of schema memory a slot holds (its definition block).
+        pub fn definitionHeld(table: *const Table) usize {
+            return if (comptime dynamic_schema) table.schema_block.len else 0;
+        }
+
+        /// Per-column scan lanes that have a codec: every compiled lane, or
+        /// the definition's columns when per-column state is schema-sized.
+        inline fn scanLanes(table: *const Table) usize {
+            return if (comptime dynamic_schema) @min(table.scan_columns, table.column_count) else table.scan_columns;
+        }
+
+        /// In-place redefinition (replay): the new definition's block is
+        /// taken before the old one is read for the relayout, and swapped
+        /// in by installRedefinition.
+        fn takeRedefinition(table: *const Table, count: usize) Error!DefinitionBlock {
+            if (comptime !dynamic_schema) return;
+            return acquireDefinition(table, count);
+        }
+
+        fn installRedefinition(table: *Table, block: DefinitionBlock, count: usize) void {
+            if (comptime !dynamic_schema) return;
+            releaseDefinition(table);
+            carveDefinition(table, block, count);
+        }
+
         /// Gives a schema-sized slot the memory of a new definition, before
         /// reset/copyTable/copyRelayout install it. Any earlier memory of
         /// the slot is returned first. Other slots are unchanged.
         pub fn prepareTypedRows(table: *Table, columns: []const V.Column) Error!void {
+            if (comptime dynamic_schema) try prepareDefinition(table, columns.len);
+            errdefer if (comptime dynamic_schema) releaseDefinition(table);
             if (comptime !integral_enabled) return;
             if (!table.typed_rows) return;
-            releaseTypedRows(table);
+            releaseTypedBlock(table);
             const memory = try acquireTypedRows(table, columns);
             carveTyped(table, memory, typedLayout(table, columns).?, columns.len);
             table.integral_row_words = packedRowWords(columns, true).?;
@@ -3752,6 +3906,11 @@ pub fn Storage(comptime config: types.Config) type {
         /// Returns a schema-sized slot's memory once its table is gone
         /// (reclaimed, dropped on replay, or an aborted CREATE/ALTER copy).
         pub fn releaseTypedRows(table: *Table) void {
+            releaseTypedBlock(table);
+            if (comptime dynamic_schema) releaseDefinition(table);
+        }
+
+        fn releaseTypedBlock(table: *Table) void {
             if (comptime !integral_enabled) return;
             if (!table.typed_rows or table.integral_row_words == 0) return;
             if (table.row_arenas) |arenas| arenas.release(arenas.context, typedBlock(table));
@@ -3760,7 +3919,7 @@ pub fn Storage(comptime config: types.Config) type {
             table.scan_values = &.{};
             table.scan_presence = &.{};
             table.scan_zones = &.{};
-            table.rollups = @splat(.{});
+            @memset(table.rollups[0..], .{});
             table.rollup_words = &.{};
             table.scan_high = 0;
             table.scan_columns = 0;
@@ -4029,8 +4188,8 @@ pub fn Storage(comptime config: types.Config) type {
             if (!heap.holdsValues()) return;
             // Cells the table keeps beside its versions: per-column order
             // proofs and GROUP BY synopsis keys.
-            for (&table.column_order) |*proof| if (V.outOfLine(&proof.last)) |bytes| heap.mark(bytes);
-            if (comptime config.summary_groups != 0) for (&table.rollups) |*rollup| {
+            for (table.column_order[0..]) |*proof| if (V.outOfLine(&proof.last)) |bytes| heap.mark(bytes);
+            if (comptime config.summary_groups != 0) for (table.rollups[0..]) |*rollup| {
                 for (rollup.groups[0..rollup.used]) |*group| if (V.outOfLine(&group.key)) |bytes| heap.mark(bytes);
             };
             if (comptime integral_enabled) if (integralBank(table)) {
@@ -4061,8 +4220,8 @@ pub fn Storage(comptime config: types.Config) type {
         /// Moves the out-of-line values a table keeps beside its versions
         /// (order proofs, synopsis keys) with `move` (copyFromInto).
         pub fn moveKeptValues(table: *Table, context: anytype, comptime move: fn (@TypeOf(context), *V.Cell) types.Error!void) types.Error!void {
-            for (&table.column_order) |*proof| try move(context, &proof.last);
-            if (comptime config.summary_groups != 0) for (&table.rollups) |*rollup| {
+            for (table.column_order[0..]) |*proof| try move(context, &proof.last);
+            if (comptime config.summary_groups != 0) for (table.rollups[0..]) |*rollup| {
                 for (rollup.groups[0..rollup.used]) |*group| try move(context, &group.key);
             };
         }
@@ -4251,8 +4410,42 @@ pub fn Storage(comptime config: types.Config) type {
         }
 
         pub fn initSummary(table: *Table, csn: u64) void {
-            table.summary = .{ .valid = true, .csn = csn };
+            clearSummary(table, true, csn);
             resetRollups(table);
+        }
+
+        /// Empties the committed summary (its per-column part stays the
+        /// table's own: the definition block with dynamic_schema).
+        fn clearSummary(table: *Table, valid: bool, csn: u64) void {
+            if (comptime dynamic_schema) {
+                const columns = table.summary.columns;
+                @memset(columns, .{});
+                table.summary = .{ .valid = valid, .csn = csn, .columns = columns };
+            } else table.summary = .{ .valid = valid, .csn = csn };
+        }
+
+        /// Per-column room for a summary built off to the side (ANALYZE):
+        /// the summary's own array inline, a caller buffer with
+        /// dynamic_schema.
+        pub const SummaryColumns = if (dynamic_schema) [config.columns]ColumnSummary else void;
+
+        pub fn freshSummary(csn: u64, columns: *SummaryColumns, width: usize) Summary {
+            if (comptime dynamic_schema) {
+                @memset(columns[0..width], .{});
+                return .{ .valid = true, .csn = csn, .columns = columns[0..width] };
+            }
+            return .{ .valid = true, .csn = csn };
+        }
+
+        /// Installs a summary built by freshSummary + observeSummary.
+        pub fn installSummary(table: *Table, summary: *const Summary) void {
+            if (comptime dynamic_schema) {
+                const columns = table.summary.columns;
+                const width = @min(columns.len, summary.columns.len);
+                table.summary = summary.*;
+                table.summary.columns = columns;
+                @memcpy(columns[0..width], summary.columns[0..width]);
+            } else table.summary = summary.*;
         }
 
         /// Carves the rollup memory for the table's current definition and
@@ -4261,7 +4454,7 @@ pub fn Storage(comptime config: types.Config) type {
         fn resetRollups(table: *Table) void {
             if (comptime config.summary_groups == 0) return;
             if (comptime !config.external_storage) table.rollup_words = &table.rollup_static;
-            table.rollups = @splat(.{});
+            @memset(table.rollups[0..], .{});
             const width = table.column_count;
             const per = rollupWords(width) orelse return;
             var at: usize = 0;
@@ -4280,7 +4473,8 @@ pub fn Storage(comptime config: types.Config) type {
         fn copyRollups(destination: *Table, source: *const Table) void {
             if (comptime config.summary_groups == 0) return;
             resetRollups(destination);
-            for (&destination.rollups, &source.rollups) |*into, *from| {
+            const width = @min(destination.rollups.len, source.rollups.len);
+            for (destination.rollups[0..width], source.rollups[0..width]) |*into, *from| {
                 if (!into.valid) continue;
                 if (!from.valid or from.groups.len != into.groups.len or from.used > into.groups.len or
                     (from.used != 0 and from.groups[0].columns.len != into.groups[0].columns.len))
