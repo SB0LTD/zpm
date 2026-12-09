@@ -17,6 +17,12 @@ const jsonpath_module = @import("jsonpath.sig");
 const text_search = @import("text_search.sig");
 
 pub const Config = struct {
+    /// Embedding product and version (for example "RamSQL 0.5.0"). When set,
+    /// version() reads "<product> (PostgreSQL 18.7 protocol) on ..." and the
+    /// server_version parameter "18.7 (<product>)": clients that parse the
+    /// leading release number (libpq, JDBC, pg_dump) keep working, as with
+    /// distribution builds of PostgreSQL. Empty keeps PostgreSQL's own text.
+    product: []const u8 = "",
     /// Count the steps of point reads (primary-key lookups, version visits,
     /// hash probes) in Storage.path_stats, for contracts that keep the
     /// point-read path proven. Off in production builds: no code at all.
@@ -35,6 +41,10 @@ pub const Config = struct {
     integral_external_versions: bool = false,
     /// Query cells are a separately bound caller-owned runtime budget.
     external_workspace: bool = false,
+    /// Fact-summary storage is caller-owned: `fact_summaries` is the most
+    /// dictionary/summary pairs, and Database.bindFactSummaryMemory binds the
+    /// runtime region (factSummaryBytes) that holds them. Off: static arrays.
+    external_fact_summaries: bool = false,
     /// Result rows are bound independently by each serialized caller/session.
     external_results: bool = false,
     /// Optional caller-backed committed integral scan projection. Old snapshots
@@ -64,6 +74,12 @@ pub const Config = struct {
     /// Optional exact committed GROUP BY synopses per supported column. This
     /// budgets metadata groups, not SQL results: overflow retains scan paths.
     summary_groups: usize = 0,
+    /// GROUP BY synopses a table keeps at most: one per key column, for its
+    /// first `rollup_columns` columns of a supported key type. Each holds
+    /// summary_groups groups of one summary per column of the table, in
+    /// runtime memory sized by the table's own definition (typed slots take
+    /// it with their rows; other slots from the storage backing).
+    rollup_columns: usize = 16,
     /// Exact summaries of committed fact tables that readers build on first
     /// use and keep until the table's commit sequence moves
     /// (docs/SQL_FACT_SUMMARIES.md): how many summaries, and how many key
@@ -85,6 +101,12 @@ pub const Config = struct {
     columns: usize = 8,
     /// Bounded SELECT output width. Zero matches the stored table width.
     projection_columns: usize = 0,
+    /// Cells per row that a query workspace sized in rows (work_rows,
+    /// queryWorkspaceBytes) counts; 0 counts rows of `columns` cells. Rows
+    /// take their own width in the workspace, so a narrower count gives the
+    /// same bytes to as many rows of up to that width and proportionally
+    /// fewer wider ones, instead of reserving the widest row for each.
+    workspace_row_cells: usize = 0,
     rows_per_table: usize = 128,
     name_bytes: usize = 32,
     text_bytes: usize = 128,
@@ -129,8 +151,12 @@ pub const Config = struct {
     share_holders: usize = 8,
     /// Sequence catalog capacity (cat_sequences; sequences arrive with FEAT-007).
     sequences: usize = 16,
-    /// NUMERIC coefficient capacity in decimal digits (1..76). Results that
-    /// need more significant digits raise NumericCapacity (54000).
+    /// NUMERIC inline coefficient capacity in decimal digits (1..76).
+    /// Values with more digits (or a display scale above 120) are kept out
+    /// of line like long text, up to PostgreSQL's limits (131072 digits
+    /// before the point, display scale 16383); without bound value memory,
+    /// or when the statement value region is full, they raise
+    /// NumericCapacity (54000).
     numeric_digits: usize = 64,
     /// JSONB nesting depth; deeper documents raise StatementTooComplex (54001).
     json_depth: usize = 64,
@@ -381,6 +407,12 @@ pub fn workRows(comptime config: Config) usize {
     return if (config.work_rows == 0) config.rows_per_table else config.work_rows;
 }
 
+/// Cells a work row counts (Config.workspace_row_cells).
+pub fn workRowCells(comptime config: Config) usize {
+    if (config.workspace_row_cells == 0 or config.workspace_row_cells >= config.columns) return config.columns;
+    return config.workspace_row_cells;
+}
+
 pub fn projectionColumns(comptime config: Config) usize {
     if (config.projection_columns == 0) return config.columns;
     if (config.projection_columns < config.columns or config.projection_columns > 255)
@@ -489,8 +521,9 @@ pub const Error = error{
     InvalidSettingValue,
     /// SQLSTATE 22003: a NUMERIC, REAL/DOUBLE or SMALLINT value is out of range.
     NumericValueOutOfRange,
-    /// SQLSTATE 54000: a NUMERIC result needs more than Config.numeric_digits
-    /// significant digits or a larger display scale (capacity limit).
+    /// SQLSTATE 54000: a NUMERIC result past the inline coefficient
+    /// (Config.numeric_digits digits, display scale 120) has no out-of-line
+    /// value memory to live in (none bound, or the region is full).
     NumericCapacity,
     /// SQLSTATE 22023: invalid type modifier or function argument.
     InvalidParameterValue,
@@ -1143,7 +1176,7 @@ pub const NominalColumnType = struct {
     /// regclass / regtype / regnamespace: an OID value that prints as the
     /// object's name; vector: an int2vector / oidvector array (catalog
     /// lane, B11 wave 6).
-    representation: enum(u8) { scalar, flat_record, regclass, regtype, regnamespace, vector, regprocedure } = .scalar,
+    representation: enum(u8) { scalar, flat_record, regclass, regtype, regnamespace, vector, regprocedure, regrole } = .scalar,
 };
 
 /// The durable typmod constraints shared by table and composite definitions.
@@ -1153,7 +1186,7 @@ pub fn validTypeTypmod(comptime config: Config, data_type: DataType, typmod: i32
         .mysql_bigint_unsigned => typmod == -1 and config.numeric_digits >= 20,
         .numeric => typmod == -1 or blk: {
             const decoded = numeric.Ops(config.numeric_digits).decodeTypmod(typmod) orelse break :blk false;
-            break :blk decoded.precision >= 1 and decoded.precision <= config.numeric_digits and decoded.scale >= -1000 and decoded.scale <= 1000;
+            break :blk decoded.precision >= 1 and decoded.precision <= 1000 and decoded.scale >= -1000 and decoded.scale <= 1000;
         },
         .timestamp, .timestamptz, .time, .timetz => typmod >= -1 and typmod <= 6,
         // INTERVAL fields / precision (wave 5).
@@ -1284,7 +1317,7 @@ pub fn typeStorage(data_type: DataType) u8 {
 /// BIGINT UNSIGNED deliberately reuses the exact Numeric cell format.
 /// A zero-scale finite value in the u64 range is its canonical representation.
 pub fn mysqlUnsignedValue(value: *const numeric.Numeric) ?u64 {
-    if (value.special != .finite or value.negative or value.dscale != 0) return null;
+    if (value.special != .finite or value.negative or value.dscale != 0 or value.long) return null;
     const magnitude = value.coef();
     if (magnitude > 18446744073709551615) return null;
     return @intCast(magnitude);
@@ -1520,6 +1553,7 @@ pub fn regtypeName(oid: u32) ?[]const u8 {
         record_array_oid => return "record[]",
         4089 => return "regnamespace",
         2202 => return "regprocedure",
+        4096 => return "regrole",
         // Catalog-only types (B11 wave 6, catalog lane).
         22 => return "int2vector",
         27 => return "tid",
@@ -1533,6 +1567,7 @@ pub fn regtypeName(oid: u32) ?[]const u8 {
         2210 => return "regclass[]",
         4090 => return "regnamespace[]",
         2207 => return "regprocedure[]",
+        4097 => return "regrole[]",
         else => {},
     }
     const data_type = typeFromOid(oid) orelse return null;
@@ -1557,6 +1592,7 @@ pub fn regtypeInput(input: []const u8) error{ UndefinedObject, NumericValueOutOf
     if (keyword(input, "anyarray")) return catalog_anyarray_oid;
     if (keyword(input, "regnamespace")) return 4089;
     if (keyword(input, "regprocedure")) return 2202;
+    if (keyword(input, "regrole")) return 4096;
     const data_type = typeByName(input) orelse return error.UndefinedObject;
     return typeOid(data_type);
 }
@@ -1718,6 +1754,8 @@ pub fn Values(comptime config: Config) type {
         /// value heap, statement scratch or a result's value bytes hold them.
         pub fn outOfLine(value: *const Cell) ?[]const u8 {
             switch (value.*) {
+                // Long numerics keep their coefficient limbs out of line.
+                .numeric => |*number| if (number.long) return number.longBytes(),
                 inline else => |*payload| if (@TypeOf(payload.*) == Text) {
                     if (payload.indirect()) return payload.slice();
                 },
@@ -1729,6 +1767,7 @@ pub fn Values(comptime config: Config) type {
         pub fn relocated(value: *const Cell, bytes: []const u8) Cell {
             var out = value.*;
             switch (out) {
+                .numeric => |*number| number.* = number.relocated(bytes),
                 inline else => |*payload| if (@TypeOf(payload.*) == Text) {
                     payload.* = Text.fromValueBytes(bytes);
                 },
@@ -1736,10 +1775,11 @@ pub fn Values(comptime config: Config) type {
             return out;
         }
 
-        /// Kinds a table stores out of line (value tag 51 carries them).
+        /// Kinds a table stores out of line (value tag 51 carries them;
+        /// arrays and records keep their element-wise tags 21, 57 and 49).
         pub fn storableOutOfLine(value: *const Cell) bool {
             return switch (value.*) {
-                .text, .jsonb, .bpchar, .bytea, .xml => true,
+                .text, .jsonb, .bpchar, .bytea, .xml, .array, .record, .numeric => true,
                 else => false,
             };
         }
@@ -2154,9 +2194,11 @@ pub fn Values(comptime config: Config) type {
                 const element = elementData(column.data_type) orelse return error.TypeMismatch;
                 if (Arrays.elementType(value.array.slice()) != element) return error.TypeMismatch;
                 const member: Column = .{ .data_type = element, .typmod = column.typmod };
+                // An element longer than a cell lies inside the array's own
+                // bytes (an array out of line), so it is checked as stored.
                 var reader = Arrays.Reader.init(value.array.slice());
                 var cell: Cell = undefined;
-                while (reader.next(&cell)) try validate(&member, &cell);
+                while (reader.next(&cell)) try validateValue(&member, &cell);
                 return;
             }
             if (value.* == .record) {
@@ -2170,7 +2212,7 @@ pub fn Values(comptime config: Config) type {
                     // (records lane: what the change log carries; 0A000).
                     if (item.cell == .array and elementData(item.data_type) == .record) try flatElements(item.cell.array.slice());
                     const member: Column = .{ .data_type = item.data_type, .typmod = item.typmod };
-                    try validate(&member, &item.cell);
+                    try validateValue(&member, &item.cell);
                 }
                 return;
             }

@@ -225,7 +225,9 @@ fn workspace() !void {
     try refused("SELECT count(*) FROM (SELECT v, w, id, count(*) FROM big GROUP BY ROLLUP (v, w, id)) q", error.WorkspaceCapacity, &.{ "384 value cells and 896 row references", "to hold the groups of a GROUP BY or DISTINCT", work });
     phase = "work rows: a block's rows";
     try refused("SELECT count(*) FROM (SELECT id FROM big ORDER BY w, v, id OFFSET 0) q", error.WorkspaceCapacity, &.{ "384 value cells", "to hold a query block's rows", work });
-    try refused("INSERT INTO big SELECT id + 1000, v, w FROM big", error.WorkspaceCapacity, &.{ "to hold a query block's rows", work });
+    // INSERT ... SELECT reads a plain source in windows (sourceRowBatches,
+    // tests/test_sql_dml_stream.sig); a LIMIT still holds the block whole.
+    try refused("INSERT INTO big SELECT id + 1000, v, w FROM big LIMIT 100000", error.WorkspaceCapacity, &.{ "to hold a query block's rows", work });
     phase = "work rows: order";
     try refused("SELECT count(*) FROM (SELECT id FROM big ORDER BY id DESC OFFSET 0) q", error.WorkspaceCapacity, &.{ "896 row references", "to sort its rows", work });
     phase = "work rows: with query";
@@ -251,7 +253,7 @@ fn fromTheError() !void {
     phase = "from the error";
     try refused("SELECT repeat('x', 100)", error.TextCapacity, &.{"a value holds 32 bytes inline (the text_bytes limit, a build option)"});
     try refused("CREATE TABLE a_name_longer_than_sixteen_bytes (a int)", error.NameCapacity, &.{"longer than 16 bytes (the name_bytes limit, a build option)"});
-    try refused("SELECT 1e400::numeric * 1e400::numeric * 1e400::numeric", error.NumericCapacity, &.{"more than 64 digits (the numeric_digits limit, a build option)"});
+    try refused("SELECT 1e400::numeric * 1e400::numeric * 1e400::numeric", error.NumericCapacity, &.{"more than 64 digits or scale above 120 is kept out of line"});
     try run("CREATE TABLE n1 (a int)");
     try refused("CREATE TABLE n2 (a int)", error.TableCapacity, &.{"(the tables limit, a build option: 4)"});
     var control: sql.ExecutionControl = .{ .max_work = 50 };
@@ -318,7 +320,7 @@ fn readContext() !void {
     try detached("SELECT count(*) FROM mid x WHERE EXISTS (SELECT 1 FROM mid y, mid z WHERE y.w = x.w AND z.w = y.v)", error.WorkspaceCapacity, "for 16 outer rows");
     phase = "read context: from the error";
     try detached("SELECT repeat('x', 100)", error.TextCapacity, "(the text_bytes limit, a build option)");
-    try detached("SELECT 1e400::numeric * 1e400::numeric * 1e400::numeric", error.NumericCapacity, "(the numeric_digits limit, a build option)");
+    try detached("SELECT 1e400::numeric * 1e400::numeric * 1e400::numeric", error.NumericCapacity, "no out-of-line value memory has room for it");
     // A statement that runs leaves no description behind, and the next
     // refusal is its own.
     phase = "read context: no stale record";

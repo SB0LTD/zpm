@@ -656,6 +656,15 @@ pub fn Exec(comptime config: types.Config) type {
             /// A block asked to be run again one class of a subquery's
             /// keys at a time (planner lane; wantOrder, classOrdered).
             reorder: ?Reorder = null,
+            /// A data-modifying statement's source read one window of its
+            /// first FROM item at a time (queryWindow).
+            window: ?*Window = null,
+            /// The positions a set-returning series yields for the window.
+            series_range: ?*SeriesRange = null,
+            /// The root block running a window: its first item's rows.
+            windowing: ?Windowing = null,
+
+            const Windowing = struct { plan: *const B.Plan, window: *Window };
 
             /// `plain`: no subquery and only repeatable functions (every
             /// operator may be replayed); `sublinks`: subqueries, only
@@ -805,6 +814,7 @@ pub fn Exec(comptime config: types.Config) type {
 
             pub fn run(self: *Query, plan_id: u16, outer: ?*const E.Context) Error!List {
                 const p = &self.plans.items[plan_id];
+                if (self.window) |window| if (window.plan == plan_id and outer == null) return self.windowBlock(p, window);
                 if (p.limit_expr != none or p.offset_expr != none) try self.resolveCounts(p, outer);
                 // Binding already validates live planning diagnostics. LIMIT 0
                 // must not start an aggregate, sort, window or set input at runtime.
@@ -813,6 +823,87 @@ pub fn Exec(comptime config: types.Config) type {
                 if (p.values != none) return self.valuesRows(p, outer);
                 if (p.function != none) return self.tableFunction(p, outer);
                 return self.core(p, outer);
+            }
+
+            /// The root block of a windowed source (queryWindow): the
+            /// written join over the first item's window, projected, with
+            /// none of the operators that read the item whole.
+            fn windowBlock(self: *Query, p: *const B.Plan, window: *Window) Error!List {
+                self.window = null;
+                if (p.function != none) {
+                    var range: SeriesRange = .{ .lo = window.lo, .hi = window.lo +| window.width };
+                    self.series_range = &range;
+                    defer self.series_range = null;
+                    const rows = try self.tableFunction(p, null);
+                    window.next = range.hi;
+                    window.exhausted = range.ended;
+                    return rows;
+                }
+                const saved = self.repeat;
+                defer self.repeat = saved;
+                self.work.limit = .none;
+                self.work.holding = .none;
+                self.repeat = switch (self.poolState()) {
+                    .plain => true,
+                    .sublinks => p.self_contained or (self.settled_root != none and p == &self.plans.items[self.settled_root]),
+                    else => false,
+                };
+                const enclosing = self.windowing;
+                self.windowing = .{ .plan = p, .window = window };
+                defer self.windowing = enclosing;
+                const tuples = try self.join(p, null);
+                return self.finish(p, try self.project(p, tuples, null));
+            }
+
+            /// The first item's rows of the running window, in scan order.
+            fn windowSource(self: *Query, source: *const B.Source, window: *Window) Error!List {
+                if (source.table) |index| if (window.order) |order| {
+                    const table = &self.tables[index];
+                    const end: usize = @intCast(@min(window.end, order.len));
+                    const lo: usize = @intCast(@min(window.lo, end));
+                    const hi: usize = @intCast(@min(window.lo +| window.width, end));
+                    var list: List = .{ .start = @intCast(self.work.ref_low) };
+                    for (order[lo..hi]) |slot| {
+                        try self.session.checkpoint();
+                        const version = S.visibleAt(table, slot, self.snap) orelse continue;
+                        try self.push(&list, version);
+                    }
+                    window.next = hi;
+                    window.exhausted = hi >= end;
+                    return list;
+                };
+                if (source.table) |index| {
+                    const table = &self.tables[index];
+                    const end: usize = @intCast(@min(window.end, table.row_high));
+                    const lo: usize = @intCast(@min(window.lo, end));
+                    const hi: usize = @intCast(@min(window.lo +| window.width, end));
+                    var list: List = .{ .start = @intCast(self.work.ref_low) };
+                    for (lo..hi) |slot| {
+                        try self.session.checkpoint();
+                        const version = S.visibleAt(table, slot, self.snap) orelse continue;
+                        try self.push(&list, version);
+                    }
+                    window.next = hi;
+                    window.exhausted = hi >= end;
+                    return list;
+                }
+                if (self.plans.items[source.plan].function == none) {
+                    // A derived item: the same window of its first item.
+                    var inner: Window = .{ .plan = source.plan, .lo = window.lo, .width = window.width, .end = window.end };
+                    self.window = &inner;
+                    defer self.window = null;
+                    const rows = try self.run(source.plan, null);
+                    window.next = inner.next;
+                    window.exhausted = inner.exhausted;
+                    return rows;
+                }
+                var range: SeriesRange = .{ .lo = window.lo, .hi = window.lo +| window.width };
+                self.series_range = &range;
+                defer self.series_range = null;
+                const rows = try self.run(source.plan, null);
+                window.next = range.hi;
+                window.exhausted = range.ended;
+                return rows;
             }
 
             /// A function in FROM (B11). generate_series follows PostgreSQL:
@@ -828,6 +919,7 @@ pub fn Exec(comptime config: types.Config) type {
                 if (p.series == .xml_table) return self.xmlTableRows(p, outer);
                 if (p.series == .partition_ancestors) return self.partitionAncestorRows(p, &ctx);
                 if (p.series == .options_to_table) return self.optionRows(p, &ctx);
+                if (p.series == .acl_explode) return self.aclRows(p, &ctx);
                 if (p.series == .unnest) return self.unnestRows(p, &ctx);
                 if (p.series == .routine) return self.routineRows(p, &ctx);
                 if (p.series == .subscripts) return self.subscriptRows(p, &ctx);
@@ -842,6 +934,11 @@ pub fn Exec(comptime config: types.Config) type {
                     try self.push(&out, at);
                     return self.finish(p, out);
                 }
+                // A windowed series (queryWindow) yields only the positions
+                // [lo, hi) of the whole series; `ended` says it ran out.
+                const range = self.series_range;
+                self.series_range = null;
+                if (range) |r| r.ended = true;
                 var args: [3]V.Cell = undefined;
                 var count: usize = 0;
                 var arg = self.pool.nodes[p.function].b;
@@ -870,14 +967,44 @@ pub fn Exec(comptime config: types.Config) type {
                         const zero: V.Cell = .{ .interval = .{} };
                         direction = V.compare(&step, &zero);
                     },
-                    .none, .json_table, .partition_ancestors, .options_to_table, .unnest, .routine, .subscripts, .set_function, .xml_table, .transition, .json_set => unreachable,
+                    .none, .json_table, .partition_ancestors, .options_to_table, .acl_explode, .unnest, .routine, .subscripts, .set_function, .xml_table, .transition, .json_set => unreachable,
                 }
                 if (direction == 0) return error.InvalidParameterValue;
                 var current = args[0];
                 var ordinal: i64 = 0;
+                if (range) |r| if (r.lo != 0 and p.series == .integer) {
+                    // Integer series: straight to position lo.
+                    const lo: i64 = math.cast(i64, r.lo) orelse return self.finish(p, out);
+                    const offset = @mulWithOverflow(lo, step.integer);
+                    if (offset[1] != 0) return self.finish(p, out);
+                    const moved = @addWithOverflow(current.integer, offset[0]);
+                    if (moved[1] != 0) return self.finish(p, out);
+                    if (ty == .int4 and (moved[0] > 2147483647 or moved[0] < -2147483648)) return self.finish(p, out);
+                    current = .{ .integer = moved[0] };
+                    ordinal = lo;
+                };
                 while (true) {
                     const order = V.compare(&current, &args[1]);
                     if ((direction > 0 and order > 0) or (direction < 0 and order < 0)) break;
+                    if (range) |r| if (@as(u64, @intCast(ordinal)) >= r.hi) {
+                        r.ended = false;
+                        break;
+                    };
+                    const skipped = if (range) |r| @as(u64, @intCast(ordinal)) < r.lo else false;
+                    if (skipped) {
+                        try self.session.checkpoint();
+                        ordinal += 1;
+                        switch (p.series) {
+                            .integer => {
+                                const next = @addWithOverflow(current.integer, step.integer);
+                                if (next[1] != 0) break;
+                                if (ty == .int4 and (next[0] > 2147483647 or next[0] < -2147483648)) break;
+                                current = .{ .integer = next[0] };
+                            },
+                            else => current = try Io.arithmetic(.add, &current, &step, ty, self.session),
+                        }
+                        continue;
+                    }
                     const at = try self.cells(p.width);
                     self.work.cells[at] = current;
                     ordinal += 1;
@@ -926,6 +1053,48 @@ pub fn Exec(comptime config: types.Config) type {
                     try self.push(&rows, at);
                 }
                 return self.finish(p, rows);
+            }
+
+            /// aclexplode: one row per privilege of each aclitem, in
+            /// AclMode bit order (role names read back to OIDs).
+            fn aclRows(self: *Query, p: *const B.Plan, ctx: *const E.Context) Error!List {
+                const CatalogAcl = @import("catalog_acl.sig");
+                var rows: List = .{ .start = @intCast(self.work.ref_low) };
+                const acl = try E.eval(ctx, self.pool.nodes[p.function].b);
+                if (acl == .null_value) return rows;
+                const hook = self.session.sequences orelse return error.UnsupportedStatement;
+                const lookup = hook.role_oid orelse return error.UnsupportedStatement;
+                var reader = V.Arrays.Reader.init(acl.array.slice());
+                var entry: V.Cell = undefined;
+                while (reader.next(&entry)) {
+                    try self.session.checkpoint();
+                    if (entry == .null_value) return error.NullValueNotAllowed;
+                    const item = CatalogAcl.splitItem(entry.text.slice()) orelse return error.InvalidTextRepresentation;
+                    const grantee = try aclRole(lookup, hook.ptr, item.grantee);
+                    const grantor = try aclRole(lookup, hook.ptr, item.grantor);
+                    for (CatalogAcl.letters, CatalogAcl.letter_names) |letter, word| {
+                        const at_letter = @import("std").mem.indexOfScalar(u8, item.privileges, letter) orelse continue;
+                        const grantable = at_letter + 1 < item.privileges.len and item.privileges[at_letter + 1] == '*';
+                        const at = try self.cells(p.width);
+                        const row_cells = self.work.cells[at..][0..p.width];
+                        row_cells[0] = .{ .integer = grantor };
+                        row_cells[1] = .{ .integer = grantee };
+                        row_cells[2] = try E.textCell(word);
+                        row_cells[3] = .{ .boolean = grantable };
+                        if (p.ordinality) row_cells[4] = .{ .integer = @as(i64, rows.count) + 1 };
+                        try self.push(&rows, at);
+                    }
+                }
+                return self.finish(p, rows);
+            }
+
+            fn aclRole(lookup: *const fn (ptr: *anyopaque, name: []const u8) ?u32, ptr: *anyopaque, raw: []const u8) Error!u32 {
+                if (raw.len == 0) return 0;
+                var buffer: [128]u8 = undefined;
+                const name = @import("catalog_acl.sig").roleName(raw, &buffer) orelse return error.InvalidTextRepresentation;
+                if (lookup(ptr, name)) |oid| return oid;
+                // aclitemout writes an unknown role as its OID.
+                return @import("std").fmt.parseInt(u32, name, 10) catch error.UndefinedObject;
             }
 
             fn optionRows(self: *Query, p: *const B.Plan, ctx: *const E.Context) Error!List {
@@ -1159,6 +1328,7 @@ pub fn Exec(comptime config: types.Config) type {
                     .srf_unnest => unnestSetRows(ctx, n, sink),
                     .srf_subscripts => subscriptSetRows(ctx, n, sink),
                     .srf_expandarray => expandArraySetRows(ctx, n, sink),
+                    .srf_aclexplode => aclExplodeSetRows(ctx, n, sink),
                     .json_set_call => json_sets.Rows(config, E).selectRows(ctx, n, sink),
                     else => error.UnsupportedStatement,
                 };
@@ -1251,6 +1421,38 @@ pub fn Exec(comptime config: types.Config) type {
                     try builder.append(.integer, -1, &.{ .integer = ordinal });
                     const cell: V.Cell = .{ .record = out };
                     if (!try sink.row(sink.context, &cell)) return;
+                }
+            }
+
+            /// aclexplode(aclitem[]) in a select list: the rows aclRows
+            /// gives in FROM, each as the record (grantor, grantee,
+            /// privilege_type, is_grantable).
+            fn aclExplodeSetRows(ctx: *const E.Context, call: *const ast.Node, sink: regex_eval.RegexEval(config, E).Sink) Error!void {
+                const CatalogAcl = @import("catalog_acl.sig");
+                const acl = try E.eval(ctx, call.b);
+                if (acl == .null_value) return;
+                const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                const lookup = hook.role_oid orelse return error.UnsupportedStatement;
+                var reader = V.Arrays.Reader.init(acl.array.slice());
+                var entry: V.Cell = undefined;
+                while (reader.next(&entry)) {
+                    try ctx.session.checkpoint();
+                    if (entry == .null_value) return error.NullValueNotAllowed;
+                    const item = CatalogAcl.splitItem(entry.text.slice()) orelse return error.InvalidTextRepresentation;
+                    const grantee = try Query.aclRole(lookup, hook.ptr, item.grantee);
+                    const grantor = try Query.aclRole(lookup, hook.ptr, item.grantor);
+                    for (CatalogAcl.letters, CatalogAcl.letter_names) |letter, word| {
+                        const at_letter = @import("std").mem.indexOfScalar(u8, item.privileges, letter) orelse continue;
+                        const grantable = at_letter + 1 < item.privileges.len and item.privileges[at_letter + 1] == '*';
+                        var out: V.Text = .{};
+                        var builder = try V.Records.Builder.begin(&out, types.record_oid);
+                        try builder.append(.oid, -1, &.{ .integer = grantor });
+                        try builder.append(.oid, -1, &.{ .integer = grantee });
+                        try builder.append(.text, -1, &(try E.textCell(word)));
+                        try builder.append(.boolean, -1, &.{ .boolean = grantable });
+                        const cell: V.Cell = .{ .record = out };
+                        if (!try sink.row(sink.context, &cell)) return;
+                    }
                 }
             }
 
@@ -1795,8 +1997,9 @@ pub fn Exec(comptime config: types.Config) type {
                     const index_probing = source.probe == none and source.index_probe != none and stage != 0 and
                         S.hasIndexTree(&self.tables[source.table.?], source.probe_index);
                     const probing = (source.probe != none and stage != 0) or index_probing;
-                    const memo = if (stage == 0 and !probing) try self.memoRows(p, outer) else null;
-                    const rows: List = if (probing) .{} else if (memo) |list| list else try self.sourceRows(source, outer, synchronizedProjection(p), stage, catalog_predicate);
+                    const windowed = if (self.windowing) |w| stage == 0 and w.plan == p else false;
+                    const memo = if (stage == 0 and !probing and !windowed) try self.memoRows(p, outer) else null;
+                    const rows: List = if (probing) .{} else if (windowed) try self.windowSource(source, self.windowing.?.window) else if (memo) |list| list else try self.sourceRows(source, outer, synchronizedProjection(p), stage, catalog_predicate);
                     const outer_join = source.join == .left or source.join == .full;
                     const tracks = source.join == .right or source.join == .full;
                     var matched: u32 = 0;
@@ -3987,7 +4190,9 @@ pub fn Exec(comptime config: types.Config) type {
                 // A lateral first item can still refer to an enclosing query.
                 // Its bound levels include this SELECT's context.
                 const source_outer = if (source.lateral) ctx else outer;
-                var current = try self.leafTuples(p, first, try self.sourceRows(source, source_outer, false, first, none));
+                const windowed = if (self.windowing) |w| first == 0 and w.plan == p else false;
+                const rows = if (windowed) try self.windowSource(source, self.windowing.?.window) else try self.sourceRows(source, source_outer, false, first, none);
+                var current = try self.leafTuples(p, first, rows);
                 var next = first + 1;
                 while (next <= last) {
                     const end: usize = if (p.sources[next].group_end != none) p.sources[next].group_end else next;
@@ -4800,13 +5005,13 @@ pub fn Exec(comptime config: types.Config) type {
                 return try self.finish(p, out);
             }
 
-            fn summaryStates(self: *Query, p: *const B.Plan, columns: *const [config.columns]S.ColumnSummary, rows: i64, states: []Accumulator) Error!void {
+            fn summaryStates(self: *Query, p: *const B.Plan, columns: []const S.ColumnSummary, rows: i64, states: []Accumulator) Error!void {
                 // The native SB0 backend cannot lower a bulk fill of wide states.
                 for (states) |*state| state.* = .{};
                 try self.addSummaryStates(p, columns, rows, states);
             }
 
-            fn addSummaryStates(self: *Query, p: *const B.Plan, columns: *const [config.columns]S.ColumnSummary, rows: i64, states: []Accumulator) Error!void {
+            fn addSummaryStates(self: *Query, p: *const B.Plan, columns: []const S.ColumnSummary, rows: i64, states: []Accumulator) Error!void {
                 for (p.aggs[0..p.agg_count], states,0..) |agg, *state,index| {
                     try self.session.checkpoint();
                     if(!p.aggregate_required[index]) continue;
@@ -4867,7 +5072,7 @@ pub fn Exec(comptime config: types.Config) type {
                         ctx.tuple[stage] = S.borrowVersionRow(dimension, version, &scratch[stage - 1]);
                     }
                     const states = try self.groupStates(p, &ctx, &groups);
-                    try self.addSummaryStates(p, &entry.columns, entry.rows, states);
+                    try self.addSummaryStates(p, entry.columns, entry.rows, states);
                     rows += @intCast(entry.rows);
                 }
                 const result = try self.finish(p, try self.groupsRows(p, &groups, outer));
@@ -4909,7 +5114,7 @@ pub fn Exec(comptime config: types.Config) type {
                     const entry = &rollup.groups[index];
                     const at = try self.cells(1 + p.agg_count);
                     self.work.cells[at] = entry.key;
-                    try self.summaryStates(p, &entry.columns, entry.rows, states[0..p.agg_count]);
+                    try self.summaryStates(p, entry.columns, entry.rows, states[0..p.agg_count]);
                     try self.projectGroup(p, at, states[0..p.agg_count], outer, &out);
                 }
                 self.work.stream_stats.groups += groups;
@@ -5200,7 +5405,7 @@ pub fn Exec(comptime config: types.Config) type {
 
             inline fn compactKeep(table: *const S.Table, slot: usize, predicates: []const CompactPredicate) bool {
                 for (predicates) |predicate| {
-                    if (!predicate.nonnull and table.scan_nonnull[slot] & (@as(u64, 1) << @intCast(predicate.column)) == 0) return false;
+                    if (!predicate.nonnull and table.scan_nonnull[slot] & (S.columnBit(predicate.column)) == 0) return false;
                     if (!compactValueKeeps(S.scanValue(table, predicate.column, slot), predicate)) return false;
                 }
                 return true;
@@ -5299,7 +5504,7 @@ pub fn Exec(comptime config: types.Config) type {
 
             fn nonnullMask(table: *const S.Table, start: usize, count: usize, column: usize) u64 {
                 var mask: u64 = 0;
-                const bit = @as(u64, 1) << @intCast(column);
+                const bit = S.columnBit(column);
                 for (0..count) |i| mask |= @as(u64, @intFromBool(table.scan_nonnull[start + i] & bit != 0)) << @intCast(i);
                 return mask;
             }
@@ -5381,7 +5586,7 @@ pub fn Exec(comptime config: types.Config) type {
                     const column = S.scanColumn(table, predicate.column);
                     var eligible = selected_mask;
                     if (!predicate.nonnull) {
-                        const bit = @as(u64, 1) << @intCast(predicate.column);
+                        const bit = S.columnBit(predicate.column);
                         var remaining = selected_mask;
                         while (remaining != 0) {
                             const index = @ctz(remaining);
@@ -5454,14 +5659,14 @@ pub fn Exec(comptime config: types.Config) type {
                 presence_count: ?usize,
                 inline fn add(self: *const CompactFold, slot: usize) void {
                     const table = self.table;
-                    const bucket: usize = if (!self.grouped) 0 else if (!self.key_nonnull and table.scan_nonnull[slot] & (@as(u64,1) << @intCast(self.domain.column)) == 0) self.domain.span
+                    const bucket: usize = if (!self.grouped) 0 else if (!self.key_nonnull and table.scan_nonnull[slot] & (S.columnBit(self.domain.column)) == 0) self.domain.span
                         else @intCast(@as(i128,S.scanValue(table,self.domain.column,slot))-self.domain.base);
                     if (self.presence_count == null) self.present[bucket] = true;
                     if (self.fused) {
                         self.counts[self.count_index][bucket] += 1;
                         self.totals[self.sum_index][bucket] += S.scanValue(table,self.transitions[self.sum_index].column,slot);
                     } else for (self.transitions,0..) |item,i| {
-                        if (item.kind != .count_star and !self.nonnull[i] and table.scan_nonnull[slot] & (@as(u64,1) << @intCast(item.column)) == 0) continue;
+                        if (item.kind != .count_star and !self.nonnull[i] and table.scan_nonnull[slot] & (S.columnBit(item.column)) == 0) continue;
                         self.counts[i][bucket] += 1;
                         if (item.kind == .sum_integer or item.kind == .sum_wide) self.totals[i][bucket] += S.scanValue(table,item.column,slot);
                     }
@@ -5592,7 +5797,7 @@ pub fn Exec(comptime config: types.Config) type {
                 version_rows: TupleRows = undefined,
                 next:usize=0,
                 high:usize=0,
-                columns:?u64=null,
+                columns:?S.ColumnMask=null,
                 prefix:?CompactPredicate=null,
                 complete_filter: []const CompactPredicate = &.{},
                 prefix_mask:u64=0,
@@ -5646,7 +5851,7 @@ pub fn Exec(comptime config: types.Config) type {
                 };
             }
 
-            fn projectionList(self:*const Query,table:*const S.Table,first:u16,columns:*u64,depth:usize,budget:*usize) bool {
+            fn projectionList(self:*const Query,table:*const S.Table,first:u16,columns:*S.ColumnMask,depth:usize,budget:*usize) bool {
                 var id=first;
                 while(id!=none) {
                     if(!self.projectionNode(table,id,columns,depth,budget)) return false;
@@ -5654,7 +5859,7 @@ pub fn Exec(comptime config: types.Config) type {
                 }
                 return true;
             }
-            fn projectionNode(self:*const Query,table:*const S.Table,id:u16,columns:*u64,depth:usize,budget:*usize) bool {
+            fn projectionNode(self:*const Query,table:*const S.Table,id:u16,columns:*S.ColumnMask,depth:usize,budget:*usize) bool {
                 if(id==none) return true;
                 if(depth>=config.expr_depth or budget.*==0) return false;
                 budget.*-=1;
@@ -5668,7 +5873,7 @@ pub fn Exec(comptime config: types.Config) type {
                             .date=>if(node.ty!=.date) return false,
                             else=>return false,
                         }
-                        columns.*|=@as(u64,1)<<@intCast(node.column);return true;
+                        columns.*|=S.columnBit(node.column);return true;
                     },
                     .null_literal,.bool_literal,.int_literal,.text_literal,.decimal_literal=>return true,
                     .unary,.not_op,.test_op,.cast=>return self.projectionNode(table,node.a,columns,depth+1,budget),
@@ -5682,7 +5887,7 @@ pub fn Exec(comptime config: types.Config) type {
                     else=>return false,
                 }
             }
-            fn projectionColumns(self:*const Query,p:*const B.Plan,table:*const S.Table,columns:*u64) bool {
+            fn projectionColumns(self:*const Query,p:*const B.Plan,table:*const S.Table,columns:*S.ColumnMask) bool {
                 // Relation numbers are local to a query block. Walking the
                 // whole shared pool confuses unrelated CTE/outer columns with
                 // this fact table and can disable (or over-gather) projection.
@@ -5761,7 +5966,7 @@ pub fn Exec(comptime config: types.Config) type {
                             _=self.collectCascade(p.where,first,table,cursor);
                         }
                     }
-                    var columns:u64=0;
+                    var columns:S.ColumnMask=0;
                     if(!self.projectionColumns(p,table,&columns)) return;
                     cursor.all_nonnull=true;
                     var required=columns;
@@ -5776,11 +5981,11 @@ pub fn Exec(comptime config: types.Config) type {
             fn streamFactRow(self:*Query,table:*const S.Table,cursor:*StreamCursor,slot:usize) ?[*]const V.Cell {
                 if(comptime S.compact_enabled) if(cursor.columns) |mask| {
                     if(!cursor.all_live and table.scan_live[slot]==0) return null;
-                    const nonnull=if(cursor.all_nonnull) ~@as(u64,0) else table.scan_nonnull[slot];
+                    const nonnull=if(cursor.all_nonnull) ~@as(S.ColumnMask,0) else table.scan_nonnull[slot];
                     var columns=mask;
                     while(columns!=0) {
                         const column=@ctz(columns);
-                        const bit=@as(u64,1)<<@intCast(column);
+                        const bit=S.columnBit(column);
                         if(nonnull&bit!=0) {
                             const value=S.scanValue(table,column,slot);
                             cursor.row[column]=if(table.columns[column].data_type==.date) .{.date=@intCast(value)} else .{.integer=value};
@@ -5994,7 +6199,7 @@ pub fn Exec(comptime config: types.Config) type {
                                         ctx.tuple[0] = row_cells;
                                     }
                                     const passes = (try E.truth(&ctx, test_.conjunct)) == true;
-                                    if (table.scan_nonnull[slot] & (@as(u64, 1) << @intCast(test_.column)) != 0) {
+                                    if (table.scan_nonnull[slot] & (S.columnBit(test_.column)) != 0) {
                                         self.work.refs[test_.memo + test_.codes.codes[slot]] = if (passes) 2 else 1;
                                     }
                                     if (passes) continue;
@@ -6328,7 +6533,7 @@ pub fn Exec(comptime config: types.Config) type {
                 predicate: CompactPredicate, lane_stats: *FactLaneStats) u64 {
                 if (predicate.membership) |bitmap| {
                     const column = S.scanColumn(table, predicate.column);
-                    const bit = @as(u64, 1) << @intCast(predicate.column);
+                    const bit = S.columnBit(predicate.column);
                     var selected = selected_mask;
                     var matches: u64 = 0;
                     while (selected != 0) {
@@ -6360,9 +6565,9 @@ pub fn Exec(comptime config: types.Config) type {
                 predicates: []const CompactPredicate,
                 transitions: []const Transition,
                 columns: [config.columns]S.ScanColumn = undefined,
-                bits: [config.columns]u64 = undefined,
+                bits: [config.columns]S.ColumnMask = undefined,
                 key: S.ScanColumn,
-                key_bit: u64,
+                key_bit: S.ColumnMask,
                 key_nonnull: bool,
                 dense: bool,
                 low: u64,
@@ -6435,13 +6640,13 @@ pub fn Exec(comptime config: types.Config) type {
                 transitions: []const Transition,
                 columns: [config.columns]S.ScanColumn = undefined,
                 /// Nonnull bit to test per channel; 0 when always present.
-                bits: [config.columns]u64 = undefined,
+                bits: [config.columns]S.ColumnMask = undefined,
                 distinct: [config.columns]bool = undefined,
                 domains: [config.columns]DistinctDomain = undefined,
                 /// The column's published hull lies inside the DISTINCT domain.
                 inside: [config.columns]bool = @splat(false),
                 key: S.ScanColumn,
-                key_bit: u64,
+                key_bit: S.ColumnMask,
                 key_nonnull: bool,
                 dense: bool,
                 low: u64,
@@ -6949,12 +7154,12 @@ pub fn Exec(comptime config: types.Config) type {
                 } else if (dense and key_nonnull and try self.foldFactorSummary(table, join_key.column, bounds.low, span,
                     predicates[0..predicate_count], transitions[0..p.agg_count], partial, stride)) {} else {
                     var factor_scan: FactorScan = .{ .table = table, .predicates = predicates[0..predicate_count], .transitions = transitions[0..p.agg_count],
-                        .key = S.scanColumn(table, join_key.column), .key_bit = @as(u64, 1) << @intCast(join_key.column),
+                        .key = S.scanColumn(table, join_key.column), .key_bit = S.columnBit(join_key.column),
                         .key_nonnull = key_nonnull, .dense = dense, .low = @bitCast(bounds.low), .stride = stride, .bytes = bytes, .main = partial,
                         .shadow = undefined, .lane_bytes = laneStride(bytes) };
                     for (transitions[0..p.agg_count], 0..) |transition, index| {
                         factor_scan.columns[index] = S.scanColumn(table, transition.column);
-                        factor_scan.bits[index] = if (transition.kind == .count_star) 0 else @as(u64, 1) << @intCast(transition.column);
+                        factor_scan.bits[index] = if (transition.kind == .count_star) 0 else S.columnBit(transition.column);
                     }
                     const helpers = self.laneHelpersFor(table.scan_high, factor_scan.lane_bytes);
                     factor_scan.shadow = try self.laneStates(helpers, factor_scan.lane_bytes);
@@ -7230,11 +7435,11 @@ pub fn Exec(comptime config: types.Config) type {
                             if (!nestedPasses(predicate, nestedValue(predicate.input, key_value, value))) continue :slots_loop;
                         }
                         var group_at: u32 = absent;
-                        const cached = code_groups != 0 and dimension.scan_nonnull[slot] & (@as(u64, 1) << @intCast(key_columns[0])) != 0;
+                        const cached = code_groups != 0 and dimension.scan_nonnull[slot] & (S.columnBit(key_columns[0])) != 0;
                         if (cached) group_at = self.work.refs[code_groups + codes[0].?.codes[slot]];
                         if (group_at == absent) {
                             for (key_columns[0..p.key_count], 0..) |column, index| {
-                                key_cells[index] = if (dimension.scan_nonnull[slot] & (@as(u64, 1) << @intCast(column)) == 0) .null_value
+                                key_cells[index] = if (dimension.scan_nonnull[slot] & (S.columnBit(column)) == 0) .null_value
                                     else if (codes[index]) |view| .{ .text = V.Text.fromValueBytes(view.text(view.codes[slot])) }
                                     else slotCell(dimension, column, slot);
                             }
@@ -7571,7 +7776,7 @@ pub fn Exec(comptime config: types.Config) type {
                     values: S.ScanColumn,
                     low: u64,
                     span: usize,
-                    key_bit: u64,
+                    key_bit: S.ColumnMask,
                     dense: bool,
                     key_nonnull: bool,
                     main: [*]NarrowBucket,
@@ -7627,7 +7832,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const helpers = self.laneHelpersFor(table.scan_high, lane_bytes);
                 var nested_scan: NestedScan = .{ .table = table, .keys = S.scanColumn(table, key.column),
                     .values = S.scanColumn(table, sum_column), .low = @bitCast(bounds.low), .span = span,
-                    .key_bit = @as(u64, 1) << @intCast(key.column), .dense = dense, .key_nonnull = key_nonnull,
+                    .key_bit = S.columnBit(key.column), .dense = dense, .key_nonnull = key_nonnull,
                     .main = partial.ptr, .shadow = try self.laneStates(helpers, lane_bytes), .stride = lane_bytes };
                 var summarized = false;
                 if (dense and key_nonnull and table.summary.columns[sum_column].nonnull == table.summary.rows and sumPrefixesFitI64(table, sum_column)) {
@@ -7809,9 +8014,9 @@ pub fn Exec(comptime config: types.Config) type {
                         while(mask!=0) {
                             const i=@ctz(mask);mask&=mask-1;
                             const nonnull=table.scan_nonnull[start+i];
-                            const slot:usize=if(!key_nonnull and nonnull&(@as(u64,1)<<@intCast(key_column))==0) span else @intCast(@as(i128,keys[i])-bounds.low);
+                            const slot:usize=if(!key_nonnull and nonnull&(S.columnBit(key_column))==0) span else @intCast(@as(i128,keys[i])-bounds.low);
                             const bucket=&buckets[slot];bucket.rows+=1;
-                            if(sum_nonnull or nonnull&(@as(u64,1)<<@intCast(sum_column))!=0) {
+                            if(sum_nonnull or nonnull&(S.columnBit(sum_column))!=0) {
                                 if(comptime !narrow) bucket.nonnull+=1;
                                 bucket.total+=values[i];
                             }
@@ -8050,11 +8255,11 @@ pub fn Exec(comptime config: types.Config) type {
                     while(selected!=0) {
                         const bit=@ctz(selected);selected&=selected-1;const slot=start+bit;
                         const flags=table.scan_nonnull[slot];
-                        const bucket:usize=if(!key_nonnull and flags&(@as(u64,1)<<@intCast(key.column))==0) span
+                        const bucket:usize=if(!key_nonnull and flags&(S.columnBit(key.column))==0) span
                             else @intCast(@as(i128,S.scanValue(table,key.column,slot))-bounds.low);
                         const state=partial+bucket*stride;factorRows(state).*+=1;
                         for(transitions[0..p.agg_count],factorStates(state,p.agg_count),0..) |item,*channel,index| {
-                            if(item.kind!=.count_star and !nonnull[index] and flags&(@as(u64,1)<<@intCast(item.column))==0) continue;
+                            if(item.kind!=.count_star and !nonnull[index] and flags&(S.columnBit(item.column))==0) continue;
                             channel.count+=1;
                             if(item.kind==.sum_integer or item.kind==.sum_wide) channel.total+=S.scanValue(table,item.column,slot);
                         }
@@ -8209,7 +8414,7 @@ pub fn Exec(comptime config: types.Config) type {
                             while(mask!=0) {
                                 const bit=@ctz(mask);mask&=mask-1;const slot=block+bit;
                                 const flags=t.scan_nonnull[slot];
-                                const bucket:usize=if(!fold.keyed or (!fold.key_nonnull and flags&(@as(u64,1)<<@intCast(fold.key_column))==0)) fold.span
+                                const bucket:usize=if(!fold.keyed or (!fold.key_nonnull and flags&(S.columnBit(fold.key_column))==0)) fold.span
                                     else @intCast(@as(u64,@bitCast(key_values[bit]))-%@as(u64,@bitCast(fold.low)));
                                 const state=buckets+bucket*fold.stride;factorRows(state).*+=1;
                                 for(fold.transitions,factorStates(state,fold.transitions.len),fold.nonnull) |item,*channel,present| {
@@ -8219,7 +8424,7 @@ pub fn Exec(comptime config: types.Config) type {
                                         foldValue(item.kind,channel,values[item.program][bit]);
                                         continue;
                                     }
-                                    if(!present and flags&(@as(u64,1)<<@intCast(item.column))==0) continue;
+                                    if(!present and flags&(S.columnBit(item.column))==0) continue;
                                     foldValue(item.kind,channel,S.scanValue(t,item.column,slot));
                                 }
                             }
@@ -8312,9 +8517,9 @@ pub fn Exec(comptime config: types.Config) type {
                 fn row(programs:*const FoldPrograms,t:*const S.Table,slot:usize,index:u8) ?i64 {
                     const program=&programs.items[index];
                     var inputs:[scan_expr.max_columns]i64=undefined;
-                    var need:u64=0;
+                    var need:S.ColumnMask=0;
                     for(program.columns[0..program.column_count],0..) |column,position| {
-                        need|=@as(u64,1)<<@intCast(column);
+                        need|=S.columnBit(column);
                         inputs[position]=S.scanValue(t,column,slot);
                     }
                     if(t.scan_nonnull[slot]&need!=need) return null;
@@ -8324,10 +8529,10 @@ pub fn Exec(comptime config: types.Config) type {
                     values:*[capacity][scan_expr.block]i64,valid:*[capacity]u64) void {
                     for(programs.items[0..programs.count],0..) |*program,index| {
                         var inputs:[scan_expr.max_columns][scan_expr.block]i64=undefined;
-                        var need:u64=0;
+                        var need:S.ColumnMask=0;
                         for(program.columns[0..program.column_count],0..) |column,slot| {
                             S.scanColumn(t,column).decode(start,inputs[slot][0..count]);
-                            need|=@as(u64,1)<<@intCast(column);
+                            need|=S.columnBit(column);
                         }
                         program.eval(&inputs,count,&values[index]);
                         var rows:u64=0;
@@ -8572,7 +8777,7 @@ pub fn Exec(comptime config: types.Config) type {
                 return .{ .kind = .code, .column = column, .conjunct = id, .memo = memo, .codes = codes };
             }
             fn starPasses(self: *const Query, test_: *const StarTest, t: *const S.Table, slot: usize) ?bool {
-                if (t.scan_nonnull[slot] & (@as(u64, 1) << @intCast(test_.column)) == 0) return if (test_.kind == .code) null else false;
+                if (t.scan_nonnull[slot] & (S.columnBit(test_.column)) == 0) return if (test_.kind == .code) null else false;
                 switch (test_.kind) {
                     .compare => {
                         const value = S.scanValue(t, test_.column, slot);
@@ -8645,7 +8850,7 @@ pub fn Exec(comptime config: types.Config) type {
                     rows: while (live != 0) {
                         const slot = block + @ctz(live);
                         live &= live - 1;
-                        if (t.scan_nonnull[slot] & (@as(u64, 1) << @intCast(dimension.pk)) == 0) continue;
+                        if (t.scan_nonnull[slot] & (S.columnBit(dimension.pk)) == 0) continue;
                         const offset: usize = @intCast(@as(i128, keys.get(slot)) - dimension.low);
                         var row_cells: ?[*]const V.Cell = null;
                         for (tests[0..test_count]) |*test_| {
@@ -8660,7 +8865,7 @@ pub fn Exec(comptime config: types.Config) type {
                                 ctx.tuple[index] = row_cells;
                             }
                             const passes = (try E.truth(&ctx, test_.conjunct)) == true;
-                            if (t.scan_nonnull[slot] & (@as(u64, 1) << @intCast(test_.column)) != 0) {
+                            if (t.scan_nonnull[slot] & (S.columnBit(test_.column)) != 0) {
                                 self.work.refs[test_.memo + test_.codes.codes[slot]] = if (passes) 2 else 1;
                             }
                             if (!passes) continue :rows;
@@ -8677,7 +8882,7 @@ pub fn Exec(comptime config: types.Config) type {
                         for (dimension.children[0..dimension.child_count], 0..) |child_index, position| {
                             const child = &dims[child_index];
                             const column = child.parent_column;
-                            if (t.scan_nonnull[slot] & (@as(u64, 1) << @intCast(column)) == 0) continue :rows;
+                            if (t.scan_nonnull[slot] & (S.columnBit(column)) == 0) continue :rows;
                             const at = @as(i128, S.scanValue(t, column, slot)) - child.low;
                             if (at < 0 or at >= child.span) continue :rows;
                             const class = self.work.refs[child.map + @as(usize, @intCast(at))];
@@ -9031,7 +9236,7 @@ pub fn Exec(comptime config: types.Config) type {
                             var offsets: [64]u32 = undefined;
                             for (scan.root_columns, scan.maps, scan.root_lows, scan.root_spans, scan.root_classes) |column, map, low, span, classes| {
                                 S.scanColumn(t, column).indexes(block, low, offsets[0..count]);
-                                const bit_column = @as(u64, 1) << @intCast(column);
+                                const bit_column = S.columnBit(column);
                                 var rest = mask;
                                 while (rest != 0) {
                                     const bit = @ctz(rest);
@@ -9095,7 +9300,7 @@ pub fn Exec(comptime config: types.Config) type {
                                         continue;
                                     }
                                     if (extra.distinct) {
-                                        if (!present and flags & (@as(u64, 1) << @intCast(item.column)) == 0) continue;
+                                        if (!present and flags & (S.columnBit(item.column)) == 0) continue;
                                         const offset: usize = @intCast(@as(i128, S.scanValue(t, item.column, slot)) - extra.low);
                                         const at_bit = @as(usize, group_of[bit]) * extra.words * 64 + offset;
                                         _ = @atomicRmw(u64, &extra.bitmap[at_bit / 64], .Or, @as(u64, 1) << @intCast(at_bit % 64), .monotonic);
@@ -9110,7 +9315,7 @@ pub fn Exec(comptime config: types.Config) type {
                                         foldValue(item.kind, channel, values[item.program][bit]);
                                         continue;
                                     }
-                                    if (!present and flags & (@as(u64, 1) << @intCast(item.column)) == 0) continue;
+                                    if (!present and flags & (S.columnBit(item.column)) == 0) continue;
                                     foldValue(item.kind, channel, S.scanValue(t, item.column, slot));
                                 }
                             }
@@ -9729,8 +9934,8 @@ pub fn Exec(comptime config: types.Config) type {
                 var group_ids: usize = 0;
                 const key_values = S.scanColumn(first, pk);
                 const dense = first.summary.rows == @as(i64, @intCast(first.scan_high));
-                const label_bit = @as(u64, 1) << @intCast(label.column);
-                const probe_bit = @as(u64, 1) << @intCast(second_probe);
+                const label_bit = S.columnBit(label.column);
+                const probe_bit = S.columnBit(second_probe);
                 var tuple_row: S.VersionRowScratch = undefined;
                 var block: usize = 0;
                 while (block < first.scan_high) : (block += 64) {
@@ -9799,7 +10004,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const pk = dimension.primary_column orelse return null;
                 if (!self.currentProjection(dimension) or !keyColumn(dimension, pk) or !self.onIsProbe(p.sources[1], pk, 1)) return null;
 
-                const Column = struct { view: S.TextCodes, bit: u64, stride: usize };
+                const Column = struct { view: S.TextCodes, bit: S.ColumnMask, stride: usize };
                 var storage_columns: [config.columns]Column = undefined;
                 const columns = storage_columns[0..labels.len];
                 var domain: usize = 1;
@@ -9807,7 +10012,7 @@ pub fn Exec(comptime config: types.Config) type {
                     const label = &self.pool.nodes[id];
                     if (label.kind != .column or label.level != 0 or label.relation != 1) return null;
                     const view = S.textCodes(dimension, label.column) orelse return null;
-                    column.* = .{ .view = view, .bit = @as(u64, 1) << @intCast(label.column), .stride = domain };
+                    column.* = .{ .view = view, .bit = S.columnBit(label.column), .stride = domain };
                     const product = @mulWithOverflow(domain, view.count + 1);
                     if (product[1] != 0 or product[0] > @max(key_span, 64)) return null;
                     domain = product[0];
@@ -10192,12 +10397,12 @@ pub fn Exec(comptime config: types.Config) type {
                 var nonnull:[config.columns]bool=undefined;
                 for(transitions[0..p.agg_count],0..) |item,index| nonnull[index]=item.kind==.count_star or table.summary.columns[item.column].nonnull==table.summary.rows;
                 var distinct_scan: DistinctScan = .{ .table = table, .transitions = transitions[0..p.agg_count], .key = S.scanColumn(table, join_key.column),
-                    .key_bit = @as(u64, 1) << @intCast(join_key.column), .key_nonnull = key_nonnull, .dense = dense, .low = @bitCast(keys.low),
+                    .key_bit = S.columnBit(join_key.column), .key_nonnull = key_nonnull, .dense = dense, .low = @bitCast(keys.low),
                     .mapping = self.work.refs[map.mapping..].ptr, .cells = self.cellBase(), .state_offset = state_offset,
                     .seen_offset = record_base, .region_from = map.first_record, .region_cells = records_to - map.first_record, .shadow_from = 0 };
                 for (transitions[0..p.agg_count], p.aggs[0..p.agg_count], 0..) |item, agg, index| {
                     distinct_scan.columns[index] = S.scanColumn(table, item.column);
-                    distinct_scan.bits[index] = if (item.kind == .count_star or nonnull[index]) 0 else @as(u64, 1) << @intCast(item.column);
+                    distinct_scan.bits[index] = if (item.kind == .count_star or nonnull[index]) 0 else S.columnBit(item.column);
                     distinct_scan.distinct[index] = agg.distinct and !late;
                     distinct_scan.domains[index] = distinct.domains[index];
                     if (agg.distinct and !late) {
@@ -10382,12 +10587,12 @@ pub fn Exec(comptime config: types.Config) type {
                     channels: []const Transition,
                     columns: [config.columns]S.ScanColumn = undefined,
                     /// Nonnull bit to test per channel; 0 when always present.
-                    bits: [config.columns]u64 = undefined,
+                    bits: [config.columns]S.ColumnMask = undefined,
                     join: S.ScanColumn,
-                    join_bit: u64,
+                    join_bit: S.ColumnMask,
                     join_nonnull: bool,
                     fact: S.ScanColumn,
-                    fact_bit: u64,
+                    fact_bit: S.ColumnMask,
                     fact_nonnull: bool,
                     dense: bool,
                     join_low: u64,
@@ -10822,16 +11027,16 @@ pub fn Exec(comptime config: types.Config) type {
                 const join_column = input.join_column;
                 const fact_column = input.fact_key.column;
                 var lanes_scan: Lanes = .{ .table = table, .channels = input.channels,
-                    .join = S.scanColumn(table, join_column), .join_bit = @as(u64, 1) << @intCast(join_column),
+                    .join = S.scanColumn(table, join_column), .join_bit = S.columnBit(join_column),
                     .join_nonnull = scan.join_nonnull, .fact = S.scanColumn(table, fact_column),
-                    .fact_bit = @as(u64, 1) << @intCast(fact_column), .fact_nonnull = scan.fact_nonnull,
+                    .fact_bit = S.columnBit(fact_column), .fact_nonnull = scan.fact_nonnull,
                     .dense = table.summary.rows == @as(i64, @intCast(table.scan_high)), .join_low = @bitCast(scan.join_low),
                     .fact_low = @bitCast(scan.fact_low), .fact_span = scan.fact_span, .stride = scan.stride,
                     .mapping = self.work.refs[scan.mapping..].ptr, .days = if (format_dates) self.work.refs[formatted_keys.days..].ptr else self.refBase(),
                     .cells = self.cellBase(), .label_cells = scan.label_cells, .region_from = scan.records_from, .region_cells = scan.records_to - scan.records_from };
                 for (input.channels, 0..) |item, index| {
                     lanes_scan.columns[index] = S.scanColumn(table, item.column);
-                    lanes_scan.bits[index] = if (scan.channel_nonnull[index]) 0 else @as(u64, 1) << @intCast(item.column);
+                    lanes_scan.bits[index] = if (scan.channel_nonnull[index]) 0 else S.columnBit(item.column);
                 }
                 var helpers: usize = 0;
                 const compact = if (all_nonnull) try self.compactDimension(Lanes, &lanes_scan, scan) else null;
@@ -10956,12 +11161,12 @@ pub fn Exec(comptime config: types.Config) type {
                         selected &= selected - 1;
                         const slot = start + bit;
                         const flags = if (all_nonnull) 0 else table.scan_nonnull[slot];
-                        if (!all_nonnull and !scan.join_nonnull and flags & (@as(u64, 1) << @intCast(join_column)) == 0) continue;
+                        if (!all_nonnull and !scan.join_nonnull and flags & (S.columnBit(join_column)) == 0) continue;
                         const key: usize = @intCast(@as(i128, S.scanValue(table, join_column, slot)) - scan.join_low);
                         const record = self.work.refs[scan.mapping + key];
                         if (record == absent) continue;
                         const partial: [*]u8 = @ptrCast(&self.work.cells[record + scan.label_cells]);
-                        const has_key = all_nonnull or scan.fact_nonnull or flags & (@as(u64, 1) << @intCast(fact_key.column)) != 0;
+                        const has_key = all_nonnull or scan.fact_nonnull or flags & (S.columnBit(fact_key.column)) != 0;
                         const scalar = if (has_key) S.scanValue(table, fact_key.column, slot) else 0;
                         const fact_index: usize = if (has_key) @intCast(@as(i128, scalar) - scan.fact_low) else scan.fact_span - 1;
                         const value = if (format_dates) blk: {
@@ -10974,7 +11179,7 @@ pub fn Exec(comptime config: types.Config) type {
                         factorRows(state).* += 1;
                         self.work.stream_stats.dimension_group_rows += 1;
                         for (input.channels, factorStatesFor(Aggregate, state, input.channels.len), 0..) |item, *channel, index| {
-                            if (!all_nonnull and !scan.channel_nonnull[index] and flags & (@as(u64, 1) << @intCast(item.column)) == 0) continue;
+                            if (!all_nonnull and !scan.channel_nonnull[index] and flags & (S.columnBit(item.column)) == 0) continue;
                             // Every channel counts exactly the group's rows when its inputs are present.
                             if (!all_nonnull) channel.count += 1;
                             if (item.kind == .sum_integer or item.kind == .sum_wide) channel.total += S.scanValue(table, item.column, slot);
@@ -11263,11 +11468,11 @@ pub fn Exec(comptime config: types.Config) type {
             /// after checking that each map is constant on every ordinal.
             /// Every access is a try-lock: a busy or missing entry leaves
             /// the ordinary scan in charge.
-            const FactSummaries = struct {
-                const enabled = config.fact_summaries != 0 and config.summary_groups != 0 and config.columns <= 64 and S.compact_enabled;
-                const dictionary_count = if (enabled) config.fact_summaries else 0;
+            pub const FactSummaries = struct {
+                pub const enabled = config.fact_summaries != 0 and config.summary_groups != 0 and S.compact_enabled;
+                pub const dictionary_count = if (enabled) config.fact_summaries else 0;
                 const dictionary_bytes = if (enabled) config.fact_dictionary_bytes else 0;
-                const summary_count = if (enabled) config.fact_summaries else 0;
+                pub const summary_count = if (enabled) config.fact_summaries else 0;
                 const summary_bytes = if (enabled) config.fact_summary_bytes else 0;
                 const max_span = 1 << 20;
                 const max_classes = 4096;
@@ -11387,17 +11592,96 @@ pub fn Exec(comptime config: types.Config) type {
                     }
                 };
 
-                pub var dictionary_state: [dictionary_count]u32 = @splat(0);
-                pub var dictionary_ready: [dictionary_count]bool = @splat(false);
-                /// Zeroed storage, not `undefined`: a Debug build fills undefined
-                /// globals with 0xaa, which moves these ~1.4 GiB out of .bss into
-                /// the executable file itself.
-                pub var dictionary_memory: [@sizeOf([dictionary_count]Dictionary)]u8 align(@alignOf(Dictionary)) = @splat(0);
-                pub const dictionaries: *[dictionary_count]Dictionary = @ptrCast(&dictionary_memory);
-                pub var summary_state: [summary_count]u32 = @splat(0);
-                pub var summary_ready: [summary_count]bool = @splat(false);
-                pub var summary_memory: [@sizeOf([summary_count]Summary)]u8 align(@alignOf(Summary)) = @splat(0);
-                pub const summaries: *[summary_count]Summary = @ptrCast(&summary_memory);
+                /// Caller-owned storage (Config.external_fact_summaries): the server
+                /// binds a runtime region with Database.bindFactSummaryMemory and
+                /// charges it to its memory budget; until then no entry exists
+                /// and every query keeps its ordinary scan. Otherwise the arrays
+                /// are zeroed static storage, not `undefined`: a Debug build
+                /// fills undefined globals with 0xaa, which would move them out
+                /// of .bss into the executable file itself.
+                const external = config.external_fact_summaries;
+                pub const slot_bytes = @sizeOf(Dictionary) + @sizeOf(Summary);
+                var dictionary_state_storage: [dictionary_count]u32 = @splat(0);
+                var dictionary_ready_storage: [dictionary_count]bool = @splat(false);
+                var summary_state_storage: [summary_count]u32 = @splat(0);
+                var summary_ready_storage: [summary_count]bool = @splat(false);
+                var dictionary_memory: [if (external) 0 else @sizeOf([dictionary_count]Dictionary)]u8 align(@alignOf(Dictionary)) = @splat(0);
+                var summary_memory: [if (external) 0 else @sizeOf([summary_count]Summary)]u8 align(@alignOf(Summary)) = @splat(0);
+                pub var dictionary_state: []u32 = if (external) &.{} else &dictionary_state_storage;
+                pub var dictionary_ready: []bool = if (external) &.{} else &dictionary_ready_storage;
+                pub var dictionaries: []Dictionary = if (external) &.{} else @as([*]Dictionary, @ptrCast(&dictionary_memory))[0..dictionary_count];
+                pub var summary_state: []u32 = if (external) &.{} else &summary_state_storage;
+                pub var summary_ready: []bool = if (external) &.{} else &summary_ready_storage;
+                pub var summaries: []Summary = if (external) &.{} else @as([*]Summary, @ptrCast(&summary_memory))[0..summary_count];
+
+                /// Forgets external storage before the caller unmaps it.
+                pub fn unbind() void {
+                    if (comptime !external or !enabled) return;
+                    dictionaries = &.{};
+                    summaries = &.{};
+                    dictionary_state = &.{};
+                    dictionary_ready = &.{};
+                    summary_state = &.{};
+                    summary_ready = &.{};
+                    admit = null;
+                    charged_bytes = 0;
+                }
+                /// External storage is charged slot by slot, the first time a
+                /// slot is built (one builder at a time, beginBuild): `admit`
+                /// receives the total bytes charged so far plus the new slot and
+                /// says whether the server's memory budget allows it. A refused
+                /// slot stays empty and the query keeps its ordinary scan.
+                pub var admit: ?*const fn (total_bytes: u64) bool = null;
+                var dictionary_charged: [dictionary_count]bool = @splat(false);
+                var summary_charged: [summary_count]bool = @splat(false);
+                pub var charged_bytes: u64 = 0;
+                fn admitSlot(charged: *bool, bytes: u64) bool {
+                    if (comptime !external) return true;
+                    if (charged.*) return true;
+                    const total = charged_bytes + bytes;
+                    if (admit) |allowed| if (!allowed(total)) return false;
+                    charged.* = true;
+                    charged_bytes = total;
+                    return true;
+                }
+                fn admitDictionary(index: usize) bool {
+                    return admitSlot(&dictionary_charged[index], @sizeOf(Dictionary));
+                }
+                fn admitSummary(index: usize) bool {
+                    return admitSlot(&summary_charged[index], @sizeOf(Summary));
+                }
+
+                /// Bytes for `count` dictionary/summary pairs, rounded up to the
+                /// alignment bind needs.
+                pub fn memoryBytes(count: usize) usize {
+                    return @as(usize, @min(count, dictionary_count)) * slot_bytes + @alignOf(Dictionary) + @alignOf(Summary);
+                }
+                /// Binds caller-owned zeroed memory before any query runs; returns
+                /// how many pairs it holds (at most the compiled maximum).
+                pub fn bind(memory: []u8) usize {
+                    if (comptime !external or !enabled) return 0;
+                    const start = @import("std").mem.alignForward(usize, @intFromPtr(memory.ptr), @alignOf(Dictionary)) - @intFromPtr(memory.ptr);
+                    if (start >= memory.len) return 0;
+                    const count: usize = @min(dictionary_count, (memory.len - start) / slot_bytes);
+                    if (count == 0) return 0;
+                    const base = memory.ptr + start;
+                    const summary_start = @import("std").mem.alignForward(usize, count * @sizeOf(Dictionary), @alignOf(Summary));
+                    if (summary_start + count * @sizeOf(Summary) > memory.len - start) return 0;
+                    dictionaries = @as([*]Dictionary, @ptrCast(@alignCast(base)))[0..count];
+                    summaries = @as([*]Summary, @ptrCast(@alignCast(base + summary_start)))[0..count];
+                    @memset(dictionary_state_storage[0..count], 0);
+                    @memset(dictionary_ready_storage[0..count], false);
+                    @memset(summary_state_storage[0..count], 0);
+                    @memset(summary_ready_storage[0..count], false);
+                    @memset(&dictionary_charged, false);
+                    @memset(&summary_charged, false);
+                    charged_bytes = 0;
+                    dictionary_state = dictionary_state_storage[0..count];
+                    dictionary_ready = dictionary_ready_storage[0..count];
+                    summary_state = summary_state_storage[0..count];
+                    summary_ready = summary_ready_storage[0..count];
+                    return count;
+                }
                 var generation: u64 = 0;
                 var clock: usize = 0;
                 /// One reader builds at a time. Another reader that would
@@ -11486,7 +11770,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const fact = factIdentity(table);
                 const origin = if (dimension) |source| factIdentity(source) else 0;
                 const csn = if (dimension) |source| source.summary.csn else if (classes) table.summary.csn else 0;
-                for (&F.dictionary_state, 0..) |*state, index| {
+                for (F.dictionary_state, 0..) |*state, index| {
                     if (!F.pin(state)) continue;
                     const entry = &F.dictionaries[index];
                     if (F.dictionary_ready[index] and entry.fact == fact and entry.column == column and entry.low == low and
@@ -11502,7 +11786,11 @@ pub fn Exec(comptime config: types.Config) type {
                 if (!F.beginBuild()) return null;
                 defer F.endBuild();
                 self.work.stream_stats.fact_summary_builds += 1;
-                const index = F.victim(&F.dictionary_state, &F.dictionary_ready) orelse return null;
+                const index = F.victim(F.dictionary_state, F.dictionary_ready) orelse return null;
+                if (!F.admitDictionary(index)) {
+                    F.abandon(&F.dictionary_state[index]);
+                    return null;
+                }
                 const state = &F.dictionary_state[index];
                 F.dictionary_ready[index] = false;
                 const entry = &F.dictionaries[index];
@@ -11785,7 +12073,7 @@ pub fn Exec(comptime config: types.Config) type {
                 if (first.count == 0 or second.count == 0 or depth == 0 or first.count > limit / second.count or
                     first.count * second.count > limit / depth) return null;
                 var upgrade: ?usize = null;
-                for (&F.summary_state, 0..) |*state, index| {
+                for (F.summary_state, 0..) |*state, index| {
                     if (!F.pin(state)) continue;
                     const entry = &F.summaries[index];
                     if (F.summary_ready[index] and !entry.presence and entry.fact == fact and entry.csn == csn and entry.rows == table.summary.rows and
@@ -11801,7 +12089,11 @@ pub fn Exec(comptime config: types.Config) type {
                 defer F.endBuild();
                 self.work.stream_stats.fact_summary_builds += 1;
                 const index = if (upgrade) |held| (if (F.lock(&F.summary_state[held])) held else return null) else
-                    F.victim(&F.summary_state, &F.summary_ready) orelse return null;
+                    F.victim(F.summary_state, F.summary_ready) orelse return null;
+                if (!F.admitSummary(index)) {
+                    F.abandon(&F.summary_state[index]);
+                    return null;
+                }
                 const state = &F.summary_state[index];
                 const entry = &F.summaries[index];
                 const extend = upgrade != null and F.summary_ready[index] and !entry.presence and entry.fact == fact and entry.csn == csn and entry.prefix == prefix and
@@ -11984,7 +12276,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const row_words = (span + 63) / 64;
                 if (span == 0 or dictionary.count == 0 or width == 0 or dictionary.count > F.summary_bytes / @sizeOf(u64) / width or
                     row_words > F.summary_bytes / @sizeOf(u64) / (dictionary.count * width)) return null;
-                for (&F.summary_state, 0..) |*state, index| {
+                for (F.summary_state, 0..) |*state, index| {
                     if (!F.pin(state)) continue;
                     const entry = &F.summaries[index];
                     if (F.summary_ready[index] and entry.presence and entry.fact == fact and entry.csn == csn and entry.rows == table.summary.rows and
@@ -11996,7 +12288,11 @@ pub fn Exec(comptime config: types.Config) type {
                 if (!F.beginBuild()) return null;
                 defer F.endBuild();
                 self.work.stream_stats.fact_summary_builds += 1;
-                const index = F.victim(&F.summary_state, &F.summary_ready) orelse return null;
+                const index = F.victim(F.summary_state, F.summary_ready) orelse return null;
+                if (!F.admitSummary(index)) {
+                    F.abandon(&F.summary_state[index]);
+                    return null;
+                }
                 const state = &F.summary_state[index];
                 const entry = &F.summaries[index];
                 F.summary_ready[index] = false;
@@ -12437,7 +12733,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const fact = factIdentity(table);
                 const scratch_mark = self.mark();
                 defer self.release(scratch_mark);
-                for (F.summaries, &F.summary_state, 0..) |*source, *state, index| {
+                for (F.summaries, F.summary_state, 0..) |*source, *state, index| {
                     if (source == entry or !F.pin(state)) continue;
                     defer F.unpin(state);
                     if (!F.summary_ready[index] or source.presence or source.prefix or source.third != F.no_dictionary or source.fact != fact or
@@ -12681,7 +12977,7 @@ pub fn Exec(comptime config: types.Config) type {
 
             fn releaseClassDictionary(_: *Query, dictionary: *FactSummaries.Dictionary) void {
                 if (comptime !FactSummaries.enabled) return;
-                const index = (@intFromPtr(dictionary) - @intFromPtr(FactSummaries.dictionaries)) / @sizeOf(FactSummaries.Dictionary);
+                const index = (@intFromPtr(dictionary) - @intFromPtr(FactSummaries.dictionaries.ptr)) / @sizeOf(FactSummaries.Dictionary);
                 FactSummaries.unpin(&FactSummaries.dictionary_state[index]);
             }
 
@@ -13672,8 +13968,9 @@ pub fn Exec(comptime config: types.Config) type {
                             acc.wide += x;
                             if (acc.value != .numeric) acc.value = .{ .numeric = .{} };
                             const square = Io.Numerics.fromInt(x);
-                            const squared = try Io.Numerics.mul(&square, &square);
-                            acc.value.numeric = try Io.Numerics.add(&acc.value.numeric, &squared);
+                            const region = Io.spillRegion(self.session);
+                            const squared = try Io.Numerics.mulIn(&square, &square, region);
+                            acc.value.numeric = try Io.Numerics.addIn(&acc.value.numeric, &squared, region);
                         },
                         .float4, .float8 => try aggregate_stats.accumulateOne(acc.count - 1, if (input.* == .float4) input.float4 else input.float8, &acc.sx, &acc.sxx),
                         .numeric => |*x| {
@@ -13683,9 +13980,10 @@ pub fn Exec(comptime config: types.Config) type {
                                 acc.flag = true;
                             } else {
                                 var sums = numericSums(acc);
-                                sums[0] = try Io.Numerics.add(&sums[0], x);
-                                const squared = try Io.Numerics.mul(x, x);
-                                sums[1] = try Io.Numerics.add(&sums[1], &squared);
+                                const region = Io.spillRegion(self.session);
+                                sums[0] = try Io.Numerics.addIn(&sums[0], x, region);
+                                const squared = try Io.Numerics.mulIn(x, x, region);
+                                sums[1] = try Io.Numerics.addIn(&sums[1], &squared, region);
                                 storeNumericSums(acc, &sums);
                             }
                         },
@@ -13779,7 +14077,7 @@ pub fn Exec(comptime config: types.Config) type {
                             square = sums[1];
                             special = acc.flag != null;
                         }
-                        const result = try aggregate_stats.varianceNumeric(config.numeric_digits, kind, acc.count, &sum, &square, special);
+                        const result = try aggregate_stats.varianceNumeric(config.numeric_digits, kind, acc.count, &sum, &square, special, Io.spillRegion(self.session));
                         return if (result) |number| .{ .numeric = number } else .null_value;
                     },
                     .corr, .covar_pop, .covar_samp, .regr_sxx, .regr_syy, .regr_sxy, .regr_avgx, .regr_avgy, .regr_slope, .regr_intercept, .regr_r2 => {
@@ -16231,8 +16529,9 @@ pub fn Exec(comptime config: types.Config) type {
                         @memcpy(layout.lbounds[1..layout.ndim], inner.lbounds[0..inner.ndim]);
                     }
                 }
+                // An array longer than a cell is out of line (value-heap lane).
                 var result: V.Text = .{};
-                var writer = try V.Arrays.Writer.begin(&result, &layout);
+                var writer = try Io.arrayWriter(&result, &layout, self.session);
                 for (offsets) |offset| {
                     try self.session.checkpoint();
                     const cell = &self.work.cells[offset];
@@ -16250,6 +16549,7 @@ pub fn Exec(comptime config: types.Config) type {
                         while (reader.next(&value)) try writer.append(&value);
                     }
                 }
+                try Io.finishArray(&writer, self.session);
                 return .{ .array = result };
             }
 
@@ -16445,6 +16745,247 @@ pub fn Exec(comptime config: types.Config) type {
             return executeQuery(tables, source, pool, plans, root, snap, session, work, false);
         }
 
+        /// One window of a data-modifying statement's source (INSERT ...
+        /// SELECT, CREATE TABLE AS; windowEnd): the root block reads only
+        /// positions [lo, lo + width) of its first FROM item, a base
+        /// table's row slots below `end` (the table's row high when the
+        /// statement started, so rows it writes are never read) or a
+        /// series' positions. Every later item, WHERE and the select list
+        /// run as they always do, so the windows' rows, one after another,
+        /// are the query's rows in scan order. `next` and `exhausted` are
+        /// set by the run.
+        pub const Window = struct {
+            plan: u16,
+            lo: u64 = 0,
+            width: u64,
+            end: u64,
+            next: u64 = 0,
+            exhausted: bool = false,
+            /// ORDER BY over one base table: the matching row slots in
+            /// output order (collectWindow, sortWindow); positions index it.
+            order: ?[]const u32 = null,
+        };
+
+        /// windowEnd: where the first item's positions end, and whether
+        /// the block sorts (its windows then need the sorted slots first).
+        pub const WindowShape = struct { end: u64, ordered: bool = false };
+
+        pub const SeriesRange = struct { lo: u64, hi: u64, ended: bool = true };
+
+        /// The plan `root` reads in windows (queryWindow): the end of its
+        /// first FROM item's positions, or null when windows would change
+        /// its rows (sorting, grouping, DISTINCT, windows, LIMIT/OFFSET,
+        /// set operations, right or full joins, data-modifying WITH, a
+        /// first item that is not a base table or a series).
+        pub fn windowEnd(tables: *const [config.tables]S.Table, plans: *const B.Plans, root: u16) ?WindowShape {
+            if (plans.dml_len != 0) return null;
+            if (blockWindowEnd(tables, plans, root, 0)) |end| return .{ .end = end };
+            // ORDER BY over one base table, its sort keys evaluated
+            // again for each comparison (sortWindow).
+            if (root == none or root >= plans.len) return null;
+            const p = &plans.items[root];
+            if (p.order_count == 0 or !windowFree(p) or p.function != none or p.source_count != 1 or p.grouped or p.rollup or
+                p.grouping_sets != none or p.window_count != 0 or p.distinct != .none or p.locking or p.carry or p.correlated or
+                p.decor.count != 0 or p.unnest_column != none) return null;
+            const first = &p.sources[0];
+            if (first.sample_method != 0 or first.key != none or first.lateral) return null;
+            const index = first.table orelse return null;
+            return .{ .end = tables[index].row_high, .ordered = true };
+        }
+
+        /// A derived first item (a subquery in FROM, a view's or a row
+        /// security policy's expansion) passes the window on to its own
+        /// first item when it, too, reads in windows.
+        fn blockWindowEnd(tables: *const [config.tables]S.Table, plans: *const B.Plans, root: u16, depth: usize) ?u64 {
+            if (root == none or root >= plans.len or depth > 4) return null;
+            const p = &plans.items[root];
+            if (!windowFree(p)) return null;
+            if (p.function != none) return if (seriesWindowed(p)) math.maxInt(u64) else null;
+            if (p.source_count == 0 or p.grouped or p.rollup or p.grouping_sets != none or p.window_count != 0 or
+                p.distinct != .none or p.order_count != 0 or p.locking or p.carry or p.correlated or p.decor.count != 0) return null;
+            for (p.sources[1..p.source_count]) |*source| switch (source.join) {
+                .first, .cross, .inner, .left => {},
+                .right, .full => return null,
+            };
+            const first = &p.sources[0];
+            if (first.sample_method != 0 or first.key != none or first.lateral or first.view != null or first.cte != B.no_cte) return null;
+            if (first.table) |index| return tables[index].row_high;
+            if (first.plan == none or first.plan >= plans.len) return null;
+            if (seriesWindowed(&plans.items[first.plan])) return math.maxInt(u64);
+            return blockWindowEnd(tables, plans, first.plan, depth + 1);
+        }
+
+        fn windowFree(p: *const B.Plan) bool {
+            return p.set_op == .none and p.values == none and p.limit_expr == none and p.offset_expr == none and
+                p.limit == 0xffffffffffffffff and p.offset == 0 and !p.with_ties;
+        }
+
+        fn seriesWindowed(p: *const B.Plan) bool {
+            if (p.function == none or !windowFree(p) or p.order_count != 0 or p.distinct != .none or p.split_record) return false;
+            return p.series == .integer or p.series == .numeric or p.series == .timestamp;
+        }
+
+        /// Rows of a window a workspace holds comfortably: a quarter of
+        /// its free cells at two rows of every column each.
+        pub fn windowWidth(work: *const Work) u64 {
+            const free_cells = work.cells.len -| (work.floor_cells + work.top_cells + work.pinned_cells);
+            const free_refs = work.refs.len -| (work.floor_refs + work.top_refs + work.pinned_refs);
+            const by_cells = free_cells / (8 * config.columns);
+            const by_refs = free_refs / (4 * (config.relations + 4));
+            return @max(1, @min(by_cells, by_refs));
+        }
+
+        /// What windows may do with the statement's calls, outside the
+        /// expressions `skip` roots (the data-modifying part: VALUES
+        /// mapping, defaults, generated columns, CHECKs, ON CONFLICT,
+        /// RETURNING, which run once per written row in any case):
+        /// `repeatable`, no function whose calls cannot be repeated (a
+        /// source read once whole and then again in windows is the same);
+        /// `once`, such functions but no subquery (each source row is
+        /// computed once, in windows from the start); `unsafe`, both (a
+        /// subquery run again for every window could see other values).
+        /// `sorted`: neither, so sort keys may be evaluated again.
+        pub const WindowCalls = enum { repeatable, once, unsafe };
+        pub const CallScan = struct { calls: WindowCalls, sorted: bool };
+
+        pub fn windowCalls(pool: *const Ast.Pool, skip: []const u16) CallScan {
+            const Visit = struct { id: u16, list: bool };
+            var excluded: @import("std").StaticBitSet(config.expr_nodes) = .empty;
+            var stack: [config.expr_nodes + 1]Visit = undefined;
+            var depth: usize = 0;
+            for (skip) |root| {
+                if (root == none or root >= pool.len) continue;
+                stack[0] = .{ .id = root, .list = false };
+                depth = 1;
+                while (depth != 0) {
+                    depth -= 1;
+                    const visit = stack[depth];
+                    if (visit.id == none or visit.id >= pool.len or excluded.isSet(visit.id)) continue;
+                    excluded.set(visit.id);
+                    const n = &pool.nodes[visit.id];
+                    // As containsSubquery walks: a, c, the items of b, and
+                    // the next item only of a list being walked.
+                    for ([_]Visit{ .{ .id = n.a, .list = false }, .{ .id = n.c, .list = false }, .{ .id = n.b, .list = true } }) |child| {
+                        if (depth < stack.len) {
+                            stack[depth] = child;
+                            depth += 1;
+                        }
+                    }
+                    if (visit.list and depth < stack.len) {
+                        stack[depth] = .{ .id = n.next, .list = true };
+                        depth += 1;
+                    }
+                }
+            }
+            var effects = false;
+            var sublinks = false;
+            for (pool.nodes[0..pool.len], 0..) |node, index| {
+                if (excluded.isSet(index)) continue;
+                switch (node.kind) {
+                    .function => effects = effects or !ast.canRepeatFunction(node.func),
+                    .scalar_subquery, .exists_subquery, .in_subquery => sublinks = true,
+                    else => {},
+                }
+            }
+            const calls: WindowCalls = if (!effects) .repeatable else if (sublinks) .unsafe else .once;
+            return .{ .calls = calls, .sorted = !effects and !sublinks };
+        }
+
+        /// The rows of one window of `root` (windowEnd), left in `work`
+        /// like queryRows; `window.next` is where the next one starts.
+        pub fn queryWindow(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, window: *Window) Error!List {
+            var settled: Settled = .{};
+            defer settled.restore(pool);
+            const literal = try settle(tables, source, pool, plans, root, snap, session, work, false, &settled);
+            work.reset();
+            const active = work.setupValues(session);
+            var runner: Query = .{ .tables = tables, .source = source, .pool = pool, .plans = plans, .snap = snap, .session = &active, .work = work, .memo_allowed = true, .settled_root = if (literal) root else none, .window = window };
+            runner.hook = .{ .ptr = &runner, .run = Query.subquery };
+            window.exhausted = false;
+            return runner.run(root, null);
+        }
+
+        /// A sorted window's first half: the slots of the rows of `root`'s
+        /// one base table its WHERE keeps, in scan order, into `list` (at
+        /// least the table's row high long). Needs repeatablePool.
+        pub fn collectWindow(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, list: []u32) Error!usize {
+            const p = &plans.items[root];
+            const table = &tables[p.sources[0].table orelse return error.InternalError];
+            work.reset();
+            const active = work.setupValues(session);
+            var runner: Query = .{ .tables = tables, .source = source, .pool = pool, .plans = plans, .snap = snap, .session = &active, .work = work };
+            runner.hook = .{ .ptr = &runner, .run = Query.subquery };
+            var ctx = runner.context(null);
+            var scratch: S.VersionRowScratch = undefined;
+            var found: usize = 0;
+            const mark = work.values.used;
+            for (0..table.row_high) |slot| {
+                try active.checkpoint();
+                const version = S.visibleAt(table, slot, snap) orelse continue;
+                ctx.tuple[0] = S.borrowVersionRow(table, version, &scratch);
+                const kept = try keep(&ctx, p.where, null);
+                work.values.used = mark;
+                if (!kept) continue;
+                if (found >= list.len) return error.InternalError;
+                list[found] = @intCast(slot);
+                found += 1;
+            }
+            return found;
+        }
+
+        /// A sorted window's second half: `items` (collectWindow's slots)
+        /// put in the block's ORDER BY order by a stable merge sort, as
+        /// the block's own sort orders rows read in scan order; each
+        /// comparison evaluates the sort keys of its two rows.
+        pub fn sortWindow(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, items: []u32, scratch: []u32) Error!void {
+            if (items.len < 2) return;
+            const p = &plans.items[root];
+            const table = &tables[p.sources[0].table orelse return error.InternalError];
+            work.reset();
+            const active = work.setupValues(session);
+            var runner: Query = .{ .tables = tables, .source = source, .pool = pool, .plans = plans, .snap = snap, .session = &active, .work = work };
+            runner.hook = .{ .ptr = &runner, .run = Query.subquery };
+            const SlotSorter = struct {
+                p: *const B.Plan,
+                table: *const S.Table,
+                snap: storage.Snapshot,
+                session: *const value_module.Session,
+                work: *Work,
+                ctx: *E.Context,
+                rows: *[2]S.VersionRowScratch,
+
+                fn key(self: *const @This(), slot: u32, column: u16, which: usize) Error!V.Cell {
+                    const version = S.visibleAt(self.table, slot, self.snap) orelse return error.InternalError;
+                    self.ctx.tuple[0] = S.borrowVersionRow(self.table, version, &self.rows[which]);
+                    self.ctx.row = null;
+                    return E.eval(self.ctx, self.p.targets[column]);
+                }
+
+                pub fn order(self: *const @This(), a: u32, b: u32) Error!i8 {
+                    try self.session.checkpoint();
+                    const mark = self.work.values.used;
+                    defer self.work.values.used = mark;
+                    for (self.p.order[0..self.p.order_count]) |sort_key| {
+                        const x = try self.key(a, sort_key.column, 0);
+                        const y = try self.key(b, sort_key.column, 1);
+                        const x_null = x == .null_value;
+                        const y_null = y == .null_value;
+                        if (x_null or y_null) {
+                            if (x_null and y_null) continue;
+                            return if (x_null == sort_key.nulls_first) -1 else 1;
+                        }
+                        const result = V.compare(&x, &y);
+                        if (result != 0) return if (sort_key.descending) -result else result;
+                    }
+                    return 0;
+                }
+            };
+            var ctx = runner.context(null);
+            var rows: [2]S.VersionRowScratch = undefined;
+            const sorter: SlotSorter = .{ .p = p, .table = table, .snap = snap, .session = &active, .work = work, .ctx = &ctx, .rows = &rows };
+            _ = try sort_module.mergeSort(items, scratch, &sorter);
+        }
+
         /// Execute ordinary plan operators and observe the completed root.
         pub fn observeQuery(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, committed_only: bool) Error!SelectObservation {
             const list = try executeQuery(tables, source, pool, plans, root, snap, session, work, committed_only);
@@ -16625,7 +17166,7 @@ pub fn Exec(comptime config: types.Config) type {
             return pool.nodes[id].kind == .column;
         }
 
-        fn repeatablePool(pool: *const Ast.Pool) bool {
+        pub fn repeatablePool(pool: *const Ast.Pool) bool {
             for (pool.nodes[0..pool.len]) |node| switch (node.kind) {
                 .function => if (!ast.canRepeatFunction(node.func)) return false,
                 .scalar_subquery, .exists_subquery, .in_subquery => return false,
@@ -17299,7 +17840,7 @@ pub fn Exec(comptime config: types.Config) type {
 
         /// Writes the Cell a version row holds for a projected value in place
         /// (tag and value only; the rest of the cell is never read).
-        inline fn setProjectedCell(cell: *V.Cell, table: *const S.Table, view: S.ScanColumn, date: bool, bit: u64, slot: usize) void {
+        inline fn setProjectedCell(cell: *V.Cell, table: *const S.Table, view: S.ScanColumn, date: bool, bit: S.ColumnMask, slot: usize) void {
             if (table.scan_nonnull[slot] & bit == 0) {
                 cell.* = .null_value;
             } else if (date) {
@@ -17691,7 +18232,7 @@ pub fn Exec(comptime config: types.Config) type {
             const table = &tables[table_index];
             const locking = @TypeOf(locker).active;
             var inline_indices: [if (config.external_workspace) 0 else types.workRows(config)]u32 = undefined;
-            const index_capacity = if (config.external_workspace) @min(work.refs.len / 2, work.cells.len / (2 * config.columns)) else inline_indices.len;
+            const index_capacity = if (config.external_workspace) @min(work.refs.len / 2, work.cells.len / (2 * types.workRowCells(config))) else inline_indices.len;
             work.limit_count = index_capacity;
             if (index_capacity == 0) return work.shortOf(.matched_rows, 0);
             const indices = if (config.external_workspace) work.refs[0..index_capacity] else inline_indices[0..];
@@ -17900,12 +18441,12 @@ pub fn Exec(comptime config: types.Config) type {
                 writeHeader(query, result);
                 var views: [types.projectionColumns(config)]S.ScanColumn = undefined;
                 var dates: [types.projectionColumns(config)]bool = undefined;
-                var bits: [types.projectionColumns(config)]u64 = undefined;
+                var bits: [types.projectionColumns(config)]S.ColumnMask = undefined;
                 for (query.targets[0..width], 0..) |id, column| {
                     const projected = pool.nodes[id].column;
                     views[column] = S.scanColumn(table, projected);
                     dates[column] = table.columns[projected].data_type == .date;
-                    bits[column] = @as(u64, 1) << @intCast(projected);
+                    bits[column] = S.columnBit(projected);
                     stats.scan_bytes += @as(usize, rows) * views[column].width;
                     stats.result_cell_bytes += @as(usize, rows) * 16;
                 }
@@ -17956,6 +18497,105 @@ pub fn Exec(comptime config: types.Config) type {
                     result.rows[row_index].cells[column] = if (n.kind == .column) cells[n.column] else try E.eval(&ctx, id);
                 }
                 result.row_count = row_index + 1;
+            }
+        }
+
+        /// The versions of a streamed single-table SELECT with ORDER BY
+        /// (result scans, Database.ResultOrderMemory) that `snap` sees and
+        /// WHERE keeps, in heap order, in `list`. Null: more rows matched
+        /// than `list` holds.
+        pub fn collectMatches(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, snap: storage.Snapshot, session: *const value_module.Session, list: []u32) Error!?usize {
+            try session.checkpoint();
+            var ctx: E.Context = .{ .source = source, .pool = pool, .session = session };
+            const table = &tables[query.table.?];
+            var row_scratch: S.VersionRowScratch = undefined;
+            var found: usize = 0;
+            for (0..table.row_high) |slot| {
+                try session.checkpoint();
+                const version = S.visibleAt(table, slot, snap) orelse continue;
+                if (!try keep(&ctx, query.where, S.borrowVersionRow(table, version, &row_scratch))) continue;
+                if (found == list.len) return null;
+                list[found] = version;
+                found += 1;
+            }
+            return found;
+        }
+
+        /// Sorts collectMatches' versions by the statement's ORDER BY (ties
+        /// keep heap order) and turns them into row slots. `scratch` holds
+        /// as many entries as `items`. Sort keys are evaluated for every
+        /// row first, as the bounded executor does, so a failing key fails
+        /// the statement.
+        pub fn sortMatches(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, session: *const value_module.Session, items: []u32, scratch: []u32) Error!void {
+            var ctx: E.Context = .{ .source = source, .pool = pool, .session = session };
+            const table = &tables[query.table.?];
+            var row_scratch: S.VersionRowScratch = undefined;
+            for (query.order[0..query.order_count]) |*key| if (!simple(pool, key.expr)) {
+                for (items) |version| {
+                    ctx.row = S.borrowVersionRow(table, version, &row_scratch);
+                    _ = try E.eval(&ctx, key.expr);
+                }
+            };
+            if (items.len > 1) {
+                const sorter: Sorter = .{ .ctx = &ctx, .table = table, .query = query, .row_scratch = &row_scratch };
+                const stable: StableSorter = .{ .base = &sorter };
+                _ = try sort_module.mergeSort(items, scratch, &stable);
+            }
+            // Slots, not versions: the scan's pinned snapshot keeps every
+            // listed slot's visible version, and slots never move under an
+            // open scan (placeInsert), while version storage may compact.
+            for (items) |*entry| entry.* = table.versions[entry.*].rowSlot();
+        }
+
+        /// One batch of a streamed single-table SELECT (result scans): its
+        /// rows from `cursor.next` on, read at `snap`, until `result` holds
+        /// `maximum` rows, LIMIT (`cursor.remaining`) is spent or the input
+        /// ends. Without `ordered` the input is every row slot in heap order
+        /// and WHERE filters it; with it the input is `order`, the slots
+        /// orderedSlots kept and sorted. Every target is evaluated once per
+        /// returned row and its values copied into `result`; a row whose
+        /// values do not fit there ends the batch before it (the next batch
+        /// evaluates it again), unless it is the batch's first.
+        pub fn selectBatch(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, snap: storage.Snapshot, result: anytype, session: *const value_module.Session, cursor: anytype, ordered: bool, order: []const u32, maximum: usize) Error!void {
+            try session.checkpoint();
+            var ctx: E.Context = .{ .source = source, .pool = pool, .session = session };
+            const table = &tables[query.table.?];
+            var row_scratch: S.VersionRowScratch = undefined;
+            const width = query.count;
+            const count = @min(result.rows.len, maximum);
+            writeHeader(query, result);
+            var staged: E.Row = undefined;
+            while (cursor.next < cursor.high and cursor.remaining != 0 and result.row_count < count) {
+                try session.checkpoint();
+                const slot: usize = if (ordered) order[cursor.next] else cursor.next;
+                const version = S.visibleAt(table, slot, snap) orelse {
+                    cursor.next += 1;
+                    continue;
+                };
+                const cells = S.borrowVersionRow(table, version, &row_scratch);
+                if (!ordered and !try keep(&ctx, query.where, cells)) {
+                    cursor.next += 1;
+                    continue;
+                }
+                ctx.row = cells;
+                for (query.targets[0..width], 0..) |id, column| {
+                    const n = &pool.nodes[id];
+                    staged[column] = if (n.kind == .column and n.level == 0 and n.relation == 0) cells[n.column] else try E.eval(&ctx, id);
+                }
+                const values_start = result.values.used;
+                result.copyCells(result.rows[result.row_count].cells[0..width], staged[0..width]) catch |err| {
+                    result.values.used = values_start;
+                    if (err == error.WorkspaceCapacity and result.row_count != 0) return;
+                    return err;
+                };
+                if (comptime @hasField(@TypeOf(cursor.*), "last_slot")) {
+                    if (result.row_count == 0) cursor.first_slot = slot;
+                    cursor.last_slot = slot;
+                }
+                cursor.next += 1;
+                cursor.remaining -= 1;
+                cursor.total += 1;
+                result.row_count += 1;
             }
         }
 

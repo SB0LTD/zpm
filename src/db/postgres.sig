@@ -36,6 +36,17 @@ pub const default_limits: Limits = .{};
 pub const statement_capacity: usize = default_limits.statements;
 pub const portal_capacity: usize = default_limits.portals;
 pub const parameter_capacity: usize = default_limits.parameters;
+/// Memory for COPY FROM rows longer than the session's inline line
+/// buffers (Config.copy_line_bytes). The session asks for a block of
+/// 3 x the line length (the row and its decoded fields) when a row needs
+/// it, doubling as rows grow, and returns it when the COPY ends. A refusal
+/// fails the COPY with 53200; without this, a longer row is 54000.
+pub const CopyLines = struct {
+    context: *anyopaque,
+    acquire: *const fn (context: *anyopaque, bytes: usize) ?[]u8,
+    release: *const fn (context: *anyopaque, bytes: []u8) void,
+};
+
 /// A CancelRequest's key; the caller looks it up (the codec never does).
 pub const Cancel = struct { pid: u32, secret: u32 };
 
@@ -287,6 +298,14 @@ pub const StartupAdmission = struct {
     user: []const u8,
     database: []const u8,
     payload: []const u8,
+    /// The session authenticated with role binding (configureRoleAuthentication
+    /// or configureRoleCredentials): the adapter binds `user` as the
+    /// session's login role (DB.bindAuthenticatedRole) in the routed store
+    /// before it applies any startup option, and fails the admission when
+    /// it cannot. NOLOGIN (RoleCannotLogin), CONNECTION LIMIT
+    /// (TooManyConnectionsForRole) and missing CONNECT
+    /// (InsufficientPrivilege) are reported after AuthenticationOk.
+    bind_role: bool = false,
 
     pub fn parameters(self: StartupAdmission) StartupParameters {
         return .{ .reader = .{ .bytes = self.payload } };
@@ -436,11 +455,13 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             sql: [sql_capacity]u8 = undefined,
             sql_start: usize = 0,
             sql_len: usize = 0,
+            /// Inline row buffers; `grown` replaces both (CopyLines).
             carry: [line_bytes]u8 = undefined,
             carry_len: usize = 0,
             /// The carry may hold complete rows (left by a parked row).
             carry_rows: bool = false,
             scratch: [2 * line_bytes]u8 = undefined,
+            grown: ?[]u8 = null,
             header_pending: bool = false,
             binary_header: bool = false,
             ended: bool = false,
@@ -769,6 +790,17 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             /// Optional cluster utility dispatch for one simple-query frame.
             /// The returned slice is a static PostgreSQL command tag.
             utility: ?*const fn (*anyopaque, *DB, []const u8) anyerror!?[]const u8 = null,
+            /// Role logins (configureRoleAuthentication or
+            /// configureRoleCredentials): the startup user's verifier from
+            /// the store the request routes to, found before SCRAM starts
+            /// and without admitting the client. `fallback` is the
+            /// configured source (credentials or the single verifier); a
+            /// user the routed store does not know must come back with
+            /// `found` false and a stand-in verifier (the fallback's), so
+            /// unknown users and wrong passwords take one path. Required
+            /// with role authentication: without it a routed role login
+            /// fails.
+            lookup: ?*const fn (*anyopaque, *DB, StartupAdmission, scram.Source, *scram.Lookup) void = null,
         };
 
         pub fn configureStartupAdmission(self: *Self, hook: AdmissionHook) !void {
@@ -809,6 +841,8 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         authentication: ?scram.Server = null,
         role_authentication: bool = false,
         role_credentials: ?*const scram.Credentials = null,
+        /// Role logins also check catalog-stored passwords (rolpassword).
+        role_catalog: bool = false,
         admission: if (has_admission) AdmissionState else void = if (has_admission) .{} else {},
         /// Extended-protocol storage (U-03): the inline default until a
         /// caller configures run-time sized storage.
@@ -847,15 +881,29 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         backend_pid: u32 = 1,
         backend_secret: u32 = 0,
         copy: CopyState = .{},
+        /// Embedder memory for COPY FROM rows longer than copy_line_bytes.
+        copy_lines: ?CopyLines = null,
         simple_batch: SimpleBatch = .{},
         /// One pending frontend frame, drained in caller-sized result batches.
         /// The frame stays buffered until completion; a limited Execute can
         /// suspend its portal with the database snapshot still retained.
         result_response: struct {
-            kind: enum { none, simple, batch, extended } = .none,
+            kind: enum { none, simple, batch, extended, copy } = .none,
             portal: usize = 0,
             limit: u32 = 0,
             emitted: usize = 0,
+            /// `.simple`, `.copy` of a single-statement Query: the streamed
+            /// statement's span in the Query text (each batch binds exactly
+            /// that text again).
+            source_start: usize = 0,
+            source_len: usize = 0,
+            /// `.copy` (COPY TO STDOUT streamed in result batches): the
+            /// portal it runs in, the next row of the held batch to write,
+            /// whether the last batch was fetched and the stream finished.
+            copy_portal: ?usize = null,
+            copy_row: usize = 0,
+            copy_last: bool = false,
+            copy_closed: bool = false,
         } = .{},
         /// Messages lane (B11 wave 6): the client's query text the running
         /// statement came from, where the statement starts in it, and the
@@ -908,6 +956,15 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             self.authentication = try scram.Server.initUnselected(server_nonce);
             self.role_credentials = credentials;
             self.role_authentication = true;
+        }
+
+        /// After configureRoleAuthentication or configureRoleCredentials: a
+        /// role whose rolpassword holds a SCRAM-SHA-256 secret authenticates
+        /// with it (DB.roleLoginSecret); other roles keep the configured
+        /// verifiers (scram.lookupCatalog). An expired VALID UNTIL fails.
+        pub fn configureCatalogPasswords(self: *Self) scram.Error!void {
+            if (self.startup or !self.role_authentication) return error.AuthenticationState;
+            self.role_catalog = true;
         }
 
         /// An output of this size is sufficient before any SQL mutation occurs.
@@ -1673,7 +1730,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 if (self.authentication != null) {
                     @memcpy(self.startupScratch()[0..payload.len], payload);
                     self.admission.len = payload.len;
-                    try self.offerScram(startup_request.user, w);
+                    try self.offerScram(db, startup_request.user, startup_request, w);
                     return false;
                 }
                 if (!try self.admitStartup(db, startup_request, w, null)) return true;
@@ -1704,7 +1761,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     @memcpy(self.copy.sql[0..payload.len], payload);
                     self.deferred_startup = payload.len;
                 }
-                try self.offerScram(user.?, w);
+                try self.offerScram(db, user.?, null, w);
             } else {
                 // Trusted: AuthenticationOk, then the settings (a refused
                 // one is FATAL after it, as InitPostgres reports it).
@@ -1720,9 +1777,32 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             return false;
         }
 
-        fn offerScram(self: *Self, user: []const u8, w: *Writer) !void {
+        fn offerScram(self: *Self, db: *DB, user: []const u8, route: ?StartupAdmission, w: *Writer) !void {
             const auth = &self.authentication.?;
-            if (self.role_credentials) |credentials| {
+            if (route != null and self.role_authentication) {
+                // A routed role login: the role and its password come from
+                // the database the client asked for (the adapter's lookup).
+                const hook: AdmissionHook = if (comptime external_admission) (self.admission.external orelse return error.AuthenticationFailed) else return error.AuthenticationFailed;
+                const lookup_fn = hook.lookup orelse return error.AuthenticationFailed;
+                var lookup: scram.Lookup = .{};
+                defer std.crypto.secureZero(u8, std.mem.asBytes(&lookup));
+                const configured = auth.verifier;
+                const fallback = if (self.role_credentials) |credentials| scram.Source.fromCredentials(credentials) else scram.Source.fromVerifier(&configured);
+                lookup_fn(hook.context, db, route.?, fallback, &lookup);
+                self.role_credentials = null;
+                try auth.selectLookup(&lookup);
+            } else if (self.role_catalog) {
+                var lookup: scram.Lookup = .{};
+                defer std.crypto.secureZero(u8, std.mem.asBytes(&lookup));
+                if (self.role_credentials) |credentials| {
+                    scram.lookupCatalog(db, scram.Source.fromCredentials(credentials), user, &lookup);
+                } else {
+                    const configured = auth.verifier;
+                    scram.lookupCatalog(db, scram.Source.fromVerifier(&configured), user, &lookup);
+                }
+                self.role_credentials = null;
+                try auth.selectLookup(&lookup);
+            } else if (self.role_credentials) |credentials| {
                 try auth.selectCredentials(credentials, user);
                 self.role_credentials = null;
             } else auth.setUsername(user);
@@ -1739,6 +1819,24 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             self.invokeAdmission(db, startup_request) catch |err| {
                 self.admission.rejected = true;
                 if (self.authentication) |*auth| auth.state = .failed;
+                // A role refused by InitPostgres after its password was
+                // verified: SASLFinal, AuthenticationOk, then the FATAL
+                // (NOLOGIN 28000, CONNECTION LIMIT 53300, no CONNECT 42501).
+                if (startup_request.bind_role and scram_final != null and (err == error.RoleCannotLogin or
+                    err == error.TooManyConnectionsForRole or err == error.InsufficientPrivilege))
+                {
+                    const p = try w.begin('R');
+                    try w.u32be(12);
+                    try w.append(scram_final.?);
+                    w.end(p);
+                    const ok = try w.begin('R');
+                    try w.u32be(0);
+                    w.end(ok);
+                    if (err == error.InsufficientPrivilege) {
+                        try connectDenied(w, startup_request.database);
+                    } else try roleRefused(w, err, startup_request.user);
+                    return false;
+                }
                 // A refused startup setting is reported after authentication,
                 // as PostgreSQL applies startup options in InitPostgres:
                 // SASLFinal (SCRAM), AuthenticationOk, then the FATAL.
@@ -1814,15 +1912,18 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             } else if (auth.state == .challenge) {
                 const final = try auth.finish(payload, &message);
                 if (has_admission and self.routing()) {
-                    const startup_request = try inspectRoutedStartup(self.startupScratch()[0..self.admission.len], .scram);
+                    var startup_request = try inspectRoutedStartup(self.startupScratch()[0..self.admission.len], .scram);
+                    startup_request.bind_role = self.role_authentication;
                     self.admission.len = 0;
                     if (!try self.admitStartup(db, startup_request, w, final)) return true;
                 } else if (self.role_authentication) {
                     if (comptime @hasDecl(DB, "bindAuthenticatedRole")) {
                         db.bindAuthenticatedRole(auth.verifier.identity()) catch |err| {
-                            if (err != error.InsufficientPrivilege) return err;
-                            // Authenticated, but without CONNECT on the
-                            // database: AuthenticationOk, then FATAL 42501.
+                            if (err != error.InsufficientPrivilege and err != error.RoleCannotLogin and
+                                err != error.TooManyConnectionsForRole) return err;
+                            // Authenticated, but refused by InitPostgres:
+                            // AuthenticationOk, then the FATAL (NOLOGIN 28000,
+                            // CONNECTION LIMIT 53300, no CONNECT 42501).
                             const p = try w.begin('R');
                             try w.u32be(12);
                             try w.append(final);
@@ -1830,8 +1931,10 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                             const ok = try w.begin('R');
                             try w.u32be(0);
                             w.end(ok);
-                            const name = if (comptime @hasDecl(DB, "databaseName")) db.databaseName() else "postgres";
-                            try connectDenied(w, name);
+                            if (err == error.InsufficientPrivilege) {
+                                const name = if (comptime @hasDecl(DB, "databaseName")) db.databaseName() else "postgres";
+                                try connectDenied(w, name);
+                            } else try roleRefused(w, err, auth.verifier.identity());
                             auth.state = .failed;
                             return true;
                         };
@@ -2252,6 +2355,12 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             try self.rows(db, w, @as([]const u16, &.{}), 0, self.result.row_count);
         }
 
+        /// The command tag of a streamed result: a FETCH whose rows
+        /// streamed reports FETCH n, any other stream SELECT n.
+        fn streamedCommand(source: []const u8) []const u8 {
+            return if (word(trim(source), "fetch")) "fetch" else "select";
+        }
+
         fn resultStreamActive(db: *const DB) bool {
             if (comptime has_result_streams) return db.resultStreamActive();
             return false;
@@ -2267,12 +2376,16 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             self.result_response = .{};
         }
 
-        fn resultBatch(self: *Self, db: *DB, w: *Writer, formats: []const u16) !bool {
+        /// `source`: the exact statement text the stream was started with.
+        fn resultBatch(self: *Self, db: *DB, w: *Writer, formats: []const u16, source: []const u8) !bool {
             if (comptime !has_result_streams) return error.UnsupportedStatement;
             const response = &self.result_response;
             const maximum = if (response.limit == 0) self.result.rows.len else
                 @min(self.result.rows.len, response.limit - response.emitted);
-            const finished = try db.nextResultBatch(&self.result, maximum);
+            const finished = if (comptime @hasDecl(DB, "nextResultBatchFor"))
+                try db.nextResultBatchFor(source, &self.result, maximum)
+            else
+                try db.nextResultBatch(&self.result, maximum);
             try self.rows(db, w, formats, 0, self.result.row_count);
             response.emitted += self.result.row_count;
             if (response.kind == .extended) self.portalSlots()[response.portal].result_rows += self.result.row_count;
@@ -2281,7 +2394,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         }
 
         fn extendedResultBatch(self: *Self, db: *DB, p: *Portal, w: *Writer) !void {
-            const finished = try self.resultBatch(db, w, p.formats[0..p.format_count]);
+            const finished = try self.resultBatch(db, w, p.formats[0..p.format_count], self.portalSource(p));
             if (finished) {
                 p.result_rows = self.result_response.emitted;
                 try commandFor(w, self.portalSource(p), p.command, p.result_rows, p.affected, p.rolled_back);
@@ -2305,7 +2418,8 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             const span = (try boundaries.next()) orelse return error.ProtocolViolation;
             const command_source = span.slice(source);
             self.messageQuery(source, span.start);
-            const resuming = self.result_response.kind == .batch;
+            const copy_resuming = self.result_response.kind == .copy;
+            const resuming = self.result_response.kind == .batch or copy_resuming;
             if (!resuming) {
                 try db.beginSimpleQueryStep();
                 try DB.checkSimpleQueryUtility(command_source);
@@ -2313,8 +2427,11 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             const copying = has_copy and word(command_source, "copy");
             const large = if (!copying and !resuming) try simpleLargeObject(db, command_source, w) else false;
             var streamed: ?usize = null;
-            if (copying) {
+            if (copy_resuming) {
+                if (!try self.continueCopyOut(db, command_source, w)) return;
+            } else if (copying) {
                 try self.startCopy(db, command_source, w, null, .{ .source = source, .command_start = span.start });
+                if (self.result_response.kind == .copy) return;
             } else if (!large) {
                 if (!resuming) {
                     try self.executeRows(db, command_source);
@@ -2323,7 +2440,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     if (resultStreamActive(db)) self.result_response = .{ .kind = .batch };
                 }
                 if (self.result_response.kind == .batch) {
-                    if (!try self.resultBatch(db, w, &.{})) return;
+                    if (!try self.resultBatch(db, w, &.{}, command_source)) return;
                     streamed = self.result_response.emitted;
                     self.result_response = .{};
                 }
@@ -2333,7 +2450,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             if (self.copy.mode == .in) return;
             const final = self.simple_batch.remaining == 0;
             if (final) try db.finishSimpleQueryBatch(true);
-            if (streamed) |count| try commandFor(w, command_source, "select", count, 0, false)
+            if (streamed) |count| try commandFor(w, command_source, streamedCommand(command_source), count, 0, false)
             else if (large) try largeCompletion(w) else if (!copying) try self.command(w, command_source);
             if (final) {
                 self.simple_batch = .{};
@@ -2350,11 +2467,15 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     var source = try r.string();
                     try self.validText(source);
                     try r.done();
+                    const query_text = source;
                     if (self.result_response.kind == .simple) {
-                        if (try self.resultBatch(db, w, &.{})) {
+                        const response = self.result_response;
+                        if (response.source_start + response.source_len > source.len) return error.ProtocolViolation;
+                        const streamed = source[response.source_start..][0..response.source_len];
+                        if (try self.resultBatch(db, w, &.{}, streamed)) {
                             const count = self.result_response.emitted;
                             self.result_response = .{};
-                            try commandFor(w, source, "select", count, 0, false);
+                            try commandFor(w, streamed, streamedCommand(streamed), count, 0, false);
                             try self.ready(db, w);
                         }
                         return false;
@@ -2363,6 +2484,13 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                         try self.simpleBatchStep(db, source, w);
                         return false;
                     };
+                    if (self.result_response.kind == .copy) {
+                        const response = self.result_response;
+                        if (response.source_start + response.source_len > source.len) return error.ProtocolViolation;
+                        if (!try self.continueCopyOut(db, source[response.source_start..][0..response.source_len], w)) return false;
+                        try self.ready(db, w);
+                        return false;
+                    }
                     try self.beginSimpleFrame(db, source);
                     self.messageQuery(source, 0);
                     if (comptime has_simple_batch) if (db.simpleQueryBatchAvailable() and needsQueryScan(source)) scan: {
@@ -2389,6 +2517,11 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                         try self.startCopy(db, source, w, null, null);
                         // COPY FROM: ReadyForQuery follows CopyDone/CopyFail.
                         if (self.copy.mode == .in) return false;
+                        if (self.result_response.kind == .copy) {
+                            self.result_response.source_start = @intFromPtr(source.ptr) - @intFromPtr(query_text.ptr);
+                            self.result_response.source_len = source.len;
+                            return false;
+                        }
                     } else if (try self.clusterCommand(db, source)) |command_tag| {
                         const completion = try w.begin('C');
                         try w.string(command_tag);
@@ -2400,11 +2533,11 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                         self.discardProtocolState(null);
                         try self.simpleResult(db, w);
                         if (resultStreamActive(db)) {
-                            self.result_response = .{ .kind = .simple };
-                            if (!try self.resultBatch(db, w, &.{})) return false;
+                            self.result_response = .{ .kind = .simple, .source_start = @intFromPtr(source.ptr) - @intFromPtr(query_text.ptr), .source_len = source.len };
+                            if (!try self.resultBatch(db, w, &.{}, source)) return false;
                             const count = self.result_response.emitted;
                             self.result_response = .{};
-                            try commandFor(w, source, "select", count, 0, false);
+                            try commandFor(w, source, streamedCommand(source), count, 0, false);
                         } else try self.command(w, source);
                     }
                     try self.ready(db, w);
@@ -2462,6 +2595,14 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                             try self.description(w, null);
                         } else try w.empty('n');
                     } else if (kind == 'P') {
+                        // A DECLAREd SQL cursor is a portal too (drivers'
+                        // server-side cursors describe it after DECLARE).
+                        if (comptime @hasDecl(DB, "describeCursor")) if (self.findPortal(name) == null) {
+                            if (try db.describeCursor(name, &self.result)) {
+                                try self.description(w, null);
+                                return false;
+                            }
+                        };
                         const p = try self.portal(name);
                         if (comptime @hasDecl(DB, "largeObject")) {
                             if (try LargeObject.parseSql(self.portalSource(p))) |call| {
@@ -2485,6 +2626,11 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     const p = frame.portal;
 
                     const index = self.portalIndex(p);
+                    if (self.result_response.kind == .copy) {
+                        if (self.result_response.copy_portal == null or self.result_response.copy_portal.? != index) return error.ProtocolViolation;
+                        _ = try self.continueCopyOut(db, self.portalSource(p), w);
+                        return false;
+                    }
                     if (p.complete) {
                         if (equal(p.command, "COPY")) {
                             try copyCommand(w, p.affected);
@@ -2720,7 +2866,18 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             if (info.direction == .to) {
                 const query = select[0..info.select_len];
                 try self.resolveCopyQuoteColumns(db, query, &info);
-                try self.execute(db, query);
+                if (comptime has_result_streams and @hasDecl(DB, "nextResultBatchFor")) {
+                    // Rows past result_rows stream in result batches, one
+                    // output buffer at a time (continueCopyOut).
+                    try self.executeRows(db, query);
+                    if (resultStreamActive(db)) {
+                        self.copy.info = info;
+                        self.result_response = .{ .kind = .copy, .copy_portal = portal_index };
+                        try self.copyOutHeader(&info, w);
+                        _ = try self.copyOutStream(db, query, w);
+                        return;
+                    }
+                } else try self.execute(db, query);
                 try self.copyOut(db, &info, w);
                 if (portal_index) |index| self.completeCopyPortal(index, self.result.row_count);
                 return;
@@ -2746,6 +2903,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             self.copy.sql_len = source.len;
             self.copy.carry_len = 0;
             self.copy.carry_rows = false;
+            self.releaseCopyLines();
             self.copy.ended = false;
             self.copy.eol = .unknown;
             self.copy.binary_header = begun.options.format == .binary;
@@ -2759,10 +2917,65 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         }
 
         fn copyOut(self: *Self, db: *DB, info: *const CopyInfo, w: *Writer) !void {
+            try self.copyOutHeader(info, w);
+            for (self.result.rows[0..self.result.row_count]) |*row| try self.copyRow(db, info, row, w);
+            try copyOutTrailer(info, w, self.result.row_count);
+        }
+
+        /// A streamed COPY TO's next rows (result_response `.copy`): the
+        /// rest of the held batch, then further batches, until the output
+        /// is full (false: the frame is delivered again once it drained)
+        /// or the stream ends. `source` is the COPY statement; its SELECT
+        /// is described again for each call.
+        fn continueCopyOut(self: *Self, db: *DB, source: []const u8, w: *Writer) !bool {
+            if (comptime !has_copy or !has_result_streams) return error.UnsupportedStatement;
+            var select: [sql_capacity + 1024]u8 = undefined;
+            const described = try db.copyDescribe(source, &select);
+            if (described.direction != .to) return error.ProtocolViolation;
+            return self.copyOutStream(db, select[0..described.select_len], w);
+        }
+
+        fn copyOutStream(self: *Self, db: *DB, query: []const u8, w: *Writer) !bool {
+            if (comptime !has_result_streams or !@hasDecl(DB, "nextResultBatchFor")) return error.UnsupportedStatement;
+            const response = &self.result_response;
+            const info = &self.copy.info;
+            while (!response.copy_closed) {
+                while (response.copy_row < self.result.row_count) {
+                    const mark = w.at;
+                    self.copyRow(db, info, &self.result.rows[response.copy_row], w) catch |err| {
+                        w.at = mark;
+                        // Earlier output drains first; a row larger than
+                        // a whole response stays an error.
+                        if (err == error.BufferTooSmall and mark != 0) return false;
+                        return err;
+                    };
+                    response.copy_row += 1;
+                    response.emitted += 1;
+                }
+                if (response.copy_last) {
+                    try db.finishResultStream(&self.result);
+                    response.copy_closed = true;
+                    break;
+                }
+                response.copy_row = 0;
+                self.result.row_count = 0;
+                response.copy_last = try db.nextResultBatchFor(query, &self.result, self.result.rows.len);
+            }
+            const mark = w.at;
+            copyOutTrailer(info, w, response.emitted) catch |err| {
+                w.at = mark;
+                if (err == error.BufferTooSmall and mark != 0) return false;
+                return err;
+            };
+            if (response.copy_portal) |index| self.completeCopyPortal(index, response.emitted);
+            self.result_response = .{};
+            return true;
+        }
+
+        fn copyOutHeader(self: *Self, info: *const CopyInfo, w: *Writer) !void {
             const options = optionsOf(&info.options);
             const binary = options.format == .binary;
             const count = self.result.column_count;
-            const session = valueSession(db);
             const h = try w.begin('H');
             try w.byte(@intFromBool(binary));
             try w.u16be(@intCast(count));
@@ -2786,51 +2999,75 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 w.at += sink.at;
                 w.end(p);
             }
-            var text: [DB.Result.ValueIo.format_bytes]u8 = undefined;
-            for (self.result.rows[0..self.result.row_count]) |*row| {
-                const p = try w.begin('d');
-                if (binary) {
-                    try w.u16be(@intCast(count));
-                    for (0..count) |field| {
-                        const cell = &row.cells[field];
-                        if (cell.* == .null_value) {
-                            try w.u32be(0xffffffff);
-                            continue;
-                        }
-                        const length = w.at;
-                        try w.u32be(0);
-                        const start = w.at;
-                        w.at += T.sendBinary(cell, self.result.column_types[field], session, w.bytes[w.at..]) catch return error.BufferTooSmall;
-                        write32(w.bytes[length..][0..4], @intCast(w.at - start));
-                    }
-                } else {
-                    var sink: pg_copy.Sink = .{ .bytes = w.bytes[w.at..] };
-                    for (0..count) |field| {
-                        if (field != 0) try sink.byte(options.delimiter);
-                        const cell = &row.cells[field];
-                        if (cell.* == .null_value) {
-                            try sink.append(options.null_string);
-                            continue;
-                        }
-                        const nominal = try self.nominalText(field, cell, session, &text);
-                        const length = nominal orelse (T.sendText(cell, session, &text) catch return error.BufferTooSmall);
-                        if (options.format == .csv) {
-                            const forced = if (comptime @hasDecl(CopyInfo, "forceQuoteColumn")) info.forceQuoteColumn(field) else false;
-                            try pg_copy.appendCsvField(&options, text[0..length], count == 1, forced, &sink);
-                        } else try pg_copy.appendText(&options, text[0..length], &sink);
-                    }
-                    try sink.byte('\n');
-                    w.at += sink.at;
-                }
-                w.end(p);
-            }
-            if (binary) {
+        }
+
+        fn copyOutTrailer(info: *const CopyInfo, w: *Writer, rows_copied: usize) !void {
+            if (info.options.format == .binary) {
                 const p = try w.begin('d');
                 try w.u16be(0xffff);
                 w.end(p);
             }
             try w.empty('c');
-            try copyCommand(w, self.result.row_count);
+            try copyCommand(w, rows_copied);
+        }
+
+        fn copyRow(self: *Self, db: *DB, info: *const CopyInfo, row: anytype, w: *Writer) !void {
+            const options = optionsOf(&info.options);
+            const binary = options.format == .binary;
+            const count = self.result.column_count;
+            const session = valueSession(db);
+            var text: [DB.Result.ValueIo.format_bytes]u8 = undefined;
+            const p = try w.begin('d');
+            if (binary) {
+                try w.u16be(@intCast(count));
+                for (0..count) |field| {
+                    const cell = &row.cells[field];
+                    if (cell.* == .null_value) {
+                        try w.u32be(0xffffffff);
+                        continue;
+                    }
+                    const length = w.at;
+                    try w.u32be(0);
+                    const start = w.at;
+                    w.at += T.sendBinary(cell, self.result.column_types[field], session, w.bytes[w.at..]) catch return error.BufferTooSmall;
+                    write32(w.bytes[length..][0..4], @intCast(w.at - start));
+                }
+            } else {
+                var sink: pg_copy.Sink = .{ .bytes = w.bytes[w.at..] };
+                for (0..count) |field| {
+                    if (field != 0) try sink.byte(options.delimiter);
+                    const cell = &row.cells[field];
+                    if (cell.* == .null_value) {
+                        try sink.append(options.null_string);
+                        continue;
+                    }
+                    const nominal = try self.nominalText(field, cell, session, &text);
+                    // An out-of-line value can be longer than the text
+                    // buffer: it formats into the free end of the
+                    // message, and the escaped field is written below it.
+                    const whole = sink.bytes;
+                    defer sink.bytes = whole;
+                    var value: []const u8 = undefined;
+                    if (nominal == null and T.outOfLine(cell)) {
+                        const free = whole[sink.at..];
+                        const length = T.sendText(cell, session, free) catch return error.BufferTooSmall;
+                        const tail = whole[whole.len - length ..];
+                        std.mem.copyBackwards(u8, tail, free[0..length]);
+                        value = tail;
+                        sink.bytes = whole[0 .. whole.len - length];
+                    } else {
+                        const length = nominal orelse (T.sendText(cell, session, &text) catch return error.BufferTooSmall);
+                        value = text[0..length];
+                    }
+                    if (options.format == .csv) {
+                        const forced = if (comptime @hasDecl(CopyInfo, "forceQuoteColumn")) info.forceQuoteColumn(field) else false;
+                        try pg_copy.appendCsvField(&options, value, count == 1, forced, &sink);
+                    } else try pg_copy.appendText(&options, value, &sink);
+                }
+                try sink.byte('\n');
+                w.at += sink.at;
+            }
+            w.end(p);
         }
 
         fn copyCommand(w: *Writer, rows_copied: usize) error{BufferTooSmall}!void {
@@ -2860,7 +3097,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     };
                 }
                 if (self.copy.carry_rows) {
-                    const fed = self.copyRows(db, self.copy.carry[0..self.copy.carry_len]) catch |err| {
+                    const fed = self.copyRows(db, self.carryBytes()[0..self.copy.carry_len]) catch |err| {
                         const close = try self.copyError(db, &w, err);
                         return .{ .written = w.at, .close = close };
                     };
@@ -2875,7 +3112,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             const size = read32(input[1..5]);
             if (size < 4) {
                 if (self.copy.mode == .in) db.copyFail();
-                self.copy.mode = .none;
+                self.endCopy();
                 try failure(&w, "08P01", "invalid packet length");
                 return .{ .consumed = input.len, .written = w.at, .close = true };
             }
@@ -2883,7 +3120,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 // PQ_LARGE_MESSAGE_LIMIT: a longer CopyData is FATAL 08P01.
                 if (size - 4 > 0x3fffffff) {
                     if (self.copy.mode == .in) db.copyFail();
-                    self.copy.mode = .none;
+                    self.endCopy();
                     try fatal(&w, "08P01", "invalid message length");
                     return .{ .consumed = input.len, .written = w.at, .close = true };
                 }
@@ -2893,7 +3130,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             }
             if (size > max_packet) {
                 if (self.copy.mode == .in) db.copyFail();
-                self.copy.mode = .none;
+                self.endCopy();
                 try failure(&w, "08P01", "invalid packet length");
                 return .{ .consumed = input.len, .written = w.at, .close = true };
             }
@@ -2909,7 +3146,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             switch (tag) {
                 'c' => {
                     if (discarding) {
-                        self.copy.mode = .none;
+                        self.endCopy();
                         return .{ .consumed = total };
                     }
                     var close = false;
@@ -2917,13 +3154,13 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                         if (err == error.WouldBlock) return .{ .blocked = true };
                         w.at = 0;
                         close = try self.copyError(db, &w, err);
-                        self.copy.mode = .none;
+                        self.endCopy();
                     };
-                    self.copy.mode = .none;
+                    self.endCopy();
                     return .{ .consumed = total, .written = w.at, .close = close };
                 },
                 'f' => {
-                    self.copy.mode = .none;
+                    self.endCopy();
                     if (discarding) return .{ .consumed = total };
                     db.copyFail();
                     try failure(&w, "57014", "COPY from stdin failed");
@@ -2934,22 +3171,22 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 // COPY only copy messages are dropped: a Sync is answered
                 // (the extended group's end, or ReadyForQuery again).
                 'H' => {
-                    if (discarding) self.copy.mode = .none;
+                    if (discarding) self.endCopy();
                     return .{ .consumed = total };
                 },
                 'S' => {
                     if (discarding) {
-                        self.copy.mode = .none;
+                        self.endCopy();
                         return self.handle(db, input, output);
                     }
                     return .{ .consumed = total };
                 },
                 else => {
                     if (discarding) {
-                        self.copy.mode = .none;
+                        self.endCopy();
                         return self.handle(db, input, output);
                     }
-                    self.copy.mode = .none;
+                    self.endCopy();
                     db.copyFail();
                     try failure(&w, "08P01", "unexpected message type during COPY from stdin");
                     try self.copyErrorBoundary(db, &w);
@@ -2987,13 +3224,14 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             try self.writeError(db, w, err);
             try self.copyErrorBoundary(db, w);
             self.copy.mode = .discard;
+            self.releaseCopyLines();
             self.copy.carry_len = 0;
             self.copy.carry_rows = false;
             return false;
         }
 
         fn terminateTransaction(self: *Self, db: *DB, w: *Writer) error{BufferTooSmall}!void {
-            self.copy.mode = .none;
+            self.endCopy();
             self.simple_batch = .{};
             self.waiting_for_command = false;
             if (comptime @hasDecl(DB, "terminateTimedOut")) db.terminateTimedOut();
@@ -3012,9 +3250,49 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             }
         }
 
+        fn carryBytes(self: *Self) []u8 {
+            return if (self.copy.grown) |block| block[0 .. block.len / 3] else &self.copy.carry;
+        }
+
+        fn scratchBytes(self: *Self) []u8 {
+            return if (self.copy.grown) |block| block[block.len / 3 ..] else &self.copy.scratch;
+        }
+
+        /// Grows the row buffers to hold a row of `needed` bytes (the
+        /// carried bytes move along).
+        fn growCopy(self: *Self, needed: usize) !void {
+            const lines = self.copy_lines orelse return error.CopyLineCapacity;
+            const current = self.carryBytes();
+            var capacity: usize = @max(current.len, 4096);
+            while (capacity < needed) capacity = std.math.mul(usize, capacity, 2) catch return error.CopyLineCapacity;
+            const total = std.math.mul(usize, capacity, 3) catch return error.CopyLineCapacity;
+            const block = lines.acquire(lines.context, total) orelse return error.CopyLineMemory;
+            if (block.len != total) {
+                lines.release(lines.context, block);
+                return error.CopyLineMemory;
+            }
+            @memcpy(block[0..self.copy.carry_len], current[0..self.copy.carry_len]);
+            self.releaseCopyLines();
+            self.copy.grown = block;
+        }
+
+        /// Returns grown COPY row memory to the embedder (the COPY ended,
+        /// or the connection closes during one).
+        pub fn releaseCopyLines(self: *Self) void {
+            const block = self.copy.grown orelse return;
+            self.copy.grown = null;
+            if (self.copy_lines) |lines| lines.release(lines.context, block);
+        }
+
+        fn endCopy(self: *Self) void {
+            self.copy.mode = .none;
+            self.releaseCopyLines();
+        }
+
         fn shiftCarry(self: *Self, used: usize) void {
             const rest = self.copy.carry_len - used;
-            for (0..rest) |index| self.copy.carry[index] = self.copy.carry[used + index];
+            const carry = self.carryBytes();
+            for (0..rest) |index| carry[index] = carry[used + index];
             self.copy.carry_len = rest;
         }
 
@@ -3034,24 +3312,26 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     rest = rest[fed.used..];
                     if (fed.blocked) return .{ .used = used, .blocked = true };
                     if (rest.len == 0 or self.copy.ended) continue;
-                    if (rest.len > self.copy.carry.len) return error.TextCapacity;
-                    @memcpy(self.copy.carry[0..rest.len], rest);
+                    if (rest.len > self.carryBytes().len) try self.growCopy(rest.len);
+                    @memcpy(self.carryBytes()[0..rest.len], rest);
                     self.copy.carry_len = rest.len;
                     used += rest.len;
                     break;
                 }
-                const n = @min(rest.len, self.copy.carry.len - self.copy.carry_len);
-                @memcpy(self.copy.carry[self.copy.carry_len..][0..n], rest[0..n]);
+                const carry = self.carryBytes();
+                const n = @min(rest.len, carry.len - self.copy.carry_len);
+                @memcpy(carry[self.copy.carry_len..][0..n], rest[0..n]);
                 self.copy.carry_len += n;
                 used += n;
                 rest = rest[n..];
-                const fed = try self.copyRows(db, self.copy.carry[0..self.copy.carry_len]);
+                const fed = try self.copyRows(db, carry[0..self.copy.carry_len]);
                 self.shiftCarry(fed.used);
                 if (fed.blocked) {
                     self.copy.carry_rows = self.copy.carry_len != 0;
                     return .{ .used = used, .blocked = true };
                 }
-                if (fed.used == 0 and self.copy.carry_len == self.copy.carry.len) return error.TextCapacity;
+                // An incomplete row fills the buffers: they grow.
+                if (fed.used == 0 and self.copy.carry_len == self.carryBytes().len) try self.growCopy(self.copy.carry_len + 1);
             }
             return .{ .used = used };
         }
@@ -3071,7 +3351,9 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             var at: usize = 0;
             while (at < bytes.len and !self.copy.ended) {
                 const length = (try self.rowLength(bytes[at..])) orelse break;
-                if (length > line_bytes) return error.TextCapacity;
+                // A complete row longer than the buffers (it is read from
+                // the message; its fields decode into the scratch).
+                if (length > self.carryBytes().len) try self.growCopy(length);
                 const blocked = try self.copyLine(db, bytes[at..][0..length], true);
                 at += length;
                 if (blocked) return .{ .used = at, .blocked = true };
@@ -3097,7 +3379,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 const count = pg_copy.tupleFields(row, &fields);
                 var used: usize = 0;
                 for (fields[0..count], 0..) |*field, index| if (field.*) |bytes| {
-                    const out = self.copy.scratch[used..];
+                    const out = self.scratchBytes()[used..];
                     const text = T.receiveText(bytes, info.types[index], out) catch |err| return if (err == error.BufferTooSmall) error.TextCapacity else error.InvalidBinaryRepresentation;
                     if (text.len != 0 and @intFromPtr(text.ptr) == @intFromPtr(out.ptr)) used += text.len;
                     field.* = text;
@@ -3117,9 +3399,9 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             }
             const capacity = @max(info.count, 1);
             const count = if (options.format == .csv)
-                try pg_copy.csvFields(&options, line, &self.copy.scratch, fields[0..capacity])
+                try pg_copy.csvFields(&options, line, self.scratchBytes(), fields[0..capacity])
             else
-                try pg_copy.textFields(&options, line, &self.copy.scratch, fields[0..capacity]);
+                try pg_copy.textFields(&options, line, self.scratchBytes(), fields[0..capacity]);
             if (count != info.count) return error.BadCopyFormat;
             if (self.copy.header_pending) {
                 self.copy.header_pending = false;
@@ -3150,7 +3432,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 self.copy.carry_rows = false;
                 // A partial binary tuple; an open CSV quote fails in csvFields.
                 if (options.format == .binary) return error.BadCopyFormat;
-                if (try self.copyLine(db, self.copy.carry[0..length], false)) return error.WouldBlock;
+                if (try self.copyLine(db, self.carryBytes()[0..length], false)) return error.WouldBlock;
             }
             if (self.copy.binary_header) return error.BadCopyFormat;
             const copied = try db.copyEnd();
@@ -3926,6 +4208,16 @@ fn connectDenied(w: *Writer, database: []const u8) !void {
     w.end(p);
 }
 
+/// InitializeSessionUserId's refusals of an authenticated role.
+fn roleRefused(w: *Writer, err: anyerror, role: []const u8) !void {
+    var message: [160]u8 = undefined;
+    const name = role[0..@min(role.len, 64)];
+    if (err == error.RoleCannotLogin) {
+        return fatal(w, "28000", std.fmt.bufPrint(&message, "role \"{s}\" is not permitted to log in", .{name}) catch "role is not permitted to log in");
+    }
+    return fatal(w, "53300", std.fmt.bufPrint(&message, "too many connections for role \"{s}\"", .{name}) catch "too many connections for role");
+}
+
 fn authenticationFailure(w: *Writer) !void {
     return fatal(w, "28P01", "password authentication failed");
 }
@@ -3995,6 +4287,8 @@ fn defaultMessage(name: []const u8) ?[]const u8 {
         .{ "NumericCapacity", "numeric value has too many digits for this server (capacity \"numeric_digits\")" },
         .{ "WorkspaceCapacity", "statement needs more working rows than this server provides (capacity \"work_rows\" or \"result_rows\")" },
         .{ "QueryWorkLimit", "statement exceeded this server's query work limit" },
+        .{ "CopyLineCapacity", "COPY row is longer than this server's COPY line buffers (capacity \"copy_line_bytes\")" },
+        .{ "CopyLineMemory", "out of memory for a COPY row of this length (the memory budget)" },
         .{ "IndexCapacity", "out of index entries for this server (capacity \"index_entries\")" },
         .{ "SessionCapacity", "out of session slots for this server" },
         .{ "StatementCapacity", "statement is too long for this server" },
@@ -4226,6 +4520,8 @@ pub fn knownSqlstate(err: anyerror) ?[]const u8 {
     if (equal(name, "TimeZoneCapacity")) return "53200";
     if (equal(name, "StatementTooComplex")) return "54001";
     if (equal(name, "VersionCapacity")) return "53200";
+    if (equal(name, "CopyLineMemory")) return "53200";
+    if (equal(name, "CopyLineCapacity")) return "54000";
     if (equal(name, "ValueHeapCapacity")) return "53200";
     if (equal(name, "TableCapacity") or equal(name, "ColumnCapacity") or equal(name, "RowCapacity") or
         equal(name, "NameCapacity") or equal(name, "TextCapacity") or equal(name, "PredicateCapacity")) return "54000";

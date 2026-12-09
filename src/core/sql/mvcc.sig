@@ -263,6 +263,7 @@ pub fn Mvcc(comptime config: types.Config) type {
                         const table = &db.tables[entry.table];
                         table.pending_create = false;
                         table.live = false;
+                        S.releaseTypedRows(table);
                         const width: u32 = S.oidWidth(table);
                         if (db.oid_counter + types_first_oid == table.oid + width) db.oid_counter -= width;
                     },
@@ -302,6 +303,7 @@ pub fn Mvcc(comptime config: types.Config) type {
                         }
                         copy.live = false;
                         copy.pending_create = false;
+                        S.releaseTypedRows(copy);
                         db.tables[entry.old].pending_drop = false;
                     },
                     .alter_sequence => {

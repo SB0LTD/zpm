@@ -281,6 +281,321 @@ fn fixedCharacterVersions() !void {
     try change("DROP TABLE labels_bounded");
 }
 
+/// Mixed slots store every column kind: fixed payloads by their native
+/// bytes and Text-backed kinds in the wide form, through writes, replay,
+/// snapshot copies and value collection.
+fn mixedEveryKind() !void {
+    const Fixtures = struct {
+        var stores: [3]DB = @splat(.{});
+        var backing: [3][262144]u8 align(64) = undefined;
+        var heaps: [3][16384]u8 align(64) = undefined;
+        var scratch: [3][8192]u8 = undefined;
+        var values: [8192]u8 = undefined;
+    };
+    var budgets = dense;
+    budgets[0].integral_row_words = 96;
+    budgets[0].mixed_version_rows = true;
+    for (&Fixtures.stores, &Fixtures.backing, &Fixtures.heaps, &Fixtures.scratch) |*store, *backing, *heap, *scratch| {
+        const size = try DB.backingBytesFor(budgets, refs);
+        try store.bindMemoryFor(backing[0..size], budgets, refs);
+        try store.bindValueMemory(heap, scratch, 8192);
+    }
+    const primary = &Fixtures.stores[0];
+    const replica = &Fixtures.stores[1];
+    const snapshot = &Fixtures.stores[2];
+    result.bindValueMemory(&Fixtures.values);
+
+    try changeOn(primary, replica, "CREATE TABLE kinds (id INT PRIMARY KEY, n NUMERIC, u UUID, span INTERVAL, list INT[], doc JSON, host INET, at POINT)");
+    try check(primary.tables[0].mixed_version_rows and primary.tables[0].version_rows.len == 0);
+    const columns = primary.tables[0].columns[0..8];
+    try check(DB.packedRowWords(columns, false) == null and DB.packedRowWords(columns, true).? <= budgets[0].integral_row_words);
+    const long_doc = "'[" ++ ("1234567," ** 15) ++ "7]'";
+    try changeOn(primary, replica, "INSERT INTO kinds VALUES " ++
+        "(1,-12345.678,'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11',INTERVAL '1 day 02:03:04',ARRAY[1,2,3],'{\"k\":[1,2]}','10.1.2.3/24',POINT(1.5,-2)), " ++
+        "(2,NULL,NULL,NULL,ARRAY[5,NULL,7],('' || " ++ long_doc ++ ")::json,NULL,NULL), (3,0,NULL,INTERVAL '-3 months',ARRAY[]::INT[],'null','::1',NULL)");
+    try changeOn(primary, replica, "UPDATE kinds SET n=n*2, span=span+INTERVAL '1 hour' WHERE id=1");
+    try snapshot.copyFromInto(primary);
+    primary.collectValues();
+    replica.collectValues();
+    snapshot.collectValues();
+
+    const expected = [_][]const u8{
+        "1|-24691.356|a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11|1 day 03:03:04|{1,2,3}|{\"k\":[1,2]}|10.1.2.3/24|(1.5,-2)",
+        "2||||{5,NULL,7}|||",
+        "3|0||-3 mons|{}|null|::1/128|",
+    };
+    for ([_]*DB{ primary, replica, snapshot }) |store| {
+        try execute(store, "SELECT id::text||'|'||coalesce(n::text,'')||'|'||coalesce(u::text,'')||'|'||coalesce(span::text,'')||'|'||" ++
+            "coalesce(list::text,'')||'|'||CASE WHEN id=2 THEN '' ELSE coalesce(doc::text,'') END||'|'||coalesce(host::text,'')||'|'||coalesce(at::text,'') FROM kinds ORDER BY id");
+        try check(result.row_count == 3);
+        for (expected, 0..) |want, row| {
+            const got = result.rows[row].cells[0].text.slice();
+            if (!std.mem.eql(u8, got, want)) {
+                std.debug.print("row {d}: got {s}, want {s}\n", .{ row, got, want });
+                return error.MixedKindMismatch;
+            }
+        }
+        try execute(store, "SELECT length(doc::text), doc::text FROM kinds WHERE id=2");
+        try check(result.rows[0].cells[0].integer == 123 and std.mem.endsWith(u8, result.rows[0].cells[1].text.slice(), ",7]"));
+        try execute(store, "SELECT id FROM kinds WHERE u='a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AND n<0 AND host<<=inet '10.1.2.0/24'");
+        try check(result.row_count == 1 and result.rows[0].cells[0].integer == 1);
+    }
+}
+
+/// A fixed pool of equal blocks standing in for an embedder's page arenas.
+const TestArenas = struct {
+    blocks: [6][2048]u64 = undefined,
+    used: [6]bool = @splat(false),
+    charged: usize = 0,
+    limit: usize = 2048,
+    acquired: usize = 0,
+    released: usize = 0,
+
+    fn acquire(context: *anyopaque, words: usize) ?[]u64 {
+        const self: *TestArenas = @ptrCast(@alignCast(context));
+        if (words > self.limit or words > 2048) return null;
+        for (&self.blocks, &self.used) |*block, *used| if (!used.*) {
+            used.* = true;
+            self.charged += words;
+            self.acquired += 1;
+            @memset(block[0..words], 0x5a5a5a5a5a5a5a5a);
+            return block[0..words];
+        };
+        return null;
+    }
+
+    fn release(context: *anyopaque, words: []u64) void {
+        const self: *TestArenas = @ptrCast(@alignCast(context));
+        for (&self.blocks, &self.used) |*block, *used| if (used.* and @intFromPtr(block) == @intFromPtr(words.ptr)) {
+            used.* = false;
+            self.charged -= words.len;
+            self.released += 1;
+            return;
+        };
+        @panic("released memory the pool never gave");
+    }
+};
+
+/// Schema-sized typed slots: CREATE charges versions x packed words of the
+/// definition, ALTER moves the rows to the new layout (live copy and replay
+/// in place), DROP and aborted DDL return the memory, snapshot copies take
+/// their own, and a refused charge leaves no table (53200).
+fn typedSlots() !void {
+    const Fixtures = struct {
+        var stores: [3]DB = @splat(.{});
+        var backing: [3][131072]u8 align(64) = undefined;
+        var heaps: [3][16384]u8 align(64) = undefined;
+        var scratch: [3][8192]u8 = undefined;
+        var values: [8192]u8 = undefined;
+        var pools: [3]TestArenas = @splat(.{});
+        var arenas: [3]DB.RowArenas = undefined;
+    };
+    var budgets = dense;
+    for (&budgets) |*budget| budget.typed_rows = true;
+    var invalid = budgets;
+    invalid[1].integral_row_words = 4;
+    if (DB.backingBytesFor(invalid, refs)) |_| return error.TypedFixedBankAccepted else |err| try check(err == error.InvalidParameterValue);
+    // Typed slots lay out no dense rows.
+    // Typed slots lay out no dense rows and no per-column scan arrays.
+    const lanes = (8 + 8 + 4) * 8 * @sizeOf(i64);
+    try check(try DB.backingBytesFor(budgets, refs) + (16 + 16 + 8) * @sizeOf(DB.StorageVersionRow) + lanes <= try DB.backingBytesFor(dense, refs));
+    for (&Fixtures.stores, &Fixtures.backing, &Fixtures.heaps, &Fixtures.scratch, &Fixtures.pools, &Fixtures.arenas) |*store, *backing, *heap, *scratch, *pool, *arenas| {
+        const size = try DB.backingBytesFor(budgets, refs);
+        try store.bindMemoryFor(backing[0..size], budgets, refs);
+        try store.bindValueMemory(heap, scratch, 8192);
+        arenas.* = .{ .context = pool, .acquire = TestArenas.acquire, .release = TestArenas.release };
+        store.bindRowArenas(arenas);
+    }
+    const primary = &Fixtures.stores[0];
+    const replica = &Fixtures.stores[1];
+    const snapshot = &Fixtures.stores[2];
+    const pool = &Fixtures.pools[0];
+    result.bindValueMemory(&Fixtures.values);
+
+    try changeOn(primary, replica, "CREATE TABLE orders (id INT PRIMARY KEY, total NUMERIC, note TEXT, placed DATE)");
+    // Describe accepts the literals execution accepts (a bound parameter
+    // longer than text_bytes is one: the wire layer renders it in place).
+    try primary.describe("INSERT INTO orders (id, note) VALUES (9, '" ++ ("x" ** 100) ++ "')", &result);
+    const orders = primary.tables[0].columns[0..4];
+    const words = DB.packedRowWords(orders, true).?;
+    try check(primary.tables[0].version_rows.len == 0 and primary.tables[0].integral_row_words == words);
+    // The compact scan holds one lane per column of the definition.
+    try check(primary.tables[0].scan_columns == 4 and primary.tables[0].scan_values.len == primary.tables[0].rows.len * 4);
+    const charge = try DB.typedRowWords(&primary.tables[0], orders);
+    try check(charge > words * 16 and charge < words * 16 + 8 * 4 * 2);
+    try check(pool.charged == charge and Fixtures.pools[1].charged == charge);
+    try changeOn(primary, replica, "INSERT INTO orders VALUES (1, 10.50, 'first', DATE '2026-01-02'), (2, NULL, '" ++ ("n" ** 90) ++ "', NULL)");
+    try changeOn(primary, replica, "UPDATE orders SET total = total + 1 WHERE id = 1");
+    // A jsonb document whose text is longer than a cell holds inline
+    // casts to text out of line.
+    try execute(primary, "SELECT length(('{\"pad\": \"" ++ ("q" ** 150) ++ "\"}'::jsonb)::text), ('[" ++ ("1, " ** 40) ++ "2]'::jsonb)::text LIKE '[1, 1, %, 2]', length(('[" ++ ("1, " ** 40) ++ "2]'::jsonb)::json::text)");
+    try check(result.rows[0].cells[0].integer == 161 and result.rows[0].cells[1].boolean and result.rows[0].cells[2].integer == 123);
+
+    // ALTER: the live copy takes a second slot of the new width, the old
+    // one is returned at reclamation; replay relayouts in place.
+    try changeOn(primary, replica, "ALTER TABLE orders ADD COLUMN status VARCHAR(8) DEFAULT 'open', ADD COLUMN items INT[]");
+    try changeOn(primary, replica, "ALTER TABLE orders ALTER COLUMN placed TYPE TIMESTAMP");
+    try changeOn(primary, replica, "UPDATE orders SET items = ARRAY[3,4] WHERE id = 2");
+    primary.collectValues();
+    replica.collectValues();
+    try snapshot.copyFromInto(primary);
+    snapshot.collectValues();
+    for ([_]*DB{ primary, replica, snapshot }) |store| {
+        try execute(store, "SELECT count(*), sum(id) FROM orders WHERE id > 0 AND id < 10");
+        try check(result.rows[0].cells[0].integer == 2 and result.rows[0].cells[1].integer == 3);
+        try execute(store, "SELECT id::text||'|'||coalesce(total::text,'')||'|'||length(note)::text||'|'||coalesce(placed::text,'')||'|'||status||'|'||coalesce(items::text,'') FROM orders ORDER BY id");
+        try check(result.row_count == 2);
+        try check(std.mem.eql(u8, result.rows[0].cells[0].text.slice(), "1|11.50|5|2026-01-02 00:00:00|open|"));
+        try check(std.mem.eql(u8, result.rows[1].cells[0].text.slice(), "2||90||open|{3,4}"));
+    }
+    var live_slots: usize = 0;
+    for (&Fixtures.pools[1].used) |used| live_slots += @intFromBool(used);
+    try check(live_slots == 1);
+
+    // A charge the embedder refuses fails CREATE with no table left.
+    pool.limit = 4;
+    if (primary.execute("CREATE TABLE wide (a TEXT, b TEXT, c TEXT)", &result)) |_| return error.UnchargedTableAccepted else |err| try check(err == error.VersionCapacity);
+    pool.limit = 2048;
+    try execute(primary, "SELECT count(*) FROM pg_class WHERE relname = 'wide'");
+    try check(result.rows[0].cells[0].integer == 0);
+
+    // DROP returns the memory once no snapshot holds the table.
+    try changeOn(primary, replica, "DROP TABLE orders");
+    try changeOn(primary, replica, "CREATE TABLE tiny (id SMALLINT)");
+    const tiny = for (&replica.tables) |*table| {
+        if (table.live) break table;
+    } else return error.TinyTableMissing;
+    try check(Fixtures.pools[1].charged == try DB.typedRowWords(tiny, tiny.columns[0..1]));
+    try check(pool.acquired - pool.released <= 2);
+
+    // Functions whose result is longer than a cell holds inline keep it
+    // out of line in the statement value region.
+    const long_a = "(SELECT repeat('q', 150) AS a, decode(repeat('ab', 100), 'hex') AS x) t";
+    const long_cases = [_]struct { sql: []const u8, len: i64 }{
+        .{ .sql = "SELECT length(concat(a, 'b')) FROM " ++ long_a, .len = 151 },
+        .{ .sql = "SELECT length(concat_ws(',', a, a)) FROM " ++ long_a, .len = 301 },
+        .{ .sql = "SELECT length(encode(x, 'hex')) FROM " ++ long_a, .len = 200 },
+        .{ .sql = "SELECT length(replace(encode(x, 'base64'), chr(10), '')) FROM " ++ long_a, .len = 136 },
+        .{ .sql = "SELECT length(encode(x, 'escape')) FROM " ++ long_a, .len = 400 },
+        .{ .sql = "SELECT length(to_json(a)::text) FROM " ++ long_a, .len = 152 },
+        .{ .sql = "SELECT length(to_jsonb(a)::text) FROM " ++ long_a, .len = 152 },
+        .{ .sql = "SELECT length(jsonb_build_object('a', a)::text) FROM " ++ long_a, .len = 159 },
+        .{ .sql = "SELECT length(json_build_object('a', a)::text) FROM " ++ long_a, .len = 160 },
+        .{ .sql = "SELECT length(jsonb_set('{\"k\": 1}', '{k2}', to_jsonb(a))::text) FROM " ++ long_a, .len = 168 },
+        .{ .sql = "SELECT length(json_agg(a)::text) FROM (VALUES (repeat('q', 150)), (repeat('r', 150))) v(a)", .len = 308 },
+        .{ .sql = "SELECT length(jsonb_agg(a)::text) FROM (VALUES (repeat('q', 150)), (repeat('r', 150))) v(a)", .len = 308 },
+        .{ .sql = "SELECT length(xmlelement(name e, a)::text) FROM " ++ long_a, .len = 157 },
+        .{ .sql = "SELECT length(format('%s-%s', a, a)) FROM " ++ long_a, .len = 301 },
+        .{ .sql = "SELECT length(regexp_replace(a, 'q', 'rr', 'g')) FROM " ++ long_a, .len = 300 },
+        .{ .sql = "SELECT length(translate(a, 'q', 'z')) FROM " ++ long_a, .len = 150 },
+        // Arguments that spill themselves while the result is being built.
+        .{ .sql = "SELECT length(concat(a || '1', 'mid', a || '2')) FROM " ++ long_a, .len = 305 },
+        .{ .sql = "SELECT length(format('%s|%s|%5L', a || '1', a || '2', 'ab')) FROM " ++ long_a, .len = 309 },
+        .{ .sql = "SELECT length(json_build_object('k', a || '1', 'j', a || '2')::text) FROM " ++ long_a, .len = 322 },
+        .{ .sql = "SELECT length(jsonb_build_array(a || '1', a || '2')::text) FROM " ++ long_a, .len = 310 },
+        .{ .sql = "SELECT length(xmlelement(name e, a || '1', a)::text) FROM " ++ long_a, .len = 308 },
+        .{ .sql = "SELECT length(regexp_substr(a || 'z', 'q+z')) FROM " ++ long_a, .len = 151 },
+        .{ .sql = "SELECT length(json_agg(a)::text) FROM (VALUES (repeat('q', 700)), (repeat('r', 700))) v(a)", .len = 1408 },
+        .{ .sql = "SELECT length(jsonb_agg(a)::text) FROM (VALUES (repeat('q', 700)), (repeat('r', 700))) v(a)", .len = 1408 },
+        .{ .sql = "SELECT length(json_object_agg(k, a)::text) FROM (VALUES ('x', repeat('q', 700)), ('y', repeat('r', 700))) v(k, a)", .len = 1422 },
+        .{ .sql = "SELECT length(to_json(repeat('q', 700))::text)", .len = 702 },
+        .{ .sql = "SELECT length(quote_nullable(a)) FROM " ++ long_a, .len = 152 },
+        .{ .sql = "SELECT length(encode(decode(encode(x, 'base64'), 'base64'), 'hex')) FROM " ++ long_a, .len = 200 },
+        .{ .sql = "SELECT length(jsonb_extract_path_text(jsonb_build_object('k', a), 'k')) FROM " ++ long_a, .len = 150 },
+        .{ .sql = "SELECT length(jsonb_extract_path(jsonb_build_object('k', a), 'k')::text) FROM " ++ long_a, .len = 152 },
+        // Set-returning functions' long values.
+        .{ .sql = "SELECT length(e.value) FROM jsonb_each_text(jsonb_build_object('k', repeat('q', 150))) e", .len = 150 },
+        .{ .sql = "SELECT length(e::text) FROM jsonb_array_elements(jsonb_build_array(repeat('q', 150))) e", .len = 152 },
+        .{ .sql = "SELECT length(x) FROM string_to_table(repeat('q', 150) || ',b', ',') x LIMIT 1", .len = 150 },
+        // A row that fits a cell whose JSON does not.
+        .{ .sql = "SELECT length(row_to_json(w)::text) FROM wide_numbers w", .len = 67 },
+    };
+    try execute(primary, "CREATE TABLE wide_numbers (a BIGINT, b BIGINT, c BIGINT)");
+    try execute(primary, "INSERT INTO wide_numbers VALUES (12345678901234567, 22345678901234567, 32345678901234567)");
+    for (long_cases) |case| {
+        try execute(primary, case.sql);
+        if (result.rows[0].cells[0] != .integer or result.rows[0].cells[0].integer != case.len)
+            std.debug.print("{s}: {any}\n", .{ case.sql, result.rows[0].cells[0] });
+        try check(result.rows[0].cells[0] == .integer and result.rows[0].cells[0].integer == case.len);
+    }
+
+    // Arrays and records longer than a cell holds inline live out of line:
+    // built by ARRAY[], array functions, array_agg, array input and casts,
+    // stored in the value heap, logged element by element and rebuilt by
+    // replay, copied by snapshots and kept alive by collections.
+    try changeOn(primary, replica, "CREATE TABLE arrs (id INT PRIMARY KEY, a TEXT, tags TEXT[], nums INT[])");
+    try changeOn(primary, replica, "INSERT INTO arrs VALUES (1, repeat('a', 300), " ++
+        "ARRAY[repeat('x', 100), repeat('y', 100), 'short', NULL, repeat('z', 100), repeat('w', 100)], array_fill(7, ARRAY[40]))");
+    try changeOn(primary, replica, "UPDATE arrs SET tags = array_append(tags, repeat('v', 100)), nums = nums || 99 WHERE id = 1");
+    try changeOn(primary, replica, "INSERT INTO arrs VALUES (2, 'b', ('{' || repeat('q', 100) || ',\"' || repeat('r', 100) || '\"}')::text[], " ++
+        "string_to_array(repeat('12,', 30) || '13', ',')::int[])");
+    try changeOn(primary, replica, "INSERT INTO arrs VALUES (3, 'c', '{\"" ++ ("s" ** 120) ++ "\",t}', '{" ++ ("1," ** 40) ++ "2}')");
+    try changeOn(primary, replica, "UPDATE arrs SET a = a || 'q' WHERE id = 2");
+    primary.collectValues();
+    replica.collectValues();
+    try snapshot.copyFromInto(primary);
+    snapshot.collectValues();
+    for ([_]*DB{ primary, replica, snapshot }) |store| {
+        try execute(store, "SELECT cardinality(tags), length(tags[1]), tags[3], tags[4] IS NULL, length(tags[7]), cardinality(nums), nums[41] FROM arrs WHERE id = 1");
+        const row = &result.rows[0].cells;
+        try check(row[0].integer == 7 and row[1].integer == 100 and std.mem.eql(u8, row[2].text.slice(), "short") and row[3].boolean);
+        try check(row[4].integer == 100 and row[5].integer == 41 and row[6].integer == 99);
+        try execute(store, "SELECT length(tags::text), length(nums::text), tags[1] = repeat('x', 100) FROM arrs WHERE id = 1");
+        try check(row[0].integer == 517 and row[1].integer == 84 and row[2].boolean);
+        try execute(store, "SELECT cardinality(tags), length(tags[2]), cardinality(nums), nums[31], a FROM arrs WHERE id = 2");
+        try check(row[0].integer == 2 and row[1].integer == 100 and row[2].integer == 31 and row[3].integer == 13 and std.mem.eql(u8, row[4].text.slice(), "bq"));
+        try execute(store, "SELECT length(tags[1]), tags[2], cardinality(nums), length(nums::text) FROM arrs WHERE id = 3");
+        try check(row[0].integer == 120 and std.mem.eql(u8, row[1].text.slice(), "t") and row[2].integer == 41 and row[3].integer == 83);
+        // array_agg over long values and of long arrays' elements.
+        try execute(store, "SELECT length(array_agg(a ORDER BY id)::text), length(array_agg(tags[1] ORDER BY id)::text) FROM arrs");
+        try check(row[0].integer == 307 and row[1].integer == 324);
+        // ARRAY[] whose elements spill while it is written.
+        try execute(store, "SELECT length(ARRAY[a, a || 'x', 'c']::text), cardinality(ARRAY[tags, tags]), length((ARRAY[tags, tags])[2][7]) FROM arrs WHERE id = 1");
+        try check(row[0].integer == 606 and row[1].integer == 14 and row[2].integer == 100);
+        // Array functions over long arrays.
+        try execute(store, "SELECT cardinality(array_remove(tags, 'short')), cardinality(array_cat(tags, tags)), cardinality(array_prepend('p', tags)), " ++
+            "cardinality(trim_array(tags, 2)), cardinality(array_reverse(tags)), (array_reverse(tags))[1] = repeat('v', 100), " ++
+            "cardinality(array_replace(nums, 7, 8)), length(array_to_string(tags[1:2], ',')) FROM arrs WHERE id = 1");
+        try check(row[0].integer == 6 and row[1].integer == 14 and row[2].integer == 8 and row[3].integer == 5 and row[4].integer == 7 and row[5].boolean);
+        try check(row[6].integer == 41 and row[7].integer == 201);
+        try execute(store, "SELECT cardinality(regexp_split_to_array(a || 'b' || a, 'b')), length((regexp_split_to_array(a || 'b' || a, 'b'))[2]), " ++
+            "length((regexp_match(a, '(a+)'))[1]) FROM arrs WHERE id = 1");
+        try check(row[0].integer == 2 and row[1].integer == 300 and row[2].integer == 300);
+        // Records with a field longer than a cell.
+        try execute(store, "SELECT row_to_json(t)::text LIKE '{%:1,%:\"' || repeat('a', 300) || '\"}' FROM (SELECT id, a FROM arrs WHERE id = 1) t");
+        try check(row[0].boolean);
+        try execute(store, "SELECT row_to_json(arrs)::text LIKE '{\"id\":1,\"a\":\"' || repeat('a', 300) || '\",\"tags\":[\"' || repeat('x', 100) || '\",%,null,%,99]}' FROM arrs WHERE id = 1");
+        try check(row[0].boolean);
+        try execute(store, "SELECT length(ROW(a, tags)::text) FROM arrs WHERE id = 3");
+        try check(row[0].integer == 130);
+        // Whole-row text and a long bytea inside JSON.
+        try execute(store, "SELECT arrs::text LIKE '(1,' || repeat('a', 300) || ',%' , length(to_json(decode(repeat('ab', 200), 'hex'))::text) FROM arrs WHERE id = 1");
+        try check(row[0].boolean and row[1].integer == 405);
+        // json (text) operators extract strings longer than a cell.
+        try execute(store, "SELECT length(('{\"k\": \"' || a || '\"}')::json ->> 'k'), length((('{\"k\": \"' || a || '\"}')::json -> 'k')::text), " ++
+            "length(('{\"a\": {\"b\": \"' || a || '\"}}')::json #>> '{a,b}') FROM arrs WHERE id = 1");
+        try check(row[0].integer == 300 and row[1].integer == 302 and row[2].integer == 300);
+        try execute(store, "SELECT length(ARRAY(SELECT a FROM arrs ORDER BY id)::text)");
+        try check(row[0].integer == 307);
+    }
+
+    // A composite column whose value is longer than a cell (tag 57 rebuilt
+    // out of line by replay).
+    try execute(primary, "DROP TABLE wide_numbers");
+    try changeOn(primary, replica, "CREATE TYPE pair AS (x TEXT, n INT)");
+    try changeOn(primary, replica, "CREATE TABLE recs (id INT PRIMARY KEY, p pair)");
+    try changeOn(primary, replica, "INSERT INTO recs VALUES (1, ROW(repeat('m', 200), 5)::pair), (2, ROW('s', 1)::pair)");
+    try changeOn(primary, replica, "UPDATE recs SET p = ROW((p).x || 'n', (p).n + 1)::pair WHERE id = 1");
+    primary.collectValues();
+    replica.collectValues();
+    for ([_]*DB{ primary, replica }) |store| {
+        try execute(store, "SELECT length((p).x), (p).n, length(p::text) FROM recs ORDER BY id");
+        try check(result.row_count == 2);
+        try check(result.rows[0].cells[0].integer == 201 and result.rows[0].cells[1].integer == 6 and result.rows[0].cells[2].integer == 205);
+        try check(result.rows[1].cells[0].integer == 1 and result.rows[1].cells[1].integer == 1);
+    }
+}
+
 fn mixedPayloads() !void {
     const Fixtures = struct {
         var stores: [3]DB = @splat(.{});
@@ -401,5 +716,7 @@ pub fn main() !void {
     }
     try remapSnapshot();
     try mixedPayloads();
+    try mixedEveryKind();
+    try typedSlots();
     std.debug.print("{{\"suite\":\"sql-integral-versions\",\"pass\":true,\"assertions\":{d},\"saved_bytes\":{d},\"fact_payload_bytes\":48}}\n", .{ assertions, saving });
 }

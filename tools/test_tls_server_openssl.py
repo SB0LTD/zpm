@@ -91,19 +91,19 @@ def run_logged(command, path):
     return result.stdout
 
 
-def exchange(openssl, binary, ca, directory, *, mode, expected, offer=None):
+def exchange(openssl, binary, ca, directory, *, mode, expected, offer=None, groups="X25519"):
     directory.mkdir()
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
         listener.settimeout(15)
         command = [openssl, "s_client", "-quiet", "-connect", f"127.0.0.1:{listener.getsockname()[1]}",
-                   "-tls1_3", "-groups", "X25519", "-ciphersuites", "TLS_AES_128_GCM_SHA256",
+                   "-tls1_3", "-groups", groups, "-ciphersuites", "TLS_AES_128_GCM_SHA256",
                    "-sigalgs", "ecdsa_secp256r1_sha256", "-servername", "localhost",
                    "-CAfile", ca, "-verify_hostname", "localhost", "-verify_return_error"]
         if offer is not None:
             command.extend(("-alpn", offer))
-        if expected == "selected":
+        if expected in ("selected", "retry"):
             command.extend(("-msg", "-msgfile", directory / "openssl-handshake.log"))
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as client:
             try:
@@ -133,6 +133,15 @@ def exchange(openssl, binary, ca, directory, *, mode, expected, offer=None):
             alpn = bytes.fromhex("08 00 00 13 00 11 00 10 00 0d 00 0b 0a") + b"postgresql"
             passed = (client.returncode == 0 and server.returncode == 0 and output == b"ZPM TLS response\n"
                       and encrypted_extensions is not None and bytes.fromhex(encrypted_extensions[1].decode()) == alpn)
+        elif expected == "retry":
+            # A share only for the first (unsupported) group: HelloRetryRequest,
+            # then a second ClientHello with the requested share.
+            transcript = (directory / "openssl-handshake.log").read_bytes()
+            hellos = re.findall(rb"^>>> [^\n]*, ClientHello", transcript, re.M)
+            passed = (client.returncode == 0 and server.returncode == 0 and output == b"ZPM TLS response\n"
+                      and len(hellos) == 2 and bytes.fromhex(HRR_RANDOM) in transcript_bytes(transcript))
+        elif expected == "refused":
+            passed = client.returncode != 0 and server.returncode != 0 and output == b""
         else:
             passed = client.returncode == 0 and server.returncode == 0 and output == b"ZPM TLS response\n"
         (directory / "openssl-stdout.log").write_bytes(output)
@@ -140,7 +149,16 @@ def exchange(openssl, binary, ca, directory, *, mode, expected, offer=None):
             raise RuntimeError(f"TLS exchange failed. Client {client.returncode}, server {server.returncode}. See {directory}")
         return {"policy": mode, "offer": offer, "expected": expected, "client_exit": client.returncode,
                 "server_exit": server.returncode, "fatal_alert": alert,
-                "after_key_update": None if alert is not None else "ZPM TLS response\n"}
+                "after_key_update": None if alert is not None or expected == "refused" else "ZPM TLS response\n"}
+
+
+HRR_RANDOM = "cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c"
+
+
+def transcript_bytes(transcript):
+    """The hex dump lines of an OpenSSL -msg log as bytes."""
+    lines = re.findall(rb"^[ \t]+((?:[0-9a-f]{2} ?)+)\r?$", transcript, re.M | re.I)
+    return bytes.fromhex(b" ".join(lines).decode("ascii"))
 
 
 def main():
@@ -161,7 +179,10 @@ def main():
                  b"application rejects invalid key updates",
                  b"application reserves the last send record",
                  b"ALPN validates opaque offers to the end of the vector",
-                 b"ALPN accounts for an opaque selected protocol in its protected flight"):
+                 b"ALPN accounts for an opaque selected protocol in its protected flight",
+                 b"HelloRetryRequest for X25519: message_hash transcript",
+                 b"HelloRetryRequest for P-256 without a session id",
+                 b"a second ClientHello must answer the HelloRetryRequest exactly"):
         if not any(name in line and line.endswith(b"...OK") for line in tests.splitlines()):
             raise RuntimeError(f"Sig did not execute and pass {name!r}. See {directory / 'unit.log'}")
     ca, fixture = identity(args.openssl, directory)
@@ -179,6 +200,14 @@ def main():
     )
     results = {name: exchange(args.openssl, binary, ca, directory / name, mode=mode, expected=expected, offer=offer)
                for name, mode, expected, offer in cases}
+    group_cases = (
+        ("retry-x25519", "retry", "P-384:X25519"),
+        ("retry-p256", "retry", "P-384:P-256"),
+        ("no-common-group", "refused", "P-384"),
+    )
+    group_results = {name: exchange(args.openssl, binary, ca, directory / name, mode="disabled", expected=expected,
+                                    groups=groups)
+                     for name, expected, groups in group_cases}
     report = {
         "passed": True,
         "source": capture(["git", "-C", ROOT, "rev-parse", "HEAD"]).decode().strip(),
@@ -187,6 +216,7 @@ def main():
         "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
         "received_after_key_update": results["default-no-offer"]["after_key_update"],
         "alpn_cases": results,
+        "group_cases": group_results,
         "max_transport_io_fragment_bytes": 7,
     }
     (directory / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

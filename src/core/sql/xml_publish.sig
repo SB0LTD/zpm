@@ -7,26 +7,9 @@ const types = @import("types.sig");
 const xml = @import("xml.sig");
 const Error = types.Error;
 
-pub const Out = struct {
-    bytes: []u8,
-    len: usize = 0,
-
-    pub fn add(self: *Out, data: []const u8) Error!void {
-        if (data.len > self.bytes.len - self.len) return error.TextCapacity;
-        @memcpy(self.bytes[self.len..][0..data.len], data);
-        self.len += data.len;
-    }
-
-    pub fn byte(self: *Out, c: u8) Error!void {
-        if (self.len == self.bytes.len) return error.TextCapacity;
-        self.bytes[self.len] = c;
-        self.len += 1;
-    }
-
-    pub fn slice(self: *const Out) []const u8 {
-        return self.bytes[0..self.len];
-    }
-};
+/// The string functions' bounded buffer (so a result may outgrow a cell:
+/// value.Growing).
+pub const Out = @import("functions_string.sig").Out;
 
 fn nameStart(c: u8) bool {
     return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_' or c == ':' or c >= 0x80;

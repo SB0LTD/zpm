@@ -57,6 +57,8 @@ pub const View = enum(u8) { pg_type, pg_namespace, pg_class, pg_attribute, pg_in
     pg_publication_rel, pg_publication_namespace, pg_settings, pg_depend, pg_tablespace, pg_foreign_table,
     pg_init_privs, pg_cast, pg_transform, pg_language, pg_operator, pg_opclass, pg_opfamily, pg_ts_parser, pg_ts_template, pg_ts_dict, pg_ts_config, pg_default_acl, pg_conversion, pg_range, pg_event_trigger, pg_partitioned_table, pg_subscription,
     pg_seclabel, pg_shseclabel, pg_seclabels, pg_db_role_setting, pg_amop, pg_amproc, pg_largeobject, pg_largeobject_metadata, sequence_state, pg_parameter_acl,
+    // Role views over pg_authid (roles lane, 0.5.0).
+    pg_user, pg_shadow, pg_group,
     // The session's open cursors (E121-08, B11 wave 5).
     pg_cursors,
     // The rest of information_schema (B11 wave 5, information_schema.sig).
@@ -83,6 +85,11 @@ pub const View = enum(u8) { pg_type, pg_namespace, pg_class, pg_attribute, pg_in
 pub const server_version = "18.7";
 pub const version_text = "PostgreSQL " ++ server_version ++ " on " ++ @tagName(@import("builtin").cpu.arch) ++ "-" ++
     @tagName(@import("builtin").os.tag) ++ ", compiled by Sig, " ++ (if (@sizeOf(usize) == 8) "64-bit" else "32-bit");
+/// version() for an embedding product (Config.product).
+pub fn productVersionText(comptime product: []const u8, comptime release: []const u8) []const u8 {
+    return product ++ " (PostgreSQL " ++ release ++ " protocol) on " ++ @tagName(@import("builtin").cpu.arch) ++ "-" ++
+        @tagName(@import("builtin").os.tag) ++ ", compiled by Sig, " ++ (if (@sizeOf(usize) == 8) "64-bit" else "32-bit");
+}
 pub const pg16_version_text = "PostgreSQL 16.0 on " ++ @tagName(@import("builtin").cpu.arch) ++ "-" ++
     @tagName(@import("builtin").os.tag) ++ ", compiled by Sig, " ++ (if (@sizeOf(usize) == 8) "64-bit" else "32-bit");
 
@@ -182,6 +189,7 @@ pub const catalog_types = [_]struct { oid: u32, name: []const u8, len: i16, cate
     .{ .oid = 2205, .name = "regclass", .len = 4, .category = 'N', .array = 2210, .input = "regclassin", .array_name = "_regclass" },
     .{ .oid = 4089, .name = "regnamespace", .len = 4, .category = 'N', .array = 4090, .input = "regnamespacein", .array_name = "_regnamespace" },
     .{ .oid = 2202, .name = "regprocedure", .len = 4, .category = 'N', .array = 2207, .input = "regprocedurein", .array_name = "_regprocedure" },
+    .{ .oid = 4096, .name = "regrole", .len = 4, .category = 'N', .array = 4097, .input = "regrolein", .array_name = "_regrole" },
 };
 
 pub fn builtinRoutineName(oid: u32) ?[]const u8 {
@@ -975,6 +983,8 @@ const pg_subscription_columns = [_]ViewColumn{
     col("subsynccommit", .text), col("subpublications", text_array), col("suborigin", .text),
 };
 const pg_roles_columns = [_]ViewColumn{ col("rolname", .name), col("rolsuper", .boolean), col("rolinherit", .boolean), col("rolcreaterole", .boolean), col("rolcreatedb", .boolean), col("rolcanlogin", .boolean), col("rolreplication", .boolean), col("rolconnlimit", .int4), col("rolpassword", .text), col("rolvaliduntil", .timestamptz), col("rolbypassrls", .boolean), col("rolconfig", text_array), col("oid", .oid) };
+const pg_shadow_columns = [_]ViewColumn{ col("usename", .name), col("usesysid", .oid), col("usecreatedb", .boolean), col("usesuper", .boolean), col("userepl", .boolean), col("usebypassrls", .boolean), col("passwd", .text), col("valuntil", .timestamptz), col("useconfig", text_array) };
+const pg_group_columns = [_]ViewColumn{ col("groname", .name), col("grosysid", .oid), col("grolist", oid_array) };
 const pg_authid_columns = [_]ViewColumn{ col("oid", .oid), col("rolname", .name), col("rolsuper", .boolean), col("rolinherit", .boolean), col("rolcreaterole", .boolean), col("rolcreatedb", .boolean), col("rolcanlogin", .boolean), col("rolreplication", .boolean), col("rolbypassrls", .boolean), col("rolconnlimit", .int4), col("rolpassword", .text), col("rolvaliduntil", .timestamptz) };
 const pg_auth_members_columns = [_]ViewColumn{ col("oid", .oid), col("roleid", .oid), col("member", .oid), col("grantor", .oid), col("admin_option", .boolean), col("inherit_option", .boolean), col("set_option", .boolean) };
 const pg_policy_columns = [_]ViewColumn{ col("oid", .oid), col("polname", .name), col("polrelid", .oid), col("polcmd", .pg_internal_char), col("polpermissive", .boolean), col("polroles", oid_array), col("polqual", .text), col("polwithcheck", .text) };
@@ -1103,6 +1113,8 @@ pub fn viewColumns(view: View) []const ViewColumn {
         .pg_rules => &pg_rules_columns,
         .pg_roles => &pg_roles_columns,
         .pg_authid => &pg_authid_columns,
+        .pg_user, .pg_shadow => &pg_shadow_columns,
+        .pg_group => &pg_group_columns,
         .pg_auth_members => &pg_auth_members_columns,
         .pg_policy => &pg_policy_columns,
         .pg_policies => &pg_policies_columns,
@@ -1134,6 +1146,7 @@ pub fn findView(schema: ?[]const u8, name: []const u8) ?View {
         .pg_tablespace, .pg_foreign_table, .pg_roles, .pg_authid, .pg_auth_members, .pg_policy, .pg_policies, .pg_description, .pg_shdescription, .pg_foreign_data_wrapper, .pg_foreign_server, .pg_publication, .pg_publication_rel, .pg_publication_namespace, .pg_extension, .pg_tables,
         .pg_init_privs, .pg_cast, .pg_transform, .pg_language, .pg_operator, .pg_opclass, .pg_opfamily, .pg_ts_parser, .pg_ts_template, .pg_ts_dict, .pg_ts_config, .pg_default_acl, .pg_conversion, .pg_range, .pg_event_trigger, .pg_partitioned_table, .pg_subscription,
         .pg_seclabel, .pg_shseclabel, .pg_seclabels, .pg_db_role_setting, .pg_amop, .pg_amproc, .pg_largeobject, .pg_largeobject_metadata, .pg_parameter_acl,
+        .pg_user, .pg_shadow, .pg_group,
         .pg_cursors,
         .pg_stat_activity, .pg_locks, .pg_stat_all_tables, .pg_stat_user_tables, .pg_statio_all_tables, .pg_statio_user_tables,
         .pg_stat_database, .pg_stat_all_indexes, .pg_stat_user_indexes, .pg_statio_all_indexes, .pg_statio_user_indexes,

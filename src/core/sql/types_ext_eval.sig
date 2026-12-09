@@ -169,6 +169,8 @@ pub fn TypesExt(comptime config: types.Config, comptime E: type) type {
                         try out.add("</element>");
                     }
                 },
+                // Text (of any length: out of line too) as is.
+                .text => |*value_text| if (escape) try P.text(value_text.slice(), out) else try out.add(value_text.slice()),
                 else => {
                     var buffer: [Io.format_bytes]u8 = undefined;
                     var shown = try Io.format(cell, false, session, &buffer);
@@ -190,101 +192,126 @@ pub fn TypesExt(comptime config: types.Config, comptime E: type) type {
             }
         }
 
-        fn xmlCell(out: *const P.Out, text: *V.Text) V.Cell {
-            text.len = out.len;
-            return .{ .xml = text.* };
+        /// XMLELEMENT, XMLFOREST, XMLCONCAT, XMLCOMMENT, XMLPI, XMLROOT. A
+        /// result longer than a cell is out of line (Io.Growing).
+        pub fn xmlCall(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            var result: Io.Growing = undefined;
+            result.init(ctx.session);
+            var evaluating = false;
+            const built = xmlInto(ctx, n, &result, &evaluating) catch |err| {
+                if (evaluating) {
+                    result.discard();
+                    return err;
+                }
+                return result.failure(err);
+            };
+            if (!built) {
+                result.discard();
+                return .null_value;
+            }
+            return .{ .xml = try result.finish(ctx.session) };
         }
 
-        /// XMLELEMENT, XMLFOREST, XMLCONCAT, XMLCOMMENT, XMLPI, XMLROOT.
-        pub fn xmlCall(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
-            var text: V.Text = .{};
-            var out: P.Out = .{ .bytes = &text.bytes };
+        /// An argument, evaluated with the output so far held (it may spill
+        /// into the statement value region itself).
+        fn heldEval(ctx: *const E.Context, id: u16, result: *Io.Growing, evaluating: *bool) Error!V.Cell {
+            result.hold();
+            evaluating.* = true;
+            const cell = try E.eval(ctx, id);
+            evaluating.* = false;
+            try result.rejoin();
+            return cell;
+        }
+
+        /// The SQL/XML function's text into `result`; false: NULL.
+        fn xmlInto(ctx: *const E.Context, n: *const ast.Node, result: *Io.Growing, evaluating: *bool) Error!bool {
+            const out = &result.out;
             var name_buffer: [256]u8 = undefined;
             switch (n.func) {
                 .xmlelement => {
                     const element = try identText(ctx, node(ctx, n.b).name, &name_buffer);
                     try out.byte('<');
                     const name_start = out.len;
-                    try P.name(element, &out);
+                    try P.name(element, out);
                     const name_end = out.len;
                     var item = node(ctx, n.b).next;
                     for (0..@as(usize, @intCast(n.integer))) |_| {
                         const attribute = node(ctx, item);
-                        const cell = try E.eval(ctx, attribute.b);
+                        const cell = try heldEval(ctx, attribute.b, result, evaluating);
                         if (cell != .null_value) {
                             try out.byte(' ');
-                            try P.name(try identText(ctx, attribute.name, &name_buffer), &out);
+                            try P.name(try identText(ctx, attribute.name, &name_buffer), out);
                             try out.add("=\"");
                             var value_text: V.Text = .{};
                             var value_out: P.Out = .{ .bytes = &value_text.bytes };
                             try xmlValue(&cell, false, ctx.session, &value_out);
-                            try P.attribute(value_out.slice(), &out);
+                            try P.attribute(value_out.slice(), out);
                             try out.byte('"');
                         }
                         item = attribute.next;
                     }
                     var content = false;
                     while (item != none) : (item = node(ctx, item).next) {
-                        const cell = try E.eval(ctx, item);
+                        const cell = try heldEval(ctx, item, result, evaluating);
                         if (cell == .null_value) continue;
                         if (!content) try out.byte('>');
                         content = true;
-                        try xmlValue(&cell, true, ctx.session, &out);
+                        try xmlValue(&cell, true, ctx.session, out);
                     }
-                    if (!content) return blk: {
+                    if (!content) {
                         try out.add("/>");
-                        break :blk xmlCell(&out, &text);
-                    };
+                        return true;
+                    }
                     try out.add("</");
                     var tag: [512]u8 = undefined;
                     const tag_len = name_end - name_start;
                     if (tag_len > tag.len) return error.TextCapacity;
-                    @memcpy(tag[0..tag_len], text.bytes[name_start..name_end]);
+                    @memcpy(tag[0..tag_len], out.bytes[name_start..name_end]);
                     try out.add(tag[0..tag_len]);
                     try out.byte('>');
-                    return xmlCell(&out, &text);
+                    return true;
                 },
                 .xmlforest => {
                     var any = false;
                     var item = n.b;
                     while (item != none) : (item = node(ctx, item).next) {
                         const attribute = node(ctx, item);
-                        const cell = try E.eval(ctx, attribute.b);
+                        const cell = try heldEval(ctx, attribute.b, result, evaluating);
                         if (cell == .null_value) continue;
                         any = true;
                         const tag = try identText(ctx, attribute.name, &name_buffer);
                         try out.byte('<');
-                        try P.name(tag, &out);
+                        try P.name(tag, out);
                         try out.byte('>');
-                        try xmlValue(&cell, true, ctx.session, &out);
+                        try xmlValue(&cell, true, ctx.session, out);
                         try out.add("</");
-                        try P.name(tag, &out);
+                        try P.name(tag, out);
                         try out.byte('>');
                     }
-                    return if (any) xmlCell(&out, &text) else .null_value;
+                    return any;
                 },
                 .xmlconcat => {
                     var any = false;
                     var item = n.b;
                     while (item != none) : (item = node(ctx, item).next) {
-                        const cell = try E.eval(ctx, item);
+                        const cell = try heldEval(ctx, item, result, evaluating);
                         if (cell == .null_value) continue;
                         any = true;
                         try out.add(cell.xml.slice());
                     }
-                    return if (any) xmlCell(&out, &text) else .null_value;
+                    return any;
                 },
                 .xmlcomment => {
-                    const cell = try E.eval(ctx, n.b);
-                    if (cell == .null_value) return .null_value;
+                    const cell = try heldEval(ctx, n.b, result, evaluating);
+                    if (cell == .null_value) return false;
                     // xmltext(text) shares the node: its text, escaped.
                     var called: [16]u8 = undefined;
                     if (types.same(try identText(ctx, n.name, &called), "xmltext")) {
-                        try P.text(cell.text.slice(), &out);
-                        return xmlCell(&out, &text);
+                        try P.text(cell.text.slice(), out);
+                        return true;
                     }
-                    try P.comment(cell.text.slice(), &out);
-                    return xmlCell(&out, &text);
+                    try P.comment(cell.text.slice(), out);
+                    return true;
                 },
                 .xmlpi => {
                     const target = try identText(ctx, node(ctx, n.b).name, &name_buffer);
@@ -292,33 +319,33 @@ pub fn TypesExt(comptime config: types.Config, comptime E: type) type {
                     var content: ?[]const u8 = null;
                     var cell: V.Cell = .null_value;
                     if (content_id != none) {
-                        cell = try E.eval(ctx, content_id);
+                        cell = try heldEval(ctx, content_id, result, evaluating);
                         if (cell == .null_value) {
                             // The target is still checked (2200T).
                             if (types.keyword(target, "xml")) return error.InvalidXmlProcessingInstruction;
-                            return .null_value;
+                            return false;
                         }
                         content = cell.text.slice();
                     }
-                    try P.processingInstruction(target, content, &out);
-                    return xmlCell(&out, &text);
+                    try P.processingInstruction(target, content, out);
+                    return true;
                 },
                 .xmlroot => {
-                    const cell = try E.eval(ctx, n.b);
+                    const cell = try heldEval(ctx, n.b, result, evaluating);
                     var version: ?[]const u8 = null;
                     var version_cell: V.Cell = .null_value;
                     if (n.integer & 1 != 0) {
-                        version_cell = try E.eval(ctx, node(ctx, n.b).next);
+                        version_cell = try heldEval(ctx, node(ctx, n.b).next, result, evaluating);
                         if (version_cell != .null_value) version = version_cell.text.slice();
                     }
-                    if (cell == .null_value) return .null_value;
+                    if (cell == .null_value) return false;
                     const standalone: ?bool = switch ((n.integer >> 1) & 3) {
                         1 => true,
                         2 => false,
                         else => null,
                     };
-                    try P.root(cell.xml.slice(), version, standalone, &out);
-                    return xmlCell(&out, &text);
+                    try P.root(cell.xml.slice(), version, standalone, out);
+                    return true;
                 },
                 else => return error.UnsupportedStatement,
             }
@@ -327,13 +354,16 @@ pub fn TypesExt(comptime config: types.Config, comptime E: type) type {
         /// XMLAGG: the concatenation of the non-NULL inputs.
         pub fn xmlAggregate(cells: []const V.Cell, handles: []const u32, session: *const value.Session) Error!V.Cell {
             if (handles.len == 0) return .null_value;
-            var text: V.Text = .{};
-            var out: P.Out = .{ .bytes = &text.bytes };
+            var result: Io.Growing = undefined;
+            result.init(session);
             for (handles) |handle| {
-                try session.checkpoint();
-                try out.add(cells[handle].xml.slice());
+                session.checkpoint() catch |err| {
+                    result.discard();
+                    return err;
+                };
+                result.out.add(cells[handle].xml.slice()) catch |err| return result.failure(err);
             }
-            return xmlCell(&out, &text);
+            return .{ .xml = try result.finish(session) };
         }
 
         fn rangeCell(range: *const R.Range) Error!V.Cell {

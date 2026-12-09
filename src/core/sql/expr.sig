@@ -583,7 +583,7 @@ pub fn Eval(comptime config: types.Config) type {
                 'f' => "X",
                 'T', 'l' => "U",
                 'n' => "UC",
-                'r' => "arwdDxt",
+                'r' => if (ctx.session.postgres_version_num >= 170000) "arwdDxtm" else "arwdDxt",
                 's' => "rwU",
                 't' => "C",
                 'F', 'S' => "U",
@@ -635,8 +635,8 @@ pub fn Eval(comptime config: types.Config) type {
             switch (n.func) {
                 .current_database => return textCell(ctx.session.database),
                 .version => return switch (ctx.session.postgres_version_num) {
-                    160000 => textCell(catalog.pg16_version_text),
-                    180007 => textCell(catalog.version_text),
+                    160000 => textCell(if (config.product.len == 0) catalog.pg16_version_text else comptime catalog.productVersionText(config.product, "16.0")),
+                    180007 => textCell(if (config.product.len == 0) catalog.version_text else comptime catalog.productVersionText(config.product, catalog.server_version)),
                     else => error.InvalidParameterValue,
                 },
                 // The first schema of the search path (ddl-dml, wave 4).
@@ -701,6 +701,8 @@ pub fn Eval(comptime config: types.Config) type {
                         };
                         if (found) |oid| return .{ .integer = oid };
                     };
+                    // Catalog-only types (regclass, regnamespace, regrole, ...).
+                    if (types.regtypeInput(first.text.slice())) |oid| return .{ .integer = oid } else |_| {}
                     if (n.func == .to_regtype) return .null_value;
                     return error.UndefinedObject;
                 },
@@ -754,6 +756,21 @@ pub fn Eval(comptime config: types.Config) type {
                     if (first.integer == 0) return textCell("-");
                     const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
                     const name = hook.procedure_name orelse return error.UnsupportedStatement;
+                    var buffer: [config.text_bytes]u8 = undefined;
+                    if (first.integer < 0 or first.integer > 0xffffffff) return digitsCell(first.integer);
+                    const length = try name(hook.ptr, @intCast(first.integer), &buffer) orelse return digitsCell(first.integer);
+                    return textCell(buffer[0..length]);
+                },
+                .to_regrole, .regrole_in => {
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    const lookup = hook.role_lookup orelse return error.UnsupportedStatement;
+                    const oid = try lookup(hook.ptr, first.text.slice(), n.func == .regrole_in) orelse return .null_value;
+                    return .{ .integer = oid };
+                },
+                .regrole_out => {
+                    if (first.integer == 0) return textCell("-");
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    const name = hook.role_name orelse return error.UnsupportedStatement;
                     var buffer: [config.text_bytes]u8 = undefined;
                     if (first.integer < 0 or first.integer > 0xffffffff) return digitsCell(first.integer);
                     const length = try name(hook.ptr, @intCast(first.integer), &buffer) orelse return digitsCell(first.integer);
@@ -884,6 +901,15 @@ pub fn Eval(comptime config: types.Config) type {
                 if (cells[count] == .null_value) return .null_value;
                 count += 1;
             }
+            if (n.func == .row_security_active) {
+                const request: value_module.PrivilegeRequest = .{
+                    .inquiry = .row_security,
+                    .object = if (n.integer & 1 != 0) .{ .oid = cells[0].integer } else .{ .name = cells[0].text.slice() },
+                    .privileges = "",
+                };
+                const verdict = (try check(hook.ptr, &request)) orelse return .null_value;
+                return .{ .boolean = verdict };
+            }
             const base: usize = if (n.func == .has_column_privilege) 3 else 2;
             if (count < base) return error.UndefinedFunction;
             const first: usize = count - base;
@@ -918,6 +944,47 @@ pub fn Eval(comptime config: types.Config) type {
             if (n.func == .has_column_privilege) request.column = subject.of(&cells[first + 1], numbers & (@as(u64, 1) << @intCast(first + 1)) != 0);
             const verdict = (try check(hook.ptr, &request)) orelse return .null_value;
             return .{ .boolean = verdict };
+        }
+
+        /// makeaclitem(grantee, grantor, privileges, is_grantable): the
+        /// aclitem text aclitemout writes (grantee 0 is PUBLIC; a role
+        /// with no name prints as its OID). 22023 for an unknown privilege.
+        fn makeAclItem(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
+            const CatalogAcl = @import("catalog_acl.sig");
+            var cells: [4]V.Cell = undefined;
+            var count: usize = 0;
+            var item = n.b;
+            while (item != none and count < cells.len) : (item = node(ctx, item).next) {
+                cells[count] = try eval(ctx, item);
+                if (cells[count] == .null_value) return .null_value;
+                count += 1;
+            }
+            var bad: []const u8 = "";
+            const mask = CatalogAcl.privilegeMask(cells[2].text.slice(), &bad) orelse {
+                if (ctx.session.report) |report| _ = report.begin(error.InvalidParameterValue).message("unrecognized privilege type: \"{s}\"", .{bad});
+                return error.InvalidParameterValue;
+            };
+            var letters: [2 * CatalogAcl.letters.len]u8 = undefined;
+            var used: usize = 0;
+            for (CatalogAcl.letters, 0..) |letter, bit| {
+                if (mask & (@as(u32, 1) << @intCast(bit)) == 0) continue;
+                letters[used] = letter;
+                used += 1;
+                if (cells[3].boolean) {
+                    letters[used] = '*';
+                    used += 1;
+                }
+            }
+            const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+            const get_name = hook.catalog_text orelse return error.UnsupportedStatement;
+            var grantee_buffer: [64]u8 = undefined;
+            var grantor_buffer: [64]u8 = undefined;
+            const grantee_oid: u32 = @intCast(cells[0].integer & 0xffff_ffff);
+            const grantor_oid: u32 = @intCast(cells[1].integer & 0xffff_ffff);
+            const grantee: []const u8 = if (grantee_oid == 0) "" else if (try get_name(hook.ptr, .role_name, grantee_oid, 0, 0, &grantee_buffer)) |len| grantee_buffer[0..len] else @import("std").fmt.bufPrint(&grantee_buffer, "{d}", .{grantee_oid}) catch unreachable;
+            const grantor: []const u8 = if (try get_name(hook.ptr, .role_name, grantor_oid, 0, 0, &grantor_buffer)) |len| grantor_buffer[0..len] else @import("std").fmt.bufPrint(&grantor_buffer, "{d}", .{grantor_oid}) catch unreachable;
+            var out: [256]u8 = undefined;
+            return textCell(try CatalogAcl.itemText(&out, grantee, letters[0..used], grantor));
         }
 
         /// The catalog OID named by obj_description's second argument.
@@ -1579,6 +1646,24 @@ pub fn Eval(comptime config: types.Config) type {
             return .{ .timestamptz = us };
         }
 
+        /// The text a `->` / `->>` / `#>` on json extracted: inline when it
+        /// fits a cell, else kept where it was written in the statement value
+        /// region (out.wide).
+        fn extractedJson(ctx: *const Context, out: *J.Buffer) Error!V.Text {
+            const bytes = out.written();
+            if (bytes.len <= config.text_bytes) {
+                var value: V.Text = .{};
+                @memcpy(value.bytes[0..bytes.len], bytes);
+                value.len = bytes.len;
+                return value;
+            }
+            if (out.wide.len == 0) return error.TextCapacity;
+            if (bytes.len > Io.outOfLineLimit(ctx.session)) return error.ProgramLimitExceeded;
+            const region = Io.spillRegion(ctx.session) orelse return error.TextCapacity;
+            region.used += bytes.len;
+            return V.Text.fromValueBytes(bytes);
+        }
+
         fn jsonResult(ctx: *const Context, bytes: []const u8, at: ?usize, as_text: bool) Error!V.Cell {
             const position = at orelse return .null_value;
             if (as_text) {
@@ -1657,7 +1742,7 @@ pub fn Eval(comptime config: types.Config) type {
                         const left_array = types.isArray(node(ctx, n.a).ty);
                         const right_array = types.isArray(node(ctx, n.b).ty);
                         const kind: array_eval.ArrayEval(config, @This()).Concat = if (left_array and right_array) .cat else if (left_array) .append else .prepend;
-                        return array_eval.ArrayEval(config, @This()).concat(kind, &left, &right, n.ty);
+                        return array_eval.ArrayEval(config, @This()).concat(kind, &left, &right, n.ty, ctx.session);
                     }
                     if (left == .null_value or right == .null_value) return .null_value;
                     if (n.ty == .tsvector) {
@@ -1701,12 +1786,10 @@ pub fn Eval(comptime config: types.Config) type {
                     if (left == .null_value or right == .null_value) return .null_value;
                     if (node(ctx, n.a).ty == .json) {
                         var out: J.Buffer = .{};
+                        if (Io.spillRegion(ctx.session)) |region| out.wide = region.available();
                         const selector: J.JsonSelector = if (right == .integer) .{ .index = right.integer } else .{ .field = right.text.slice() };
                         if (!try J.extractJsonControlled(left.text.slice(), selector, n.op == .arrow_text, &out, ctx.session.control)) return .null_value;
-                        var value: V.Text = .{};
-                        @memcpy(value.bytes[0..out.len], out.bytes[0..out.len]);
-                        value.len = out.len;
-                        return .{ .text = value };
+                        return .{ .text = try extractedJson(ctx, &out) };
                     }
                     const bytes = left.jsonb.slice();
                     const at = if (right == .integer) J.element(bytes, right.integer) else J.field(bytes, right.text.slice());
@@ -1718,11 +1801,9 @@ pub fn Eval(comptime config: types.Config) type {
                     if (left == .null_value or right == .null_value) return .null_value;
                     if (node(ctx, n.a).ty == .json) {
                         var out: J.Buffer = .{};
+                        if (Io.spillRegion(ctx.session)) |region| out.wide = region.available();
                         if (!try J.extractJsonControlled(left.text.slice(), .{ .path = right.text.slice() }, n.op == .path_text, &out, ctx.session.control)) return .null_value;
-                        var value: V.Text = .{};
-                        @memcpy(value.bytes[0..out.len], out.bytes[0..out.len]);
-                        value.len = out.len;
-                        return .{ .text = value };
+                        return .{ .text = try extractedJson(ctx, &out) };
                     }
                     const bytes = left.jsonb.slice();
                     return jsonResult(ctx, bytes, try J.path(bytes, right.text.slice()), n.op == .path_text);
@@ -1803,11 +1884,26 @@ pub fn Eval(comptime config: types.Config) type {
         /// `[v, ...]`) and their jsonb forms. NULL values are JSON null;
         /// a NULL key is 22004.
         noinline fn jsonBuild(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
-            const JB = @import("json_build.sig").JsonBuild(config);
             const object = n.func == .json_build_object or n.func == .jsonb_build_object;
             const jsonb_result = n.func == .jsonb_build_object or n.func == .jsonb_build_array;
-            var buffer: [JB.buffer_bytes]u8 = undefined;
-            var out: @import("json_build.sig").Out = .{ .bytes = &buffer };
+            // A result longer than a cell is out of line (Io.Growing).
+            var result: Io.Growing = undefined;
+            result.init(ctx.session);
+            var evaluating = false;
+            jsonBuildInto(ctx, n, object, jsonb_result, &result, &evaluating) catch |err| {
+                if (evaluating) {
+                    result.discard();
+                    return err;
+                }
+                return result.failure(err);
+            };
+            if (jsonb_result) return result.finishJsonb(ctx.session);
+            return .{ .text = try result.finish(ctx.session) };
+        }
+
+        fn jsonBuildInto(ctx: *const Context, n: *const ast.Node, object: bool, jsonb_result: bool, result: *Io.Growing, evaluating: *bool) Error!void {
+            const JB = @import("json_build.sig").JsonBuild(config);
+            const out = &result.out;
             try out.byte(if (object) '{' else '[');
             var item = n.b;
             var position: usize = 0;
@@ -1815,14 +1911,17 @@ pub fn Eval(comptime config: types.Config) type {
                 item = node(ctx, item).next;
                 position += 1;
             }) {
+                result.hold();
+                evaluating.* = true;
                 const cell = try eval(ctx, item);
+                evaluating.* = false;
+                try result.rejoin();
                 const key = object and position % 2 == 0;
                 if (position != 0) try out.append(if (object and !key) " : " else ", ");
                 if (key and cell == .null_value) return error.NullValueNotAllowed;
-                try JB.append(&out, &cell, node(ctx, item).ty, key, jsonb_result, ctx.session);
+                try JB.append(out, &cell, node(ctx, item).ty, key, jsonb_result, ctx.session);
             }
             try out.byte(if (object) '}' else ']');
-            return if (jsonb_result) JB.jsonbOf(&out, ctx.session) else JB.jsonOf(&out);
         }
 
         fn functionCatalogValue(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
@@ -1964,9 +2063,9 @@ pub fn Eval(comptime config: types.Config) type {
                     if(argument==.null_value or scale==.null_value) return .null_value;
                     if(n.ty==.numeric) return .{.numeric=switch(n.func){
                         .abs=>Io.Numerics.absolute(&argument.numeric),.sign=>Io.Numerics.signum(&argument.numeric),
-                        .sqrt=>Io.Numerics.sqrt(&argument.numeric) catch |err| return negativeRoot(ctx, err),
-                        .ceil,.floor=>try Io.Numerics.directedInteger(&argument.numeric,n.func==.ceil),
-                        .trunc=>try Io.Numerics.trunc(&argument.numeric,@intCast(scale.integer)),else=>unreachable}};
+                        .sqrt=>Io.Numerics.sqrtIn(&argument.numeric,Io.spillRegion(ctx.session)) catch |err| return negativeRoot(ctx, err),
+                        .ceil,.floor=>try Io.Numerics.directedIntegerIn(&argument.numeric,n.func==.ceil,Io.spillRegion(ctx.session)),
+                        .trunc=>try Io.Numerics.truncIn(&argument.numeric,@intCast(scale.integer),Io.spillRegion(ctx.session)),else=>unreachable}};
                     if(n.ty==.float4) return .{.float4=@abs(argument.float4)};
                     if(n.ty==.float8) return .{.float8=switch(n.func){
                         .sqrt=>blk:{if(argument.float8<0) return negativeRoot(ctx, error.InvalidArgumentForPowerFunction);break :blk @sqrt(argument.float8);},
@@ -1981,7 +2080,7 @@ pub fn Eval(comptime config: types.Config) type {
                     const scale: V.Cell = if (scale_id == none) .{ .integer = 0 } else try eval(ctx, scale_id);
                     if (argument == .null_value or scale == .null_value) return .null_value;
                     if (n.ty == .float8) return .{ .float8 = float_text.rint(argument.float8) };
-                    return .{ .numeric = try Io.Numerics.round(&argument.numeric, @intCast(scale.integer)) };
+                    return .{ .numeric = try Io.Numerics.roundIn(&argument.numeric, @intCast(scale.integer), Io.spillRegion(ctx.session)) };
                 },
                 .now, .transaction_timestamp, .statement_timestamp, .clock_timestamp, .current_timestamp, .current_date, .localtime, .localtimestamp, .current_time => return clockValue(ctx, n.func, n.typmod),
                 .jsonb_typeof, .jsonb_array_length => {
@@ -1998,7 +2097,7 @@ pub fn Eval(comptime config: types.Config) type {
                 .nextval, .currval, .setval, .lastval, .identity_next => return sequenceValue(ctx, n),
                 .lo_truncate, .lo_truncate64, .lo_from_bytea, .lo_get, .lo_create, .lo_creat, .lo_unlink, .lo_import, .lo_export => unreachable,
                 .current_database, .current_schema, .current_schemas, .version, .pg_encoding_to_char, .to_regtype, .to_regclass, .to_regproc, .format_type, .pg_get_expr, .regclass_in, .regtype_in, .regclass_out, .regtype_out,
-                .to_regnamespace, .regnamespace_in, .regnamespace_out, .to_regprocedure, .regprocedure_in, .regprocedure_out,
+                .to_regnamespace, .regnamespace_in, .regnamespace_out, .to_regprocedure, .regprocedure_in, .regprocedure_out, .to_regrole, .regrole_in, .regrole_out,
                 .acldefault, .pg_get_userbyid, .pg_tablespace_location, .pg_table_is_visible, .pg_function_is_visible, .pg_type_is_visible, .pg_get_indexdef, .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef, .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef => return catalogValue(ctx, n),
                 .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody, .pg_get_functiondef => return functionCatalogValue(ctx, n),
                 .pg_partition_ancestors, .array_subquery => return error.UnsupportedStatement,
@@ -2006,7 +2105,8 @@ pub fn Eval(comptime config: types.Config) type {
                 .has_table_privilege, .has_column_privilege, .has_any_column_privilege, .has_schema_privilege,
                 .has_sequence_privilege, .has_type_privilege, .pg_has_role, .has_database_privilege, .has_function_privilege,
                 .has_language_privilege, .has_foreign_data_wrapper_privilege, .has_server_privilege, .has_tablespace_privilege,
-                .has_parameter_privilege, .has_largeobject_privilege => return privilegeInquiry(ctx, n),
+                .has_parameter_privilege, .has_largeobject_privilege, .row_security_active => return privilegeInquiry(ctx, n),
+                .makeaclitem => return makeAclItem(ctx, n),
                 .to_tsvector, .to_tsquery, .plainto_tsquery, .phraseto_tsquery => {
                     const TS = Io.TextSearch;
                     // One argument: default_text_search_config.
@@ -2127,7 +2227,7 @@ pub fn Eval(comptime config: types.Config) type {
                 .regexp_match, .regexp_replace, .regexp_split_to_array, .regexp_count, .regexp_instr, .regexp_substr, .substring_regex, .substring_similar => return regex_eval.RegexEval(config, @This()).call(ctx, n),
                 // A set-returning call reads the value exec is expanding.
                 // Set-returning calls are expanded by Exec.projectSets.
-                .regexp_matches, .regexp_split_to_table, .jsonb_path_query, .srf_series, .srf_unnest, .srf_subscripts, .srf_expandarray, .json_set_call => return error.UnsupportedStatement,
+                .regexp_matches, .regexp_split_to_table, .jsonb_path_query, .srf_series, .srf_unnest, .srf_subscripts, .srf_expandarray, .srf_aclexplode, .json_set_call => return error.UnsupportedStatement,
                 .json_query_function => return json_eval.JsonEval(config, @This()).queryFunction(ctx, n),
                 .json_constructor => return json_eval.JsonEval(config, @This()).constructor(ctx, n),
                 .tsvector_length, .ts_strip, .ts_setweight, .tsvector_to_array, .array_to_tsvector, .ts_delete, .ts_filter, .ts_numnode, .ts_querytree => return textSearchUtility(ctx, n),
@@ -2336,7 +2436,7 @@ pub fn Eval(comptime config: types.Config) type {
                 .range_constructor, .range_lower, .range_upper, .isempty, .lower_inc, .upper_inc, .lower_inf, .upper_inf => &range_eval.RangeEval(config, @This()).call,
                 .tsvector_length, .ts_strip, .ts_setweight, .tsvector_to_array, .array_to_tsvector, .ts_delete, .ts_filter, .ts_numnode, .ts_querytree => &textSearchUtility,
                 .current_database, .current_schema, .current_schemas, .version, .pg_encoding_to_char, .to_regtype, .to_regclass, .to_regproc, .format_type, .pg_get_expr, .regclass_in, .regtype_in, .regclass_out, .regtype_out,
-                .to_regnamespace, .regnamespace_in, .regnamespace_out, .to_regprocedure, .regprocedure_in, .regprocedure_out,
+                .to_regnamespace, .regnamespace_in, .regnamespace_out, .to_regprocedure, .regprocedure_in, .regprocedure_out, .to_regrole, .regrole_in, .regrole_out,
                 .acldefault, .pg_get_userbyid, .pg_tablespace_location, .pg_table_is_visible, .pg_function_is_visible, .pg_type_is_visible, .pg_get_indexdef, .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef, .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef => &catalogValue,
                 .current_setting, .set_config, .pg_try_advisory_lock, .pg_try_advisory_lock_shared, .pg_try_advisory_xact_lock, .pg_try_advisory_xact_lock_shared, .pg_advisory_unlock, .pg_advisory_unlock_shared, .pg_backend_pid, .pg_is_in_recovery, .pg_my_temp_schema, .pg_is_other_temp_schema, .pg_cancel_backend, .pg_terminate_backend,
                 .pg_notify, .pg_advisory_lock, .pg_advisory_lock_shared, .pg_advisory_xact_lock, .pg_advisory_xact_lock_shared, .pg_advisory_unlock_all => &sessionFunction,
@@ -2347,7 +2447,8 @@ pub fn Eval(comptime config: types.Config) type {
                 .has_table_privilege, .has_column_privilege, .has_any_column_privilege, .has_schema_privilege,
                 .has_sequence_privilege, .has_type_privilege, .pg_has_role, .has_database_privilege, .has_function_privilege,
                 .has_language_privilege, .has_foreign_data_wrapper_privilege, .has_server_privilege, .has_tablespace_privilege,
-                .has_parameter_privilege, .has_largeobject_privilege => &privilegeInquiry,
+                .has_parameter_privilege, .has_largeobject_privilege, .row_security_active => &privilegeInquiry,
+                .makeaclitem => &makeAclItem,
                 .json_build_object, .jsonb_build_object, .json_build_array, .jsonb_build_array => &jsonBuild,
                 else => &evalFunction,
             };
@@ -2359,12 +2460,17 @@ pub fn Eval(comptime config: types.Config) type {
         /// binder's field casts); an untyped field is text.
         fn evalRecord(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
             if (n.ty != .record) return error.UnsupportedStatement;
+            // A record longer than a cell is out of line (value-heap lane);
+            // a field may spill while it is written (held).
             var out: V.Text = .{};
-            var builder = try V.Records.Builder.begin(&out, types.recordTypeOid(n.typmod));
+            var builder = try Io.recordBuilder(&out, types.recordTypeOid(n.typmod), ctx.session);
+            errdefer builder.discard();
             var item = n.b;
             while (item != none) : (item = node(ctx, item).next) {
                 const field = node(ctx, item);
+                builder.hold();
                 const cell = try eval(ctx, item);
+                try builder.rejoin();
                 // A record field keeps its composite type (records lane).
                 const typmod: i32 = if (field.ty == .record) field.typmod else switch (field.kind) {
                     .cast, .column => field.typmod,
@@ -2372,6 +2478,7 @@ pub fn Eval(comptime config: types.Config) type {
                 };
                 try builder.append(types.dataTypeOf(field.ty), typmod, &cell);
             }
+            try Io.finishRecord(&builder, ctx.session);
             return .{ .record = out };
         }
 

@@ -30,6 +30,7 @@ const character = @import("character.sig");
 const index_key = @import("index_key.sig");
 const scan_zones = @import("scan_zones.sig");
 const mem = @import("std").mem;
+const math = @import("std").math;
 const Error = types.Error;
 
 /// Maximum load for caller-owned row and version index slices.
@@ -132,7 +133,13 @@ pub fn Storage(comptime config: types.Config) type {
         pub const key_index_capacity: usize = pow2(versions_capacity * 2);
         /// Opportunistic reclamation bound after a transaction publishes.
         pub const reclaim_budget: usize = 64;
-        pub const compact_enabled = config.compact_integral_scans and config.external_storage and config.columns <= 64;
+        pub const compact_enabled = config.compact_integral_scans and config.external_storage;
+        /// One bit per column of a row's scan_nonnull flags: a u64 up to 64
+        /// columns, wider (whole 64-bit words) for wider schemas.
+        pub const ColumnMask = if (config.columns <= 64) u64 else @Int(.unsigned, 64 * ((config.columns + 63) / 64));
+        pub inline fn columnBit(column: usize) ColumnMask {
+            return @as(ColumnMask, 1) << @intCast(column);
+        }
         pub const presence_enabled = compact_enabled and config.block_presence_filters;
         /// Per-zone value hulls of the projection (scan_zones.sig).
         pub const zones_enabled = presence_enabled and config.block_zone_maps;
@@ -155,8 +162,12 @@ pub fn Storage(comptime config: types.Config) type {
         };
 
         pub fn presenceWords(rows:usize) Error!usize {
+            return presenceWordsFor(rows, config.columns);
+        }
+
+        pub fn presenceWordsFor(rows:usize, columns:usize) Error!usize {
             const rounded=@addWithOverflow(rows,63);if(rounded[1]!=0) return error.InvalidParameterValue;
-            const words=@mulWithOverflow(rounded[0]/64,config.columns*4);if(words[1]!=0) return error.InvalidParameterValue;
+            const words=@mulWithOverflow(rounded[0]/64,columns*4);if(words[1]!=0) return error.InvalidParameterValue;
             return words[0];
         }
 
@@ -339,6 +350,17 @@ pub fn Storage(comptime config: types.Config) type {
         /// Dense versions lend rows directly. Integral banks decode here.
         pub const VersionRowScratch = if (integral_enabled) VersionRow else [0]V.Cell;
 
+        /// Caller-owned memory for schema-sized typed slots. CREATE and the
+        /// ALTER rewrite ask for exactly versions x packed row words of the
+        /// new definition; reclamation and aborted DDL give it back. The
+        /// embedder decides where the words live and charges its budget;
+        /// null refuses the definition (VersionCapacity, 53200).
+        pub const RowArenas = struct {
+            context: *anyopaque,
+            acquire: *const fn (context: *anyopaque, words: usize) ?[]u64,
+            release: *const fn (context: *anyopaque, words: []u64) void,
+        };
+
         const IntegralLayout = struct {
             offsets: [config.columns]usize = undefined,
             wide_columns: [config.columns]bool = @splat(false),
@@ -367,14 +389,37 @@ pub fn Storage(comptime config: types.Config) type {
                             if (mixed) {
                                 layout.wide_columns[i] = true;
                                 layout.out_of_line = true;
-                                break :text @sizeOf(usize) + @max(config.text_bytes, @sizeOf(usize));
+                                break :text @sizeOf(usize) + @as(usize, @max(config.text_bytes, @sizeOf(usize)));
                             }
                             return null;
                         },
-                        else => return null,
+                        else => generic: {
+                            // Mixed slots hold every other type: Text-backed
+                            // kinds use the wide text form, fixed payloads
+                            // their native bytes.
+                            if (!mixed) return null;
+                            const width = genericWidth(column.data_type) orelse return null;
+                            if (width == 0) {
+                                layout.wide_columns[i] = true;
+                                layout.out_of_line = true;
+                                break :generic @sizeOf(usize) + @as(usize, @max(config.text_bytes, @sizeOf(usize)));
+                            }
+                            break :generic width;
+                        },
                     };
                 }
                 return layout;
+            }
+
+            /// Native payload bytes of a column's cell kind, 0 for Text
+            /// payloads (wide text form), null for kinds no column stores.
+            fn genericWidth(data_type: anytype) ?usize {
+                return switch (V.cellTag(data_type)) {
+                    inline else => |tag| width: {
+                        const P = @FieldType(V.Cell, @tagName(tag));
+                        if (P == void) break :width null else if (P == V.Text) break :width 0 else break :width @sizeOf(P);
+                    },
+                };
             }
         };
 
@@ -404,14 +449,21 @@ pub fn Storage(comptime config: types.Config) type {
             integral_rows: if (integral_enabled) []u64 else void = if (integral_enabled) &.{} else {},
             integral_row_words: if (integral_enabled) usize else void = if (integral_enabled) 0 else {},
             mixed_version_rows: if (integral_enabled) bool else void = if (integral_enabled) false else {},
+            /// A schema-sized typed slot: no dense rows and no fixed bank;
+            /// each definition takes its words from the bound RowArenas.
+            typed_rows: if (integral_enabled) bool else void = if (integral_enabled) false else {},
+            /// Columns the per-column scan arrays hold (typed slots).
+            scan_columns: usize = config.columns,
             row_index: []u32,
             key_index: []u32,
             hash_load: HashLoad = .half,
             scan_values: []i64 = &.{},
-            scan_nonnull: []u64 = &.{},
+            scan_nonnull: []ColumnMask = &.{},
             scan_live: []u8 = &.{},
             scan_presence: []u64 = &.{},
             scan_zones: []i64 = &.{},
+            /// Rollup memory of a non-typed slot (rollupBackingWords).
+            rollup_words: []u64 = &.{},
             /// Explicitly request MVCC scan fallback with all scan spans empty.
             omit_compact_scan: bool = false,
             /// Secondary index entry hashes: one run of key_index.len slots
@@ -426,15 +478,22 @@ pub fn Storage(comptime config: types.Config) type {
                     if (self.scan_values.len != 0 or self.scan_nonnull.len != 0 or
                         self.scan_live.len != 0 or self.scan_presence.len != 0 or self.scan_zones.len != 0) return false;
                 } else if (comptime compact_enabled) {
-                    const scan_cells = @mulWithOverflow(self.rows.len, config.columns);
+                    // A schema-sized slot carries its per-column arrays with
+                    // its rows (RowArenas), sized for the definition's columns.
+                    const columns: usize = if (comptime integral_enabled) (if (self.typed_rows) self.scan_columns else config.columns) else config.columns;
+                    const scan_cells = @mulWithOverflow(self.rows.len, columns);
                     if (scan_cells[1] != 0 or self.scan_values.len < scan_cells[0] or
                         self.scan_nonnull.len < self.rows.len or self.scan_live.len < self.rows.len) return false;
-                    if (comptime presence_enabled) if (self.scan_presence.len < (presenceWords(self.rows.len) catch return false)) return false;
-                    if (comptime zones_enabled) if (self.scan_zones.len < (zoneWords(self.rows.len) catch return false)) return false;
+                    if (comptime presence_enabled) if (self.scan_presence.len < (presenceWordsFor(self.rows.len, columns) catch return false)) return false;
+                    if (comptime zones_enabled) if (self.scan_zones.len < (scan_zones.words(self.rows.len, columns) orelse return false)) return false;
                 }
                 if (comptime integral_enabled) {
-                    if (self.mixed_version_rows and self.integral_row_words == 0) return false;
-                    if (self.integral_row_words != 0) {
+                    if (self.typed_rows) {
+                        if (self.version_rows.len != 0) return false;
+                        const required = @mulWithOverflow(self.integral_row_words, self.versions.len);
+                        if (required[1] != 0 or self.integral_rows.len < required[0]) return false;
+                    } else if (self.mixed_version_rows and self.integral_row_words == 0) return false
+                    else if (self.integral_row_words != 0) {
                         const required = @mulWithOverflow(self.integral_row_words, self.versions.len);
                         if (required[1] != 0 or self.version_rows.len != 0 or self.integral_rows.len < required[0]) return false;
                     } else if (self.integral_rows.len != 0 or self.version_rows.len < self.versions.len) return false;
@@ -489,14 +548,72 @@ pub fn Storage(comptime config: types.Config) type {
         pub const SummaryGroup = struct {
             key: V.Cell = .null_value,
             rows: i64 = 0,
-            columns: [config.columns]ColumnSummary = @splat(.{}),
+            /// One summary per column of the table's definition (rollup memory).
+            columns: []ColumnSummary = &.{},
         };
+        /// A GROUP BY synopsis of one key column. Its groups, their column
+        /// summaries and its hash buckets live in the table's rollup memory
+        /// (rollup_words), carved for the current definition by
+        /// resetRollups; a rollup without memory is never valid.
         pub const Rollup = struct {
             valid: bool = false,
             used: usize = 0,
-            groups: [config.summary_groups]SummaryGroup = @splat(.{}),
-            buckets: [pow2(config.summary_groups * 2)]u32 = @splat(0),
+            groups: []SummaryGroup = &.{},
+            buckets: []u32 = &.{},
         };
+        pub const rollup_buckets: usize = if (config.summary_groups == 0) 0 else pow2(config.summary_groups * 2);
+        /// Key columns a table keeps a rollup for, at most.
+        pub const rollup_keys: usize = if (config.summary_groups == 0) 0 else @min(config.columns, config.rollup_columns);
+
+        /// u64 words of one rollup of a table with `width` columns (with
+        /// room to align its parts).
+        pub fn rollupWords(width: usize) ?usize {
+            if (comptime config.summary_groups == 0) return 0;
+            const sums = math.mul(usize, config.summary_groups, math.mul(usize, width, @sizeOf(ColumnSummary)) catch return null) catch return null;
+            const fixed = config.summary_groups * @sizeOf(SummaryGroup) + rollup_buckets * @sizeOf(u32) + 3 * 16;
+            const bytes = math.add(usize, sums, fixed) catch return null;
+            return (bytes + 7) / 8;
+        }
+
+        /// Rollups a definition keeps: its first rollup_keys columns of a
+        /// supported key type.
+        pub fn rollupKeyCount(columns: []const V.Column) usize {
+            var count: usize = 0;
+            for (columns) |column| {
+                if (count == rollup_keys) break;
+                if (summaryKeyType(column.data_type)) count += 1;
+            }
+            return count;
+        }
+
+        /// Words a definition's rollups take.
+        pub fn rollupMemoryWords(columns: []const V.Column) ?usize {
+            return math.mul(usize, rollupKeyCount(columns), rollupWords(columns.len) orelse return null) catch null;
+        }
+
+        /// Words of the rollup memory a slot of `config.columns` columns needs
+        /// for any definition (the storage backing of non-typed slots).
+        pub fn rollupBackingWords() ?usize {
+            return math.mul(usize, rollup_keys, rollupWords(config.columns) orelse return null) catch null;
+        }
+
+        fn takeAligned(comptime T: type, bytes: *[]u8, count: usize) []T {
+            const start = mem.alignForward(usize, @intFromPtr(bytes.ptr), @alignOf(T)) - @intFromPtr(bytes.ptr);
+            const size = count * @sizeOf(T);
+            const out: [*]T = @ptrCast(@alignCast(bytes.ptr + start));
+            bytes.* = bytes.*[start + size ..];
+            return out[0..count];
+        }
+
+        fn carveRollup(rollup: *Rollup, words: []u64, width: usize) void {
+            var bytes: []u8 = mem.sliceAsBytes(words);
+            const groups = takeAligned(SummaryGroup, &bytes, config.summary_groups);
+            const sums = takeAligned(ColumnSummary, &bytes, config.summary_groups * width);
+            const buckets = takeAligned(u32, &bytes, rollup_buckets);
+            for (groups, 0..) |*group, index| group.* = .{ .columns = sums[index * width ..][0..width] };
+            @memset(buckets, 0);
+            rollup.* = .{ .valid = true, .groups = groups, .buckets = buckets };
+        }
 
         /// Per-table constraints beyond NOT NULL and a single-column PRIMARY
         /// KEY (that one keeps Column.primary_key and the key index; a
@@ -793,6 +910,11 @@ pub fn Storage(comptime config: types.Config) type {
             /// Conservative bounds on integer cells and DATE day numbers.
             integer_bounds: [config.columns]IntegerBounds = @splat(.{}),
             rollups: [config.columns]Rollup = @splat(.{}),
+            /// Memory of the rollups (resetRollups carves it): a typed slot's
+            /// share of its block, or the storage backing's.
+            rollup_words: []u64 = &.{},
+            rollup_static: if (!config.external_storage and config.summary_groups != 0) [rollupBackingWords().?]u64 else void =
+                if (!config.external_storage and config.summary_groups != 0) undefined else {},
             // TRUNCATE replaces the relation's contents even for older
             // snapshots that did not already lock the table.
             truncate_csn: u64 = 0,
@@ -816,7 +938,7 @@ pub fn Storage(comptime config: types.Config) type {
             /// reader reconstructs the declared Cell tag before evaluation.
             scan_high: usize = 0,
             scan_values: []i64 = &.{},
-            scan_nonnull: []u64 = &.{},
+            scan_nonnull: []ColumnMask = &.{},
             scan_live: []u8 = &.{},
             scan_presence: []u64 = &.{},
             /// Value hull per zone and column (scan_zones.sig).
@@ -830,6 +952,14 @@ pub fn Storage(comptime config: types.Config) type {
             integral_row_words: if (integral_enabled) usize else void = if (integral_enabled) 0 else {},
             mixed_version_rows: if (integral_enabled) bool else void = if (integral_enabled) false else {},
             integral_layout: if (integral_enabled) IntegralLayout else void = if (integral_enabled) .{} else {},
+            /// Schema-sized typed slot (Backing.typed_rows) and its memory source.
+            typed_rows: if (integral_enabled) bool else void = if (integral_enabled) false else {},
+            row_arenas: if (integral_enabled) ?*const RowArenas else void = if (integral_enabled) null else {},
+            /// Columns of the per-column scan arrays: the compiled width, or a
+            /// schema-sized slot's definition (0 while it holds no table).
+            scan_columns: usize = config.columns,
+            /// A schema-sized slot keeps a compact scan projection.
+            scan_wanted: bool = false,
             row_index: if (config.external_storage) []u32 else [row_index_capacity]u32 = if (config.external_storage) &.{} else @splat(0),
             key_index: if (config.external_storage) []u32 else [key_index_capacity]u32 = if (config.external_storage) &.{} else @splat(0),
             /// Advisory position on its own cache line, outside the row directory.
@@ -899,6 +1029,9 @@ pub fn Storage(comptime config: types.Config) type {
                 .integral_rows = if (comptime integral_enabled) table.integral_rows else {},
                 .integral_row_words = if (comptime integral_enabled) table.integral_row_words else {},
                 .mixed_version_rows = if (comptime integral_enabled) table.mixed_version_rows else {},
+                .typed_rows = if (comptime integral_enabled) table.typed_rows else {},
+                .scan_columns = table.scan_columns,
+                .omit_compact_scan = !table.scan_wanted,
                 .row_index = table.row_index,
                 .key_index = table.key_index,
                 .scan_values = table.scan_values,
@@ -906,6 +1039,7 @@ pub fn Storage(comptime config: types.Config) type {
                 .scan_live = table.scan_live,
                 .scan_presence = table.scan_presence,
                 .scan_zones = table.scan_zones,
+                .rollup_words = if (comptime integral_enabled) (if (table.typed_rows) &.{} else table.rollup_words) else table.rollup_words,
                 .index_slots = table.index_slots,
                 .scan_index_limit = table.scan_index_limit,
             };
@@ -921,7 +1055,10 @@ pub fn Storage(comptime config: types.Config) type {
                 table.integral_rows = backing.integral_rows;
                 table.integral_row_words = backing.integral_row_words;
                 table.mixed_version_rows = backing.mixed_version_rows;
+                table.typed_rows = backing.typed_rows;
             }
+            table.scan_columns = backing.scan_columns;
+            table.scan_wanted = !backing.omit_compact_scan;
             table.row_index = backing.row_index;
             table.key_index = backing.key_index;
             table.scan_values = backing.scan_values;
@@ -929,6 +1066,8 @@ pub fn Storage(comptime config: types.Config) type {
             table.scan_live = backing.scan_live;
             table.scan_presence = backing.scan_presence;
             table.scan_zones = backing.scan_zones;
+            table.rollup_words = backing.rollup_words;
+            table.rollups = @splat(.{});
             table.index_slots = backing.index_slots;
             table.scan_index_limit = backing.scan_index_limit;
             table.index_stride = backing.indexStride();
@@ -1298,6 +1437,8 @@ pub fn Storage(comptime config: types.Config) type {
             return switch (cell.*) {
                 .null_value => 0,
                 .text, .jsonb, .bpchar, .bytea, .array, .range, .xml, .tsvector, .tsquery, .geo, .multirange => |*text| text.len,
+                // A long numeric counts its digit bytes, as long text does.
+                .numeric => |*value| if (value.long) value.longBytes().len else @sizeOf(@TypeOf(value.*)),
                 inline else => |value| @sizeOf(@TypeOf(value)),
             };
         }
@@ -1390,6 +1531,33 @@ pub fn Storage(comptime config: types.Config) type {
                 if (index.hash or index.catalogOnly()) continue;
                 if (try keyBytes(index, cells) > config.index_key_bytes) return error.IndexCapacity;
             }
+        }
+
+        /// The first ordered index whose entry for `cells` is beyond
+        /// index_key_bytes, and the entry's size (PostgreSQL's "index row
+        /// size N exceeds btree version 4 maximum 2704" message).
+        pub const OversizedEntry = struct { index: usize, bytes: usize };
+        pub fn oversizedEntry(table: *const Table, cells: []const V.Cell) ?OversizedEntry {
+            if (comptime !index_storage) return null;
+            for (table.indexes[0..table.index_count], 0..) |*index, at| {
+                if (index.hash or index.catalogOnly()) continue;
+                const bytes = keyBytes(index, cells) catch continue;
+                if (bytes > config.index_key_bytes) return .{ .index = at, .bytes = bytes };
+            }
+            return null;
+        }
+
+        /// The size of the first live entry of ordered index `index` beyond
+        /// index_key_bytes (keysAdmit's refusal, described by the caller).
+        pub fn oversizedKey(table: *const Table, index: *const Index) ?usize {
+            var row_scratch: VersionRowScratch = undefined;
+            for (0..table.version_high) |version| {
+                if (table.versions[version].rowLink() == 0) continue;
+                const cells = versionValues(table, version, &row_scratch);
+                const bytes = keyBytes(index, cells) catch continue;
+                if (bytes > config.index_key_bytes) return bytes;
+            }
+            return null;
         }
 
         fn sameColumns(columns: []const u8, left: *const [config.columns]V.Cell, right: *const [config.columns]V.Cell) bool {
@@ -2428,6 +2596,13 @@ pub fn Storage(comptime config: types.Config) type {
         fn relayoutVersion(destination: *Table, source: *const Table, version: usize, sources: []const u8, fills: []const V.Cell) void {
             var old: [config.columns]V.Cell = undefined;
             copyVersionRow(source, version, &old);
+            if (comptime integral_enabled) if (integralBank(destination)) {
+                var row: [config.columns]V.Cell = @splat(.null_value);
+                for (sources, 0..) |origin, column| row[column] = if (origin == 0xff) fills[column] else old[origin];
+                retypedAsNull(destination.columns[0..destination.column_count], &row);
+                writeIntegral(destination, version, &row);
+                return;
+            };
             const cells = mutableVersionRow(destination, version);
             for (sources, 0..) |origin, column| cells[column] = if (origin == 0xff) fills[column] else old[origin];
             for (cells[sources.len..]) |*cell| cell.* = .null_value;
@@ -2537,8 +2712,10 @@ pub fn Storage(comptime config: types.Config) type {
 
         /// Replay of ALTER COLUMN TYPE (op 105): redefine without the index
         /// rebuild; the rewritten rows are set next, then finishRelayout.
-        pub fn redefinePending(table: *Table, name: V.Name, columns: []const V.Column, constraints: []const Constraint, extras: *const Extras, sources: []const u8, fills: []const V.Cell) void {
-            for (table.versions[0..table.version_high], 0..) |*entry, version| {
+        pub fn redefinePending(table: *Table, name: V.Name, columns: []const V.Column, constraints: []const Constraint, extras: *const Extras, sources: []const u8, fills: []const V.Cell) Error!void {
+            if (typedSlot(table)) {
+                try relayoutTypedInPlace(table, columns, sources, fills);
+            } else for (table.versions[0..table.version_high], 0..) |*entry, version| {
                 if (entry.rowLink() != 0) relayoutVersion(table, table, version, sources, fills);
             }
             table.name = name;
@@ -2554,8 +2731,10 @@ pub fn Storage(comptime config: types.Config) type {
 
         /// Replay of ALTER TABLE in place (replay keeps no old snapshots):
         /// relayout every version, install the definition, rebuild indexes.
-        pub fn redefine(table: *Table, name: V.Name, columns: []const V.Column, constraints: []const Constraint, extras: *const Extras, sources: []const u8, fills: []const V.Cell) void {
-            for (table.versions[0..table.version_high], 0..) |*entry, version| {
+        pub fn redefine(table: *Table, name: V.Name, columns: []const V.Column, constraints: []const Constraint, extras: *const Extras, sources: []const u8, fills: []const V.Cell) Error!void {
+            if (typedSlot(table)) {
+                try relayoutTypedInPlace(table, columns, sources, fills);
+            } else for (table.versions[0..table.version_high], 0..) |*entry, version| {
                 if (entry.rowLink() != 0) relayoutVersion(table, table, version, sources, fills);
             }
             table.name = name;
@@ -2725,7 +2904,7 @@ pub fn Storage(comptime config: types.Config) type {
             destination.column_order = source.column_order;
             destination.summary = source.summary;
             destination.integer_bounds = source.integer_bounds;
-            destination.rollups = source.rollups;
+            copyRollups(destination, source);
             destination.truncate_csn = source.truncate_csn;
             destination.pending_truncate = source.pending_truncate;
             destination.next_rowid = source.next_rowid;
@@ -2749,12 +2928,13 @@ pub fn Storage(comptime config: types.Config) type {
                 };
                 @memcpy(destination.scan_live[0..source.scan_high], source.scan_live[0..source.scan_high]);
                 @memcpy(destination.scan_nonnull[0..source.scan_high], source.scan_nonnull[0..source.scan_high]);
-                for (0..config.columns) |column| @memcpy(destination.scan_values[column * destination.rows.len..][0..source.scan_high], source.scan_values[column * source.rows.len..][0..source.scan_high]);
+                const lanes = @min(destination.scan_columns, source.scan_columns);
+                for (0..lanes) |column| @memcpy(destination.scan_values[column * destination.rows.len..][0..source.scan_high], source.scan_values[column * source.rows.len..][0..source.scan_high]);
                 if(comptime presence_enabled) {
                     const blocks=(source.scan_high+63)/64;
-                    for(0..config.columns) |column| @memcpy(destination.scan_presence[presenceAt(destination,column,0)..][0..blocks*4],source.scan_presence[presenceAt(source,column,0)..][0..blocks*4]);
+                    for(0..lanes) |column| @memcpy(destination.scan_presence[presenceAt(destination,column,0)..][0..blocks*4],source.scan_presence[presenceAt(source,column,0)..][0..blocks*4]);
                 }
-                if (comptime zones_enabled) scan_zones.copy(destination.scan_zones, destination.rows.len, source.scan_zones, source.rows.len, config.columns, scan_zones.zoneCount(source.scan_high));
+                if (comptime zones_enabled) scan_zones.copy(destination.scan_zones, destination.rows.len, source.scan_zones, source.rows.len, lanes, scan_zones.zoneCount(source.scan_high));
             }
             @memcpy(destination.rows[0..source.row_high], source.rows[0..source.row_high]);
             @memcpy(destination.versions[0..source.version_high], source.versions[0..source.version_high]);
@@ -2802,13 +2982,13 @@ pub fn Storage(comptime config: types.Config) type {
             if (high <= table.scan_high) return;
             if(comptime presence_enabled) {
                 const first=(table.scan_high+63)/64;const end=(high+63)/64;
-                for(0..config.columns) |column| @memset(table.scan_presence[presenceAt(table,column,first)..][0..(end-first)*4],0);
+                for(0..table.scan_columns) |column| @memset(table.scan_presence[presenceAt(table,column,first)..][0..(end-first)*4],0);
             }
-            if (comptime zones_enabled) scan_zones.clear(table.scan_zones, table.rows.len, config.columns,
+            if (comptime zones_enabled) scan_zones.clear(table.scan_zones, table.rows.len, table.scan_columns,
                 scan_zones.zoneCount(table.scan_high), scan_zones.zoneCount(high));
             @memset(table.scan_live[table.scan_high..high], 0);
             @memset(table.scan_nonnull[table.scan_high..high], 0);
-            for (0..config.columns) |column| {
+            for (0..table.scan_columns) |column| {
                 const width = slotWidth(table, column);
                 @memset(columnBytes(table, column)[table.scan_high * width .. high * width], 0);
             }
@@ -3102,7 +3282,7 @@ pub fn Storage(comptime config: types.Config) type {
 
         /// Copy one slot's encoded value to another slot of the same column.
         fn moveScanSlot(table: *Table, from: usize, to: usize) void {
-            for (0..config.columns) |column| {
+            for (0..table.scan_columns) |column| {
                 if (table.scan_codec[column].dict == .active) {
                     const codes: [*]u16 = @ptrCast(@alignCast(columnBytes(table, column)));
                     codes[to] = codes[from];
@@ -3114,7 +3294,7 @@ pub fn Storage(comptime config: types.Config) type {
         }
 
         fn clearScanSlot(table: *Table, slot: usize) void {
-            for (0..config.columns) |column| scanStoreNull(table, column, slot);
+            for (0..table.scan_columns) |column| scanStoreNull(table, column, slot);
         }
 
         /// Publication: record `value` for `slot` of `column`, re-encoding the
@@ -3213,14 +3393,14 @@ pub fn Storage(comptime config: types.Config) type {
             if(comptime presence_enabled) {
                 if (table.scan_presence.len == 0) return;
                 const blocks=(table.scan_high+63)/64;
-                for(0..config.columns) |column| @memset(table.scan_presence[presenceAt(table,column,0)..][0..blocks*4],0);
-                if (comptime zones_enabled) scan_zones.clear(table.scan_zones, table.rows.len, config.columns, 0, scan_zones.zoneCount(table.scan_high));
+                for(0..table.scan_columns) |column| @memset(table.scan_presence[presenceAt(table,column,0)..][0..blocks*4],0);
+                if (comptime zones_enabled) scan_zones.clear(table.scan_zones, table.rows.len, table.scan_columns, 0, scan_zones.zoneCount(table.scan_high));
                 for(0..table.scan_high) |slot| {
                     if(table.scan_live[slot]==0) continue;
                     for(0..table.column_count) |column| {
                         const ty=table.columns[column].data_type;
                         if(ty!=.integer and ty!=.integer32 and ty!=.smallint and ty!=.oid and ty!=.date) continue;
-                        if(table.scan_nonnull[slot]&(@as(u64,1)<<@intCast(column))!=0) {
+                        if(table.scan_nonnull[slot]&(columnBit(column))!=0) {
                             const value=scanValue(table,column,slot);
                             presenceAdd(table,slot,column,value);
                             if (comptime zones_enabled) scan_zones.add(table.scan_zones, table.rows.len, column, slot, value);
@@ -3240,9 +3420,9 @@ pub fn Storage(comptime config: types.Config) type {
                 const slot = entry.rowSlot();
                 scanEnsure(table, @as(usize, slot) + 1);
                 table.scan_live[slot] = @intFromBool(live);
-                var mask: u64 = 0;
+                var mask: ColumnMask = 0;
                 for (versionValues(table, version, &row_scratch), 0..) |*cell, column| {
-                    if (cell.* != .null_value) mask |= @as(u64, 1) << @intCast(column);
+                    if (cell.* != .null_value) mask |= columnBit(column);
                     switch (cell.*) {
                         .integer => scanStore(table, column, slot, cell.integer),
                         .date => scanStore(table, column, slot, cell.date),
@@ -3326,6 +3506,22 @@ pub fn Storage(comptime config: types.Config) type {
         inline fn mutableVersionRow(table: *Table, version: usize) *VersionRow {
             if (comptime split_versions) return &table.version_rows[version];
             return &table.versions[version].cells;
+        }
+
+        /// A schema-sized typed slot (Backing.typed_rows).
+        pub inline fn typedSlot(table: *const Table) bool {
+            if (comptime integral_enabled) return table.typed_rows;
+            return false;
+        }
+
+        /// Fixed integral banks of different sizes make CREATE placement
+        /// depend on the schema, so table DDL is fenced and serialized.
+        /// Dense and schema-sized slots take any schema (first free slot).
+        pub fn heterogeneousBanks(tables: *const [config.tables]Table) bool {
+            if (comptime integral_enabled) for (tables) |*table| {
+                if (!table.typed_rows and table.integral_row_words != 0) return true;
+            };
+            return false;
         }
 
         pub inline fn integralBank(table: *const Table) bool {
@@ -3467,6 +3663,136 @@ pub fn Storage(comptime config: types.Config) type {
             return @max(1, (layout.bytes + 7) / 8);
         }
 
+        /// Words a schema-sized slot takes for `columns`: its versions'
+        /// packed rows, then (with a compact scan) one value lane per column
+        /// and row, the presence bitmaps and the zone hulls.
+        pub fn typedRowWords(table: *const Table, columns: []const V.Column) Error!usize {
+            const layout = typedLayout(table, columns) orelse return error.TableCapacity;
+            return layout.total;
+        }
+
+        const TypedLayout = struct { rows: usize, values: usize, presence: usize, zones: usize, rollups: usize = 0, total: usize };
+
+        fn typedLayout(table: *const Table, columns: []const V.Column) ?TypedLayout {
+            const words = packedRowWords(columns, true) orelse return null;
+            const rows = math.mul(usize, words, table.versions.len) catch return null;
+            var layout: TypedLayout = .{ .rows = rows, .values = 0, .presence = 0, .zones = 0, .total = rows };
+            if (comptime compact_enabled) if (table.scan_wanted) {
+                layout.values = math.mul(usize, table.rows.len, columns.len) catch return null;
+                if (comptime presence_enabled) layout.presence = presenceWordsFor(table.rows.len, columns.len) catch return null;
+                if (comptime zones_enabled) layout.zones = scan_zones.words(table.rows.len, columns.len) orelse return null;
+                layout.total = math.add(usize, rows, layout.values + layout.presence + layout.zones) catch return null;
+            };
+            layout.rollups = rollupMemoryWords(columns) orelse return null;
+            layout.total = math.add(usize, layout.total, layout.rollups) catch return null;
+            return layout;
+        }
+
+        /// Points a schema-sized slot at the parts of its memory block.
+        fn carveTyped(table: *Table, memory: []u64, layout: TypedLayout, columns: usize) void {
+            table.integral_rows = memory[0..layout.rows];
+            table.scan_columns = columns;
+            // The rollups end the block; resetRollups carves them.
+            table.rollups = @splat(.{});
+            table.rollup_words = memory[layout.total - layout.rollups .. layout.total];
+            if (comptime compact_enabled) if (table.scan_wanted) {
+                var at = layout.rows;
+                table.scan_values = @ptrCast(memory[at..][0..layout.values]);
+                at += layout.values;
+                table.scan_presence = memory[at..][0..layout.presence];
+                at += layout.presence;
+                table.scan_zones = @ptrCast(memory[at..][0..layout.zones]);
+                table.scan_high = 0;
+            };
+        }
+
+        fn acquireTypedRows(table: *const Table, columns: []const V.Column) Error![]u64 {
+            const total = (typedLayout(table, columns) orelse return error.VersionCapacity).total;
+            const arenas = table.row_arenas orelse return error.VersionCapacity;
+            const memory = arenas.acquire(arenas.context, total) orelse return error.VersionCapacity;
+            if (memory.len < total) {
+                arenas.release(arenas.context, memory);
+                return error.VersionCapacity;
+            }
+            return memory[0..total];
+        }
+
+        /// Gives a schema-sized slot the memory of a new definition, before
+        /// reset/copyTable/copyRelayout install it. Any earlier memory of
+        /// the slot is returned first. Other slots are unchanged.
+        pub fn prepareTypedRows(table: *Table, columns: []const V.Column) Error!void {
+            if (comptime !integral_enabled) return;
+            if (!table.typed_rows) return;
+            releaseTypedRows(table);
+            const memory = try acquireTypedRows(table, columns);
+            carveTyped(table, memory, typedLayout(table, columns).?, columns.len);
+            table.integral_row_words = packedRowWords(columns, true).?;
+            table.mixed_version_rows = true;
+            table.integral_layout = IntegralLayout.forColumns(columns, true).?;
+        }
+
+        /// The whole block a schema-sized slot holds: rows, then scan arrays.
+        fn typedBlock(table: *const Table) []u64 {
+            var words = table.integral_rows.len;
+            if (comptime compact_enabled) if (table.scan_wanted) {
+                words += table.scan_values.len + table.scan_presence.len + table.scan_zones.len;
+            };
+            words += table.rollup_words.len;
+            return table.integral_rows.ptr[0..words];
+        }
+
+        /// Returns a schema-sized slot's memory once its table is gone
+        /// (reclaimed, dropped on replay, or an aborted CREATE/ALTER copy).
+        pub fn releaseTypedRows(table: *Table) void {
+            if (comptime !integral_enabled) return;
+            if (!table.typed_rows or table.integral_row_words == 0) return;
+            if (table.row_arenas) |arenas| arenas.release(arenas.context, typedBlock(table));
+            table.integral_rows = &.{};
+            table.integral_row_words = 0;
+            table.scan_values = &.{};
+            table.scan_presence = &.{};
+            table.scan_zones = &.{};
+            table.rollups = @splat(.{});
+            table.rollup_words = &.{};
+            table.scan_high = 0;
+            table.scan_columns = 0;
+            // No version of the gone table is read again (value marking
+            // and slot scans stop at the high-water marks).
+            table.version_high = 0;
+            table.row_high = 0;
+        }
+
+        /// ALTER COLUMN TYPE carries a column's old cell until the rewrite
+        /// sets the converted one; a typed row stores it as NULL meanwhile.
+        fn retypedAsNull(columns: []const V.Column, cells: []V.Cell) void {
+            for (columns, cells[0..columns.len]) |column, *cell| {
+                if (cell.* != .null_value and @as(V.CellTag, cell.*) != V.cellTag(column.data_type)) cell.* = .null_value;
+            }
+        }
+
+        /// Replay of an ALTER in place on a schema-sized slot: every version
+        /// moves to memory of the new layout; the old memory is returned.
+        fn relayoutTypedInPlace(table: *Table, columns: []const V.Column, sources: []const u8, fills: []const V.Cell) Error!void {
+            const memory = try acquireTypedRows(table, columns);
+            const old_block = typedBlock(table);
+            const layout = IntegralLayout.forColumns(columns, true).?;
+            const words = packedRowWords(columns, true).?;
+            for (table.versions[0..table.version_high], 0..) |*entry, version| {
+                if (entry.rowLink() == 0) continue;
+                var old: [config.columns]V.Cell = undefined;
+                copyVersionRow(table, version, &old);
+                var cells: [config.columns]V.Cell = @splat(.null_value);
+                for (sources, 0..) |origin, column| cells[column] = if (origin == 0xff) fills[column] else old[origin];
+                retypedAsNull(columns, &cells);
+                writeIntegralWith(&layout, columns, mem.sliceAsBytes(memory[version * words ..][0..words]), cells[0..columns.len]);
+            }
+            if (table.row_arenas) |arenas| arenas.release(arenas.context, old_block);
+            // The scan projection is rebuilt from the new rows (rebuildCommitted).
+            carveTyped(table, memory, typedLayout(table, columns).?, columns.len);
+            table.integral_row_words = words;
+            table.integral_layout = layout;
+        }
+
         /// The bound bank size and schema must agree before a table is installed.
         pub fn schemaFits(table: *const Table, columns: []const V.Column) bool {
             if (comptime integral_enabled) if (integralBank(table)) {
@@ -3555,19 +3881,61 @@ pub fn Storage(comptime config: types.Config) type {
                 inline .text, .varchar, .bpchar, .bytea, .jsonb, .xml => |kind| @unionInit(
                     V.Cell, @tagName(V.cellTag(kind)), V.Text.fromValueBytes(packedTextBytes(bytes[at..], table.integral_layout.wide_columns[column])),
                 ),
-                else => unreachable,
+                else => readGeneric(table, bytes[at..], column),
             };
         }
 
+        fn readGeneric(table: *const Table, bytes: []const u8, column: usize) V.Cell {
+            switch (V.cellTag(table.columns[column].data_type)) {
+                inline else => |tag| {
+                    const P = @FieldType(V.Cell, @tagName(tag));
+                    if (P == void) {
+                        unreachable;
+                    } else if (P == V.Text) {
+                        return @unionInit(V.Cell, @tagName(tag), V.Text.fromValueBytes(packedTextBytes(bytes, true)));
+                    } else {
+                        var value: P = undefined;
+                        @memcpy(mem.asBytes(&value), bytes[0..@sizeOf(P)]);
+                        return @unionInit(V.Cell, @tagName(tag), value);
+                    }
+                },
+            }
+        }
+
+        fn writeGeneric(bytes: []u8, data_type: anytype, cell: *const V.Cell) void {
+            switch (V.cellTag(data_type)) {
+                inline else => |tag| {
+                    const P = @FieldType(V.Cell, @tagName(tag));
+                    if (P == void) {
+                        unreachable;
+                    } else if (P == V.Text) {
+                        writePackedText(bytes, &@field(cell.*, @tagName(tag)), true);
+                    } else {
+                        @memcpy(bytes[0..@sizeOf(P)], mem.asBytes(&@field(cell.*, @tagName(tag))));
+                    }
+                },
+            }
+        }
+
         fn writeIntegralCell(table: *const Table, bytes: []u8, column: usize, cell: *const V.Cell) void {
+            writeCellWith(&table.integral_layout, table.columns[0..table.column_count], bytes, column, cell);
+        }
+
+        fn writeIntegralWith(layout: *const IntegralLayout, columns: []const V.Column, bytes: []u8, cells: []const V.Cell) void {
+            @memset(bytes[0 .. (columns.len + 7) / 8], 0);
+            for (cells[0..columns.len], 0..) |*cell, column| if (cell.* != .null_value)
+                writeCellWith(layout, columns, bytes, column, cell);
+        }
+
+        fn writeCellWith(layout: *const IntegralLayout, columns: []const V.Column, bytes: []u8, column: usize, cell: *const V.Cell) void {
             const bit: u8 = @as(u8, 1) << @as(u3, @truncate(column));
             if (cell.* == .null_value) {
                 bytes[column / 8] &= ~bit;
                 return;
             }
             bytes[column / 8] |= bit;
-            const at = table.integral_layout.offsets[column];
-            switch (table.columns[column].data_type) {
+            const at = layout.offsets[column];
+            switch (columns[column].data_type) {
                 .smallint => mem.writeInt(i16, bytes[at..][0..2], @intCast(cell.integer), .little),
                 .integer32 => mem.writeInt(i32, bytes[at..][0..4], @intCast(cell.integer), .little),
                 .oid => mem.writeInt(u32, bytes[at..][0..4], @intCast(cell.integer), .little),
@@ -3578,9 +3946,9 @@ pub fn Storage(comptime config: types.Config) type {
                 .double => mem.writeInt(u64, bytes[at..][0..8], @bitCast(cell.float8), .little),
                 inline .timestamp, .timestamptz, .time => |kind| mem.writeInt(i64, bytes[at..][0..8], @field(cell, @tagName(kind)), .little),
                 inline .text, .varchar, .bpchar, .bytea, .jsonb, .xml => |kind| writePackedText(
-                    bytes[at..], &@field(cell, @tagName(V.cellTag(kind))), table.integral_layout.wide_columns[column],
+                    bytes[at..], &@field(cell, @tagName(V.cellTag(kind))), layout.wide_columns[column],
                 ),
-                else => unreachable,
+                else => writeGeneric(bytes[at..], columns[column].data_type, cell),
             }
         }
 
@@ -3867,12 +4235,47 @@ pub fn Storage(comptime config: types.Config) type {
             resetRollups(table);
         }
 
+        /// Carves the rollup memory for the table's current definition and
+        /// empties every rollup: one per key column among the first
+        /// rollup_keys of a supported type; the others stay invalid.
         fn resetRollups(table: *Table) void {
-            if (comptime config.summary_groups != 0) for (&table.rollups) |*rollup| {
-                rollup.valid = true;
-                rollup.used = 0;
-                @memset(&rollup.buckets, 0);
-            };
+            if (comptime config.summary_groups == 0) return;
+            if (comptime !config.external_storage) table.rollup_words = &table.rollup_static;
+            table.rollups = @splat(.{});
+            const width = table.column_count;
+            const per = rollupWords(width) orelse return;
+            var at: usize = 0;
+            var keys: usize = 0;
+            for (table.columns[0..width], table.rollups[0..width]) |definition, *rollup| {
+                if (keys == rollup_keys) break;
+                if (!summaryKeyType(definition.data_type)) continue;
+                keys += 1;
+                if (table.rollup_words.len - at < per) break;
+                carveRollup(rollup, table.rollup_words[at..][0..per], width);
+                at += per;
+            }
+        }
+
+        /// A copy's rollups: its own memory, the source's groups.
+        fn copyRollups(destination: *Table, source: *const Table) void {
+            if (comptime config.summary_groups == 0) return;
+            resetRollups(destination);
+            for (&destination.rollups, &source.rollups) |*into, *from| {
+                if (!into.valid) continue;
+                if (!from.valid or from.groups.len != into.groups.len or from.used > into.groups.len or
+                    (from.used != 0 and from.groups[0].columns.len != into.groups[0].columns.len))
+                {
+                    into.valid = false;
+                    continue;
+                }
+                for (into.groups[0..from.used], from.groups[0..from.used]) |*group, *original| {
+                    group.key = original.key;
+                    group.rows = original.rows;
+                    @memcpy(group.columns, original.columns);
+                }
+                @memcpy(into.buckets, from.buckets);
+                into.used = from.used;
+            }
         }
 
         /// Equality must also preserve the displayed representative. NUMERIC
@@ -3900,7 +4303,9 @@ pub fn Storage(comptime config: types.Config) type {
                     const at: usize = if (rollup.buckets[bucket] == 0) rollup.used else rollup.buckets[bucket] - 1;
                     if (rollup.buckets[bucket] == 0) {
                         if (!add or at == rollup.groups.len) { rollup.valid = false; continue; }
-                        rollup.groups[at] = .{ .key = key.* };
+                        rollup.groups[at].key = key.*;
+                        rollup.groups[at].rows = 0;
+                        @memset(rollup.groups[at].columns, .{});
                         rollup.buckets[bucket] = @intCast(at + 1);
                         rollup.used += 1;
                     }

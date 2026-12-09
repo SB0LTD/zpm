@@ -522,6 +522,13 @@ pub fn Sessions(comptime config: types.Config) type {
             /// procedure until the loop releases it.
             sequence: u64 = 0,
             pinned: bool = false,
+            /// Identity of this open (Cursors.takeSerial): a result stream
+            /// of a FETCH names the cursor by slot and serial.
+            serial: u64 = 0,
+            /// Non-zero: the cursor keeps no rows; its query streams from a
+            /// scan continuation the database holds under this id (count
+            /// stays 0, the rows are read again at the DECLARE snapshot).
+            stream: u64 = 0,
         };
 
         /// Out-of-cell value bytes of the cursor pool (the same area with
@@ -538,6 +545,7 @@ pub fn Sessions(comptime config: types.Config) type {
             value_used: usize = 0,
             /// The next PL/pgSQL open's sequence number (B11 wave 6).
             next_sequence: u64 = 1,
+            next_serial: u64 = 0,
             /// One past the highest open slot (B12 wave 7, per-statement
             /// cost): every used slot lies below it, so the per-transaction
             /// and per-statement scans cover open cursors, not the pool.
@@ -546,6 +554,13 @@ pub fn Sessions(comptime config: types.Config) type {
             /// Slot `index` (from free()) now holds an open cursor.
             pub fn occupy(self: *Cursors, index: usize) void {
                 self.slot_end = @max(self.slot_end, index + 1);
+            }
+
+            /// A fresh cursor identity (never 0).
+            pub fn takeSerial(self: *Cursors) u64 {
+                self.next_serial +%= 1;
+                if (self.next_serial == 0) self.next_serial = 1;
+                return self.next_serial;
             }
 
             pub fn find(self: *const Cursors, session: u64, name: []const u8) ?usize {
@@ -570,21 +585,28 @@ pub fn Sessions(comptime config: types.Config) type {
                 const value_len = cursor.value_len;
                 cursor.* = .{};
                 while (self.slot_end != 0 and !self.slots[self.slot_end - 1].used) self.slot_end -= 1;
-                if (count == 0) return;
-                var at = base;
-                while (at + count < self.used_rows) : (at += 1) {
-                    self.rows[at] = self.rows[at + count];
-                    self.rowids[at] = self.rowids[at + count];
+                // A cursor without rows (an empty or streamed one) still
+                // owns its statement text in the value bytes.
+                if (count != 0) {
+                    var at = base;
+                    while (at + count < self.used_rows) : (at += 1) {
+                        self.rows[at] = self.rows[at + count];
+                        self.rowids[at] = self.rowids[at + count];
+                    }
+                    self.used_rows -= count;
                 }
-                self.used_rows -= count;
                 if (value_len != 0) {
                     const tail = self.value_backing[value_base + value_len .. self.value_used];
                     std.mem.copyForwards(u8, self.value_backing[value_base .. value_base + tail.len], tail);
                     self.value_used -= value_len;
                 }
-                for (self.slots[0..self.slot_end]) |*other| if (other.used and other.base > base) {
-                    other.base -= count;
-                    if (other.value_len == 0 or value_len == 0) continue;
+                if (count == 0 and value_len == 0) return;
+                for (self.slots[0..self.slot_end]) |*other| if (other.used) {
+                    // Rows and value bytes are each allocated in open
+                    // order, but a cursor without rows shares its base
+                    // with the next one: move each area on its own.
+                    if (count != 0 and other.base > base) other.base -= count;
+                    if (value_len == 0 or other.value_base < value_base + value_len) continue;
                     for (self.rows[other.base..][0..other.count]) |*row| {
                         for (row.cells[0..other.column_count]) |*cell| {
                             if (V.outOfLine(cell)) |bytes| {

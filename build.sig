@@ -134,6 +134,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-json-canonical", "tests/test_sql_json_canonical.sig", &.{importEntry("jsonb", "src/core/sql/jsonb.sig"), importEntry("worker_thread", "src/platform/worker_thread.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-query", "tests/test_sql_query.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-dml", "tests/test_sql_dml.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-dml-stream", "tests/test_sql_dml_stream.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-catalog", "tests/test_sql_catalog.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-pg-table-visibility", "tests/test_pg_table_visibility.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-pg-query-boundaries", "tests/test_pg_query_boundaries.sig", &.{importEntry("sql", "src/core/sql.sig")});
@@ -147,6 +148,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-external-hash-load", "tests/test_sql_external_hash_load.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-stream-group", "tests/test_sql_stream_group.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-stream-prefix", "tests/test_sql_stream_prefix.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-cursor-stream", "tests/test_sql_cursor_stream.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-joined-projection", "tests/test_sql_join_projection.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-factor-algebra", "tests/test_sql_factor_algebra.sig", &.{});
     _ = try addContract(ctx, test_sql, "contract-sql-factor-join", "tests/test_sql_factor_join.sig", &.{importEntry("sql", "src/core/sql.sig")});
@@ -164,7 +166,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-window-ranking", "tests/test_sql_window_ranking.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-window-values", "tests/test_sql_window_values.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-conditional-ddl", "tests/test_sql_conditional_ddl.sig", &.{importEntry("sql", "src/core/sql.sig")});
-    _ = try addContract(ctx, test_sql, "contract-sql-numeric-functions", "tests/test_sql_numeric_functions.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-numeric-functions", "tests/test_sql_numeric_functions.sig", &.{ importEntry("sql", "src/core/sql.sig"), importEntry("pg_types", "src/db/pg_types.sig") });
     _ = try addContract(ctx, test_sql, "contract-numeric-digit-count", "tests/test_numeric_digit_count.sig", &.{importEntry("numeric", "src/core/sql/numeric.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-functions-core", "tests/test_sql_functions_core.sig", &.{importEntry("sql", "src/core/sql.sig")});
     // B12 wave 7 functions lane: built-ins, JSON set-returning functions,
@@ -194,6 +196,8 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-compact-scan", "tests/test_sql_compact_scan.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-narrow-scan", "tests/test_sql_narrow_scan.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-fact-summaries", "tests/test_sql_fact_summaries.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-wide-columns", "tests/test_sql_wide_columns.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-detached-row-json", "tests/test_sql_detached_row_json.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-radix-join", "tests/test_sql_radix_join.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-top-n", "tests/test_sql_top_n.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-scan-budget", "tests/test_sql_scan_budget.sig", &.{importEntry("sql", "src/core/sql.sig")});
@@ -203,6 +207,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-ddl-dml", "tests/test_sql_ddl_dml.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-ddl-alter", "tests/test_sql_ddl_alter.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-value-heap", "tests/test_sql_value_heap.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-jsonpath-long", "tests/test_sql_jsonpath_long.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-ddl-compat", "tests/test_sql_ddl_compat.sig", &.{importEntry("sql", "src/core/sql.sig")});
     // B11 wave 6 (collations lane): CREATE / ALTER / DROP COLLATION, COLLATE
     // and collation derivation, checked against native PostgreSQL 18.7.
@@ -227,8 +232,10 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     const pg_module = try ctx.addModule("postgres", "src/db/postgres.sig");
     try wire(ctx, pg_module, "scram", "src/db/scram.sig");
     try wire(ctx, pg_module, "sql", "src/core/sql.sig");
-    _ = try ctx.addModule("mysql", "src/db/mysql.sig");
-    _ = try ctx.addModule("tds", "src/db/tds.sig");
+    const mysql_module = try ctx.addModule("mysql", "src/db/mysql.sig");
+    try wire(ctx, mysql_module, "scram", "src/db/scram.sig");
+    const tds_module = try ctx.addModule("tds", "src/db/tds.sig");
+    try wire(ctx, tds_module, "scram", "src/db/scram.sig");
     _ = try ctx.addModule("tcp_server", "src/platform/tcp_server.sig");
     _ = try ctx.addModule("pg_client", "src/db/pg_client.sig");
     const test_pg_client = try ctx.addStep("test-pg-client", "Execute the PostgreSQL frontend contract against a scripted backend", &noopStep);
@@ -375,6 +382,13 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-records", "tests/test_sql_records.sig", &.{importEntry("sql", "src/core/sql.sig")});
     // Privileges lane (B11 wave 5): programs recorded from native PostgreSQL 18.7.
     _ = try addContract(ctx, test_sql, "contract-sql-privileges", "tests/test_sql_privileges.sig", &.{
+        importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
+        importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
+    });
+    // Roles and authentication (RamSQL 0.5.0): passwords, VALID UNTIL,
+    // ALTER ROLE SET, pg_user / pg_shadow / pg_group, inquiry functions,
+    // the login API.
+    _ = try addContract(ctx, test_sql, "contract-sql-roles-auth", "tests/test_sql_roles_auth.sig", &.{
         importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
         importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
     });

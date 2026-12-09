@@ -121,7 +121,10 @@ fn numeric() !void {
     try rejects("SELECT 1000::numeric(5,2)", error.NumericValueOutOfRange);
     try rejects("SELECT 'Infinity'::numeric(5,2)", error.NumericValueOutOfRange);
     try rejects("SELECT 1::numeric(0,0)", error.InvalidParameterValue);
-    try rejects("SELECT 1::numeric(70,0)", error.NumericCapacity);
+    // Precision up to 1000 as PostgreSQL; a value that fits stays inline.
+    try row("SELECT 1::numeric(70,0), 12.5::numeric(1000,1)", "1|12.5");
+    try rejects("SELECT 1::numeric(1001,0)", error.InvalidParameterValue);
+    // Without bound value memory a value longer than a cell is 54000.
     try rejects("SELECT 1e100", error.NumericCapacity);
     try rejects("SELECT 1.0 / 0", error.DivisionByZero);
     try rejects("SELECT 'abc'::numeric", error.InvalidTextRepresentation);

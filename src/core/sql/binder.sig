@@ -44,6 +44,291 @@ const join_hash = @import("join_hash.sig");
 const Error = types.Error;
 const none = ast.none;
 
+/// The built-in scalar function a (lower-case) name binds to, `.none`
+/// when there is none (has_function_privilege reads this for built-ins
+/// that have no pg_proc row).
+pub fn builtinFunction(name: []const u8) ast.Func {
+    const table = [_]struct { name: []const u8, func: ast.Func }{
+        .{ .name = "now", .func = .now },
+        .{ .name = "to_char", .func = .to_char },
+        .{ .name = "grouping", .func = .grouping },
+        .{ .name = "round", .func = .round },
+        .{ .name = "abs", .func = .abs },
+        .{ .name = "ceil", .func = .ceil },
+        .{ .name = "ceiling", .func = .ceil },
+        .{ .name = "floor", .func = .floor },
+        .{ .name = "trunc", .func = .trunc },
+        .{ .name = "sign", .func = .sign },
+        .{ .name = "sqrt", .func = .sqrt },
+        .{ .name = "transaction_timestamp", .func = .transaction_timestamp },
+        .{ .name = "statement_timestamp", .func = .statement_timestamp },
+        .{ .name = "clock_timestamp", .func = .clock_timestamp },
+        .{ .name = "current_timestamp", .func = .current_timestamp },
+        .{ .name = "current_date", .func = .current_date },
+        .{ .name = "localtime", .func = .localtime },
+        .{ .name = "localtimestamp", .func = .localtimestamp },
+        .{ .name = "current_time", .func = .current_time },
+        .{ .name = "jsonb_typeof", .func = .jsonb_typeof },
+        .{ .name = "jsonb_array_length", .func = .jsonb_array_length },
+        .{ .name = "nextval", .func = .nextval },
+        .{ .name = "currval", .func = .currval },
+        .{ .name = "setval", .func = .setval },
+        .{ .name = "lastval", .func = .lastval },
+        .{ .name = "lo_create", .func = .lo_create },
+        .{ .name = "lo_creat", .func = .lo_creat },
+        .{ .name = "lo_unlink", .func = .lo_unlink },
+        .{ .name = "lo_from_bytea", .func = .lo_from_bytea },
+        .{ .name = "lo_import", .func = .lo_import },
+        .{ .name = "lo_export", .func = .lo_export },
+        .{ .name = "lo_get", .func = .lo_get },
+        .{ .name = "lo_truncate", .func = .lo_truncate },
+        .{ .name = "lo_truncate64", .func = .lo_truncate64 },
+        .{ .name = "current_database", .func = .current_database },
+        .{ .name = "version", .func = .version },
+        .{ .name = "current_schemas", .func = .current_schemas },
+        .{ .name = "pg_encoding_to_char", .func = .pg_encoding_to_char },
+        .{ .name = "current_schema", .func = .current_schema },
+        .{ .name = "to_regtype", .func = .to_regtype },
+        .{ .name = "to_regclass", .func = .to_regclass },
+        .{ .name = "to_regnamespace", .func = .to_regnamespace },
+        .{ .name = "to_regrole", .func = .to_regrole },
+        .{ .name = "to_regprocedure", .func = .to_regprocedure },
+        .{ .name = "to_regproc", .func = .to_regproc },
+        .{ .name = "format_type", .func = .format_type },
+        .{ .name = "pg_get_expr", .func = .pg_get_expr },
+        .{ .name = "pg_get_indexdef", .func = .pg_get_indexdef },
+        .{ .name = "pg_get_constraintdef", .func = .pg_get_constraintdef },
+        .{ .name = "pg_get_triggerdef", .func = .pg_get_triggerdef },
+        .{ .name = "pg_get_ruledef", .func = .pg_get_ruledef },
+        .{ .name = "pg_get_viewdef", .func = .pg_get_viewdef },
+        .{ .name = "pg_get_statisticsobjdef_columns", .func = .pg_get_statisticsobjdef_columns },
+        .{ .name = "pg_relation_is_publishable", .func = .pg_relation_is_publishable },
+        .{ .name = "pg_get_partkeydef", .func = .pg_get_partkeydef },
+        // String functions (B11).
+        .{ .name = "lower", .func = .lower },               .{ .name = "casefold", .func = .casefold },               .{ .name = "upper", .func = .upper },
+        .{ .name = "initcap", .func = .initcap },           .{ .name = "length", .func = .char_length },
+        .{ .name = "char_length", .func = .char_length },   .{ .name = "character_length", .func = .char_length },
+        .{ .name = "octet_length", .func = .octet_length }, .{ .name = "bit_length", .func = .bit_length },
+        .{ .name = "substring", .func = .substring },       .{ .name = "substr", .func = .substring },
+        .{ .name = "btrim", .func = .btrim },               .{ .name = "ltrim", .func = .ltrim },
+        .{ .name = "rtrim", .func = .rtrim },               .{ .name = "strpos", .func = .strpos },
+        .{ .name = "position", .func = .strpos },           .{ .name = "replace", .func = .replace },
+        .{ .name = "left", .func = .left },                 .{ .name = "right", .func = .right },
+        .{ .name = "repeat", .func = .repeat },             .{ .name = "reverse", .func = .reverse },
+        .{ .name = "lpad", .func = .lpad },                 .{ .name = "rpad", .func = .rpad },
+        .{ .name = "split_part", .func = .split_part },     .{ .name = "starts_with", .func = .starts_with },
+        .{ .name = "ascii", .func = .ascii },               .{ .name = "chr", .func = .chr },
+        .{ .name = "translate", .func = .translate },       .{ .name = "concat", .func = .concat },
+        .{ .name = "concat_ws", .func = .concat_ws },       .{ .name = "overlay", .func = .overlay },
+        .{ .name = "quote_ident", .func = .quote_ident },   .{ .name = "quote_literal", .func = .quote_literal },
+        .{ .name = "to_hex", .func = .to_hex },
+        // Mathematical functions (B11).
+        .{ .name = "power", .func = .power },               .{ .name = "pow", .func = .power },
+        .{ .name = "ln", .func = .ln },                     .{ .name = "log", .func = .log },
+        .{ .name = "log10", .func = .log10 },               .{ .name = "exp", .func = .exp },
+        .{ .name = "mod", .func = .mod },                   .{ .name = "div", .func = .div },
+        .{ .name = "pi", .func = .pi },                     .{ .name = "degrees", .func = .degrees },
+        .{ .name = "radians", .func = .radians },           .{ .name = "cbrt", .func = .cbrt },
+        .{ .name = "sin", .func = .sin },                   .{ .name = "cos", .func = .cos },
+        .{ .name = "sind", .func = .sind },                 .{ .name = "cosd", .func = .cosd },
+        .{ .name = "tan", .func = .tan },                   .{ .name = "cot", .func = .cot },
+        .{ .name = "asin", .func = .asin },                 .{ .name = "acos", .func = .acos },
+        .{ .name = "atan", .func = .atan },                 .{ .name = "atan2", .func = .atan2 },
+        .{ .name = "gcd", .func = .gcd },                   .{ .name = "lcm", .func = .lcm },
+        .{ .name = "scale", .func = .scale },               .{ .name = "min_scale", .func = .min_scale },
+        .{ .name = "trim_scale", .func = .trim_scale },
+        .{ .name = "sinh", .func = .sinh },                 .{ .name = "cosh", .func = .cosh },
+        .{ .name = "tanh", .func = .tanh },                 .{ .name = "asinh", .func = .asinh },
+        .{ .name = "acosh", .func = .acosh },               .{ .name = "atanh", .func = .atanh },
+        .{ .name = "tand", .func = .tand },                 .{ .name = "cotd", .func = .cotd },
+        .{ .name = "asind", .func = .asind },               .{ .name = "acosd", .func = .acosd },
+        .{ .name = "atand", .func = .atand },               .{ .name = "atan2d", .func = .atan2d },
+        .{ .name = "factorial", .func = .factorial },
+        // Date/time functions (B11).
+        .{ .name = "extract", .func = .extract },           .{ .name = "date_part", .func = .date_part },
+        .{ .name = "date_trunc", .func = .date_trunc },     .{ .name = "age", .func = .age },
+        .{ .name = "date_bin", .func = .date_bin },
+        .{ .name = "overlaps", .func = .overlaps },
+        .{ .name = "justify_days", .func = .justify_days }, .{ .name = "justify_hours", .func = .justify_hours },
+        .{ .name = "justify_interval", .func = .justify_interval }, .{ .name = "make_date", .func = .make_date },
+        .{ .name = "make_timestamp", .func = .make_timestamp }, .{ .name = "isfinite", .func = .isfinite },
+        // Formatting input functions (B11).
+        .{ .name = "to_date", .func = .to_date },           .{ .name = "to_number", .func = .to_number },
+        .{ .name = "to_timestamp", .func = .to_timestamp },
+        // Unicode normalization (B11); NORMALIZE(...) is also SQL syntax.
+        .{ .name = "normalize", .func = .normalize },       .{ .name = "is_normalized", .func = .is_normalized },
+        // Array functions (B11 advanced types).
+        .{ .name = "array_length", .func = .array_length }, .{ .name = "cardinality", .func = .cardinality },
+        .{ .name = "array_ndims", .func = .array_ndims },   .{ .name = "array_dims", .func = .array_dims },
+        .{ .name = "array_lower", .func = .array_lower },   .{ .name = "array_upper", .func = .array_upper },
+        .{ .name = "array_append", .func = .array_append }, .{ .name = "array_prepend", .func = .array_prepend },
+        .{ .name = "array_remove", .func = .array_remove },
+        .{ .name = "array_cat", .func = .array_cat },       .{ .name = "array_to_string", .func = .array_to_string },
+        .{ .name = "array_position", .func = .array_position }, .{ .name = "array_positions", .func = .array_positions },
+        .{ .name = "array_replace", .func = .array_replace }, .{ .name = "trim_array", .func = .trim_array },
+        .{ .name = "array_fill", .func = .array_fill },     .{ .name = "array_reverse", .func = .array_reverse },
+        .{ .name = "array_sort", .func = .array_sort },     .{ .name = "array_sample", .func = .array_sample },
+        .{ .name = "array_shuffle", .func = .array_shuffle }, .{ .name = "string_to_array", .func = .string_to_array },
+        .{ .name = "width_bucket", .func = .array_width_bucket },
+        // Range constructors and functions (B11 advanced types).
+        .{ .name = "int4range", .func = .range_constructor }, .{ .name = "int8range", .func = .range_constructor },
+        .{ .name = "numrange", .func = .range_constructor }, .{ .name = "daterange", .func = .range_constructor },
+        .{ .name = "tsrange", .func = .range_constructor }, .{ .name = "tstzrange", .func = .range_constructor },
+        .{ .name = "isempty", .func = .isempty },           .{ .name = "lower_inc", .func = .lower_inc },
+        .{ .name = "upper_inc", .func = .upper_inc },       .{ .name = "lower_inf", .func = .lower_inf },
+        .{ .name = "upper_inf", .func = .upper_inf },
+        // Network address functions (B11 advanced types).
+        .{ .name = "host", .func = .inet_host },            .{ .name = "masklen", .func = .masklen },
+        .{ .name = "family", .func = .inet_family },        .{ .name = "network", .func = .inet_network },
+        .{ .name = "broadcast", .func = .broadcast },       .{ .name = "netmask", .func = .netmask },
+        // Network and macaddr8 functions (B11 wave 4).
+        .{ .name = "abbrev", .func = .inet_abbrev },        .{ .name = "set_masklen", .func = .set_masklen },
+        .{ .name = "hostmask", .func = .hostmask },         .{ .name = "inet_merge", .func = .inet_merge },
+        .{ .name = "inet_same_family", .func = .inet_same_family }, .{ .name = "macaddr8_set7bit", .func = .macaddr8_set7bit },
+        .{ .name = "macaddr8", .func = .to_macaddr8 },      .{ .name = "macaddr", .func = .to_macaddr },
+        // Geometric functions over lseg/line/path/polygon/circle (B11 wave 4).
+        .{ .name = "npoints", .func = .geo_call },          .{ .name = "radius", .func = .geo_call },
+        .{ .name = "diameter", .func = .geo_call },         .{ .name = "isclosed", .func = .geo_call },
+        .{ .name = "isopen", .func = .geo_call },           .{ .name = "pclose", .func = .geo_call },
+        .{ .name = "popen", .func = .geo_call },            .{ .name = "slope", .func = .geo_call },
+        .{ .name = "diagonal", .func = .geo_call },         .{ .name = "bound_box", .func = .geo_call },
+        .{ .name = "circle", .func = .geo_call },           .{ .name = "line", .func = .geo_call },
+        .{ .name = "lseg", .func = .geo_call },             .{ .name = "path", .func = .geo_call },
+        .{ .name = "polygon", .func = .geo_call },          .{ .name = "ishorizontal", .func = .geo_call },
+        .{ .name = "isvertical", .func = .geo_call },       .{ .name = "isparallel", .func = .geo_call },
+        .{ .name = "isperp", .func = .geo_call },           .{ .name = "pt_contained_circle", .func = .geo_call },
+        .{ .name = "pt_contained_poly", .func = .geo_call },
+        // Multiranges (B11 wave 4).
+        .{ .name = "int4multirange", .func = .multirange_constructor },
+        .{ .name = "int8multirange", .func = .multirange_constructor },
+        .{ .name = "nummultirange", .func = .multirange_constructor },
+        .{ .name = "datemultirange", .func = .multirange_constructor },
+        .{ .name = "tsmultirange", .func = .multirange_constructor },
+        .{ .name = "tstzmultirange", .func = .multirange_constructor },
+        .{ .name = "multirange", .func = .multirange_of },   .{ .name = "range_merge", .func = .range_merge },
+        // SQL/XML publishing called by name (B11 wave 4).
+        .{ .name = "xmlconcat", .func = .xmlconcat },       .{ .name = "xmlcomment", .func = .xmlcomment },
+        .{ .name = "xmltext", .func = .xmlcomment },
+        // Geometric functions (B11 advanced types).
+        .{ .name = "point", .func = .point_constructor },   .{ .name = "box", .func = .box_constructor },
+        .{ .name = "area", .func = .area },                 .{ .name = "center", .func = .center },
+        .{ .name = "width", .func = .width },               .{ .name = "height", .func = .height },
+        // SQL/XML XPath and table mapping (B11 wave 5 xml lane).
+        .{ .name = "xpath", .func = .xml_call },             .{ .name = "xpath_exists", .func = .xml_call },
+        .{ .name = "table_to_xml", .func = .xml_call },      .{ .name = "query_to_xml", .func = .xml_call },
+        .{ .name = "cursor_to_xml", .func = .xml_call },     .{ .name = "table_to_xmlschema", .func = .xml_call },
+        .{ .name = "query_to_xmlschema", .func = .xml_call }, .{ .name = "cursor_to_xmlschema", .func = .xml_call },
+        .{ .name = "table_to_xml_and_xmlschema", .func = .xml_call }, .{ .name = "query_to_xml_and_xmlschema", .func = .xml_call },
+        .{ .name = "schema_to_xml", .func = .xml_call },     .{ .name = "schema_to_xmlschema", .func = .xml_call },
+        .{ .name = "schema_to_xml_and_xmlschema", .func = .xml_call }, .{ .name = "database_to_xml", .func = .xml_call },
+        .{ .name = "database_to_xmlschema", .func = .xml_call }, .{ .name = "database_to_xml_and_xmlschema", .func = .xml_call },
+        // XML predicates (B11 advanced types).
+        .{ .name = "xml_is_well_formed", .func = .xml_is_well_formed },
+        .{ .name = "xml_is_well_formed_document", .func = .xml_is_well_formed_document },
+        .{ .name = "xml_is_well_formed_content", .func = .xml_is_well_formed_content },
+        // Session functions (tx-session lane).
+        .{ .name = "current_setting", .func = .current_setting },
+        .{ .name = "set_config", .func = .set_config },
+        .{ .name = "pg_try_advisory_lock", .func = .pg_try_advisory_lock },
+        .{ .name = "pg_try_advisory_lock_shared", .func = .pg_try_advisory_lock_shared },
+        .{ .name = "pg_try_advisory_xact_lock", .func = .pg_try_advisory_xact_lock },
+        .{ .name = "pg_try_advisory_xact_lock_shared", .func = .pg_try_advisory_xact_lock_shared },
+        .{ .name = "pg_advisory_unlock", .func = .pg_advisory_unlock },
+        .{ .name = "pg_advisory_unlock_shared", .func = .pg_advisory_unlock_shared },
+        .{ .name = "pg_backend_pid", .func = .pg_backend_pid },
+        .{ .name = "pg_cancel_backend", .func = .pg_cancel_backend },
+        .{ .name = "pg_terminate_backend", .func = .pg_terminate_backend },
+        // Access privilege inquiry (privileges lane, B11 wave 5).
+        .{ .name = "has_table_privilege", .func = .has_table_privilege },
+        .{ .name = "has_column_privilege", .func = .has_column_privilege },
+        .{ .name = "has_any_column_privilege", .func = .has_any_column_privilege },
+        .{ .name = "has_schema_privilege", .func = .has_schema_privilege },
+        .{ .name = "has_sequence_privilege", .func = .has_sequence_privilege },
+        .{ .name = "has_type_privilege", .func = .has_type_privilege },
+        .{ .name = "pg_has_role", .func = .pg_has_role },
+        .{ .name = "has_database_privilege", .func = .has_database_privilege },
+        .{ .name = "has_function_privilege", .func = .has_function_privilege },
+        .{ .name = "has_language_privilege", .func = .has_language_privilege },
+        .{ .name = "has_foreign_data_wrapper_privilege", .func = .has_foreign_data_wrapper_privilege },
+        .{ .name = "has_server_privilege", .func = .has_server_privilege },
+        .{ .name = "has_tablespace_privilege", .func = .has_tablespace_privilege },
+        .{ .name = "has_parameter_privilege", .func = .has_parameter_privilege },
+        .{ .name = "has_largeobject_privilege", .func = .has_largeobject_privilege },
+        .{ .name = "row_security_active", .func = .row_security_active },
+        .{ .name = "makeaclitem", .func = .makeaclitem },
+        .{ .name = "pg_is_in_recovery", .func = .pg_is_in_recovery },
+        .{ .name = "pg_my_temp_schema", .func = .pg_my_temp_schema },
+        .{ .name = "pg_is_other_temp_schema", .func = .pg_is_other_temp_schema },
+        // void-returning session functions (B11 wave-4 types-ext).
+        .{ .name = "pg_notify", .func = .pg_notify },
+        .{ .name = "pg_advisory_lock", .func = .pg_advisory_lock },
+        .{ .name = "pg_advisory_lock_shared", .func = .pg_advisory_lock_shared },
+        .{ .name = "pg_advisory_xact_lock", .func = .pg_advisory_xact_lock },
+        .{ .name = "pg_advisory_xact_lock_shared", .func = .pg_advisory_xact_lock_shared },
+        .{ .name = "pg_advisory_unlock_all", .func = .pg_advisory_unlock_all },
+        // JSONB and SQL/JSON path functions (B11 json-agg lane).
+        .{ .name = "jsonb_set", .func = .jsonb_set },       .{ .name = "jsonb_set_lax", .func = .jsonb_set_lax },
+        .{ .name = "jsonb_insert", .func = .jsonb_insert }, .{ .name = "jsonb_delete_path", .func = .jsonb_delete_path },
+        .{ .name = "jsonb_strip_nulls", .func = .jsonb_strip_nulls }, .{ .name = "jsonb_pretty", .func = .jsonb_pretty },
+        .{ .name = "to_json", .func = .to_json },           .{ .name = "to_jsonb", .func = .to_jsonb },
+        .{ .name = "row_to_json", .func = .row_to_json },
+        .{ .name = "json_build_object", .func = .json_build_object },
+        .{ .name = "jsonb_build_object", .func = .jsonb_build_object },
+        .{ .name = "json_build_array", .func = .json_build_array },
+        .{ .name = "jsonb_build_array", .func = .jsonb_build_array },
+        .{ .name = "jsonb_path_exists", .func = .jsonb_path_exists }, .{ .name = "jsonb_path_match", .func = .jsonb_path_match },
+        .{ .name = "jsonb_path_query_array", .func = .jsonb_path_query_array }, .{ .name = "jsonb_path_query_first", .func = .jsonb_path_query_first },
+        // The *_tz variants differ only in datetime comparisons (wave 4).
+        .{ .name = "jsonb_path_query", .func = .jsonb_path_query },       .{ .name = "jsonb_path_query_tz", .func = .jsonb_path_query },
+        .{ .name = "jsonb_path_exists_tz", .func = .jsonb_path_exists },  .{ .name = "jsonb_path_match_tz", .func = .jsonb_path_match },
+        .{ .name = "jsonb_path_query_array_tz", .func = .jsonb_path_query_array }, .{ .name = "jsonb_path_query_first_tz", .func = .jsonb_path_query_first },
+        .{ .name = "jsonb_exists_any", .func = .jsonb_exists_any }, .{ .name = "jsonb_exists_all", .func = .jsonb_exists_all },
+        // Comments (B11 wave 3).
+        .{ .name = "obj_description", .func = .obj_description },
+        .{ .name = "col_description", .func = .col_description },
+        .{ .name = "shobj_description", .func = .shobj_description },
+        .{ .name = "pg_get_userbyid", .func = .pg_get_userbyid },
+        .{ .name = "pg_get_function_arguments", .func = .pg_get_function_arguments },
+        .{ .name = "pg_get_functiondef", .func = .pg_get_functiondef },
+        .{ .name = "pg_get_function_identity_arguments", .func = .pg_get_function_identity_arguments },
+        .{ .name = "pg_get_function_result", .func = .pg_get_function_result },
+        .{ .name = "pg_get_function_sqlbody", .func = .pg_get_function_sqlbody },
+        .{ .name = "pg_tablespace_location", .func = .pg_tablespace_location },
+        // Regular expressions (B11 text lane; positional functions:
+        // wave 4 text-json lane).
+        .{ .name = "regexp_like", .func = .regexp_like },
+        .{ .name = "regexp_match", .func = .regexp_match },
+        .{ .name = "regexp_matches", .func = .regexp_matches },
+        .{ .name = "regexp_replace", .func = .regexp_replace },
+        .{ .name = "regexp_split_to_array", .func = .regexp_split_to_array },
+        .{ .name = "regexp_split_to_table", .func = .regexp_split_to_table },
+        .{ .name = "regexp_count", .func = .regexp_count },
+        .{ .name = "regexp_instr", .func = .regexp_instr },
+        .{ .name = "regexp_substr", .func = .regexp_substr },
+        // Full text search (B11 text lane).
+        .{ .name = "to_tsvector", .func = .to_tsvector },
+        .{ .name = "to_tsquery", .func = .to_tsquery },
+        .{ .name = "plainto_tsquery", .func = .plainto_tsquery },
+        .{ .name = "phraseto_tsquery", .func = .phraseto_tsquery },
+        .{ .name = "strip", .func = .ts_strip },           .{ .name = "setweight", .func = .ts_setweight },
+        .{ .name = "tsvector_to_array", .func = .tsvector_to_array }, .{ .name = "array_to_tsvector", .func = .array_to_tsvector },
+        .{ .name = "ts_delete", .func = .ts_delete },       .{ .name = "ts_filter", .func = .ts_filter },
+        .{ .name = "numnode", .func = .ts_numnode },
+        .{ .name = "querytree", .func = .ts_querytree },
+        .{ .name = "similar_to_escape", .func = .similar_to_escape },
+        // Discovery functions (B11 text lane).
+        .{ .name = "pg_typeof", .func = .pg_typeof },
+        .{ .name = "pg_collation_for", .func = .pg_collation_for },
+        .{ .name = "pg_get_serial_sequence", .func = .pg_get_serial_sequence },
+        .{ .name = "pg_table_is_visible", .func = .pg_table_is_visible },
+        .{ .name = "pg_function_is_visible", .func = .pg_function_is_visible },
+        .{ .name = "pg_type_is_visible", .func = .pg_type_is_visible },
+        .{ .name = "acldefault", .func = .acldefault },
+    };
+    for (table) |entry| if (types.same(name, entry.name)) return entry.func;
+    return .none;
+}
+
 pub fn Binder(comptime config: types.Config) type {
     const V = types.Values(config);
     const Ast = ast.Ast(config);
@@ -925,6 +1210,9 @@ pub fn Binder(comptime config: types.Config) type {
         pub const Series = enum { none, integer, numeric, timestamp,
             // JSON_TABLE (B11 json-agg lane): `function` is the table node.
             json_table, partition_ancestors, options_to_table, unnest,
+            // aclexplode(aclitem[]): grantor, grantee, privilege_type,
+            // is_grantable per privilege of each item.
+            acl_explode,
             // A user routine in FROM (B11 wave 4): Exec.routineRows.
             routine,
             // generate_subscripts(anyarray, int4 [, bool]) (B11 wave 4).
@@ -2198,6 +2486,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (try expandArrayCall(context, scope, n)) return true;
             if (n.qualifier.len != 0 and !types.same(toName(context, n.qualifier).slice(), "pg_catalog")) return false;
             const name = toName(context, n.name);
+            if (types.same(name.slice(), "aclexplode")) return aclExplodeCall(context, scope, n);
             const series = types.same(name.slice(), "generate_series");
             const unnest = types.same(name.slice(), "unnest");
             const subscripts = types.same(name.slice(), "generate_subscripts");
@@ -2247,6 +2536,31 @@ pub fn Binder(comptime config: types.Config) type {
             seen.* +|= 1;
             return true;
         }
+
+        /// aclexplode(aclitem[]) in a select list: a set-returning call
+        /// returning the anonymous record (grantor oid, grantee oid,
+        /// privilege_type text, is_grantable bool), one per privilege.
+        fn aclExplodeCall(context: *const Context, scope: *const Scope, n: *ast.Node) Error!bool {
+            if (n.window != none) return error.WindowingError;
+            const seen = scope.set_calls orelse return error.UnsupportedStatement;
+            if (n.star or n.distinct or n.c != none or n.order != none or n.b == none or context.node(n.b).next != none) return error.UndefinedFunction;
+            try typeExpr(context, scope, n.b);
+            // Not planned NULL: aclexplode(NULL) is no row, not a NULL one.
+            try bindSignature(context, n, &.{types.arrayType(.aclitem).?}, .record, false);
+            n.typmod = -1;
+            n.func = .srf_aclexplode;
+            n.constant = false;
+            seen.* +|= 1;
+            return true;
+        }
+
+        /// The fields of aclexplode's record (pg_proc's OUT parameters).
+        const acl_explode_fields = [_]struct { name: []const u8, ty: ast.Type }{
+            .{ .name = "grantor", .ty = .oid },
+            .{ .name = "grantee", .ty = .oid },
+            .{ .name = "privilege_type", .ty = .text },
+            .{ .name = "is_grantable", .ty = .boolean },
+        };
 
         const SeriesKind = struct { ty: ast.Type, series: Series };
 
@@ -2987,283 +3301,7 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         fn functionName(context: *const Context, n: *const ast.Node) ast.Func {
-            const name = toName(context, n.name);
-            const table = [_]struct { name: []const u8, func: ast.Func }{
-                .{ .name = "now", .func = .now },
-                .{ .name = "to_char", .func = .to_char },
-                .{ .name = "grouping", .func = .grouping },
-                .{ .name = "round", .func = .round },
-                .{ .name = "abs", .func = .abs },
-                .{ .name = "ceil", .func = .ceil },
-                .{ .name = "ceiling", .func = .ceil },
-                .{ .name = "floor", .func = .floor },
-                .{ .name = "trunc", .func = .trunc },
-                .{ .name = "sign", .func = .sign },
-                .{ .name = "sqrt", .func = .sqrt },
-                .{ .name = "transaction_timestamp", .func = .transaction_timestamp },
-                .{ .name = "statement_timestamp", .func = .statement_timestamp },
-                .{ .name = "clock_timestamp", .func = .clock_timestamp },
-                .{ .name = "current_timestamp", .func = .current_timestamp },
-                .{ .name = "current_date", .func = .current_date },
-                .{ .name = "localtime", .func = .localtime },
-                .{ .name = "localtimestamp", .func = .localtimestamp },
-                .{ .name = "current_time", .func = .current_time },
-                .{ .name = "jsonb_typeof", .func = .jsonb_typeof },
-                .{ .name = "jsonb_array_length", .func = .jsonb_array_length },
-                .{ .name = "nextval", .func = .nextval },
-                .{ .name = "currval", .func = .currval },
-                .{ .name = "setval", .func = .setval },
-                .{ .name = "lastval", .func = .lastval },
-                .{ .name = "lo_create", .func = .lo_create },
-                .{ .name = "lo_creat", .func = .lo_creat },
-                .{ .name = "lo_unlink", .func = .lo_unlink },
-                .{ .name = "lo_from_bytea", .func = .lo_from_bytea },
-                .{ .name = "lo_import", .func = .lo_import },
-                .{ .name = "lo_export", .func = .lo_export },
-                .{ .name = "lo_get", .func = .lo_get },
-                .{ .name = "lo_truncate", .func = .lo_truncate },
-                .{ .name = "lo_truncate64", .func = .lo_truncate64 },
-                .{ .name = "current_database", .func = .current_database },
-                .{ .name = "version", .func = .version },
-                .{ .name = "current_schemas", .func = .current_schemas },
-                .{ .name = "pg_encoding_to_char", .func = .pg_encoding_to_char },
-                .{ .name = "current_schema", .func = .current_schema },
-                .{ .name = "to_regtype", .func = .to_regtype },
-                .{ .name = "to_regclass", .func = .to_regclass },
-                .{ .name = "to_regnamespace", .func = .to_regnamespace },
-                .{ .name = "to_regprocedure", .func = .to_regprocedure },
-                .{ .name = "to_regproc", .func = .to_regproc },
-                .{ .name = "format_type", .func = .format_type },
-                .{ .name = "pg_get_expr", .func = .pg_get_expr },
-                .{ .name = "pg_get_indexdef", .func = .pg_get_indexdef },
-                .{ .name = "pg_get_constraintdef", .func = .pg_get_constraintdef },
-                .{ .name = "pg_get_triggerdef", .func = .pg_get_triggerdef },
-                .{ .name = "pg_get_ruledef", .func = .pg_get_ruledef },
-                .{ .name = "pg_get_viewdef", .func = .pg_get_viewdef },
-                .{ .name = "pg_get_statisticsobjdef_columns", .func = .pg_get_statisticsobjdef_columns },
-                .{ .name = "pg_relation_is_publishable", .func = .pg_relation_is_publishable },
-                .{ .name = "pg_get_partkeydef", .func = .pg_get_partkeydef },
-                // String functions (B11).
-                .{ .name = "lower", .func = .lower },               .{ .name = "casefold", .func = .casefold },               .{ .name = "upper", .func = .upper },
-                .{ .name = "initcap", .func = .initcap },           .{ .name = "length", .func = .char_length },
-                .{ .name = "char_length", .func = .char_length },   .{ .name = "character_length", .func = .char_length },
-                .{ .name = "octet_length", .func = .octet_length }, .{ .name = "bit_length", .func = .bit_length },
-                .{ .name = "substring", .func = .substring },       .{ .name = "substr", .func = .substring },
-                .{ .name = "btrim", .func = .btrim },               .{ .name = "ltrim", .func = .ltrim },
-                .{ .name = "rtrim", .func = .rtrim },               .{ .name = "strpos", .func = .strpos },
-                .{ .name = "position", .func = .strpos },           .{ .name = "replace", .func = .replace },
-                .{ .name = "left", .func = .left },                 .{ .name = "right", .func = .right },
-                .{ .name = "repeat", .func = .repeat },             .{ .name = "reverse", .func = .reverse },
-                .{ .name = "lpad", .func = .lpad },                 .{ .name = "rpad", .func = .rpad },
-                .{ .name = "split_part", .func = .split_part },     .{ .name = "starts_with", .func = .starts_with },
-                .{ .name = "ascii", .func = .ascii },               .{ .name = "chr", .func = .chr },
-                .{ .name = "translate", .func = .translate },       .{ .name = "concat", .func = .concat },
-                .{ .name = "concat_ws", .func = .concat_ws },       .{ .name = "overlay", .func = .overlay },
-                .{ .name = "quote_ident", .func = .quote_ident },   .{ .name = "quote_literal", .func = .quote_literal },
-                .{ .name = "to_hex", .func = .to_hex },
-                // Mathematical functions (B11).
-                .{ .name = "power", .func = .power },               .{ .name = "pow", .func = .power },
-                .{ .name = "ln", .func = .ln },                     .{ .name = "log", .func = .log },
-                .{ .name = "log10", .func = .log10 },               .{ .name = "exp", .func = .exp },
-                .{ .name = "mod", .func = .mod },                   .{ .name = "div", .func = .div },
-                .{ .name = "pi", .func = .pi },                     .{ .name = "degrees", .func = .degrees },
-                .{ .name = "radians", .func = .radians },           .{ .name = "cbrt", .func = .cbrt },
-                .{ .name = "sin", .func = .sin },                   .{ .name = "cos", .func = .cos },
-                .{ .name = "sind", .func = .sind },                 .{ .name = "cosd", .func = .cosd },
-                .{ .name = "tan", .func = .tan },                   .{ .name = "cot", .func = .cot },
-                .{ .name = "asin", .func = .asin },                 .{ .name = "acos", .func = .acos },
-                .{ .name = "atan", .func = .atan },                 .{ .name = "atan2", .func = .atan2 },
-                .{ .name = "gcd", .func = .gcd },                   .{ .name = "lcm", .func = .lcm },
-                .{ .name = "scale", .func = .scale },               .{ .name = "min_scale", .func = .min_scale },
-                .{ .name = "trim_scale", .func = .trim_scale },
-                .{ .name = "sinh", .func = .sinh },                 .{ .name = "cosh", .func = .cosh },
-                .{ .name = "tanh", .func = .tanh },                 .{ .name = "asinh", .func = .asinh },
-                .{ .name = "acosh", .func = .acosh },               .{ .name = "atanh", .func = .atanh },
-                .{ .name = "tand", .func = .tand },                 .{ .name = "cotd", .func = .cotd },
-                .{ .name = "asind", .func = .asind },               .{ .name = "acosd", .func = .acosd },
-                .{ .name = "atand", .func = .atand },               .{ .name = "atan2d", .func = .atan2d },
-                .{ .name = "factorial", .func = .factorial },
-                // Date/time functions (B11).
-                .{ .name = "extract", .func = .extract },           .{ .name = "date_part", .func = .date_part },
-                .{ .name = "date_trunc", .func = .date_trunc },     .{ .name = "age", .func = .age },
-                .{ .name = "date_bin", .func = .date_bin },
-                .{ .name = "overlaps", .func = .overlaps },
-                .{ .name = "justify_days", .func = .justify_days }, .{ .name = "justify_hours", .func = .justify_hours },
-                .{ .name = "justify_interval", .func = .justify_interval }, .{ .name = "make_date", .func = .make_date },
-                .{ .name = "make_timestamp", .func = .make_timestamp }, .{ .name = "isfinite", .func = .isfinite },
-                // Formatting input functions (B11).
-                .{ .name = "to_date", .func = .to_date },           .{ .name = "to_number", .func = .to_number },
-                .{ .name = "to_timestamp", .func = .to_timestamp },
-                // Unicode normalization (B11); NORMALIZE(...) is also SQL syntax.
-                .{ .name = "normalize", .func = .normalize },       .{ .name = "is_normalized", .func = .is_normalized },
-                // Array functions (B11 advanced types).
-                .{ .name = "array_length", .func = .array_length }, .{ .name = "cardinality", .func = .cardinality },
-                .{ .name = "array_ndims", .func = .array_ndims },   .{ .name = "array_dims", .func = .array_dims },
-                .{ .name = "array_lower", .func = .array_lower },   .{ .name = "array_upper", .func = .array_upper },
-                .{ .name = "array_append", .func = .array_append }, .{ .name = "array_prepend", .func = .array_prepend },
-                .{ .name = "array_remove", .func = .array_remove },
-                .{ .name = "array_cat", .func = .array_cat },       .{ .name = "array_to_string", .func = .array_to_string },
-                .{ .name = "array_position", .func = .array_position }, .{ .name = "array_positions", .func = .array_positions },
-                .{ .name = "array_replace", .func = .array_replace }, .{ .name = "trim_array", .func = .trim_array },
-                .{ .name = "array_fill", .func = .array_fill },     .{ .name = "array_reverse", .func = .array_reverse },
-                .{ .name = "array_sort", .func = .array_sort },     .{ .name = "array_sample", .func = .array_sample },
-                .{ .name = "array_shuffle", .func = .array_shuffle }, .{ .name = "string_to_array", .func = .string_to_array },
-                .{ .name = "width_bucket", .func = .array_width_bucket },
-                // Range constructors and functions (B11 advanced types).
-                .{ .name = "int4range", .func = .range_constructor }, .{ .name = "int8range", .func = .range_constructor },
-                .{ .name = "numrange", .func = .range_constructor }, .{ .name = "daterange", .func = .range_constructor },
-                .{ .name = "tsrange", .func = .range_constructor }, .{ .name = "tstzrange", .func = .range_constructor },
-                .{ .name = "isempty", .func = .isempty },           .{ .name = "lower_inc", .func = .lower_inc },
-                .{ .name = "upper_inc", .func = .upper_inc },       .{ .name = "lower_inf", .func = .lower_inf },
-                .{ .name = "upper_inf", .func = .upper_inf },
-                // Network address functions (B11 advanced types).
-                .{ .name = "host", .func = .inet_host },            .{ .name = "masklen", .func = .masklen },
-                .{ .name = "family", .func = .inet_family },        .{ .name = "network", .func = .inet_network },
-                .{ .name = "broadcast", .func = .broadcast },       .{ .name = "netmask", .func = .netmask },
-                // Network and macaddr8 functions (B11 wave 4).
-                .{ .name = "abbrev", .func = .inet_abbrev },        .{ .name = "set_masklen", .func = .set_masklen },
-                .{ .name = "hostmask", .func = .hostmask },         .{ .name = "inet_merge", .func = .inet_merge },
-                .{ .name = "inet_same_family", .func = .inet_same_family }, .{ .name = "macaddr8_set7bit", .func = .macaddr8_set7bit },
-                .{ .name = "macaddr8", .func = .to_macaddr8 },      .{ .name = "macaddr", .func = .to_macaddr },
-                // Geometric functions over lseg/line/path/polygon/circle (B11 wave 4).
-                .{ .name = "npoints", .func = .geo_call },          .{ .name = "radius", .func = .geo_call },
-                .{ .name = "diameter", .func = .geo_call },         .{ .name = "isclosed", .func = .geo_call },
-                .{ .name = "isopen", .func = .geo_call },           .{ .name = "pclose", .func = .geo_call },
-                .{ .name = "popen", .func = .geo_call },            .{ .name = "slope", .func = .geo_call },
-                .{ .name = "diagonal", .func = .geo_call },         .{ .name = "bound_box", .func = .geo_call },
-                .{ .name = "circle", .func = .geo_call },           .{ .name = "line", .func = .geo_call },
-                .{ .name = "lseg", .func = .geo_call },             .{ .name = "path", .func = .geo_call },
-                .{ .name = "polygon", .func = .geo_call },          .{ .name = "ishorizontal", .func = .geo_call },
-                .{ .name = "isvertical", .func = .geo_call },       .{ .name = "isparallel", .func = .geo_call },
-                .{ .name = "isperp", .func = .geo_call },           .{ .name = "pt_contained_circle", .func = .geo_call },
-                .{ .name = "pt_contained_poly", .func = .geo_call },
-                // Multiranges (B11 wave 4).
-                .{ .name = "int4multirange", .func = .multirange_constructor },
-                .{ .name = "int8multirange", .func = .multirange_constructor },
-                .{ .name = "nummultirange", .func = .multirange_constructor },
-                .{ .name = "datemultirange", .func = .multirange_constructor },
-                .{ .name = "tsmultirange", .func = .multirange_constructor },
-                .{ .name = "tstzmultirange", .func = .multirange_constructor },
-                .{ .name = "multirange", .func = .multirange_of },   .{ .name = "range_merge", .func = .range_merge },
-                // SQL/XML publishing called by name (B11 wave 4).
-                .{ .name = "xmlconcat", .func = .xmlconcat },       .{ .name = "xmlcomment", .func = .xmlcomment },
-                .{ .name = "xmltext", .func = .xmlcomment },
-                // Geometric functions (B11 advanced types).
-                .{ .name = "point", .func = .point_constructor },   .{ .name = "box", .func = .box_constructor },
-                .{ .name = "area", .func = .area },                 .{ .name = "center", .func = .center },
-                .{ .name = "width", .func = .width },               .{ .name = "height", .func = .height },
-                // SQL/XML XPath and table mapping (B11 wave 5 xml lane).
-                .{ .name = "xpath", .func = .xml_call },             .{ .name = "xpath_exists", .func = .xml_call },
-                .{ .name = "table_to_xml", .func = .xml_call },      .{ .name = "query_to_xml", .func = .xml_call },
-                .{ .name = "cursor_to_xml", .func = .xml_call },     .{ .name = "table_to_xmlschema", .func = .xml_call },
-                .{ .name = "query_to_xmlschema", .func = .xml_call }, .{ .name = "cursor_to_xmlschema", .func = .xml_call },
-                .{ .name = "table_to_xml_and_xmlschema", .func = .xml_call }, .{ .name = "query_to_xml_and_xmlschema", .func = .xml_call },
-                .{ .name = "schema_to_xml", .func = .xml_call },     .{ .name = "schema_to_xmlschema", .func = .xml_call },
-                .{ .name = "schema_to_xml_and_xmlschema", .func = .xml_call }, .{ .name = "database_to_xml", .func = .xml_call },
-                .{ .name = "database_to_xmlschema", .func = .xml_call }, .{ .name = "database_to_xml_and_xmlschema", .func = .xml_call },
-                // XML predicates (B11 advanced types).
-                .{ .name = "xml_is_well_formed", .func = .xml_is_well_formed },
-                .{ .name = "xml_is_well_formed_document", .func = .xml_is_well_formed_document },
-                .{ .name = "xml_is_well_formed_content", .func = .xml_is_well_formed_content },
-                // Session functions (tx-session lane).
-                .{ .name = "current_setting", .func = .current_setting },
-                .{ .name = "set_config", .func = .set_config },
-                .{ .name = "pg_try_advisory_lock", .func = .pg_try_advisory_lock },
-                .{ .name = "pg_try_advisory_lock_shared", .func = .pg_try_advisory_lock_shared },
-                .{ .name = "pg_try_advisory_xact_lock", .func = .pg_try_advisory_xact_lock },
-                .{ .name = "pg_try_advisory_xact_lock_shared", .func = .pg_try_advisory_xact_lock_shared },
-                .{ .name = "pg_advisory_unlock", .func = .pg_advisory_unlock },
-                .{ .name = "pg_advisory_unlock_shared", .func = .pg_advisory_unlock_shared },
-                .{ .name = "pg_backend_pid", .func = .pg_backend_pid },
-                .{ .name = "pg_cancel_backend", .func = .pg_cancel_backend },
-                .{ .name = "pg_terminate_backend", .func = .pg_terminate_backend },
-                // Access privilege inquiry (privileges lane, B11 wave 5).
-                .{ .name = "has_table_privilege", .func = .has_table_privilege },
-                .{ .name = "has_column_privilege", .func = .has_column_privilege },
-                .{ .name = "has_any_column_privilege", .func = .has_any_column_privilege },
-                .{ .name = "has_schema_privilege", .func = .has_schema_privilege },
-                .{ .name = "has_sequence_privilege", .func = .has_sequence_privilege },
-                .{ .name = "has_type_privilege", .func = .has_type_privilege },
-                .{ .name = "pg_has_role", .func = .pg_has_role },
-                .{ .name = "has_database_privilege", .func = .has_database_privilege },
-                .{ .name = "has_function_privilege", .func = .has_function_privilege },
-                .{ .name = "has_language_privilege", .func = .has_language_privilege },
-                .{ .name = "has_foreign_data_wrapper_privilege", .func = .has_foreign_data_wrapper_privilege },
-                .{ .name = "has_server_privilege", .func = .has_server_privilege },
-                .{ .name = "has_tablespace_privilege", .func = .has_tablespace_privilege },
-                .{ .name = "has_parameter_privilege", .func = .has_parameter_privilege },
-                .{ .name = "has_largeobject_privilege", .func = .has_largeobject_privilege },
-                .{ .name = "pg_is_in_recovery", .func = .pg_is_in_recovery },
-                .{ .name = "pg_my_temp_schema", .func = .pg_my_temp_schema },
-                .{ .name = "pg_is_other_temp_schema", .func = .pg_is_other_temp_schema },
-                // void-returning session functions (B11 wave-4 types-ext).
-                .{ .name = "pg_notify", .func = .pg_notify },
-                .{ .name = "pg_advisory_lock", .func = .pg_advisory_lock },
-                .{ .name = "pg_advisory_lock_shared", .func = .pg_advisory_lock_shared },
-                .{ .name = "pg_advisory_xact_lock", .func = .pg_advisory_xact_lock },
-                .{ .name = "pg_advisory_xact_lock_shared", .func = .pg_advisory_xact_lock_shared },
-                .{ .name = "pg_advisory_unlock_all", .func = .pg_advisory_unlock_all },
-                // JSONB and SQL/JSON path functions (B11 json-agg lane).
-                .{ .name = "jsonb_set", .func = .jsonb_set },       .{ .name = "jsonb_set_lax", .func = .jsonb_set_lax },
-                .{ .name = "jsonb_insert", .func = .jsonb_insert }, .{ .name = "jsonb_delete_path", .func = .jsonb_delete_path },
-                .{ .name = "jsonb_strip_nulls", .func = .jsonb_strip_nulls }, .{ .name = "jsonb_pretty", .func = .jsonb_pretty },
-                .{ .name = "to_json", .func = .to_json },           .{ .name = "to_jsonb", .func = .to_jsonb },
-                .{ .name = "row_to_json", .func = .row_to_json },
-                .{ .name = "json_build_object", .func = .json_build_object },
-                .{ .name = "jsonb_build_object", .func = .jsonb_build_object },
-                .{ .name = "json_build_array", .func = .json_build_array },
-                .{ .name = "jsonb_build_array", .func = .jsonb_build_array },
-                .{ .name = "jsonb_path_exists", .func = .jsonb_path_exists }, .{ .name = "jsonb_path_match", .func = .jsonb_path_match },
-                .{ .name = "jsonb_path_query_array", .func = .jsonb_path_query_array }, .{ .name = "jsonb_path_query_first", .func = .jsonb_path_query_first },
-                // The *_tz variants differ only in datetime comparisons (wave 4).
-                .{ .name = "jsonb_path_query", .func = .jsonb_path_query },       .{ .name = "jsonb_path_query_tz", .func = .jsonb_path_query },
-                .{ .name = "jsonb_path_exists_tz", .func = .jsonb_path_exists },  .{ .name = "jsonb_path_match_tz", .func = .jsonb_path_match },
-                .{ .name = "jsonb_path_query_array_tz", .func = .jsonb_path_query_array }, .{ .name = "jsonb_path_query_first_tz", .func = .jsonb_path_query_first },
-                .{ .name = "jsonb_exists_any", .func = .jsonb_exists_any }, .{ .name = "jsonb_exists_all", .func = .jsonb_exists_all },
-                // Comments (B11 wave 3).
-                .{ .name = "obj_description", .func = .obj_description },
-                .{ .name = "col_description", .func = .col_description },
-                .{ .name = "shobj_description", .func = .shobj_description },
-                .{ .name = "pg_get_userbyid", .func = .pg_get_userbyid },
-                .{ .name = "pg_get_function_arguments", .func = .pg_get_function_arguments },
-                .{ .name = "pg_get_functiondef", .func = .pg_get_functiondef },
-                .{ .name = "pg_get_function_identity_arguments", .func = .pg_get_function_identity_arguments },
-                .{ .name = "pg_get_function_result", .func = .pg_get_function_result },
-                .{ .name = "pg_get_function_sqlbody", .func = .pg_get_function_sqlbody },
-                .{ .name = "pg_tablespace_location", .func = .pg_tablespace_location },
-                // Regular expressions (B11 text lane; positional functions:
-                // wave 4 text-json lane).
-                .{ .name = "regexp_like", .func = .regexp_like },
-                .{ .name = "regexp_match", .func = .regexp_match },
-                .{ .name = "regexp_matches", .func = .regexp_matches },
-                .{ .name = "regexp_replace", .func = .regexp_replace },
-                .{ .name = "regexp_split_to_array", .func = .regexp_split_to_array },
-                .{ .name = "regexp_split_to_table", .func = .regexp_split_to_table },
-                .{ .name = "regexp_count", .func = .regexp_count },
-                .{ .name = "regexp_instr", .func = .regexp_instr },
-                .{ .name = "regexp_substr", .func = .regexp_substr },
-                // Full text search (B11 text lane).
-                .{ .name = "to_tsvector", .func = .to_tsvector },
-                .{ .name = "to_tsquery", .func = .to_tsquery },
-                .{ .name = "plainto_tsquery", .func = .plainto_tsquery },
-                .{ .name = "phraseto_tsquery", .func = .phraseto_tsquery },
-                .{ .name = "strip", .func = .ts_strip },           .{ .name = "setweight", .func = .ts_setweight },
-                .{ .name = "tsvector_to_array", .func = .tsvector_to_array }, .{ .name = "array_to_tsvector", .func = .array_to_tsvector },
-                .{ .name = "ts_delete", .func = .ts_delete },       .{ .name = "ts_filter", .func = .ts_filter },
-                .{ .name = "numnode", .func = .ts_numnode },
-                .{ .name = "querytree", .func = .ts_querytree },
-                .{ .name = "similar_to_escape", .func = .similar_to_escape },
-                // Discovery functions (B11 text lane).
-                .{ .name = "pg_typeof", .func = .pg_typeof },
-                .{ .name = "pg_collation_for", .func = .pg_collation_for },
-                .{ .name = "pg_get_serial_sequence", .func = .pg_get_serial_sequence },
-                .{ .name = "pg_table_is_visible", .func = .pg_table_is_visible },
-                .{ .name = "pg_function_is_visible", .func = .pg_function_is_visible },
-                .{ .name = "pg_type_is_visible", .func = .pg_type_is_visible },
-                .{ .name = "acldefault", .func = .acldefault },
-            };
-            for (table) |entry| if (types.same(name.slice(), entry.name)) return entry.func;
-            return .none;
+            return builtinFunction(toName(context, n.name).slice());
         }
 
         fn isJsonConstructorName(context: *const Context, n: *const ast.Node) bool {
@@ -4230,7 +4268,7 @@ pub fn Binder(comptime config: types.Config) type {
             if(types.same(window_name.slice(),"ntile")) {try typeNtileArgument(context,scope,n);return error.WrongObjectType;}
             switch (n.func) {
                 // Bound internally (identity defaults, reg casts): already typed.
-                .identity_next, .regclass_in, .regtype_in, .regclass_out, .regtype_out, .regnamespace_in, .regnamespace_out, .regprocedure_in, .regprocedure_out => {
+                .identity_next, .regclass_in, .regtype_in, .regclass_out, .regtype_out, .regnamespace_in, .regnamespace_out, .regprocedure_in, .regprocedure_out, .regrole_in, .regrole_out => {
                     n.constant = false;
                     return;
                 },
@@ -4278,7 +4316,7 @@ pub fn Binder(comptime config: types.Config) type {
             extFunctionOverload(context, n, count);
             switch (n.func) {
                 // Select-list set-returning built-ins are typed when bound.
-                .srf_series, .srf_unnest, .srf_subscripts, .srf_expandarray => {},
+                .srf_series, .srf_unnest, .srf_subscripts, .srf_expandarray, .srf_aclexplode => {},
                 // Wave-7 built-ins are typed by typeBuiltinScalar.
                 .builtin_immutable, .builtin_stable, .builtin_volatile, .json_set_call => {},
                 .grouping => {
@@ -4452,13 +4490,13 @@ pub fn Binder(comptime config: types.Config) type {
                     n.constant = false;
                 },
                 .pg_encoding_to_char => try bindSignature(context, n, &.{.int4}, .name, true),
-                .to_regtype, .to_regclass, .to_regnamespace, .to_regprocedure => {
+                .to_regtype, .to_regclass, .to_regnamespace, .to_regprocedure, .to_regrole => {
                     if (count != 1) return error.UndefinedFunction;
                     const ty = context.node(n.b).ty;
                     if (ty == .unknown) try coerce(context, n.b, .text) else if (ty != .text and ty != .name) return error.UndefinedFunction;
                     n.ty = .oid;
                     // PostgreSQL returns regtype / regclass: `::text` prints the name.
-                    n.reg = switch (n.func) { .to_regtype => .regtype, .to_regclass => .regclass, .to_regnamespace => .regnamespace, .to_regprocedure => .regprocedure, else => unreachable };
+                    n.reg = switch (n.func) { .to_regtype => .regtype, .to_regclass => .regclass, .to_regnamespace => .regnamespace, .to_regprocedure => .regprocedure, .to_regrole => .regrole, else => unreachable };
                     n.constant = false;
                 },
                 .to_regproc => {
@@ -4509,7 +4547,7 @@ pub fn Binder(comptime config: types.Config) type {
                     try bindSignature(context, n, &.{.oid}, if (n.func == .pg_relation_is_publishable) .boolean else .text, true);
                     n.constant = false;
                 },
-                .identity_next, .regclass_in, .regtype_in, .regclass_out, .regtype_out, .regnamespace_in, .regnamespace_out, .regprocedure_in, .regprocedure_out => unreachable,
+                .identity_next, .regclass_in, .regtype_in, .regclass_out, .regtype_out, .regnamespace_in, .regnamespace_out, .regprocedure_in, .regprocedure_out, .regrole_in, .regrole_out => unreachable,
                 .pg_partition_ancestors, .array_subquery => return error.UnsupportedStatement,
                 .lower, .upper, .initcap, .casefold, .char_length, .octet_length, .bit_length, .substring, .btrim, .ltrim, .rtrim, .strpos, .replace,
                 .left, .right, .repeat, .reverse, .lpad, .rpad, .split_part, .starts_with, .ascii, .chr, .translate, .concat, .concat_ws, .quote_ident, .quote_literal,
@@ -4661,6 +4699,19 @@ pub fn Binder(comptime config: types.Config) type {
                 .has_sequence_privilege, .has_type_privilege, .pg_has_role, .has_database_privilege, .has_function_privilege,
                 .has_language_privilege, .has_foreign_data_wrapper_privilege, .has_server_privilege, .has_tablespace_privilege,
                 .has_parameter_privilege, .has_largeobject_privilege => try bindPrivilegeInquiry(context, n, count),
+                .makeaclitem => {
+                    try bindSignature(context, n, &[_]ast.Type{ .oid, .oid, .text, .boolean }, .aclitem, true);
+                    n.constant = false;
+                },
+                // row_security_active(regclass) and (text).
+                .row_security_active => {
+                    if (count != 1) return error.UndefinedFunction;
+                    const ty = context.node(n.b).ty;
+                    const numeric = ty == .int2 or ty == .int4 or ty == .int8 or ty == .oid;
+                    try bindSignature(context, n, &[_]ast.Type{if (numeric) .oid else .text}, .boolean, true);
+                    n.integer = if (numeric) 1 else 0;
+                    n.constant = false;
+                },
                 .pg_tablespace_location => {
                     try bindSignature(context, n, &[_]ast.Type{.oid}, .text, true);
                     n.constant = false;
@@ -4685,6 +4736,7 @@ pub fn Binder(comptime config: types.Config) type {
                         .regclass => 2205,
                         .regtype => 2206,
                         .regnamespace => 4089,
+                        .regrole => 4096,
                         .regprocedure => 2202,
                         .none => if (argument.ty == .unknown) 705 else if (argument.ty == .record) types.recordTypeOid(argument.typmod) else if (types.recordArray(argument.ty)) row_types.recordArrayTypeOid(argument.typmod) else if (types.enumType(argument.ty) and outputTypmod(context, n.b) > 0)
                             // An enum (or its array) type (domains lane).
@@ -6127,7 +6179,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (from == .unknown or from == .text or from == .name) {
                 if (from == .unknown) try coerce(context, n.a, .text);
                 n.kind = .function;
-                n.func = switch (reg) { .regclass => .regclass_in, .regtype => .regtype_in, .regnamespace => .regnamespace_in, .regprocedure => .regprocedure_in, .none => unreachable };
+                n.func = switch (reg) { .regclass => .regclass_in, .regtype => .regtype_in, .regnamespace => .regnamespace_in, .regprocedure => .regprocedure_in, .regrole => .regrole_in, .none => unreachable };
                 n.b = n.a;
                 n.a = none;
                 n.ty = .oid;
@@ -7848,7 +7900,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (target == .text and reg != .none) {
                         // regclass/regtype output: the relation or type name.
                         n.kind = .function;
-                        n.func = switch (reg) { .regclass => .regclass_out, .regtype => .regtype_out, .regnamespace => .regnamespace_out, .regprocedure => .regprocedure_out, .none => unreachable };
+                        n.func = switch (reg) { .regclass => .regclass_out, .regtype => .regtype_out, .regnamespace => .regnamespace_out, .regprocedure => .regprocedure_out, .regrole => .regrole_out, .none => unreachable };
                         n.b = n.a;
                         n.a = none;
                         n.ty = .text;
@@ -8689,15 +8741,15 @@ pub fn Binder(comptime config: types.Config) type {
                 .function => blk: {
                     switch (n.func) {
                         // Converted casts: `x::regclass::text` is named like a cast.
-                        .regclass_out, .regtype_out, .regnamespace_out, .regprocedure_out => {
+                        .regclass_out, .regtype_out, .regnamespace_out, .regprocedure_out, .regrole_out => {
                             const inner = figure(context, n.b, buffer);
                             if (inner.strength > 1) break :blk inner;
                             break :blk .{ .name = "text", .strength = 1 };
                         },
-                        .regclass_in, .regtype_in, .regnamespace_in, .regprocedure_in => {
+                        .regclass_in, .regtype_in, .regnamespace_in, .regprocedure_in, .regrole_in => {
                             const inner = figure(context, n.b, buffer);
                             if (inner.strength > 1) break :blk inner;
-                            const label = switch (n.func) { .regclass_in => "regclass", .regtype_in => "regtype", .regnamespace_in => "regnamespace", .regprocedure_in => "regprocedure", else => unreachable };
+                            const label = switch (n.func) { .regclass_in => "regclass", .regtype_in => "regtype", .regnamespace_in => "regnamespace", .regprocedure_in => "regprocedure", .regrole_in => "regrole", else => unreachable };
                             break :blk .{ .name = label, .strength = 1 };
                         },
                         // TRIM(...) calls btrim/ltrim/rtrim, named after them.
@@ -8773,6 +8825,11 @@ pub fn Binder(comptime config: types.Config) type {
                         buffer.* = toName(context, n.name);
                         break :blk .{ .name = buffer.slice(), .strength = 1 };
                     }
+                    // `10::regrole` is named after the reg type, not oid.
+                    if (n.cast_type == .oid) switch (if (n.reg != .none) n.reg else ast.regKind(n.typmod)) {
+                        .none => {},
+                        else => |reg| break :blk .{ .name = @tagName(reg), .strength = 1 },
+                    };
                     const named_type = types.elementType(n.cast_type) orelse n.cast_type;
                     break :blk .{ .name = types.typeInfo(types.dataTypeOf(named_type)).name, .strength = 1 };
                 },
@@ -9379,6 +9436,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .regtype => return ast.regtype_typmod,
                 .regnamespace => return ast.regnamespace_typmod,
                 .regprocedure => return ast.regprocedure_typmod,
+                .regrole => return ast.regrole_typmod,
                 .none => {
                     if (n.kind == .scalar_subquery and ast.regKind(n.typmod) != .none) return n.typmod;
                     if (n.kind == .case_expr) {
@@ -10030,6 +10088,22 @@ pub fn Binder(comptime config: types.Config) type {
                 return switch (index) {
                     0 => .{ .index = 0, .ty = n.cast_type, .typmod = -1, .name = "x" },
                     1 => .{ .index = 1, .ty = .int4, .typmod = -1, .name = "n" },
+                    else => null,
+                };
+            }
+            if (n.kind == .function and n.func == .srf_aclexplode) {
+                for (acl_explode_fields, 0..) |field, index| {
+                    const hit = if (name) |wanted| types.same(field.name, wanted) else index == want;
+                    if (hit) return .{ .index = index, .ty = field.ty, .typmod = -1, .name = field.name };
+                }
+                return null;
+            }
+            // json[b]_each[_text]'s OUT key, OUT value in a select list.
+            if (n.kind == .function and n.func == .json_set_call and JS.shape(JS.of(n)) == .key_value) {
+                const index: usize = if (name) |wanted| (if (types.same(wanted, "key")) 0 else if (types.same(wanted, "value")) 1 else return null) else want;
+                return switch (index) {
+                    0 => .{ .index = 0, .ty = .text, .typmod = -1, .name = "key" },
+                    1 => .{ .index = 1, .ty = JS.valueType(JS.of(n)), .typmod = -1, .name = "value" },
                     else => null,
                 };
             }
@@ -13677,6 +13751,14 @@ pub fn Binder(comptime config: types.Config) type {
                 call.ty = .oid;
                 series = .partition_ancestors;
                 ty = .oid;
+            } else if (context.dialect == .postgres and types.same(name.slice(), "aclexplode") and
+                (if (item.schema) |schema| types.same(toName(context, schema).slice(), "pg_catalog") else true))
+            {
+                if (call.star or call.distinct or call.c != none or call.order != none or call.b == none or context.node(call.b).next != none) return error.UndefinedFunction;
+                try typeExpr(context, &inner, call.b);
+                try bindSignature(context, call, &.{types.arrayType(.aclitem).?}, .oid, true);
+                series = .acl_explode;
+                ty = .oid;
             } else if (context.dialect == .postgres and types.same(name.slice(), "pg_options_to_table") and
                 (if (item.schema) |schema| types.same(toName(context, schema).slice(), "pg_catalog") else true))
             {
@@ -13771,6 +13853,19 @@ pub fn Binder(comptime config: types.Config) type {
                     p.typmods[column] = -1;
                 }
                 p.count = unnest_count;
+            }
+            if (series == .acl_explode) {
+                if (comptime p.names.len < 4) return over(context, .projection_columns, error.ColumnCapacity);
+                const names = [_][]const u8{ "grantor", "grantee", "privilege_type", "is_grantable" };
+                const column_types = [_]ast.Type{ .oid, .oid, .text, .boolean };
+                p.names[0] = literalName(names[0]);
+                for (1..4) |column| {
+                    p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = column_types[column], .constant = true });
+                    p.names[column] = literalName(names[column]);
+                    p.tys[column] = column_types[column];
+                    p.typmods[column] = -1;
+                }
+                p.count = 4;
             }
             if (series == .options_to_table) {
                 if (comptime p.names.len < 2) return over(context, .projection_columns, error.ColumnCapacity);
@@ -16973,7 +17068,8 @@ pub fn Binder(comptime config: types.Config) type {
                     out.check_not_null[position] = false;
                 },
                 .legacy_attribute_options => {},
-                .add_constraint => |*definition| {
+                .add_constraint => |constraint_index| {
+                    const definition = &alter.constraints[constraint_index];
                     if (definition.kind == .primary) {
                         if (context.dialect != .postgres or alter.count != 1 or
                             entry.parent != 0 or hasChildren(context, entry.oid)) return error.UnsupportedStatement;

@@ -48,7 +48,7 @@ pub fn Dml(comptime config: types.Config) type {
                 },
                 else => {},
             }
-            cell = Io.applyTypmod(cell, types.typeOfData(column.data_type), column.typmod) catch |err| return storeFailure(session, column, err);
+            cell = Io.applyTypmodIn(cell, types.typeOfData(column.data_type), column.typmod, Io.spillRegion(session)) catch |err| return storeFailure(session, column, err);
             // Without bound value memory a long value is TextCapacity here, as before.
             (if (out_of_line and session.max_value_bytes != 0) V.validateValue(column, &cell) else V.validate(column, &cell)) catch |err| return storeFailure(session, column, err);
             // A domain column's value passes the domain's constraints

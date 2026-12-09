@@ -520,6 +520,10 @@ fn clippedName(value: []const u8) usize {
     return length;
 }
 
+/// Names a connection remembers from its startup packet (role settings
+/// never override them).
+const startup_names_bytes = 512;
+
 /// Bytes of one startup `options` item (an unescaped `-c name=value`).
 const startup_option_bytes = 4096;
 
@@ -702,6 +706,18 @@ fn formatMilliseconds(value: u32, out: []u8) []const u8 {
 }
 
 pub fn Store(comptime Raw: type) type {
+    const ProductVersion = struct {
+        const product: []const u8 = if (@hasDecl(Raw, "product")) Raw.product else "";
+        /// server_version: the release number first, then the product.
+        fn reportedVersion(version: PostgresVersion) []const u8 {
+            if (comptime product.len == 0) return version.text();
+            return switch (version) {
+                .pg16 => "16.0 (" ++ product ++ ")",
+                .pg18 => server_version ++ " (" ++ product ++ ")",
+            };
+        }
+    };
+    const reportedVersion = ProductVersion.reportedVersion;
     // Raw adapters without session values (test doubles) get a unit zone.
     const has_session = @hasDecl(Raw, "Zone");
     const Zone = if (has_session) Raw.Zone else struct {};
@@ -842,6 +858,14 @@ pub fn Store(comptime Raw: type) type {
         /// Wall clock in PostgreSQL-epoch microseconds; null without one
         /// (now() and friends then fail with 0A000).
         wall_clock: ?*const fn () ?i64 = null,
+        /// Live sessions of this store authenticated as `role` (PostgreSQL's
+        /// CountUserBackends), excluding the connection being bound: the
+        /// embedder owns the connection table. Role OIDs belong to one
+        /// store's catalog, so an embedder serving several stores counts only
+        /// sessions bound to `store`. bindAuthenticatedRole uses it for a
+        /// role's CONNECTION LIMIT; without it a role with a positive limit
+        /// cannot log in (nothing could enforce it).
+        role_sessions: ?*const fn (store: *const Self, role: u32) usize = null,
         /// The operating system's cryptographic random source (B11 wave 7,
         /// functions lane: gen_random_uuid, uuidv7, pgcrypto's random
         /// functions and random()'s first seed): fills every byte and
@@ -890,6 +914,34 @@ pub fn Store(comptime Raw: type) type {
             const self: *const Self = @ptrCast(@alignCast(context.?));
             var spelled: [64]u8 = undefined;
             _ = self.resolveZone(name, zone, &spelled) catch return error.InvalidParameterValue;
+        }
+
+        pub const RoleLoginSecret = struct { password: ?[]const u8, expired: bool, generation: u64 };
+
+        /// A role's stored password for a wire authenticator
+        /// (scram.lookupCatalog) from this store's catalog, as
+        /// Connection.roleLoginSecret, without a connection: an embedder
+        /// routing logins between stores looks a role up in the store the
+        /// client asked for before admitting it. Null when no such role
+        /// exists. The caller holds the normal store lock.
+        pub fn roleLoginSecret(self: *const Self, username: []const u8, buffer: []u8) ?RoleLoginSecret {
+            if (comptime !@hasDecl(Raw, "SessionState") or !@hasDecl(Raw, "roleLogin")) return null;
+            const login = self.database.roleLogin(username, buffer) orelse return null;
+            var expired = false;
+            if (login.valid_until) |until| {
+                // 'infinity' never expires, with or without a clock.
+                const now = self.wallNow();
+                expired = until != std.math.maxInt(i64) and (now == null or until < now.?);
+            }
+            return .{ .password = login.password, .expired = expired, .generation = self.database.roleAuthGeneration() };
+        }
+
+        /// Whether `username` names a role of this store's catalog (with or
+        /// without LOGIN). The caller holds the normal store lock.
+        pub fn roleExists(self: *const Self, username: []const u8) bool {
+            if (comptime !@hasDecl(Raw, "SessionState") or !@hasDecl(Raw, "roleLogin")) return false;
+            var no_password: [0]u8 = .{};
+            return self.database.roleLogin(username, &no_password) != null;
         }
 
         fn wallNow(self: *const Self) ?i64 {
@@ -1261,6 +1313,11 @@ pub fn Store(comptime Raw: type) type {
             mysql_keep_zero: bool = false,
             mysql_last_insert_id: u64 = 0,
             database_len: u8 = 0,
+            /// Lower-cased names the startup packet set, each ended by a
+            /// zero byte: role settings never override them (PGC_S_CLIENT
+            /// outranks PGC_S_USER). Names past the capacity are not kept.
+            startup_names: [startup_names_bytes]u8 = undefined,
+            startup_names_len: u16 = 0,
             /// The open COPY FROM runs in an implicit transaction.
             copy_implicit: bool = false,
             copy_rows: usize = 0,
@@ -1375,20 +1432,46 @@ pub fn Store(comptime Raw: type) type {
             }
 
             /// Install the identity verified by the wire authenticator before
-            /// exposing the session. The caller holds the normal store lock.
+            /// exposing the session, with PostgreSQL's login checks
+            /// (InitializeSessionUserId, then CheckMyDatabase): no such role
+            /// fails authentication; NOLOGIN is error.RoleCannotLogin
+            /// (28000); a CONNECTION LIMIT reached by the role's other
+            /// sessions is error.TooManyConnectionsForRole (53300, superusers
+            /// exempt); no CONNECT on the database is InsufficientPrivilege.
+            /// The caller holds the normal store lock.
             pub fn bindAuthenticatedRole(self: *Connection, username: []const u8) !void {
-                if (comptime !has_engine_session or !@hasDecl(Raw, "authenticatedRole")) return error.AuthenticationFailed;
+                if (comptime !has_engine_session or !@hasDecl(Raw, "roleLogin")) return error.AuthenticationFailed;
                 if (self.id == 0 or self.in_transaction or self.tx != null or self.pending.active or
                     self.engine_session.values.role != 0)
                     return error.AuthenticationFailed;
-                const role = self.store.database.authenticatedRole(username) orelse return error.AuthenticationFailed;
+                var no_password: [0]u8 = .{};
+                const login = self.store.database.roleLogin(username, &no_password) orelse return error.AuthenticationFailed;
+                if (!login.can_login) return error.RoleCannotLogin;
+                if (login.connection_limit >= 0 and !login.superuser) {
+                    const limit: usize = @intCast(login.connection_limit);
+                    if (limit == 0) return error.TooManyConnectionsForRole;
+                    const count = self.store.role_sessions orelse return error.TooManyConnectionsForRole;
+                    if (count(self.store, login.oid) >= limit) return error.TooManyConnectionsForRole;
+                }
                 // CONNECT on the database (checked after authentication, as
                 // PostgreSQL's CheckMyDatabase).
                 if (comptime @hasDecl(Raw, "connectAllowed")) {
-                    if (!self.store.database.connectAllowed(role)) return error.InsufficientPrivilege;
+                    if (!self.store.database.connectAllowed(login.oid)) return error.InsufficientPrivilege;
                 }
-                self.engine_session.session_role = role;
+                self.engine_session.session_role = login.oid;
             }
+
+            /// A role's stored password for a wire authenticator
+            /// (scram.lookupCatalog): rolpassword copied into `buffer`,
+            /// whether VALID UNTIL has passed on the store's wall clock (a
+            /// finite VALID UNTIL and no clock counts as expired), and
+            /// the catalog's role-authentication generation. Null when no
+            /// such role exists. The caller holds the normal store lock.
+            pub fn roleLoginSecret(self: *Connection, username: []const u8, buffer: []u8) ?LoginSecret {
+                return self.store.roleLoginSecret(username, buffer);
+            }
+
+            pub const LoginSecret = RoleLoginSecret;
 
             /// The database named at startup ("postgres" by default).
             pub fn databaseName(self: *const Connection) []const u8 {
@@ -1401,6 +1484,7 @@ pub fn Store(comptime Raw: type) type {
                 if (comptime has_engine_session and @hasDecl(Raw, "applyRoleDefaults")) {
                     self.store.database.applyRoleDefaults(&self.engine_session);
                 }
+                self.applyRoleSettings();
             }
 
             /// Backend pid reported with this session's NOTIFY (codec-set).
@@ -1504,7 +1588,7 @@ pub fn Store(comptime Raw: type) type {
                     2 => self.settings.dateStyle(),
                     3, 7 => "on",
                     4 => @tagName(self.settings.interval_style),
-                    6 => self.postgres_version.text(),
+                    6 => reportedVersion(self.postgres_version),
                     8 => self.settings.timeZone(),
                     else => "",
                 };
@@ -2339,6 +2423,7 @@ pub fn Store(comptime Raw: type) type {
 
             /// One startup setting (a packet key or an `options` item).
             fn startupSetting(self: *Connection, name: []const u8, value: []const u8) !void {
+                self.recordStartupName(name);
                 if (parameter(name)) |which| {
                     if (readOnly(which)) return self.describedState(error.ObjectNotInPrerequisiteState, "55P02", "parameter \"{s}\" cannot be changed", .{canonical(which)});
                     self.assign(&self.settings, which, value, true) catch |err| return self.settingFailure(err, which, value);
@@ -2348,6 +2433,45 @@ pub fn Store(comptime Raw: type) type {
                     if (try self.db().sessionStartupSetting(name, value)) return;
                 }
                 return self.described(error.UndefinedSetting, "unrecognized configuration parameter \"{s}\"", .{name});
+            }
+
+            fn recordStartupName(self: *Connection, name: []const u8) void {
+                const at: usize = self.startup_names_len;
+                if (name.len + 1 > self.startup_names.len - at) return;
+                for (name, 0..) |byte, index| self.startup_names[at + index] = lowerByte(byte);
+                self.startup_names[at + name.len] = 0;
+                self.startup_names_len = @intCast(at + name.len + 1);
+            }
+
+            fn startupNamed(self: *const Connection, name: []const u8) bool {
+                var names = std.mem.splitScalar(u8, self.startup_names[0..self.startup_names_len], 0);
+                while (names.next()) |entry| {
+                    if (entry.len != 0 and sameInsensitive(entry, name)) return true;
+                }
+                return false;
+            }
+
+            /// ALTER ROLE ... SET defaults of the authenticated role
+            /// (pg_db_role_setting, PostgreSQL's process_settings), below
+            /// what the startup packet set. Invalid stored values are
+            /// skipped (PostgreSQL only warns at login).
+            fn applyRoleSettings(self: *Connection) void {
+                if (comptime !has_engine_session or !@hasDecl(Raw, "roleSettingAt")) return;
+                const role = self.engine_session.session_role;
+                var index: usize = 0;
+                while (self.store.database.roleSettingAt(role, index)) |entry| : (index += 1) {
+                    if (self.startupNamed(entry.name)) continue;
+                    if (parameter(entry.name)) |which| {
+                        if (readOnly(which)) continue;
+                        var trial = self.settings;
+                        self.assign(&trial, which, entry.value, true) catch continue;
+                        self.settings = trial;
+                        continue;
+                    }
+                    _ = self.db().sessionRoleSetting(entry.name, entry.value);
+                }
+                self.base = self.settings;
+                self.startup = self.settings;
             }
 
             /// PostgreSQL's text for a store setting's failed assignment.
@@ -2488,7 +2612,7 @@ pub fn Store(comptime Raw: type) type {
                     .default_table_access_method => "heap",
                     .default_tablespace => if (self.settings.explicit_default_tablespace) "pg_default" else "",
                     .extra_float_digits => return std.fmt.bufPrint(out, "{d}", .{self.settings.extra_float_digits}) catch unreachable,
-                    .server_version => self.postgres_version.text(),
+                    .server_version => reportedVersion(self.postgres_version),
                     .server_version_num => self.postgres_version.numberText(),
                 };
                 @memcpy(out[0..value.len], value);
@@ -2988,7 +3112,26 @@ pub fn Store(comptime Raw: type) type {
                 self.terminal(implicit);
             }
 
+            /// Row description of a DECLAREd cursor of this session (a
+            /// protocol Describe of it as a portal); false when none.
+            pub fn describeCursor(self: *Connection, name: []const u8, result: *Result) !bool {
+                if (comptime !@hasDecl(Raw, "describeCursor")) return false;
+                if (self.id == 0) return error.InvalidConnection;
+                return self.db().describeCursor(name, result);
+            }
+
             pub fn nextResultBatch(self: *Connection, result: *Result, maximum: usize) !bool {
+                return self.nextResultBatchIn(null, result, maximum);
+            }
+
+            /// The next batch of the open result stream; `source` is the
+            /// exact statement text executeStreaming ran (a statement-bound
+            /// scan binds it again for each batch).
+            pub fn nextResultBatchFor(self: *Connection, source: []const u8, result: *Result, maximum: usize) !bool {
+                return self.nextResultBatchIn(source, result, maximum);
+            }
+
+            fn nextResultBatchIn(self: *Connection, source: ?[]const u8, result: *Result, maximum: usize) !bool {
                 if (comptime !has_result_scans) return error.UnsupportedStatement;
                 if (self.result_scan_error) |err| {
                     self.result_scan_error = null;
@@ -3004,7 +3147,11 @@ pub fn Store(comptime Raw: type) type {
                     self.abortResultStream();
                     return err;
                 };
-                return self.db().nextResultScan(&self.result_scan, result, maximum) catch |err| {
+                const batch = if (comptime @hasDecl(Raw, "nextResultScanFor")) (if (source) |text|
+                    self.db().nextResultScanFor(&self.result_scan, text, result, maximum)
+                else
+                    self.db().nextResultScan(&self.result_scan, result, maximum)) else self.db().nextResultScan(&self.result_scan, result, maximum);
+                return batch catch |err| {
                     self.abortResultStream();
                     return err;
                 };

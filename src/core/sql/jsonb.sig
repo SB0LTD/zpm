@@ -498,6 +498,8 @@ pub fn Jsonb(comptime capacity: usize, comptime depth_limit: usize, comptime dig
         };
 
         pub fn writeNumber(out: *Buffer, value: *const numeric.Numeric) Error!void {
+            // jsonb numbers keep the inline coefficient.
+            if (value.long) return error.NumericCapacity;
             var raw = value.coef();
             var coefficient: [32]u8 = undefined;
             var count: usize = 0;
@@ -580,16 +582,23 @@ pub fn Jsonb(comptime capacity: usize, comptime depth_limit: usize, comptime dig
             try parser.parseValue(true);
             parser.skip();
             if (parser.at != text.len) return error.InvalidTextRepresentation;
-            if (raw.len > 0xffff_fff0) return error.TextCapacity;
+            return canonicalWide(region, raw.len, control);
+        }
+
+        /// The canonical form of the raw document at the start of `region`,
+        /// written back to the region's start (its key pool and the result
+        /// follow the raw bytes meanwhile). TextCapacity: too small.
+        pub fn canonicalWide(region: []u8, raw_len: usize, control: ?*types.ExecutionControl) Error!usize {
+            if (raw_len > 0xffff_fff0) return error.TextCapacity;
             // A key of an object member takes at least 3 raw bytes.
-            const key_start = std.mem.alignForward(usize, @intFromPtr(region.ptr) + raw.len, 4) - @intFromPtr(region.ptr);
-            const key_count = raw.len / 3 + 1;
+            const key_start = std.mem.alignForward(usize, @intFromPtr(region.ptr) + raw_len, 4) - @intFromPtr(region.ptr);
+            const key_count = raw_len / 3 + 1;
             if (key_start > region.len or key_count > (region.len - key_start) / 4) return error.TextCapacity;
             const keys: []u32 = @alignCast(std.mem.bytesAsSlice(u32, region[key_start..][0 .. key_count * 4]));
             const out_start = key_start + key_count * 4;
             if (out_start >= region.len) return error.TextCapacity;
             var out: Buffer = .{ .wide = region[out_start..] };
-            try canonical(region[0..raw.len], &out, keys, control);
+            try canonical(region[0..raw_len], &out, keys, control);
             std.mem.copyForwards(u8, region[0..out.len], region[out_start..][0..out.len]);
             return out.len;
         }
@@ -740,7 +749,7 @@ pub fn Jsonb(comptime capacity: usize, comptime depth_limit: usize, comptime dig
                 .number => {
                     var buffer: [numeric.format_bytes]u8 = undefined;
                     const value = numberAt(bytes, at);
-                    try out.append(N.format(&value, &buffer));
+                    try out.append(try N.format(&value, &buffer));
                 },
                 .string => try escaped(out, stringAt(bytes, at)),
                 .array, .object => {
@@ -847,7 +856,8 @@ pub fn Jsonb(comptime capacity: usize, comptime depth_limit: usize, comptime dig
                 var parser: Parser = .{ .text = text, .at = span.start + 1, .out = out, .control = control };
                 try parser.string(true);
                 const length = out.len - 2;
-                for (0..length) |i| out.bytes[i] = out.bytes[i + 2];
+                const data = out.data();
+                for (0..length) |i| data[i] = data[i + 2];
                 out.len = length;
             } else try out.append(text[span.start..span.end]);
             return true;
@@ -921,7 +931,8 @@ pub fn Jsonb(comptime capacity: usize, comptime depth_limit: usize, comptime dig
                 var parser: Parser = .{ .text = text, .at = start + 1, .out = out, .control = control };
                 try parser.string(true);
                 const length = out.len - 2;
-                for (0..length) |i| out.bytes[i] = out.bytes[i + 2];
+                const data = out.data();
+                for (0..length) |i| data[i] = data[i + 2];
                 out.len = length;
                 return true;
             }
@@ -1211,7 +1222,8 @@ pub fn Jsonb(comptime capacity: usize, comptime depth_limit: usize, comptime dig
                 var parser: Parser = .{ .text = text, .at = span.start + 1, .out = out, .control = control };
                 try parser.string(true);
                 const length = out.len - 2;
-                for (0..length) |i| out.bytes[i] = out.bytes[i + 2];
+                const data = out.data();
+                for (0..length) |i| data[i] = data[i + 2];
                 out.len = length;
             } else try out.append(text[span.start..span.end]);
             return true;
@@ -1508,6 +1520,15 @@ pub fn Jsonb(comptime capacity: usize, comptime depth_limit: usize, comptime dig
             try canonicalize(raw.bytes[0..raw.len], out, control);
         }
 
+        /// setPath into caller memory (value-heap lane): the result is at
+        /// the start of `region`; returns its length (TextCapacity: the
+        /// region is too small).
+        pub fn setPathWide(bytes: []const u8, steps: []const ?[]const u8, path_len: usize, op: PathOp, value: []const u8, region: []u8, control: ?*types.ExecutionControl) Error!usize {
+            var raw: Buffer = .{ .wide = region };
+            try setLevel(bytes, 0, steps, path_len, 0, op, value, &raw, control);
+            return canonicalWide(region, raw.len, control);
+        }
+
         fn setLevel(bytes: []const u8, at: usize, steps: []const ?[]const u8, path_len: usize, level: usize, op: PathOp, value: []const u8, out: *Buffer, control: ?*types.ExecutionControl) Error!void {
             if (control) |c| try c.checkpoint();
             if (level >= steps.len) return error.StatementTooComplex;
@@ -1622,6 +1643,18 @@ pub fn Jsonb(comptime capacity: usize, comptime depth_limit: usize, comptime dig
             var raw: Buffer = .{};
             try assignLevel(bytes, 0, steps, 0, value, &raw, control);
             try canonicalize(raw.bytes[0..raw.len], out, control);
+        }
+
+        /// assignPath into caller memory (value-heap lane): the result is at
+        /// the start of `region`; returns its length (TextCapacity: the
+        /// region is too small).
+        pub fn assignPathWide(bytes: []const u8, steps: []const []const u8, value: []const u8, region: []u8, control: ?*types.ExecutionControl) Error!usize {
+            if (steps.len == 0 or steps.len > max_path) return error.StatementTooComplex;
+            const tag: Tag = @enumFromInt(bytes[0]);
+            if (tag != .object and tag != .array) return error.InvalidParameterValue;
+            var raw: Buffer = .{ .wide = region };
+            try assignLevel(bytes, 0, steps, 0, value, &raw, control);
+            return canonicalWide(region, raw.len, control);
         }
 
         /// strtoint of a path step (`badp == c || *badp != '\0'`).

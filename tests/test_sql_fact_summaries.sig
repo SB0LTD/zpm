@@ -18,7 +18,10 @@
 //!   appends rebuild nothing (StreamStats.fact_summary_builds);
 //! - a snapshot older than the last commit declines the summaries and reads
 //!   its own snapshot, a transaction reads its own uncommitted rows, and a
-//!   rolled-back transaction leaves the summaries current.
+//!   rolled-back transaction leaves the summaries current;
+//! - caller-owned storage (Config.external_fact_summaries): the fixture binds
+//!   a runtime region and charges each slot once, the first time it is built;
+//!   a refused charge only costs the summary, never an answer.
 const std = @import("std");
 const sql = @import("sql");
 
@@ -29,7 +32,7 @@ const config: sql.Config = .{
     .compact_integral_scans = true, .block_presence_filters = true, .factorized_aggregates = true,
     .typed_grouped_aggregates = true, .dimension_group_ids = true, .dimension_distinct_groups = true,
     .summary_groups = 64, .nulls_first_ascending = false, .relations = 8, .expr_nodes = 4096,
-    .fact_summaries = 32, .fact_summary_bytes = 8 << 20, .fact_dictionary_bytes = 1 << 20, .fact_summary_rows = 1024,
+    .fact_summaries = 32, .external_fact_summaries = true, .fact_summary_bytes = 8 << 20, .fact_dictionary_bytes = 1 << 20, .fact_summary_rows = 1024,
 };
 const Db = sql.Database(config);
 const n: usize = 60_003;
@@ -42,6 +45,15 @@ var result_memory: [8 << 20]u8 align(64) = undefined;
 var workspace: [96 << 20]u8 align(64) = undefined;
 var storage: [256 << 20]u8 align(64) = undefined;
 var assertions: usize = 0;
+var fact_memory: [Db.factSummaryBytes(32)]u8 align(64) = @splat(0);
+/// Admission: refuse every slot while `refuse` is set, count the charges.
+var refuse = false;
+var admitted: u64 = 0;
+fn admit(total: u64) bool {
+    if (refuse) return false;
+    admitted = total;
+    return true;
+}
 var expected: [4096][8]Db.Cell = undefined;
 /// Summaries and dictionaries readers built since the last reset.
 var builds: usize = 0;
@@ -382,6 +394,7 @@ pub fn main(init: std.process.Init) !void {
     try db.bindMemoryFor(&storage, budgets, refs);
     try db.bindWorkspaceMemory(&workspace, work_rows);
     try result.bindMemory(&result_memory, 8192);
+    try check(db.bindFactSummaryMemory(&fact_memory, &admit) == 32);
 
     try exec("CREATE TABLE sales(id BIGINT PRIMARY KEY,product_id INT NOT NULL,store_id INT NOT NULL,customer_id INT NOT NULL,day_key INT NOT NULL,quantity INT NOT NULL,discount_pct INT NOT NULL,amount_cents BIGINT NOT NULL)");
     try exec("CREATE TABLE regions(id INT PRIMARY KEY,name TEXT NOT NULL)");
@@ -440,5 +453,13 @@ pub fn main(init: std.process.Init) !void {
     // Deletes drop presence entries and extremes they hit; counts and sums
     // took the deletes and need no rebuild.
     try check(refilled >= 10 and builds < refilled);
+    // Every built slot was charged once, and the charge matches the slots.
+    try check(admitted > 0 and admitted == Db.factSummaryChargedBytes());
+    // With admission refused, the queries that still need a summary keep
+    // their ordinary scans and stay exact.
+    refuse = true;
+    try exec("UPDATE products SET launch_year = launch_year + 1 WHERE id % 2 = 0");
+    _ = try compare();
+    refuse = false;
     std.debug.print("{{\"suite\":\"sql-fact-summaries\",\"pass\":true,\"assertions\":{d},\"summarised\":{d}}}\n", .{ assertions, first });
 }

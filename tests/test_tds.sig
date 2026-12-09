@@ -6,6 +6,7 @@
 const std = @import("std");
 const sql = @import("sql");
 const tds = @import("tds");
+const scram = @import("scram");
 const db_store = @import("db_store");
 const Raw = sql.Database(.{ .tables = 2, .columns = 4, .rows_per_table = 4, .text_bytes = 64, .integer_bits = 32 });
 const Store = db_store.Store(Raw);
@@ -80,6 +81,60 @@ fn login(buffer: []u8, password_chars: usize, database: []const u8) []const u8 {
     number(buffer[44..46], 94 + database.len * 2);
     number(buffer[46..48], password_chars);
     return buffer[0..length];
+}
+
+/// LOGIN7 for "ramsql" with a requested packet size and, when given, a
+/// FeatureExt block (fExtension, ibExtension -> DWORD offset -> features).
+fn loginWithFeatures(buffer: []u8, packet_size: u32, features: []const u8) []const u8 {
+    var length = login(buffer, 0, "ramsql").len;
+    number(buffer[8..12], packet_size);
+    if (features.len != 0) {
+        buffer[27] |= 0x10;
+        number(buffer[56..58], length);
+        number(buffer[58..60], 4);
+        number(buffer[length..][0..4], length + 4);
+        @memcpy(buffer[length + 4 ..][0..features.len], features);
+        length += 4 + features.len;
+        number(buffer[0..4], length);
+    }
+    return buffer[0..length];
+}
+
+fn loginWith(session: *Session, db: *DB, packet_size: u32, features: []const u8) ![]const u8 {
+    session.* = .{};
+    try check(try session.begin(&output) == 0);
+    _ = try session.handle(db, packet(0x12, 1, 0, &prelogin), &output);
+    var buffer: [256]u8 = undefined;
+    return flatten(try session.handle(db, packet(0x10, 1, 1, loginWithFeatures(&buffer, packet_size, features)), &output));
+}
+
+/// Microsoft's drivers set fExtension for UTF-8 and other features and may
+/// ask for any packet size: features are acknowledged as off, FEDAUTH is a
+/// refused federated login, and sizes are clamped and reported (ENVCHANGE 4).
+fn loginExtensionsAndPacketSize() !void {
+    store = .{};
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    db.* = .{ .store = &store, .id = 1 };
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    const utf8 = [_]u8{ 0x0a, 1, 0, 0, 0, 1, 0x01, 0, 0, 0, 0, 0xff }; // UTF8_SUPPORT, SESSIONRECOVERY (empty)
+    const accepted = try loginWith(session, db, 0, &utf8);
+    try check(accepted[0] == 0xad and session.packet_size == 4096);
+    try check(accepted[accepted.len - 15] == 0xae and accepted[accepted.len - 14] == 0xff and accepted[accepted.len - 13] == 0xfd);
+    // ENVCHANGE 4: new "4096", old "0".
+    const envchange = [_]u8{ 0xe3, 13, 0, 4, 4, '4', 0, '0', 0, '9', 0, '6', 0, 1, '0', 0 };
+    try check(std.mem.indexOf(u8, accepted, &envchange) != null);
+    try check(session.state == .ready);
+    _ = try loginWith(session, db, 100, &.{});
+    try check(session.packet_size == 512 and session.state == .ready);
+    const large = try loginWith(session, db, 100000, &.{});
+    try check(session.packet_size == 32767 and large[large.len - 13] == 0xfd and large[large.len - 15] != 0xae);
+    const fedauth = [_]u8{ 0x02, 2, 0, 0, 0, 0x02, 0x00, 0xff };
+    const refused = try loginWith(session, db, 4096, &fedauth);
+    try check(refused[0] == 0xaa and session.state != .ready);
+    // A FeatureExt block that runs past the packet, or has no terminator, is malformed.
+    for ([_][]const u8{ &.{ 0x0a, 9, 0, 0, 0, 1 }, &.{ 0x0a, 1, 0, 0, 0, 1 }, &.{0x0a} }) |bad| {
+        if (loginWith(session, db, 4096, bad)) |_| try check(false) else |err| try check(err == error.MalformedPacket);
+    }
 }
 
 fn connect(session: *Session, db: *DB) !void {
@@ -953,8 +1008,214 @@ fn malformedAndFuzz() !void {
     }
 }
 
+/// LOGIN7 with a SQL login: user (offset 40) and obfuscated password (44).
+fn passwordLogin(buffer: []u8, user: []const u8, password: []const u8) []const u8 {
+    const length = 94 + user.len * 2 + password.len * 2;
+    @memset(buffer[0..length], 0);
+    number(buffer[0..4], length);
+    number(buffer[4..8], 0x74000004);
+    number(buffer[8..12], 4096);
+    inline for (.{ 36, 40, 44, 48, 52, 60, 64, 68, 82, 86 }) |offset| number(buffer[offset..][0..2], 94);
+    number(buffer[40..42], 94);
+    number(buffer[42..44], user.len);
+    for (user, 0..) |byte, index| buffer[94 + index * 2] = byte;
+    const start = 94 + user.len * 2;
+    number(buffer[44..46], start);
+    number(buffer[46..48], password.len);
+    for (password, 0..) |byte, index| {
+        // Obfuscate: swap nibbles, then XOR 0xA5 (MS-TDS 2.2.6.4).
+        for ([_]u8{ byte, 0 }, 0..) |unit, half| {
+            const swapped = (unit << 4) | (unit >> 4);
+            buffer[start + index * 2 + half] = swapped ^ 0xa5;
+        }
+    }
+    return buffer[0..length];
+}
+
+fn preloginWith(encryption: u8) [18]u8 {
+    var bytes = prelogin;
+    bytes[17] = encryption;
+    return bytes;
+}
+
+fn passwordAuthentication() !void {
+    // Deobfuscation inverts the client's nibble swap and XOR.
+    var obfuscated: [4]u8 = undefined;
+    for ("aZ\x00\xff", 0..) |byte, index| obfuscated[index] = ((byte << 4) | (byte >> 4)) ^ 0xa5;
+    var plain: [4]u8 = undefined;
+    tds.deobfuscate(&obfuscated, &plain);
+    try same(&plain, "aZ\x00\xff");
+
+    var salt: [16]u8 = undefined;
+    for (&salt, 0..) |*byte, index| byte.* = @intCast(index + 1);
+    const verifiers = [_]scram.Verifier{ try scram.Verifier.fromPassword("app", "s3cret-pass", &salt, 4096) };
+    const credentials = try scram.Credentials.init(&verifiers, @splat(7));
+    const auth: tds.Authentication = .{ .source = scram.Source.fromCredentials(&credentials) };
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    var buffer: [512]u8 = undefined;
+    for ([_]struct { user: []const u8, password: []const u8, ok: bool }{
+        .{ .user = "app", .password = "s3cret-pass", .ok = true },
+        .{ .user = "app", .password = "wrong-pass", .ok = false },
+        .{ .user = "ghost", .password = "s3cret-pass", .ok = false },
+        .{ .user = "app", .password = "", .ok = false },
+    }) |case| {
+        store = .{};
+        db.* = .{ .store = &store, .id = 1 };
+        session.* = .{};
+        try session.configureAuthentication(auth);
+        try session.offerEncryption();
+        try check(session.awaitingPrelogin());
+        const pre = try session.handle(db, packet(0x12, 1, 0, &preloginWith(1)), &output);
+        const body = try flatten(pre);
+        try check(pre.start_tls and !pre.close and body[22] == 1 and session.encrypted);
+        const reply = try session.handle(db, packet(0x10, 1, 1, passwordLogin(&buffer, case.user, case.password)), &output);
+        const answer = try flatten(reply);
+        try check(reply.close == !case.ok and !reply.start_tls);
+        if (case.ok) try check(answer[0] == 0xad) else try check(answer[0] == 0xaa and answer[3] == 0x18 and answer[4] == 0x48);
+    }
+    // ENCRYPT_OFF still encrypts the whole session (server ENCRYPT_REQ).
+    session.* = .{};
+    try session.configureAuthentication(auth);
+    try session.offerEncryption();
+    const off = try session.handle(db, packet(0x12, 1, 0, &preloginWith(0)), &output);
+    try check(off.start_tls and (try flatten(off))[22] == 3);
+    // A client that cannot encrypt is refused before it sends a password.
+    session.* = .{};
+    try session.configureAuthentication(auth);
+    try session.offerEncryption();
+    const refused = try session.handle(db, packet(0x12, 1, 0, &preloginWith(2)), &output);
+    try check(refused.close and !refused.start_tls and (try flatten(refused))[22] == 3);
+    // Without TLS the password login itself is refused.
+    store = .{};
+    db.* = .{ .store = &store, .id = 1 };
+    session.* = .{};
+    try session.configureAuthentication(auth);
+    _ = try session.handle(db, packet(0x12, 1, 0, &prelogin), &output);
+    const cleartext = try session.handle(db, packet(0x10, 1, 1, passwordLogin(&buffer, "app", "s3cret-pass")), &output);
+    try check(cleartext.close and (try flatten(cleartext))[0] == 0xaa);
+    // TDS 8 strict: TLS came first; PRELOGIN negotiates nothing further.
+    store = .{};
+    db.* = .{ .store = &store, .id = 1 };
+    session.* = .{};
+    try session.configureAuthentication(auth);
+    try session.offerEncryption();
+    try session.enterStrict();
+    try check(!session.awaitingPrelogin());
+    const strict = try session.handle(db, packet(0x12, 1, 0, &prelogin), &output);
+    try check(!strict.start_tls and !strict.close and (try flatten(strict))[22] == 2);
+    const strict_login = try session.handle(db, packet(0x10, 1, 1, passwordLogin(&buffer, "app", "s3cret-pass")), &output);
+    try check(!strict_login.close and (try flatten(strict_login))[0] == 0xad);
+    // Local trust is unchanged: a password is refused.
+    store = .{};
+    db.* = .{ .store = &store, .id = 1 };
+    session.* = .{};
+    _ = try session.handle(db, packet(0x12, 1, 0, &prelogin), &output);
+    const trust = try session.handle(db, packet(0x10, 1, 1, passwordLogin(&buffer, "app", "s3cret-pass")), &output);
+    try check(trust.close);
+}
+
+var catalog_entropy: u8 = 0;
+fn catalogEntropy(out: []u8) bool {
+    for (out) |*byte| {
+        catalog_entropy +%= 1;
+        byte.* = catalog_entropy;
+    }
+    return true;
+}
+var catalog_sessions: usize = 0;
+fn catalogSessions(_: *const Store, _: u32) usize {
+    return catalog_sessions;
+}
+var catalog_setting: [64]u8 = undefined;
+var catalog_setting_len: usize = 0;
+
+/// One encrypted LOGIN7 against `store` (not reset): 0 for a login, else
+/// the ERROR token's number.
+fn catalogLogin(auth: tds.Authentication, user: []const u8, password: []const u8) !u32 {
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    db.* = .{ .store = &store, .id = 2 };
+    defer db.disconnect();
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    session.* = .{};
+    try session.configureAuthentication(auth);
+    try session.offerEncryption();
+    const pre = try session.handle(db, packet(0x12, 1, 0, &preloginWith(1)), &output);
+    try check(pre.start_tls);
+    var buffer: [512]u8 = undefined;
+    const reply = try session.handle(db, packet(0x10, 1, 1, passwordLogin(&buffer, user, password)), &output);
+    const answer = try flatten(reply);
+    if (answer[0] == 0xad) {
+        try check(!reply.close);
+        // ALTER ROLE ... SET applies to TDS sessions too.
+        var result: Raw.Result = .{};
+        try db.execute("SELECT current_setting('search_path')", &result);
+        const value = result.rows[0].cells[0].text.slice();
+        @memcpy(catalog_setting[0..value.len], value);
+        catalog_setting_len = value.len;
+        return 0;
+    }
+    try check(answer[0] == 0xaa and reply.close);
+    return @intCast(@as(u32, answer[3]) | (@as(u32, answer[4]) << 8) | (@as(u32, answer[5]) << 16) | (@as(u32, answer[6]) << 24));
+}
+
+/// Catalog-stored role passwords for SQL logins: the SQL-set password, the
+/// configured credentials as fallback, VALID UNTIL, NOLOGIN (a disabled
+/// login, 18470), CONNECTION LIMIT and md5 secrets.
+fn catalogLogins() !void {
+    var salt: [16]u8 = undefined;
+    for (&salt, 0..) |*byte, index| byte.* = @intCast(index + 9);
+    const verifiers = [_]scram.Verifier{try scram.Verifier.fromPassword("file_app", "file-pass", &salt, 4096)};
+    const credentials = try scram.Credentials.init(&verifiers, @splat(4));
+    const auth: tds.Authentication = .{ .source = scram.Source.fromCredentials(&credentials), .bind_role = true, .catalog = true };
+    store = .{};
+    store.entropy = &catalogEntropy;
+    const admin = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    admin.* = .{ .store = &store, .id = 1 };
+    defer admin.disconnect();
+    var result: Raw.Result = .{};
+    try admin.execute("CREATE ROLE sql_app LOGIN PASSWORD 'sql-pass'", &result);
+    try admin.execute("CREATE ROLE file_app LOGIN", &result);
+    try admin.execute("ALTER ROLE sql_app SET search_path = 'tds_path'", &result);
+
+    try check(try catalogLogin(auth, "sql_app", "sql-pass") == 0);
+    try same(catalog_setting[0..catalog_setting_len], "tds_path");
+    try check(try catalogLogin(auth, "sql_app", "file-pass") == 18456);
+    try check(try catalogLogin(auth, "file_app", "file-pass") == 0);
+    var plain = auth;
+    plain.catalog = false;
+    try check(try catalogLogin(plain, "sql_app", "sql-pass") == 18456);
+    try admin.execute("ALTER ROLE sql_app PASSWORD 'sql-pass-2'", &result);
+    try check(try catalogLogin(auth, "sql_app", "sql-pass") == 18456);
+    try check(try catalogLogin(auth, "sql_app", "sql-pass-2") == 0);
+    try admin.execute("ALTER ROLE sql_app VALID UNTIL '2001-01-01 00:00:00+00'", &result);
+    try check(try catalogLogin(auth, "sql_app", "sql-pass-2") == 18456);
+    try admin.execute("ALTER ROLE sql_app VALID UNTIL 'infinity'", &result);
+    try check(try catalogLogin(auth, "sql_app", "sql-pass-2") == 0);
+    store.role_sessions = &catalogSessions;
+    try admin.execute("ALTER ROLE sql_app CONNECTION LIMIT 1", &result);
+    catalog_sessions = 1;
+    try check(try catalogLogin(auth, "sql_app", "sql-pass-2") == 18456);
+    catalog_sessions = 0;
+    try check(try catalogLogin(auth, "sql_app", "sql-pass-2") == 0);
+    store.role_sessions = null;
+    try admin.execute("ALTER ROLE sql_app CONNECTION LIMIT -1 NOLOGIN", &result);
+    try check(try catalogLogin(auth, "sql_app", "sql-pass-2") == 18470);
+    try admin.execute("ALTER ROLE sql_app LOGIN", &result);
+    try admin.execute("SET password_encryption = 'md5'", &result);
+    try admin.execute("ALTER ROLE sql_app PASSWORD 'sql-pass-2'", &result);
+    try admin.execute("RESET password_encryption", &result);
+    try check(try catalogLogin(auth, "sql_app", "sql-pass-2") == 18456);
+    try admin.execute("DROP ROLE sql_app", &result);
+    try check(try catalogLogin(auth, "sql_app", "sql-pass-2") == 18456);
+    store = .{};
+}
+
 pub fn main(init: std.process.Init) !void {
+    try passwordAuthentication();
+    try catalogLogins();
     try loginAndFragmentation();
+    try loginExtensionsAndPacketSize();
     try typedRowsAndErrors();
     try dateResults();
     try nativeIdentifiersAndTop();

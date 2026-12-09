@@ -13,6 +13,7 @@
 //!   os_sync_wait_on_address needs macOS 14.4).
 const std = @import("std");
 const builtin = @import("builtin");
+const root = @import("root");
 pub const affinity = @import("worker_affinity.sig");
 /// libc-linked targets start workers with pthreads.
 const posix_threads = builtin.link_libc and (builtin.os.tag == .linux or builtin.os.tag == .macos);
@@ -45,7 +46,10 @@ pub const Entry = *const fn (?*anyopaque) void;
 /// match the executable's default 16 MiB main stack, and optimized builds
 /// keep 4 MiB. Both are reservations that the OS commits as pages are touched.
 /// Callers that budget memory per worker should count this.
-pub const stack_bytes: usize = if (builtin.mode == .debug) 16 * 1024 * 1024 else 4 * 1024 * 1024;
+/// An executable sizes its workers by declaring `pub const worker_stack_bytes`
+/// in its root file (rows wider than the default frames assume need more).
+pub const stack_bytes: usize = if (@hasDecl(root, "worker_stack_bytes")) root.worker_stack_bytes else default_stack_bytes;
+pub const default_stack_bytes: usize = if (builtin.mode == .debug) 16 * 1024 * 1024 else 4 * 1024 * 1024;
 /// Inaccessible pages below a pthread worker's stack (a multiple of every
 /// page size in use: 4 KiB and Apple silicon's 16 KiB).
 pub const guard_bytes: usize = 64 * 1024;

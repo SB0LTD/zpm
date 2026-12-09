@@ -340,6 +340,11 @@ fn decodeLargeObjectPage(reader: *Reader) Error!LargePageRecord {
 const Reader = struct {
     bytes: []const u8,
     position: usize = header_size,
+    /// Where an array or record longer than a cell is rebuilt (value-heap
+    /// lane): the replaying database's statement scratch, or the record
+    /// buffer's free space when the write path checks a value. Null keeps
+    /// the inline-only decoding (ChangeRecordConflict beyond a cell).
+    values: ?*types.ValueBytes = null,
 
     fn take(self: *Reader, count: usize) Error![]const u8 {
         if (count > self.bytes.len - self.position) return error.InvalidChangeRecord;
@@ -406,11 +411,18 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 },
                 else => {},
             }
-            var reader = Reader{ .bytes = bytes, .position = 0 };
-            const decoded = decodeValue(&reader) catch return error.UnreplayableValue;
+            // An array or record longer than a cell is rebuilt in the
+            // record buffer's free space (value-heap lane); without room the
+            // value goes unchecked, as a second copy does below.
+            var spare: types.ValueBytes = .{ .bytes = writer.buffer[writer.used..] };
+            var reader = Reader{ .bytes = bytes, .position = 0, .values = &spare };
+            const decoded = decodeValue(&reader) catch |err| {
+                if (err == error.WorkspaceCapacity) return;
+                return error.UnreplayableValue;
+            };
             if (reader.position != bytes.len) return error.UnreplayableValue;
-            if (writer.buffer.len - writer.used < bytes.len) return;
-            var again = Writer{ .buffer = writer.buffer[writer.used..], .base = 0, .used = 0 };
+            if (writer.buffer.len - writer.used - spare.used < bytes.len) return;
+            var again = Writer{ .buffer = writer.buffer[writer.used + spare.used ..], .base = 0, .used = 0 };
             encodeValueRaw(&again, &decoded.cell) catch return;
             if (again.used != bytes.len) return error.UnreplayableValue;
             for (again.buffer[0..again.used], bytes) |left, right| if (left != right) return error.UnreplayableValue;
@@ -433,10 +445,25 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     .bpchar => 12,
                     .bytea => 14,
                     .xml => 27,
+                    // A long numeric: inner tag 6, dscale and sign first.
+                    .numeric => {
+                        const number = &cell.numeric;
+                        if (bytes.len > 0xffff_ffff) return error.TransactionLogCapacity;
+                        try writer.int(u8, 51);
+                        try writer.int(u8, 6);
+                        try writer.int(u16, number.dscale);
+                        try writer.int(u8, @intFromBool(number.negative));
+                        try writer.int(u32, @intCast(bytes.len));
+                        try writer.bytes(bytes);
+                        return;
+                    },
+                    // Arrays and records longer than a cell keep their
+                    // element-wise tags (21, 57, 49): replay rebuilds them.
+                    .array, .record => 0,
                     // Never stored: a value the heap does not hold is not logged.
                     else => return error.TextCapacity,
                 };
-                return encodeOutOfLine(writer, inner, bytes);
+                if (inner != 0) return encodeOutOfLine(writer, inner, bytes);
             }
             switch (cell.*) {
                 .null_value => try writer.int(u8, 0),
@@ -1794,6 +1821,19 @@ pub fn ChangeLog(comptime config: types.Config) type {
         /// build keeps inline: it is copied into the cell.
         fn decodeOutOfLine(reader: *Reader) Error!V.Cell {
             const inner = try reader.int(u8);
+            if (inner == 6) {
+                // A long numeric: dscale, sign, then base-10^9 limbs.
+                const dscale = try reader.int(u16);
+                const negative = try reader.int(u8);
+                const size: usize = try reader.int(u32);
+                const limbs = try reader.take(size);
+                if (negative > 1 or !numeric.validLong(limbs, dscale)) return error.InvalidChangeRecord;
+                const out = numeric.fromLong(limbs, dscale, negative == 1);
+                // The canonical form: a value that fits a cell is inline.
+                if (dscale <= numeric.max_scale and numeric.coefficientDigits(&out) <= config.numeric_digits) return error.InvalidChangeRecord;
+                if (negative == 1 and limbs.len == 0) return error.InvalidChangeRecord;
+                return .{ .numeric = out };
+            }
             const len: usize = try reader.int(u32);
             if (inner != 3 and inner != 11 and inner != 12 and inner != 14 and inner != 27) return error.InvalidChangeRecord;
             const bytes = try reader.take(len);
@@ -1810,6 +1850,14 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 14 => .{ .bytea = text },
                 else => .{ .xml = text },
             };
+        }
+
+        /// The replaying database's statement scratch (value-heap lane):
+        /// where rows' long arrays and records are rebuilt. Empty without
+        /// bound value memory (inline-only decoding).
+        fn replayRegion(db: anytype) []u8 {
+            if (comptime !@hasField(@TypeOf(db.*), "workspace")) return &.{};
+            return db.workspace.query.value_region;
         }
 
         /// Heap units the out-of-line values of `cells` need (value-heap lane).
@@ -1887,18 +1935,35 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 shape.lbounds[dim] = try reader.int(i32);
                 if (shape.dims[dim] == 0) return error.InvalidChangeRecord;
             }
+            // An array longer than a cell is rebuilt in the reader's value
+            // region (value-heap lane); an element decoded into it is held.
             var result: V.Text = .{};
-            var writer = V.Arrays.Writer.begin(&result, &shape) catch |err| return if (err == error.TextCapacity) error.ChangeRecordConflict else error.InvalidChangeRecord;
+            var writer = V.Arrays.Writer.beginIn(&result, &shape, reader.values) catch |err| return capacityError(err);
+            errdefer writer.discard();
             while (!writer.complete()) {
                 // Elements are scalars: no nested arrays (and no recursion).
                 if (reader.position < reader.bytes.len and reader.bytes[reader.position] == 21) return error.InvalidChangeRecord;
                 if (reader.position < reader.bytes.len and reader.bytes[reader.position] == 49 and (nested or element != .record)) return error.InvalidChangeRecord;
                 if (reader.position < reader.bytes.len and reader.bytes[reader.position] == 57 and element != .record) return error.InvalidChangeRecord;
+                writer.hold();
                 const item = (try decodeValue(reader)).cell;
+                writer.rejoin() catch |err| return capacityError(err);
                 if (item != .null_value and @as(V.CellTag, item) != V.cellTag(element)) return error.InvalidChangeRecord;
-                writer.append(&item) catch |err| return if (err == error.TextCapacity) error.ChangeRecordConflict else error.InvalidChangeRecord;
+                writer.append(&item) catch |err| return capacityError(err);
             }
+            writer.finish(config.max_value_bytes) catch return error.ChangeRecordConflict;
             return .{ .array = result };
+        }
+
+        /// A rebuilt value that does not fit: past a cell (no value region)
+        /// is ChangeRecordConflict, a full value region WorkspaceCapacity
+        /// (callers map it); anything else is a malformed record.
+        fn capacityError(err: Error) Error {
+            return switch (err) {
+                error.TextCapacity => error.ChangeRecordConflict,
+                error.WorkspaceCapacity => error.WorkspaceCapacity,
+                else => error.InvalidChangeRecord,
+            };
         }
 
         /// Value tag 22: a range subtype, known flags and its finite bounds
@@ -1936,19 +2001,25 @@ pub fn ChangeLog(comptime config: types.Config) type {
             const type_oid = try reader.int(u32);
             if (type_oid != types.record_oid and type_oid < first_oid) return error.InvalidChangeRecord;
             const count = try reader.int(u8);
+            // A record longer than a cell is rebuilt in the reader's value
+            // region (value-heap lane); a field decoded into it is held.
             var out: V.Text = .{};
-            var builder = V.Records.Builder.begin(&out, type_oid) catch return error.ChangeRecordConflict;
+            var builder = V.Records.Builder.beginIn(&out, type_oid, reader.values) catch return error.ChangeRecordConflict;
+            errdefer builder.discard();
             for (0..count) |_| {
                 const data_type = types.typeFromOid(try reader.int(u32)) orelse return error.InvalidChangeRecord;
                 if (data_type == .record or data_type == .void or data_type == .mysql_bigint_unsigned) return error.InvalidChangeRecord;
                 const typmod = try reader.int(i32);
                 if (!types.validTypeTypmod(config, data_type, typmod)) return error.InvalidChangeRecord;
+                builder.hold();
                 const cell = try decodeFieldValue(reader);
+                builder.rejoin() catch |err| return capacityError(err);
                 if (cell != .null_value and @as(V.CellTag, cell) != V.cellTag(data_type)) return error.InvalidChangeRecord;
                 const member: V.Column = .{ .data_type = data_type, .typmod = typmod };
-                V.validate(&member, &cell) catch return error.InvalidChangeRecord;
-                builder.append(data_type, typmod, &cell) catch |err| return if (err == error.TextCapacity) error.ChangeRecordConflict else error.InvalidChangeRecord;
+                V.validateValue(&member, &cell) catch return error.InvalidChangeRecord;
+                builder.append(data_type, typmod, &cell) catch |err| return capacityError(err);
             }
+            builder.finish(config.max_value_bytes) catch return error.ChangeRecordConflict;
             return .{ .record = out };
         }
 
@@ -1962,7 +2033,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
             const type_oid = try reader.int(u32);
             if (type_oid != types.record_oid and (type_oid < first_oid or type_oid > 0x7fffffff)) return error.InvalidChangeRecord;
             var out: V.Text = .{};
-            var builder = V.Records.NestedBuilder.begin(&out, type_oid) catch return error.ChangeRecordConflict;
+            var builder = V.Records.NestedBuilder.beginIn(&out, type_oid, reader.values) catch return error.ChangeRecordConflict;
+            errdefer builder.discard();
             var remaining: [config.record_depth]usize = undefined;
             remaining[0] = try reader.int(u8);
             var depth: usize = 1;
@@ -1980,11 +2052,13 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     if (data_type == .record or data_type == .void or data_type == .mysql_bigint_unsigned) return error.InvalidChangeRecord;
                     if (!types.validTypeTypmod(config, data_type, typmod)) return error.InvalidChangeRecord;
                     if (tag == 57 or tag == 49) return error.InvalidChangeRecord;
+                    builder.hold();
                     const cell = try decodeFieldValue(reader);
+                    builder.rejoin() catch |err| return capacityError(err);
                     if (cell != .null_value and @as(V.CellTag, cell) != V.cellTag(data_type)) return error.InvalidChangeRecord;
                     const member: V.Column = .{ .data_type = data_type, .typmod = typmod };
-                    V.validate(&member, &cell) catch return error.InvalidChangeRecord;
-                    builder.append(data_type, typmod, &cell) catch |err| return if (err == error.TextCapacity) error.ChangeRecordConflict else error.InvalidChangeRecord;
+                    V.validateValue(&member, &cell) catch return error.InvalidChangeRecord;
+                    builder.append(data_type, typmod, &cell) catch |err| return capacityError(err);
                     continue;
                 }
                 // A record field: its type and typmod agree.
@@ -1999,9 +2073,11 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     },
                     57 => {
                         reader.position += 1;
+                        builder.hold();
                         const cell = try decodeRecord(reader);
+                        builder.rejoin() catch |err| return capacityError(err);
                         if (field_oid != types.record_oid and V.Records.typeOf(cell.record.slice()) != field_oid) return error.InvalidChangeRecord;
-                        builder.append(.record, typmod, &cell) catch |err| return if (err == error.TextCapacity) error.ChangeRecordConflict else error.InvalidChangeRecord;
+                        builder.append(.record, typmod, &cell) catch |err| return capacityError(err);
                     },
                     49 => {
                         reader.position += 1;
@@ -2009,13 +2085,14 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         const nested_oid = try reader.int(u32);
                         if (field_oid != types.record_oid and nested_oid != field_oid) return error.InvalidChangeRecord;
                         if (nested_oid != types.record_oid and (nested_oid < first_oid or nested_oid > 0x7fffffff)) return error.InvalidChangeRecord;
-                        builder.open(typmod, nested_oid) catch |err| return if (err == error.TextCapacity) error.ChangeRecordConflict else error.InvalidChangeRecord;
+                        builder.open(typmod, nested_oid) catch |err| return capacityError(err);
                         remaining[depth] = try reader.int(u8);
                         depth += 1;
                     },
                     else => return error.InvalidChangeRecord,
                 }
             }
+            builder.finish(config.max_value_bytes) catch return error.ChangeRecordConflict;
             return .{ .record = out };
         }
 
@@ -2498,8 +2575,11 @@ pub fn ChangeLog(comptime config: types.Config) type {
         fn decodeRow(reader: *Reader, table: *const VTable, row: *V.Row, key_offset: *u32, value_units: *usize) Error!void {
             const count = try reader.int(u8);
             if (count != table.column_count) return error.ChangeRecordConflict;
+            // Each row's long arrays and records are rebuilt afresh (only
+            // this row's checks read them).
+            if (reader.values) |values| values.used = 0;
             for (0..count) |index| {
-                const value = try decodeValue(reader);
+                const value = decodeValue(reader) catch |err| return if (err == error.WorkspaceCapacity) error.ChangeRecordConflict else err;
                 row.cells[index] = value.cell;
                 // Stored values are already typed; integers must fit int4 columns.
                 // A jsonpath that is not its own canonical text is corrupt
@@ -2718,7 +2798,10 @@ pub fn ChangeLog(comptime config: types.Config) type {
             var next_constraint_oid = db.next_constraint_oid;
             var next_default_oid = db.next_default_oid;
             const object_check: ObjectCheck(@TypeOf(db)) = .{ .db = db, .scratch = scratch, .next_oid = &next_oid };
-            var reader = Reader{ .bytes = record };
+            // Rows' long arrays and records are rebuilt in the statement
+            // scratch (value-heap lane; replay runs between statements).
+            var region: types.ValueBytes = .{ .bytes = replayRegion(db) };
+            var reader = Reader{ .bytes = record, .values = &region };
             var row: V.Row = .{};
             var check_schema_owners = false;
             // Composite types the record drops (records lane: ALTER TYPE
@@ -2803,7 +2886,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     },
                     @intFromEnum(Op.alter_table), @intFromEnum(Op.alter_table_rewrite) => {
                         const index = try findVTable(scratch, try reader.int(u32));
-                        if (S.anyIntegralBank(&db.tables)) return error.ChangeRecordConflict;
+                        if (S.heterogeneousBanks(&db.tables)) return error.ChangeRecordConflict;
                         const vt = &scratch.tables[index];
                         var definition: Definition = .{ .oid = vt.oid, .name = .{}, .columns = @splat(.{}), .count = 0 };
                         try decodeDefinition(&reader, &definition);
@@ -3352,6 +3435,9 @@ pub fn ChangeLog(comptime config: types.Config) type {
             db.cid +%= 1;
             const count = try opCount(record);
             var reader = Reader{ .bytes = record };
+            // Rows' long arrays and records are rebuilt in the statement
+            // scratch before they move into the value heap (value-heap lane).
+            var region: types.ValueBytes = .{ .bytes = replayRegion(db) };
             var row: V.Row = .{};
             for (0..count) |_| {
                 const tag = try reader.int(u8);
@@ -3363,6 +3449,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         const columns = definition.columns[0..definition.count];
                         for (&db.tables, 0..) |*table, index| if (!table.live and S.createBankFits(table, columns, definition.extras.index_count)) {
                             if (!S.indexFits(table, definition.extras.index_count, 0)) return error.ChangeRecordConflict;
+                            try S.prepareTypedRows(table, columns);
                             S.reset(table, definition.oid, definition.name, columns);
                             table.namespace = definition.namespace;
                             table.primary_constraint_oid = definition.primary_constraint_oid;
@@ -3408,7 +3495,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                             if (!S.keysFit(table, index)) return error.ChangeRecordConflict;
                         };
                         if (rewrite) {
-                            S.redefinePending(table, definition.name, definition.columns[0..definition.count], definition.constraints[0..definition.constraint_count], &definition.extras, layout[0..definition.count], fills[0..definition.count]);
+                            try S.redefinePending(table, definition.name, definition.columns[0..definition.count], definition.constraints[0..definition.constraint_count], &definition.extras, layout[0..definition.count], fills[0..definition.count]);
                             // Replay keeps no old snapshots: each row keeps its
                             // current version, which takes its rewritten row.
                             for (0..table.row_high) |slot| {
@@ -3420,13 +3507,16 @@ pub fn ChangeLog(comptime config: types.Config) type {
                                 const rowid = try reader.int(u64);
                                 const columns = try reader.int(u8);
                                 row = .{};
+                                region.used = 0;
+                                reader.values = &region;
                                 for (0..columns) |position| row.cells[position] = (try decodeValue(&reader)).cell;
+                                reader.values = null;
                                 const slot = S.findRow(table, rowid) orelse return error.ChangeRecordConflict;
                                 const version = S.visible(table, slot) orelse return error.ChangeRecordConflict;
                                 for (0..columns) |position| S.setVersionCell(table, version, position, try ownedReplayCell(db, row.cells[position]));
                             }
                             S.finishRelayout(table);
-                        } else S.redefine(table, definition.name, definition.columns[0..definition.count], definition.constraints[0..definition.constraint_count], &definition.extras, sources[0..definition.count], fills[0..definition.count]);
+                        } else try S.redefine(table, definition.name, definition.columns[0..definition.count], definition.constraints[0..definition.constraint_count], &definition.extras, sources[0..definition.count], fills[0..definition.count]);
                         table.primary_constraint_oid = definition.primary_constraint_oid;
                         table.primary_index_oid = definition.primary_index_oid;
                         // ALTER VIEW SET SCHEMA (B11 wave 6; validated above).
@@ -3461,13 +3551,17 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         // Replay has no snapshot: the slot is free at once.
                         table.live = false;
                         table.dead_csn = 0;
+                        S.releaseTypedRows(table);
                     },
                     @intFromEnum(Op.insert), @intFromEnum(Op.update) => {
                         const table = try tableByOid(db, try reader.int(u32));
                         const rowid = try reader.int(u64);
                         const columns = try reader.int(u8);
                         row = .{};
+                        region.used = 0;
+                        reader.values = &region;
                         for (0..columns) |index| row.cells[index] = (try decodeValue(&reader)).cell;
+                        reader.values = null;
                         if (tag == @intFromEnum(Op.insert)) {
                             try S.ensureVersions(table, 1, csn);
                             try S.admitVersion(table, &row.cells);

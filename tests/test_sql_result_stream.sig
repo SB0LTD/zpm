@@ -85,6 +85,8 @@ pub fn runTests() !void {
     try check(db.txs[next].result_scan == null or !db.txs[next].active);
     try run("INSERT INTO t VALUES(130,0,910,'row-130')");
     try wideRows();
+    try @import("test_sql_result_stream_query.sig").runTests();
+    try @import("test_pg_copy_stream.sig").runTests();
     try @import("test_pg_result_stream.sig").runTests();
     std.debug.print("bounded result scan contracts passed: {d} assertions\n", .{assertions});
 }

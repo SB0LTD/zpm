@@ -4,8 +4,9 @@
 //! @> <@ && containment operators.
 //!
 //! `ArrayEval(config, E)` is instantiated by expr.sig's `Eval` (`E`). Every
-//! result is built in a fresh caller-owned cell (Config.text_bytes); a
-//! result that does not fit is TextCapacity (54000).
+//! result is built in a fresh caller-owned cell (Config.text_bytes); with a
+//! statement value region (value-heap lane) a result longer than a cell is
+//! kept out of line there (Io.arrayWriter), else it is TextCapacity (54000).
 const types = @import("types.sig");
 const ast = @import("ast.sig");
 const array = @import("array.sig");
@@ -35,6 +36,14 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
             return .{ .text = text };
         }
 
+        /// A text element of `bytes`: inline, else borrowing them (the
+        /// writer copies them into the array).
+        fn borrowedText(bytes: []const u8) Error!V.Cell {
+            if (bytes.len <= config.text_bytes) return textCell(bytes);
+            if (comptime config.text_bytes < @sizeOf(usize)) return error.TextCapacity;
+            return .{ .text = V.Text.fromValueBytes(bytes) };
+        }
+
         fn empty(element: types.DataType) Error!V.Cell {
             var result: V.Text = .{};
             _ = try A.Writer.begin(&result, &.{ .element = element });
@@ -53,7 +62,7 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
                         .array_append => .append,
                         .array_prepend => .prepend,
                         else => .cat,
-                    }, &first, &second, n.ty);
+                    }, &first, &second, n.ty, ctx.session);
                 },
                 .array_to_string => toString(ctx, n),
                 .array_remove => remove(ctx, n),
@@ -101,7 +110,7 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
             var writer: A.Writer = undefined;
             // array_positions: count, then write.
             for (0..@as(usize, if (all) 2 else 1)) |pass| {
-                if (all and pass == 1) writer = try A.Writer.begin(&result, &.{ .element = .integer32, .ndim = if (found == 0) 0 else 1, .dims = .{ @intCast(found), 0, 0, 0, 0, 0 } });
+                if (all and pass == 1) writer = try Io.arrayWriter(&result, &.{ .element = .integer32, .ndim = if (found == 0) 0 else 1, .dims = .{ @intCast(found), 0, 0, 0, 0, 0 } }, ctx.session);
                 var reader = A.Reader.init(bytes);
                 var cell: V.Cell = undefined;
                 var index: i64 = shape.lbounds[0];
@@ -114,6 +123,7 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
                 if (!all) return .null_value;
                 if (found == 0) return empty(.integer32);
             }
+            try Io.finishArray(&writer, ctx.session);
             return .{ .array = result };
         }
 
@@ -128,30 +138,38 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
             const shape = A.shape(source.array.slice());
             if (shape.ndim == 0) return source;
             var result: V.Text = .{};
-            var writer = try A.Writer.begin(&result, &shape);
+            var writer = try Io.arrayWriter(&result, &shape, ctx.session);
             var reader = A.Reader.init(source.array.slice());
             var cell: V.Cell = undefined;
             while (reader.next(&cell)) {
                 try ctx.session.checkpoint();
                 try writer.append(if (notDistinct(&cell, &search)) &replacement else &cell);
             }
+            try Io.finishArray(&writer, ctx.session);
             return .{ .array = result };
         }
 
-        /// Writes `shape`'s header and then raw element bytes copied from
-        /// `source` ranges; `nulls` sets the header flag.
-        fn rawBegin(out: *V.Text, shape: *const array.Shape) Error!void {
-            _ = try shape.checkedCount();
-            out.len = try A.writeHeader(&out.bytes, shape);
+        /// An array of `shape` whose elements are raw element bytes copied
+        /// from `raw` (`nulls`: one of them is NULL).
+        fn rawArray(ctx: *const E.Context, shape: *const array.Shape, raw: []const u8, nulls: bool) Error!V.Cell {
+            var out: V.Text = .{};
+            var writer = try Io.arrayWriter(&out, shape, ctx.session);
+            try writer.appendRaw(raw, shape.count(), nulls);
+            try Io.finishArray(&writer, ctx.session);
+            return .{ .array = out };
         }
 
-        fn rawCopy(out: *V.Text, bytes: []const u8) Error!void {
-            try A.putBytes(out, bytes);
-        }
-
-        fn rawFinish(out: *V.Text, nulls: bool) V.Cell {
-            if (nulls) out.bytes[2] |= 1;
-            return .{ .array = out.* };
+        /// Room for a working copy of `len` array bytes: the cell, else the
+        /// statement value region (claimed; value-heap lane).
+        fn workspace(ctx: *const E.Context, result: *V.Text, len: usize) Error![]u8 {
+            if (len <= result.bytes.len) return result.bytes[0..len];
+            if (comptime config.text_bytes < @sizeOf(usize)) return error.TextCapacity;
+            const region = Io.spillRegion(ctx.session) orelse return error.TextCapacity;
+            if (len > Io.outOfLineLimit(ctx.session)) return error.ProgramLimitExceeded;
+            if (len > region.available().len) return error.WorkspaceCapacity;
+            const out = region.available()[0..len];
+            region.used += len;
+            return out;
         }
 
         /// trim_array(array, n): drops the last n items of the first
@@ -174,10 +192,7 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
             var nulls = false;
             const start = A.bodyOffset(bytes);
             const end = A.skipElements(bytes, start, shape.element, kept, &nulls);
-            var result: V.Text = .{};
-            try rawBegin(&result, &layout);
-            try rawCopy(&result, bytes[start..end]);
-            return rawFinish(&result, nulls);
+            return rawArray(ctx, &layout, bytes[start..end], nulls);
         }
 
         /// array_fill(value, dims [, lbounds]).
@@ -222,11 +237,12 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
             _ = try layout.checkedCount();
             if (zero) return empty(layout.element);
             var result: V.Text = .{};
-            var writer = try A.Writer.begin(&result, &layout);
+            var writer = try Io.arrayWriter(&result, &layout, ctx.session);
             while (!writer.complete()) {
                 try ctx.session.checkpoint();
                 try writer.append(&value_cell);
             }
+            try Io.finishArray(&writer, ctx.session);
             return .{ .array = result };
         }
 
@@ -265,12 +281,12 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
         }
 
         /// Swaps items i < j of `out` (same layout as `items`) in place.
-        fn swapItems(items: *const Items, out: *V.Text, i: usize, j: usize) void {
+        fn swapItems(items: *const Items, out: []u8, i: usize, j: usize) void {
             if (i == j) return;
-            const a = items.range(out.bytes[0..out.len], i);
-            const b = items.range(out.bytes[0..out.len], j);
+            const a = items.range(out, i);
+            const b = items.range(out, j);
             // [A][mid][B] -> [B][mid][A] by reversals.
-            const region = out.bytes[a[0]..b[1]];
+            const region = out[a[0]..b[1]];
             const a_len = a[1] - a[0];
             const b_len = b[1] - b[0];
             const mid_len = b[0] - a[1];
@@ -299,10 +315,12 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
             const items = Items.of(bytes);
             if (n.func == .array_sample and (size.integer < 0 or size.integer > items.count)) return error.InvalidParameterValue;
             if (items.count == 0) return if (n.func == .array_sample) empty(items.element) else source;
+            // The copy reordered in place: the cell, or the statement value
+            // region for an array longer than a cell (value-heap lane).
             var result: V.Text = .{};
-            result.len = bytes.len;
-            if (bytes.len > result.bytes.len) return error.TextCapacity;
-            @memcpy(result.bytes[0..bytes.len], bytes);
+            const work = try workspace(ctx, &result, bytes.len);
+            @memcpy(work, bytes);
+            result = V.Text.fromValueBytes(work);
             switch (n.func) {
                 .array_reverse => {
                     var i: usize = 0;
@@ -312,7 +330,7 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
                         j -= 1;
                     }) {
                         try ctx.session.checkpoint();
-                        swapItems(&items, &result, i, j);
+                        swapItems(&items, work, i, j);
                     }
                     return .{ .array = result };
                 },
@@ -322,7 +340,7 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
                     for (0..@min(wanted, items.count - 1)) |i| {
                         try ctx.session.checkpoint();
                         const j = i + try randomBelow(ctx, items.count - i);
-                        swapItems(&items, &result, i, j);
+                        swapItems(&items, work, i, j);
                     }
                     if (n.func == .array_shuffle) return .{ .array = result };
                     if (wanted == 0) return empty(items.element);
@@ -331,11 +349,8 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
                     layout.lbounds[0] = 1;
                     var nulls = false;
                     const start = items.body;
-                    const end = A.skipElements(result.bytes[0..result.len], start, items.element, wanted * items.inner, &nulls);
-                    var sample: V.Text = .{};
-                    try rawBegin(&sample, &layout);
-                    try rawCopy(&sample, result.bytes[start..end]);
-                    return rawFinish(&sample, nulls);
+                    const end = A.skipElements(work, start, items.element, wanted * items.inner, &nulls);
+                    return rawArray(ctx, &layout, work[start..end], nulls);
                 },
             }
         }
@@ -365,9 +380,12 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
             if (n.integer != 0) return error.UnsupportedStatement;
             // Insertion sort into the output buffer: item i is inserted after
             // every earlier item that does not order after it.
+            // The output is as long as the input: the cell, or the statement
+            // value region for an array longer than a cell (value-heap lane).
             var result: V.Text = .{};
-            result.len = items.body;
-            @memcpy(result.bytes[0..items.body], bytes[0..items.body]);
+            const work = try workspace(ctx, &result, bytes.len);
+            var used: usize = items.body;
+            @memcpy(work[0..items.body], bytes[0..items.body]);
             var placed: usize = 0;
             for (0..items.count) |i| {
                 const from = items.range(bytes, i);
@@ -376,24 +394,24 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
                 while (k < placed) : (k += 1) {
                     try ctx.session.checkpoint();
                     var ignored = false;
-                    const next = A.skipElements(result.bytes[0..result.len], at, items.element, items.inner, &ignored);
-                    if (orderItems(bytes, from[0], result.bytes[0..result.len], at, items.element, items.inner, descending, first_nulls) < 0) break;
+                    const next = A.skipElements(work[0..used], at, items.element, items.inner, &ignored);
+                    if (orderItems(bytes, from[0], work[0..used], at, items.element, items.inner, descending, first_nulls) < 0) break;
                     at = next;
                 }
                 const len = from[1] - from[0];
-                if (len > result.bytes.len - result.len) return error.TextCapacity;
-                const tail = result.len - at;
+                if (len > work.len - used) return error.TextCapacity;
+                const tail = used - at;
                 // Shift the tail right (backwards copy) and insert.
                 var index = tail;
                 while (index > 0) {
                     index -= 1;
-                    result.bytes[at + len + index] = result.bytes[at + index];
+                    work[at + len + index] = work[at + index];
                 }
-                @memcpy(result.bytes[at..][0..len], bytes[from[0]..from[1]]);
-                result.len += len;
+                @memcpy(work[at..][0..len], bytes[from[0]..from[1]]);
+                used += len;
                 placed += 1;
             }
-            return .{ .array = result };
+            return .{ .array = V.Text.fromValueBytes(work[0..used]) };
         }
 
         /// The sort order of item `a` before item `b` (-1, 0, 1).
@@ -425,7 +443,7 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
             var result: V.Text = .{};
             var writer: A.Writer = undefined;
             for (0..2) |pass| {
-                if (pass == 1) writer = try A.Writer.begin(&result, &.{ .element = .text, .ndim = 1, .dims = .{ @intCast(count), 0, 0, 0, 0, 0 } });
+                if (pass == 1) writer = try Io.arrayWriter(&result, &.{ .element = .text, .ndim = 1, .dims = .{ @intCast(count), 0, 0, 0, 0, 0 } }, ctx.session);
                 var at: usize = 0;
                 while (at <= input.len) {
                     try ctx.session.checkpoint();
@@ -447,12 +465,13 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
                         count += 1;
                     } else {
                         const piece = input[at..end];
-                        const cell: V.Cell = if (null_text != .null_value and types.same(piece, null_text.text.slice())) .null_value else try textCell(piece);
+                        const cell: V.Cell = if (null_text != .null_value and types.same(piece, null_text.text.slice())) .null_value else try borrowedText(piece);
                         try writer.append(&cell);
                     }
                     at = next;
                 }
             }
+            try Io.finishArray(&writer, ctx.session);
             return .{ .array = result };
         }
 
@@ -594,7 +613,7 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
                 if (feed.total < needed) return error.ArraySubscriptError;
             }
             var result: V.Text = .{};
-            var writer = try A.Writer.begin(&result, &target);
+            var writer = try Io.arrayWriter(&result, &target, ctx.session);
             var old = A.Reader.init(source_bytes);
             var position: [array.max_dims]i64 = undefined;
             for (0..target.ndim) |dim| position[dim] = target.lbounds[dim];
@@ -623,6 +642,7 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
                     position[dim] = target.lbounds[dim];
                 }
             }
+            try Io.finishArray(&writer, ctx.session);
             return .{ .array = result };
         }
 
@@ -636,20 +656,28 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
             const nested = n.b != none and types.isArray(node(ctx, n.b).ty);
             if (!nested) {
                 const layout: array.Shape = .{ .element = elementData(n.ty), .ndim = if (count == 0) 0 else 1, .dims = .{ @intCast(count), 0, 0, 0, 0, 0 } };
-                var writer = try A.Writer.begin(&result, &layout);
+                // An element may spill while the array is written (held).
+                var writer = try Io.arrayWriter(&result, &layout, ctx.session);
+                errdefer writer.discard();
                 item = n.b;
                 while (item != none) : (item = node(ctx, item).next) {
+                    writer.hold();
                     const cell = try E.eval(ctx, item);
+                    try writer.rejoin();
                     try writer.append(&cell);
                 }
+                try Io.finishArray(&writer, ctx.session);
                 return .{ .array = result };
             }
             var writer: ?A.Writer = null;
             var inner: array.Shape = .{};
             var have_empty = false;
+            errdefer if (writer) |*open| open.discard();
             item = n.b;
             while (item != none) : (item = node(ctx, item).next) {
+                if (writer) |*open| open.hold();
                 const cell = try E.eval(ctx, item);
+                if (writer) |*open| try open.rejoin();
                 if (cell == .null_value) {
                     have_empty = true;
                     continue;
@@ -667,7 +695,7 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
                         layout.dims[dim + 1] = shape.dims[dim];
                         layout.lbounds[dim + 1] = shape.lbounds[dim];
                     }
-                    writer = try A.Writer.begin(&result, &layout);
+                    writer = try Io.arrayWriter(&result, &layout, ctx.session);
                 } else {
                     if (shape.ndim != inner.ndim) return error.ArraySubscriptError;
                     for (0..shape.ndim) |dim| if (shape.dims[dim] != inner.dims[dim] or shape.lbounds[dim] != inner.lbounds[dim]) return error.ArraySubscriptError;
@@ -679,6 +707,7 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
             }
             if (writer == null) return empty(elementData(n.ty));
             if (have_empty) return error.ArraySubscriptError;
+            try Io.finishArray(&writer.?, ctx.session);
             return .{ .array = result };
         }
 
@@ -775,7 +804,7 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
                 result_shape.dims[dim] = @intCast(to - from + 1);
             }
             var result: V.Text = .{};
-            var writer = try A.Writer.begin(&result, &result_shape);
+            var writer = try Io.arrayWriter(&result, &result_shape, ctx.session);
             var reader = A.Reader.init(bytes);
             var position: [array.max_dims]i64 = undefined;
             for (0..shape.ndim) |dim| position[dim] = shape.lbounds[dim];
@@ -793,6 +822,7 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
                     position[dim] = shape.lbounds[dim];
                 }
             }
+            try Io.finishArray(&writer, ctx.session);
             return .{ .array = result };
         }
 
@@ -825,7 +855,7 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
         pub const Concat = enum { cat, append, prepend };
 
         /// array_cat / array_append / array_prepend (not strict).
-        pub fn concat(kind: Concat, left: *const V.Cell, right: *const V.Cell, result_ty: types.Type) Error!V.Cell {
+        pub fn concat(kind: Concat, left: *const V.Cell, right: *const V.Cell, result_ty: types.Type, session: *const Io.SessionValues) Error!V.Cell {
             const element = elementData(result_ty);
             switch (kind) {
                 .cat => {
@@ -850,12 +880,13 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
                         for (0..added.ndim) |dim| if (added.dims[dim] != outer.dims[dim + 1] or added.lbounds[dim] != outer.lbounds[dim + 1]) return error.ArraySubscriptError;
                     } else return error.ArraySubscriptError;
                     var result: V.Text = .{};
-                    var writer = try A.Writer.begin(&result, &layout);
+                    var writer = try Io.arrayWriter(&result, &layout, session);
                     for ([_]*const V.Cell{ left, right }) |source| {
                         var reader = A.Reader.init(source.array.slice());
                         var cell: V.Cell = undefined;
                         while (reader.next(&cell)) try writer.append(&cell);
                     }
+                    try Io.finishArray(&writer, session);
                     return .{ .array = result };
                 },
                 .append, .prepend => {
@@ -873,7 +904,7 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
                         }
                     }
                     var result: V.Text = .{};
-                    var writer = try A.Writer.begin(&result, &layout);
+                    var writer = try Io.arrayWriter(&result, &layout, session);
                     if (kind == .prepend) try writer.append(item);
                     if (array_cell.* != .null_value) {
                         var reader = A.Reader.init(array_cell.array.slice());
@@ -881,6 +912,7 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
                         while (reader.next(&cell)) try writer.append(&cell);
                     }
                     if (kind == .append) try writer.append(item);
+                    try Io.finishArray(&writer, session);
                     return .{ .array = result };
                 },
             }
@@ -945,12 +977,13 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
 
             layout.dims[0] = kept;
             var out: V.Text = .{};
-            var writer = try A.Writer.begin(&out, &layout);
+            var writer = try Io.arrayWriter(&out, &layout, ctx.session);
             reader = A.Reader.init(source.array.slice());
             while (reader.next(&cell)) {
                 try ctx.session.checkpoint();
                 if (V.compare(&cell, &needle) != 0) try writer.append(&cell);
             }
+            try Io.finishArray(&writer, ctx.session);
             return .{ .array = out };
         }
 
@@ -962,25 +995,24 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
             const null_id = node(ctx, delimiter_id).next;
             const null_text: V.Cell = if (null_id == none) .null_value else try E.eval(ctx, null_id);
             if (source == .null_value or delimiter == .null_value) return .null_value;
-            var out: V.Text = .{};
-            var first = true;
-            var reader = A.Reader.init(source.array.slice());
-            var cell: V.Cell = undefined;
-            var buffer: [Io.format_bytes]u8 = undefined;
-            while (reader.next(&cell)) {
-                try ctx.session.checkpoint();
-                const text = if (cell == .null_value) (if (null_text == .null_value) continue else null_text.text.slice()) else try Io.format(&cell, false, ctx.session, &buffer);
-                if (!first) try append(&out, delimiter.text.slice());
-                try append(&out, text);
-                first = false;
-            }
-            return .{ .text = out };
+            // A result longer than a cell is out of line (Io.Growing).
+            var result: Io.Growing = undefined;
+            result.init(ctx.session);
+            toStringInto(ctx, &result, source.array.slice(), delimiter.text.slice(), &null_text) catch |err| return result.failure(err);
+            return .{ .text = try result.finish(ctx.session) };
         }
 
-        fn append(out: *V.Text, bytes: []const u8) Error!void {
-            if (bytes.len > config.text_bytes - out.len) return error.TextCapacity;
-            @memcpy(out.bytes[out.len..][0..bytes.len], bytes);
-            out.len += bytes.len;
+        fn toStringInto(ctx: *const E.Context, result: *Io.Growing, bytes: []const u8, delimiter: []const u8, null_text: *const V.Cell) Error!void {
+            var first = true;
+            var reader = A.Reader.init(bytes);
+            var cell: V.Cell = undefined;
+            while (reader.next(&cell)) {
+                try ctx.session.checkpoint();
+                if (cell == .null_value and null_text.* == .null_value) continue;
+                if (!first) try result.out.append(delimiter);
+                if (cell == .null_value) try result.out.append(null_text.text.slice()) else try result.appendCell(&cell, false, ctx.session);
+                first = false;
+            }
         }
 
         /// array_length/array_lower/array_upper (NULL outside the

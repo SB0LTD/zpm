@@ -26,8 +26,11 @@
 //! accessors and ignores structural errors; strict mode raises them
 //! (22039, 2203A, 2203C, 22033). Predicate operands and computed values
 //! use a bounded item stack (Config.jsonpath_items, ProgramLimitExceeded
-//! 54000) and one scratch JSONB buffer (text_bytes, TextCapacity 54000),
-//! both released in stack order. Recursion follows the parsed path and the
+//! 54000) and one scratch JSONB buffer, both released in stack order. The
+//! scratch buffers live at the top of the statement value region while an
+//! evaluation runs (value-heap lane: documents, items and computed values
+//! longer than a cell), else in a cell (TextCapacity 54000 beyond).
+//! Recursion follows the parsed path and the
 //! document's nesting (both bounded) and polls the execution control at
 //! every step.
 const types = @import("types.sig");
@@ -953,8 +956,16 @@ pub fn Path(comptime node_capacity: usize, comptime data_capacity: usize) type {
         pub const Out = struct {
             bytes: []u8,
             len: usize = 0,
+            /// Compares the output with these bytes instead of writing it
+            /// (TextCapacity at the first difference).
+            expect: ?[]const u8 = null,
 
             fn append(self: *Out, value: []const u8) Error!void {
+                if (self.expect) |expected| {
+                    if (value.len > expected.len - self.len or !types.same(expected[self.len..][0..value.len], value)) return error.TextCapacity;
+                    self.len += value.len;
+                    return;
+                }
                 if (value.len > self.bytes.len - self.len) return error.TextCapacity;
                 @memcpy(self.bytes[self.len..][0..value.len], value);
                 self.len += value.len;
@@ -1081,7 +1092,7 @@ pub fn Path(comptime node_capacity: usize, comptime data_capacity: usize) type {
                         const value = try N.parse(self.bytes(v));
                         var buffer: [numeric.format_bytes]u8 = undefined;
                         if (v.next != none) try out.byte('(');
-                        try out.append(N.format(&value, &buffer));
+                        try out.append(try N.format(&value, &buffer));
                         if (v.next != none) try out.byte(')');
                     },
                     .key => {
@@ -1175,7 +1186,11 @@ pub fn Engine(comptime config: types.Config) type {
     const Io = value_module.Io(config);
     const Tag = jsonb.Tag;
     return struct {
-        pub const P = Path(config.jsonpath_nodes, config.text_bytes);
+        /// Decoded literals, keys and names of a parsed path: at most its
+        /// text's length; not tied to the cell size, so a small-cell build
+        /// still takes paths of ordinary length.
+        pub const path_bytes = @max(config.text_bytes, 4096);
+        pub const P = Path(config.jsonpath_nodes, path_bytes);
         pub const Documents = J;
 
         /// One SQL/JSON item: an encoded JSONB value at `at` of `bytes`
@@ -1224,6 +1239,10 @@ pub fn Engine(comptime config: types.Config) type {
             /// The *_tz functions: datetime conversions may use the session
             /// time zone.
             use_tz: bool = false,
+            /// `scratch` and `kept` memory from the top of the statement
+            /// value region (inline cell-sized buffers without one);
+            /// given back by done().
+            claim: Io.TopClaim = .{},
         };
 
         /// Parses and prints `text` (jsonpath_in + jsonpath_out).
@@ -1235,11 +1254,14 @@ pub fn Engine(comptime config: types.Config) type {
             return out[0..printed.len];
         }
 
-        /// A stored jsonpath value is its own canonical text.
+        /// A stored jsonpath value is its own canonical text (compared as
+        /// it prints, so a path of any length is checked).
         pub fn validStored(text: []const u8) bool {
-            var buffer: [config.text_bytes]u8 = undefined;
-            const printed = canonical(text, &buffer, null) catch return false;
-            return types.same(printed, text);
+            var path: P = undefined;
+            path.parse(text, null) catch return false;
+            var printed: P.Out = .{ .bytes = &.{}, .expect = text };
+            path.print(&printed, config.numeric_digits) catch return false;
+            return printed.len == text.len;
         }
 
         /// Starts an evaluation of `path` over `document` (the jsonb
@@ -1257,6 +1279,20 @@ pub fn Engine(comptime config: types.Config) type {
             if (vars) |object| if (object[0] != @intFromEnum(Tag.object)) return error.InvalidParameterValue;
             ctx.* = .{ .path = path, .root = root, .current = root, .vars = vars, .lax = path.lax, .ignore_structural = path.lax, .control = control, .session = session,
                 .base_bytes = root.bytes, .base_at = root.at, .next_object_id = 1 + @as(i64, @intCast(if (vars) |object| jsonb.countAt(object, 0) else 0)) };
+            // Computed values may outgrow a cell (value-heap lane).
+            const memory = ctx.claim.take(session, 4);
+            if (memory.len != 0) {
+                ctx.scratch.wide = memory[0 .. memory.len / 2];
+                ctx.kept.wide = memory[memory.len / 2 ..];
+            }
+        }
+
+        /// Ends an evaluation started by init or initItem: its working
+        /// memory goes back to the statement value region. Evaluations end
+        /// in the reverse order of their starts.
+        pub fn done(ctx: *Context) void {
+            ctx.claim.release();
+            ctx.claim = .{};
         }
 
         /// Runs the whole path; every result item goes to `sink`.
@@ -1297,7 +1333,7 @@ pub fn Engine(comptime config: types.Config) type {
         }
 
         fn scratchItem(ctx: *Context, start: usize) Item {
-            return .{ .bytes = ctx.scratch.bytes[0..], .at = start };
+            return .{ .bytes = ctx.scratch.data(), .at = start };
         }
 
         fn numberItem(ctx: *Context, value: *const numeric.Numeric) Error!Item {
@@ -1593,10 +1629,10 @@ pub fn Engine(comptime config: types.Config) type {
             const collector: *Collector = @ptrCast(@alignCast(raw.?));
             const ctx = collector.ctx;
             var item = emitted;
-            if (item.bytes.ptr == &ctx.scratch.bytes) {
+            if (item.bytes.ptr == ctx.scratch.data().ptr) {
                 const start = ctx.kept.len;
                 try ctx.kept.append(item.bytes[item.at..][0..jsonb.sizeAt(item.bytes, item.at)]);
-                item = .{ .bytes = ctx.kept.bytes[0..], .at = start, .dt = emitted.dt };
+                item = .{ .bytes = ctx.kept.data(), .at = start, .dt = emitted.dt };
             }
             if (collector.unwrap and tagOf(item) == .array) {
                 var members = jsonb.Members.init(item.bytes, item.at);
@@ -1748,7 +1784,7 @@ pub fn Engine(comptime config: types.Config) type {
                     const text = switch (tag) {
                         .number => blk: {
                             const value = numberOf(item);
-                            break :blk N.format(&value, &buffer);
+                            break :blk try N.format(&value, &buffer);
                         },
                         .string => stringOf(item),
                         else => return error.NonNumericSqlJsonItem,
@@ -1799,7 +1835,7 @@ pub fn Engine(comptime config: types.Config) type {
                     const text: []const u8 = switch (tag) {
                         .number => blk: {
                             const value = numberOf(item);
-                            break :blk N.format(&value, &buffer);
+                            break :blk try N.format(&value, &buffer);
                         },
                         .string => stringOf(item),
                         .true_value => "true",
@@ -2077,8 +2113,13 @@ pub fn Engine(comptime config: types.Config) type {
         /// base-10000 digits without leading or trailing zero digits, the
         /// short header when dscale and weight allow it).
         fn numericSize(value: *const numeric.Numeric) usize {
+            if (value.long) {
+                const groups = N.Groups.of(value);
+                const short = value.dscale <= 63 and groups.weight <= 63 and groups.weight >= -64;
+                return (if (short) @as(usize, 6) else 8) + 2 * groups.count();
+            }
             var buffer: [numeric.format_bytes]u8 = undefined;
-            const text = N.format(value, &buffer);
+            const text = N.format(value, &buffer) catch unreachable;
             var start: usize = 0;
             if (start < text.len and text[start] == '-') start += 1;
             var point = start;

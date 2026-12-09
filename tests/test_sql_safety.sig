@@ -528,12 +528,34 @@ fn valueInputs() !void {
     // escapes (PostgreSQL: a doubled backslash prints doubled).
     try rows("SELECT to_char(timestamp '2020-01-02', 'YYYY\\\\MM'), to_char(timestamp '2020-01-02', 'YYYY\\MM')", "2020\\\\01|2020\\01");
     try rows("SELECT to_char(timestamp '2020-01-02', 'YYYY\\\"MM'), to_char(timestamp '2020-01-02', '\"a\\\\b\"YYYY')", "2020\"01|a\\b2020");
-    // numeric_recv: a valid value past numeric_digits is 54000; a bad sign
-    // or digit is 22P03 (not 08P01).
+    // numeric_recv: a value past the inline coefficient is rendered as
+    // its decimal text (numeric input keeps it out of line); digits hidden
+    // by dscale are truncated; a bad sign or digit is 22P03 (not 08P01).
     var out: [256]u8 = undefined;
     var big: [8 + 41 * 2]u8 = @splat(0);
     big[1] = 41;
-    try check(Wire.literal(&big, 1700, 1, &out) == error.NumericCapacity);
+    var big_len = try Wire.literal(&big, 1700, 1, &out);
+    try same(out[0..big_len], "'0'::numeric");
+    // 41 groups 1234, weight 20, negative, dscale 6: 21 integer groups,
+    // then 1234|1234 truncated to 6 digits.
+    for (0..41) |index| {
+        big[8 + index * 2] = 0x04;
+        big[9 + index * 2] = 0xd2;
+    }
+    big[3] = 20;
+    big[4] = 0x40;
+    big[7] = 6;
+    big_len = try Wire.literal(&big, 1700, 1, &out);
+    try same(out[0..big_len], "'-" ++ "1234" ** 21 ++ ".123412'::numeric");
+    const received = try Wire.receiveText(&big, .numeric, &out);
+    try same(received, "-" ++ "1234" ** 21 ++ ".123412");
+    big[8] = 0x27;
+    big[9] = 0x10;
+    try check(Wire.literal(&big, 1700, 1, &out) == error.InvalidBinaryRepresentation);
+    big[8] = 0x04;
+    big[9] = 0xd2;
+    big[6] = 0x40;
+    try check(Wire.literal(&big, 1700, 1, &out) == error.InvalidBinaryRepresentation);
     var sign = [_]u8{ 0, 1, 0, 0, 0x12, 0x34, 0, 0, 0, 1 };
     try check(Wire.literal(&sign, 1700, 1, &out) == error.InvalidBinaryRepresentation);
     var digit = [_]u8{ 0, 1, 0, 0, 0, 0, 0, 0, 0x27, 0x10 };
