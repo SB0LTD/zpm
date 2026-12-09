@@ -537,7 +537,9 @@ fn typedSlots() !void {
     snapshot.collectValues();
     for ([_]*DB{ primary, replica, snapshot }) |store| {
         try execute(store, "SELECT cardinality(tags), length(tags[1]), tags[3], tags[4] IS NULL, length(tags[7]), cardinality(nums), nums[41] FROM arrs WHERE id = 1");
-        const row = result.row(0);
+        // Every query below reads its first row, which starts at cell 0
+        // whatever the statement's width (row(0) would keep this one's 7).
+        const row = result.cells[0..];
         try check(row[0].integer == 7 and row[1].integer == 100 and std.mem.eql(u8, row[2].text.slice(), "short") and row[3].boolean);
         try check(row[4].integer == 100 and row[5].integer == 41 and row[6].integer == 99);
         try execute(store, "SELECT length(tags::text), length(nums::text), tags[1] = repeat('x', 100) FROM arrs WHERE id = 1");
