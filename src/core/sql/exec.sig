@@ -9592,7 +9592,11 @@ pub fn Exec(comptime config: types.Config) type {
                 // table answers for it (proofs stay syntactic).
                 const view_cells=(@sizeOf(S.Table)+@alignOf(S.Table)+@sizeOf(V.Cell)-1)/@sizeOf(V.Cell);
                 const live_cells=if(predicate_count==0) 0 else (table.scan_live.len+@sizeOf(V.Cell)-1)/@sizeOf(V.Cell);
-                if(self.work.cell_high-self.work.cell_low<live_cells+view_cells) return null;
+                // external_schema: the table's column summaries are a slice
+                // of its definition block, so the view takes its own.
+                const summary_cells=if(!S.dynamic_schema or predicate_count==0) 0 else
+                    (table.summary.columns.len*@sizeOf(S.ColumnSummary)+@alignOf(S.ColumnSummary)+@sizeOf(V.Cell)-1)/@sizeOf(V.Cell);
+                if(self.work.cell_high-self.work.cell_low<live_cells+view_cells+summary_cells) return null;
                 const view_address=@import("std").mem.alignForward(usize,@intFromPtr(&self.work.cells[try self.cells(view_cells)]),@alignOf(S.Table));
                 const view:*S.Table=@ptrFromInt(view_address);
                 view.*=table.*;
@@ -9617,7 +9621,11 @@ pub fn Exec(comptime config: types.Config) type {
                     view.summary.rows=@intCast(selected);
                     // Whole-table NULL counts only say whether a column has no
                     // NULLs; -1 marks "some" (neither none nor all selected).
-                    for(&view.summary.columns,table.summary.columns) |*column,full|
+                    if(comptime S.dynamic_schema) {
+                        const own=@import("std").mem.alignForward(usize,@intFromPtr(&self.work.cells[try self.cells(summary_cells)]),@alignOf(S.ColumnSummary));
+                        view.summary.columns=@as([*]S.ColumnSummary,@ptrFromInt(own))[0..table.summary.columns.len];
+                    }
+                    for(view.summary.columns[0..],table.summary.columns[0..]) |*column,full|
                         column.*=.{.nonnull=if(full.nonnull==table.summary.rows) view.summary.rows else if(full.nonnull==0) 0 else -1};
                 }
                 return self.selectedKernels(p,outer,view,at,stats);
