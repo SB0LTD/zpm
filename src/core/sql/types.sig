@@ -222,6 +222,15 @@ pub const Config = struct {
     /// SET items). Each list still holds at most `columns` entries. 0
     /// selects 4 x columns + 64. More raise StatementTooComplex (54001).
     statement_lists: usize = 0,
+    /// Select-list entries and output columns of every query block of one
+    /// statement together: the parsed targets of each block (Ast.Pool
+    /// targets) and each bound plan's output columns (Plans column pool,
+    /// a plan's hidden sort and window inputs taking twice as many). One
+    /// block still holds at most projection_columns of them. Memory
+    /// follows the statement's real width, not projection_columns for
+    /// every block. 0 selects 4 x projection_columns + 16 x subqueries.
+    /// More raise StatementTooComplex (54001).
+    statement_targets: usize = 0,
     /// Common table expressions per statement (StatementTooComplex beyond).
     ctes: usize = 4,
     /// COPY FROM: longest data row (text/CSV line or binary tuple) a codec
@@ -497,6 +506,14 @@ pub fn projectionColumns(comptime config: Config) usize {
 /// Pooled list entries of one statement (Config.statement_lists).
 pub fn statementLists(comptime config: Config) usize {
     return if (config.statement_lists == 0) 4 * config.columns + 64 else config.statement_lists;
+}
+
+/// Select-list entries and plan output columns of one statement
+/// (Config.statement_targets).
+pub fn statementTargets(comptime config: Config) usize {
+    if (config.statement_targets == 0) return 4 * projectionColumns(config) + 16 * config.subqueries;
+    if (config.statement_targets < projectionColumns(config)) @compileError("statement_targets must hold one full select list (projection_columns)");
+    return config.statement_targets;
 }
 
 /// Cells per row that result memory is sized at (Config.result_width).
@@ -2414,6 +2431,9 @@ pub const Limit = enum(u8) {
     /// Config.statement_lists: column-name and SET list entries of one
     /// statement together.
     statement_lists,
+    /// Config.statement_targets: select-list entries and output columns
+    /// of every query block of one statement together.
+    statement_targets,
 };
 
 /// What a stage of the executor was holding when the query workspace

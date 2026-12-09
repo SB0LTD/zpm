@@ -1380,8 +1380,7 @@ pub fn Parser(comptime config: types.Config) type {
             try self.fromItem(&self.pool.queries[block], .first);
             const q = &self.pool.queries[block];
             if (q.items[0].query == none) q.from = .{ .schema = q.items[0].schema, .name = q.items[0].name, .alias = q.items[0].alias };
-            q.targets[0] = .{ .star = true };
-            q.count = 1;
+            try self.pool.pushTarget(q, .{ .star = true });
             out.source = block;
             try self.expectWord("ON");
             out.on = try self.expression();
@@ -4678,8 +4677,7 @@ pub fn Parser(comptime config: types.Config) type {
             }
             out.items[0] = item;
             out.item_count = 1;
-            out.targets[0] = .{ .star = true };
-            out.count = 1;
+            try self.pool.pushTarget(out, .{ .star = true });
             out.from = .{ .schema = item.schema, .name = item.name };
             return index;
         }
@@ -4718,7 +4716,7 @@ pub fn Parser(comptime config: types.Config) type {
             }
             var star = false;
             while (true) {
-                if (out.count == out.targets.len) return self.over(.projection_columns, error.ColumnCapacity);
+                if (out.count == types.projectionColumns(config)) return self.over(.projection_columns, error.ColumnCapacity);
                 if (out.count == config.columns) self.pool.complex = true;
                 var target: Ast.Target = .{};
                 if (try self.takeSymbol(.star)) {
@@ -4747,8 +4745,7 @@ pub fn Parser(comptime config: types.Config) type {
                         target.alias = try self.bareAlias();
                     }
                 }
-                out.targets[out.count] = target;
-                out.count += 1;
+                try self.pool.pushTarget(out, target);
                 if (!try self.takeSymbol(.comma)) break;
             }
             if (try self.takeWord("FROM")) {
@@ -5265,8 +5262,7 @@ pub fn Parser(comptime config: types.Config) type {
         fn fromBlock(self: *Self) Error!u16 {
             const block = try self.pool.newQuery();
             try self.fromList(&self.pool.queries[block]);
-            self.pool.queries[block].targets[0] = .{ .star = true };
-            self.pool.queries[block].count = 1;
+            try self.pool.pushTarget(&self.pool.queries[block], .{ .star = true });
             return block;
         }
 

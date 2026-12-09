@@ -931,13 +931,17 @@ pub fn Ast(comptime config: types.Config) type {
             /// COPY FORCE_QUOTE column names, decoded.
             quote_names: [config.columns]types.Values(config).Name = undefined,
             quote_name_len: usize = 0,
+            /// Select lists of every query block (Config.statement_targets):
+            /// each block's `targets` is a run of this list.
+            targets: [types.statementTargets(config)]Target = undefined,
+            target_len: usize = 0,
 
             /// Where the pooled lists end, for a speculative parse to undo
             /// (restoreLists).
-            pub const ListMark = struct { names: u32 = 0, assignments: u32 = 0, column_defs: u32 = 0, actions: u32 = 0, index_elements: u32 = 0, returning_targets: u32 = 0, node_lists: u32 = 0, quote_names: u32 = 0 };
+            pub const ListMark = struct { names: u32 = 0, assignments: u32 = 0, column_defs: u32 = 0, actions: u32 = 0, index_elements: u32 = 0, returning_targets: u32 = 0, node_lists: u32 = 0, quote_names: u32 = 0, targets: u32 = 0 };
 
             pub fn markLists(self: *const Pool) ListMark {
-                return .{ .names = @intCast(self.name_len), .assignments = @intCast(self.assignment_len), .column_defs = @intCast(self.column_def_len), .actions = @intCast(self.action_len), .index_elements = @intCast(self.index_element_len), .returning_targets = @intCast(self.returning_target_len), .node_lists = @intCast(self.node_list_len), .quote_names = @intCast(self.quote_name_len) };
+                return .{ .names = @intCast(self.name_len), .assignments = @intCast(self.assignment_len), .column_defs = @intCast(self.column_def_len), .actions = @intCast(self.action_len), .index_elements = @intCast(self.index_element_len), .returning_targets = @intCast(self.returning_target_len), .node_lists = @intCast(self.node_list_len), .quote_names = @intCast(self.quote_name_len), .targets = @intCast(self.target_len) };
             }
 
             pub fn restoreLists(self: *Pool, mark: ListMark) void {
@@ -949,6 +953,7 @@ pub fn Ast(comptime config: types.Config) type {
                 self.returning_target_len = mark.returning_targets;
                 self.node_list_len = mark.node_lists;
                 self.quote_name_len = mark.quote_names;
+                self.target_len = mark.targets;
             }
 
             /// Appends `item` to `run` in `items[0..used.*]`. A run that is
@@ -1045,6 +1050,32 @@ pub fn Ast(comptime config: types.Config) type {
             pub fn pushQuoteName(self: *Pool, run: *Run) Error!*types.Values(config).Name {
                 if (!pushRun(types.Values(config).Name, &self.quote_names, &self.quote_name_len, run, .{})) return self.over(.columns);
                 return &self.quote_names[run.start + run.len - 1];
+            }
+
+            /// Appends `item` to block `q`'s select list (a run of
+            /// `targets`; 54001 past statement_targets, ColumnCapacity past
+            /// projection_columns in one block).
+            pub fn pushTarget(self: *Pool, q: *Select, item: Target) Error!void {
+                if (q.targets.len == types.projectionColumns(config)) {
+                    self.limit = .projection_columns;
+                    self.limit_error = error.ColumnCapacity;
+                    return error.ColumnCapacity;
+                }
+                var run: Run = .{ .start = if (q.targets.len == 0) 0 else self.targetStart(q.targets), .len = @intCast(q.targets.len) };
+                if (!pushRun(Target, &self.targets, &self.target_len, &run, item)) return self.over(.statement_targets);
+                q.targets = self.targets[run.start..][0..run.len];
+                q.count = run.len;
+            }
+            /// Gives block `q` (a copy of another block) a select list of
+            /// its own, equal to the one it shares.
+            pub fn ownTargets(self: *Pool, q: *Select) Error!void {
+                const shared = q.targets;
+                q.targets = &.{};
+                q.count = 0;
+                for (shared) |item| try self.pushTarget(q, item);
+            }
+            fn targetStart(self: *const Pool, list: []const Target) u32 {
+                return @intCast((@intFromPtr(list.ptr) - @intFromPtr(&self.targets)) / @sizeOf(Target));
             }
 
             pub fn nodeListOf(self: *const Pool, run: Run) []const u16 {
@@ -1641,7 +1672,12 @@ pub fn Ast(comptime config: types.Config) type {
         /// blocks `left` and `right` (set_op != none). ORDER BY, LIMIT and
         /// OFFSET apply to the block's result.
         pub const Select = struct {
-            targets: [types.projectionColumns(config)]Target = undefined,
+            /// The select list: a run of the statement's list
+            /// (Pool.targets, Pool.pushTarget), up to projection_columns
+            /// entries. A block held [projection_columns] of them inline,
+            /// in every block of the pool. A VALUES block has none (its
+            /// `count` is its width).
+            targets: []Target = &.{},
             count: usize = 0,
             /// The single FROM table of a simple statement.
             from: ?TableRef = null,

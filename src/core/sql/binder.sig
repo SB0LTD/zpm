@@ -14602,6 +14602,7 @@ pub fn Binder(comptime config: types.Config) type {
                 var lifted = q.*;
                 lifted.items[0] = .{ .function = function, .name = call.name, .schema = functionSchema(call) };
                 lifted.item_count = 1;
+                try context.pool.ownTargets(&lifted);
                 const column = try context.pool.add(.{ .kind = .column, .name = call.name, .reg = .regclass });
                 lifted.targets[0].expr = try replacePartitionAncestorTarget(context, q.targets[0].expr, function, column);
                 return bindCore(context, &lifted, parent, env, branch, .none);

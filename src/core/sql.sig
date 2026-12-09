@@ -31132,6 +31132,7 @@ pub fn Database(comptime config: Config) type {
                 .list_keys => report.message("a query block has more than {d} GROUP BY, ORDER BY or DISTINCT ON keys in one list (the list_keys limit, a build option)", .{config.list_keys}),
                 .aggregates => report.message("a query block has more than {d} different aggregate calls (the block_aggregates limit, a build option)", .{config.block_aggregates}),
                 .statement_lists => report.message("the statement's column-name and SET lists have more than {d} entries together (the statement_lists limit, a build option)", .{types.statementLists(config)}),
+                .statement_targets => report.message("the statement's select lists and output columns have more than {d} entries together (the statement_targets limit, a build option): every query block's select list and output columns count, hidden ORDER BY and window inputs twice", .{types.statementTargets(config)}),
                 .projection_columns => report.message("a query block needs more than {d} output columns (the projection_columns limit, a build option): its select list and set-returning calls, and up to as many hidden columns for ORDER BY and GROUP BY", .{types.projectionColumns(config)}),
                 .tables => report.message("the statement names more than {d} tables (the tables limit, a build option)", .{config.tables}),
                 .table_constraints => report.message("a table has more than {d} constraints (the table_constraints limit, a build option)", .{config.table_constraints}),
