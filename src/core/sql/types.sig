@@ -52,6 +52,19 @@ pub const Config = struct {
     /// every CREATE is CatalogCapacity. `tables` and `columns` stay the
     /// compiled maximums. Off: static arrays sized by tables x columns.
     external_schema: bool = false,
+    /// Table storage follows the tables actually created (requires
+    /// external_storage): no slot is bound at startup. Database.bindBankMemory
+    /// binds one region (query references, then a word arena) and a
+    /// BankPolicy; CREATE TABLE, the ALTER copy (CREATE INDEX included),
+    /// replay and copies take a table's row slots, versions, row and key
+    /// indexes and one index run per index from it, and DROP / an aborted
+    /// CREATE or ALTER / replay drop return them. A table that fills its
+    /// storage moves to a larger block. When the arena cannot supply one
+    /// the statement fails with VersionCapacity (53200), past
+    /// BankPolicy.max_rows with RowCapacity (54000); either changes
+    /// nothing. `tables` then only
+    /// bounds the slot count (about 1 KB of inline state each).
+    external_banks: bool = false,
     /// Fact-summary storage is caller-owned: `fact_summaries` is the most
     /// dictionary/summary pairs, and Database.bindFactSummaryMemory binds the
     /// runtime region (factSummaryBytes) that holds them. Off: static arrays.
