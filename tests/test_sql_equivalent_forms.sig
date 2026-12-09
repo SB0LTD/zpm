@@ -138,9 +138,9 @@ fn execute(source: []const u8) !void {
 fn sequenceOf(first: usize, count: usize) !u64 {
     var sequence: u64 = 0xcbf29ce484222325;
     var buffer: [DB.Io.format_bytes]u8 = undefined;
-    for (r.rows[first..][0..count]) |*row| {
+    for (first..first + count) |row_index| {
         var one: u64 = 0xcbf29ce484222325;
-        for (row.cells[0..r.column_count]) |*cell| {
+        for (r.row(row_index)[0..r.column_count]) |*cell| {
             const text = if (cell.* == .null_value) "\x00N" else try DB.Io.format(cell, false, &active.session, &buffer);
             for (text) |byte| one = (one ^ byte) *% 0x100000001b3;
             one = (one ^ 0x1f) *% 0x100000001b3;
@@ -162,9 +162,9 @@ fn run(source: []const u8) !Run {
     var sequence: u64 = 0xcbf29ce484222325;
     var bag: u64 = 0;
     var buffer: [DB.Io.format_bytes]u8 = undefined;
-    for (r.rows[0..r.row_count]) |*row| {
+    for (0..r.row_count) |row_index| {
         var one: u64 = 0xcbf29ce484222325;
-        for (row.cells[0..r.column_count]) |*cell| {
+        for (r.row(row_index)[0..r.column_count]) |*cell| {
             const text = if (cell.* == .null_value) "\x00N" else try DB.Io.format(cell, false, &active.session, &buffer);
             for (text) |byte| one = (one ^ byte) *% 0x100000001b3;
             one = (one ^ 0x1f) *% 0x100000001b3;
@@ -486,8 +486,8 @@ pub fn main(init: std.process.Init) !void {
         phase = constant.name;
         for ([_]usize{ 1, 4 }) |scale| {
             const alone = try run(sized(&first, constant.alone, scale));
-            try check(r.row_count == 1 and r.rows[0].cells[0] == .integer);
-            const value = r.rows[0].cells[0].integer;
+            try check(r.row_count == 1 and r.row(0)[0] == .integer);
+            const value = r.row(0)[0].integer;
             const written = try std.fmt.bufPrint(&second, "{s}{d}", .{ sized(&first, constant.literal, scale), value });
             const literal = try run(written);
             const with = try run(sized(&first, constant.with, scale));
@@ -507,9 +507,9 @@ pub fn main(init: std.process.Init) !void {
     phase = "repeated subquery";
     for ([_]usize{ 1, 4 }) |scale| {
         const once = try run(sized(&first, "SELECT (SELECT count(*) FROM {f} WHERE grp = 3 AND val > 900000)", scale));
-        const count = r.rows[0].cells[0].integer;
+        const count = r.row(0)[0].integer;
         const four = try run(sized(&second, "SELECT (SELECT count(*) FROM {f} WHERE grp = 3 AND val > 900000), (SELECT count(*) FROM {f} WHERE grp = 3 AND val > 900000) + 0, EXISTS (SELECT count(*) FROM {f} WHERE grp = 3 AND val > 900000), (SELECT count(*) FROM {f} WHERE grp = 3 AND val > 900000) * 2", scale));
-        try check(four.rows == 1 and r.rows[0].cells[0].integer == count and r.rows[0].cells[1].integer == count and r.rows[0].cells[3].integer == count * 2);
+        try check(four.rows == 1 and r.row(0)[0].integer == count and r.row(0)[1].integer == count and r.row(0)[3].integer == count * 2);
         if (!within(four.work, once.work, 110)) std.debug.print("repeated subquery (x{d}): work {d} once, {d} four times\n", .{ scale, once.work, four.work });
         try check(within(four.work, once.work, 110));
     }
@@ -534,9 +534,9 @@ pub fn main(init: std.process.Init) !void {
             len += piece.len;
         }
         const once = try run("SELECT (SELECT count(*) FROM f1 WHERE grp = 3 AND val > 900000)");
-        const count = r.rows[0].cells[0].integer;
+        const count = r.row(0)[0].integer;
         const copies = try run(wide[0..len]);
-        try check(copies.rows == 1 and r.rows[0].cells[0].integer == count * 31);
+        try check(copies.rows == 1 and r.row(0)[0].integer == count * 31);
         // One run of the block, and 31 bindings of its text.
         try check(copies.work <= once.work + 31 * 64);
         quiet = true;
@@ -562,7 +562,7 @@ pub fn main(init: std.process.Init) !void {
         // inside another's body, and one in a subquery beside it.
         quiet = false;
         _ = try run("WITH a AS (WITH b AS (SELECT 2 AS v) SELECT b.v + 3 AS v FROM b), d AS (SELECT 7 AS v) SELECT a.v, d.v, (WITH e AS (SELECT 11 AS v) SELECT e.v FROM e) FROM a, d");
-        try check(r.row_count == 1 and r.rows[0].cells[0].integer == 5 and r.rows[0].cells[1].integer == 7 and r.rows[0].cells[2].integer == 11);
+        try check(r.row_count == 1 and r.row(0)[0].integer == 5 and r.row(0)[1].integer == 7 and r.row(0)[2].integer == 11);
     }
     // OFFSET n LIMIT k returns rows n .. n + k of the same order for the
     // work of LIMIT n + k: the scan keeps n + k rows, not its input.

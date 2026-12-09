@@ -113,7 +113,7 @@ fn reject(session: *Store.Connection, source: []const u8, expected: anyerror) !v
 fn amounts(session: *Store.Connection, expected: []const i64) !void {
     try sqlCommand(session, "SELECT amount FROM ledger ORDER BY id");
     try check(result.row_count == expected.len);
-    for (result.rows[0..result.row_count], expected) |row, value| try check(row.cells[0].integer == value);
+    for (0..result.row_count, expected) |row_index, value| try check(result.row(row_index)[0].integer == value);
 }
 
 pub fn main() !void {

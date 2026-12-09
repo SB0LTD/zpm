@@ -57,7 +57,7 @@ fn render(out: []u8) ![]const u8 {
                 out[at] = '|';
                 at += 1;
             }
-            const cell = &result.rows[row].cells[column];
+            const cell = &result.row(row)[column];
             const piece = if (cell.* == .null_value) "NULL" else try Db.Io.format(cell, false, Db.Result.default_session, &cell_buffer);
             @memcpy(out[at..][0..piece.len], piece);
             at += piece.len;
@@ -96,7 +96,7 @@ fn columnOf(column: usize, out: []u8) ![]const u8 {
             out[at] = ';';
             at += 1;
         }
-        const cell = &result.rows[row].cells[column];
+        const cell = &result.row(row)[column];
         const piece = if (cell.* == .null_value) "NULL" else try Db.Io.format(cell, false, Db.Result.default_session, &cell_buffer);
         @memcpy(out[at..][0..piece.len], piece);
         at += piece.len;
@@ -251,15 +251,15 @@ pub fn main() !void {
         _ = try wideAgainstNarrow("", &twenty, "FROM t");
         try run("SELECT " ++ comptime join(&twenty) ++ " FROM t");
         try check(result.row_count == 1 and result.column_count == 20);
-        try check(result.rows[0].cells[0].integer == total.sum_v);
-        try check(result.rows[0].cells[1].integer == total.count);
-        try check(result.rows[0].cells[2].integer == total.count_w);
-        try check(result.rows[0].cells[3].integer == total.min_v);
-        try check(result.rows[0].cells[4].integer == total.max_v);
-        try check(result.rows[0].cells[5].integer == total.sum_w);
-        try check(result.rows[0].cells[6].integer == total.max_w);
-        try check(result.rows[0].cells[10].integer == 5);
-        try check(result.rows[0].cells[11].integer == 7);
+        try check(result.row(0)[0].integer == total.sum_v);
+        try check(result.row(0)[1].integer == total.count);
+        try check(result.row(0)[2].integer == total.count_w);
+        try check(result.row(0)[3].integer == total.min_v);
+        try check(result.row(0)[4].integer == total.max_v);
+        try check(result.row(0)[5].integer == total.sum_w);
+        try check(result.row(0)[6].integer == total.max_w);
+        try check(result.row(0)[10].integer == 5);
+        try check(result.row(0)[11].integer == 7);
         _ = try wideAgainstNarrow("", &twenty_plain, "FROM t");
         _ = try wideAgainstNarrow("", &twenty_plain, "FROM t WHERE v > 10");
         _ = try wideAgainstNarrow("", &twenty, "FROM t WHERE k <> 3");
@@ -272,10 +272,10 @@ pub fn main() !void {
         try run("SELECT k, " ++ comptime join(&twenty) ++ " FROM t GROUP BY k ORDER BY k");
         for (0..5) |k| {
             const m = model(@as(i64, @intCast(k)));
-            const row = &result.rows[k];
-            try check(row.cells[0].integer == @as(i64, @intCast(k)));
-            try check(row.cells[1].integer == m.sum_v and row.cells[2].integer == m.count and row.cells[3].integer == m.count_w);
-            try check(row.cells[4].integer == m.min_v and row.cells[5].integer == m.max_v and row.cells[6].integer == m.sum_w);
+            const row = result.row(k);
+            try check(row[0].integer == @as(i64, @intCast(k)));
+            try check(row[1].integer == m.sum_v and row[2].integer == m.count and row[3].integer == m.count_w);
+            try check(row[4].integer == m.min_v and row[5].integer == m.max_v and row[6].integer == m.sum_w);
         }
         _ = try wideAgainstNarrow("k", &twenty_plain, "FROM t GROUP BY k ORDER BY k");
         _ = try wideAgainstNarrow("w", &twenty_plain, "FROM t GROUP BY w ORDER BY w");
@@ -306,8 +306,8 @@ pub fn main() !void {
         try check(result.row_count == 5 and result.column_count == 32);
         for (0..5) |k| {
             const m = model(@as(i64, @intCast(k)));
-            for (0..12) |key| try check(result.rows[k].cells[key].integer == @as(i64, @intCast(k + key)));
-            try check(result.rows[k].cells[12].integer == m.sum_v and result.rows[k].cells[13].integer == m.count);
+            for (0..12) |key| try check(result.row(k)[key].integer == @as(i64, @intCast(k + key)));
+            try check(result.row(k)[12].integer == m.sum_v and result.row(k)[13].integer == m.count);
         }
         // Twenty-four keys exactly; one more is refused.
         var most: Text = .{};
@@ -369,17 +369,17 @@ pub fn main() !void {
                 return a < b;
             }
         }.less);
-        for (expected_ids, 0..) |id, index| try check(result.rows[index].cells[0].integer == id);
+        for (expected_ids, 0..) |id, index| try check(result.row(index)[0].integer == id);
         // Top rows of the same order (a bounded sort).
         try run("SELECT id, k, v, w FROM t" ++ order ++ " LIMIT 7");
         try check(result.row_count == 7);
-        for (expected_ids[0..7], 0..) |id, index| try check(result.rows[index].cells[0].integer == id);
+        for (expected_ids[0..7], 0..) |id, index| try check(result.row(index)[0].integer == id);
         // Plain integer columns repeated past the table's width (the
         // single-table path and its integer top-k).
         try expect("SELECT id FROM t ORDER BY k, v, k, v, k, v, w, id, k, v, w, id LIMIT 4", "5;10;15;20");
         try expect("SELECT id FROM t WHERE v < 12 ORDER BY w DESC, k, v, w, k, v, w, k, v, w, k, v", "11;6;5;4;10;3;2;9;1;8;7");
         try run("SELECT id FROM t ORDER BY k DESC, v DESC, k, v, k, v, k, v, k, v, k, v");
-        try check(result.row_count == rows_n and result.rows[0].cells[0].integer == 59 and result.rows[59].cells[0].integer == 5);
+        try check(result.row_count == rows_n and result.row(0)[0].integer == 59 and result.row(59)[0].integer == 5);
         // ORDER BY over a set operation and over VALUES.
         try expect("SELECT k, v FROM t WHERE v < 4 UNION ALL SELECT k, v FROM t WHERE v > 57 ORDER BY 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2", "0|60;1|1;2|2;3|3;3|58;4|59");
         try expect("VALUES (3, 1), (1, 2), (2, 3), (1, 1) ORDER BY 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2", "1|1;1|2;2|3;3|1");
@@ -403,7 +403,7 @@ pub fn main() !void {
         try run(q.slice());
         // Every row of k = 0 ties with the first three.
         try check(result.row_count == 12);
-        for (0..result.row_count) |row| try check(kOf(result.rows[row].cells[0].integer) == 0);
+        for (0..result.row_count) |row| try check(kOf(result.row(row)[0].integer) == 0);
         try run("SELECT k, count(*) FROM t GROUP BY k ORDER BY count(*), k - k, k * 0, count(*) + 1, count(*) * 2, 1 - count(*) DESC, k * 0 + 1, count(*) - 1, count(*) + 2, count(*) + 3, count(*) + 4, count(*) + 5 FETCH FIRST 1 ROW WITH TIES");
         try check(result.row_count == 5);
     }
@@ -486,7 +486,7 @@ pub fn main() !void {
         try run(most.slice());
         try check(result.row_count == 1 and result.column_count == aggregates_limit);
         const sum_v = model(null).sum_v;
-        for (0..aggregates_limit) |index| try check(result.rows[0].cells[index].integer == sum_v + rows_n * @as(i64, @intCast(index)));
+        for (0..aggregates_limit) |index| try check(result.row(0)[index].integer == sum_v + rows_n * @as(i64, @intCast(index)));
         // Equal calls count once.
         var repeated: Text = .{};
         repeated.add("SELECT ");
@@ -496,7 +496,7 @@ pub fn main() !void {
         }
         repeated.add(" FROM t");
         try run(repeated.slice());
-        try check(result.column_count == aggregates_limit + 6 and result.rows[0].cells[aggregates_limit + 5].integer == sum_v + rows_n);
+        try check(result.column_count == aggregates_limit + 6 and result.row(0)[aggregates_limit + 5].integer == sum_v + rows_n);
         var over: Text = .{};
         over.add("SELECT ");
         for (0..aggregates_limit + 1) |index| {
@@ -586,7 +586,7 @@ fn renderOf(comptime D: type, target: *const D.Result, out: []u8) ![]const u8 {
                 out[at] = '|';
                 at += 1;
             }
-            const cell = &target.rows[row].cells[column];
+            const cell = &target.row(row)[column];
             const piece = if (cell.* == .null_value) "NULL" else try D.Io.format(cell, false, D.Result.default_session, &cell_buffer);
             @memcpy(out[at..][0..piece.len], piece);
             at += piece.len;

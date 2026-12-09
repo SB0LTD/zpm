@@ -48,20 +48,20 @@ fn durable(source: []const u8) !void {
 
 fn catalog(db: *DB) ![4]i64 {
     try db.execute("SELECT oid,typarray,typowner,typnamespace,typlen,typcategory FROM pg_type WHERE typname='Mood' AND typtype='e'", &result);
-    try check(result.row_count == 1 and result.rows[0].cells[4].integer == 4 and result.rows[0].cells[5].pg_internal_char == 'E');
-    const fields = &result.rows[0].cells;
+    try check(result.row_count == 1 and result.row(0)[4].integer == 4 and result.row(0)[5].pg_internal_char == 'E');
+    const fields = result.row(0);
     const identity = [4]i64{ fields[0].integer, fields[1].integer, fields[2].integer, fields[3].integer };
     try check(identity[0] >= sql.change_records.first_oid and identity[1] > identity[0] and identity[2] != 10 and identity[3] != 2200);
     const labels = [_][]const u8{ "z", " A ", "a", "A", "", "a'b", "\t" };
     try db.execute("SELECT oid,enumtypid,enumsortorder,enumlabel FROM pg_catalog.pg_enum ORDER BY enumsortorder", &result);
     try check(result.row_count == labels.len and result.column_types[2] == .real and result.column_types[3] == .name);
-    for (labels, result.rows[0..labels.len], 1..) |label, *row, rank| {
-        try check(row.cells[0].integer == identity[1] + @as(i64, @intCast(rank)));
-        try check(row.cells[1].integer == identity[0] and row.cells[2].float4 == @as(f32, @floatFromInt(rank)));
-        try check(equal(row.cells[3].text.slice(), label));
+    for (labels, 0..labels.len, 1..) |label, row_index, rank| {
+        try check(result.row(row_index)[0].integer == identity[1] + @as(i64, @intCast(rank)));
+        try check(result.row(row_index)[1].integer == identity[0] and result.row(row_index)[2].float4 == @as(f32, @floatFromInt(rank)));
+        try check(equal(result.row(row_index)[3].text.slice(), label));
     }
     try db.execute("SELECT oid,typelem FROM pg_type WHERE typname='_Mood' AND typcategory='A'", &result);
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == identity[1] and result.rows[0].cells[1].integer == identity[0]);
+    try check(result.row_count == 1 and result.row(0)[0].integer == identity[1] and result.row(0)[1].integer == identity[0]);
     return identity;
 }
 
@@ -102,9 +102,9 @@ fn casts(oid: u32, db: *DB) !void {
     try db.execute(query, &result);
     try check(result.row_count == 1 and result.column_count == 4 and equal(result.column_names[0].slice(), "Mood"));
     try check(result.nominalColumnType(0).?.oid == oid and result.nominalColumnType(0).?.len == 4);
-    try check(result.nominalColumnType(1).?.oid == oid and result.rows[0].cells[1] == .null_value);
+    try check(result.nominalColumnType(1).?.oid == oid and result.row(0)[1] == .null_value);
     try check(result.nominalColumnType(2) == null and result.column_types[2] == .text);
-    try check(result.nominalColumnType(3).?.oid == oid and equal(result.rows[0].cells[3].text.slice(), "\t"));
+    try check(result.nominalColumnType(3).?.oid == oid and equal(result.row(0)[3].text.slice(), "\t"));
     copied.copyFrom(&result);
     try check(copied.nominalColumnType(0).?.oid == oid and copied.nominalColumnType(2) == null);
     try db.execute("SELECT 123", &result);
@@ -117,10 +117,10 @@ fn casts(oid: u32, db: *DB) !void {
     try reader.describeResult(&result);
     try check(result.row_count == 0 and result.nominalColumnType(1).?.oid == oid);
     try reader.execute(db, query, .{ .csn = db.csn }, &result);
-    try check(result.row_count == 1 and result.nominalColumnType(0).?.oid == oid and result.rows[0].cells[1] == .null_value);
+    try check(result.row_count == 1 and result.nominalColumnType(0).?.oid == oid and result.row(0)[1] == .null_value);
     try db.execute("DECLARE typed_value CURSOR WITH HOLD FOR SELECT 'z'::enums.\"Mood\"", &result);
     try db.execute("FETCH NEXT FROM typed_value", &result);
-    try check(result.row_count == 1 and result.nominalColumnType(0).?.oid == oid and equal(result.rows[0].cells[0].text.slice(), "z"));
+    try check(result.row_count == 1 and result.nominalColumnType(0).?.oid == oid and equal(result.row(0)[0].text.slice(), "z"));
     try db.execute("CLOSE typed_value", &result);
 }
 
@@ -159,7 +159,7 @@ fn sqlContracts() !void {
     try rejects(&primary, "DROP ROLE enumowner", error.DependentObjects);
     try rejects(&primary, "DROP SCHEMA enums RESTRICT", error.DependentObjects);
     try restored.execute("SELECT 2::old_domain", &result);
-    try check(result.rows[0].cells[0].integer == 2);
+    try check(result.row(0)[0].integer == 2);
 
     const slot = try primary.begin();
     try primary.statement(slot, "CREATE TYPE transient AS ENUM ('only self')", &result, .{});

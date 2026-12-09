@@ -272,7 +272,7 @@ fn render(result: *const Wide.Result) ![]const u8 {
                 render_text[at] = '|';
                 at += 1;
             }
-            const cell = &result.rows[index].cells[column];
+            const cell = &result.row(index)[column];
             const text = if (cell.* == .null_value) "NULL" else try Wide.Io.format(cell, false, Wide.Result.default_session, &cell_buffer);
             if (text.len > render_text.len - at) return error.RenderCapacity;
             @memcpy(render_text[at..][0..text.len], text);

@@ -10,7 +10,7 @@ fn run(source:[]const u8) !void {execute(source) catch |err| {std.debug.print("{
 fn rejects(source:[]const u8,wanted:anyerror) !void {
  if(execute(source)) |_| return error.InvalidDdlAccepted else |err| {if(err!=wanted)std.debug.print("{s}: got {s}, want {s}\n",.{source,@errorName(err),@errorName(wanted)});try check(err==wanted);}
 }
-fn integer(source:[]const u8,wanted:i64) !void {try run(source);try check(result.row_count==1 and result.rows[0].cells[0].integer==wanted);}
+fn integer(source:[]const u8,wanted:i64) !void {try run(source);try check(result.row_count==1 and result.row(0)[0].integer==wanted);}
 pub fn main() !void {
  try run("CREATE TABLE IF NOT EXISTS a(id INTEGER PRIMARY KEY,v INTEGER DEFAULT 7)");
  try run("INSERT INTO a VALUES(1,10)");
@@ -68,9 +68,9 @@ fn concurrentDdl() !void {
   fixture_db.publishCommit(b);
   if(kind==0) {
    try fixture_db.execute("INSERT INTO race DEFAULT VALUES",&fixture_result);try fixture_db.execute("SELECT id FROM race",&fixture_result);
-   try check(fixture_result.rows[0].cells[0].integer==if(publishes==1) @as(i64,7) else 9);
+   try check(fixture_result.row(0)[0].integer==if(publishes==1) @as(i64,7) else 9);
   } else {
-   try fixture_db.execute("SELECT nextval('race')",&fixture_result);try check(fixture_result.rows[0].cells[0].integer==if(publishes==1) @as(i64,19) else 29);
+   try fixture_db.execute("SELECT nextval('race')",&fixture_result);try check(fixture_result.row(0)[0].integer==if(publishes==1) @as(i64,19) else 29);
   }
   // A competing DROP must become a no-op after committed deletion, and
   // perform the deletion after rollback of its predecessor.
@@ -106,7 +106,7 @@ fn carriedSequence() !void {
  used=0;try fixture_db.executeChanges("DROP TABLE IF EXISTS missing",&fixture_result,&buffer,&used,null,null);
  try check(used>sql.change_records.header_size);
  try restored.applyChangeRecord(buffer[0..used],&replay_scratch);
- try restored.execute("SELECT nextval('s')",&fixture_result);try check(fixture_result.rows[0].cells[0].integer==34);
+ try restored.execute("SELECT nextval('s')",&fixture_result);try check(fixture_result.row(0)[0].integer==34);
 }
 fn cancel(_: ?*anyopaque) sql.Error!void {return error.QueryCanceled;}
 fn quotedReplay() !void {
@@ -125,7 +125,7 @@ fn quotedReplay() !void {
   try fixture_db.executeChanges(insert,&fixture_result,&buffer,&used,null,null);
   try restored.applyChangeRecord(buffer[0..used],&replay_scratch);
   const select=try std.fmt.bufPrint(&source,"SELECT {s} FROM {s}",.{names[1],names[0]});
-  try restored.execute(select,&fixture_result);try check(fixture_result.rows[0].cells[0].integer==17);
+  try restored.execute(select,&fixture_result);try check(fixture_result.row(0)[0].integer==17);
  }
  // A valid quoted sequence name is also part of the typed schema journal.
  fixture_db=.{};restored=.{};var used:usize=0;
@@ -188,7 +188,7 @@ fn fixture(setup:[]const []const u8,source:[]const u8,probe:[]const u8,wanted:?a
  for(expected,0..) |row,i| {
   try check(fixture_result.column_count==row.len);
   for(row,0..) |wanted_cell,j| {
-   const cell=&fixture_result.rows[i].cells[j];
+   const cell=&fixture_result.row(i)[j];
    if(wanted_cell) |text| {var buffer:[DB.Io.format_bytes]u8=undefined;try check(std.mem.eql(u8,text,try DB.Io.format(cell,false,&fixture_db.session,&buffer)));}
    else try check(cell.*==.null_value);
   }

@@ -59,7 +59,7 @@ fn render(target: *DB, result: *const DB.Result) ![]const u8 {
                 text_buffer[at] = '|';
                 at += 1;
             }
-            const cell = &result.rows[row].cells[column];
+            const cell = &result.row(row)[column];
             const text = if (cell.* == .null_value) "NULL" else if (try result.formatNominalTextIn(column, cell, &target.session, &cell_buffer)) |len| cell_buffer[0..len] else try DB.Io.format(cell, false, DB.Result.default_session, &cell_buffer);
             @memcpy(text_buffer[at..][0..text.len], text);
             at += text.len;
@@ -321,7 +321,7 @@ fn singleEvaluation() !void {
     try rejects("SELECT a, 1 / (a - 2) FROM two", "DivisionByZero");
     try expect("SELECT 4242", "4242");
     if (db.execute("SELECT a, 1 / (a - 2) FROM two", &result_storage)) |_| try check(false) else |err| try check(err == error.DivisionByZero);
-    try check(result_storage.row_count == 1 and result_storage.column_count == 1 and result_storage.rows[0].cells[0].integer == 4242);
+    try check(result_storage.row_count == 1 and result_storage.column_count == 1 and result_storage.row(0)[0].integer == 4242);
 }
 
 // ---- RB-04: sequence CACHE ---------------------------------------------------

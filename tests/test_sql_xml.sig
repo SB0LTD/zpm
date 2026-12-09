@@ -62,7 +62,7 @@ fn render(target: *const DB.Result) ![]const u8 {
                 shown_buffer[at] = '|';
                 at += 1;
             }
-            const cell = &target.rows[index].cells[column];
+            const cell = &target.row(index)[column];
             var buffer: [Io.format_bytes]u8 = undefined;
             const text = if (cell.* == .null_value) "NULL" else try Io.format(cell, false, &db.session, &buffer);
             @memcpy(shown_buffer[at..][0..text.len], text);
@@ -233,8 +233,8 @@ fn sameResult(a: *const DB.Result, b: *const DB.Result, a_db: *DB, b_db: *DB) !b
             !std.mem.eql(u8, a.column_names[column].slice(), b.column_names[column].slice())) return false;
     }
     for (0..a.row_count) |index| for (0..a.column_count) |column| {
-        const x = &a.rows[index].cells[column];
-        const y = &b.rows[index].cells[column];
+        const x = &a.row(index)[column];
+        const y = &b.row(index)[column];
         if (std.meta.activeTag(x.*) != std.meta.activeTag(y.*) or DB.compareCells(x, y) != 0) return false;
         if (x.* == .null_value) continue;
         var p: [Io.format_bytes]u8 = undefined;
@@ -900,8 +900,8 @@ fn capacities() !void {
     // Unchanged and usable afterwards.
     try smallAccepts("SELECT count(*), xpath('count(/a/b)', '<a><b/><b/></a>') FROM t");
     var buffer: [Small.Io.format_bytes]u8 = undefined;
-    try check(std.mem.eql(u8, try Small.Io.format(&small_result.rows[0].cells[0], false, &small.session, &buffer), "30"));
-    try check(std.mem.eql(u8, try Small.Io.format(&small_result.rows[0].cells[1], false, &small.session, &buffer), "{2}"));
+    try check(std.mem.eql(u8, try Small.Io.format(&small_result.row(0)[0], false, &small.session, &buffer), "30"));
+    try check(std.mem.eql(u8, try Small.Io.format(&small_result.row(0)[1], false, &small.session, &buffer), "{2}"));
     try sqlstate(error.ProgramLimitExceeded, "54000");
 }
 

@@ -13,8 +13,8 @@ var assertions:usize=0;const n=513;
 fn check(ok:bool) !void {assertions+=1;if(!ok){std.debug.print("dimension DISTINCT assertion {d}\n",.{assertions});return error.DimensionDistinctContract;}}
 fn same() !void {
     try check(fr.row_count==sr.row_count and fr.column_count==sr.column_count);
-    for(fr.rows[0..fr.row_count],sr.rows[0..sr.row_count]) |a,b| for(0..fr.column_count) |i| {
-        const x=a.cells[i];const y=b.cells[i];try check(std.meta.activeTag(x)==std.meta.activeTag(y));
+    for (0..fr.row_count,0..sr.row_count) |a_index, b_index| for(0..fr.column_count) |i| {
+        const x=fr.row(a_index)[i];const y=sr.row(b_index)[i];try check(std.meta.activeTag(x)==std.meta.activeTag(y));
         switch(x){.null_value=>{},.integer=>|v|try check(v==y.integer),.text=>|v|try check(std.mem.eql(u8,v.slice(),y.text.slice())),
             .numeric=>|v|try check(v.coef()==y.numeric.coef() and v.dscale==y.numeric.dscale and v.negative==y.numeric.negative and v.special==y.numeric.special),else=>return error.UnexpectedCell}
     };
@@ -27,7 +27,7 @@ fn reject(source:[]const u8,wanted:sql.Error) !void {
     const before=fr;
     if(fast.execute(source,&fr)) |_| return error.ExpectedFailure else |err| try check(err==wanted);
     try check(fr.row_count==before.row_count and fr.column_count==before.column_count);
-    for(fr.rows[0..fr.row_count],before.rows[0..before.row_count]) |a,b| for(0..fr.column_count) |i| try check(Fast.compareCells(&a.cells[i],&b.cells[i])==0);
+    for (0..fr.row_count,0..before.row_count) |a_index, b_index| for(0..fr.column_count) |i| try check(Fast.compareCells(&fr.row(a_index)[i],&before.row(b_index)[i])==0);
 }
 const query="SELECT c.label,COUNT(*),COUNT(DISTINCT f.customer),COUNT(DISTINCT f.other),SUM(f.quantity),CAST(SUM(f.amount) AS TEXT) FROM fact f JOIN products p ON p.id=f.product JOIN categories c ON c.id=p.category GROUP BY c.label ORDER BY c.label NULLS FIRST";
 fn amount(i:usize) i64 {return if(i==1) -9223372036854775808 else if(i==32) 9223372036854775807 else @as(i64,@intCast(i))-200;}
@@ -52,7 +52,7 @@ fn model() !void {
     try check(fr.row_count==3);var text:[128]u8=undefined;
     try check(distinct[0]!=distinct[1] and distinct[1]!=distinct[2] and other[0]!=other[1]);
     for(0..3) |group| {
-        const c=fr.rows[group].cells;
+        const c=fr.row(group);
         if(group==0) try check(c[0]==.null_value) else try check(std.mem.eql(u8,c[0].text.slice(),if(group==1) "a" else "b"));
         try check(c[1].integer==rows[group] and c[2].integer==distinct[group] and c[3].integer==other[group]);
         if(nq[group]==0) try check(c[4]==.null_value) else try check(c[4].integer==qty[group]);
@@ -88,7 +88,7 @@ pub fn main() !void {
     for([_]usize{0,63,64,65,127,128,255,256},0..) |value,index| {
         try execute(try std.fmt.bufPrint(&text,"INSERT INTO fact VALUES({d},2,{d},1,2,{d})",.{600+index,@as(i64,@intCast(value))-11,value}));
     }
-    try execute(query);try check(fr.rows[0].cells[0]==.null_value and fr.rows[0].cells[2].integer==15 and fr.rows[0].cells[3].integer==9);
+    try execute(query);try check(fr.row(0)[0]==.null_value and fr.row(0)[2].integer==15 and fr.row(0)[3].integer==9);
     try check(fast.workspace.query.stream_stats.dimension_distinct_plans==1 and fast.workspace.query.stream_stats.distinct_bitmap_bytes==240);
     try execute("DELETE FROM fact WHERE id>=600");try execute(query);try model();
     try execute("SELECT c.label,COUNT(DISTINCT f.customer),AVG(f.amount),SUM(f.quantity) FROM fact f JOIN products p ON p.id=f.product JOIN categories c ON c.id=p.category AND p.flag>0 GROUP BY c.label HAVING COUNT(*)>1 ORDER BY c.label DESC NULLS LAST LIMIT 2");try check(fast.workspace.query.stream_stats.dimension_distinct_plans==1);
@@ -119,20 +119,20 @@ pub fn main() !void {
     used=0;try fast.executeChanges("UPDATE categories SET label='b' WHERE id=3",&fr,&record,&used,null,null);try slow.execute("UPDATE categories SET label='b' WHERE id=3",&sr);
     var replay:Fast.ReplayScratch=.{};try twin.applyChangeRecord(record[0..used],&replay);try execute(query);try twin.execute(query,&tr);
     try check(fr.row_count==tr.row_count);
-    for(fr.rows[0..fr.row_count],tr.rows[0..tr.row_count]) |a,b| for(0..fr.column_count) |i| try check(Fast.compareCells(&a.cells[i],&b.cells[i])==0);
+    for (0..fr.row_count,0..tr.row_count) |a_index, b_index| for(0..fr.column_count) |i| try check(Fast.compareCells(&fr.row(a_index)[i],&tr.row(b_index)[i])==0);
     var control:sql.ExecutionControl=.{.max_work=100};fast.session.control=&control;try reject(query,error.QueryWorkLimit);fast.session.control=null;
     for([_]bool{false,true}) |facts| {var cancel:Cancel=.{.facts=facts};control=.{.context=&cancel,.poll=Cancel.poll,.poll_interval=1};fast.workspace.query.stream_stats=.{};fast.session.control=&control;try reject(query,error.QueryCanceled);fast.session.control=null;try check(cancel.calls>0);}
     @memset(&fast.workspace.query.cells,.{.integer=0x55555555});try execute(query);
     var constrained:Fast.ReadContext=.{};constrained.workspace.query.refs=&short_refs;
     try constrained.execute(&fast,query,.{.csn=fast.csn},&fr);try slow.execute(query,&sr);try same();try check(constrained.workspace.query.stream_stats.dimension_distinct_plans==0);
     try execute("UPDATE fact SET customer=NULL,other=NULL");try execute(query);
-    for(fr.rows[0..fr.row_count]) |row| try check(row.cells[1].integer>0 and row.cells[2].integer==0 and row.cells[3].integer==0);
+    for (0..fr.row_count) |row_index| try check(fr.row(row_index)[1].integer>0 and fr.row(row_index)[2].integer==0 and fr.row(row_index)[3].integer==0);
     try check(fast.workspace.query.stream_stats.dimension_distinct_plans==1);
     try execute("INSERT INTO fact VALUES(700,2,9223372036854775807,1,2,1),(701,9,-9223372036854775808,2,3,2)");try execute(query);try check(fast.workspace.query.stream_stats.dimension_distinct_plans==0);
     try execute("DELETE FROM fact");try execute(query);try check(fr.row_count==0);
     try execute("DROP TABLE fact");try execute("CREATE TABLE fact(id INT PRIMARY KEY,product INT,customer BIGINT,amount BIGINT,quantity INT,other INT)");
     try execute("INSERT INTO fact VALUES(1,2,NULL,1,2,NULL)");try execute(query);
-    try check(fr.row_count==1 and fr.rows[0].cells[2].integer==0 and fr.rows[0].cells[3].integer==0);
+    try check(fr.row_count==1 and fr.row(0)[2].integer==0 and fr.row(0)[3].integer==0);
     try check(fast.workspace.query.stream_stats.dimension_distinct_plans==1 and fast.workspace.query.stream_stats.distinct_bitmap_bytes==0);
     try small.bindMemory(&small_memory,2,4,128);
     try small.execute("CREATE TABLE fact(id INT PRIMARY KEY,product INT,customer BIGINT,amount BIGINT,quantity INT,other INT)",&small_result);

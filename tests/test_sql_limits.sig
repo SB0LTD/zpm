@@ -153,7 +153,7 @@ fn statementShape() !void {
     try check(deep > 1 and deep < 40);
     try refused(nested(deep), error.StatementTooComplex, &.{"deeper than 12 (the expr_depth limit, a build option)"});
     try run(repeated("SELECT 1", " + 1", "", 36, ""));
-    try check(r.rows[0].cells[0].integer == 37);
+    try check(r.row(0)[0].integer == 37);
     phase = "relations";
     try run("SELECT count(*) FROM t x, t y, t z");
     try refused("SELECT count(*) FROM t x, t y, t z, t u", error.StatementTooComplex, &.{"more than 3 FROM items (the relations limit, a build option)"});
@@ -326,7 +326,7 @@ fn readContext() !void {
     // refusal is its own.
     phase = "read context: no stale record";
     try context.execute(&db, "SELECT count(*) FROM big", .{ .csn = db.csn }, &read);
-    try check(context.errorReport(error.WorkspaceCapacity) == null and read.rows[0].cells[0].integer == 240);
+    try check(context.errorReport(error.WorkspaceCapacity) == null and read.row(0)[0].integer == 240);
     try detached("SELECT id FROM big WHERE id < 17", error.WorkspaceCapacity, result);
 }
 

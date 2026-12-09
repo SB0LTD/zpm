@@ -55,7 +55,7 @@ fn render(target: *const DB.Result) ![]const u8 {
                 shown_buffer[at] = '|';
                 at += 1;
             }
-            const cell = &target.rows[index].cells[column];
+            const cell = &target.row(index)[column];
             var buffer: [Io.format_bytes]u8 = undefined;
             const text = if (cell.* == .null_value) "NULL" else try Io.format(cell, false, &db.session, &buffer);
             @memcpy(shown_buffer[at..][0..text.len], text);
@@ -153,8 +153,8 @@ fn sameResult(a: *const DB.Result, b: *const DB.Result, a_db: *DB, b_db: *DB) !b
             !std.mem.eql(u8, a.column_names[column].slice(), b.column_names[column].slice())) return false;
     }
     for (0..a.row_count) |index| for (0..a.column_count) |column| {
-        const x = &a.rows[index].cells[column];
-        const y = &b.rows[index].cells[column];
+        const x = &a.row(index)[column];
+        const y = &b.row(index)[column];
         if (std.meta.activeTag(x.*) != std.meta.activeTag(y.*) or DB.compareCells(x, y) != 0) return false;
         if (x.* == .null_value) continue;
         var p: [Io.format_bytes]u8 = undefined;
@@ -636,7 +636,7 @@ fn networkTypes() !void {
     try exec("SELECT '08:00:2b:01:02:03:04:05'::macaddr8");
     const mac8_bytes = [_]u8{ 8, 0, 0x2b, 1, 2, 3, 4, 5 };
     try check(Wire.oid(.macaddr8) == 774 and Wire.length(.macaddr8) == 8);
-    try sendBinary(&result.rows[0].cells[0], .macaddr8, &mac8_bytes);
+    try sendBinary(&result.row(0)[0], .macaddr8, &mac8_bytes);
     try receive(&mac8_bytes, .macaddr8, "08:00:2b:01:02:03:04:05");
     try receive(&.{ 8, 0, 0x2b, 1, 2, 3 }, .macaddr8, "08:00:2b:ff:fe:01:02:03");
     var out: [64]u8 = undefined;
@@ -768,9 +768,9 @@ fn geometry() !void {
     try rows("SELECT COUNT(*), data_type FROM information_schema.columns WHERE table_name = 'g' AND column_name = 'q' GROUP BY data_type", "1|polygon");
     // Wire: float8 words; path: closed byte and count; polygon: count.
     try exec("SELECT '[(1,2),(3,4)]'::lseg, '[(1,2)]'::path, '((1,2))'::polygon, '<(1,2),3>'::circle");
-    try sendBinary(&result.rows[0].cells[0], .lseg, &.{ 0x3f, 0xf0, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0, 0x40, 0x08, 0, 0, 0, 0, 0, 0, 0x40, 0x10, 0, 0, 0, 0, 0, 0 });
-    try sendBinary(&result.rows[0].cells[1], .path, &.{ 0, 0, 0, 0, 1, 0x3f, 0xf0, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0 });
-    try sendBinary(&result.rows[0].cells[2], .polygon, &.{ 0, 0, 0, 1, 0x3f, 0xf0, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0 });
+    try sendBinary(&result.row(0)[0], .lseg, &.{ 0x3f, 0xf0, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0, 0x40, 0x08, 0, 0, 0, 0, 0, 0, 0x40, 0x10, 0, 0, 0, 0, 0, 0 });
+    try sendBinary(&result.row(0)[1], .path, &.{ 0, 0, 0, 0, 1, 0x3f, 0xf0, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0 });
+    try sendBinary(&result.row(0)[2], .polygon, &.{ 0, 0, 0, 1, 0x3f, 0xf0, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0 });
     try receive(&.{ 0, 0, 0, 0, 1, 0x3f, 0xf0, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0 }, .path, "[(1,2)]");
     try receive(&.{ 0x3f, 0xf0, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0, 0x40, 0x08, 0, 0, 0, 0, 0, 0 }, .circle, "<(1,2),3>");
     var out: [64]u8 = undefined;
@@ -855,8 +855,8 @@ fn multiranges() !void {
     try exec("SELECT '{[1,3),[5,7)}'::int4multirange, '{}'::int4multirange");
     const set_bytes = [_]u8{ 0, 0, 0, 2, 0, 0, 0, 17, 0x02, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 3, 0, 0, 0, 17, 0x02, 0, 0, 0, 4, 0, 0, 0, 5, 0, 0, 0, 4, 0, 0, 0, 7 };
     try check(Wire.oid(.int4multirange) == 4451 and Wire.length(.int4multirange) == -1);
-    try sendBinary(&result.rows[0].cells[0], .int4multirange, &set_bytes);
-    try sendBinary(&result.rows[0].cells[1], .int4multirange, &.{ 0, 0, 0, 0 });
+    try sendBinary(&result.row(0)[0], .int4multirange, &set_bytes);
+    try sendBinary(&result.row(0)[1], .int4multirange, &.{ 0, 0, 0, 0 });
     try receive(&set_bytes, .int4multirange, "{[1,3),[5,7)}");
     var out: [64]u8 = undefined;
     try check(if (Wire.receiveText(set_bytes[0..20], .int4multirange, &out)) |_| false else |err| err == error.ProtocolViolation);

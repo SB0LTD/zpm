@@ -116,8 +116,8 @@ pub fn Store(comptime config: types.Config) type {
             if (!any and !anyTextCell(result)) return;
             const values = &result.values;
             const base = @intFromPtr(values.bytes.ptr);
-            for (result.rows[0..result.row_count]) |*row| {
-                for (row.cells[0..columns]) |*cell| {
+            for (0..result.row_count) |row_index| {
+                for (result.rowMut(row_index)[0..columns]) |*cell| {
                     const bytes = V.outOfLine(cell) orelse continue;
                     const at = @intFromPtr(bytes.ptr);
                     if (values.bytes.len != 0 and at >= base and at - base + bytes.len <= values.used) continue;
@@ -128,8 +128,8 @@ pub fn Store(comptime config: types.Config) type {
 
         fn anyTextCell(result: anytype) bool {
             const columns = result.column_count;
-            for (result.rows[0..result.row_count]) |*row| {
-                for (row.cells[0..columns]) |*cell| if (V.outOfLine(cell) != null) return true;
+            for (0..result.row_count) |row_index| {
+                for (result.row(row_index)[0..columns]) |*cell| if (V.outOfLine(cell) != null) return true;
             }
             return false;
         }

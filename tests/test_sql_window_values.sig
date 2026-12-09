@@ -8,10 +8,10 @@ fn rows(source:[]const u8,expected:[]const [3]?[]const u8) !void {
  try check(result.row_count==expected.len and result.column_count==2);
  try check(std.mem.eql(u8,result.column_names[1].slice(),"value"));
  for(expected,0..) |wanted,i| {
-  try check(result.rows[i].cells[0].integer==try std.fmt.parseInt(i64,wanted[0].?,10));
+  try check(result.row(i)[0].integer==try std.fmt.parseInt(i64,wanted[0].?,10));
   const oid:u32=if(std.mem.eql(u8,wanted[2].?,"integer")) 23 else if(std.mem.eql(u8,wanted[2].?,"bigint")) 20 else if(std.mem.eql(u8,wanted[2].?,"text")) 25 else if(std.mem.eql(u8,wanted[2].?,"numeric")) 1700 else if(std.mem.eql(u8,wanted[2].?,"jsonb")) 3802 else if(std.mem.eql(u8,wanted[2].?,"date")) 1082 else if(std.mem.eql(u8,wanted[2].?,"timestamp without time zone")) 1114 else if(std.mem.eql(u8,wanted[2].?,"double precision")) 701 else return error.UnknownFixtureType;
   try check(sql.typeOid(result.column_types[1])==oid);
-  const cell=&result.rows[i].cells[1];
+  const cell=&result.row(i)[1];
   if(wanted[1]) |value| {var buffer:[DB.Io.format_bytes]u8=undefined;const got=try DB.Io.format(cell,false,&db.session,&buffer);
    if(!std.mem.eql(u8,got,value)) std.debug.print("{s}: row{d} got{s} want{s}\n",.{source,i,got,value});
    try check(std.mem.eql(u8,got,value));
@@ -45,7 +45,7 @@ fn properties() !void {
     if(!include) continue;seen+=1;
     if((fn_index==0 and seen==1) or fn_index==1 or (fn_index==2 and seen==2)) selected=order[candidate];
    }
-   if(selected) |id| try check(result.rows[row].cells[1].integer==id) else try check(result.rows[row].cells[1]==.null_value);
+   if(selected) |id| try check(result.row(row)[1].integer==id) else try check(result.row(row)[1]==.null_value);
   }
  };
 }

@@ -10,11 +10,11 @@ fn truth(source: []const u8, expected: bool) !void {
     db.execute(source, &r) catch |err| { std.debug.print("{s}: {s}\n", .{source,@errorName(err)}); return err; };
     try check(r.row_count == 1 and r.column_count == 1);
     try check(r.column_types[0] == .boolean);
-    try check(r.rows[0].cells[0] == .boolean and r.rows[0].cells[0].boolean == expected);
+    try check(r.row(0)[0] == .boolean and r.row(0)[0].boolean == expected);
 }
 fn scalar(source: []const u8, expected: i64) !void {
     try db.execute(source, &r);
-    try check(r.row_count == 1 and r.rows[0].cells[0] == .integer and r.rows[0].cells[0].integer == expected);
+    try check(r.row_count == 1 and r.row(0)[0] == .integer and r.row(0)[0].integer == expected);
 }
 fn canceled(_: ?*anyopaque) sql.Error!void { return error.QueryCanceled; }
 pub fn main(init: std.process.Init) !void {
@@ -73,7 +73,7 @@ pub fn main(init: std.process.Init) !void {
     try scalar("SELECT currval('s')",3);
     const before = r;
     if (db.execute("SELECT NULL::integer IS DISTINCT FROM (1/0)",&r)) |_| return error.ErrorSuppressed else |err| try check(err == error.DivisionByZero);
-    try check(r.row_count == before.row_count and r.rows[0].cells[0].integer == before.rows[0].cells[0].integer);
+    try check(r.row_count == before.row_count and r.row(0)[0].integer == before.row(0)[0].integer);
     if (db.execute("SELECT 1 IS DISTINCT FROM TRUE",&r)) |_| return error.InvalidTypesAccepted else |err| try check(err == error.UndefinedFunction);
     // Source-based schema persistence must retain both operands and the operator.
     var primary: DB = .{}; var replayed: DB = .{}; var scratch: DB.ReplayScratch = .{};
@@ -82,13 +82,13 @@ pub fn main(init: std.process.Init) !void {
     try replayed.applyChangeRecord(record[0..used],&scratch);
     try replayed.execute("INSERT INTO d(id) VALUES(1)",&r);
     try replayed.execute("SELECT v FROM d",&r);
-    try check(r.rows[0].cells[0] == .boolean and r.rows[0].cells[0].boolean);
+    try check(r.row(0)[0] == .boolean and r.row(0)[0].boolean);
     used = 0;
     try primary.executeChanges("CREATE TABLE g(id INT PRIMARY KEY,v INT,changed BOOLEAN GENERATED ALWAYS AS(v IS DISTINCT FROM NULL) STORED)",&r,&record,&used,null,null);
     try replayed.applyChangeRecord(record[0..used],&scratch);
     try replayed.execute("INSERT INTO g(id,v) VALUES(1,NULL),(2,7)",&r);
     try replayed.execute("SELECT changed FROM g ORDER BY id",&r);
-    try check(r.row_count == 2 and !r.rows[0].cells[0].boolean and r.rows[1].cells[0].boolean);
+    try check(r.row_count == 2 and !r.row(0)[0].boolean and r.row(1)[0].boolean);
     // Failure never replaces the previous caller-owned result.
     r.row_count = 11;
     var control: sql.ExecutionControl = .{ .max_work = 1 };

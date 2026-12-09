@@ -24,8 +24,8 @@ fn resultEqual(a: *const DB.Result, b: *const DB.Result) bool {
         if (a.column_types[c] != b.column_types[c] or !equal(a.column_names[c].slice(), b.column_names[c].slice())) return false;
     }
     for (0..a.row_count) |row| for (0..a.column_count) |c| {
-        const x = a.rows[row].cells[c];
-        const y = b.rows[row].cells[c];
+        const x = a.row(row)[c];
+        const y = b.row(row)[c];
         switch (x) {
             .null_value => if (y != .null_value) return false,
             .integer => |n| {
@@ -102,9 +102,9 @@ fn verifyAll(comptime kind: Kind, keys: *const [64]u64, model: *const Model, db:
     try check(r.column_types[1] == .integer32 and r.column_types[2] == .boolean);
     var row: usize = 0;
     for (model.live, 0..) |live, i| if (live) {
-        try expectKey(kind, r.rows[row].cells[0], keys[i]);
-        try check(r.rows[row].cells[1] == .integer and r.rows[row].cells[1].integer == model.values[i]);
-        try check(r.rows[row].cells[2] == .boolean and !r.rows[row].cells[2].boolean);
+        try expectKey(kind, r.row(row)[0], keys[i]);
+        try check(r.row(row)[1] == .integer and r.row(row)[1].integer == model.values[i]);
+        try check(r.row(row)[2] == .boolean and !r.row(row)[2].boolean);
         row += 1;
     };
 }
@@ -116,8 +116,8 @@ fn verifyPoint(comptime kind: Kind, keys: *const [64]u64, model: *const Model, i
     try execute(db, r, source);
     try check(r.row_count == @as(usize, @intFromBool(model.live[i])) and r.column_count == 2);
     if (model.live[i]) {
-        try expectKey(kind, r.rows[0].cells[0], keys[i]);
-        try check(r.rows[0].cells[1].integer == model.values[i]);
+        try expectKey(kind, r.row(0)[0], keys[i]);
+        try check(r.row(0)[1].integer == model.values[i]);
     }
     const contradiction = try std.fmt.bufPrint(&text, "SELECT * FROM t WHERE id = {s} AND val <> {d}", .{ key, model.values[i] });
     try execute(db, r, contradiction);
@@ -247,16 +247,16 @@ fn booleanAndMetadata() !void {
     const snapshot = db;
     try execute(&db, &r, "DELETE FROM t WHERE id = FALSE");
     try execute(&db, &r, "SELECT val FROM t WHERE id = TRUE");
-    try check(r.row_count == 1 and r.rows[0].cells[0].integer == 20);
+    try check(r.row_count == 1 and r.row(0)[0].integer == 20);
     try execute(&db, &r, "UPDATE t SET id = FALSE WHERE id = TRUE");
     try execute(&db, &r, "INSERT INTO t VALUES (TRUE,30,'c')");
     try execute(&db, &r, "SELECT val FROM t WHERE id = FALSE");
-    try check(r.row_count == 1 and r.rows[0].cells[0].integer == 20);
+    try check(r.row_count == 1 and r.row(0)[0].integer == 20);
     db = snapshot;
     try execute(&db, &r, "SELECT val FROM t WHERE id = FALSE");
-    try check(r.row_count == 1 and r.rows[0].cells[0].integer == 10);
+    try check(r.row_count == 1 and r.row(0)[0].integer == 10);
     try execute(&db, &r, "SELECT val FROM t WHERE id = TRUE");
-    try check(r.row_count == 1 and r.rows[0].cells[0].integer == 20);
+    try check(r.row_count == 1 and r.row(0)[0].integer == 20);
     try execute(&db, &r, "SELECT * FROM t WHERE id = NULL");
     try check(r.row_count == 0 and r.column_types[0] == .boolean);
     try execute(&db, &r, "SELECT * FROM t WHERE id = TRUE AND id = FALSE");
@@ -273,9 +273,9 @@ fn boundaryKeys() !void {
     try execute(&db, &r, "INSERT INTO t VALUES (-1,3)");
     try execute(&db, &r, "INSERT INTO t VALUES (0,4)");
     try execute(&db, &r, "SELECT val FROM t WHERE id = -9223372036854775808");
-    try check(r.row_count == 1 and r.rows[0].cells[0].integer == 1);
+    try check(r.row_count == 1 and r.row(0)[0].integer == 1);
     try execute(&db, &r, "SELECT val FROM t WHERE id = 9223372036854775807");
-    try check(r.row_count == 1 and r.rows[0].cells[0].integer == 2);
+    try check(r.row_count == 1 and r.row(0)[0].integer == 2);
     try rejects(&db, &r, "UPDATE t SET id = -1 WHERE id = 0", error.PrimaryKeyViolation);
     try execute(&db, &r, "DROP TABLE t");
     try execute(&db, &r, "CREATE TABLE t (id TEXT PRIMARY KEY,val INTEGER)");
@@ -284,14 +284,14 @@ fn boundaryKeys() !void {
     try execute(&db, &r, "INSERT INTO t VALUES ('x',3)");
     try execute(&db, &r, "INSERT INTO t VALUES ('a''b',4)");
     try execute(&db, &r, "SELECT val FROM t WHERE id = ''");
-    try check(r.row_count == 1 and r.rows[0].cells[0].integer == 1);
+    try check(r.row_count == 1 and r.row(0)[0].integer == 1);
     try execute(&db, &r, "SELECT val FROM t WHERE id = 'a''b'");
-    try check(r.row_count == 1 and r.rows[0].cells[0].integer == 4);
+    try check(r.row_count == 1 and r.row(0)[0].integer == 4);
     try rejects(&db, &r, "INSERT INTO t VALUES ('X',5)", error.PrimaryKeyViolation);
     try execute(&db, &r, "DELETE FROM t WHERE id = ''");
     try execute(&db, &r, "INSERT INTO t VALUES ('',6)");
     try execute(&db, &r, "SELECT val FROM t WHERE id = 'x'");
-    try check(r.row_count == 1 and r.rows[0].cells[0].integer == 3);
+    try check(r.row_count == 1 and r.row(0)[0].integer == 3);
 }
 fn orderedIntegralCandidates() !void {
     var db: DB = .{};
@@ -304,31 +304,31 @@ fn orderedIntegralCandidates() !void {
     try check(db.tables[0].primary_directory.state==.candidate and db.tables[0].primary_directory.base == -4);
     for(0..8) |i| {
         try execute(&db,&r,try std.fmt.bufPrint(&text,"SELECT val FROM t WHERE id={d}",.{@as(i64,@intCast(i))-4}));
-        try check(r.row_count==1 and r.rows[0].cells[0].integer==i*17);
+        try check(r.row_count==1 and r.row(0)[0].integer==i*17);
     }
     try execute(&db,&r,"DELETE FROM t WHERE id=-2");
     try execute(&db,&r,"SELECT val FROM t WHERE id=-2");try check(r.row_count==0);
-    try execute(&db,&r,"SELECT val FROM t WHERE id=3");try check(r.row_count==1 and r.rows[0].cells[0].integer==119);
+    try execute(&db,&r,"SELECT val FROM t WHERE id=3");try check(r.row_count==1 and r.row(0)[0].integer==119);
     // Core transaction lifetime is explicit; wire control SQL is handled above
     // this layer. Each statement uses the slot returned by begin().
     const slot=try db.begin();
     try db.statement(slot,"INSERT INTO t VALUES(-9223372036854775808,999)",&r,.{});
     try db.statement(slot,"UPDATE t SET id=100 WHERE id=-1",&r,.{});
-    try db.statement(slot,"SELECT val FROM t WHERE id=100",&r,.{});try check(r.row_count==1 and r.rows[0].cells[0].integer==51);
+    try db.statement(slot,"SELECT val FROM t WHERE id=100",&r,.{});try check(r.row_count==1 and r.row(0)[0].integer==51);
     try db.statement(slot,"SELECT val FROM t WHERE id=-1",&r,.{});try check(r.row_count==0);
     db.abort(slot);
     statements+=4;
     try check(db.tables[0].primary_directory.state==.disabled);
-    try execute(&db,&r,"SELECT val FROM t WHERE id=-1");try check(r.row_count==1 and r.rows[0].cells[0].integer==51);
+    try execute(&db,&r,"SELECT val FROM t WHERE id=-1");try check(r.row_count==1 and r.row(0)[0].integer==51);
     try execute(&db,&r,"SELECT val FROM t WHERE id=100");try check(r.row_count==0);
     try execute(&db,&r,"INSERT INTO t VALUES(-2,222)");
-    try execute(&db,&r,"SELECT val FROM t WHERE id=-2");try check(r.row_count==1 and r.rows[0].cells[0].integer==222);
+    try execute(&db,&r,"SELECT val FROM t WHERE id=-2");try check(r.row_count==1 and r.row(0)[0].integer==222);
     try execute(&db,&r,"SELECT val FROM t WHERE id=9223372036854775807");try check(r.row_count==0);
     try execute(&db,&r,"DROP TABLE t");
     try execute(&db,&r,"CREATE TABLE t(id BIGINT PRIMARY KEY,val INTEGER)");
     try execute(&db,&r,"INSERT INTO t VALUES(-9223372036854775808,10),(-9223372036854775807,20)");
     try check(db.tables[0].primary_directory.state==.candidate);
-    try execute(&db,&r,"SELECT val FROM t WHERE id=-9223372036854775807");try check(r.row_count==1 and r.rows[0].cells[0].integer==20);
+    try execute(&db,&r,"SELECT val FROM t WHERE id=-9223372036854775807");try check(r.row_count==1 and r.row(0)[0].integer==20);
     try execute(&db,&r,"SELECT val FROM t WHERE id=9223372036854775807");try check(r.row_count==0);
 }
 pub fn main(init: std.process.Init) !void {

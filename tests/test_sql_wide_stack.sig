@@ -110,7 +110,7 @@ fn render(comptime D: type, target: *const D.Result, out: []u8) ![]const u8 {
                 out[at] = '|';
                 at += 1;
             }
-            const value = &target.rows[row].cells[column];
+            const value = &target.row(row)[column];
             const piece = if (value.* == .null_value) "NULL" else try D.Io.format(value, false, D.Result.default_session, &cell_buffer);
             @memcpy(out[at..][0..piece.len], piece);
             at += piece.len;

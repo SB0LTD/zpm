@@ -32,13 +32,13 @@ pub fn runTests() !void {
     var done = try db.nextResultScan(&scan, &result, 2);
     try check(!done and result.row_count == 2);
     while (true) {
-        for (result.rows[0..result.row_count]) |*row| {
-            const id: usize = @intCast(row.cells[0].integer);
+        for (0..result.row_count) |row_index| {
+            const id: usize = @intCast(result.row(row_index)[0].integer);
             try check(id >= 1 and id <= 128 and !seen[id-1]);
             seen[id-1] = true;
-            try check(row.cells[1].integer == id%10 and row.cells[2].integer == id*7);
+            try check(result.row(row_index)[1].integer == id%10 and result.row(row_index)[2].integer == id*7);
             const name = try std.fmt.bufPrint(&buffer, "row-{d}", .{id});
-            try check(std.mem.eql(u8, row.cells[3].text.slice(), name));
+            try check(std.mem.eql(u8, result.row(row_index)[3].text.slice(), name));
             count += 1;
         }
         if (count == 2) {
@@ -113,7 +113,7 @@ fn wideRows() !void {
     while (true) {
         const done=try wide.nextResultScan(&scan,&wide_result,3);
         try check(wide_result.row_count==1 and wide_result.values.used==80);
-        const text=wide_result.rows[0].cells[0].text.slice();
+        const text=wide_result.row(0)[0].text.slice();
         try check(text.len==80);
         for (text) |byte| try check(byte=='a');
         const address=@intFromPtr(text.ptr);

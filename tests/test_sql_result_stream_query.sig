@@ -76,7 +76,7 @@ var got_count: usize = 0;
 fn reference(source: []const u8) !void {
     try ref.execute(source, &ref_result);
     expected_count = ref_result.row_count;
-    for (0..expected_count) |row| try render(&ref_result.rows[row].cells, ref_result.column_count, &expected[row]);
+    for (0..expected_count) |row| try render(ref_result.row(row), ref_result.column_count, &expected[row]);
 }
 
 /// Streams `source` in batches of at most `batch` rows; `between` runs
@@ -95,7 +95,7 @@ fn stream(source: []const u8, batch: usize, between: ?*const fn () anyerror!void
         try check(result.row_count <= batch);
         for (0..result.row_count) |row| {
             try check(got_count < got.len);
-            try render(&result.rows[row].cells, result.column_count, &got[got_count]);
+            try render(result.row(row), result.column_count, &got[got_count]);
             got_count += 1;
         }
         batches += 1;

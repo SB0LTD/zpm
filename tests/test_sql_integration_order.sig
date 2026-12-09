@@ -82,9 +82,9 @@ fn laneScans() usize {
 
 fn same(a: *const Db.Result, b: *const Db.Result) !void {
     try check(a.row_count == b.row_count and a.column_count == b.column_count);
-    for (a.rows[0..a.row_count], b.rows[0..b.row_count]) |x, y| for (0..a.column_count) |column| {
-        try check(std.meta.activeTag(x.cells[column]) == std.meta.activeTag(y.cells[column]));
-        try check(Db.compareCells(&x.cells[column], &y.cells[column]) == 0);
+    for (0..a.row_count, 0..b.row_count) |x_index, y_index| for (0..a.column_count) |column| {
+        try check(std.meta.activeTag(a.row(x_index)[column]) == std.meta.activeTag(b.row(y_index)[column]));
+        try check(Db.compareCells(&a.row(x_index)[column], &b.row(y_index)[column]) == 0);
     };
 }
 
@@ -92,14 +92,14 @@ fn same(a: *const Db.Result, b: *const Db.Result) !void {
 fn reversed(a: *const Db.Result, b: *const Db.Result) !void {
     try check(a.row_count == b.row_count and a.column_count == b.column_count);
     for (0..a.row_count) |row| for (0..a.column_count) |column| {
-        try check(Db.compareCells(&a.rows[row].cells[column], &b.rows[b.row_count - 1 - row].cells[column]) == 0);
+        try check(Db.compareCells(&a.row(row)[column], &b.row(b.row_count - 1 - row)[column]) == 0);
     };
 }
 
 /// The first column (id) strictly ascends or descends.
 fn inOrder(result: *const Db.Result, descending: bool) !void {
     for (1..result.row_count) |row| {
-        const order = Db.compareCells(&result.rows[row - 1].cells[0], &result.rows[row].cells[0]);
+        const order = Db.compareCells(&result.row(row - 1)[0], &result.row(row)[0]);
         try check(if (descending) order > 0 else order < 0);
     }
 }
@@ -111,7 +111,7 @@ fn explainsFilterScan(source: []const u8) !void {
     try run(try std.fmt.bufPrint(&text, "EXPLAIN (ANALYZE, FORMAT JSON) {s}", .{source}), 3);
     try check(results[3].row_count == 1);
     var buffer: [Db.Io.format_bytes]u8 = undefined;
-    const plan = try Db.Io.format(&results[3].rows[0].cells[0], false, &db.session, &buffer);
+    const plan = try Db.Io.format(&results[3].row(0)[0], false, &db.session, &buffer);
     const found = std.mem.indexOf(u8, plan, "Compact Filter Scan") != null;
     if (!found) std.debug.print("plan {s}: {s}\n", .{ plan, source });
     try check(found);

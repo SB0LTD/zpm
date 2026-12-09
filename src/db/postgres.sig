@@ -982,7 +982,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         }
 
         pub fn requiredCapacity(self: *const Self) error{BufferTooSmall}!usize {
-            return responseCapacityFor(self.result.rows.len);
+            return responseCapacityFor(self.result.boundRows());
         }
 
         /// A ReadyForQuery boundary in an open block can arm the reactor's
@@ -1426,7 +1426,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             const session = valueSession(db);
             const tag = try w.begin('D');
             try w.u16be(@intCast(view.columns.len));
-            var scratch: @TypeOf(self.result.rows[0].cells[0]) = undefined;
+            var scratch: @TypeOf(self.result.cells[0]) = undefined;
             for (view.types, 0..) |data_type, index| {
                 if (comptime @hasDecl(KeyView, "textBytes")) if (view.textBytes(index)) |text| {
                     try w.textField(text);
@@ -2380,8 +2380,10 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         fn resultBatch(self: *Self, db: *DB, w: *Writer, formats: []const u16, source: []const u8) !bool {
             if (comptime !has_result_streams) return error.UnsupportedStatement;
             const response = &self.result_response;
-            const maximum = if (response.limit == 0) self.result.rows.len else
-                @min(self.result.rows.len, response.limit - response.emitted);
+            // Rows of the stream's width: a wide result gets fewer per batch.
+            const capacity = self.result.rowCapacity();
+            const maximum = if (response.limit == 0) capacity else
+                @min(capacity, response.limit - response.emitted);
             const finished = if (comptime @hasDecl(DB, "nextResultBatchFor"))
                 try db.nextResultBatchFor(source, &self.result, maximum)
             else
@@ -2576,7 +2578,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                         if (comptime @hasDecl(DB, "describeParameters")) {
                             // Bound with its parameters' types, as Parse
                             // analysed them (never executes or locks).
-                            self.result.column_count = 0;
+                            self.result.setColumns(0);
                             self.result.row_count = 0;
                             // The heap's free tail holds the types while
                             // binding (compaction may move `s`: read it after).
@@ -2777,7 +2779,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         }
 
         fn executeMode(self: *Self, db: *DB, source: []const u8, extended: bool) !void {
-            self.result.column_count = 0;
+            self.result.setColumns(0);
             self.result.row_count = 0;
             self.result.affected_rows = 0;
             if (@hasField(DB.Result, "command")) self.result.command = .none;
@@ -2918,7 +2920,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
 
         fn copyOut(self: *Self, db: *DB, info: *const CopyInfo, w: *Writer) !void {
             try self.copyOutHeader(info, w);
-            for (self.result.rows[0..self.result.row_count]) |*row| try self.copyRow(db, info, row, w);
+            for (0..self.result.row_count) |row_index| try self.copyRow(db, info, self.result.row(row_index), w);
             try copyOutTrailer(info, w, self.result.row_count);
         }
 
@@ -2942,7 +2944,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             while (!response.copy_closed) {
                 while (response.copy_row < self.result.row_count) {
                     const mark = w.at;
-                    self.copyRow(db, info, &self.result.rows[response.copy_row], w) catch |err| {
+                    self.copyRow(db, info, self.result.row(response.copy_row), w) catch |err| {
                         w.at = mark;
                         // Earlier output drains first; a row larger than
                         // a whole response stays an error.
@@ -2959,7 +2961,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 }
                 response.copy_row = 0;
                 self.result.row_count = 0;
-                response.copy_last = try db.nextResultBatchFor(query, &self.result, self.result.rows.len);
+                response.copy_last = try db.nextResultBatchFor(query, &self.result, self.result.rowCapacity());
             }
             const mark = w.at;
             copyOutTrailer(info, w, response.emitted) catch |err| {
@@ -3021,7 +3023,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             if (binary) {
                 try w.u16be(@intCast(count));
                 for (0..count) |field| {
-                    const cell = &row.cells[field];
+                    const cell = &row[field];
                     if (cell.* == .null_value) {
                         try w.u32be(0xffffffff);
                         continue;
@@ -3036,7 +3038,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 var sink: pg_copy.Sink = .{ .bytes = w.bytes[w.at..] };
                 for (0..count) |field| {
                     if (field != 0) try sink.byte(options.delimiter);
-                    const cell = &row.cells[field];
+                    const cell = &row[field];
                     if (cell.* == .null_value) {
                         try sink.append(options.null_string);
                         continue;
@@ -3451,7 +3453,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
 
 
         fn describeOnly(self: *Self, db: *DB, source: []const u8) !void {
-            self.result.column_count = 0;
+            self.result.setColumns(0);
             self.result.row_count = 0;
             const command_source = trim(source);
             if (word(command_source, "begin") or word(command_source, "commit") or word(command_source, "rollback") or
@@ -3827,7 +3829,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 for (0..self.result.column_count) |i| {
                     const format_index = if (format_count == 1) 0 else i;
                     const binary = format_count != 0 and formats[format_index * stride + stride - 1] == 1;
-                    try self.dataCell(w, &self.result.rows[row].cells[i], self.result.column_types[i], session, binary, i);
+                    try self.dataCell(w, &self.result.row(row)[i], self.result.column_types[i], session, binary, i);
                 }
                 w.end(p);
             }

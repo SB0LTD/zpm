@@ -101,7 +101,7 @@ fn render(out: []u8) ![]const u8 {
                 out[at] = '|';
                 at += 1;
             }
-            const value = &result.rows[row].cells[column];
+            const value = &result.row(row)[column];
             const piece = if (value.* == .null_value) "NULL" else try DB.Io.format(value, false, DB.Result.default_session, &cell_buffer);
             @memcpy(out[at..][0..piece.len], piece);
             at += piece.len;

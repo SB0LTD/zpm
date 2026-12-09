@@ -44,7 +44,7 @@ fn runs() !void {
             const count=model(d1,d2,nf1,nf2,only,&expected);
             const text=try std.fmt.bufPrint(&source,"SELECT id FROM t WHERE id < {d} ORDER BY a {s} NULLS {s}, b {s} NULLS {s} LIMIT {d}",.{only,if(d1) "DESC" else "ASC",if(nf1) "FIRST" else "LAST",if(d2) "DESC" else "ASC",if(nf2) "FIRST" else "LAST",k});
             try db.execute(text,&result);try check(result.row_count==@min(k,count));
-            for (0..result.row_count) |i| try check(result.rows[i].cells[0].integer==expected[i]);
+            for (0..result.row_count) |i| try check(result.row(i)[0].integer==expected[i]);
         };
     }
 }
@@ -52,7 +52,7 @@ fn rejects(source: []const u8,wanted: sql.Error) !void {
     const old=result;
     if (db.execute(source,&result)) |_| return error.ExpectedFailure else |err| try check(err==wanted);
     try check(result.row_count==old.row_count and result.column_count==old.column_count);
-    for (0..old.row_count) |i| try check(DB.compareCells(&result.rows[i].cells[0],&old.rows[i].cells[0])==0);
+    for (0..old.row_count) |i| try check(DB.compareCells(&result.row(i)[0],&old.row(i)[0])==0);
 }
 pub fn main() !void {
     try db.execute("CREATE TABLE t (id BIGINT PRIMARY KEY, a BIGINT, b BIGINT)",&result);

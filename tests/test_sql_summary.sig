@@ -22,7 +22,7 @@ fn verify(database:*DB,rows:*const Rows,summary:bool) !void {
         cc+=@intFromBool(item.c);cd+=@intFromBool(item.d);
     };
     try check(result.row_count==1 and result.column_count==6);
-    const cells=&result.rows[0].cells;
+    const cells=result.row(0);
     try check(cells[0].integer==count and cells[1].integer==ca and cells[4].integer==cc and cells[5].integer==cd);
     if(ca==0) try check(cells[2]==.null_value) else try check(cells[2].integer==sa);
     if(cb==0) try check(cells[3]==.null_value) else {
@@ -65,7 +65,7 @@ fn normal() !void {
     const before=result;
     if(db.execute("SELECT SUM(1 / (id - 7)) FROM t",&result)) |_| return error.ExpectedError
         else |err| try check(err==error.DivisionByZero);
-    try check(result.row_count==before.row_count and DB.compareCells(&result.rows[0].cells[0],&before.rows[0].cells[0])==0);
+    try check(result.row_count==before.row_count and DB.compareCells(&result.row(0)[0],&before.row(0)[0])==0);
     var record:[65536]u8=undefined;var used:usize=0;
     if(db.executeChanges("INSERT INTO t VALUES (63,1,1,'x',TRUE)",&result,&record,&used,null,failure)) |_| return error.ExpectedError
         else |err| try check(err==error.InjectedFlushFailure);
@@ -125,7 +125,7 @@ fn recovery() !void {
         try replay.applyChangeRecord(buffer[0..used],&scratch);
         try producer.execute(aggregate,&result);const expected=result;
         try replay.execute(aggregate,&result);
-        for(0..6)|i|try check(DB.compareCells(&expected.rows[0].cells[i],&result.rows[0].cells[i])==0);
+        for(0..6)|i|try check(DB.compareCells(&expected.row(0)[i],&result.row(0)[i])==0);
         try check(replay.workspace.query.stream_stats.summary_plans==1);
     }
 }

@@ -553,8 +553,8 @@ pub fn main() !void {
     conn2.finalizePostgresLogin();
     for (login_checks) |pair| {
         try conn2.execute(pair[0], &login_result);
-        const ok = login_result.row_count == 1 and login_result.rows[0].cells[0] == .text and
-            std.mem.eql(u8, login_result.rows[0].cells[0].text.slice(), pair[1]);
+        const ok = login_result.row_count == 1 and login_result.row(0)[0] == .text and
+            std.mem.eql(u8, login_result.row(0)[0].text.slice(), pair[1]);
         if (!ok) std.debug.print("{s}: want {s}\n", .{ pair[0], pair[1] });
         try check(ok);
     }

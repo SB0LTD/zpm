@@ -511,9 +511,6 @@ pub fn Database(comptime config: Config) type {
         };
 
         pub const Result = struct {
-            pub const ResultRow = if (types.projectionColumns(config) == config.columns) Row else struct {
-                cells: [types.projectionColumns(config)]Cell = @splat(.null_value),
-            };
             /// Value I/O for codecs that only see the result type.
             pub const ValueIo = value_module.Io(config);
 
@@ -536,8 +533,25 @@ pub fn Database(comptime config: Config) type {
             has_nominal_types: bool = false,
             nominal_types: [types.projectionColumns(config)]types.NominalColumnType = undefined,
             values: types.ValueBytes = .{},
-            rows: if (config.external_results) []ResultRow else [types.resultRows(config)]ResultRow = if (config.external_results) &.{} else @splat(.{}),
+            /// The result's rows, row-major at `row_width` cells per row
+            /// (row / rowMut): the cell budget is fixed, the row count is
+            /// not. A statement of N output columns has cells.len / N rows
+            /// (rowCapacity), so a narrow query gets many rows and a wide
+            /// one fewer from the same memory. External-result builds bind
+            /// the cells at run time (bindMemory / bindCells).
+            cells: if (config.external_results) []Cell else [inline_cells]Cell = if (config.external_results) &.{} else @splat(.null_value),
+            /// Cells per row of the statement at hand (setColumns): its
+            /// column count, at least 1.
+            row_width: usize = 1,
+            /// Cells per row that rowBytes, bindMemory and
+            /// default_row_capacity count (Config.result_width, 0 =
+            /// projection_columns).
+            pub const default_width = types.resultWidth(config);
+            /// Rows at default_width of an inline result (Config.result_rows).
             pub const default_row_capacity = types.resultRows(config);
+            const inline_cells = default_row_capacity * default_width;
+            /// Bytes of one row at default_width.
+            pub const default_row_bytes = default_width * @sizeOf(Cell);
             pub const external_rows = config.external_results;
             pub const value_bytes = types.catalogValueBytes(config) / 2;
             /// Wide values (text, xml, json wider than Config.text_bytes) of
@@ -547,35 +561,103 @@ pub fn Database(comptime config: Config) type {
             /// External-result builds bind value_bytes with their rows.
             pub const inline_value_bytes = if (config.external_results) 0 else 8 * config.text_bytes;
 
+            /// Row `index` of the statement at hand (row_width cells).
+            pub inline fn row(self: *const Result, index: usize) []const Cell {
+                return self.cells[index * self.row_width ..][0..self.row_width];
+            }
+
+            pub inline fn rowMut(self: *Result, index: usize) []Cell {
+                return self.cells[index * self.row_width ..][0..self.row_width];
+            }
+
+            /// Sets the column count and the row width of the statement
+            /// at hand; call it before writing rows.
+            pub fn setColumns(self: *Result, count: usize) void {
+                self.column_count = count;
+                self.row_width = @max(count, 1);
+            }
+
+            /// Rows of `width` cells the bound cells hold.
+            pub fn rowCapacityFor(self: *const Result, width: usize) usize {
+                return self.cells.len / @max(width, 1);
+            }
+
+            /// Rows of the current row width the bound cells hold.
+            pub fn rowCapacity(self: *const Result) usize {
+                return self.cells.len / self.row_width;
+            }
+
+            /// Rows at default_width the bound cells hold (what bindMemory
+            /// was given): the result_rows the server was sized at.
+            pub fn boundRows(self: *const Result) usize {
+                return self.cells.len / default_width;
+            }
+
+            /// Reverses the order of the first `count` rows in place.
+            pub fn reverseRows(self: *Result, count: usize) void {
+                if (count < 2) return;
+                var low: usize = 0;
+                var high: usize = count - 1;
+                while (low < high) : ({
+                    low += 1;
+                    high -= 1;
+                }) {
+                    const a = self.rowMut(low);
+                    const b = self.rowMut(high);
+                    for (a, b) |*x, *y| std.mem.swap(Cell, x, y);
+                }
+            }
+
+            /// Bytes of a result whose cells hold `rows` rows at
+            /// default_width (with its value bytes on external builds).
             pub fn storageBytesFor(rows: usize) Error!usize {
                 if (rows == 0 or rows > 0x7fffffff) return error.InvalidParameterValue;
-                const amount = @mulWithOverflow(rows, @sizeOf(ResultRow));
-                const header = @sizeOf(Result) - (if (config.external_results) 0 else @sizeOf([types.resultRows(config)]ResultRow));
+                const amount = @mulWithOverflow(rows, default_row_bytes);
+                const header = @sizeOf(Result) - (if (config.external_results) 0 else @sizeOf([inline_cells]Cell));
                 const backing = @addWithOverflow(amount[0], if (config.external_results) value_bytes else 0);
                 const total = @addWithOverflow(header, backing[0]);
                 if (amount[1] != 0 or backing[1] != 0 or total[1] != 0) return error.InvalidParameterValue;
                 return total[0];
             }
 
+            /// Bytes bindMemory takes for `rows` rows at default_width plus
+            /// the value bytes: rows x default_row_bytes + value_bytes. A
+            /// statement wider than default_width gets proportionally fewer
+            /// rows from them, a narrower one more.
             pub fn rowBytes(rows: usize) Error!usize {
                 _ = try storageBytesFor(rows);
-                return rows * @sizeOf(ResultRow) + if (config.external_results) value_bytes else 0;
+                return rows * default_row_bytes + if (config.external_results) value_bytes else 0;
             }
 
+            /// Bytes bindCells takes for `cells` row cells plus the value bytes.
+            pub fn cellBytes(cells: usize) Error!usize {
+                if (cells == 0 or cells / default_width > 0x7fffffff) return error.InvalidParameterValue;
+                return cells * @sizeOf(Cell) + if (config.external_results) value_bytes else 0;
+            }
+
+            /// Binds `rows` rows at default_width (rowBytes) in `bytes`;
+            /// every byte after them holds the result's wide values.
             pub fn bindMemory(self: *Result, bytes: []u8, rows: usize) Error!void {
-                if (comptime !config.external_results) @compileError("result binding requires external_results");
                 _ = try rowBytes(rows);
-                const row_end = rows * @sizeOf(ResultRow);
-                if (bytes.len < row_end) return error.WorkspaceCapacity;
+                return self.bindCells(bytes, rows * default_width);
+            }
+
+            /// Binds `cells` row cells (any row width) in `bytes`; every
+            /// byte after them holds the result's wide values.
+            pub fn bindCells(self: *Result, bytes: []u8, cells: usize) Error!void {
+                if (comptime !config.external_results) @compileError("result binding requires external_results");
+                _ = try cellBytes(cells);
+                const cell_end = cells * @sizeOf(Cell);
+                if (bytes.len < cell_end) return error.WorkspaceCapacity;
                 // Every byte after the rows holds the result's wide values
                 // (value-heap lane: the caller sizes them at runtime).
                 const capacity = bytes.len;
-                const values = try storageView(ResultRow, bytes, 0, rows);
-                const start = @intFromPtr(values.ptr);
+                const view = try storageView(Cell, bytes, 0, cells);
+                const start = @intFromPtr(view.ptr);
                 const own = @intFromPtr(self);
                 if (start < own + @sizeOf(Result) and own < start + capacity) return error.InvalidParameterValue;
-                self.rows = values;
-                self.values = .{ .bytes = bytes[row_end..capacity] };
+                self.cells = view;
+                self.values = .{ .bytes = bytes[cell_end..capacity] };
                 self.clear(0);
             }
 
@@ -618,8 +700,8 @@ pub fn Database(comptime config: Config) type {
                         .integer, .integer32, .boolean, .text => continue,
                         .mysql_bigint_unsigned => if (mode == .mysql) continue,
                         .numeric => if (mode == .mysql and self.column_typmods[column] == ast.mysql_unsigned_sum_typmod) {
-                            for (self.rows[0..self.row_count]) |*row| {
-                                const cell = &row.cells[column];
+                            for (0..self.row_count) |index| {
+                                const cell = &self.rowMut(index)[column];
                                 if (cell.* == .null_value) continue;
                                 if (cell.* != .numeric or cell.numeric.special != .finite or cell.numeric.dscale != 0 or
                                     cell.numeric.long or cell.numeric.coef() > std.math.maxInt(u128)) return error.TypeMismatch;
@@ -635,15 +717,17 @@ pub fn Database(comptime config: Config) type {
                     }
                     const identity = self.nominalColumnType(column);
                     if (identity != null and identity.?.representation == .flat_record) {
-                        for (self.rows[0..self.row_count]) |*row| {
-                            if (row.cells[column] == .null_value) continue;
+                        for (0..self.row_count) |index| {
+                            const cell = &self.rowMut(index)[column];
+                            if (cell.* == .null_value) continue;
                             var text: Text = .{};
-                            text.len = (try self.formatNominalTextIn(column, &row.cells[column], session, &text.bytes)).?;
-                            row.cells[column] = .{ .text = text };
+                            text.len = (try self.formatNominalTextIn(column, cell, session, &text.bytes)).?;
+                            cell.* = .{ .text = text };
                         }
                     } else {
-                        for (self.rows[0..self.row_count]) |*row| {
-                            row.cells[column] = try ValueIo.toText(&row.cells[column], false, session);
+                        for (0..self.row_count) |index| {
+                            const cell = &self.rowMut(index)[column];
+                            cell.* = try ValueIo.toText(cell, false, session);
                         }
                     }
                     const mysql_date = mode == .mysql and (self.column_types[column] == .date or
@@ -671,6 +755,7 @@ pub fn Database(comptime config: Config) type {
             pub fn clear(self: *Result, affected: usize) void {
                 self.values.used = 0;
                 self.column_count = 0;
+                self.row_width = 1;
                 self.row_count = 0;
                 self.affected_rows = affected;
                 self.mysql_insert_id = 0;
@@ -793,12 +878,12 @@ pub fn Database(comptime config: Config) type {
 
             pub fn copyFromChecked(self: *Result, source: *const Result) Error!void {
                 if (self == source) return;
-                if (source.row_count > self.rows.len) return error.RowCapacity;
+                if (source.row_count > self.rowCapacityFor(source.row_width)) return error.RowCapacity;
                 if (source.values.used != 0 and source.values.used > self.values.bytes.len) return error.WorkspaceCapacity;
                 self.copyHeader(source);
-                for (0..source.row_count) |row| {
-                    const output = self.rows[row].cells[0..source.column_count];
-                    const input = source.rows[row].cells[0..source.column_count];
+                for (0..source.row_count) |index| {
+                    const output = self.rowMut(index)[0..source.column_count];
+                    const input = source.row(index)[0..source.column_count];
                     if (source.values.used != 0) try self.copyCells(output, input) else @memcpy(output, input);
                 }
             }
@@ -806,6 +891,7 @@ pub fn Database(comptime config: Config) type {
             fn copyHeader(self: *Result, source: *const Result) void {
                 self.values.used = 0;
                 self.column_count = source.column_count;
+                self.row_width = source.row_width;
                 self.row_count = source.row_count;
                 self.affected_rows = source.affected_rows;
                 self.mysql_insert_id = source.mysql_insert_id;
@@ -941,7 +1027,7 @@ pub fn Database(comptime config: Config) type {
                 fn matches(slot: *const Slot, context: *const ReadContext, hash: u64, result: *const Result) bool {
                     return slot.state != .empty and slot.csn == context.snapshot.csn and slot.hash == hash and
                         slot.workspace_cells == context.workspace.query.cells.len and slot.workspace_refs == context.workspace.query.refs.len and
-                        slot.output_rows == result.rows.len and types.same(slot.key[0..slot.key_length], context.source) and
+                        slot.output_rows == result.boundRows() and types.same(slot.key[0..slot.key_length], context.source) and
                         types.same(slot.database[0..slot.database_length], context.session.database);
                 }
 
@@ -960,9 +1046,10 @@ pub fn Database(comptime config: Config) type {
                         if (context.session.control) |execution_control| if (execution_control.poll) |poll| try poll(execution_control.context);
                         const packed_values = self.cells(index);
                         X.writeHeader(select, result);
-                        for (result.rows[0..slot.row_count], 0..) |*row, row_index| {
+                        if (slot.row_count > result.rowCapacity()) return false;
+                        for (0..slot.row_count) |row_index| {
                             const packed_row = packed_values[row_index * select.count ..][0..select.count];
-                            for (row.cells[0..select.count], packed_row) |*cell, value| cell.* = .{ .integer = value };
+                            for (result.rowMut(row_index)[0..select.count], packed_row) |*cell, value| cell.* = .{ .integer = value };
                         }
                         result.row_count = slot.row_count;
                         _ = @atomicRmw(u64, &self.counters.hits, .Add, 1, .monotonic);
@@ -984,9 +1071,9 @@ pub fn Database(comptime config: Config) type {
                         if (matches(slot, context, hash, result)) {
                             if (slot.state == .published) return;
                             const packed_values = self.cells(index);
-                            for (result.rows[0..result.row_count], 0..) |*row, row_index| {
+                            for (0..result.row_count) |row_index| {
                                 const packed_row = packed_values[row_index * result.column_count ..][0..result.column_count];
-                                for (row.cells[0..result.column_count], packed_row) |*cell, *value| {
+                                for (result.row(row_index)[0..result.column_count], packed_row) |*cell, *value| {
                                     if (cell.* != .integer) return;
                                     value.* = cell.integer;
                                 }
@@ -1009,7 +1096,7 @@ pub fn Database(comptime config: Config) type {
                     @memcpy(slot.database[0..slot.database_length], context.session.database);
                     slot.workspace_cells = context.workspace.query.cells.len;
                     slot.workspace_refs = context.workspace.query.refs.len;
-                    slot.output_rows = result.rows.len;
+                    slot.output_rows = result.boundRows();
                     slot.state = .observed;
                 }
             };
@@ -1099,7 +1186,7 @@ pub fn Database(comptime config: Config) type {
                 var bytes: usize = 0;
                 const entry_offset = try appendLayout(&bytes, Entry, entries);
                 const key_offset = try appendLayout(&bytes, u8, key_bytes[0]);
-                const row_offset = if (config.external_results) try appendLayout(&bytes, Result.ResultRow, row_count[0]) else bytes;
+                const row_offset = if (config.external_results) try appendLayout(&bytes, [Result.default_width]Cell, row_count[0]) else bytes;
                 return .{ .entries = entries, .bytes = bytes, .entry_offset = entry_offset, .key_offset = key_offset,
                     .key_bytes = key_bytes[0], .row_offset = row_offset, .row_count = row_count[0] };
             }
@@ -1126,7 +1213,7 @@ pub fn Database(comptime config: Config) type {
                 if (bytes.len < memory.bytes) return error.WorkspaceCapacity;
                 const entry_storage = try storageView(Entry, bytes, memory.entry_offset, memory.entries);
                 const key_storage = bytes[memory.key_offset..][0..memory.key_bytes];
-                const row_storage: []Result.ResultRow = if (comptime config.external_results) try storageView(Result.ResultRow, bytes, memory.row_offset, memory.row_count) else &.{};
+                const row_storage: []Cell = if (comptime config.external_results) try storageView(Cell, bytes, memory.row_offset, memory.row_count * Result.default_width) else &.{};
                 try cache.init(db, entry_storage, key_storage, row_storage, rows_per_entry);
             }
 
@@ -1146,12 +1233,14 @@ pub fn Database(comptime config: Config) type {
             }
 
             /// Use a stable cache pointer for its lifetime. Each slot reserves
-            /// an equal part of keys and, for external results, row_storage.
+            /// an equal part of keys and, for external results, row_storage
+            /// (rows_per_entry rows at Result.default_width cells each; a
+            /// narrower result caches more rows, a wider one fewer).
             /// For inline results pass empty row_storage.
-            pub fn init(cache: *Cache, db: *const Self, entries: []Entry, keys: []u8, row_storage: []Result.ResultRow, rows_per_entry: usize) Error!void {
+            pub fn init(cache: *Cache, db: *const Self, entries: []Entry, keys: []u8, row_storage: []Cell, rows_per_entry: usize) Error!void {
                 if (entries.len == 0 or keys.len < entries.len or rows_per_entry == 0) return error.InvalidParameterValue;
                 if (comptime config.external_results) {
-                    if (rows_per_entry > row_storage.len / entries.len) return error.InvalidParameterValue;
+                    if (rows_per_entry > row_storage.len / entries.len / Result.default_width) return error.InvalidParameterValue;
                 } else if (row_storage.len != 0 or rows_per_entry > Result.default_row_capacity) return error.InvalidParameterValue;
                 const spans = [_]StorageSpan{ try ReadContext.objectSpan(cache), try StorageSpan.of(entries), try StorageSpan.of(keys), try StorageSpan.of(row_storage) };
                 for (spans, 0..) |part, index| {
@@ -1162,14 +1251,17 @@ pub fn Database(comptime config: Config) type {
                     .key_capacity = keys.len / entries.len, .rows_per_entry = rows_per_entry };
                 for (entries, 0..) |*entry, index| {
                     entry.valid = false;
-                    if (comptime config.external_results) entry.result.rows = row_storage[index * rows_per_entry ..][0..rows_per_entry];
+                    if (comptime config.external_results) {
+                        const span = rows_per_entry * Result.default_width;
+                        entry.result.cells = row_storage[index * span ..][0..span];
+                    }
                 }
             }
 
             fn validateContext(storage_spans: []const StorageSpan, context: *const ReadContext, result: *const Result) Error!void {
                 const spans = [_]StorageSpan{ try ReadContext.objectSpan(context), try ReadContext.objectSpan(result),
                     try StorageSpan.of(context.source), try StorageSpan.of(context.session.database), try StorageSpan.of(context.workspace.query.cells[0..]),
-                    try StorageSpan.of(context.workspace.query.refs[0..]), try StorageSpan.of(result.rows[0..]) };
+                    try StorageSpan.of(context.workspace.query.refs[0..]), try StorageSpan.of(result.cells[0..]) };
                 for (storage_spans) |part| {
                     for (spans) |other| if (ReadContext.overlaps(part, other)) return error.InvalidParameterValue;
                 }
@@ -1222,7 +1314,7 @@ pub fn Database(comptime config: Config) type {
                 const entry = &cache.entries[index];
                 return entry.valid and entry.csn == context.snapshot.csn and entry.hash == hash and entry.proven_ranges == key_material.proven_ranges and
                     entry.workspace_cells == context.workspace.query.cells.len and
-                    entry.workspace_refs == context.workspace.query.refs.len and entry.output_rows == result.rows.len and
+                    entry.workspace_refs == context.workspace.query.refs.len and entry.output_rows == result.boundRows() and
                     types.same(entry.database_name[0..entry.database_name_length], context.session.database) and
                     types.same(cache.key(index)[0..entry.key_length], key_material.bytes);
             }
@@ -1278,7 +1370,7 @@ pub fn Database(comptime config: Config) type {
                 const hot = &cache.hot[ticket.hot];
                 if (hot.sequence != ticket.sequence or !std.meta.eql(profile, hot.profile)) return false;
                 const entry = &cache.entries[hot.index];
-                if (!entry.valid or entry.csn != context.snapshot.csn or entry.output_rows != result.rows.len or
+                if (!entry.valid or entry.csn != context.snapshot.csn or entry.output_rows != result.boundRows() or
                     entry.workspace_cells != context.workspace.query.cells.len or entry.workspace_refs != context.workspace.query.refs.len or
                     !types.same(entry.database_name[0..entry.database_name_length], context.session.database)) return false;
                 try context.session.checkpoint();
@@ -1300,7 +1392,7 @@ pub fn Database(comptime config: Config) type {
                 for (first..@min(first + ways, cache.entries.len)) |index| {
                     if (!cache.sameKey(index, context, key_material, hash, result)) continue;
                     const entry = &cache.entries[index];
-                    if (entry.result.row_count > result.rows.len) return false;
+                    if (entry.result.row_count > result.rowCapacityFor(entry.result.row_width)) return false;
                     // A hit still honors a pending cancel before exposing rows.
                     if (context.session.control) |execution_control| {
                         if (execution_control.poll) |poll| try poll(execution_control.context);
@@ -1314,7 +1406,7 @@ pub fn Database(comptime config: Config) type {
             }
 
             fn put(cache: *Cache, context: *const ReadContext, key_material: Key, hash: u64, result: *const Result) Error!void {
-                if (result.command != .select or result.values.used != 0 or result.row_count > cache.rows_per_entry or !cache.tryPublish()) return;
+                if (result.command != .select or result.values.used != 0 or result.row_count * result.row_width > cache.rows_per_entry * Result.default_width or !cache.tryPublish()) return;
                 defer cache.finishPublication();
                 const first = cache.bucket(hash);
                 const end = @min(first + ways, cache.entries.len);
@@ -1351,7 +1443,7 @@ pub fn Database(comptime config: Config) type {
                 entry.database_name_length = context.session.database.len;
                 entry.workspace_cells = context.workspace.query.cells.len;
                 entry.workspace_refs = context.workspace.query.refs.len;
-                entry.output_rows = result.rows.len;
+                entry.output_rows = result.boundRows();
                 entry.csn = csn;
                 entry.hash = hash;
                 entry.valid = true;
@@ -2193,7 +2285,7 @@ pub fn Database(comptime config: Config) type {
                     if(config.external_workspace) try StorageSpan.of(cells) else empty,
                     if(config.external_storage) try StorageSpan.of(refs) else empty,
                     if(result) |out| try objectSpan(out) else empty,
-                    if(config.external_results and result!=null) try StorageSpan.of(result.?.rows) else empty};
+                    if(config.external_results and result!=null) try StorageSpan.of(result.?.cells) else empty};
                 const source_span=try StorageSpan.of(source);
                 for(mutable,0..) |part,index| {
                     if(overlaps(part,source_span)) return error.InvalidParameterValue;
@@ -2442,12 +2534,13 @@ pub fn Database(comptime config: Config) type {
 
             /// A detached call cannot own a scan across transport backpressure.
             /// The embedding must hand these plans to a transactional caller.
-            pub fn requiresResultStreaming(self: *const Context, capacity: usize) bool {
+            /// `cells`: the result's row cells (Result.cells.len).
+            pub fn requiresResultStreaming(self: *const Context, cells: usize) bool {
                 const prepared = self.prepared orelse return false;
                 const database = self.database orelse return false;
                 return switch (prepared) {
-                    .simple => |*select| streamableSelect(&database.tables, &self.workspace.nodes, select, capacity) or
-                        queryStreamable(&database.tables, select, capacity),
+                    .simple => |*select| streamableSelect(&database.tables, &self.workspace.nodes, select, cells) or
+                        queryStreamable(&database.tables, select, cells),
                     else => false,
                 };
             }
@@ -2739,7 +2832,7 @@ pub fn Database(comptime config: Config) type {
                 // statement recorded describes this one.
                 self.statementStarts();
                 try self.validate(db, source, result);
-                if (config.external_results and result.rows.len == 0) return error.InvalidParameterValue;
+                if (config.external_results and result.cells.len == 0) return error.InvalidParameterValue;
                 const table = &db.tables[plan.select.table.?];
                 if (key.* != .null_value) try V.validate(&table.columns[plan.column], key);
                 self.workspace.query.read_stats = .{};
@@ -2751,13 +2844,13 @@ pub fn Database(comptime config: Config) type {
             }
 
             pub fn run(self:*Context,result:*Result) Error!void {
-                return self.runWithCache(result, null) catch |err| self.failed(err, result.rows.len);
+                return self.runWithCache(result, null) catch |err| self.failed(err, result.boundRows());
             }
 
             /// Reuse a previously completed result when the caller already
             /// holds the same database read ownership required by run().
             pub fn runCached(self: *Context, result: *Result, cache: *ReadResultCache) Error!void {
-                return self.runWithCache(result, cache) catch |err| self.failed(err, result.rows.len);
+                return self.runWithCache(result, cache) catch |err| self.failed(err, result.boundRows());
             }
 
             const CacheHole = struct {
@@ -2891,7 +2984,7 @@ pub fn Database(comptime config: Config) type {
                 try self.validate(db,self.source,result);
                 if(self.preparation_error) |err| return err;
                 var plan=self.prepared orelse return error.InvalidParameterValue;
-                if(config.external_results and result.rows.len==0) return error.InvalidParameterValue;
+                if(config.external_results and result.cells.len == 0) return error.InvalidParameterValue;
                 if (plan == .cached) {
                     if (try ReadResultCache.copyProven(plan.cached, self, result, false)) {
                         self.last_result_reused = true;
@@ -4554,14 +4647,14 @@ pub fn Database(comptime config: Config) type {
             result.create_query_data = self.outcome.create_query_data;
             const returned = &self.outcome.returning;
             if (returned.count == 0) return;
-            result.column_count = returned.count;
+            result.setColumns(returned.count);
             result.non_null_columns = returned.non_null_columns;
             @memcpy(result.column_names[0..returned.count], returned.names[0..returned.count]);
             @memcpy(result.column_types[0..returned.count], returned.types[0..returned.count]);
             @memcpy(result.column_typmods[0..returned.count], returned.typmods[0..returned.count]);
             result.row_count = returned.rows;
             for (0..returned.rows) |row| {
-                @memcpy(result.rows[row].cells[0..returned.count], self.workspace.query.cells[returned.base + row * returned.count ..][0..returned.count]);
+                @memcpy(result.rowMut(row)[0..returned.count], self.workspace.query.cells[returned.base + row * returned.count ..][0..returned.count]);
             }
             // An enum column (a CALL's enum OUT parameter; B11 wave 6,
             // domain-routines lane) reports its enum type, as enumResult.
@@ -5186,10 +5279,10 @@ pub fn Database(comptime config: Config) type {
                 defer if (top) {
                     self.session.value_bytes = null;
                 };
-                self.statementBody(slot, source, result, options) catch |err| return self.limited(err, result.rows.len);
+                self.statementBody(slot, source, result, options) catch |err| return self.limited(err, result.boundRows());
                 return VS.ownResult(result);
             }
-            return self.statementBody(slot, source, result, options) catch |err| self.limited(err, result.rows.len);
+            return self.statementBody(slot, source, result, options) catch |err| self.limited(err, result.boundRows());
         }
 
         fn statementBody(self: *Self, slot: u16, source: []const u8, result: *Result, options: StatementOptions) Error!void {
@@ -5200,7 +5293,7 @@ pub fn Database(comptime config: Config) type {
             if (!options.@"resume") self.clearMessages();
             self.activity_query = source;
             defer self.activity_query = "";
-            if (comptime config.external_results) if (result.rows.len == 0) return error.InvalidParameterValue;
+            if (comptime config.external_results) if (result.cells.len == 0) return error.InvalidParameterValue;
             if (comptime config.external_workspace) if (self.workspace.query.cells.len == 0) return error.InvalidParameterValue;
             if (comptime config.external_storage) if (self.workspace.query.refs.len == 0) return error.InvalidParameterValue;
             if (!self.active(slot)) return error.NoActiveTransaction;
@@ -5708,9 +5801,9 @@ pub fn Database(comptime config: Config) type {
                 self.outcome.mysql_insert_id = if (tx.mysql_first_generated != 0) tx.mysql_first_generated else tx.mysql_explicit_insert_id;
             }
             switch (bound.*) {
-                .insert => |*insert| if (insert.returning.count != 0) try self.returnRows(slot, source, &insert.returning, insert.table, insert.plan == ast.none, result.rows.len, snap),
-                .update => |*update| if (update.returning.count != 0) try self.returnRows(slot, source, &update.returning, update.table, true, result.rows.len, snap),
-                .delete => |*delete| if (delete.returning.count != 0) try self.returnRows(slot, source, &delete.returning, delete.table, true, result.rows.len, snap),
+                .insert => |*insert| if (insert.returning.count != 0) try self.returnRows(slot, source, &insert.returning, insert.table, insert.plan == ast.none, result.cells.len, snap),
+                .update => |*update| if (update.returning.count != 0) try self.returnRows(slot, source, &update.returning, update.table, true, result.cells.len, snap),
+                .delete => |*delete| if (delete.returning.count != 0) try self.returnRows(slot, source, &delete.returning, delete.table, true, result.cells.len, snap),
                 else => {},
             }
         }
@@ -5847,8 +5940,8 @@ pub fn Database(comptime config: Config) type {
             self.family_returning = command;
             defer self.family_returning = .none;
             switch (bound) {
-                .update => |*update| try self.returnRows(slot, source, &update.returning, root, true, result.rows.len, snap),
-                .delete => |*delete| try self.returnRows(slot, source, &delete.returning, root, true, result.rows.len, snap),
+                .update => |*update| try self.returnRows(slot, source, &update.returning, root, true, result.cells.len, snap),
+                .delete => |*delete| try self.returnRows(slot, source, &delete.returning, root, true, result.cells.len, snap),
                 else => return error.UnsupportedStatement,
             }
         }
@@ -5926,7 +6019,8 @@ pub fn Database(comptime config: Config) type {
         /// A single-table SELECT a `.query` result scan can stream: any
         /// WHERE and targets, LIMIT and ORDER BY; not a key lookup or a
         /// locking read, and only when its rows can outgrow `capacity`.
-        fn queryStreamable(tables: []const S.Table, select: *const B.Select, capacity: usize) bool {
+        fn queryStreamable(tables: []const S.Table, select: *const B.Select, cells: usize) bool {
+            const capacity = cells / @max(select.count, 1);
             const index = select.table orelse return false;
             const table = &tables[index];
             if (select.limit <= capacity or table.row_high <= capacity) return false;
@@ -5954,7 +6048,8 @@ pub fn Database(comptime config: Config) type {
             return hash.final();
         }
 
-        fn streamableSelect(tables: []const S.Table, pool: *const A.Pool, select: *const B.Select, capacity: usize) bool {
+        fn streamableSelect(tables: []const S.Table, pool: *const A.Pool, select: *const B.Select, cells: usize) bool {
+            const capacity = cells / @max(select.count, 1);
             const index = select.table orelse return false;
             const table = &tables[index];
             if (select.where != ast.none or select.key != ast.none or select.order_count != 0 or
@@ -5978,8 +6073,10 @@ pub fn Database(comptime config: Config) type {
             const table = &self.tables[scan.table];
             if (tx.epoch != scan.snapshot.epoch or hold.table != scan.table or !table.live or table.oid != scan.oid)
                 return error.ObjectNotInPrerequisiteState;
-            const count = @min(result.rows.len, maximum);
-            if (count == 0 or result.column_count != scan.width) return error.InvalidParameterValue;
+            if (result.column_count != scan.width) return error.InvalidParameterValue;
+            result.setColumns(scan.width);
+            const count = @min(result.rowCapacity(), maximum);
+            if (count == 0) return error.InvalidParameterValue;
             tx.running_snap = scan.snapshot;
             defer tx.running_snap = null;
             self.installRole();
@@ -5999,7 +6096,7 @@ pub fn Database(comptime config: Config) type {
                 const row = S.borrowVersionRow(table, version, &row_scratch);
                 const values_start = result.values.used;
                 for (scan.columns[0..scan.width], 0..) |column, position| {
-                    result.copyCells(result.rows[result.row_count].cells[position..][0..1], row[column..][0..1]) catch |err| {
+                    result.copyCells(result.rowMut(result.row_count)[position..][0..1], row[column..][0..1]) catch |err| {
                         result.values.used = values_start;
                         // Retry this row in a fresh batch. A single row that
                         // cannot fit remains an explicit capacity error.
@@ -6032,7 +6129,7 @@ pub fn Database(comptime config: Config) type {
             }
             if (tx.epoch != scan.snapshot.epoch) return error.ObjectNotInPrerequisiteState;
             if (source.len != scan.source_len or std.hash.Wyhash.hash(0, source) != scan.source_hash) return error.ObjectNotInPrerequisiteState;
-            if (@min(result.rows.len, maximum) == 0) return error.InvalidParameterValue;
+            if (@min(result.cells.len, maximum) == 0) return error.InvalidParameterValue;
             if (self.result_scan_capture != null or self.result_scan_resume != null) return error.ObjectNotInPrerequisiteState;
             self.result_scan_resume = scan;
             self.result_scan_maximum = maximum;
@@ -6134,7 +6231,7 @@ pub fn Database(comptime config: Config) type {
             if (comptime @TypeOf(output) == *Result) if (self.cursor_stream_capture) |stream| {
                 // DECLARE of a query a cursor can stream (cursorStreams).
                 self.cursor_stream_capture = null;
-                if (self.nested_depth == 0 and self.routine_depth == 0 and self.cursorStreams(stream.always, select, output.rows.len)) {
+                if (self.nested_depth == 0 and self.routine_depth == 0 and self.cursorStreams(stream.always, select, output.cells.len)) {
                     if (try self.startQueryScan(source, select, snap, &stream.scan, output)) return;
                 }
             };
@@ -6144,13 +6241,13 @@ pub fn Database(comptime config: Config) type {
             };
             if (comptime @TypeOf(output) == *Result) if (self.result_scan_capture) |scan| {
                 if (self.nested_depth == 0 and self.routine_depth == 0 and self.cursor_capture == null and
-                    !streamableSelect(self.tables[0..], &self.workspace.nodes, select, output.rows.len) and
-                    queryStreamable(self.tables[0..], select, output.rows.len))
+                    !streamableSelect(self.tables[0..], &self.workspace.nodes, select, output.cells.len) and
+                    queryStreamable(self.tables[0..], select, output.cells.len))
                 {
                     if (try self.captureQueryScan(slot, source, select, snap, scan, output)) return;
                 }
                 if (self.nested_depth == 0 and self.routine_depth == 0 and self.cursor_capture == null and
-                    streamableSelect(self.tables[0..], &self.workspace.nodes, select, output.rows.len))
+                    streamableSelect(self.tables[0..], &self.workspace.nodes, select, output.cells.len))
                 {
                     const table = &self.tables[select.table.?];
                     scan.* = .{ .active = true, .table = select.table.?, .oid = table.oid,
@@ -6214,7 +6311,7 @@ pub fn Database(comptime config: Config) type {
         fn explainHeader(result: *Result) void {
             result.clear(0);
             result.command = .explain;
-            result.column_count = 1;
+            result.setColumns(1);
             var name: Name = .{ .len = @min(config.name_bytes, explain_column.len) };
             @memcpy(name.bytes[0..name.len], explain_column[0..name.len]);
             result.column_names[0] = name;
@@ -6241,7 +6338,7 @@ pub fn Database(comptime config: Config) type {
             const minimum_capacity = prefix.len + max_label + 1 + suffix.len +
                 if (options.analyze) actual_rows.len + max_digits + actual_loops.len else 0;
             if (config.text_bytes < minimum_capacity) return error.TextCapacity;
-            if (result.rows.len == 0) return error.RowCapacity;
+            if (result.cells.len == 0) return error.RowCapacity;
 
             var observation: X.SelectObservation = .{ .operation = .select_plan };
             switch (bound.*) {
@@ -6272,7 +6369,7 @@ pub fn Database(comptime config: Config) type {
             }
             text.add(suffix);
             explainHeader(result);
-            result.rows[0].cells[0] = nameCell(text.slice());
+            result.rowMut(0)[0] = nameCell(text.slice());
             result.row_count = 1;
             self.outcome = .{ .command = .explain, .noop = true };
         }
@@ -6287,7 +6384,7 @@ pub fn Database(comptime config: Config) type {
             costs: bool,
             fn line(self: *ExplainLines, depth: usize, child: bool, text: []const u8, rows: ?usize, width: usize) Error!void {
                 const result = self.result;
-                if (result.row_count == result.rows.len) return error.RowCapacity;
+                if (result.row_count == result.rowCapacity()) return error.RowCapacity;
                 var buffer: [256]u8 = undefined;
                 var writer: CatalogTextWriter = .{ .out = &buffer };
                 const indent = if (depth == 0) 0 else 6 * (depth - 1) + 2;
@@ -6299,18 +6396,18 @@ pub fn Database(comptime config: Config) type {
                     writer.add("  (cost=0.00..0.00 rows=");
                     writer.add(std.fmt.bufPrint(&digits, "{d} width={d})", .{ count, width }) catch "0 width=0)");
                 };
-                result.rows[result.row_count].cells[0] = nameCell(writer.slice());
+                result.rowMut(result.row_count)[0] = nameCell(writer.slice());
                 result.row_count += 1;
             }
             /// A property line (Sort Key, Group Key, CTE ...) of a node at `depth`.
             fn property(self: *ExplainLines, depth: usize, text: []const u8) Error!void {
                 const result = self.result;
-                if (result.row_count == result.rows.len) return error.RowCapacity;
+                if (result.row_count == result.rowCapacity()) return error.RowCapacity;
                 var buffer: [256]u8 = undefined;
                 var writer: CatalogTextWriter = .{ .out = &buffer };
                 for (0..6 * depth + 2) |_| writer.add(" ");
                 writer.add(text);
-                result.rows[result.row_count].cells[0] = nameCell(writer.slice());
+                result.rowMut(result.row_count)[0] = nameCell(writer.slice());
                 result.row_count += 1;
             }
         };
@@ -6324,7 +6421,7 @@ pub fn Database(comptime config: Config) type {
         /// returned on the top node, then Planning / Execution Time.
         noinline fn explainText(self: *Self, slot: u16, source: []const u8, bound: *const B.Bound, snap: Snapshot, result: *Result, options: P.Explain) Error!void {
             if (self.dialect != .postgres) return error.UnsupportedStatement;
-            if (result.rows.len == 0) return error.RowCapacity;
+            if (result.cells.len == 0) return error.RowCapacity;
             const started = if (self.session.clock) |clock| clock() else null;
             var observation: X.SelectObservation = .{ .operation = .select_plan };
             switch (bound.*) {
@@ -6342,7 +6439,7 @@ pub fn Database(comptime config: Config) type {
             const finished = if (self.session.clock) |clock| clock() else null;
             result.clear(0);
             result.command = .explain;
-            result.column_count = 1;
+            result.setColumns(1);
             var name: Name = .{ .len = @min(config.name_bytes, explain_column.len) };
             @memcpy(name.bytes[0..name.len], explain_column[0..name.len]);
             result.column_names[0] = name;
@@ -6358,21 +6455,21 @@ pub fn Database(comptime config: Config) type {
                 // The top node's actual rows (PostgreSQL 18 prints two decimals).
                 var buffer: [256]u8 = undefined;
                 var writer: CatalogTextWriter = .{ .out = &buffer };
-                writer.add(result.rows[0].cells[0].text.slice());
+                writer.add(result.row(0)[0].text.slice());
                 var digits: [96]u8 = undefined;
                 const elapsed: u64 = if (started != null and finished != null) @intCast(@max(finished.? - started.?, 0)) else 0;
                 writer.add(std.fmt.bufPrint(&digits, " (actual time=0.000..{d}.{d:0>3} rows={d}.00 loops=1)", .{ @divTrunc(elapsed, 1000), @rem(elapsed, 1000), observation.rows }) catch "");
-                result.rows[0].cells[0] = nameCell(writer.slice());
+                result.rowMut(0)[0] = nameCell(writer.slice());
             }
             if (options.summary orelse options.analyze) {
                 try lines.property(0, "Planning Time: 0.000 ms");
-                result.rows[result.row_count - 1].cells[0] = nameCell("Planning Time: 0.000 ms");
+                result.rowMut(result.row_count - 1)[0] = nameCell("Planning Time: 0.000 ms");
                 if (options.analyze) {
                     var buffer: [64]u8 = undefined;
                     const elapsed: u64 = if (started != null and finished != null) @intCast(@max(finished.? - started.?, 0)) else 0;
                     const text = std.fmt.bufPrint(&buffer, "Execution Time: {d}.{d:0>3} ms", .{ @divTrunc(elapsed, 1000), @rem(elapsed, 1000) }) catch "Execution Time: 0.000 ms";
                     try lines.property(0, text);
-                    result.rows[result.row_count - 1].cells[0] = nameCell(text);
+                    result.rowMut(result.row_count - 1)[0] = nameCell(text);
                 }
             }
             self.outcome = .{ .command = .explain, .noop = true };
@@ -6676,7 +6773,7 @@ pub fn Database(comptime config: Config) type {
         /// The statement's write slice survives a park, so a resumed
         /// statement emits every row exactly once. Every value is computed
         /// into the workspace first; a failure leaves the result untouched.
-        fn returnRows(self: *Self, slot: u16, source: []const u8, list: *const B.Returning, table_index: usize, fresh: bool, result_capacity: usize, snap: Snapshot) Error!void {
+        fn returnRows(self: *Self, slot: u16, source: []const u8, list: *const B.Returning, table_index: usize, fresh: bool, result_cells: usize, snap: Snapshot) Error!void {
             const cid = snap.cid;
             const tx = &self.txs[slot];
             // The statement's own writes (a routine's statement starts
@@ -6688,7 +6785,7 @@ pub fn Database(comptime config: Config) type {
                 count += 1;
             };
             if (list.output and count != self.outcome.affected) return error.UnsupportedStatement;
-            if (count > result_capacity) return self.resultFull();
+            if (count > result_cells / @max(list.count, 1)) return self.resultFull();
             const work = &self.workspace.query;
             var ctx = self.evalContext(source);
             // Subqueries in RETURNING (B11 wave 5) read the statement
@@ -11093,8 +11190,8 @@ pub fn Database(comptime config: Config) type {
                 const scalar = data_type == .enum_value;
                 if (!scalar and types.elementData(data_type) != .enum_value) continue;
                 var type_oid: u32 = if (result.column_typmods[column] > 0) @intCast(result.column_typmods[column]) else 0;
-                for (result.rows[0..result.row_count]) |*row| {
-                    const cell = &row.cells[column];
+                for (0..result.row_count) |row_index| {
+                    const cell = &result.rowMut(row_index)[column];
                     switch (cell.*) {
                         .enum_value => |label| {
                             if (type_oid == 0) type_oid = label.type_oid;
@@ -24695,18 +24792,18 @@ pub fn Database(comptime config: Config) type {
         fn showSetting(self: *Self, slot: ?u16, name: []const u8, result: *Result) Error!void {
             var text: Text = .{};
             text.len = self.settingText(slot, name, &text.bytes) catch |err| return self.settingFailure(err, name, "");
-            if (comptime config.external_results) if (result.rows.len == 0) return error.RowCapacity;
+            if (comptime config.external_results) if (result.cells.len == 0) return error.RowCapacity;
             const length = @min(name.len, config.name_bytes);
             result.clear(0);
             result.command = .show;
-            result.column_count = 1;
+            result.setColumns(1);
             result.column_names[0] = .{ .len = length };
             @memcpy(result.column_names[0].bytes[0..length], name[0..length]);
             for (result.column_names[0].bytes[0..length]) |*byte| byte.* = types.lower(byte.*);
             result.column_types[0] = .text;
             result.column_typmods[0] = -1;
             result.row_count = 1;
-            result.rows[0].cells[0] = .{ .text = text };
+            result.rowMut(0)[0] = .{ .text = text };
         }
 
         fn setCharacteristics(self: *Self, slot: ?u16, modes: ast.Characteristics) Error!void {
@@ -26070,7 +26167,7 @@ pub fn Database(comptime config: Config) type {
             if (result.values.used > values.available().len) return error.SessionCapacity;
             for (0..rows) |row| {
                 const destination = self.cursors.rows[self.cursors.used_rows + row].cells[0..columns];
-                const input = result.rows[row].cells[0..columns];
+                const input = result.row(row)[0..columns];
                 // Stored values (value-heap lane) are copied too: a cursor
                 // row never keeps a heap or statement handle.
                 if (result.values.used == 0 and !self.value_heap.enabled()) {
@@ -26142,7 +26239,7 @@ pub fn Database(comptime config: Config) type {
             const columns = cursor.column_count;
             result.clear(0);
             result.command = .fetch;
-            result.column_count = columns;
+            result.setColumns(columns);
             @memcpy(result.column_names[0..columns], cursor.names[0..columns]);
             @memcpy(result.column_types[0..columns], cursor.column_types[0..columns]);
             @memcpy(result.column_typmods[0..columns], cursor.typmods[0..columns]);
@@ -26167,7 +26264,7 @@ pub fn Database(comptime config: Config) type {
                 self.outcome = .{ .affected = step.rows, .command = .move };
                 return;
             }
-            if (step.rows > result.rows.len) {
+            if (step.rows > result.rowCapacityFor(cursor.column_count)) {
                 // Forward rows past the result stream in batches.
                 if (!step.backward and self.streamingFetch()) return self.startFetchStream(slot, index, step.rows, result);
                 return self.resultFull();
@@ -26183,7 +26280,7 @@ pub fn Database(comptime config: Config) type {
         fn cursorColumns(cursor: *const Sess.Cursor, result: *Result) void {
             const columns = cursor.column_count;
             result.command = .fetch;
-            result.column_count = columns;
+            result.setColumns(columns);
             @memcpy(result.column_names[0..columns], cursor.names[0..columns]);
             @memcpy(result.column_types[0..columns], cursor.column_types[0..columns]);
             @memcpy(result.column_typmods[0..columns], cursor.typmods[0..columns]);
@@ -26195,7 +26292,7 @@ pub fn Database(comptime config: Config) type {
             const columns = cursor.column_count;
             for (0..step.rows) |row| {
                 const at = if (step.backward) step.first - row else step.first + row;
-                const output = result.rows[row].cells[0..columns];
+                const output = result.rowMut(row)[0..columns];
                 const input = self.cursors.rows[cursor.base + at - 1].cells[0..columns];
                 if (cursor.value_len != 0) try result.copyCells(output, input) else @memcpy(output, input);
             }
@@ -26229,7 +26326,7 @@ pub fn Database(comptime config: Config) type {
             const cursor = &self.cursors.slots[index];
             if (!cursor.used or cursor.session != state.id or cursor.serial != scan.cursor_serial) return error.PortalNotFound;
             self.result_scan_resumed = true;
-            const want: usize = @intCast(@min(scan.remaining, @as(u64, @min(self.result_scan_maximum, result.rows.len))));
+            const want: usize = @intCast(@min(scan.remaining, @as(u64, @min(self.result_scan_maximum, result.rowCapacityFor(cursor.column_count)))));
             var got: usize = 0;
             var ended = false;
             if (self.cursorStreamOf(index)) |stream| {
@@ -26298,11 +26395,11 @@ pub fn Database(comptime config: Config) type {
                     try self.seekStream(slot, index, stream, start, result);
                     if (stream.scan.total < start) {
                         landed = stream.total.? + 1;
-                    } else if (step.rows > result.rows.len and self.streamingFetch()) {
+                    } else if (step.rows > result.rowCapacityFor(cursor.column_count) and self.streamingFetch()) {
                         cursor.position = start;
                         return self.startFetchStream(slot, index, step.rows, result);
                     } else {
-                        const take = @min(step.rows, result.rows.len);
+                        const take = @min(step.rows, result.rowCapacityFor(cursor.column_count));
                         rows = try self.streamRows(slot, index, stream, take, result);
                         if (rows < take and !stream.scan.exhausted()) return error.WorkspaceCapacity;
                         if (rows < step.rows) {
@@ -26320,11 +26417,11 @@ pub fn Database(comptime config: Config) type {
                         current = stream.last_rowid;
                     }
                 } else {
-                    if (step.rows > result.rows.len) return self.resultFull();
+                    if (step.rows > result.rowCapacityFor(cursor.column_count)) return self.resultFull();
                     try self.seekStream(slot, index, stream, step.first - step.rows, result);
                     rows = try self.streamRows(slot, index, stream, step.rows, result);
                     if (rows != step.rows) return error.WorkspaceCapacity;
-                    std.mem.reverse(Result.ResultRow, result.rows[0..rows]);
+                    result.reverseRows(rows);
                     if (landed >= 1) current = stream.first_rowid;
                 }
             }
@@ -26385,7 +26482,8 @@ pub fn Database(comptime config: Config) type {
         /// `.query` scan reads): NO SCROLL always, other cursors when their
         /// rows could outgrow the result or the session's share of the
         /// cursor row pool (RB-15), which then stays free for others.
-        fn cursorStreams(self: *Self, always: bool, select: *const B.Select, capacity: usize) bool {
+        fn cursorStreams(self: *Self, always: bool, select: *const B.Select, cells: usize) bool {
+            const capacity = cells / @max(select.count, 1);
             if (!scanStreamable(self.tables[0..], select)) return false;
             if (always) return true;
             const bound: u64 = @min(@as(u64, self.tables[select.table.?].row_high), select.limit);
@@ -26491,7 +26589,7 @@ pub fn Database(comptime config: Config) type {
                 stream.last_rowid = null;
             }
             while (stream.scan.total < goal and !stream.scan.exhausted()) {
-                const got = try self.streamRows(slot, index, stream, @min(goal - stream.scan.total, result.rows.len), result);
+                const got = try self.streamRows(slot, index, stream, @min(goal - stream.scan.total, result.rowCapacityFor(self.cursors.slots[index].column_count)), result);
                 if (got == 0 and !stream.scan.exhausted()) return error.WorkspaceCapacity;
             }
             if (stream.scan.exhausted()) stream.total = stream.scan.total;
@@ -27524,7 +27622,7 @@ pub fn Database(comptime config: Config) type {
                 out.rows = rows;
                 out.count = columns;
                 if (rows != 0 and !out.rows_only) for (0..columns) |column| {
-                    out.cells[column] = try ownCell(result.rows[0].cells[column]);
+                    out.cells[column] = try ownCell(result.row(0)[column]);
                     out.tys[column] = tys[column];
                     out.names[column] = result.column_names[column];
                 };
@@ -30771,7 +30869,7 @@ pub fn Database(comptime config: Config) type {
 
         fn stageReturning(self: *Self, source: []const u8, list: *const B.Returning, row: *const E.Row, staged: *ViewStaging, capacity: usize) Error!void {
             if (list.count == 0) return;
-            if (staged.rows >= capacity) return error.RowCapacity;
+            if (staged.rows >= capacity / @max(list.count, 1)) return error.RowCapacity;
             const work = &self.workspace.query;
             const at = try X.stageCells(work, list.count);
             if (staged.rows == 0) staged.base = at else if (at != staged.base + staged.rows * list.count) return error.WorkspaceCapacity;
@@ -30835,7 +30933,7 @@ pub fn Database(comptime config: Config) type {
             const table = &self.tables[view];
             var ctx = self.evalContext(source);
             const derived: D.Derived = .{ .defaults = &insert.defaults, .generated = &insert.generated, .checks = &insert.checks };
-            const capacity = self.routine_result.?.rows.len;
+            const capacity = self.routine_result.?.cells.len;
             var affected: usize = 0;
             if (insert.plan != ast.none) {
                 const work = &self.workspace.query;
@@ -30883,7 +30981,7 @@ pub fn Database(comptime config: Config) type {
             var ctx = self.evalContext(source);
             const derived: D.Derived = .{ .defaults = &update.defaults, .generated = &update.generated, .checks = &update.checks };
             const joined = try self.joinedRows(source, update.from, &update.offsets, snap);
-            const capacity = self.routine_result.?.rows.len;
+            const capacity = self.routine_result.?.cells.len;
             var affected: usize = 0;
             for (0..rows.count) |index| {
                 try self.session.checkpoint();
@@ -30904,7 +31002,7 @@ pub fn Database(comptime config: Config) type {
             const table = &self.tables[view];
             var ctx = self.evalContext(source);
             const joined = try self.joinedRows(source, delete.using, &delete.offsets, snap);
-            const capacity = self.routine_result.?.rows.len;
+            const capacity = self.routine_result.?.cells.len;
             var affected: usize = 0;
             for (0..rows.count) |index| {
                 try self.session.checkpoint();
@@ -31823,7 +31921,7 @@ pub fn Database(comptime config: Config) type {
                     work.cells[low + index * width + column] = try ownCell(switch (rows) {
                         .list => |list| X.rowAt(work, list, index)[column],
                         .returned => |returned| work.cells[returned.base + index * width + column],
-                        .result => |result| result.rows[index].cells[column],
+                        .result => |result| result.row(index)[column],
                     });
                 }
             }
@@ -31990,7 +32088,7 @@ pub fn Database(comptime config: Config) type {
                     const from = switch (rows) {
                         .list => |list| X.rowAt(work, list, row)[column],
                         .returned => |returned| work.cells[returned.base + row * width + column],
-                        .result => |result| result.rows[row].cells[column],
+                        .result => |result| result.row(row)[column],
                     };
                     to.* = if (V.outOfLine(&from)) |bytes| V.relocated(&from, values.copy(bytes) catch return error.SessionCapacity) else from;
                 }
@@ -33531,7 +33629,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         pub fn describeIn(self: *Self, slot: ?u16, source: []const u8, result: *Result) Error!void {
-            return self.describeBody(slot, source, result) catch |err| self.limited(err, result.rows.len);
+            return self.describeBody(slot, source, result) catch |err| self.limited(err, result.boundRows());
         }
 
         fn describeBody(self: *Self, slot: ?u16, source: []const u8, result: *Result) Error!void {
@@ -33611,14 +33709,14 @@ pub fn Database(comptime config: Config) type {
                 else => null,
             };
             if (returning) |list| {
-                result.column_count = list.count;
+                result.setColumns(list.count);
                 result.non_null_columns = list.non_null_columns;
                 @memcpy(result.column_names[0..list.count], list.names[0..list.count]);
                 @memcpy(result.column_types[0..list.count], list.types[0..list.count]);
                 @memcpy(result.column_typmods[0..list.count], list.typmods[0..list.count]);
             }
             if (bound == .select) {
-                result.column_count = bound.select.count;
+                result.setColumns(bound.select.count);
                 result.non_null_columns = bound.select.non_null_columns;
                 if (bound.select.has_nominal_types) result.setNominalTypes(bound.select.nominal_types[0..bound.select.count]);
                 for (0..bound.select.count) |index| {
@@ -33629,7 +33727,7 @@ pub fn Database(comptime config: Config) type {
             }
             if (bound == .query) {
                 const plan = &self.workspace.plans.items[bound.query];
-                result.column_count = plan.count;
+                result.setColumns(plan.count);
                 result.non_null_columns = plan.non_null_columns;
                 for (0..plan.count) |index| {
                     result.column_names[index] = plan.names[index];

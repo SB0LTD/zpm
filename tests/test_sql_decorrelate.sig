@@ -59,8 +59,8 @@ fn worked(source: []const u8) !u64 {
 fn sequence() !u64 {
     var code: u64 = 0xcbf29ce484222325;
     var buffer: [DB.Io.format_bytes]u8 = undefined;
-    for (r.rows[0..r.row_count]) |*row| {
-        for (row.cells[0..r.column_count]) |*cell| {
+    for (0..r.row_count) |row_index| {
+        for (r.row(row_index)[0..r.column_count]) |*cell| {
             const text = if (cell.* == .null_value) "\x00N" else try DB.Io.format(cell, false, &db.session, &buffer);
             for (text) |byte| code = (code ^ byte) *% 0x100000001b3;
             code = (code ^ 0x1f) *% 0x100000001b3;
@@ -71,12 +71,12 @@ fn sequence() !u64 {
 }
 
 fn integer(row: usize, column: usize) i64 {
-    const cell = r.rows[row].cells[column];
+    const cell = r.row(row)[column];
     return switch (cell) {
         .integer => |v| v,
         .numeric => blk: {
             var buffer: [DB.Io.format_bytes]u8 = undefined;
-            const text = DB.Io.format(&r.rows[row].cells[column], false, &db.session, &buffer) catch break :blk -999;
+            const text = DB.Io.format(&r.row(row)[column], false, &db.session, &buffer) catch break :blk -999;
             break :blk std.fmt.parseInt(i64, text, 10) catch -999;
         },
         else => -998,
@@ -213,7 +213,7 @@ fn errors() !void {
         // The failing row (b.id = 1, key 53) belongs to a key no outer
         // row of this statement asks for.
         try run("SELECT count(*) FROM a WHERE a.k NOT IN (53)");
-        const asked: usize = @intCast(r.rows[0].cells[0].integer);
+        const asked: usize = @intCast(r.row(0)[0].integer);
         try run("SELECT a.id, (SELECT sum(100 / (b.id - 1)) FROM b WHERE b.k = a.k) FROM a WHERE a.k NOT IN (53) ORDER BY a.id");
         try check(asked > 500 and r.row_count == asked);
         try rejects("SELECT a.id, (SELECT sum(100 / (b.id - 1)) FROM b WHERE b.k = a.k) FROM a", error.DivisionByZero);
@@ -232,13 +232,13 @@ fn dml() !void {
     try run("UPDATE u SET n = (SELECT count(*) FROM b WHERE b.k = u.k)");
     try check(r.affected_rows == 600);
     try run("SELECT count(*), sum(n) FROM u");
-    const total = r.rows[0].cells[1].integer;
+    const total = r.row(0)[1].integer;
     try run("SELECT sum((SELECT count(*) FROM b WHERE b.k = a.k)) FROM a");
     try check(integer(0, 0) == total);
     try run("DELETE FROM u WHERE EXISTS (SELECT 1 FROM b WHERE b.k = u.k AND b.g = 1)");
     const deleted = r.affected_rows;
     try run("SELECT count(*) FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.k = a.k AND b.g = 1)");
-    try check(r.rows[0].cells[0].integer == @as(i64, @intCast(deleted)));
+    try check(r.row(0)[0].integer == @as(i64, @intCast(deleted)));
     try run("DROP TABLE u");
 }
 
@@ -275,7 +275,7 @@ fn capacity() !void {
             std.debug.print("{s}: {s} after {d} passes, {d} whole reads, {d} probes\n", .{ source, @errorName(err), failed.decor_passes, failed.decor_rescans, failed.decor_probes });
             return err;
         };
-        try check(small_result.row_count == rows and small_result.rows[rows - 1].cells[1].integer == 2);
+        try check(small_result.row_count == rows and small_result.row(rows - 1)[1].integer == 2);
         const seen = small.workspace.query.stream_stats;
         if (seen.decor_rescans != 1 or seen.decor_passes == 0 or seen.decor_passes > 8) std.debug.print("class mode: {d} whole reads, {d} passes\n", .{ seen.decor_rescans, seen.decor_passes });
         try check(seen.decor_builds == 0 and seen.decor_rescans == 1 and seen.decor_passes >= 1 and seen.decor_passes <= 8);
@@ -295,20 +295,20 @@ fn capacity() !void {
         small.session.control = &control;
         defer small.session.control = null;
         try smallRun("SELECT count(*), sum((SELECT count(*) FROM t WHERE t.k = w.k))::bigint FROM w");
-        try check(small_result.row_count == 1 and small_result.rows[0].cells[0].integer == 600);
+        try check(small_result.row_count == 1 and small_result.row(0)[0].integer == 600);
         const seen = small.workspace.query.stream_stats;
         const passes = seen.decor_passes;
         if (passes < 4 or passes > 96 or control.used > passes * (600 + 1200) * 8 or control.used >= 720000 / 2) std.debug.print("in passes: {d} passes, work {d}, {d} whole reads\n", .{ passes, control.used, seen.decor_rescans });
         try check(seen.decor_builds == 0 and passes >= 4 and passes <= 96 and seen.decor_rescans == 1);
         try check(control.used <= passes * (600 + 1200) * 8 and control.used < 720000 / 2);
     }
-    try check(small_result.rows[0].cells[1].integer == 1198);
+    try check(small_result.row(0)[1].integer == 1198);
     // Two blocks of one statement in class mode, each in its own room.
     try smallRun("SELECT w.id, (SELECT count(*) FROM t WHERE t.k = w.k), EXISTS (SELECT 1 FROM t WHERE t.k = w.k AND t.v > 600) FROM w WHERE w.id % 15 = 0");
     try check(small_result.row_count == 40);
-    for (small_result.rows[0..40], 1..) |row, nth| {
+    for (0..40, 1..) |row_index, nth| {
         // Keys 15 .. 585 have two rows, one of them with v > 600; 600 has none.
-        try check(row.cells[1].integer == @as(i64, if (nth == 40) 0 else 2) and row.cells[2].boolean == (nth != 40));
+        try check(small_result.row(row_index)[1].integer == @as(i64, if (nth == 40) 0 else 2) and small_result.row(row_index)[2].boolean == (nth != 40));
     }
     try check(small.workspace.query.stream_stats.decor_passes >= 2);
     // Outer rows in another order than their keys. Under an aggregate the
@@ -342,8 +342,8 @@ fn capacity() !void {
         try smallRun(source);
         const seen = small.workspace.query.stream_stats;
         const passes = seen.decor_passes + seen.memo_passes;
-        if (small_result.rows[0].cells[0].integer != wanted[0] or small_result.rows[0].cells[1].integer != wanted[1] or seen.class_orders != 1 or passes > 96 or control.used >= 720000 / 2) std.debug.print("{s}: {d} {d}, {d} class orders, {d} passes, work {d}\n", .{ source, small_result.rows[0].cells[0].integer, small_result.rows[0].cells[1].integer, seen.class_orders, passes, control.used });
-        try check(small_result.row_count == 1 and small_result.rows[0].cells[0].integer == wanted[0] and small_result.rows[0].cells[1].integer == wanted[1]);
+        if (small_result.row(0)[0].integer != wanted[0] or small_result.row(0)[1].integer != wanted[1] or seen.class_orders != 1 or passes > 96 or control.used >= 720000 / 2) std.debug.print("{s}: {d} {d}, {d} class orders, {d} passes, work {d}\n", .{ source, small_result.row(0)[0].integer, small_result.row(0)[1].integer, seen.class_orders, passes, control.used });
+        try check(small_result.row_count == 1 and small_result.row(0)[0].integer == wanted[0] and small_result.row(0)[1].integer == wanted[1]);
         try check(seen.class_orders == 1 and passes >= 2 and passes <= 96);
         try check(control.used <= passes * (600 + 1200) * 8 and control.used < 720000 / 2);
     }
@@ -352,7 +352,7 @@ fn capacity() !void {
     // the subquery per change of class.
     try smallRun("SELECT z.id, (SELECT count(*) FROM t WHERE t.k = z.k) FROM z WHERE z.id <= 30");
     try check(small_result.row_count == 30 and small.workspace.query.stream_stats.class_orders == 0);
-    for (small_result.rows[0..30], 1..) |row, nth| try check(row.cells[1].integer == @as(i64, if ((nth * 77) % 600 + 1 == 600) 0 else 2));
+    for (0..30, 1..) |row_index, nth| try check(small_result.row(row_index)[1].integer == @as(i64, if ((nth * 77) % 600 + 1 == 600) 0 else 2));
     // A correlated block that is not decorrelated (a second condition on
     // the outer row) and whose table memo does not fit: the memo holds the
     // table's rows of one class of keys and is rebuilt, by one scan, when
@@ -365,7 +365,7 @@ fn capacity() !void {
         try smallRun("SELECT count(*), sum((SELECT count(*) FROM t WHERE t.k = w.k AND t.v > w.id))::bigint FROM w");
         // Rows i and i + 600 hold key i; v is the row's id, so the second
         // has v > w.id for every key below 600, and key 600 has no row.
-        try check(small_result.row_count == 1 and small_result.rows[0].cells[0].integer == 600 and small_result.rows[0].cells[1].integer == 599);
+        try check(small_result.row_count == 1 and small_result.row(0)[0].integer == 600 and small_result.row(0)[1].integer == 599);
         const seen = small.workspace.query.stream_stats;
         if (seen.memo_passes < 2 or seen.memo_passes > 96 or control.used > seen.memo_passes * 1200 * 6) std.debug.print("memo in passes: {d} passes, work {d}, {d} whole reads\n", .{ seen.memo_passes, control.used, seen.decor_rescans });
         try check(seen.memo_builds == 0 and seen.memo_passes >= 2 and seen.memo_passes <= 96);
@@ -380,7 +380,7 @@ fn capacity() !void {
         try smallRun(try std.fmt.bufPrint(&buffer, "INSERT INTO u SELECT i, i % 350, i FROM generate_series({d}, {d}) i", .{ low, low + 99 }));
     }
     try smallRun("SELECT s.id, (SELECT count(*) FROM u WHERE u.k = s.k) FROM s");
-    try check(small_result.row_count == 40 and small_result.rows[39].cells[1].integer == 2);
+    try check(small_result.row_count == 40 and small_result.row(39)[1].integer == 2);
     {
         const rung = small.workspace.query.stream_stats;
         if (rung.decor_builds != 0 or rung.memo_builds != 1 or rung.memo_probes != 40) std.debug.print("table memo rung: {d} keyed builds, {d} memo builds, {d} probes, {d} rescans\n", .{ rung.decor_builds, rung.memo_builds, rung.memo_probes, rung.decor_rescans });
@@ -390,7 +390,7 @@ fn capacity() !void {
     }
     try smallRun("CREATE INDEX t_k ON t (k)");
     try smallRun("SELECT s.id, (SELECT count(*) FROM t WHERE t.k = s.k) FROM s");
-    try check(small_result.row_count == 40 and small_result.rows[39].cells[1].integer == 2);
+    try check(small_result.row_count == 40 and small_result.row(39)[1].integer == 2);
     try check(small.workspace.query.stream_stats.decor_rescans == 0);
 }
 

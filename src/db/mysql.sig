@@ -417,7 +417,7 @@ pub fn Session(comptime DB: type) type {
         }
 
         pub fn requiredCapacity(self: *const Self) Error!usize {
-            return responseCapacityFor(self.result.rows.len);
+            return responseCapacityFor(self.result.boundRows());
         }
 
         pub fn begin(self: *Self, out: []u8) Error!usize {
@@ -714,9 +714,9 @@ pub fn Session(comptime DB: type) type {
                 try writer.finish(start);
             }
             try writer.eof(flags);
-            for (self.result.rows[0..self.result.row_count]) |*row| {
+            for (0..self.result.row_count) |row_index| {
                 start = try writer.packet();
-                for (row.cells[0..self.result.column_count], 0..) |*cell, column| switch (cell.*) {
+                for (self.result.row(row_index)[0..self.result.column_count], 0..) |*cell, column| switch (cell.*) {
                     .null_value => try writer.byte(0xfb),
                     .integer => |value| try writer.decimal(value),
                     .numeric => |*value| {

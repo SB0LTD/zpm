@@ -57,7 +57,7 @@ fn render(comptime T: type, result: *const T.Result, out: []u8) ![]const u8 {
                 out[at] = '|';
                 at += 1;
             }
-            const cell = &result.rows[row].cells[column];
+            const cell = &result.row(row)[column];
             const text = if (cell.* == .null_value) "NULL" else try T.Io.format(cell, false, T.Result.default_session, &cell_buffer);
             if (at + text.len + 2 > out.len) return error.RenderCapacity;
             @memcpy(out[at..][0..text.len], text);

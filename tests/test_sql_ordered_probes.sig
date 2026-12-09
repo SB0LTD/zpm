@@ -7,7 +7,7 @@ fn check(ok:bool) !void {assertions+=1;if(!ok){std.debug.print("ordered probe as
 fn ids(source:[]const u8,wanted:[]const i64,slot:?u16) !void {
     if(slot)|s|try db.statement(s,source,&result,.{}) else try db.execute(source,&result);
     try check(result.row_count==wanted.len);
-    for(wanted,0..)|value,i|try check(result.rows[i].cells[0].integer==value);
+    for(wanted,0..)|value,i|try check(result.row(i)[0].integer==value);
 }
 fn parked(source:[]const u8) !u16 {
     const blocker=try db.begin();try db.statement(blocker,"DROP TABLE t",&result,.{});
@@ -17,7 +17,7 @@ fn parked(source:[]const u8) !u16 {
 }
 fn resumed(reader:u16,source:[]const u8,wanted:[]const i64) !void {
     try db.statement(reader,source,&result,.{.@"resume"=true});try check(result.row_count==wanted.len);
-    for(wanted,0..)|value,i|try check(result.rows[i].cells[0].integer==value);
+    for(wanted,0..)|value,i|try check(result.row(i)[0].integer==value);
 }
 pub fn main() !void {
     try db.execute("CREATE TABLE t (id INT PRIMARY KEY,g INT,v INT)",&result);
@@ -76,7 +76,7 @@ pub fn main() !void {
         else |err|try check(err==error.QueryWorkLimit);
     db.session.control=null;
     try check(result.row_count==before.row_count);
-    for(0..result.row_count)|i|try check(result.rows[i].cells[0].integer==before.rows[i].cells[0].integer);
+    for(0..result.row_count)|i|try check(result.row(i)[0].integer==before.row(i)[0].integer);
     // i128 interval arithmetic must not wrap at either signed endpoint.
     try db.execute("DROP TABLE t",&result);try db.execute("CREATE TABLE t (id BIGINT PRIMARY KEY)",&result);
     for([_]i64{-9223372036854775806,-9223372036854775808,-9223372036854775805,-9223372036854775807})|id|

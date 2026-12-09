@@ -27,7 +27,7 @@ fn verify(database:*DB,rows:*const Rows,metadata:bool) !void {
     if(used>1)for(1..used)|i|{var at=i;while(at>0 and less(groups[at].key,groups[at-1].key)) : (at-=1){const tmp=groups[at];groups[at]=groups[at-1];groups[at-1]=tmp;}};
     try check(result.row_count==used);
     for(groups[0..used],0..)|g,i|{
-        const c=&result.rows[i].cells;
+        const c=result.row(i);
         if(g.key)|key|try check(c[0].integer==key) else try check(c[0]==.null_value);
         try check(c[1].integer==g.count and c[2].integer==g.cv and c[5].integer==g.labels);
         if(g.cv==0)try check(c[3]==.null_value) else try check(c[3].integer==g.total);
@@ -63,7 +63,7 @@ fn verifyFiltered(rows: *const Rows, metadata: bool) !void {
         }
     }
     try check(result.row_count == 1 and result.column_count == 5);
-    const cells = &result.rows[0].cells;
+    const cells = result.row(0);
     try check(cells[0].integer == expected.count and cells[1].integer == expected.cv and cells[4].integer == expected.labels);
     try check(if (expected.cv == 0) cells[2] == .null_value else cells[2].integer == expected.total);
     var text: [64]u8 = undefined;
@@ -94,7 +94,7 @@ fn normal() !void {
     try db.execute(scan,&result);try verify(&db,&model,false);
     try readFiltered(&model, true, null);
     try db.execute("SELECT COUNT(*),SUM(v) FROM t WHERE g = 99", &result);
-    try check(result.rows[0].cells[0].integer == 0 and result.rows[0].cells[1] == .null_value);
+    try check(result.row(0)[0].integer == 0 and result.row(0)[1] == .null_value);
     try check(db.workspace.query.stream_stats.summary_plans == 1);
     try db.execute("SELECT COUNT(*) FROM t WHERE g >= 0 AND v >= 0", &result);
     try check(db.workspace.query.stream_stats.summary_plans == 0);
@@ -146,7 +146,7 @@ fn normal() !void {
     try check(db.workspace.query.stream_stats.summary_plans==1);
     try db.execute("SELECT g,AVG(v),AVG(w) FROM t WHERE id + 0 >= 0 GROUP BY g ORDER BY g",&result);
     try check(result.row_count==averages.row_count and db.workspace.query.stream_stats.summary_plans==0);
-    for(0..result.row_count)|r|for(0..3)|c|try check(DB.compareCells(&averages.rows[r].cells[c],&result.rows[r].cells[c])==0);
+    for(0..result.row_count)|r|for(0..3)|c|try check(DB.compareCells(&averages.row(r)[c],&result.row(r)[c])==0);
     // Budget overflow disables only the optimization, not SQL correctness.
     try db.execute("UPDATE t SET g = id",&result);for(&model,0..)|*item,i|if(item.alive){item.key=@intCast(i);};
     try check(!db.tables[0].rollups[1].valid);try read(&db,&model,false,null);
@@ -169,15 +169,15 @@ fn normal() !void {
     try db.execute("CREATE TABLE t (id INT PRIMARY KEY,g TEXT,v INT,w BIGINT,label TEXT)",&result);
     try db.execute("INSERT INTO t VALUES (1,'a',2,3,'x'),(2,'a',4,5,NULL),(3,NULL,NULL,9,'y')",&result);
     try db.execute(query,&result);try check(db.workspace.query.stream_stats.summary_plans==1 and result.row_count==2);
-    try check(result.rows[0].cells[0]==.null_value and result.rows[0].cells[1].integer==1 and result.rows[1].cells[1].integer==2 and result.rows[1].cells[3].integer==6);
+    try check(result.row(0)[0]==.null_value and result.row(0)[1].integer==1 and result.row(1)[1].integer==2 and result.row(1)[3].integer==6);
     try db.execute("DELETE FROM t WHERE id = 1",&result);
-    try db.execute(query,&result);try check(result.rows[1].cells[1].integer==1 and result.rows[1].cells[3].integer==4 and std.mem.eql(u8,result.rows[1].cells[0].text.slice(),"a"));
+    try db.execute(query,&result);try check(result.row(1)[1].integer==1 and result.row(1)[3].integer==4 and std.mem.eql(u8,result.row(1)[0].text.slice(),"a"));
     try db.execute("DROP TABLE t",&result);
     try db.execute("CREATE TABLE t (id INT PRIMARY KEY,g NUMERIC,v INT,w BIGINT,label TEXT)",&result);
     try db.execute("INSERT INTO t VALUES (1,1.0,2,3,'x'),(2,1.00,4,5,NULL)",&result);
     try db.execute("DELETE FROM t WHERE id = 1",&result);
     try db.execute("SELECT g::TEXT,COUNT(*) FROM t GROUP BY g",&result);
-    try check(db.workspace.query.stream_stats.summary_plans==0 and result.rows[0].cells[1].integer==1 and std.mem.eql(u8,result.rows[0].cells[0].text.slice(),"1.00"));
+    try check(db.workspace.query.stream_stats.summary_plans==0 and result.row(0)[1].integer==1 and std.mem.eql(u8,result.row(0)[0].text.slice(),"1.00"));
 }
 fn recovery() !void {
     var buffer:[65536]u8=undefined;var scratch:DB.ReplayScratch=.{};
@@ -186,7 +186,7 @@ fn recovery() !void {
     for(statements)|statement|{var used:usize=0;try producer.executeChanges(statement,&result,&buffer,&used,null,null);
         try replay.applyChangeRecord(buffer[0..used],&scratch);try producer.execute(query,&result);const expected=result;
         try replay.execute(query,&result);try check(result.row_count==expected.row_count);
-        for(0..result.row_count)|r|for(0..6)|c|try check(DB.compareCells(&expected.rows[r].cells[c],&result.rows[r].cells[c])==0);
+        for(0..result.row_count)|r|for(0..6)|c|try check(DB.compareCells(&expected.row(r)[c],&result.row(r)[c])==0);
         try check(replay.workspace.query.stream_stats.summary_plans==1);
         try check(producer.tables[0].rollups[1].valid==replay.tables[0].rollups[1].valid and producer.tables[0].rollups[1].used==replay.tables[0].rollups[1].used);
     }
@@ -203,28 +203,28 @@ fn joined() !void {
     const three = "SELECT r.label, COUNT(*), COUNT(f.v), SUM(f.v), SUM(f.w)::TEXT FROM facts f JOIN labels d ON f.k=d.id JOIN regions r ON d.region=r.id GROUP BY r.label ORDER BY r.label NULLS FIRST";
     try join_db.execute(two, &result);
     try check(join_db.workspace.query.stream_stats.summary_plans == 1 and join_db.workspace.query.stream_stats.summary_rows == 5);
-    try check(result.row_count == 3 and result.rows[0].cells[0] == .null_value and result.rows[0].cells[3].integer == 5);
-    const merged = result.rows[1].cells;
+    try check(result.row_count == 3 and result.row(0)[0] == .null_value and result.row(0)[3].integer == 5);
+    const merged = result.row(1);
     try check(std.mem.eql(u8, merged[0].text.slice(), "a") and merged[1].integer == 3 and merged[2].integer == 2 and merged[3].integer == 12);
     try check(std.mem.eql(u8, merged[4].text.slice(), "18446744073709551614"));
-    try check(result.rows[2].cells[1].integer == 1 and result.rows[2].cells[2].integer == 0 and result.rows[2].cells[3] == .null_value);
+    try check(result.row(2)[1].integer == 1 and result.row(2)[2].integer == 0 and result.row(2)[3] == .null_value);
     try join_db.execute(three, &result);
     try check(join_db.workspace.query.stream_stats.summary_plans == 1 and join_db.workspace.query.stream_stats.summary_rows == 4);
-    try check(result.row_count == 2 and std.mem.eql(u8, result.rows[1].cells[0].text.slice(), "east") and result.rows[1].cells[3].integer == 12);
+    try check(result.row_count == 2 and std.mem.eql(u8, result.row(1)[0].text.slice(), "east") and result.row(1)[3].integer == 12);
     const before = result;
     try join_db.execute("SELECT r.label, COUNT(*), COUNT(f.v), SUM(f.v), SUM(f.w)::TEXT FROM facts f JOIN labels d ON f.k=d.id JOIN regions r ON d.region=r.id WHERE f.id>0 GROUP BY r.label ORDER BY r.label NULLS FIRST", &result);
     try check(join_db.workspace.query.stream_stats.summary_plans == 1 and result.row_count == before.row_count);
     try join_db.execute("SELECT r.label, COUNT(*), COUNT(f.v), SUM(f.v), SUM(f.w)::TEXT FROM facts f JOIN labels d ON f.k=d.id JOIN regions r ON d.region=r.id WHERE f.id+0>0 GROUP BY r.label ORDER BY r.label NULLS FIRST", &result);
     try check(join_db.workspace.query.stream_stats.summary_plans == 0 and result.row_count == before.row_count);
     for (0..result.row_count) |row| for (0..result.column_count) |column| {
-        try check(DB.compareCells(&result.rows[row].cells[column], &before.rows[row].cells[column]) == 0);
+        try check(DB.compareCells(&result.row(row)[column], &before.row(row)[column]) == 0);
     };
     const writer = try join_db.begin();
     try join_db.statement(writer, "UPDATE facts SET k=3 WHERE id=1", &result, .{});
     try join_db.statement(writer, three, &result, .{});
-    try check(join_db.workspace.query.stream_stats.summary_plans == 0 and result.rows[0].cells[3].integer == 13);
+    try check(join_db.workspace.query.stream_stats.summary_plans == 0 and result.row(0)[3].integer == 13);
     try join_db.execute(three, &result);
-    try check(join_db.workspace.query.stream_stats.summary_plans == 1 and result.rows[0].cells[3].integer == 5);
+    try check(join_db.workspace.query.stream_stats.summary_plans == 1 and result.row(0)[3].integer == 5);
     join_db.abort(writer);
 
     const blocker = try join_db.begin();
@@ -236,16 +236,16 @@ fn joined() !void {
     join_db.abort(blocker);
     try join_db.execute("UPDATE regions SET label='west' WHERE id=10", &result);
     try join_db.statement(reader, three, &result, .{ .@"resume" = true });
-    try check(result.row_count == 2 and std.mem.eql(u8, result.rows[1].cells[0].text.slice(), "east"));
+    try check(result.row_count == 2 and std.mem.eql(u8, result.row(1)[0].text.slice(), "east"));
     join_db.abort(reader);
     try join_db.execute(three, &result);
-    try check(join_db.workspace.query.stream_stats.summary_plans == 1 and std.mem.eql(u8, result.rows[1].cells[0].text.slice(), "west"));
+    try check(join_db.workspace.query.stream_stats.summary_plans == 1 and std.mem.eql(u8, result.row(1)[0].text.slice(), "west"));
 
     try join_db.execute("SELECT d.label, COUNT(*), SUM(f.v) FROM facts f JOIN labels d ON f.k=d.id AND d.region <> 20 GROUP BY d.label ORDER BY d.label", &result);
-    try check(join_db.workspace.query.stream_stats.summary_plans == 0 and result.row_count == 2 and result.rows[0].cells[2].integer == 12);
+    try check(join_db.workspace.query.stream_stats.summary_plans == 0 and result.row_count == 2 and result.row(0)[2].integer == 12);
     try join_db.execute("INSERT INTO facts VALUES (8,31,1,2),(9,32,1,2),(10,33,1,2),(11,34,1,2)", &result);
     try join_db.execute(three, &result);
-    try check(join_db.workspace.query.stream_stats.summary_plans == 0 and result.row_count == 2 and result.rows[1].cells[3].integer == 12);
+    try check(join_db.workspace.query.stream_stats.summary_plans == 0 and result.row_count == 2 and result.row(1)[3].integer == 12);
 }
 
 pub fn main() !void {try normal();try recovery();try joined();std.debug.print("{{\"suite\":\"sql-rollup\",\"pass\":true,\"assertions\":{d}}}\n",.{assertions});}

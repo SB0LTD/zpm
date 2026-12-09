@@ -323,7 +323,7 @@ fn render(comptime T: type, result: *const T.Result) ![]const u8 {
                 text_buffer[at] = '|';
                 at += 1;
             }
-            const cell = &result.rows[index].cells[column];
+            const cell = &result.row(index)[column];
             const text = if (cell.* == .null_value) "NULL" else try T.Io.format(cell, false, T.Result.default_session, &cell_buffer);
             if (text.len > text_buffer.len - at) return error.RenderCapacity;
             @memcpy(text_buffer[at..][0..text.len], text);
@@ -500,7 +500,7 @@ fn capacity() !void {
         try check(err == error.WorkspaceCapacity);
     }
     try small.execute("SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'k' ORDER BY ordinal_position", &small_result);
-    try check(small_result.row_count == 2 and std.mem.eql(u8, small_result.rows[1].cells[1].text.slice(), "text"));
+    try check(small_result.row_count == 2 and std.mem.eql(u8, small_result.row(1)[1].text.slice(), "text"));
     try check(small.usage().transactions == 0 and small.usage().pending_versions == 0);
     // A view wider than the projection is 54000 too (ColumnCapacity).
     if (small.execute("SELECT * FROM information_schema.columns", &small_result)) |_| return error.WideViewAccepted else |err| try check(err == error.ColumnCapacity);

@@ -205,7 +205,7 @@ fn render(target: *const DB.Result, buffer: []u8) ![]const u8 {
                 buffer[at] = '|';
                 at += 1;
             }
-            const cell = &target.rows[row].cells[column];
+            const cell = &target.row(row)[column];
             const text = if (cell.* == .null_value) "NULL" else try DB.Io.format(cell, false, DB.Result.default_session, &cell_buffer);
             @memcpy(buffer[at..][0..text.len], text);
             at += text.len;
@@ -544,7 +544,7 @@ fn oidOf(name: []const u8) !u32 {
     defer replica.abort(slot);
     try replica.statement(slot, text, &result, .{});
     try check(result.row_count == 1);
-    return @intCast(result.rows[0].cells[0].integer);
+    return @intCast(result.row(0)[0].integer);
 }
 
 var crafted_record: [64]u8 = undefined;

@@ -23,8 +23,8 @@ fn sameResult(a: *const DB.Result, b: *const DB.Result) bool {
         if (a.column_types[column] != b.column_types[column] or !std.mem.eql(u8, a.column_names[column].slice(), b.column_names[column].slice())) return false;
     }
     for (0..a.row_count) |row| for (0..a.column_count) |column| {
-        const x = a.rows[row].cells[column];
-        const y = b.rows[row].cells[column];
+        const x = a.row(row)[column];
+        const y = b.row(row)[column];
         switch (x) {
             .null_value => if (y != .null_value) return false,
             .integer => |value| if (y != .integer or y.integer != value) return false,
@@ -117,8 +117,8 @@ fn roundTrips() !void {
     try check(try sameDatabase(&primary, &combined));
     var result: DB.Result = .{};
     try combined.execute("SELECT * FROM t ORDER BY id", &result);
-    try check(result.row_count == 2 and result.rows[0].cells[0].integer == 1 and result.rows[1].cells[0].integer == 2);
-    try check(std.mem.eql(u8, result.rows[0].cells[1].text.slice(), "uno") and result.column_types[0] == .integer32);
+    try check(result.row_count == 2 and result.row(0)[0].integer == 1 and result.row(1)[0].integer == 2);
+    try check(std.mem.eql(u8, result.row(0)[1].text.slice(), "uno") and result.column_types[0] == .integer32);
     // Applying the same record twice is a conflict and changes nothing.
     var before: DB = .{};
     before.copyFrom(&combined);
@@ -432,8 +432,8 @@ fn atomicity() !void {
     try db.applyChangeRecord(builder.record(), &scratch);
     try db.execute("SELECT * FROM t", &result);
     try check(result.row_count == 3);
-    try check(result.rows[0].cells[0].integer == 2 and result.rows[1].cells[0].integer == 33 and result.rows[2].cells[0].integer == 1);
-    try check(std.mem.eql(u8, result.rows[1].cells[1].text.slice(), "rekeyed"));
+    try check(result.row(0)[0].integer == 2 and result.row(1)[0].integer == 33 and result.row(2)[0].integer == 1);
+    try check(std.mem.eql(u8, result.row(1)[1].text.slice(), "rekeyed"));
     const stats = db.storageStats("t").?;
     try check(stats.pending == 0 and stats.versions == 3 and stats.next_rowid == 5);
     // The same statements executed directly give the same database.
@@ -498,7 +498,7 @@ fn sameCatalog(a: *DB, b: *DB) !bool {
 fn integer(db: *DB, source: []const u8) !i64 {
     var result: DB.Result = .{};
     try db.execute(source, &result);
-    return result.rows[0].cells[0].integer;
+    return result.row(0)[0].integer;
 }
 
 /// STO-01: OIDs are taken when CREATE runs, not at commit, so concurrent
@@ -951,11 +951,11 @@ fn truncateCurrentHorizon() !void {
     try check(result.row_count == 0);
     _ = try primary.rollbackTo(truncator, "before_second");
     try primary.statement(truncator, "SELECT id FROM t", &result, .{});
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == 5);
+    try check(result.row_count == 1 and result.row(0)[0].integer == 5);
     _ = try primary.rollbackTo(truncator, "before_truncate");
     try primary.statement(truncator, "SELECT id FROM t ORDER BY id", &result, .{});
-    try check(result.row_count == 3 and result.rows[0].cells[0].integer == 1 and
-        result.rows[1].cells[0].integer == 2 and result.rows[2].cells[0].integer == 4);
+    try check(result.row_count == 3 and result.row(0)[0].integer == 1 and
+        result.row(1)[0].integer == 2 and result.row(2)[0].integer == 4);
     try run(&primary, truncator, "TRUNCATE t");
     try run(&primary, truncator, "INSERT INTO t VALUES(5,50)");
     try log.commit(&primary, truncator);
@@ -1035,7 +1035,7 @@ fn explicitPrimaryIdentity() !void {
     try check(try integer(&fresh, "SELECT indexrelid FROM pg_index WHERE indisprimary") == alias);
     try check(try integer(&fresh, "SELECT conindid FROM pg_constraint WHERE contype='p'") == alias);
     try fresh.execute("SELECT pg_get_indexdef(indexrelid, 1, false) FROM pg_index WHERE indisprimary", &result);
-    try check(result.row_count == 1 and std.mem.eql(u8, result.rows[0].cells[0].text.slice(), "id"));
+    try check(result.row_count == 1 and std.mem.eql(u8, result.row(0)[0].text.slice(), "id"));
 
     forged = .{};
     forged.createTable(alias, "taken", false);
@@ -1085,8 +1085,8 @@ fn defaultIdentityRoundTrip() !void {
     }
     var result: DB.Result = .{};
     try restored.execute(query, &result);
-    try check(result.row_count == 2 and result.rows[0].cells[0].integer == oid + 1 and
-        result.rows[1].cells[0].integer == oid + 3);
+    try check(result.row_count == 2 and result.row(0)[0].integer == oid + 1 and
+        result.row(1)[0].integer == oid + 3);
     var used: usize = 0;
     try primary.encodeCatalogCounters(&record, &used);
     try restored.applyChangeRecord(record[0..used], &scratch);
@@ -1111,8 +1111,8 @@ fn legacyDefaultIdentity() !void {
     try restored.applyChangeRecord(legacy.record(), &scratch);
     var result: DB.Result = .{};
     try restored.execute("SELECT oid,pg_get_expr(adbin,adrelid) FROM pg_attrdef", &result);
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == oid and
-        std.mem.eql(u8, result.rows[0].cells[1].text.slice(), "7"));
+    try check(result.row_count == 1 and result.row(0)[0].integer == oid and
+        std.mem.eql(u8, result.row(0)[1].text.slice(), "7"));
     try check(restored.next_default_oid == oid + 1);
 }
 

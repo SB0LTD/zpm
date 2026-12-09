@@ -14,7 +14,7 @@ fn fixture(q:[]const u8,expected:[]const u8) !void {
     while(rows.next()) |line| {
         try check(row<result.row_count);var cells=std.mem.splitScalar(u8,line,0x1f);var col:usize=0;
         while(cells.next()) |value| {
-            try check(col<result.column_count);const actual=result.rows[row].cells[col];var buffer:[64]u8=undefined;
+            try check(col<result.column_count);const actual=result.row(row)[col];var buffer:[64]u8=undefined;
             const got:[]const u8=switch(actual){.null_value=>"<NULL>",.integer=>|v|try std.fmt.bufPrint(&buffer,"{d}",.{v}),.boolean=>|v|if(v) "t" else "f",.text=>|v|v.slice(),else=>return error.UnexpectedCell};
             if(!std.mem.eql(u8,got,value)){std.debug.print("expected [{s}], got [{s}] row {d} column {d}: {s}\n",.{value,got,row,col,q});return error.WindowFrameOracleMismatch;}
             try check(true);col+=1;
@@ -29,7 +29,7 @@ fn reject(q:[]const u8,wanted:sql.Error) !void {
         if(err!=wanted){std.debug.print("expected {s}, got {s}: {s}\n",.{@errorName(wanted),@errorName(err),q});return err;}
     }
     try check(result.row_count==saved.row_count and result.column_count==saved.column_count);
-    for(result.rows[0..result.row_count],saved.rows[0..saved.row_count]) |a,b| for(0..result.column_count) |i| try check(Db.compareCells(&a.cells[i],&b.cells[i])==0);
+    for (0..result.row_count,0..saved.row_count) |a_index, b_index| for(0..result.column_count) |i| try check(Db.compareCells(&result.row(a_index)[i],&saved.row(b_index)[i])==0);
 }
 const Cancel=struct {remaining:usize,fn poll(raw:?*anyopaque) sql.Error!void {
     const self:*Cancel=@ptrCast(@alignCast(raw.?));if(self.remaining==0) return error.QueryCanceled;self.remaining-=1;
@@ -66,39 +66,39 @@ pub fn main() !void {
     try check(db.workspace.query.stream_stats.window_prefix_rows==16 and db.workspace.query.stream_stats.window_scalar_visits==0);
     try run("CREATE SEQUENCE offsets START 1");
     try run("SELECT id,SUM(v) OVER (PARTITION BY k ORDER BY id ROWS nextval('offsets') PRECEDING) FROM fact ORDER BY id");
-    try run("SELECT currval('offsets')");try check(result.rows[0].cells[0].integer==1);
+    try run("SELECT currval('offsets')");try check(result.row(0)[0].integer==1);
     try run("SELECT id,RANK() OVER (ORDER BY id ROWS nextval('offsets') PRECEDING) FROM fact ORDER BY id");
-    try run("SELECT currval('offsets')");try check(result.rows[0].cells[0].integer==1);
+    try run("SELECT currval('offsets')");try check(result.row(0)[0].integer==1);
     try reject("SELECT SUM(nextval('offsets')) OVER (ORDER BY id ROWS 1 PRECEDING) FROM fact",error.UnsupportedStatement);
     try reject("SELECT SUM(v) FILTER (WHERE nextval('offsets')>0) OVER (ORDER BY id ROWS 1 PRECEDING) FROM fact",error.UnsupportedStatement);
     try run("CREATE SEQUENCE arguments START 1");
     try run("SELECT COUNT(nextval('arguments')) OVER (),COUNT(nextval('arguments')) OVER () FROM fact");
-    try check(result.row_count==8 and result.rows[0].cells[0].integer==8 and result.rows[0].cells[1].integer==8);
-    try run("SELECT currval('arguments')");try check(result.rows[0].cells[0].integer==16);
+    try check(result.row_count==8 and result.row(0)[0].integer==8 and result.row(0)[1].integer==8);
+    try run("SELECT currval('arguments')");try check(result.row(0)[0].integer==16);
     try run("CREATE SEQUENCE filtered_calls START 1");
     try run("SELECT COUNT(*) FILTER (WHERE nextval('filtered_calls')>0) OVER () FROM fact");
-    try check(result.row_count==8 and result.rows[0].cells[0].integer==8);
-    try run("SELECT currval('filtered_calls')");try check(result.rows[0].cells[0].integer==8);
+    try check(result.row_count==8 and result.row(0)[0].integer==8);
+    try run("SELECT currval('filtered_calls')");try check(result.row(0)[0].integer==8);
     try run("CREATE SEQUENCE returned_calls START 1");
     try run("SELECT id,nextval('returned_calls'),SUM(v) OVER () FROM fact ORDER BY id DESC LIMIT 2");
-    try check(result.row_count==2 and result.rows[0].cells[0].integer==8 and result.rows[0].cells[1].integer==1 and result.rows[1].cells[1].integer==2);
-    try run("SELECT currval('returned_calls')");try check(result.rows[0].cells[0].integer==2);
+    try check(result.row_count==2 and result.row(0)[0].integer==8 and result.row(0)[1].integer==1 and result.row(1)[1].integer==2);
+    try run("SELECT currval('returned_calls')");try check(result.row(0)[0].integer==2);
     try run("CREATE SEQUENCE sort_calls START 1");
     try run("SELECT id,nextval('sort_calls') AS marker,SUM(v) OVER () FROM fact ORDER BY marker DESC LIMIT 2");
-    try check(result.row_count==2 and result.rows[0].cells[0].integer==8 and result.rows[0].cells[1].integer==8 and result.rows[1].cells[1].integer==7);
-    try run("SELECT currval('sort_calls')");try check(result.rows[0].cells[0].integer==8);
+    try check(result.row_count==2 and result.row(0)[0].integer==8 and result.row(0)[1].integer==8 and result.row(1)[1].integer==7);
+    try run("SELECT currval('sort_calls')");try check(result.row(0)[0].integer==8);
     try run("CREATE SEQUENCE mixed_calls START 1");
     try run("SELECT id,id+SUM(v) OVER () AS amount,nextval('mixed_calls') FROM fact ORDER BY id DESC LIMIT 2");
-    try check(result.row_count==2 and result.rows[0].cells[0].integer==8 and result.rows[0].cells[1].integer==70 and result.rows[0].cells[2].integer==1 and result.rows[1].cells[2].integer==2);
-    try run("SELECT currval('mixed_calls')");try check(result.rows[0].cells[0].integer==2);
+    try check(result.row_count==2 and result.row(0)[0].integer==8 and result.row(0)[1].integer==70 and result.row(0)[2].integer==1 and result.row(1)[2].integer==2);
+    try run("SELECT currval('mixed_calls')");try check(result.row(0)[0].integer==2);
     try run("SELECT id,10/(id-1),SUM(v) OVER () FROM fact LIMIT 1 OFFSET 1");
-    try check(result.row_count==1 and result.rows[0].cells[0].integer==2 and result.rows[0].cells[1].integer==10);
+    try check(result.row_count==1 and result.row(0)[0].integer==2 and result.row(0)[1].integer==10);
     const rolling="SELECT id,SUM(v) OVER (ORDER BY id ROWS 1 PRECEDING) FROM fact ORDER BY id";
     const tx=try db.begin();try db.statement(tx,"UPDATE fact SET v=100 WHERE id=1",&result,.{});
-    try db.statement(tx,rolling,&result,.{});try check(result.rows[0].cells[1].integer==100);db.abort(tx);
+    try db.statement(tx,rolling,&result,.{});try check(result.row(0)[1].integer==100);db.abort(tx);
     const pin=try db.begin();const snapshot:Db.Snapshot=.{.csn=db.csn};db.txs[pin].pin=snapshot;
-    try run("UPDATE fact SET v=100 WHERE id=1");try reader.execute(&db,rolling,snapshot,&result);try check(result.rows[0].cells[1].integer==10);db.abort(pin);
-    try run(rolling);try check(result.rows[0].cells[1].integer==100);try run("UPDATE fact SET v=10 WHERE id=1");
+    try run("UPDATE fact SET v=100 WHERE id=1");try reader.execute(&db,rolling,snapshot,&result);try check(result.row(0)[1].integer==10);db.abort(pin);
+    try run(rolling);try check(result.row(0)[1].integer==100);try run("UPDATE fact SET v=10 WHERE id=1");
     @memset(&db.workspace.query.cells,.{.integer=0x55555555});
     const guarded="SELECT id,SUM(v) OVER (ORDER BY id ROWS 1 PRECEDING),MIN(v) OVER (ORDER BY v GROUPS 1 PRECEDING EXCLUDE TIES),SUM(CAST(v AS NUMERIC)/3) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING),COUNT(*) FILTER (WHERE id<>3 AND 10/(id-3)>0) OVER (ORDER BY id ROWS 1 PRECEDING) FROM fact ORDER BY id";
     var control:sql.ExecutionControl=.{};db.session.control=&control;try run(guarded);const used=control.used;try check(used>0);
@@ -119,7 +119,7 @@ pub fn main() !void {
     for(0..65) |i| {
         var total:i64=0;var low:?i64=null;var high:?i64=null;
         for(i-|32..@min(@as(usize,65),i+33)) |j| if(dataValue(j)) |v| {total+=v;low=if(low) |old| @min(old,v) else v;high=if(high) |old| @max(old,v) else v;};
-        try check(result.rows[i].cells[1].integer==total and result.rows[i].cells[2].integer==low.? and result.rows[i].cells[3].integer==high.?);
+        try check(result.row(i)[1].integer==total and result.row(i)[2].integer==low.? and result.row(i)[3].integer==high.?);
     }
     const stats=db.workspace.query.stream_stats;
     try check(stats.window_prefix_rows==65 and stats.window_frame_rows==195 and stats.window_scalar_visits==0);
@@ -128,7 +128,7 @@ pub fn main() !void {
     for(0..65) |i| {
         var total:i64=0;var low:?i64=null;var count:i64=0;
         for(i-|32..@min(@as(usize,65),i+33)) |j| if(dataValue(j)) |v| {if(v>0){total+=v;count+=1;low=if(low) |old| @min(old,v) else v;}};
-        try check(result.rows[i].cells[1].integer==total and result.rows[i].cells[2].integer==low.? and result.rows[i].cells[3].integer==count);
+        try check(result.row(i)[1].integer==total and result.row(i)[2].integer==low.? and result.row(i)[3].integer==count);
     }
     try check(db.workspace.query.stream_stats.window_prefix_rows==130 and db.workspace.query.stream_stats.window_tree_builds>0 and db.workspace.query.stream_stats.window_scalar_visits==0);
     constrained.workspace.query.refs=&short_refs;
@@ -137,7 +137,7 @@ pub fn main() !void {
     var low:?i64=null;
     for(0..65) |i| {
         if(dataValue(i)) |v| low=if(low) |old| @min(old,v) else v;
-        if(low) |v| try check(shared_result.rows[i].cells[1].integer==v) else try check(shared_result.rows[i].cells[1]==.null_value);
+        if(low) |v| try check(shared_result.row(i)[1].integer==v) else try check(shared_result.row(i)[1]==.null_value);
     }
     std.debug.print("PASS SQL window frames: {d} assertions\n",.{assertions});
 }

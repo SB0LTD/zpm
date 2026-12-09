@@ -140,7 +140,7 @@ fn render(comptime T: type, result: *const T.Result) ![]const u8 {
                 text_buffer[at] = '|';
                 at += 1;
             }
-            const cell = &result.rows[row].cells[column];
+            const cell = &result.row(row)[column];
             const text = if (cell.* == .null_value) "NULL" else try T.Io.format(cell, false, T.Result.default_session, &cell_buffer);
             @memcpy(text_buffer[at..][0..text.len], text);
             at += text.len;
@@ -269,20 +269,20 @@ fn bigGroups() !void {
     }
     // One group of 512 rows.
     try big.execute("SELECT g, COUNT(*), SUM(v), MIN(v), MAX(v) FROM a GROUP BY g", &big_result);
-    try check(big_result.row_count == 1 and big_result.rows[0].cells[1].integer == 512 and big_result.rows[0].cells[2].integer == 130816);
-    try check(big_result.rows[0].cells[3].integer == 0 and big_result.rows[0].cells[4].integer == 511);
+    try check(big_result.row_count == 1 and big_result.row(0)[1].integer == 512 and big_result.row(0)[2].integer == 130816);
+    try check(big_result.row(0)[3].integer == 0 and big_result.row(0)[4].integer == 511);
     // 512 groups of one row, sorted descending.
     try big.execute("SELECT v, COUNT(*) FROM a GROUP BY v ORDER BY v DESC", &big_result);
     try check(big_result.row_count == 512);
-    for (0..512) |index| try check(big_result.rows[index].cells[0].integer == @as(i64, @intCast(511 - index)) and big_result.rows[index].cells[1].integer == 1);
+    for (0..512) |index| try check(big_result.row(index)[0].integer == @as(i64, @intCast(511 - index)) and big_result.row(index)[1].integer == 1);
     // 512 x 512 primary-key equi-join (index probe on b.id).
     try big.execute("SELECT a.id, b.w FROM a JOIN b ON b.id = a.id ORDER BY a.id", &big_result);
     try check(big_result.row_count == 512);
-    for (0..512) |index| try check(big_result.rows[index].cells[0].integer == @as(i64, @intCast(index)) and big_result.rows[index].cells[1].integer == @as(i64, @intCast(511 - index)));
+    for (0..512) |index| try check(big_result.row(index)[0].integer == @as(i64, @intCast(index)) and big_result.row(index)[1].integer == @as(i64, @intCast(511 - index)));
     try big.execute("SELECT COUNT(*) FROM a LEFT JOIN b ON b.id = a.v + 256", &big_result);
-    try check(big_result.rows[0].cells[0].integer == 512);
+    try check(big_result.row(0)[0].integer == 512);
     try big.execute("SELECT COUNT(b.id) FROM a LEFT JOIN b ON b.id = a.v + 256", &big_result);
-    try check(big_result.rows[0].cells[0].integer == 256);
+    try check(big_result.row(0)[0].integer == 256);
 }
 
 // ---- 3.5 joins, subqueries, CTEs, set operations ----------------------------
@@ -361,12 +361,12 @@ fn transactions() !void {
     const slot = try db.begin();
     try db.statement(slot, "INSERT INTO u VALUES (2, 'mine')", &r, .{});
     try db.statement(slot, "SELECT t.id, u.tag FROM t JOIN u ON u.id = t.id", &r, .{});
-    try check(r.row_count == 1 and r.rows[0].cells[0].integer == 2);
+    try check(r.row_count == 1 and r.row(0)[0].integer == 2);
     try db.execute("SELECT COUNT(*) FROM t JOIN u ON u.id = t.id", &r);
-    try check(r.rows[0].cells[0].integer == 0);
+    try check(r.row(0)[0].integer == 0);
     db.publishCommit(slot);
     try db.execute("SELECT COUNT(*) FROM t JOIN u ON u.id = t.id", &r);
-    try check(r.rows[0].cells[0].integer == 1);
+    try check(r.row(0)[0].integer == 1);
 }
 
 fn capacity() !void {
@@ -382,10 +382,10 @@ fn capacity() !void {
     // them (planner lane: an aggregate takes the join's rows as it runs).
     try rejects(&db, &r, "SELECT x.id FROM a x, a y", error.WorkspaceCapacity);
     try db.execute("SELECT COUNT(*) FROM a x, a y", &r);
-    try check(r.row_count == 1 and r.rows[0].cells[0].integer == 400);
+    try check(r.row_count == 1 and r.row(0)[0].integer == 400);
     try db.execute("SELECT id FROM a WHERE id = 1", &r);
     try rejects(&db, &r, "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT x FROM c", error.WorkspaceCapacity);
-    try check(r.row_count == 1 and r.rows[0].cells[0].integer == 1);
+    try check(r.row_count == 1 and r.row(0)[0].integer == 1);
     try db.execute("SELECT DISTINCT v FROM a ORDER BY v", &r);
     try check(r.row_count == 3);
 }

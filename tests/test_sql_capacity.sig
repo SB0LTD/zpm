@@ -41,7 +41,7 @@ fn Render(comptime DB: type) type {
                         text[at] = '|';
                         at += 1;
                     }
-                    const cell = &target.rows[row].cells[column];
+                    const cell = &target.row(row)[column];
                     const piece = if (cell.* == .null_value) "NULL" else try DB.Io.format(cell, false, DB.Result.default_session, &cell_buffer);
                     @memcpy(text[at..][0..piece.len], piece);
                     at += piece.len;

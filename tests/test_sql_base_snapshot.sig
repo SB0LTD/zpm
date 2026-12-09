@@ -113,9 +113,9 @@ fn exercise(integral: bool) !void {
     try check((restored.tables[bank].integral_rows.len != 0) == integral);
     try check(restored.tables[bank].version_used == 5 and restored.tables[bank].summary.rows == 5);
     try restored.execute("SELECT id,amount,CAST(detail AS TEXT) FROM ledger ORDER BY id", &result);
-    try check(result.row_count == 5 and result.rows[4].cells[0].integer == 8);
-    try check(result.rows[4].cells[1].integer == 30 and result.rows[1].cells[2] == .null_value);
-    try check(std.mem.eql(u8, result.rows[0].cells[2].text.slice(), if (integral) "2000-01-01" else "alpha"));
+    try check(result.row_count == 5 and result.row(4)[0].integer == 8);
+    try check(result.row(4)[1].integer == 30 and result.row(1)[2] == .null_value);
+    try check(std.mem.eql(u8, result.row(0)[2].text.slice(), if (integral) "2000-01-01" else "alpha"));
 
     var record: [2048]u8 = undefined;
     const slot = try live.begin();
@@ -128,10 +128,10 @@ fn exercise(integral: bool) !void {
     try check(restored.csn == live.csn and restored.tables[bank].next_rowid == live.tables[bank].next_rowid);
     for ([_]*DB{ &live, &restored }) |db| {
         try db.execute("SELECT id,amount FROM ledger ORDER BY id", &result);
-        try check(result.row_count == 5 and result.rows[0].cells[0].integer == 2 and result.rows[0].cells[1].integer == 22);
-        try check(result.rows[4].cells[0].integer == 9 and result.rows[4].cells[1].integer == 90);
+        try check(result.row_count == 5 and result.row(0)[0].integer == 2 and result.row(0)[1].integer == 22);
+        try check(result.row(4)[0].integer == 9 and result.row(4)[1].integer == 90);
         try db.execute("SELECT COUNT(*),SUM(amount) FROM ledger", &result);
-        try check(result.rows[0].cells[0].integer == 5);
+        try check(result.row(0)[0].integer == 5);
     }
 
     var truncated = image;
@@ -232,9 +232,9 @@ fn exerciseMultiple() !void {
     }
     try check(restored.tables[2].next_rowid == 2 and restored.tables[2].row_used == 0);
     try restored.execute("SELECT id,value FROM amounts ORDER BY id", &result);
-    try check(result.row_count == 2 and result.rows[0].cells[0].integer == 10 and result.rows[1].cells[1] == .null_value);
+    try check(result.row_count == 2 and result.row(0)[0].integer == 10 and result.row(1)[1] == .null_value);
     try restored.execute("SELECT id,value FROM mirror ORDER BY id", &result);
-    try check(result.row_count == 2 and result.rows[0].cells[1].integer == 11 and result.rows[1].cells[1].integer == 22);
+    try check(result.row_count == 2 and result.row(0)[1].integer == 11 and result.row(1)[1].integer == 22);
 
     var record: [2048]u8 = undefined;
     const slot = try live.begin();
@@ -248,11 +248,11 @@ fn exerciseMultiple() !void {
     try check(restored.csn == live.csn);
     for ([_]*DB{ &live, &restored }) |db| {
         try db.execute("SELECT value FROM amounts WHERE id=10", &result);
-        try check(result.row_count == 1 and result.rows[0].cells[0].integer == 101);
+        try check(result.row_count == 1 and result.row(0)[0].integer == 101);
         try db.execute("SELECT id,value FROM mirror ORDER BY id", &result);
-        try check(result.row_count == 2 and result.rows[0].cells[0].integer == 2 and result.rows[1].cells[1] == .null_value);
+        try check(result.row_count == 2 and result.row(0)[0].integer == 2 and result.row(1)[1] == .null_value);
         try db.execute("SELECT id FROM tiny", &result);
-        try check(result.row_count == 1 and result.rows[0].cells[0].integer == 7 and db.tables[2].next_rowid == 3);
+        try check(result.row_count == 1 and result.row(0)[0].integer == 7 and db.tables[2].next_rowid == 3);
     }
 
     // A vacant earlier compatible bank would shift mirror during recovery.
@@ -274,7 +274,7 @@ fn exerciseSequences(with_table: bool) !void {
     try live.execute("CREATE SEQUENCE discarded", &result);
     try live.execute("DROP SEQUENCE discarded", &result);
     try live.execute("SELECT nextval('allocated')", &result);
-    try check(result.rows[0].cells[0].integer == 10);
+    try check(result.row(0)[0].integer == 10);
     const reserved = live.seqs[0].logged_value;
     try check(reserved > 16 and live.seqs[0].logged_called);
     const csn = live.csn;
@@ -300,12 +300,12 @@ fn exerciseSequences(with_table: bool) !void {
     try check(restored.seqs[0].oid == live.seqs[0].oid and restored.seqs[0].last_value == reserved);
     if (with_table) {
         try restored.execute("SELECT value FROM facts", &result);
-        try check(std.mem.eql(u8, result.rows[0].cells[0].text.slice(), "retained"));
+        try check(std.mem.eql(u8, result.row(0)[0].text.slice(), "retained"));
     }
     try restored.execute("SELECT nextval('allocated')", &result);
-    try check(result.rows[0].cells[0].integer == reserved + 2);
+    try check(result.row(0)[0].integer == reserved + 2);
     try restored.execute("SELECT nextval('unused')", &result);
-    try check(result.rows[0].cells[0].integer == 101);
+    try check(result.row(0)[0].integer == 101);
 }
 
 fn exerciseOwnedSequences() !void {
@@ -345,8 +345,8 @@ fn exerciseOwnedSequences() !void {
     try check(restored.seqs[1].last_value == 20 and restored.seqs[1].is_called);
     try check(restored.seqs[2].owner == live.seqs[0].owner and restored.seqs[2].owner_column == 2);
     try restored.execute("SELECT id,ordinal,label FROM orders", &result);
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == 7 and result.rows[0].cells[1].integer == 1);
-    try check(std.mem.eql(u8, result.rows[0].cells[2].text.slice(), "ready"));
+    try check(result.row_count == 1 and result.row(0)[0].integer == 7 and result.row(0)[1].integer == 1);
+    try check(std.mem.eql(u8, result.row(0)[2].text.slice(), "ready"));
 
     const slot = try live.begin();
     try live.statement(slot, "INSERT INTO orders DEFAULT VALUES", &result, .{});
@@ -355,10 +355,10 @@ fn exerciseOwnedSequences() !void {
     live.publishCommit(slot);
     try restored.applyChangeRecord(changes, &replay);
     try restored.execute("SELECT id,ordinal,label FROM orders WHERE id=8", &result);
-    try check(result.row_count == 1 and result.rows[0].cells[1].integer == 21);
-    try check(std.mem.eql(u8, result.rows[0].cells[2].text.slice(), "ready"));
+    try check(result.row_count == 1 and result.row(0)[1].integer == 21);
+    try check(std.mem.eql(u8, result.row(0)[2].text.slice(), "ready"));
     try restored.execute("INSERT INTO orders DEFAULT VALUES RETURNING id,ordinal,label", &result);
-    try check(result.rows[0].cells[0].integer > reserved and result.rows[0].cells[1].integer > 21);
+    try check(result.row(0)[0].integer > reserved and result.row(0)[1].integer > 21);
 }
 
 fn exerciseNamedSchemas() !void {
@@ -391,15 +391,15 @@ fn exerciseNamedSchemas() !void {
     try check(restored.csn == csn and restored.oid_counter == live.oid_counter);
     try check(restored.schemas[0].oid == live.schemas[0].oid and restored.schemas[1].oid == live.schemas[1].oid);
     try restored.execute("SELECT id,ordinal,n FROM src.orders", &result);
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == 1 and result.rows[0].cells[1].integer == 1 and result.rows[0].cells[2].integer == 23);
+    try check(result.row_count == 1 and result.row(0)[0].integer == 1 and result.row(0)[1].integer == 1 and result.row(0)[2].integer == 23);
     try restored.execute("SELECT id,n FROM dst.orders", &result);
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == 2 and result.rows[0].cells[1].integer == 41);
+    try check(result.row_count == 1 and result.row(0)[0].integer == 2 and result.row(0)[1].integer == 41);
     try restored.execute("SELECT pg_get_serial_sequence('src.orders','n')", &result);
-    try check(std.mem.eql(u8, result.rows[0].cells[0].text.slice(), "src.audit"));
+    try check(std.mem.eql(u8, result.row(0)[0].text.slice(), "src.audit"));
     try restored.execute("SELECT nextval('src.audit'),nextval('dst.audit')", &result);
-    try check(result.rows[0].cells[0].integer == 53 and result.rows[0].cells[1].integer == 73);
+    try check(result.row(0)[0].integer == 53 and result.row(0)[1].integer == 73);
     try restored.execute("INSERT INTO src.orders DEFAULT VALUES RETURNING id,ordinal", &result);
-    try check(result.rows[0].cells[0].integer > 1 and result.rows[0].cells[1].integer > 1);
+    try check(result.row(0)[0].integer > 1 and result.row(0)[1].integer > 1);
 }
 
 fn exerciseRoutineOnly() !void {
@@ -413,7 +413,7 @@ fn exerciseRoutineOnly() !void {
     try reset(&restored, 1);
     try DB.BaseSnapshot.restore(&restored, &image, csn, &scratch, &replay);
     try restored.execute("SELECT image_only(9)", &result);
-    try check(result.rows[0].cells[0].integer == 10);
+    try check(result.row(0)[0].integer == 10);
     // Version 10 has seven catalog counts, the page count, then three
     // routine-class counts. This image needs no table/schema/catalog row.
     try check(std.mem.readInt(u32, image.bytes[56..60], .little) == 1);

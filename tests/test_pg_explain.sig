@@ -39,7 +39,7 @@ fn report(db: *Store.Connection, query: []const u8, expected: []const u8) !void 
     try check(result.command == .explain and result.column_count == 1 and result.row_count == 1);
     try check(result.column_types[0] == .json and result.column_typmods[0] == -1);
     try check(std.mem.eql(u8, result.column_names[0].slice(), "QUERY PLAN"));
-    const actual = result.rows[0].cells[0].text.slice();
+    const actual = result.row(0)[0].text.slice();
     if (!std.mem.eql(u8, actual, expected)) std.debug.print("expected {s}, got {s}\n", .{ expected, actual });
     try check(std.mem.eql(u8, actual, expected));
 }
@@ -94,17 +94,17 @@ pub fn main() !void {
 
     try admin.execute("CREATE SEQUENCE explain_seq START 10", &result);
     try admin.execute("/* comment */ EXPLAIN (FORMAT JSON, ANALYZE FALSE) SELECT nextval('explain_seq')", &result);
-    try check(std.mem.indexOf(u8, result.rows[0].cells[0].text.slice(), "Actual Rows") == null);
+    try check(std.mem.indexOf(u8, result.row(0)[0].text.slice(), "Actual Rows") == null);
     try admin.execute("SELECT nextval('explain_seq')", &result);
-    try check(result.rows[0].cells[0].integer == 10);
+    try check(result.row(0)[0].integer == 10);
     try admin.execute("EXPLAIN (FORMAT JSON, ANALYZE) SELECT nextval('explain_seq')", &result);
-    try check(std.mem.indexOf(u8, result.rows[0].cells[0].text.slice(), "\"Actual Rows\":1") != null);
+    try check(std.mem.indexOf(u8, result.row(0)[0].text.slice(), "\"Actual Rows\":1") != null);
     try admin.execute("SELECT nextval('explain_seq')", &result);
-    try check(result.rows[0].cells[0].integer == 12);
+    try check(result.row(0)[0].integer == 12);
     try admin.execute("EXPLAIN (FORMAT JSON, ANALYZE) SELECT nextval('explain_seq') FROM explain_test WHERE id<=2", &result);
-    try check(std.mem.indexOf(u8, result.rows[0].cells[0].text.slice(), "\"Actual Rows\":2") != null);
+    try check(std.mem.indexOf(u8, result.row(0)[0].text.slice(), "\"Actual Rows\":2") != null);
     try admin.execute("SELECT nextval('explain_seq')", &result);
-    try check(result.rows[0].cells[0].integer == 15);
+    try check(result.row(0)[0].integer == 15);
 
     const other = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
     other.* = .{ .store = &store, .id = 2 };

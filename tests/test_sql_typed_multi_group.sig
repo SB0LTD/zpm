@@ -14,8 +14,8 @@ var assertions:usize=0;const n=257;
 fn check(ok:bool) !void {assertions+=1;if(!ok){std.debug.print("typed multi assertion {d}\n",.{assertions});return error.TypedMultiContract;}}
 fn same() !void {
     try check(fr.row_count==sr.row_count and fr.column_count==sr.column_count);
-    for(fr.rows[0..fr.row_count],sr.rows[0..sr.row_count]) |a,b| for(0..fr.column_count) |i| {
-        const x=a.cells[i];const y=b.cells[i];try check(std.meta.activeTag(x)==std.meta.activeTag(y));
+    for (0..fr.row_count,0..sr.row_count) |a_index, b_index| for(0..fr.column_count) |i| {
+        const x=fr.row(a_index)[i];const y=sr.row(b_index)[i];try check(std.meta.activeTag(x)==std.meta.activeTag(y));
         switch(x){.null_value=>{},.integer=>|v|try check(v==y.integer),.text=>|v|try check(std.mem.eql(u8,v.slice(),y.text.slice())),
             .numeric=>|v|try check(v.coef()==y.numeric.coef() and v.dscale==y.numeric.dscale and v.negative==y.numeric.negative and v.special==y.numeric.special),else=>return error.UnexpectedCell}
     };
@@ -28,7 +28,7 @@ fn reject(source:[]const u8,wanted:sql.Error) !void {
     const before=fr;
     if(fast.execute(source,&fr)) |_| return error.ExpectedFailure else |err| try check(err==wanted);
     try check(fr.row_count==before.row_count and fr.column_count==before.column_count);
-    for(fr.rows[0..fr.row_count],before.rows[0..before.row_count]) |a,b| for(0..fr.column_count) |i| try check(Fast.compareCells(&a.cells[i],&b.cells[i])==0);
+    for (0..fr.row_count,0..before.row_count) |a_index, b_index| for(0..fr.column_count) |i| try check(Fast.compareCells(&fr.row(a_index)[i],&before.row(b_index)[i])==0);
 }
 const query="SELECT k,COUNT(*),COUNT(c),SUM(b),CAST(SUM(a) AS TEXT),CAST(SUM(c) AS TEXT),COUNT(label) FROM fact GROUP BY k ORDER BY k NULLS FIRST";
 fn aValue(i:usize) i64 {return if(i==1) -9223372036854775808 else if(i==12) 9223372036854775807 else @as(i64,@intCast(i))*@as(i64,@intCast(i))*(if(i%3==0) @as(i64,-1) else 1);}
@@ -44,7 +44,7 @@ fn model() !void {
     }
     try check(fr.row_count==12);var text:[128]u8=undefined;
     for(0..12) |index| {
-        const key=if(index==0) 11 else index-1;const cells=fr.rows[index].cells;
+        const key=if(index==0) 11 else index-1;const cells=fr.row(index);
         if(key==11) try check(cells[0]==.null_value) else try check(cells[0].integer==@as(i64,@intCast(key))-5);
         try check(cells[1].integer==rows[key] and cells[2].integer==nc[key] and cells[3].integer==b[key] and cells[6].integer==nl[key]);
         if(na[key]==0) try check(cells[4]==.null_value) else try check(std.mem.eql(u8,cells[4].text.slice(),try std.fmt.bufPrint(&text,"{d}",.{a[key]})));
@@ -68,8 +68,8 @@ fn narrowPresentGroups() !void {
     try execute(narrow);
     try check(fast.workspace.query.stream_stats.narrow_typed_group_plans == 1);
     try check(fast.workspace.query.stream_stats.rows == 3 and fr.row_count == 2);
-    try check(fr.rows[0].cells[0].integer == -9223372036854775808);
-    try check(fr.rows[0].cells[1].integer == 2 and fr.rows[0].cells[3].integer == 1);
+    try check(fr.row(0)[0].integer == -9223372036854775808);
+    try check(fr.row(0)[1].integer == 2 and fr.row(0)[3].integer == 1);
 
     try execute("WITH totals AS (SELECT k,SUM(b) AS units,SUM(a) AS total FROM fact GROUP BY k) " ++
         "SELECT k,units,total FROM totals ORDER BY total DESC,k LIMIT 1");
@@ -123,8 +123,8 @@ pub fn main() !void {
     const before=fr;
     try execute("SELECT k,total FROM (SELECT k,SUM(b) AS total,SUM(a) AS unused FROM fact GROUP BY k) q ORDER BY k NULLS FIRST");
     try check(fr.row_count==before.row_count and fr.column_count==2);
-    for(fr.rows[0..fr.row_count],before.rows[0..before.row_count]) |a,b| {
-        try check(Fast.compareCells(&a.cells[0],&b.cells[0])==0 and a.cells[1].integer==b.cells[3].integer);
+    for (0..fr.row_count,0..before.row_count) |a_index, b_index| {
+        try check(Fast.compareCells(&fr.row(a_index)[0],&before.row(b_index)[0])==0 and fr.row(a_index)[1].integer==before.row(b_index)[3].integer);
     }
     try check(fast.workspace.query.stream_stats.typed_group_plans==0 and fast.workspace.query.stream_stats.gathered_rows==0);
 
@@ -144,7 +144,7 @@ pub fn main() !void {
     fast.abort(ft);slow.abort(st);try execute(query);try model();
     try execute("INSERT INTO fact VALUES(300,99,NULL,NULL,NULL,NULL)");try execute(query);
     try check(fast.workspace.query.stream_stats.typed_group_plans==1);
-    const all_null=fr.rows[fr.row_count-1].cells;
+    const all_null=fr.row(fr.row_count-1);
     try check(all_null[0].integer==99 and all_null[1].integer==1 and all_null[2].integer==0 and all_null[6].integer==0);
     try check(all_null[3]==.null_value and all_null[4]==.null_value and all_null[5]==.null_value);
     var constrained:Fast.ReadContext=.{};constrained.workspace.query.refs=&short_refs;
@@ -160,10 +160,10 @@ pub fn main() !void {
     try check(used==0);try execute(query);
     try copy.bindMemory(&memory[2],n+16,(n+16)*2,8192);try copy.copyFromInto(&fast);try copy.execute(query,&cr);
     try check(cr.row_count==fr.row_count and copy.workspace.query.stream_stats.typed_group_plans==1);
-    for(cr.rows[0..cr.row_count],fr.rows[0..fr.row_count]) |x,y| for(0..fr.column_count) |i| try check(Fast.compareCells(&x.cells[i],&y.cells[i])==0);
+    for (0..cr.row_count,0..fr.row_count) |x_index, y_index| for(0..fr.column_count) |i| try check(Fast.compareCells(&cr.row(x_index)[i],&fr.row(y_index)[i])==0);
     used=0;try fast.executeChanges("UPDATE fact SET a=2020,c=NULL WHERE id=100",&fr,&record,&used,null,null);try slow.execute("UPDATE fact SET a=2020,c=NULL WHERE id=100",&sr);
     var replay:Fast.ReplayScratch=.{};try copy.applyChangeRecord(record[0..used],&replay);try execute(query);try copy.execute(query,&cr);
-    for(cr.rows[0..cr.row_count],fr.rows[0..fr.row_count]) |x,y| for(0..fr.column_count) |i| try check(Fast.compareCells(&x.cells[i],&y.cells[i])==0);
+    for (0..cr.row_count,0..fr.row_count) |x_index, y_index| for(0..fr.column_count) |i| try check(Fast.compareCells(&cr.row(x_index)[i],&fr.row(y_index)[i])==0);
     var control:sql.ExecutionControl=.{.max_work=100};fast.session.control=&control;try reject(query,error.QueryWorkLimit);fast.session.control=null;
     var cancel:Cancel=.{};control=.{.context=&cancel,.poll=Cancel.poll,.poll_interval=1};fast.workspace.query.stream_stats=.{};fast.session.control=&control;
     try reject(query,error.QueryCanceled);fast.session.control=null;try check(cancel.calls>0 and fast.workspace.query.stream_stats.rows>=64);
@@ -174,7 +174,7 @@ pub fn main() !void {
         try execute("DROP TABLE fact");try execute("CREATE TABLE fact(id INT PRIMARY KEY,k BIGINT,a BIGINT,b INT,c BIGINT,label TEXT)");
         try execute(try std.fmt.bufPrint(&text,"INSERT INTO fact VALUES(1,{s},9223372036854775807,1,NULL,NULL),(2,{s},9223372036854775807,1,NULL,NULL)",.{key,key}));
         try execute(query);try check(fast.workspace.query.stream_stats.typed_group_plans==1);
-        try check(fr.row_count==1 and std.mem.eql(u8,fr.rows[0].cells[4].text.slice(),"18446744073709551614"));
+        try check(fr.row_count==1 and std.mem.eql(u8,fr.row(0)[4].text.slice(),"18446744073709551614"));
         try execute("DELETE FROM fact");try execute(query);try check(fr.row_count==0);
     }
     try narrowPresentGroups();
@@ -183,6 +183,6 @@ pub fn main() !void {
     try small.execute("INSERT INTO fact VALUES(1,0,10,20,30,'x'),(2,0,11,21,31,NULL)",&small_result);
     try small.execute(query,&small_result);
     try check(small.workspace.query.stream_stats.typed_group_plans==0 and small_result.row_count==1);
-    try check(small_result.rows[0].cells[1].integer==2 and small_result.rows[0].cells[3].integer==41);
+    try check(small_result.row(0)[1].integer==2 and small_result.row(0)[3].integer==41);
     std.debug.print("PASS SQL typed multi-group: {d} assertions, scalar/canonical results, snapshots and failure atomicity\n",.{assertions});
 }

@@ -177,7 +177,16 @@ pub const Config = struct {
     /// WorkspaceCapacity (54000) before anything is published.
     work_rows: usize = 0,
     /// Rows one statement can return (Result.rows). 0 selects rows_per_table.
+    /// Counted at result_width cells per row: a result holds
+    /// result_rows x result_width cells, and a statement of N output
+    /// columns gets (result_rows x result_width) / N rows from them.
     result_rows: usize = 0,
+    /// Cells per row that result_rows, Result.rowBytes and Result.bindMemory
+    /// count (the sizing width of result memory). 0 selects
+    /// projection_columns. A narrower width keeps result memory small while
+    /// projection_columns allows wide select lists: wide results get fewer
+    /// rows per result (or per portal batch), never more memory.
+    result_width: usize = 0,
     /// FROM items (tables, derived tables, CTE references) per query block.
     relations: usize = 4,
     /// Query blocks per statement (subqueries, CTE bodies, set-operation
@@ -485,6 +494,13 @@ pub fn projectionColumns(comptime config: Config) usize {
 /// Pooled list entries of one statement (Config.statement_lists).
 pub fn statementLists(comptime config: Config) usize {
     return if (config.statement_lists == 0) 4 * config.columns + 64 else config.statement_lists;
+}
+
+/// Cells per row that result memory is sized at (Config.result_width).
+pub fn resultWidth(comptime config: Config) usize {
+    if (config.result_width == 0) return projectionColumns(config);
+    if (config.result_width > projectionColumns(config)) @compileError("result_width must not exceed projection_columns");
+    return config.result_width;
 }
 
 pub fn resultRows(comptime config: Config) usize {

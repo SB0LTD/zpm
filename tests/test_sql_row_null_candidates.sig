@@ -6,19 +6,19 @@ fn check(ok:bool) !void {assertions+=1;if(!ok)return error.RowNullCandidateContr
 fn truth(source:[]const u8,wanted:?bool) !void {
     db.execute(source,&r) catch |err| {std.debug.print("{s}: {s}\n",.{source,@errorName(err)});return err;};
     try check(r.row_count==1 and r.column_count==1 and r.column_types[0]==.boolean);
-    const cell=r.rows[0].cells[0];if(wanted)|b|try check(cell==.boolean and cell.boolean==b) else try check(cell==.null_value);
+    const cell=r.row(0)[0];if(wanted)|b|try check(cell==.boolean and cell.boolean==b) else try check(cell==.null_value);
 }
-fn scalar(source:[]const u8,wanted:i64) !void {try db.execute(source,&r);try check(r.row_count==1 and r.rows[0].cells[0]==.integer and r.rows[0].cells[0].integer==wanted);}
+fn scalar(source:[]const u8,wanted:i64) !void {try db.execute(source,&r);try check(r.row_count==1 and r.row(0)[0]==.integer and r.row(0)[0].integer==wanted);}
 fn booleans(source:[]const u8,wanted:[]const ?bool) !void {
     try db.execute(source,&r);try check(r.column_count==1 and r.row_count==wanted.len and r.column_types[0]==.boolean);
-    for(wanted,0..)|value,index|{const cell=r.rows[index].cells[0];if(value)|b|try check(cell==.boolean and cell.boolean==b) else try check(cell==.null_value);}
+    for(wanted,0..)|value,index|{const cell=r.row(index)[0];if(value)|b|try check(cell==.boolean and cell.boolean==b) else try check(cell==.null_value);}
 }
 fn mutate(source:[]const u8,wanted:usize) !void {try db.execute(source,&r);try check(r.affected_rows==wanted);}
 fn rejects(source:[]const u8,wanted:anyerror) !void {
     const before=r;
     if(db.execute(source,&r)) |_| return error.InvalidMembershipAccepted else |err| {if(err!=wanted)std.debug.print("{s}: {s}\n",.{source,@errorName(err)});try check(err==wanted);}
     try check(r.row_count==before.row_count and r.column_count==before.column_count);
-    for(0..r.row_count)|row|for(0..r.column_count)|column|try check(std.meta.eql(r.rows[row].cells[column],before.rows[row].cells[column]));
+    for(0..r.row_count)|row|for(0..r.column_count)|column|try check(std.meta.eql(r.row(row)[column],before.row(row)[column]));
 }
 fn canceled(_: ?*anyopaque) sql.Error!void {return error.QueryCanceled;}
 pub fn main(init:std.process.Init) !void {
@@ -74,7 +74,7 @@ pub fn main(init:std.process.Init) !void {
     try replayed.applyChangeRecord(bytes[0..used],&scratch);
     try replayed.execute("INSERT INTO g(id,a,b) VALUES(1,1,2),(2,NULL,2)",&r);
     try replayed.execute("SELECT member,absent FROM g ORDER BY id",&r);
-    try check(r.row_count==2 and r.rows[0].cells[0].boolean and r.rows[1].cells[0]==.null_value and r.rows[0].cells[1]==.null_value and r.rows[1].cells[1]==.null_value);
+    try check(r.row_count==2 and r.row(0)[0].boolean and r.row(1)[0]==.null_value and r.row(0)[1]==.null_value and r.row(1)[1]==.null_value);
     try scalar("SELECT 17",17);
     var control:sql.ExecutionControl=.{.max_work=1};db.session.control=&control;
     try rejects("SELECT (a,b) IN(NULL) FROM nt",error.QueryWorkLimit);

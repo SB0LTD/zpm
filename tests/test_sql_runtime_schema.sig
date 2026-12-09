@@ -178,7 +178,7 @@ fn scalar(db: *Db, source: []const u8) !i64 {
         return err;
     };
     try check(probe.row_count == 1);
-    return probe.rows[0].cells[0].integer;
+    return probe.row(0)[0].integer;
 }
 
 /// CREATE TABLE name (id INT PRIMARY KEY, c1 INT, ..., c<n-1> INT).
@@ -225,13 +225,13 @@ fn sameDatabase(a: *Db, b: *Db) !void {
             std.debug.print("{s}: {s}\n", .{ query, @errorName(err) });
             return err;
         };
-        const n = probe.rows[0].cells[0].integer;
-        const sum = probe.rows[0].cells[1].integer;
+        const n = probe.row(0)[0].integer;
+        const sum = probe.row(0)[1].integer;
         b.execute(query, &probe) catch |err| {
             std.debug.print("{s} (copy): {s}\n", .{ query, @errorName(err) });
             return err;
         };
-        try check(n == probe.rows[0].cells[0].integer and sum == probe.rows[0].cells[1].integer);
+        try check(n == probe.row(0)[0].integer and sum == probe.row(0)[1].integer);
     }
     var others: usize = 0;
     for (&b.tables) |*right| if (committed(right)) {

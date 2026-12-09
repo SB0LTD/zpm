@@ -104,8 +104,8 @@ fn change(statement: []const u8) !void {
 fn values(database: *DB, query: []const u8, expected: []const i64) !void {
     try database.execute(query, &result);
     try check(result.row_count == expected.len and result.column_count == 1);
-    for (result.rows[0..result.row_count], expected) |row, value| {
-        try check(row.cells[0] == .integer and row.cells[0].integer == value);
+    for (0..result.row_count, expected) |row_index, value| {
+        try check(result.row(row_index)[0] == .integer and result.row(row_index)[0].integer == value);
     }
 }
 

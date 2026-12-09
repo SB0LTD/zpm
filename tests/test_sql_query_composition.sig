@@ -47,7 +47,7 @@ fn render(target: *const DB.Result) ![]const u8 {
                 text_buffer[at] = '|';
                 at += 1;
             }
-            const cell = &target.rows[row].cells[column];
+            const cell = &target.row(row)[column];
             const text = if (cell.* == .null_value) "NULL" else try DB.Io.format(cell, false, DB.Result.default_session, &cell_buffer);
             @memcpy(text_buffer[at..][0..text.len], text);
             at += text.len;
@@ -135,7 +135,7 @@ fn rejects(source: []const u8, wanted: anyerror) !void {
         if (err != wanted) std.debug.print("{s}: {s} (wanted {s})\n", .{ source, @errorName(err), @errorName(wanted) });
         try check(err == wanted);
     }
-    try check(result.row_count == 1 and result.column_count == 1 and result.rows[0].cells[0].integer == 4242);
+    try check(result.row_count == 1 and result.column_count == 1 and result.row(0)[0].integer == 4242);
     const usage = db.usage();
     try check(usage.transactions == 0 and usage.pending_versions == 0 and usage.table_locks == 0 and usage.row_locks == 0);
 }
@@ -466,7 +466,7 @@ fn groupingSets() !void {
     try small.execute("INSERT INTO t VALUES(1,1),(2,2),(3,3)", &small_result);
     try small.execute("SELECT 123", &small_result);
     if (small.execute("SELECT k,COUNT(*) FROM t GROUP BY GROUPING SETS ((k),())", &small_result)) |_| return error.ExpectedCapacity else |err| try check(err == error.WorkspaceCapacity);
-    try check(small_result.row_count == 1 and small_result.rows[0].cells[0].integer == 123);
+    try check(small_result.row_count == 1 and small_result.row(0)[0].integer == 123);
 }
 
 fn groupingCube() !void {
@@ -497,7 +497,7 @@ fn groupingCube() !void {
     try controlled("SELECT g,v,COUNT(*) FROM tdd_a GROUP BY CUBE(g,v) ORDER BY GROUPING(g,v),g NULLS LAST,v NULLS LAST",
         "1|10|1;1|20|1;2|30|1;2|NULL|1;1|NULL|2;2|NULL|2;NULL|10|1;NULL|20|1;NULL|30|1;NULL|NULL|1;NULL|NULL|4");
     if (small.execute("SELECT k,COUNT(*) FROM t GROUP BY CUBE(k)", &small_result)) |_| return error.ExpectedCapacity else |err| try check(err == error.WorkspaceCapacity);
-    try check(small_result.row_count == 1 and small_result.rows[0].cells[0].integer == 123);
+    try check(small_result.row_count == 1 and small_result.row(0)[0].integer == 123);
 }
 
 // ---- PG.QUERY.CTE_MATERIALIZATION -----------------------------------------
@@ -805,12 +805,12 @@ fn tableSample() !void {
     const kept = sample_buffer[0..first.len];
     for (0..3) |_| try expect(partial, kept);
     try run("SELECT COUNT(*) FROM sampled TABLESAMPLE BERNOULLI(50) REPEATABLE(7)");
-    try check(result.rows[0].cells[0].integer > 0 and result.rows[0].cells[0].integer < 30);
+    try check(result.row(0)[0].integer > 0 and result.row(0)[0].integer < 30);
     try run("SELECT COUNT(*) FROM (SELECT id FROM sampled TABLESAMPLE BERNOULLI(50) REPEATABLE(7)) s JOIN sampled t USING (id)");
-    try check(result.rows[0].cells[0].integer > 0 and result.rows[0].cells[0].integer < 30);
+    try check(result.row(0)[0].integer > 0 and result.row(0)[0].integer < 30);
     // SYSTEM samples whole blocks: one modeled block holds every row here.
     try run("SELECT COUNT(*) FROM sampled TABLESAMPLE SYSTEM(50) REPEATABLE(7)");
-    try check(result.rows[0].cells[0].integer == 0 or result.rows[0].cells[0].integer == 30);
+    try check(result.row(0)[0].integer == 0 or result.row(0)[0].integer == 30);
     // Own uncommitted rows are visible to the sample; aborted ones are not.
     const tx = try db.begin();
     _ = try statementRows(tx, "INSERT INTO tdd_a VALUES (9,9,9)", .{});

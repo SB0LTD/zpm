@@ -67,7 +67,7 @@ fn render(cells: anytype, count: usize, writer: *std.Io.Writer) !void {
 }
 fn rowsOf(res: anytype, text: *Text) !void {
     var writer = std.Io.Writer.fixed(&text.bytes);
-    for (0..res.row_count) |row| try render(&res.rows[row].cells, res.column_count, &writer);
+    for (0..res.row_count) |row| try render(res.row(row), res.column_count, &writer);
     text.len = writer.end;
 }
 
@@ -142,7 +142,7 @@ fn streamFetch(source: []const u8, batch: usize) !usize {
     var writer = std.Io.Writer.fixed(&got.bytes);
     var rows: usize = 0;
     if (!scan.active) {
-        for (0..result.row_count) |row| try render(&result.rows[row].cells, result.column_count, &writer);
+        for (0..result.row_count) |row| try render(result.row(row), result.column_count, &writer);
         got.len = writer.end;
         return result.row_count;
     }
@@ -151,7 +151,7 @@ fn streamFetch(source: []const u8, batch: usize) !usize {
     while (true) {
         const done = try db.nextResultScanFor(&scan, source, &result, batch);
         try check(result.row_count <= batch and result.command == .fetch);
-        for (0..result.row_count) |row| try render(&result.rows[row].cells, result.column_count, &writer);
+        for (0..result.row_count) |row| try render(result.row(row), result.column_count, &writer);
         rows += result.row_count;
         batches += 1;
         if (done) break;

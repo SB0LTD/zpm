@@ -74,14 +74,14 @@ fn exec(source: []const u8) !void {
 fn keep(width: usize) !void {
     expected_rows = result.row_count;
     try check(expected_rows <= expected.len);
-    for (expected[0..expected_rows], result.rows[0..expected_rows]) |*want, row| @memcpy(want[0..width], row.cells[0..width]);
+    for (expected[0..expected_rows], 0..expected_rows) |*want, row_index| @memcpy(want[0..width], result.row(row_index)[0..width]);
 }
 
 fn same(label: []const u8, width: usize) !void {
     if (result.row_count != expected_rows) std.debug.print("radix join {s}: {d} rows, expected {d}\n", .{ label, result.row_count, expected_rows });
     try check(result.row_count == expected_rows);
-    for (expected[0..expected_rows], result.rows[0..expected_rows], 0..) |*want, *row, at| {
-        for (want[0..width], row.cells[0..width], 0..) |*x, *y, column| {
+    for (expected[0..expected_rows], 0..expected_rows, 0..) |*want, row_index, at| {
+        for (want[0..width], result.row(row_index)[0..width], 0..) |*x, *y, column| {
             if (Db.compareCells(x, y) != 0) std.debug.print("radix join {s}: row {d} column {d} differs\n", .{ label, at, column });
             try check(Db.compareCells(x, y) == 0);
         }

@@ -16822,14 +16822,14 @@ pub fn Exec(comptime config: types.Config) type {
             }
             const list = try executeSettled(tables, source, pool, plans, root, snap, session, work, committed_only, literal);
             const p = &plans.items[root];
-            if (list.count > result.rows.len) {
+            if (list.count > result.rowCapacityFor(p.count)) {
                 work.limit = .result_rows;
                 work.holding = .none;
                 return error.RowCapacity;
             }
             result.clear(0);
             result.command = .select;
-            result.column_count = p.count;
+            result.setColumns(p.count);
             result.non_null_columns = p.non_null_columns;
             for (0..p.count) |column| {
                 result.column_names[column] = p.names[column];
@@ -16848,7 +16848,7 @@ pub fn Exec(comptime config: types.Config) type {
                 result.nominal_types[column] = .{ .oid = target.nominal, .len = -1 };
             }
             for (work.refs[list.start..][0..list.count], 0..) |offset, index| {
-                const output = result.rows[index].cells[0..p.count];
+                const output = result.rowMut(index)[0..p.count];
                 const input = work.cells[offset..][0..p.count];
                 if (work.values.used != 0) try result.copyCells(output, input) else @memcpy(output, input);
             }
@@ -18368,7 +18368,8 @@ pub fn Exec(comptime config: types.Config) type {
                 } else {
                     writeHeader(query, result);
                     if (produced) {
-                        const output = result.rows[0].cells[0..query.count];
+                        if (result.rowCapacity() == 0) return work.short(.result_rows);
+                        const output = result.rowMut(0)[0..query.count];
                         if (work.values.used != 0) try result.copyCells(output, row[0..query.count]) else @memcpy(output, row[0..query.count]);
                     }
                     result.row_count = @intFromBool(produced);
@@ -18565,7 +18566,7 @@ pub fn Exec(comptime config: types.Config) type {
             const limited: usize = if (query.limit < found) @intCast(query.limit) else found;
             const skipped: usize = @intCast(@min(skip, @as(u64, limited)));
             const rows: usize = limited - skipped;
-            if (comptime !observing) if (rows > result.rows.len) return work.short(.result_rows);
+            if (comptime !observing) if (rows > result.rowCapacityFor(query.count)) return work.short(.result_rows);
             // A cursor's DECLARE keeps each output row's source row (B11
             // wave 5, WHERE CURRENT OF).
             if (comptime @hasDecl(@TypeOf(locker), "capture")) try locker.capture(table_index, indices[skipped..][0..rows]);
@@ -18601,7 +18602,7 @@ pub fn Exec(comptime config: types.Config) type {
                 }
                 for (0..rows) |row_index| {
                     const slot = indices[row_index];
-                    const cells = &result.rows[row_index].cells;
+                    const cells = result.rowMut(row_index);
                     for (0..width) |column| setProjectedCell(&cells[column], table, views[column], dates[column], bits[column], slot);
                 }
                 result.row_count = rows;
@@ -18611,7 +18612,8 @@ pub fn Exec(comptime config: types.Config) type {
                 writeHeader(query, result);
                 for (0..rows) |row_index| {
                     const cells = S.borrowRow(table, indices[skipped + row_index], row_scratch);
-                    for (query.targets[0..width], 0..) |id, column| result.rows[row_index].cells[column] = cells[pool.nodes[id].column];
+                    const output = result.rowMut(row_index);
+                    for (query.targets[0..width], 0..) |id, column| output[column] = cells[pool.nodes[id].column];
                 }
                 result.row_count = rows;
                 return;
@@ -18632,7 +18634,7 @@ pub fn Exec(comptime config: types.Config) type {
                     }
                 }
                 writeHeader(query, result);
-                for (0..rows) |row_index| @memcpy(result.rows[row_index].cells[0..width], free[row_index * width ..][0..width]);
+                for (0..rows) |row_index| @memcpy(result.rowMut(row_index)[0..width], free[row_index * width ..][0..width]);
                 result.row_count = rows;
                 return;
             }
@@ -18643,7 +18645,7 @@ pub fn Exec(comptime config: types.Config) type {
                 ctx.row = cells;
                 for (query.targets[0..width], 0..) |id, column| {
                     const n = &pool.nodes[id];
-                    result.rows[row_index].cells[column] = if (n.kind == .column) cells[n.column] else try E.eval(&ctx, id);
+                    result.rowMut(row_index)[column] = if (n.kind == .column) cells[n.column] else try E.eval(&ctx, id);
                 }
                 result.row_count = row_index + 1;
             }
@@ -18711,8 +18713,8 @@ pub fn Exec(comptime config: types.Config) type {
             const table = &tables[query.table.?];
             var row_scratch: S.VersionRowScratch = undefined;
             const width = query.count;
-            const count = @min(result.rows.len, maximum);
             writeHeader(query, result);
+            const count = @min(result.rowCapacity(), maximum);
             var staged: E.Row = undefined;
             while (cursor.next < cursor.high and cursor.remaining != 0 and result.row_count < count) {
                 try session.checkpoint();
@@ -18732,7 +18734,7 @@ pub fn Exec(comptime config: types.Config) type {
                     staged[column] = if (n.kind == .column and n.level == 0 and n.relation == 0) cells[n.column] else try E.eval(&ctx, id);
                 }
                 const values_start = result.values.used;
-                result.copyCells(result.rows[result.row_count].cells[0..width], staged[0..width]) catch |err| {
+                result.copyCells(result.rowMut(result.row_count)[0..width], staged[0..width]) catch |err| {
                     result.values.used = values_start;
                     if (err == error.WorkspaceCapacity and result.row_count != 0) return;
                     return err;
@@ -18753,12 +18755,12 @@ pub fn Exec(comptime config: types.Config) type {
         pub fn selectPrimaryKey(table: *const S.Table, query: *const B.Select, columns: []const u16, key: *const V.Cell, snap: storage.Snapshot, result: anytype, session: *const value_module.Session) Error!void {
             try session.checkpoint();
             const version = if (key.* == .null_value) null else S.lookupVersionAt(table, key, snap);
-            if (version != null and result.rows.len == 0) return error.WorkspaceCapacity;
+            if (version != null and result.rowCapacityFor(query.count) == 0) return error.WorkspaceCapacity;
             writeHeader(query, result);
             if (version) |entry| {
                 var scratch: V.Cell = undefined;
                 for (columns, 0..) |column, index| {
-                    result.rows[0].cells[index] = S.borrowVersionCell(table, entry, column, &scratch).*;
+                    result.rowMut(0)[index] = S.borrowVersionCell(table, entry, column, &scratch).*;
                 }
                 result.row_count = 1;
             }
@@ -18767,7 +18769,7 @@ pub fn Exec(comptime config: types.Config) type {
         pub fn writeHeader(query: *const B.Select, result: anytype) void {
             result.clear(0);
             result.command = .select;
-            result.column_count = query.count;
+            result.setColumns(query.count);
             result.non_null_columns = query.non_null_columns;
             if (query.has_nominal_types) result.setNominalTypes(query.nominal_types[0..query.count]);
             for (0..query.count) |index| {

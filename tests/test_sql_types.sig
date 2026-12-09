@@ -20,7 +20,7 @@ fn check(ok: bool) !void {
 fn first(source: []const u8, buffer: []u8) ![]const u8 {
     try db.execute(source, &result);
     try check(result.row_count == 1 and result.column_count >= 1);
-    const cell = &result.rows[0].cells[0];
+    const cell = &result.row(0)[0];
     if (cell.* == .null_value) return "NULL";
     return Io.format(cell, false, &db.session, buffer);
 }
@@ -39,7 +39,7 @@ fn row(source: []const u8, expected: []const u8) !void {
             out[at] = '|';
             at += 1;
         }
-        const cell = &result.rows[0].cells[column];
+        const cell = &result.row(0)[column];
         var buffer: [Io.format_bytes]u8 = undefined;
         const text = if (cell.* == .null_value) "NULL" else try Io.format(cell, false, &db.session, &buffer);
         @memcpy(out[at..][0..text.len], text);
@@ -68,7 +68,7 @@ fn rounding() !void {
     for([_]@TypeOf(result.column_types[0]){.double,.numeric,.double,.double,.numeric,.numeric},0..) |ty,i| try check(result.column_types[i]==ty);
     try row("SELECT ROUND('NaN'::numeric,2),ROUND('Infinity'::numeric,-2),ROUND('-Infinity'::numeric,2),ROUND('NaN'::float8),ROUND('Infinity'::float8),ROUND('-Infinity'::float8)","NaN|Infinity|-Infinity|NaN|Infinity|-Infinity");
     try row("SELECT ROUND(-0.5::float8),ROUND('-0'::float8),ROUND(-0.1::float8)","-0|-0|-0");
-    for(result.rows[0].cells[0..3]) |cell| try check(@as(u64,@bitCast(cell.float8))==0x8000000000000000);
+    for(result.row(0)[0..3]) |cell| try check(@as(u64,@bitCast(cell.float8))==0x8000000000000000);
     try row("SELECT ROUND(123.45,-2147483648),ROUND(0.0,-2147483648),ROUND(NULL::numeric,2147483647),ROUND(1.5,NULL)","0|0|NULL|NULL");
     try rejects("SELECT ROUND()",error.UndefinedFunction);
     try rejects("SELECT ROUND(1,2,3)",error.UndefinedFunction);
@@ -95,10 +95,10 @@ fn rounding() !void {
         const lower=@as(i64,@intCast(i))-64;
         try db.execute(try std.fmt.bufPrint(&source,"SELECT ROUND({d}::float8+0.5::float8)",.{lower}),&result);
         const wanted=if(lower&1==0) lower else lower+1;
-        try check(result.rows[0].cells[0].float8==@as(f64,@floatFromInt(wanted)));
+        try check(result.row(0)[0].float8==@as(f64,@floatFromInt(wanted)));
     }
     try db.execute("SELECT ROUND('4503599627370495.5'::float8),ROUND('-4503599627370495.5'::float8),ROUND('1e308'::float8)",&result);
-    try check(result.rows[0].cells[0].float8==4503599627370496.0 and result.rows[0].cells[1].float8 == -4503599627370496.0 and result.rows[0].cells[2].float8==1e308);
+    try check(result.row(0)[0].float8==4503599627370496.0 and result.row(0)[1].float8 == -4503599627370496.0 and result.row(0)[2].float8==1e308);
     try db.execute("CREATE TABLE rounding_data(id INT PRIMARY KEY,g INT,v NUMERIC)",&result);
     try db.execute("INSERT INTO rounding_data VALUES(1,1,1.235),(2,1,2.345),(3,2,NULL),(4,2,-1.255)",&result);
     try row("SELECT ROUND(AVG(v),2) FROM rounding_data WHERE g=1","1.79");
@@ -107,7 +107,7 @@ fn rounding() !void {
     try row("SELECT SUM(ROUND(v,1)) FROM rounding_data","2.2");
     const previous=result;
     try rejects("SELECT ROUND(v,2147483647) FROM rounding_data",error.NumericCapacity);
-    try check(result.row_count==previous.row_count and result.column_count==previous.column_count and DB.compareCells(&result.rows[0].cells[0],&previous.rows[0].cells[0])==0);
+    try check(result.row_count==previous.row_count and result.column_count==previous.column_count and DB.compareCells(&result.row(0)[0],&previous.row(0)[0])==0);
     try check(db.usage().pending_versions==0 and db.usage().transactions==0);
     try db.execute("DROP TABLE rounding_data",&result);
 }
@@ -143,7 +143,7 @@ fn numeric() !void {
     try check(result.affected_rows == 1);
     try row("SELECT amount FROM amounts WHERE id = 1", "12.3457");
     try db.execute("SELECT id FROM amounts ORDER BY amount DESC", &result);
-    try check(result.row_count == 3 and result.rows[0].cells[0].integer == 2 and result.rows[2].cells[0].integer == 3);
+    try check(result.row_count == 3 and result.row(0)[0].integer == 2 and result.row(2)[0].integer == 3);
     try check(result.column_typmods[0] == -1);
     try db.execute("SELECT amount FROM amounts", &result);
     try check(result.column_types[0] == .numeric and result.column_typmods[0] == (18 << 16 | 4) + 4);
@@ -154,10 +154,10 @@ fn numeric() !void {
     try row("SELECT amount, amount * 2, amount / 3, -amount FROM small", "999.99|1999.98|333.3300000000000000|-999.99");
     // Base-10000 wire digits of 12.3457: weight 0, digits {12, 3457}.
     try db.execute("SELECT amount FROM amounts WHERE id = 1", &result);
-    const groups = Io.Numerics.toBase10000(&result.rows[0].cells[0].numeric);
+    const groups = Io.Numerics.toBase10000(&result.row(0)[0].numeric);
     try check(groups.ndigits == 2 and groups.weight == 0 and groups.digits[0] == 12 and groups.digits[1] == 3457);
     const back = try Io.Numerics.fromBase10000(groups.digits[0..groups.ndigits], groups.weight, false, 4);
-    try check(sql.Numeric == @TypeOf(back) and Io.Numerics.compare(&back, &result.rows[0].cells[0].numeric) == 0);
+    try check(sql.Numeric == @TypeOf(back) and Io.Numerics.compare(&back, &result.row(0)[0].numeric) == 0);
 }
 
 fn floats() !void {
@@ -389,7 +389,7 @@ fn json() !void {
     try rejects(statement, error.StatementTooComplex);
     // Canonical binary validation (change-record replay).
     try db.execute("SELECT '{\"b\":[1,\"x\"],\"a\":null}'::jsonb", &result);
-    const canonical = result.rows[0].cells[0].jsonb.slice();
+    const canonical = result.row(0)[0].jsonb.slice();
     try check(validJsonb(canonical));
     var flipped: [256]u8 = undefined;
     @memcpy(flipped[0..canonical.len], canonical);
@@ -450,15 +450,15 @@ fn changeLog() !void {
     try replica.execute("SELECT * FROM every ORDER BY id", &result);
     try check(result.row_count == 2 and result.column_count == 8);
     for (0..2) |index| for (0..8) |column| {
-        const a = &expected.rows[index].cells[column];
-        const b = &result.rows[index].cells[column];
+        const a = &expected.row(index)[column];
+        const b = &result.row(index)[column];
         try check(std.meta.activeTag(a.*) == std.meta.activeTag(b.*) and DB.compareCells(a, b) == 0);
     };
     try check(result.column_typmods[1] == (10 << 16 | 3) + 4 and result.column_typmods[4] == 2);
     var buffer: [Io.format_bytes]u8 = undefined;
-    try check(std.mem.eql(u8, try Io.format(&result.rows[0].cells[1], false, &db.session, &buffer), "24.692"));
-    try check(std.mem.eql(u8, try Io.format(&result.rows[0].cells[4], false, &db.session, &buffer), "2026-10-22 12:00:00.13+00"));
-    try check(std.mem.eql(u8, try Io.format(&result.rows[0].cells[7], false, &db.session, &buffer), "{\"raw\" : 1}"));
+    try check(std.mem.eql(u8, try Io.format(&result.row(0)[1], false, &db.session, &buffer), "24.692"));
+    try check(std.mem.eql(u8, try Io.format(&result.row(0)[4], false, &db.session, &buffer), "2026-10-22 12:00:00.13+00"));
+    try check(std.mem.eql(u8, try Io.format(&result.row(0)[7], false, &db.session, &buffer), "{\"raw\" : 1}"));
 }
 
 pub fn main(init: std.process.Init) !void {

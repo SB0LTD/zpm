@@ -332,7 +332,7 @@ fn dateResults() !void {
     const legacy = try execute(old, old_db, "SELECT DATE '2000-01-01' AS epoch");
     try check(legacy[0] == 0x81 and legacy[9] == 0xe7);
     try check(old.result.column_types[0] == .text);
-    try same(old.result.rows[0].cells[0].text.slice(), "2000-01-01");
+    try same(old.result.row(0)[0].text.slice(), "2000-01-01");
 }
 
 fn nativeIdentifiersAndTop() !void {
@@ -347,7 +347,7 @@ fn nativeIdentifiersAndTop() !void {
     try readColumn(&literal, 0, 0x38, null, "value");
     try check(try literal.numeric(1) == 0xd1 and try literal.numeric(4) == 1 and try literal.numeric(1) == 0xfd);
     try same(session.result.column_names[0].slice(), "value");
-    try check(session.result.rows[0].cells[0].integer == 1);
+    try check(session.result.row(0)[0].integer == 1);
     try check((try execute(session, db, "CREATE TABLE [a]]b] ([x]]y] INT PRIMARY KEY, priority INT)"))[0] == 0xfd);
     try check((try execute(session, db, "INSERT INTO [a]]b] VALUES (3,7),(1,7),(4,NULL),(2,7)"))[0] == 0xfd);
     var top: Reader = .{ .source = try execute(session, db, "SELECT TOP(2) [a]]b].[x]]y] AS [x]]z] FROM [a]]b] ORDER BY [x]]y]") };
@@ -355,7 +355,7 @@ fn nativeIdentifiersAndTop() !void {
     try readColumn(&top, 0, 0x38, null, "x]z");
     try check(try top.numeric(1) == 0xd1 and try top.numeric(4) == 1);
     try check(try top.numeric(1) == 0xd1 and try top.numeric(4) == 2 and try top.numeric(1) == 0xfd);
-    try check(session.result.row_count == 2 and session.result.rows[0].cells[0].integer == 1 and session.result.rows[1].cells[0].integer == 2);
+    try check(session.result.row_count == 2 and session.result.row(0)[0].integer == 1 and session.result.row(1)[0].integer == 2);
     try same(session.result.column_names[0].slice(), "x]z");
     var empty: Reader = .{ .source = try execute(session, db, "SELECT TOP 0 [x]]y] FROM [a]]b]") };
     try check(try empty.numeric(1) == 0x81 and try empty.numeric(2) == 1);
@@ -363,12 +363,12 @@ fn nativeIdentifiersAndTop() !void {
     try check(try empty.numeric(1) == 0xfd);
     try check(session.result.row_count == 0);
     try check((try execute(session, db, "SELECT TOP 1 [x]]y] FROM [a]]b] ORDER BY priority ASC"))[0] == 0x81);
-    try check(session.result.row_count == 1 and session.result.rows[0].cells[0].integer == 4);
+    try check(session.result.row_count == 1 and session.result.row(0)[0].integer == 4);
     try check((try execute(session, db, "SELECT TOP (2) WITH TIES priority FROM [a]]b] ORDER BY priority DESC"))[0] == 0x81);
     try check(session.result.row_count == 3);
-    for (session.result.rows[0..3]) |*row| try check(row.cells[0].integer == 7);
+    for (0..3) |row_index| try check(session.result.row(row_index)[0].integer == 7);
     try check((try execute(session, db, "SELECT TOP 1 2 UNION ALL SELECT TOP 1 1 ORDER BY 1"))[0] == 0x81);
-    try check(session.result.row_count == 2 and session.result.rows[0].cells[0].integer == 1 and session.result.rows[1].cells[0].integer == 2);
+    try check(session.result.row_count == 2 and session.result.row(0)[0].integer == 1 and session.result.row(1)[0].integer == 2);
     const negative = try execute(session, db, "SELECT TOP (-1) 1");
     try check(negative[0] == 0xaa);
     var reader: Reader = .{ .source = negative, .pos = 3 };
@@ -385,7 +385,7 @@ fn nativeIdentifiersAndTop() !void {
     var result: Raw.Result = .{};
     if (other.execute("SELECT 1 AS [value]", &result)) |_| return error.TdsContractFailed else |err| try check(err == error.Syntax);
     try other.execute("SELECT (ARRAY[1,2])[1]", &result);
-    try check(result.rows[0].cells[0].integer == 1);
+    try check(result.row(0)[0].integer == 1);
 }
 
 fn nativeDateAddAndIsNull() !void {
@@ -402,7 +402,7 @@ fn nativeDateAddAndIsNull() !void {
     try check(try metadata.numeric(1) == 0xd1 and try metadata.numeric(4) == 2);
     try check(try metadata.numeric(1) == 3 and try metadata.numeric(3) == 739252 and try metadata.numeric(1) == 0xfd);
     try check(session.result.column_types[0] == .integer32 and session.result.column_types[1] == .date);
-    try check(session.result.rows[0].cells[0].integer == 2 and session.result.rows[0].cells[1].date == 9133);
+    try check(session.result.row(0)[0].integer == 2 and session.result.row(0)[1].date == 9133);
     var aliases: Reader = .{ .source = try execute(session, db, "SELECT ISNULL(NULL,NULL) AS [value],DATEADD(day,0,CAST(NULL AS DATE)) AS [day]") };
     try check(try aliases.numeric(1) == 0x81 and try aliases.numeric(2) == 2);
     try readColumn(&aliases, 1, 0x26, 4, "value");
@@ -422,7 +422,7 @@ fn nativeDateAddAndIsNull() !void {
         var statement: [128]u8 = undefined;
         const query = try std.fmt.bufPrint(&statement, "SELECT {s}", .{expression});
         try check((try execute(session, db, query))[0] == 0x81);
-        try check(session.result.rows[0].cells[0].boolean);
+        try check(session.result.row(0)[0].boolean);
     }
     const date_overflow = try execute(session, db, "SELECT DATEADD(day,-1,DATE '0001-01-01')");
     try check(date_overflow[0] == 0xaa);
@@ -499,17 +499,17 @@ fn nativeApply() !void {
 
     const outer = "SELECT a.id,x.v FROM apply_left a OUTER APPLY(SELECT a.id+1 AS v WHERE a.id=1)x ORDER BY a.id";
     _ = try execute(session, db, outer);
-    try check(session.result.row_count == 2 and session.result.rows[0].cells[1].integer == 2);
-    try check(session.result.rows[1].cells[0].integer == 3 and session.result.rows[1].cells[1] == .null_value);
+    try check(session.result.row_count == 2 and session.result.row(0)[1].integer == 2);
+    try check(session.result.row(1)[0].integer == 3 and session.result.row(1)[1] == .null_value);
     _ = try execute(session, db, "SELECT a.id,x.v FROM apply_left a CROSS APPLY(SELECT a.id+1 AS v WHERE a.id=1)x");
-    try check(session.result.row_count == 1 and session.result.rows[0].cells[0].integer == 1);
+    try check(session.result.row_count == 1 and session.result.row(0)[0].integer == 1);
 
     _ = try execute(session, db,
         "SELECT a.id,x.k FROM apply_left a CROSS APPLY(SELECT b.id AS k FROM apply_right b WHERE b.id<=a.id) AS x ORDER BY a.id,x.k");
     try check(session.result.row_count == 3);
     try check(session.result.non_null_columns.isSet(0) and session.result.non_null_columns.isSet(1));
-    for ([_][2]i64{ .{ 1, 1 }, .{ 3, 1 }, .{ 3, 2 } }, session.result.rows[0..3]) |wanted, row| {
-        try check(row.cells[0].integer == wanted[0] and row.cells[1].integer == wanted[1]);
+    for ([_][2]i64{ .{ 1, 1 }, .{ 3, 1 }, .{ 3, 2 } }, 0..3) |wanted, row_index| {
+        try check(session.result.row(row_index)[0].integer == wanted[0] and session.result.row(row_index)[1].integer == wanted[1]);
     }
     for ([_][]const u8{
         "SELECT a.id FROM apply_left a CROSS APPLY(SELECT a.id AS v)",
@@ -521,7 +521,7 @@ fn nativeApply() !void {
     var result: Raw.Result = .{};
     if (store.database.execute(statement, &result)) |_| return error.UnexpectedDialectSyntax else |err| try check(err == error.Syntax);
     try store.database.execute("SELECT a.id,x.v FROM apply_left a CROSS JOIN LATERAL(SELECT a.id+1 AS v)x", &result);
-    try check(result.row_count == 2 and result.rows[0].cells[1].integer == 2 and result.rows[1].cells[1].integer == 4);
+    try check(result.row_count == 2 and result.row(0)[1].integer == 2 and result.row(1)[1].integer == 4);
 }
 
 fn nativeIntegerDeclarations() !void {
@@ -549,9 +549,9 @@ fn nativeIntegerDeclarations() !void {
     _ = try execute(session, db,
         "declare @lo INT=-2147483648; DECLARE @hi INTEGER=2147483647; DECLARE @_maybe INT=NULL; SELECT @LO lo,@hi hi,@_maybe n,'@lo; @hi' s /* @unused */");
     try check(session.result.column_count == 4 and session.result.row_count == 1);
-    try check(session.result.rows[0].cells[0].integer == -2147483648 and session.result.rows[0].cells[1].integer == 2147483647);
-    try check(session.result.rows[0].cells[2] == .null_value);
-    try same(session.result.rows[0].cells[3].text.slice(), "@lo; @hi");
+    try check(session.result.row(0)[0].integer == -2147483648 and session.result.row(0)[1].integer == 2147483647);
+    try check(session.result.row(0)[2] == .null_value);
+    try same(session.result.row(0)[3].text.slice(), "@lo; @hi");
     try check((try execute(session, db, "SELECT @lo"))[0] == 0xaa);
     for ([_]struct { source: []const u8, code: u32 }{
         .{ .source = "DECLARE @x INT=2147483648; SELECT @x", .code = 8115 },
@@ -567,7 +567,7 @@ fn nativeIntegerDeclarations() !void {
     }
     try check(store.database.tableCount() == 0);
     _ = try execute(session, db, "DECLARE @x INT=2; SELECT @x+3 AS total");
-    try check(session.result.row_count == 1 and session.result.rows[0].cells[0].integer == 5);
+    try check(session.result.row_count == 1 and session.result.row(0)[0].integer == 5);
 }
 
 fn nativeOutput() !void {
@@ -618,8 +618,8 @@ fn nativeOutput() !void {
         "UPDATE image_data SET id=1 OUTPUT deleted.id WHERE id=2",
     }) |statement| try check((try execute(session, db, statement))[0] == 0xaa);
     try check((try execute(session, db, "SELECT id,v FROM image_data ORDER BY id"))[0] == 0x81);
-    try check(session.result.row_count == 2 and session.result.rows[0].cells[1].integer == 20 and
-        session.result.rows[1].cells[0].integer == 2 and session.result.rows[1].cells[1] == .null_value);
+    try check(session.result.row_count == 2 and session.result.row(0)[1].integer == 20 and
+        session.result.row(1)[0].integer == 2 and session.result.row(1)[1] == .null_value);
 
     var deleted: Reader = .{ .source = try execute(session, db,
         "DELETE FROM image_data OUTPUT DELETED.* WHERE id=2") };
@@ -636,7 +636,7 @@ fn nativeOutput() !void {
         return error.TdsContractFailed;
     } else |err| try check(err == error.Syntax);
     try postgres.execute("UPDATE image_data SET v=21 RETURNING id,v", &result);
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == 1 and result.rows[0].cells[1].integer == 21);
+    try check(result.row_count == 1 and result.row(0)[0].integer == 1 and result.row(0)[1].integer == 21);
     try postgres.execute("CREATE FUNCTION image_passthrough() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NEW; END$$", &result);
     try postgres.execute("CREATE TRIGGER image_update BEFORE UPDATE ON image_data FOR EACH ROW EXECUTE FUNCTION image_passthrough()", &result);
     try check((try execute(session, db, "UPDATE image_data SET v=222 OUTPUT inserted.id WHERE id=1"))[0] == 0xaa);
@@ -644,9 +644,9 @@ fn nativeOutput() !void {
     try postgres.execute("INSERT INTO image_child VALUES(10,1)", &result);
     try check((try execute(session, db, "DELETE FROM image_data OUTPUT deleted.id WHERE id=1"))[0] == 0xaa);
     try postgres.execute("SELECT v FROM image_data WHERE id=1", &result);
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == 21);
+    try check(result.row_count == 1 and result.row(0)[0].integer == 21);
     try postgres.execute("SELECT parent FROM image_child WHERE id=10", &result);
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == 1);
+    try check(result.row_count == 1 and result.row(0)[0].integer == 1);
 }
 
 fn transactionManagerAndPreflight() !void {
@@ -703,14 +703,14 @@ fn concurrentCommittedVisibility() !void {
     try check(first.transactionStatus() == 'T');
     _ = try execute(a, first, "UPDATE views SET id = 2 WHERE id = 1");
     _ = try execute(b, second, "SELECT id FROM views");
-    try check(b.result.row_count == 1 and b.result.rows[0].cells[0].integer == 1);
+    try check(b.result.row_count == 1 and b.result.row(0)[0].integer == 1);
     // READ COMMITTED: the same-row writer waits (blocked, nothing consumed
     // or written), then re-checks the committed row: id is now 2, 0 rows.
     var parked_buffer: [2048]u8 = undefined;
     const parked = try session_handle_batch(b, second, &parked_buffer, "UPDATE views SET id = 3 WHERE id = 1");
     try check(parked.blocked and parked.consumed == 0 and parked.written == 0 and second.blocked());
     _ = try execute(a, first, "SELECT id FROM views");
-    try check(a.result.rows[0].cells[0].integer == 2);
+    try check(a.result.row(0)[0].integer == 2);
     const committed = try execute(a, first, "COMMIT");
     try check(committed[0] != 0xaa and first.transactionStatus() == 'I');
     const resumed = try execute(b, second, "UPDATE views SET id = 3 WHERE id = 1");
@@ -720,13 +720,13 @@ fn concurrentCommittedVisibility() !void {
     try check(usage.transactions == 0 and usage.row_locks == 0 and usage.table_locks == 0);
     try check(usage.pending_versions == 0);
     _ = try execute(a, first, "SELECT id FROM views");
-    try check(first.transactionStatus() == 'I' and a.result.rows[0].cells[0].integer == 2);
+    try check(first.transactionStatus() == 'I' and a.result.row(0)[0].integer == 2);
     _ = try execute(a, first, "BEGIN");
     _ = try execute(a, first, "UPDATE views SET id = 4 WHERE id = 2");
     _ = try execute(a, first, "COMMIT");
     try check(first.transactionStatus() == 'I');
     _ = try execute(b, second, "SELECT id FROM views");
-    try check(b.result.rows[0].cells[0].integer == 4);
+    try check(b.result.row(0)[0].integer == 4);
 }
 
 const RpcBuilder = struct {
@@ -822,9 +822,9 @@ fn rpcParameters() !void {
     try check(inserted_body[0] == 0xff and inserted_body[1] == 0x11 and inserted_body[5] == 1);
     try check(inserted_body[13] == 0x79 and inserted_body[18] == 0xfe and inserted_body[19] == 0);
     _ = try execute(session, db, "SELECT * FROM binds");
-    try check(session.result.row_count == 1 and session.result.rows[0].cells[0].integer == -9223372036854775808);
-    try same(session.result.rows[0].cells[1].text.slice(), injection);
-    try check(session.result.rows[0].cells[2].boolean and session.result.rows[0].cells[3] == .null_value);
+    try check(session.result.row_count == 1 and session.result.row(0)[0].integer == -9223372036854775808);
+    try same(session.result.row(0)[1].text.slice(), injection);
+    try check(session.result.row(0)[2].boolean and session.result.row(0)[3] == .null_value);
     // Named parameters may arrive out of declaration order; repeated references
     // bind identically and @P2 inside a quoted SQL literal remains literal text.
     builder = .{ .target = &buffer };
@@ -835,7 +835,7 @@ fn rpcParameters() !void {
     const quoted = try session.handle(db, packet(3, 1, 3, buffer[0..builder.pos]), &output);
     try check((try flatten(quoted))[0] == 0xff);
     _ = try execute(session, db, "SELECT * FROM binds WHERE id = 7");
-    try same(session.result.rows[0].cells[1].text.slice(), "@P2");
+    try same(session.result.row(0)[1].text.slice(), "@P2");
     builder = .{ .target = &buffer };
     try builder.begin("SELECT * FROM binds WHERE id = @P1", "@P1 BIGINT");
     try builder.integer("@p1", -9223372036854775808);
@@ -907,14 +907,14 @@ fn rpcNegativeIntegers() !void {
     }
     _ = try execute(session, db, "SELECT bal FROM accounts ORDER BY id");
     try check(session.result.row_count == 3);
-    for (0..3) |row| try check(session.result.rows[row].cells[0].integer == 105);
+    for (0..3) |row| try check(session.result.row(row)[0].integer == 105);
     // A negative second operand: 10-(-3), not the comment 10--3.
     var builder: RpcBuilder = .{ .target = &buffer };
     try builder.begin("SELECT @a-@b", "@a INT,@b INT");
     try builder.sized("@a", 10, 4);
     try builder.sized("@b", -3, 4);
     const difference = try flatten(try session.handle(db, packet(3, 1, 3, buffer[0..builder.pos]), &output));
-    try check(difference[0] == 0x81 and session.result.rows[0].cells[0].integer == 13);
+    try check(difference[0] == 0x81 and session.result.row(0)[0].integer == 13);
     // A value is spaced from a neighbor it would otherwise merge with.
     builder = .{ .target = &buffer };
     try builder.begin("SELECT 'a'@s,@n.5", "@s NVARCHAR(MAX),@n INT");
@@ -940,9 +940,9 @@ fn rpcNegativeIntegers() !void {
     try check(selected[0] == 0x81);
     const mixed = "SELECT (-9223372036854775808), -(-5), (-5)-(-3), (-3)*-(-5)";
     try same(session.rpc_expanded[0..mixed.len], mixed);
-    const row = session.result.rows[0];
-    try check(row.cells[0].integer == std.math.minInt(i64));
-    try check(row.cells[1].integer == 5 and row.cells[2].integer == -2 and row.cells[3].integer == -15);
+    const row = session.result.row(0);
+    try check(row[0].integer == std.math.minInt(i64));
+    try check(row[1].integer == 5 and row[2].integer == -2 and row[3].integer == -15);
     // NULL (INTN with length 0) after `-`.
     builder = .{ .target = &buffer };
     try builder.begin("SELECT 1-@n", "@n INT");
@@ -951,7 +951,7 @@ fn rpcNegativeIntegers() !void {
     builder.numeric(4, 1);
     builder.numeric(0, 1);
     const nulled = try flatten(try session.handle(db, packet(3, 1, 7, buffer[0..builder.pos]), &output));
-    try check(nulled[0] == 0x81 and session.result.rows[0].cells[0] == .null_value);
+    try check(nulled[0] == 0x81 and session.result.row(0)[0] == .null_value);
     try same(session.rpc_expanded[0.."SELECT 1-NULL".len], "SELECT 1-NULL");
     // Text carrying comment and quote metacharacters stays one literal.
     builder = .{ .target = &buffer };
@@ -1150,7 +1150,7 @@ fn catalogLogin(auth: tds.Authentication, user: []const u8, password: []const u8
         // ALTER ROLE ... SET applies to TDS sessions too.
         var result: Raw.Result = .{};
         try db.execute("SELECT current_setting('search_path')", &result);
-        const value = result.rows[0].cells[0].text.slice();
+        const value = result.row(0)[0].text.slice();
         @memcpy(catalog_setting[0..value.len], value);
         catalog_setting_len = value.len;
         return 0;

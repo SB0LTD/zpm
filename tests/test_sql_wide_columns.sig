@@ -206,7 +206,7 @@ fn compareAll(stage: []const u8) !void {
         const rows = result.row_count;
         const width = result.column_count;
         try check(rows <= expected.len and width <= expected[0].len);
-        for (expected[0..rows], result.rows[0..rows]) |*want, row| @memcpy(want[0..width], row.cells[0..width]);
+        for (expected[0..rows], 0..rows) |*want, row_index| @memcpy(want[0..width], result.row(row_index)[0..width]);
         const forms = [_]struct { wide: bool, tautology: []const u8 }{
             .{ .wide = true, .tautology = "TRUE" },
             .{ .wide = true, .tautology = "TRUE" },
@@ -231,15 +231,15 @@ fn compareAll(stage: []const u8) !void {
                 if (!std.meta.eql(read, @as(@TypeOf(read), .{})) or !std.meta.eql(stream, @as(@TypeOf(stream), .{}))) compact_shapes += 1;
             }
             var same = result.row_count == rows and result.column_count == width;
-            if (same) for (expected[0..rows], result.rows[0..rows]) |*want, row| {
-                for (want[0..width], row.cells[0..width]) |*a, *b| if (Db.compareCells(a, b) != 0) {
+            if (same) for (expected[0..rows], 0..rows) |*want, row_index| {
+                for (want[0..width], result.row(row_index)[0..width]) |*a, *b| if (Db.compareCells(a, b) != 0) {
                     same = false;
                 };
             };
             if (!same) {
                 std.debug.print("wide columns {s}: shape {d} differs ({s}, {s}, {d} vs {d} rows)\n", .{ stage, number, if (form.wide) "wide" else "narrow", tautology, result.row_count, rows });
-                for (expected[0..@min(rows, result.row_count, 4)], result.rows[0..@min(rows, result.row_count, 4)]) |*want, row| {
-                    for (want[0..width], row.cells[0..width]) |*a, *b| std.debug.print("  want {any}\n  got  {any}\n", .{ a.*, b.* });
+                for (expected[0..@min(rows, result.row_count, 4)], 0..@min(rows, result.row_count, 4)) |*want, row_index| {
+                    for (want[0..width], result.row(row_index)[0..width]) |*a, *b| std.debug.print("  want {any}\n  got  {any}\n", .{ a.*, b.* });
                 }
             }
             try check(same);
@@ -258,7 +258,7 @@ fn keyList(out: []u8, count: usize) ![]const u8 {
 
 fn scalar() !i64 {
     try check(result.row_count == 1);
-    return switch (result.rows[0].cells[0]) {
+    return switch (result.row(0)[0]) {
         .integer => |value| value,
         else => error.WideColumnsContract,
     };
@@ -269,10 +269,10 @@ fn groupByManyKeys(keys: usize) !void {
     const columns = try keyList(&list, keys);
     try exec(try std.fmt.bufPrint(&text, "SELECT COUNT(*), SUM(n) FROM (SELECT COUNT(*) AS n FROM wfact WHERE id <= 300 GROUP BY {s}) g", .{columns}));
     try check(result.row_count == 1);
-    const groups = result.rows[0].cells[0];
-    const total = result.rows[0].cells[1];
+    const groups = result.row(0)[0];
+    const total = result.row(0)[1];
     try exec(try std.fmt.bufPrint(&text, "SELECT COUNT(*) FROM (SELECT DISTINCT {s} FROM wfact WHERE id <= 300) d", .{columns}));
-    try check(std.meta.eql(result.rows[0].cells[0], groups));
+    try check(std.meta.eql(result.row(0)[0], groups));
     try exec("SELECT COUNT(*) FROM wfact WHERE id <= 300");
     const rows = try scalar();
     try check(switch (total) {
