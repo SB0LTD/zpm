@@ -3340,6 +3340,10 @@ pub fn Database(comptime config: Config) type {
         next_default_oid: u32 = change_log.first_oid,
         /// Global commit sequence number, advanced only at publish.
         csn: u64 = 0,
+        /// Set by a privileged CHECKPOINT statement. The engine has nothing
+        /// to flush; a product with checkpoint generations reads and clears
+        /// it under its writer gate to publish a generation now.
+        checkpoint_requested: bool = false,
         /// Command id used by change-record replay.
         cid: u32 = 0,
         /// Transaction epoch counter (unique per transaction and replay).
@@ -25860,6 +25864,7 @@ pub fn Database(comptime config: Config) type {
                 .checkpoint => {
                     if (!self.catalog_objects.superuser(role, snap) and !self.catalog_objects.memberOf(role, 4544, true, snap))
                         return self.raiseWith(error.InsufficientPrivilege).message("permission denied to execute {s} command", .{"CHECKPOINT"}).detail("Only roles with privileges of the \"{s}\" role may execute this command.", .{"pg_checkpoint"}).raise();
+                    self.checkpoint_requested = true;
                 },
                 .vacuum, .analyze => {
                     if (spec.operation == .vacuum and !self.statement_implicit) return self.raiseWith(error.ActiveSqlTransaction).message("VACUUM cannot run inside a transaction block", .{}).raise();

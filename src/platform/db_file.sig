@@ -24,6 +24,8 @@ const Win = struct {
     extern "kernel32" fn GetFileType(?*anyopaque) callconv(.winapi) u32;
     extern "kernel32" fn MoveFileExW([*:0]const u16, [*:0]const u16, u32) callconv(.winapi) c_int;
     extern "kernel32" fn DeleteFileW([*:0]const u16) callconv(.winapi) c_int;
+    extern "kernel32" fn GetFullPathNameW([*:0]const u16, u32, [*]u16, ?*anyopaque) callconv(.winapi) u32;
+    extern "kernel32" fn SetFileInformationByHandle(?*anyopaque, u32, *const anyopaque, u32) callconv(.winapi) c_int;
 };
 const path_capacity = 4096;
 fn validatePath(path: []const u8) Error!void {
@@ -99,12 +101,23 @@ pub const File = struct {
     /// data); follows symbolic links, never creates. Only readAt/length/close
     /// are meaningful on the handle.
     pub fn openReadOnly(path: []const u8) Error!File {
+        return openReading(path, 3);
+    }
+    /// Read-only and unlocked like openReadOnly, and the owner may rename
+    /// another file over this name or delete it while it is open (Windows
+    /// FILE_SHARE_DELETE; POSIX always allows both). For readers of a live
+    /// database's files, such as an online backup, that must never make the
+    /// writer's atomic replace or cleanup fail.
+    pub fn openReadShared(path: []const u8) Error!File {
+        return openReading(path, 7);
+    }
+    fn openReading(path: []const u8, share: u32) Error!File {
         var file: File = .{};
         if (windows) {
             var path_buf: [path_capacity]u16 = undefined;
             const z = try widePath(path, &path_buf);
-            // GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING.
-            file.handle = Win.CreateFileW(z.ptr, 0x80000000, 3, null, 3, 0x80, null);
+            // GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE (| FILE_SHARE_DELETE), OPEN_EXISTING.
+            file.handle = Win.CreateFileW(z.ptr, 0x80000000, share, null, 3, 0x80, null);
             if (file.handle == invalid) return error.FileOpenFailed;
         } else if (builtin.os.tag == .linux) {
             var path_buf: [path_capacity]u8 = undefined;
@@ -444,13 +457,21 @@ pub const StreamFile = struct {
 /// does not transfer its inode/handle lock. WAL itself must never be replaced.
 /// temporary and target must reside on the same filesystem. Keeps old target on
 /// failure before rename; after rename failure to sync means outcome is uncertain.
+/// On Windows a reader may hold the old target open (File.openReadShared): the
+/// replacement then uses POSIX rename semantics, as on Linux and macOS.
 pub fn replaceAtomic(temporary: []const u8, target: []const u8) Error!void {
     if (windows) {
         var a: [path_capacity]u16 = undefined;
         var b: [path_capacity]u16 = undefined;
         const az = try widePath(temporary, &a);
         const bz = try widePath(target, &b);
-        if (Win.MoveFileExW(az.ptr, bz.ptr, 1 | 8) == 0) return error.FileRenameFailed;
+        if (Win.MoveFileExW(az.ptr, bz.ptr, 1 | 8) == 0) {
+            // ERROR_ACCESS_DENIED / ERROR_SHARING_VIOLATION: the old target
+            // is open elsewhere and nothing was renamed.
+            const code = Win.GetLastError();
+            if (code != 5 and code != 32) return error.FileRenameFailed;
+            try replaceOpenTarget(az, bz);
+        }
     } else if (builtin.os.tag == .linux) {
         var a: [path_capacity]u8 = undefined;
         var b: [path_capacity]u8 = undefined;
@@ -470,6 +491,33 @@ pub fn replaceAtomic(temporary: []const u8, target: []const u8) Error!void {
         try syncParent(temporary);
         try syncDarwinPublished(target);
     } else return error.UnsupportedPlatform;
+}
+
+/// FileRenameInfoEx with FILE_RENAME_FLAG_REPLACE_IF_EXISTS |
+/// FILE_RENAME_FLAG_POSIX_SEMANTICS (Windows 10 1607+): replaces a target that
+/// readers hold open with FILE_SHARE_DELETE; their handles keep the old file.
+fn replaceOpenTarget(temporary: [:0]const u16, target: [:0]const u16) Error!void {
+    var full: [path_capacity + 4]u16 = undefined;
+    const length = Win.GetFullPathNameW(target.ptr, path_capacity, full[4..].ptr, null);
+    if (length == 0 or length >= path_capacity) return error.FileRenameFailed;
+    // Local paths take the \\?\ prefix; UNC paths stay as they are.
+    const unc = length >= 2 and full[4] == '\\' and full[5] == '\\';
+    if (!unc) full[0..4].* = .{ '\\', '\\', '?', '\\' };
+    const name = if (unc) full[4..][0..length] else full[0 .. 4 + length];
+    const word = @sizeOf(usize);
+    // FILE_RENAME_INFO: u32 flags, HANDLE root (pointer aligned), u32 length, name.
+    const name_offset = 2 * word + 4;
+    var info: [2 * @sizeOf(usize) + 4 + (path_capacity + 5) * 2]u8 align(@alignOf(usize)) = undefined;
+    @memset(info[0..name_offset], 0);
+    std.mem.writeInt(u32, info[0..4], 1 | 2, .little);
+    std.mem.writeInt(u32, info[2 * word ..][0..4], @intCast(name.len * 2), .little);
+    @memcpy(info[name_offset..][0 .. name.len * 2], std.mem.sliceAsBytes(name));
+    info[name_offset + name.len * 2 ..][0..2].* = .{ 0, 0 };
+    // DELETE access, FILE_SHARE_READ | WRITE | DELETE, OPEN_EXISTING.
+    const handle = Win.CreateFileW(temporary.ptr, 0x00010000, 7, null, 3, 0x80, null);
+    if (handle == invalid) return error.FileRenameFailed;
+    defer _ = Win.CloseHandle(handle);
+    if (Win.SetFileInformationByHandle(handle, 22, &info, @intCast(name_offset + name.len * 2 + 2)) == 0) return error.FileRenameFailed;
 }
 
 /// Publish a fully synced, closed temporary file atomically at a NEW target.
