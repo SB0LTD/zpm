@@ -1,28 +1,33 @@
 //! Native SB0 system-call adapter for the hosted-parity platform backends
-//! (db_file, tcp_server, entropy, wall_clock, worker_thread, page_region).
+//! (db_file, tcp_server, entropy, wall_clock, worker_thread, page_region),
+//! over the published consolidated ABI `sb0_abi` (abi_v0.sig, revision 1).
 //!
-//! The ONLY place that knows opcode numbers, register conventions and wire
-//! layouts. Everything in the existing consolidated v0 ABI (process_info,
-//! queues, threads, time_now, debug_print) mirrors galaxy src/abi/sb0_v0.sig.
-//! The `pending` group is the server-parity extension the ABI lane is
-//! publishing in zpm as src/platform/sb0/abi_v0.sig; until it lands these
-//! numbers are this adapter's proposal, and a kernel without them answers
-//! `not_supported`, which every backend turns into its documented
-//! unavailable error (never a fake result).
+//! The only place that knows register conventions and which ABI calls back
+//! each backend. A kernel older than revision 1 answers the server calls
+//! (TCP device ops, storage flush, entropy_fill, time_wall) with
+//! not_supported, which every backend turns into its documented unavailable
+//! error, never a fake result.
 //!
-//! Wired as the named module `sb0_sys` into every platform module of an SB0
-//! build (a file may belong to only one module); hosted builds never import
-//! it. See tools/check_sb0_platform.sh for the wiring.
+//! Wired as the named module `sb0_sys` (depending on `sb0_abi`) into every
+//! platform module of an SB0 build: a file may belong to one module only.
+//! Hosted builds never import it. See tools/check_sb0_platform.sh.
+//!
+//! Traps go through one global-asm AAPCS64 stub: Sig 0.6.9's aarch64-sb0
+//! backend rejects register-pinned inline-asm operands ("invalid constraint
+//! '={x0}'"), which also keeps sb0_app's inline svc from building there.
 //!
 //! No allocator. Every function is a single trap or a fixed-size ring step.
 const builtin = @import("builtin");
+pub const abi = @import("sb0_abi");
 
 pub const is_sb0 = builtin.os.tag == .sb0;
 
-pub const Handle = u32;
-pub const page_bytes: usize = 4096;
+pub const Handle = abi.Handle;
+pub const page_bytes: usize = abi.PAGE_SIZE;
+pub const default_net_handle: Handle = 1;
+pub const default_storage_handle: Handle = 2;
 
-/// SB0Error (CQE low 16 bits / x1 after a trap).
+/// abi.SB0Error, non-exhaustive so an unknown kernel status cannot trap.
 pub const Status = enum(u32) {
     success = 0,
     invalid_handle = 1,
@@ -43,101 +48,25 @@ pub const Status = enum(u32) {
     fault = 16,
     _,
 };
+comptime {
+    for (@import("std").enums.values(abi.SB0Error)) |value| {
+        if (value == ._max) continue;
+        if (@intFromEnum(@field(Status, @tagName(value))) != @intFromEnum(value)) @compileError("SB0Error drift: " ++ @tagName(value));
+    }
+}
 
-pub const op = struct {
-    pub const process_exit: u16 = 0x0000;
-    pub const process_info: u16 = 0x0001;
-    pub const memobj_create: u16 = 0x0100;
-    pub const memobj_map: u16 = 0x0101;
-    pub const memobj_unmap: u16 = 0x0102;
-    pub const queue_create: u16 = 0x0200;
-    pub const queue_map: u16 = 0x0201;
-    pub const queue_submit: u16 = 0x0202;
-    pub const thread_create: u16 = 0x0400;
-    pub const thread_exit: u16 = 0x0401;
-    pub const thread_join: u16 = 0x0402;
-    pub const thread_yield: u16 = 0x0403;
-    pub const thread_sleep_until: u16 = 0x0406;
-    pub const time_now: u16 = 0x0800;
-    pub const debug_print: u16 = 0x0f00;
-
-    /// Server-parity extension (pending in the ABI lane).
-    pub const pending = struct {
-        /// x0 = destination, x1 = length (<= 256): fills every byte from the
-        /// kernel CSPRNG or fails. x0 = bytes written.
-        pub const entropy_fill: u16 = 0x0804;
-        /// x0 = microseconds since 1970-01-01 UTC (signed in u64).
-        pub const time_wall: u16 = 0x0805;
-        /// x0 = IPv4 address (network order bytes in the low 32 bits),
-        /// x1 = port (0: kernel-assigned), x2 = backlog. x0 = listener id.
-        pub const tcp_listen: u16 = 0x0a00;
-        /// x0 = listener id. x0 = connection id, or would_block.
-        pub const tcp_accept: u16 = 0x0a01;
-        /// x0 = id, x1 = buffer, x2 = length. x0 = bytes (0 = orderly EOF),
-        /// or would_block. x3 = 1 peeks without consuming.
-        pub const tcp_read: u16 = 0x0a02;
-        /// x0 = id, x1 = buffer, x2 = length. x0 = bytes accepted, or would_block.
-        pub const tcp_write: u16 = 0x0a03;
-        /// x0 = id (listener or connection).
-        pub const tcp_close: u16 = 0x0a04;
-        /// x0 = PollItem array, x1 = count, x2 = timeout ms. x0 = ready count.
-        /// Blocks only the calling thread.
-        pub const tcp_poll: u16 = 0x0a05;
-        /// x0 = id. x0 = local port.
-        pub const tcp_local_port: u16 = 0x0a06;
-    };
-};
-
-/// Storage device-queue operations (SQE.opcode on the storage handle).
-pub const storage_op = struct {
-    pub const read_at: u16 = 0x0030;
-    pub const metadata: u16 = 0x0031;
-    pub const write_at: u16 = 0x0032;
-    /// Pending: every completed write_at reaches stable media before this
-    /// completes (a device cache flush / FUA barrier).
-    pub const flush: u16 = 0x0033;
-};
-
-pub const default_storage_handle: Handle = 2;
-
-/// tcp_poll item: the same shape as a POSIX pollfd so tcp_server's generic
-/// poll loop fills and reads it unchanged.
-pub const PollItem = extern struct { fd: i32, events: i16, revents: i16 };
-pub const POLL = struct {
-    pub const IN: i16 = 0x001;
-    pub const PRI: i16 = 0x002;
-    pub const OUT: i16 = 0x004;
-    pub const ERR: i16 = 0x008;
-    pub const HUP: i16 = 0x010;
-    pub const NVAL: i16 = 0x020;
-};
-
-pub const ThreadParams = extern struct {
-    entry: u64 = 0,
-    arg: u64 = 0,
-    stack_size: u64 = 0,
-    tls_size: u64 = 0,
-    priority: u8 = 128,
-    _reserved: [7]u8 = @splat(0),
-};
-/// Kernel limits for native thread stacks (galaxy sb0_native_threads).
-pub const min_thread_stack: u64 = 64 * 1024;
-pub const max_thread_stack: u64 = 8 * 1024 * 1024;
-
-pub const StorageMetadata = extern struct {
-    block_size: u32 = 512,
-    read_only: u32 = 1,
-    block_count: u64 = 0,
-    max_transfer_bytes: u32 = 64 * 1024,
-    _reserved: [3]u32 = @splat(0),
-};
+fn opcode(comptime name: abi.SB0OpCode) u16 {
+    return @intFromEnum(name);
+}
+fn device(comptime name: abi.DeviceIoOp) u16 {
+    return @intFromEnum(name);
+}
 
 pub const Result = struct { value: u64, status: Status, extra: u64 };
 
 const Registers = extern struct { x0: u64 = 0, x1: u64 = 0, x2: u64 = 0 };
 /// zpmSb0Trap(opcode, a, b, c, d, out): x8 = opcode, x0..x3 = a..d; stores
-/// the kernel's x0..x2 into out. A plain AAPCS64 function (the SB0 backend
-/// accepts global asm, not register-pinned inline asm operands).
+/// the kernel's x0..x2 into out.
 extern fn zpmSb0Trap(u64, u64, u64, u64, u64, *Registers) callconv(.c) void;
 
 comptime {
@@ -162,89 +91,115 @@ comptime {
     }
 }
 
-pub fn trap(opcode: u16, a: u64, b: u64, c: u64, d: u64) Result {
+pub fn trap(code: u16, a: u64, b: u64, c: u64, d: u64) Result {
     if (comptime !is_sb0 or builtin.cpu.arch != .aarch64) return .{ .value = 0, .status = .not_supported, .extra = 0 };
     var out: Registers = .{};
-    zpmSb0Trap(opcode, a, b, c, d, &out);
+    zpmSb0Trap(code, a, b, c, d, &out);
     return .{ .value = out.x0, .status = @enumFromInt(@as(u32, @truncate(out.x1))), .extra = out.x2 };
 }
 
 pub fn debugPrint(message: []const u8) void {
-    _ = trap(op.debug_print, @intFromPtr(message.ptr), message.len, 0, 0);
+    _ = trap(opcode(.debug_print), @intFromPtr(message.ptr), message.len, 0, 0);
 }
 
 pub fn yield() void {
-    _ = trap(op.thread_yield, 0, 0, 0, 0);
+    _ = trap(opcode(.thread_yield), 0, 0, 0, 0);
+}
+
+pub fn processExit(code: u64) noreturn {
+    _ = trap(opcode(.process_exit), code, 0, 0, 0);
+    while (true) yield();
 }
 
 // ── Boot handoff block and time ──────────────────────────────────────────
 
-const BhbPrefix = extern struct {
-    magic: u32,
-    version: u16,
-    flags: u16,
-    process_id: u32,
-    parent_id: u32,
-    stack_base: u64,
-    stack_size: u64,
-    heap_base: u64,
-    heap_size: u64,
-    image_base: u64,
-    image_size: u64,
-    timer_freq_hz: u64,
-    boot_timestamp_ticks: u64,
-};
-const bhb_magic: u32 = 0x53423048;
+var cached_bhb: usize = 0;
 
-var cached_freq: u64 = 0;
+/// The process's BHB (process_info x0), or null on a broken handoff.
+pub fn bhb() ?*const volatile abi.BootHandoffBlock {
+    var address = @atomicLoad(usize, &cached_bhb, .monotonic);
+    if (address == 0) {
+        const info = trap(opcode(.process_info), 0, 0, 0, 0);
+        if (info.status != .success or info.value == 0) return null;
+        address = @intCast(info.value);
+        const block: *const volatile abi.BootHandoffBlock = @ptrFromInt(address);
+        if (block.magic != abi.BHB_MAGIC) return null;
+        @atomicStore(usize, &cached_bhb, address, .monotonic);
+    }
+    return @ptrFromInt(address);
+}
 
-/// Ticks per second of time_now, from the BHB (process_info x0).
+/// Revision-1 feature bits the kernel announced (zero before revision 1).
+pub fn features() abi.Feature {
+    const block = bhb() orelse return .{};
+    return @bitCast(block.feature_flags);
+}
+
+/// Ticks per second of time_now; 0 without a BHB.
 pub fn timerFrequency() u64 {
-    const known = @atomicLoad(u64, &cached_freq, .monotonic);
-    if (known != 0) return known;
-    const info = trap(op.process_info, 0, 0, 0, 0);
-    if (info.status != .success or info.value == 0) return 0;
-    const bhb: *const volatile BhbPrefix = @ptrFromInt(info.value);
-    if (bhb.magic != bhb_magic) return 0;
-    const freq = bhb.timer_freq_hz;
-    @atomicStore(u64, &cached_freq, freq, .monotonic);
-    return freq;
+    const block = bhb() orelse return 0;
+    return block.timer_freq_hz;
 }
 
 pub fn ticks() u64 {
-    return trap(op.time_now, 0, 0, 0, 0).value;
+    return trap(opcode(.time_now), 0, 0, 0, 0).value;
+}
+
+/// ticks * scale / freq without 128-bit division (no compiler-rt helper).
+fn scaleTicks(value: u64, scale: u64, freq: u64) u64 {
+    const whole = value / freq;
+    const rest = value % freq;
+    return whole *| scale +| (rest *| scale) / freq;
 }
 
 /// Monotonic nanoseconds since boot; 0 when the BHB has no timer frequency.
 pub fn monotonicNs() u64 {
     const freq = timerFrequency();
     if (freq == 0) return 0;
-    const now = ticks();
-    return @intCast((@as(u128, now) * 1_000_000_000) / freq);
+    return scaleTicks(ticks(), 1_000_000_000, freq);
 }
 
 pub fn ticksFromMs(ms: u64) u64 {
     const freq = timerFrequency();
     if (freq == 0) return 0;
-    return @intCast(@min((@as(u128, ms) * freq) / 1000, ~@as(u64, 0)));
+    return scaleTicks(ms, freq, 1000);
 }
 
 pub fn sleepUntil(deadline_ticks: u64) void {
-    _ = trap(op.thread_sleep_until, deadline_ticks, 0, 0, 0);
+    _ = trap(opcode(.thread_sleep_until), deadline_ticks, 0, 0, 0);
 }
 
+/// Park the caller for a bounded backoff step: a few yields first, then
+/// sleeps of 50 us doubling to 1 ms (state lives in `step`, start at 0).
+/// Returns false once `deadline` (ticks) has passed.
+pub fn backoff(step: *u64, deadline: u64) bool {
+    const per_ms = ticksFromMs(1);
+    if (step.* < 4 or per_ms == 0) {
+        step.* += 1;
+        yield();
+        return per_ms == 0 or ticks() < deadline;
+    }
+    const now = ticks();
+    if (now >= deadline) return false;
+    const pause = @min(@max(per_ms / 20, 1) << @intCast(@min(step.* - 4, 5)), per_ms);
+    step.* += 1;
+    sleepUntil(@min(now +| pause, deadline));
+    return true;
+}
+
+/// UTC microseconds since the Unix epoch from time_wall (ns), or null.
 pub fn wallMicros() ?i64 {
-    const r = trap(op.pending.time_wall, 0, 0, 0, 0);
-    if (r.status != .success) return null;
-    return @bitCast(r.value);
+    const r = trap(opcode(.time_wall), 0, 0, 0, 0);
+    if (r.status != .success or r.value == 0) return null;
+    return @intCast(r.value / 1000);
 }
 
-/// Fill from the kernel entropy source. false: unavailable (never partial).
+/// Fill from the kernel CSPRNG. false: unavailable (never partial).
 pub fn entropyFill(out: []u8) bool {
     var done: usize = 0;
     while (done < out.len) {
-        const count = @min(out.len - done, 256);
-        const r = trap(op.pending.entropy_fill, @intFromPtr(out.ptr + done), count, 0, 0);
+        const count = @min(out.len - done, abi.MAX_ENTROPY_FILL);
+        const r = trap(opcode(.entropy_fill), @intFromPtr(out.ptr + done), count, 0, 0);
         if (r.status == .interrupted) continue;
         if (r.status != .success or r.value != count) return false;
         done += count;
@@ -254,8 +209,13 @@ pub fn entropyFill(out: []u8) bool {
 
 // ── Threads ──────────────────────────────────────────────────────────────
 
+pub const ThreadParams = abi.ThreadParams;
+/// Kernel limits for native thread stacks (galaxy sb0_native_threads).
+pub const min_thread_stack: u64 = 64 * 1024;
+pub const max_thread_stack: u64 = 8 * 1024 * 1024;
+
 pub fn threadCreate(params: *const ThreadParams) ?Handle {
-    const r = trap(op.thread_create, @intFromPtr(params), 0, 0, 0);
+    const r = trap(opcode(.thread_create), @intFromPtr(params), 0, 0, 0);
     if (r.status != .success or r.value == 0) return null;
     return @intCast(r.value);
 }
@@ -263,79 +223,62 @@ pub fn threadCreate(params: *const ThreadParams) ?Handle {
 /// Waits without a deadline. true once the thread has exited.
 pub fn threadJoin(handle: Handle) bool {
     while (true) {
-        const r = trap(op.thread_join, handle, 0, 0, 0);
+        const r = trap(opcode(.thread_join), handle, 0, 0, 0);
         if (r.status == .interrupted) continue;
         return r.status == .success;
     }
 }
 
 pub fn threadExit(code: u64) noreturn {
-    _ = trap(op.thread_exit, code, 0, 0, 0);
-    while (true) {
-        yield();
-    }
+    _ = trap(opcode(.thread_exit), code, 0, 0, 0);
+    while (true) yield();
 }
 
 // ── Memory objects ───────────────────────────────────────────────────────
 
 /// memobj_create(x0 = bytes, x1 = MemObjFlags{readable, writable}) then
-/// memobj_map(x0 = handle, x1 = 0 (kernel-chosen address), x2 = MapFlags
-/// {guard_below, guard_above}). null when the kernel has no memory objects.
+/// memobj_map(x0 = memobj, x1 = 0: kernel-chosen address, x2 = MapFlags
+/// {guard_below, guard_above}) -> x0 = address. The ABI does not yet pin
+/// these registers and Galaxy answers not_supported: then null, and
+/// page_region uses its static arena.
 pub fn mapAnonymous(bytes: usize) ?[*]u8 {
-    const flags: u64 = 0b11; // readable | writable
-    const created = trap(op.memobj_create, bytes, flags, 0, 0);
+    const flags: u32 = @bitCast(abi.MemObjFlags{ .readable = true, .writable = true });
+    const created = trap(opcode(.memobj_create), bytes, flags, 0, 0);
     if (created.status != .success or created.value == 0) return null;
-    const mapped = trap(op.memobj_map, created.value, 0, 0b110, 0);
-    if (mapped.status != .success or mapped.value == 0) return null;
+    const map_flags: u32 = @bitCast(abi.MapFlags{ .guard_below = true, .guard_above = true });
+    const mapped = trap(opcode(.memobj_map), created.value, 0, map_flags, 0);
+    if (mapped.status != .success or mapped.value == 0) {
+        _ = trap(opcode(.handle_close), created.value, 0, 0, 0);
+        return null;
+    }
     return @ptrFromInt(mapped.value);
 }
 
 pub fn unmap(address: [*]u8, bytes: usize) bool {
-    return trap(op.memobj_unmap, @intFromPtr(address), bytes, 0, 0).status == .success;
+    return trap(opcode(.memobj_unmap), @intFromPtr(address), bytes, 0, 0).status == .success;
 }
 
-// ── Storage device queue ─────────────────────────────────────────────────
+// ── Device queues ────────────────────────────────────────────────────────
 
-const SQE = extern struct {
-    opcode: u16 = 0,
-    flags: u16 = 0,
-    handle: Handle = 0,
-    user_data: u64 = 0,
-    param: [5]u64 = @splat(0),
-    _reserved: [8]u8 = @splat(0),
-};
-const CQE = extern struct { user_data: u64 = 0, result: i64 = 0, flags: u32 = 0, _reserved: u32 = 0 };
-const RingHeader = extern struct {
-    head: u32 align(64) = 0,
-    _pad_head: [60]u8 = @splat(0),
-    tail: u32 align(64) = 0,
-    _pad_tail: [60]u8 = @splat(0),
-    mask: u32 = 0,
-    depth: u32 = 0,
-    flags: u32 = 0,
-    _reserved: u32 = 0,
-};
-
-/// One synchronous device queue (the kernel completes each submission before
-/// queue_submit returns, as app_v1.DeviceQueue assumes). Not thread-safe:
-/// the owner serializes access.
+/// One synchronous device queue (the kernel completes each submission
+/// before queue_submit returns). Not thread-safe: the owner serializes.
 pub const DeviceQueue = struct {
     device: Handle,
     submission: Handle,
-    sq_header: *volatile RingHeader,
-    sq_entries: [*]volatile SQE,
-    cq_header: *volatile RingHeader,
-    cq_entries: [*]volatile CQE,
+    sq_header: *volatile abi.RingHeader,
+    sq_entries: [*]volatile abi.SQE,
+    cq_header: *volatile abi.RingHeader,
+    cq_entries: [*]volatile abi.CQE,
 
-    pub fn init(device: Handle, depth: u32) ?DeviceQueue {
-        const created = trap(op.queue_create, depth, 0, device, 0);
+    pub fn init(handle: Handle, depth: u32) ?DeviceQueue {
+        const created = trap(opcode(.queue_create), depth, 0, handle, 0);
         if (created.status != .success) return null;
-        const sq = trap(op.queue_map, created.value, 0, 0, 0);
+        const sq = trap(opcode(.queue_map), created.value, 0, 0, 0);
         if (sq.status != .success) return null;
-        const cq = trap(op.queue_map, created.extra, 0, 0, 0);
+        const cq = trap(opcode(.queue_map), created.extra, 0, 0, 0);
         if (cq.status != .success) return null;
         return .{
-            .device = device,
+            .device = handle,
             .submission = @intCast(created.value),
             .sq_header = @ptrFromInt(sq.value),
             .sq_entries = @ptrFromInt(sq.extra),
@@ -344,21 +287,22 @@ pub const DeviceQueue = struct {
         };
     }
 
-    pub const Completion = struct { status: Status, result: i64 };
+    /// status, result, and the device flags (CQE.flags high 16 bits).
+    pub const Completion = struct { status: Status, result: i64, flags: u16 };
 
-    pub fn submit(self: *DeviceQueue, opcode: u16, params: [5]u64) Completion {
+    pub fn submit(self: *DeviceQueue, code: u16, params: [5]u64) Completion {
         const index = self.sq_header.tail & self.sq_header.mask;
-        self.sq_entries[index] = .{ .opcode = opcode, .handle = self.device, .param = params };
+        self.sq_entries[index] = .{ .opcode = code, .handle = self.device, .param = params };
         barrier();
         self.sq_header.tail +%= 1;
         barrier();
-        const submitted = trap(op.queue_submit, self.submission, 1, 0, 0);
-        if (submitted.status != .success) return .{ .status = submitted.status, .result = 0 };
+        const submitted = trap(opcode(.queue_submit), self.submission, 1, 0, 0);
+        if (submitted.status != .success) return .{ .status = submitted.status, .result = 0, .flags = 0 };
         barrier();
         const at = self.cq_header.head & self.cq_header.mask;
         const done = self.cq_entries[at];
         self.cq_header.head +%= 1;
-        return .{ .status = @enumFromInt(done.flags & 0xffff), .result = done.result };
+        return .{ .status = @enumFromInt(done.flags & 0xffff), .result = done.result, .flags = @truncate(done.flags >> 16) };
     }
 };
 
@@ -366,76 +310,170 @@ fn barrier() void {
     if (comptime is_sb0 and builtin.cpu.arch == .aarch64) asm volatile ("dmb ish" ::: .{ .memory = true });
 }
 
+/// A spin gate that yields the CPU while another thread holds it.
+const Gate = struct {
+    word: u32 = 0,
+    fn lock(self: *Gate) void {
+        while (@cmpxchgWeak(u32, &self.word, 0, 1, .acquire, .monotonic) != null) yield();
+    }
+    fn unlock(self: *Gate) void {
+        @atomicStore(u32, &self.word, 0, .release);
+    }
+};
+
 /// The delegated storage window as a block_fs device: 512-byte aligned,
-/// at most `max_transfer` bytes per operation, plus a stable-media flush.
+/// at most `max_transfer` bytes per operation, plus the revision-1 durable
+/// barrier. A window without StorageFlags.flush cannot promise durability:
+/// flush then fails and block_fs refuses every commit (fail closed).
 pub const StorageDevice = struct {
     queue: DeviceQueue,
     size_bytes: u64,
     sector_bytes: u32,
     max_transfer: u32,
+    flags: abi.StorageFlags,
     pub const Error = error{ DeviceUnavailable, DeviceReadFailed, DeviceWriteFailed, DeviceFlushFailed };
 
     pub fn open(handle: Handle) Error!StorageDevice {
         var queue = DeviceQueue.init(handle, 8) orelse return error.DeviceUnavailable;
-        var meta: StorageMetadata = .{};
-        const r = queue.submit(storage_op.metadata, .{ @intFromPtr(&meta), @sizeOf(StorageMetadata), 0, 0, 0 });
-        if (r.status != .success or meta.read_only != 0 or meta.block_size == 0) return error.DeviceUnavailable;
+        var meta: abi.StorageMetadata = .{};
+        const r = queue.submit(device(.metadata), .{ @intFromPtr(&meta), @sizeOf(abi.StorageMetadata), 0, 0, 0 });
+        if (r.status != .success or meta.read_only != 0 or meta.block_size == 0 or meta.block_size > 512 or 512 % meta.block_size != 0)
+            return error.DeviceUnavailable;
         return .{
             .queue = queue,
-            .size_bytes = @as(u64, meta.block_count) * meta.block_size,
+            .size_bytes = meta.block_count * meta.block_size,
             .sector_bytes = meta.block_size,
-            .max_transfer = @max(meta.max_transfer_bytes, meta.block_size),
+            .max_transfer = @max(meta.max_transfer_bytes, 512),
+            .flags = meta.flags,
         };
     }
     pub fn read(self: *StorageDevice, offset: u64, out: []u8) Error!void {
-        const r = self.queue.submit(storage_op.read_at, .{ offset, @intFromPtr(out.ptr), out.len, 0, 0 });
+        const r = self.queue.submit(device(.read_at), .{ offset, @intFromPtr(out.ptr), out.len, 0, 0 });
         if (r.status != .success) return error.DeviceReadFailed;
     }
     pub fn write(self: *StorageDevice, offset: u64, bytes: []const u8) Error!void {
-        const r = self.queue.submit(storage_op.write_at, .{ offset, @intFromPtr(bytes.ptr), bytes.len, 0, 0 });
+        const r = self.queue.submit(device(.write_at), .{ offset, @intFromPtr(bytes.ptr), bytes.len, 0, 0 });
         if (r.status != .success) return error.DeviceWriteFailed;
     }
     pub fn flush(self: *StorageDevice) Error!void {
-        const r = self.queue.submit(storage_op.flush, .{ 0, 0, 0, 0, 0 });
+        if (!self.flags.flush) return error.DeviceFlushFailed;
+        const r = self.queue.submit(device(.flush), .{ 0, 0, 0, 0, 0 });
         if (r.status != .success) return error.DeviceFlushFailed;
     }
 };
 
-// ── TCP (pending) ────────────────────────────────────────────────────────
+// ── TCP device (revision 1, on the net_obj handle) ───────────────────────
+
+/// tcp_poll slot, bit-identical to abi.TcpPollEntry, shaped like a POSIX
+/// pollfd (`fd` = id, -1 = unused) so tcp_server's generic poll loop fills
+/// and reads it unchanged.
+pub const PollItem = extern struct { fd: i32, events: i16, revents: i16 };
+/// TcpEvents bits under pollfd names.
+pub const POLL = struct {
+    pub const IN: i16 = 1 << 0; // readable
+    pub const OUT: i16 = 1 << 1; // writable
+    pub const ERR: i16 = 1 << 2; // peer_closed
+    pub const HUP: i16 = 1 << 3; // hangup
+    pub const NVAL: i16 = 1 << 4; // invalid
+    pub const PRI: i16 = 0;
+};
+comptime {
+    if (@sizeOf(PollItem) != @sizeOf(abi.TcpPollEntry) or @offsetOf(PollItem, "revents") != @offsetOf(abi.TcpPollEntry, "revents"))
+        @compileError("PollItem must match TcpPollEntry");
+    const bits: u16 = @bitCast(abi.TcpEvents{ .readable = true, .writable = true, .peer_closed = true, .hangup = true, .invalid = true });
+    if (bits != 0x1f) @compileError("TcpEvents bit drift");
+}
 
 pub const TcpResult = union(enum) { ok: u64, would_block, failed: Status };
 
-fn tcpResult(r: Result) TcpResult {
+var tcp_gate: Gate = .{};
+var tcp_queue: ?DeviceQueue = null;
+
+fn tcpSubmit(code: u16, params: [5]u64) DeviceQueue.Completion {
+    tcp_gate.lock();
+    defer tcp_gate.unlock();
+    if (tcp_queue == null) {
+        tcp_queue = DeviceQueue.init(default_net_handle, 8) orelse return .{ .status = .not_supported, .result = 0, .flags = 0 };
+    }
+    return tcp_queue.?.submit(code, params);
+}
+
+fn tcpResult(r: DeviceQueue.Completion) TcpResult {
     return switch (r.status) {
-        .success => .{ .ok = r.value },
+        .success => .{ .ok = @bitCast(r.result) },
         .would_block => .would_block,
         else => .{ .failed = r.status },
     };
 }
 
+/// Port must be 1-65535 (the ABI has no ephemeral listen).
 pub fn tcpListen(address: [4]u8, port: u16, backlog: u32) TcpResult {
-    return tcpResult(trap(op.pending.tcp_listen, @as(u32, @bitCast(address)), port, backlog, 0));
+    const local: u32 = @as(u32, address[0]) | @as(u32, address[1]) << 8 | @as(u32, address[2]) << 16 | @as(u32, address[3]) << 24;
+    return tcpResult(tcpSubmit(device(.tcp_listen), .{ port, @min(backlog, abi.TCP_MAX_BACKLOG), local, 0, 0 }));
 }
 pub fn tcpAccept(listener: i32) TcpResult {
-    return tcpResult(trap(op.pending.tcp_accept, @intCast(listener), 0, 0, 0));
+    return tcpResult(tcpSubmit(device(.tcp_accept), .{ @as(u32, @bitCast(listener)), 0, 0, 0, 0 }));
 }
-pub fn tcpRead(id: i32, out: []u8, peek: bool) TcpResult {
-    return tcpResult(trap(op.pending.tcp_read, @intCast(id), @intFromPtr(out.ptr), out.len, @intFromBool(peek)));
+/// ok(0) is the peer's FIN after every byte was read.
+pub fn tcpRead(id: i32, out: []u8) TcpResult {
+    const r = tcpSubmit(device(.tcp_read), .{ @as(u32, @bitCast(id)), @intFromPtr(out.ptr), out.len, 0, 0 });
+    if (r.status == .success and r.result == 0) {
+        const flags: abi.TcpFlags = @bitCast(r.flags);
+        if (!flags.fin) return .would_block;
+    }
+    return tcpResult(r);
 }
 pub fn tcpWrite(id: i32, bytes: []const u8) TcpResult {
-    return tcpResult(trap(op.pending.tcp_write, @intCast(id), @intFromPtr(bytes.ptr), bytes.len, 0));
+    return tcpResult(tcpSubmit(device(.tcp_write), .{ @as(u32, @bitCast(id)), @intFromPtr(bytes.ptr), bytes.len, 0, 0 }));
 }
 pub fn tcpClose(id: i32) void {
-    _ = trap(op.pending.tcp_close, @intCast(id), 0, 0, 0);
-}
-pub fn tcpPoll(items: []PollItem, timeout_ms: u32) TcpResult {
-    return tcpResult(trap(op.pending.tcp_poll, @intFromPtr(items.ptr), items.len, timeout_ms, 0));
+    _ = tcpSubmit(device(.tcp_close), .{ @as(u32, @bitCast(id)), 0, 0, 0, 0 });
 }
 pub fn tcpLocalPort(id: i32) TcpResult {
-    return tcpResult(trap(op.pending.tcp_local_port, @intCast(id), 0, 0, 0));
+    var endpoints: abi.TcpEndpoints = .{};
+    const r = tcpSubmit(device(.tcp_peer), .{ @as(u32, @bitCast(id)), @intFromPtr(&endpoints), 0, 0, 0 });
+    if (r.status != .success) return .{ .failed = r.status };
+    return .{ .ok = endpoints.local_port };
 }
 
-comptime {
-    if (@sizeOf(SQE) != 64 or @sizeOf(CQE) != 24 or @sizeOf(ThreadParams) != 40 or
-        @sizeOf(StorageMetadata) != 32 or @sizeOf(PollItem) != 8) @compileError("SB0 wire layout drift");
+/// One non-blocking tcp_poll pass over `items` (chunks of TCP_MAX_POLL).
+/// Unused slots (fd -1) are cleared afterwards. ok = slots in use with
+/// nonzero revents.
+fn tcpPollOnce(items: []PollItem) TcpResult {
+    var done: usize = 0;
+    while (done < items.len) {
+        const n = @min(items.len - done, abi.TCP_MAX_POLL);
+        const r = tcpSubmit(device(.tcp_poll), .{ @intFromPtr(items[done..].ptr), n, 0, 0, 0 });
+        if (r.status != .success) return .{ .failed = r.status };
+        done += n;
+    }
+    var ready: u64 = 0;
+    for (items) |*item| {
+        if (item.fd < 0) item.revents = 0 else if (item.revents != 0) ready += 1;
+    }
+    return .{ .ok = ready };
+}
+
+/// tcp_poll until something is ready or `timeout_ms` passes, parking the
+/// thread between passes (the ABI's poll never blocks).
+pub fn tcpPoll(items: []PollItem, timeout_ms: u32) TcpResult {
+    const deadline = ticks() +| ticksFromMs(timeout_ms);
+    var step: u64 = 0;
+    while (true) {
+        const result = tcpPollOnce(items);
+        switch (result) {
+            .ok => |ready| if (ready != 0 or timeout_ms == 0) return result,
+            else => return result,
+        }
+        if (!backoff(&step, deadline)) return .{ .ok = 0 };
+    }
+}
+
+/// Readiness of one id without consuming bytes.
+pub fn tcpEvents(id: i32) ?abi.TcpEvents {
+    var item = [1]PollItem{.{ .fd = id, .events = POLL.IN | POLL.ERR, .revents = 0 }};
+    return switch (tcpPollOnce(&item)) {
+        .ok => @bitCast(@as(u16, @bitCast(item[0].revents))),
+        else => null,
+    };
 }

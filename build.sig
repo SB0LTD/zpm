@@ -834,6 +834,16 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try ctx.addModule("sb0_abi", "src/platform/sb0/abi_v0.sig");
     const sb0_app = try ctx.addModule("sb0_app", "src/platform/sb0/app_v1.sig");
     try wire(ctx, sb0_app, "sb0_abi", "src/platform/sb0/abi_v0.sig");
+    // Native SB0 platform backends: the syscall adapter every platform module
+    // of an SB0 build imports as `sb0_sys`, and host contracts of its pure
+    // parts (crash-atomic block store, page arena). The aarch64-sb0 compile
+    // check is tools/check_sb0_platform.sh.
+    const sb0_sys = try ctx.addModule("sb0_sys", "src/platform/sb0/sys.sig");
+    try wire(ctx, sb0_sys, "sb0_abi", "src/platform/sb0/abi_v0.sig");
+    const test_sb0_platform = try ctx.addStep("test-sb0-platform", "Execute SB0 block store crash and page arena contracts", &noopStep);
+    try ctx.addDependency(test_all, test_sb0_platform);
+    _ = try addContract(ctx, test_sb0_platform, "contract-sb0-block-fs", "tests/test_sb0_block_fs.sig", &.{importEntry("sb0_block_fs", "src/platform/sb0/block_fs.sig")});
+    _ = try addContract(ctx, test_sb0_platform, "contract-sb0-page-arena", "tests/test_sb0_page_arena.sig", &.{importEntry("sb0_page_arena", "src/platform/sb0/page_arena.sig")});
 
     const cognitive_receipt = try ctx.addModule("cognitive_receipt", "src/core/cognitive_receipt.sig");
     try wire(ctx, cognitive_receipt, "vector_memory", "src/core/vector_memory.sig");

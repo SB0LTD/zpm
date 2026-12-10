@@ -2,7 +2,8 @@
 # Build-check the native SB0 platform backends for aarch64-sb0 and run their
 # host contracts. Usage: tools/check_sb0_platform.sh [output-dir]
 # Every SB0 consumer of the platform modules wires the named module
-# `sb0_sys` (src/platform/sb0/sys.sig) into each of them, as below.
+# `sb0_sys` (src/platform/sb0/sys.sig, itself depending on `sb0_abi`) into
+# each of them, as below.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 SIG="${SIG:-sig}"
@@ -19,7 +20,8 @@ P=src/platform
   --dep sb0_sys -Mworker_thread=$P/worker_thread.sig \
   --dep sb0_sys -Mpage_region=$P/page_region.sig \
   --dep worker_thread -Mlane_pool=$P/lane_pool.sig \
-  -Msb0_sys=$P/sb0/sys.sig \
+  --dep sb0_abi -Msb0_sys=$P/sb0/sys.sig \
+  -Msb0_abi=$P/sb0/abi_v0.sig \
   -femit-bin="$OUT/sb0_platform_smoke.sb0x"
 head -c 4 "$OUT/sb0_platform_smoke.sb0x" | grep -q SB0X
 echo "aarch64-sb0 platform smoke image: $OUT/sb0_platform_smoke.sb0x ($(wc -c < "$OUT/sb0_platform_smoke.sb0x") bytes)"

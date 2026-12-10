@@ -83,6 +83,10 @@ fn eql(a: []const u8, b: []const u8) bool {
 
 export fn nativeMain() callconv(.c) noreturn {
     sys.debugPrint("SB0-PLATFORM start\n");
+    const features = sys.features();
+    report("abi-revision-1", if (sys.bhb()) |block| (if (block.abi_revision >= 1) "yes" else "no") else "no-bhb");
+    report("feature-tcp", if (features.tcp_queue) "yes" else "no");
+    report("feature-storage-flush", if (features.storage_flush) "yes" else "no");
     // Entropy.
     var random: [64]u8 = undefined;
     if (entropy.fill(&random)) |_| verdict("entropy", true) else |err| switch (err) {
@@ -126,17 +130,16 @@ export fn nativeMain() callconv(.c) noreturn {
     }
     // TCP listener on a kernel-assigned port.
     tcp.init() catch {};
-    if (tcp.listen(.{ 0, 0, 0, 0 }, 0)) |listener| {
+    if (tcp.listen(.{ 0, 0, 0, 0 }, 15432)) |listener| {
         const port = tcp.localPort(listener) catch 0;
         var none: [0]tcp.Socket = .{};
         _ = tcp.waitMasked(listener, &none, &.{}, &.{}, 1) catch {};
         const idle = (tcp.accept(listener) catch null) == null;
         tcp.close(listener);
-        verdict("tcp_server", port != 0 and idle);
+        verdict("tcp_server", port == 15432 and idle);
     } else |err| switch (err) {
         error.UnsupportedPlatform => report("tcp_server", "unavailable"),
         else => verdict("tcp_server", false),
     }
-    _ = sys.trap(sys.op.process_exit, failures, 0, 0, 0);
-    while (true) sys.yield();
+    sys.processExit(failures);
 }

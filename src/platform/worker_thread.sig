@@ -216,23 +216,13 @@ pub fn waitForChange(word: *const std.atomic.Value(u32), expected: u32, timeout_
     } else std.atomic.spinLoopHint();
 }
 
-/// SB0 park: a few yields, then sleeps of 50 us doubling to 1 ms until the
-/// word changes or the timeout passes. Without a timer frequency (no BHB) it
-/// yields once and returns, which callers treat as a spurious wakeup.
+/// SB0 park (sys.backoff): a few yields, then sleeps of 50 us doubling to
+/// 1 ms until the word changes or the timeout passes.
 fn sb0Park(word: *const std.atomic.Value(u32), expected: u32, timeout_ms: u32) void {
-    for (0..4) |_| {
-        sb0.yield();
-        if (word.load(.acquire) != expected) return;
-    }
-    const per_ms = sb0.ticksFromMs(1);
-    if (per_ms == 0) return;
     const deadline = sb0.ticks() +| sb0.ticksFromMs(timeout_ms);
-    var step = @max(per_ms / 20, 1);
+    var step: u64 = 0;
     while (word.load(.acquire) == expected) {
-        const now = sb0.ticks();
-        if (now >= deadline) return;
-        sb0.sleepUntil(@min(now +| step, deadline));
-        step = @min(step * 2, per_ms);
+        if (!sb0.backoff(&step, deadline)) return;
     }
 }
 

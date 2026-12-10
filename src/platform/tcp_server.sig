@@ -2,9 +2,11 @@
 //! Caller-owned receive/send buffers; no allocator and no background threads.
 //! The small wait wrapper uses Winsock select or native POSIX poll.
 //! The caller-backed wait uses WSAPoll, Linux syscalls or Darwin libSystem.
-//! Native SB0 uses the kernel TCP service (sb0/sys.sig: listen, accept,
-//! read, write, close and a pollfd-shaped tcp_poll that blocks only the
-//! calling thread); sockets are kernel ids, never a hosted descriptor.
+//! Native SB0 uses the kernel TCP device on the net_obj handle (sb0_abi
+//! revision 1, via sb0/sys.sig): sockets are kernel ids, the pollfd-shaped
+//! tcp_poll never blocks, so waits park the thread between polls. SB0 has
+//! no ephemeral listen (port 0 is BindFailed) and no peek (peerClosed is
+//! true once the peer sent FIN, even with unread bytes).
 const std = @import("std");
 const builtin = @import("builtin");
 const win = @import("win32.sig");
@@ -99,7 +101,8 @@ pub fn listen(address: [4]u8, port: u16) Error!Socket {
             .would_block => error.ListenFailed,
             .failed => |status| switch (status) {
                 .not_supported => error.UnsupportedPlatform,
-                .already_exists, .resource_busy, .permission_denied => error.BindFailed,
+                // invalid_argument: port 0 (the SB0 ABI has no ephemeral listen).
+                .already_exists, .resource_busy, .permission_denied, .invalid_argument => error.BindFailed,
                 .quota_exceeded, .out_of_memory => error.SocketFailed,
                 else => error.ListenFailed,
             },
@@ -238,7 +241,7 @@ pub fn recv(fd: Socket, buf: []u8) Error!?usize {
                 else => return error.ReceiveFailed,
             }
         } else if (is_sb0) {
-            return switch (sb0.tcpRead(fd, buf, false)) {
+            return switch (sb0.tcpRead(fd, buf)) {
                 .ok => |n| if (n <= buf.len) @intCast(n) else error.ReceiveFailed,
                 .would_block => null,
                 .failed => |status| if (status == .interrupted) continue else error.ReceiveFailed,
@@ -319,11 +322,11 @@ pub fn peerClosed(fd: Socket) bool {
             else => true,
         };
     } else if (is_sb0) {
-        return switch (sb0.tcpRead(fd, &byte, true)) {
-            .ok => |n| n == 0,
-            .would_block => false,
-            .failed => |status| status != .interrupted,
-        };
+        // The SB0 TCP device has no peek: a peer that finished sending
+        // (FIN) or a gone connection counts as closed even with unread bytes.
+        _ = &byte;
+        const events = sb0.tcpEvents(fd) orelse return true;
+        return events.peer_closed or events.hangup or events.invalid;
     }
     return false;
 }
@@ -421,7 +424,7 @@ pub fn waitMaskedWithScratch(listener: Socket, clients: []const Socket, readable
             return error.WaitFailed;
         }
     } else if (is_sb0) {
-        // Items with fd -1 are skipped, as with POSIX poll.
+        // Parks between non-blocking polls; slots with fd -1 come back clear.
         switch (sb0.tcpPoll(descriptors, @intCast(timeout))) {
             .ok, .would_block => {},
             .failed => |status| if (status == .interrupted or status == .timeout) return false else return error.WaitFailed,
