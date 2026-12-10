@@ -205,6 +205,12 @@ pub fn Mvcc(comptime config: types.Config) type {
             /// (B11 wave 7, functions lane): PostgreSQL then has assigned
             /// it an id, which the *_if_assigned forms report.
             xid_assigned: bool = false,
+            /// A write other than a row insert, update or delete (DDL,
+            /// TRUNCATE, catalog objects, large-object pages) since begin.
+            /// A checkpoint image pinned at a snapshot reads the catalog in
+            /// place, so it stops while such a transaction is open and when
+            /// one ends (Database.catalog_epoch).
+            structural: bool = false,
 
             pub fn ref(self: *const Tx, slot: usize) storage.TxRef {
                 return .{ .slot = @intCast(slot), .epoch = self.epoch, .sub = @intCast(self.sub_len) };
@@ -218,6 +224,10 @@ pub fn Mvcc(comptime config: types.Config) type {
                 }
                 self.writes[self.write_len] = entry;
                 self.write_len += 1;
+                switch (entry.kind) {
+                    .insert, .update, .delete => {},
+                    else => self.structural = true,
+                }
             }
 
             /// Bounded by L.list_capacity (each table mode once, each held

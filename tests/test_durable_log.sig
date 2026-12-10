@@ -203,6 +203,62 @@ fn testClone() !void {
         try check(err == error.InjectedSyncFailure and cloned.poisoned and cloned.stable == 0);
 }
 
+/// Copying the tail of a live WAL into a new one, renumbered after an
+/// anchor, in steps while the source grows.
+fn testCopyFrames() !void {
+    var source: Mock = .{};
+    const change = @as(u32, 1) << 3;
+    try log.appendKind(&source, 7, "anchor", 5);
+    try log.appendKind(&source, 8, "first", 3);
+    const cut = source.len;
+    try log.appendKind(&source, 9, "second", 3);
+    try log.appendKind(&source, 10, "third", 3);
+    var scratch: [64]u8 = undefined;
+    var copy: Mock = .{};
+    try log.appendKind(&copy, 9, "new anchor", 5);
+    var cursor: log.CopyCursor = .{ .offset = cut, .sequence = 8 };
+    try check(try log.copyFrames(&source, &copy, &scratch, &cursor, 9, 1, change) == 1);
+    try check(cursor.sequence == 9 and copy.sync_calls == 1);
+    // The source grows; frames up to the appended sequence follow.
+    try log.appendKind(&source, 11, "fourth", 3);
+    try check(try log.copyFrames(&source, &copy, &scratch, &cursor, 11, 1, change) == 2);
+    try check(try log.copyFrames(&source, &copy, &scratch, &cursor, 11, 1, change) == 0);
+    try check(cursor.offset == source.len and copy.sync_calls == 1);
+    const marker: log.Frame = .{ .offset = 0, .sequence = 9, .kind = 5, .payload_len = 10 };
+    var seen: CopiedSuffix = .{};
+    const recovered = try log.recoverAfterFrame(&copy, &scratch, marker, &seen, CopiedSuffix.verify, CopiedSuffix.apply, null, change);
+    try check(recovered.sequence == 12 and seen.count == 3 and std.mem.eql(u8, seen.last[0..seen.last_len], "fourth"));
+    // A damaged or out-of-order source frame is refused, nothing written.
+    var damaged = source;
+    damaged.bytes[damaged.len - 20] ^= 1;
+    var target: Mock = .{};
+    cursor = .{ .offset = cut, .sequence = 8 };
+    if (log.copyFrames(&damaged, &target, &scratch, &cursor, 11, 1, change)) |_| return error.DamagedFrameCopied else |err|
+        try check(err == error.CorruptLogRecord and cursor.sequence == 10);
+    cursor = .{ .offset = cut, .sequence = 7 };
+    target = .{};
+    if (log.copyFrames(&source, &target, &scratch, &cursor, 11, 1, change)) |_| return error.GapCopied else |err|
+        try check(err == error.InvalidSequence and target.len == 0);
+    cursor = .{ .offset = cut, .sequence = 8 };
+    target = .{ .fail_after = 10 };
+    if (log.copyFrames(&source, &target, &scratch, &cursor, 11, 1, change)) |_| return error.FailedWriteAccepted else |err|
+        try check(err == error.InjectedDiskFull and target.poisoned and cursor.sequence == 8);
+}
+
+const CopiedSuffix = struct {
+    count: usize = 0,
+    last: [16]u8 = undefined,
+    last_len: usize = 0,
+    fn verify(_: *CopiedSuffix, _: log.Frame, payload: []const u8) !void {
+        try check(std.mem.eql(u8, payload, "new anchor"));
+    }
+    fn apply(self: *CopiedSuffix, _: log.Frame, payload: []const u8) !void {
+        self.count += 1;
+        @memcpy(self.last[0..payload.len], payload);
+        self.last_len = payload.len;
+    }
+};
+
 fn testPositionedFrames() !void {
     var original: Mock = .{};
     for (positioned_payloads, positioned_kinds, 1..) |payload, kind, seq| try log.appendKind(&original, seq, payload, kind);
@@ -486,6 +542,7 @@ fn referenceChecksum(bytes: []const u8) u32 {
 }
 
 pub fn main(init: std.process.Init) !void {
+    try testCopyFrames();
     try check(log.checksum("123456789") == 0xcbf43926);
     // Slicing-by-8 (PERF-19) keeps the format's CRC-32 values bit for bit,
     // at every length and alignment.

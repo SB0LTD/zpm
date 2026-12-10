@@ -447,7 +447,104 @@ fn exerciseRoutineOnly() !void {
     if (DB.BaseSnapshot.restore(&restored, &image, live.csn, &scratch, &replay)) |_| return error.OrphanTriggerImageAccepted else |err| try check(err == error.ChangeRecordConflict);
 }
 
+/// Writers that run while a pinned image yields between rows.
+const Writers = struct {
+    statements: []const []const u8,
+    calls: usize = 0,
+    failed: bool = false,
+
+    fn run(raw: ?*anyopaque) bool {
+        const self: *Writers = @ptrCast(@alignCast(raw.?));
+        self.calls += 1;
+        if (self.calls > self.statements.len) return false;
+        live.execute(self.statements[self.calls - 1], &result) catch {
+            self.failed = true;
+        };
+        return true;
+    }
+};
+
+/// A pinned image equals the image of the pinned state byte for byte, while
+/// writers update, delete, insert, draw sequence numbers and force version
+/// reclamation between its rows; a structural transaction ends it.
+fn exercisePinned(full: bool) !void {
+    try reset(&live, 0);
+    try live.execute("CREATE TABLE amounts (id INT PRIMARY KEY, value BIGINT)", &result);
+    try live.execute("CREATE TABLE notes (id INT PRIMARY KEY, label TEXT)", &result);
+    try live.execute("CREATE SEQUENCE tickets", &result);
+    if (full) try live.execute("CREATE ROLE pinned_reader", &result);
+    try live.execute("INSERT INTO amounts VALUES (1,10),(2,20),(3,30)", &result);
+    try live.execute("INSERT INTO notes VALUES (1,'kept'),(2,'also kept')", &result);
+    try live.execute("SELECT nextval('tickets')", &result);
+    var scratch: [192]u8 = undefined;
+    var reference: Image = .{};
+    try DB.BaseSnapshot.write(&live, &reference, &scratch);
+    try check(std.mem.eql(u8, reference.bytes[0..8], if (full) "RSBASE11" else "RSBASE03"));
+    const csn = live.csn;
+
+    var frozen: DB.BaseSnapshot.Frozen = .{};
+    const open = try live.begin();
+    if (DB.BaseSnapshot.pin(&live, &frozen)) |_| return error.ActivePinAccepted else |err| try check(err == error.SnapshotUnsupportedState);
+    live.abort(open);
+    try DB.BaseSnapshot.pin(&live, &frozen);
+    try check(live.checkpoint_pin.? == csn);
+    if (DB.BaseSnapshot.pin(&live, &frozen)) |_| return error.SecondPinAccepted else |err| try check(err == error.SnapshotUnsupportedState);
+    // Five updates of every row need reclamation in sixteen versions:
+    // only the pin keeps the versions the image reads.
+    var writers: Writers = .{ .statements = &.{
+        "UPDATE amounts SET value=value+1",         "UPDATE amounts SET value=value+1",
+        "UPDATE notes SET label='changed'",         "DELETE FROM amounts WHERE id=1",
+        "INSERT INTO amounts VALUES (4,40),(5,50)", "SELECT nextval('tickets')",
+        "UPDATE amounts SET value=value+1",         "UPDATE amounts SET value=value+1",
+        "UPDATE amounts SET value=value+1",         "INSERT INTO notes VALUES (3,'new')",
+    } };
+    var pinned: Image = .{};
+    try DB.BaseSnapshot.writePinned(&live, &frozen, &pinned, &scratch, .{ .context = &writers, .run = Writers.run });
+    try check(!writers.failed and writers.calls >= writers.statements.len);
+    try check(pinned.used == reference.used and std.mem.eql(u8, pinned.bytes[0..pinned.used], reference.bytes[0..reference.used]));
+    try check(live.csn > csn);
+    DB.BaseSnapshot.unpin(&live);
+    try check(live.checkpoint_pin == null);
+    try live.execute("SELECT count(*)=4 AND sum(value)=25+35+43+53 FROM amounts", &result);
+    try check(result.row(0)[0].boolean);
+    try reset(&restored, 1);
+    try DB.BaseSnapshot.restore(&restored, &pinned, csn, &scratch, &replay);
+    try restored.execute("SELECT count(*)=3 AND sum(value)=60 FROM amounts", &result);
+    try check(result.row(0)[0].boolean);
+    try restored.execute("SELECT nextval('tickets')", &result);
+    try check(result.row(0)[0].integer > 1);
+
+    // Committed DDL, and DDL still open, between rows end the image.
+    for ([_][]const u8{ "CREATE TABLE extra (id INT)", "CREATE SEQUENCE open_extra" }, 0..) |ddl, round| {
+        try DB.BaseSnapshot.pin(&live, &frozen);
+        var open_ddl: ?u16 = null;
+        var ddl_writers: Writers = .{ .statements = &.{ddl} };
+        if (round == 1) {
+            const slot = try live.begin();
+            try live.statement(slot, ddl, &result, .{});
+            open_ddl = slot;
+            ddl_writers.statements = &.{"SELECT 1"};
+        }
+        var interrupted: Image = .{};
+        if (DB.BaseSnapshot.writePinned(&live, &frozen, &interrupted, &scratch, .{ .context = &ddl_writers, .run = Writers.run })) |_| {
+            return error.StructuralChangeAccepted;
+        } else |err| try check(err == error.SnapshotInterrupted);
+        if (open_ddl) |slot| live.abort(slot);
+        DB.BaseSnapshot.unpin(&live);
+    }
+    // A pin taken after them writes again.
+    try DB.BaseSnapshot.pin(&live, &frozen);
+    var again: Image = .{};
+    try DB.BaseSnapshot.writePinned(&live, &frozen, &again, &scratch, null);
+    DB.BaseSnapshot.unpin(&live);
+    var current: Image = .{};
+    try DB.BaseSnapshot.write(&live, &current, &scratch);
+    try check(again.used == current.used and std.mem.eql(u8, again.bytes[0..again.used], current.bytes[0..current.used]));
+}
+
 pub fn main() !void {
+    try exercisePinned(false);
+    try exercisePinned(true);
     try exerciseRoutineOnly();
     try exerciseSequences(false);
     try exerciseSequences(true);

@@ -1173,6 +1173,13 @@ pub fn ChangeLog(comptime config: types.Config) type {
         /// encodeCounters without the table slots `skip` marks (temporary
         /// tables, B11 wave 5: nothing durable names them).
         pub fn encodeDurableCounters(writer: *Writer, next_oid: u32, next_constraint_oid: u32, next_default_oid: u32, tables: []const S.Table, skip: *const [config.tables]bool) Error!void {
+            return encodeDurableCountersAt(writer, next_oid, next_constraint_oid, next_default_oid, tables, skip, null);
+        }
+
+        /// encodeDurableCounters with each table's next rowid as sampled
+        /// earlier (`next_rowids`, by slot) instead of its current one: a
+        /// checkpoint image pinned at a snapshot (BaseSnapshot.Frozen).
+        pub fn encodeDurableCountersAt(writer: *Writer, next_oid: u32, next_constraint_oid: u32, next_default_oid: u32, tables: []const S.Table, skip: *const [config.tables]bool, next_rowids: ?*const [config.tables]u64) Error!void {
             const tag: Op = if (next_default_oid != first_oid) .catalog_counters_with_defaults else
                 if (next_constraint_oid != first_oid) .catalog_counters_with_constraints else .catalog_counters;
             // Committed tables only: a dropped or ALTERed slot awaiting
@@ -1186,9 +1193,9 @@ pub fn ChangeLog(comptime config: types.Config) type {
             try writer.op(if (wide) .catalog_counters_wide else tag);
             try writer.int(u32, next_oid);
             if (wide) try writer.int(u32, count) else try writer.int(u8, @intCast(count));
-            for (tables, skip) |*table, skipped| if (S.committedTable(table) and !skipped) {
+            for (tables, skip, 0..) |*table, skipped, slot| if (S.committedTable(table) and !skipped) {
                 try writer.int(u32, table.oid);
-                try writer.int(u64, table.next_rowid);
+                try writer.int(u64, if (next_rowids) |sampled| sampled[slot] else table.next_rowid);
             };
             if (wide or tag != .catalog_counters) try writer.int(u32, next_constraint_oid);
             if (wide or tag == .catalog_counters_with_defaults) try writer.int(u32, next_default_oid);

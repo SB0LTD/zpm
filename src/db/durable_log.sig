@@ -269,6 +269,39 @@ pub fn cloneFrames(
     try destination.sync();
 }
 
+/// Where copyFrames stands in a source WAL: the offset of the next frame
+/// and the sequence of the last one copied.
+pub const CopyCursor = struct { offset: u64, sequence: u64 };
+
+/// Copy frames of a live, append-only source WAL from `cursor` through
+/// source sequence `through` to `destination`, each renumbered by `shift`
+/// (sequence + shift), without the stable flush: the owner syncs the
+/// destination before anything depends on it. Only frames the caller
+/// knows complete (`through`, e.g. the source's appended sequence) are
+/// read; the source may grow meanwhile. Each frame is checked (header,
+/// kind, contiguous sequence, payload checksum) before it is written; a
+/// failed write poisons the destination. Returns the frames copied.
+pub fn copyFrames(source: anytype, destination: anytype, scratch: []u8, cursor: *CopyCursor, through: u64, shift: u64, accepted_mask: u32) !u64 {
+    if (accepted_mask & ~@as(u32, 1) == 0) return error.UnsupportedLogVersion;
+    var copied: u64 = 0;
+    while (cursor.sequence < through) {
+        const frame = try readHeader(source, cursor.offset, accepted_mask);
+        if (frame.sequence != cursor.sequence + 1) return error.InvalidSequence;
+        if (frame.payload_len > scratch.len) return error.LogPayloadCapacity;
+        const payload = try readPayload(source, frame, scratch);
+        if (frame.sequence > 0xffffffffffffffff - shift) return error.InvalidSequence;
+        const sequence = frame.sequence + shift;
+        appendFrame(destination, sequence, payload, frame.kind) catch |err| {
+            destination.poison();
+            return err;
+        };
+        cursor.offset += frame.byteCount();
+        cursor.sequence = frame.sequence;
+        copied += 1;
+    }
+    return copied;
+}
+
 /// scratch bounds transaction bytes and is reused between records. The replay
 /// callback must apply each entire batch atomically. Semantic replay failures
 /// propagate without repairing or truncating the source. First sequence is 1.

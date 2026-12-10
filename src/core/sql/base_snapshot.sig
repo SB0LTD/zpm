@@ -98,6 +98,85 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
             }
         };
 
+        /// What a pinned image reads as sampled under the caller's writer
+        /// exclusion (pin): its snapshot, the catalog epoch, each table's
+        /// next rowid and each sequence's logged state. Rows are read at
+        /// the snapshot itself; the rest of the catalog changes only by
+        /// structural transactions, which end the image (SnapshotInterrupted).
+        pub const Frozen = struct {
+            csn: u64 = 0,
+            epoch: u64 = 0,
+            next_rowids: [config.tables]u64 = undefined,
+            sequences: [config.sequences]SequenceState = undefined,
+        };
+        pub const SequenceState = struct { value: i64 = 0, called: bool = false };
+
+        /// Called between rows of a pinned image with the caller's writer
+        /// exclusion held. `run` may release it (writers commit meanwhile)
+        /// and take it again; it returns whether it did, and the image then
+        /// checks that its catalog is unchanged.
+        pub const Pause = struct {
+            context: ?*anyopaque,
+            run: *const fn (?*anyopaque) bool,
+        };
+
+        /// The database read at one snapshot: the live one (`write`, no
+        /// transaction open) or a pinned one (`writePinned`).
+        const View = struct {
+            db: *const Database,
+            csn: u64,
+            frozen: ?*const Frozen = null,
+            pause: ?Pause = null,
+
+            fn snap(self: *const View) storage.Snapshot {
+                return .{ .csn = self.csn };
+            }
+
+            /// A point between rows where a pinned image may let writers in.
+            fn step(self: *const View) !void {
+                const pause = self.pause orelse return;
+                if (pause.run(pause.context)) try revalidate(self.db, self.frozen.?);
+            }
+
+            fn sequence(self: *const View, index: usize, seq: anytype) SequenceState {
+                if (self.frozen) |frozen| return frozen.sequences[index];
+                return .{ .value = seq.logged_value, .called = seq.logged_called };
+            }
+
+            fn nextRowids(self: *const View) ?*const [config.tables]u64 {
+                return if (self.frozen) |frozen| &frozen.next_rowids else null;
+            }
+        };
+
+        /// Pin the committed state for a checkpoint image written later
+        /// while writers continue (writePinned). Under the caller's writer
+        /// exclusion, with no transaction open, as `write` requires. The
+        /// snapshot becomes a reclamation point (Database.checkpoint_pin):
+        /// every version it sees stays owned until unpin. Bounded work:
+        /// tables and sequences, never rows.
+        pub fn pin(db: *Database, frozen: *Frozen) !void {
+            if (db.checkpoint_pin != null or db.csn == 0) return error.SnapshotUnsupportedState;
+            for (&db.txs) |*tx| if (tx.active) return error.SnapshotUnsupportedState;
+            frozen.csn = db.csn;
+            frozen.epoch = db.catalog_epoch;
+            for (db.tables[0..], 0..) |*table, slot| frozen.next_rowids[slot] = table.next_rowid;
+            for (&db.seqs, 0..) |*seq, index| frozen.sequences[index] = .{ .value = seq.logged_value, .called = seq.logged_called };
+            db.checkpoint_pin = db.csn;
+        }
+
+        /// Release a pin (writer exclusion held): its versions become
+        /// reclaimable once no other snapshot sees them.
+        pub fn unpin(db: *Database) void {
+            db.checkpoint_pin = null;
+        }
+
+        /// Whether the pinned image can go on: the same pin, no structural
+        /// transaction ended since it and none open now.
+        fn revalidate(db: *const Database, frozen: *const Frozen) !void {
+            if (db.checkpoint_pin != frozen.csn or db.catalog_epoch != frozen.epoch or db.structuralActive())
+                return error.SnapshotInterrupted;
+        }
+
         const catalog_kinds = [_]objects.Kind{ .role, .large_object, .large_object_acl, .comment, .large_object_default_acl, .builtin_routine_acl, .routine_default_acl };
         const routine_classes = .{
             .{ .field = "routines", .op = change_log.Op.create_routine },
@@ -105,8 +184,9 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
             .{ .field = "rules", .op = change_log.Op.create_rule },
         };
 
-        fn writeRoutineObjects(db: *const Database, sink: anytype, scratch: []u8) !void {
-            const snap: storage.Snapshot = .{ .csn = db.csn };
+        fn writeRoutineObjects(v: *const View, sink: anytype, scratch: []u8) !void {
+            const db = v.db;
+            const snap = v.snap();
             // Roles, schemas and tables precede all routines. Functions
             // precede triggers so every dependency can be validated normally.
             inline for (routine_classes) |class| {
@@ -129,8 +209,9 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
             }
         }
 
-        fn writeCatalog(db: *const Database, sink: anytype, scratch: []u8, kind: objects.Kind) !void {
-            const snap: storage.Snapshot = .{ .csn = db.csn };
+        fn writeCatalog(v: *const View, sink: anytype, scratch: []u8, kind: objects.Kind) !void {
+            const db = v.db;
+            const snap = v.snap();
             const passes: usize = if (objects.defaultAcl(kind)) 2 else 1;
             for (0..passes) |pass| {
                 for (&db.catalog_objects.items) |*object| {
@@ -151,9 +232,9 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
             }
         }
 
-        fn writePages(db: *const Database, sink: anytype) !void {
-            const pages = if (db.large_pages) |*value| value else return;
-            const snap: storage.Snapshot = .{ .csn = db.csn };
+        fn writePages(v: *const View, sink: anytype) !void {
+            const pages = if (v.db.large_pages) |*value| value else return;
+            const snap = v.snap();
             var cursor: large.Pages.Cursor = .{};
             while (cursor.next(pages, snap)) |entry| {
                 const data = pages.versionBytes(entry.version);
@@ -199,9 +280,10 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
             }
         }
 
-        fn checkCatalog(db: *const Database) !CatalogImage {
-            for (&db.txs) |*tx| if (tx.active) return error.SnapshotUnsupportedState;
-            const snap: storage.Snapshot = .{ .csn = db.csn };
+        fn checkCatalog(v: *const View) !CatalogImage {
+            const db = v.db;
+            if (v.frozen == null) for (&db.txs) |*tx| if (tx.active) return error.SnapshotUnsupportedState;
+            const snap = v.snap();
             var image: CatalogImage = .{ .pages = if (db.large_pages) |*pages| pages.committed_count else 0 };
             for (&db.catalog_objects.items) |*object| {
                 if (!O.visible(object, snap) or db.temporaryObject(object)) continue;
@@ -244,8 +326,9 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
 
         const Selected = struct { count: usize, first_bank: usize, with_defaults: bool };
 
-        fn exportTables(db: *const Database) !Selected {
-            if (db.csn == 0) return error.SnapshotUnsupportedState;
+        fn exportTables(v: *const View) !Selected {
+            const db = v.db;
+            if (v.csn == 0) return error.SnapshotUnsupportedState;
             var count: usize = 0;
             var first_bank: usize = 0;
             var with_defaults = false;
@@ -338,10 +421,11 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
         };
 
         /// Whether RSBASE01-10 can hold the database (else RSBASE11).
-        fn legacyPlan(db: *const Database) !LegacyPlan {
-            const catalog_image = try checkCatalog(db);
+        fn legacyPlan(v: *const View) !LegacyPlan {
+            const db = v.db;
+            const catalog_image = try checkCatalog(v);
             const with_pages = catalog_image.hasObjects();
-            const selected = try exportTables(db);
+            const selected = try exportTables(v);
             var schema_count: u32 = 0;
             for (&db.schemas) |*schema| {
                 if (!schema.live or schema.dead_csn != 0) continue;
@@ -368,11 +452,30 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
         /// Databases the RSBASE01-10 layouts hold keep them byte for byte;
         /// any other catalog writes RSBASE11 (full catalog image).
         pub fn write(db: *const Database, sink: anytype, scratch: []u8) !void {
+            const view: View = .{ .db = db, .csn = db.csn };
+            return writeView(&view, sink, scratch);
+        }
+
+        /// `write` at a pinned snapshot (pin), while writers may change the
+        /// database between rows: whenever `pause` let them in, the image
+        /// checks its catalog and ends with SnapshotInterrupted after any
+        /// structural transaction. Rows are read at the pinned snapshot,
+        /// table rowid counters and sequences as pinned, so the bytes equal
+        /// those `write` produced at pin time. Without `pause` the caller
+        /// keeps writers out throughout.
+        pub fn writePinned(db: *const Database, frozen: *const Frozen, sink: anytype, scratch: []u8, pause: ?Pause) !void {
+            try revalidate(db, frozen);
+            const view: View = .{ .db = db, .csn = frozen.csn, .frozen = frozen, .pause = pause };
+            return writeView(&view, sink, scratch);
+        }
+
+        fn writeView(v: *const View, sink: anytype, scratch: []u8) !void {
+            const db = v.db;
             if (scratch.len > 0xffffffff or config.tx_writes == 0) return error.SnapshotWorkspaceTooSmall;
-            for (&db.txs) |*tx| if (tx.active) return error.SnapshotUnsupportedState;
-            const plan = legacyPlan(db) catch |err| {
+            if (v.frozen == null) for (&db.txs) |*tx| if (tx.active) return error.SnapshotUnsupportedState;
+            const plan = legacyPlan(v) catch |err| {
                 if (err != error.SnapshotUnsupportedState) return err;
-                return Full.write(db, sink, scratch);
+                return Full.write(v, sink, scratch);
             };
             const catalog_image = plan.catalog_image;
             const with_pages = catalog_image.hasObjects();
@@ -382,13 +485,14 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
             const with_defaults = plan.with_defaults;
             if (sequence_count != 0 and config.tx_writes < 2) return error.SnapshotWorkspaceTooSmall;
             var header: [header_size]u8 = undefined;
-            std.mem.writeInt(u64, header[8..16], db.csn, .little);
+            std.mem.writeInt(u64, header[8..16], v.csn, .little);
             if (!with_pages and selected.count == 1 and sequence_count == 0 and schema_count == 0 and !with_defaults) {
                 @memcpy(header[0..8], single_magic);
                 const table = &db.tables[selected.first_bank];
-                writeTableHeader(header[16..24], if (comptime S.dynamic_banks) 0 else selected.first_bank, table);
+                const rows = try rowsAt(v, table);
+                writeTableHeader(header[16..24], if (comptime S.dynamic_banks) 0 else selected.first_bank, rows);
                 try sink.appendAll(&header);
-                try writeTable(table, sink, scratch);
+                try writeTableWith(v, table, rows, sink, scratch, {});
             } else {
                 @memcpy(header[0..8], if (catalog_image.hasRoutines()) routine_objects_magic else if (catalog_image.hasRoutineDefaults()) routine_defaults_magic else if (catalog_image.hasBuiltinAcls()) builtin_acl_magic else if (catalog_image.hasLargeDefaults()) large_defaults_magic else if (with_pages) pages_magic else if (schema_count != 0) schemas_magic else if (with_defaults) defaults_magic else if (sequence_count == 0) multi_magic else sequence_magic);
                 std.mem.writeInt(u32, header[16..20], @intCast(selected.count), .little);
@@ -404,7 +508,7 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
                     };
                     const count_len = (groups + 1 + @as(usize, if (catalog_image.hasRoutines()) 3 else 0)) * 4;
                     try sink.appendAll(counts[0..count_len]);
-                    try writeCatalog(db, sink, scratch, .role);
+                    try writeCatalog(v, sink, scratch, .role);
                 }
                 if (with_pages or schema_count != 0) {
                     var count: [4]u8 = undefined;
@@ -421,14 +525,16 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
                 for (db.tables[0..], 0..) |*table, bank| {
                     if (!durableTable(db, table)) continue;
                     var table_header: [table_header_size]u8 = undefined;
-                    writeTableHeader(&table_header, if (comptime S.dynamic_banks) ordinal else bank, table);
+                    const rows = try rowsAt(v, table);
+                    writeTableHeader(&table_header, if (comptime S.dynamic_banks) ordinal else bank, rows);
                     ordinal += 1;
                     try sink.appendAll(&table_header);
-                    try writeTable(table, sink, scratch);
+                    try writeTableWith(v, table, rows, sink, scratch, {});
                 }
             }
-            if (sequence_count != 0) for (&db.seqs) |*seq| {
+            if (sequence_count != 0) for (&db.seqs, 0..) |*seq, index| {
                 if (!seq.live or seq.dead_csn != 0 or db.temporaryNamespace(seq.namespace)) continue;
+                const state_at = v.sequence(index, seq);
                 var state = try change_log.Writer.init(scratch, 0);
                 var automatic = false;
                 if (seq.namespace != catalog.public_namespace and seq.owner != 0) {
@@ -439,17 +545,17 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
                 try C.encodeCreateSequence(&state, seq, automatic);
                 // Preserve the WAL's reservation boundary, including numbers
                 // reserved in live session caches that restart discards.
-                try C.encodeSequenceValue(&state, seq.oid, seq.logged_value, seq.logged_called);
+                try C.encodeSequenceValue(&state, seq.oid, state_at.value, state_at.called);
                 try appendPart(sink, .create_sequence, scratch[0..try state.finish()]);
             };
             if (with_pages) {
-                for (catalog_kinds[1..]) |kind| try writeCatalog(db, sink, scratch, kind);
-                try writePages(db, sink);
-                if (catalog_image.hasRoutines()) try writeRoutineObjects(db, sink, scratch);
+                for (catalog_kinds[1..]) |kind| try writeCatalog(v, sink, scratch, kind);
+                try writePages(v, sink);
+                if (catalog_image.hasRoutines()) try writeRoutineObjects(v, sink, scratch);
             }
             var counters = try change_log.Writer.init(scratch, 0);
             const temporary = db.temporaryTables();
-            try C.encodeDurableCounters(&counters, change_log.first_oid + db.oid_counter, db.next_constraint_oid, db.next_default_oid, db.tables[0..], &temporary);
+            try C.encodeDurableCountersAt(&counters, change_log.first_oid + db.oid_counter, db.next_constraint_oid, db.next_default_oid, db.tables[0..], &temporary, v.nextRowids());
             try appendPart(sink, .catalog_counters, scratch[0..try counters.finish()]);
         }
 
@@ -507,29 +613,30 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
                 return kind == .comment;
             }
 
-            fn durable(db: *const Database, object: *const O.Object) bool {
-                return O.visible(object, .{ .csn = db.csn }) and !db.temporaryObject(object);
+            fn durable(v: *const View, object: *const O.Object) bool {
+                return O.visible(object, v.snap()) and !v.db.temporaryObject(object);
             }
 
-            fn write(db: *const Database, sink: anytype, scratch: []u8) !void {
+            fn write(v: *const View, sink: anytype, scratch: []u8) !void {
                 // A dry pass refuses before the sink sees a byte.
                 var emitted: ObjectBits = .empty;
-                const counts = try emit(db, NullSink{}, scratch, &emitted, true, .{});
+                const counts = try emit(v, NullSink{}, scratch, &emitted, true, .{});
                 emitted = .empty;
-                _ = try emit(db, sink, scratch, &emitted, false, counts);
+                _ = try emit(v, sink, scratch, &emitted, false, counts);
             }
 
-            fn emit(db: *const Database, sink: anytype, scratch: []u8, emitted: *ObjectBits, comptime dry: bool, totals: Counts) !Counts {
-                if (db.csn == 0) return error.SnapshotUnsupportedState;
+            fn emit(v: *const View, sink: anytype, scratch: []u8, emitted: *ObjectBits, comptime dry: bool, totals: Counts) !Counts {
+                const db = v.db;
+                if (v.csn == 0) return error.SnapshotUnsupportedState;
                 if (!dry) {
                     var header: [header_size]u8 = undefined;
                     @memcpy(header[0..8], full_magic);
-                    std.mem.writeInt(u64, header[8..16], db.csn, .little);
+                    std.mem.writeInt(u64, header[8..16], v.csn, .little);
                     std.mem.writeInt(u32, header[16..20], totals.tables, .little);
                     std.mem.writeInt(u32, header[20..24], totals.sequences, .little);
                     try sink.appendAll(&header);
                 }
-                for (role_kinds) |kind| try objectsOf(db, sink, scratch, emitted, kind, dry);
+                for (role_kinds) |kind| try objectsOf(v, sink, scratch, emitted, kind, dry);
                 for (&db.schemas) |*schema| {
                     if (!schema.live or schema.dead_csn != 0) continue;
                     if (schema.pending_create or schema.pending_drop) return error.SnapshotUnsupportedState;
@@ -538,10 +645,10 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
                     try C.encodeCreateSchema(&definition, schema);
                     try appendPart(sink, .create_schema, scratch[0..try definition.finish()]);
                 }
-                for (early_kinds) |kind| try objectsOf(db, sink, scratch, emitted, kind, dry);
+                for (early_kinds) |kind| try objectsOf(v, sink, scratch, emitted, kind, dry);
                 // Tables holding a foreign key deferred out of a cycle.
                 var deferred: TableBits = .empty;
-                var counts: Counts = .{ .tables = try tablesOf(db, sink, scratch, emitted, &deferred, dry) };
+                var counts: Counts = .{ .tables = try tablesOf(v, sink, scratch, emitted, &deferred, dry) };
                 // Their whole definitions, once every table has its rows.
                 if (!dry) for (db.tables[0..], 0..) |*table, bank| {
                     if (!deferred.isSet(bank)) continue;
@@ -549,12 +656,13 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
                     try C.encodeConstraintsAdded(&writer, table);
                     try appendPart(sink, .alter_table, scratch[0..try writer.finish()]);
                 };
-                for (&db.seqs) |*seq| {
+                for (&db.seqs, 0..) |*seq, index| {
                     if (!seq.live or seq.dead_csn != 0 or db.temporaryNamespace(seq.namespace)) continue;
                     if (seq.pending_create or seq.pending_drop or !liveNamespace(db, seq.namespace))
                         return error.SnapshotUnsupportedState;
                     counts.sequences += 1;
                     if (dry) continue;
+                    const state_at = v.sequence(index, seq);
                     var state = try change_log.Writer.init(scratch, 0);
                     var automatic = false;
                     if (seq.namespace != catalog.public_namespace and seq.owner != 0) {
@@ -563,30 +671,30 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
                         automatic = kind != .identity_always and kind != .identity_by_default;
                     }
                     try C.encodeCreateSequence(&state, seq, automatic);
-                    try C.encodeSequenceValue(&state, seq.oid, seq.logged_value, seq.logged_called);
+                    try C.encodeSequenceValue(&state, seq.oid, state_at.value, state_at.called);
                     try appendPart(sink, .create_sequence, scratch[0..try state.finish()]);
                 }
                 if (counts.sequences != 0 and config.tx_writes < 2) return error.SnapshotWorkspaceTooSmall;
                 if (!validSequenceOwnership(db)) return error.SnapshotUnsupportedState;
-                try routinesOf(db, sink, scratch, dry);
-                for (late_kinds) |kind| try objectsOf(db, sink, scratch, emitted, kind, dry);
+                try routinesOf(v, sink, scratch, dry);
+                for (late_kinds) |kind| try objectsOf(v, sink, scratch, emitted, kind, dry);
                 // Kinds of later lanes follow every class they may name.
                 for (&db.catalog_objects.items, 0..) |*object, index| {
-                    if (listed(object.kind) or emitted.isSet(index) or !durable(db, object)) continue;
+                    if (listed(object.kind) or emitted.isSet(index) or !durable(v, object)) continue;
                     try one(db, sink, scratch, emitted, index, dry);
                 }
-                try objectsOf(db, sink, scratch, emitted, .comment, dry);
+                try objectsOf(v, sink, scratch, emitted, .comment, dry);
                 for (&db.catalog_objects.items, 0..) |*object, index| {
-                    if (durable(db, object) and !emitted.isSet(index)) return error.SnapshotUnsupportedState;
+                    if (durable(v, object) and !emitted.isSet(index)) return error.SnapshotUnsupportedState;
                 }
                 if (db.large_pages) |*pages| if (pages.committed_count != 0 and !dry) {
                     try appendTag(sink, pages_part, @intCast(pages.committed_count));
-                    try writePages(db, sink);
+                    try writePages(v, sink);
                 };
                 if (!dry) {
                     var counters = try change_log.Writer.init(scratch, 0);
                     const temporary = db.temporaryTables();
-                    try C.encodeDurableCounters(&counters, change_log.first_oid + db.oid_counter, db.next_constraint_oid, db.next_default_oid, db.tables[0..], &temporary);
+                    try C.encodeDurableCountersAt(&counters, change_log.first_oid + db.oid_counter, db.next_constraint_oid, db.next_default_oid, db.tables[0..], &temporary, v.nextRowids());
                     try appendPart(sink, .catalog_counters, scratch[0..try counters.finish()]);
                 }
                 return counts;
@@ -608,12 +716,13 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
                 try appendPart(sink, .object_create, scratch[0..try writer.finish()]);
             }
 
-            fn objectsOf(db: *const Database, sink: anytype, scratch: []u8, emitted: *ObjectBits, kind: objects.Kind, comptime dry: bool) !void {
+            fn objectsOf(v: *const View, sink: anytype, scratch: []u8, emitted: *ObjectBits, kind: objects.Kind, comptime dry: bool) !void {
+                const db = v.db;
                 // A default ACL's explicit entries precede the entries that
                 // name them.
                 const passes: usize = if (objects.defaultAcl(kind) or kind == .default_acl) 2 else 1;
                 for (0..passes) |pass| for (&db.catalog_objects.items, 0..) |*object, index| {
-                    if (object.kind != kind or emitted.isSet(index) or !durable(db, object)) continue;
+                    if (object.kind != kind or emitted.isSet(index) or !durable(v, object)) continue;
                     if (passes == 2) {
                         const explicit = if (kind == .default_acl) object.oid >= change_log.first_oid else object.oid != 0;
                         if (explicit != (pass == 0)) continue;
@@ -671,13 +780,14 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
             /// Every type ready by now; `pending` types wait for a table
             /// (row types) or for a type that waits for one. Any left at
             /// the end of the image refuse it (emit's final check).
-            fn typesOf(db: *const Database, sink: anytype, scratch: []u8, emitted: *ObjectBits, done: *const TableBits, comptime dry: bool) !TypeSweep {
+            fn typesOf(v: *const View, sink: anytype, scratch: []u8, emitted: *ObjectBits, done: *const TableBits, comptime dry: bool) !TypeSweep {
+                const db = v.db;
                 var any = false;
                 while (true) {
                     var progress = false;
                     var pending = false;
                     for (&db.catalog_objects.items, 0..) |*object, index| {
-                        if (std.mem.indexOfScalar(objects.Kind, &type_kinds, object.kind) == null or emitted.isSet(index) or !durable(db, object)) continue;
+                        if (std.mem.indexOfScalar(objects.Kind, &type_kinds, object.kind) == null or emitted.isSet(index) or !durable(v, object)) continue;
                         if (try typeReady(db, emitted, done, object)) {
                             try one(db, sink, scratch, emitted, index, dry);
                             progress = true;
@@ -689,9 +799,9 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
             }
 
             /// A type object of `kind` and `oid` not yet in the image.
-            fn pendingOid(db: *const Database, emitted: *const ObjectBits, kind: objects.Kind, oid: u32) bool {
-                for (&db.catalog_objects.items, 0..) |*object, index| {
-                    if (object.kind == kind and object.oid == oid and !emitted.isSet(index) and durable(db, object)) return true;
+            fn pendingOid(v: *const View, emitted: *const ObjectBits, kind: objects.Kind, oid: u32) bool {
+                for (&v.db.catalog_objects.items, 0..) |*object, index| {
+                    if (object.kind == kind and object.oid == oid and !emitted.isSet(index) and durable(v, object)) return true;
                 }
                 return false;
             }
@@ -708,16 +818,17 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
             /// its columns) and the types of its columns are already in the
             /// image: `blocked` if not, else `deferring` while a table it
             /// references is not.
-            fn tableReady(db: *const Database, table: *const S.Table, done: *const TableBits, emitted: *const ObjectBits, types_pending: bool) !Readiness {
+            fn tableReady(v: *const View, table: *const S.Table, done: *const TableBits, emitted: *const ObjectBits, types_pending: bool) !Readiness {
+                const db = v.db;
                 if (table.parent != 0 and table.parent != table.oid and !try tableDone(db, done, table.parent)) return .blocked;
                 for (table.columns[0..table.column_count]) |*column| {
                     // Types wait only for row types of tables (typesOf).
                     if (types_pending and column.domain != 0 and
-                        (pendingOid(db, emitted, .domain, column.domain) or pendingOid(db, emitted, .domain, column.domain -% 1))) return .blocked;
+                        (pendingOid(v, emitted, .domain, column.domain) or pendingOid(v, emitted, .domain, column.domain -% 1))) return .blocked;
                     if ((column.data_type != .record and types.elementData(column.data_type) != .record) or column.typmod <= 0) continue;
                     const oid: u32 = @intCast(column.typmod);
                     const relation = row_types.relationOfRowType(oid) orelse {
-                        if (types_pending and pendingOid(db, emitted, .composite_type, oid)) return .blocked;
+                        if (types_pending and pendingOid(v, emitted, .composite_type, oid)) return .blocked;
                         continue;
                     };
                     if (relation != table.oid and !try tableDone(db, done, relation)) return .blocked;
@@ -748,10 +859,11 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
             /// first table in it goes in without its foreign keys to tables
             /// not yet in the image; `deferred` marks it for alter_table.
             /// Fixed slots go in slot order, deferring such keys alike.
-            fn tablesOf(db: *const Database, sink: anytype, scratch: []u8, emitted: *ObjectBits, deferred: *TableBits, comptime dry: bool) !u32 {
+            fn tablesOf(v: *const View, sink: anytype, scratch: []u8, emitted: *ObjectBits, deferred: *TableBits, comptime dry: bool) !u32 {
+                const db = v.db;
                 var done: TableBits = .empty;
                 var ordinal: usize = 0;
-                var types_pending = (try typesOf(db, sink, scratch, emitted, &done, dry)).pending;
+                var types_pending = (try typesOf(v, sink, scratch, emitted, &done, dry)).pending;
                 while (true) {
                     var progress = false;
                     var pending = false;
@@ -759,12 +871,12 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
                     for (db.tables[0..], 0..) |*table, bank| {
                         if (!durableTable(db, table) or done.isSet(bank)) continue;
                         if (!liveNamespace(db, table.namespace)) return error.SnapshotUnsupportedState;
-                        var readiness = try tableReady(db, table, &done, emitted, types_pending);
+                        var readiness = try tableReady(v, table, &done, emitted, types_pending);
                         if (comptime !S.dynamic_banks) {
                             // Types waiting for earlier slots go first.
                             if (readiness == .blocked and types_pending) {
-                                types_pending = (try typesOf(db, sink, scratch, emitted, &done, dry)).pending;
-                                readiness = try tableReady(db, table, &done, emitted, types_pending);
+                                types_pending = (try typesOf(v, sink, scratch, emitted, &done, dry)).pending;
+                                readiness = try tableReady(v, table, &done, emitted, types_pending);
                             }
                             if (readiness == .blocked) return error.SnapshotUnsupportedState;
                         } else if (readiness != .ready) {
@@ -772,31 +884,32 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
                             pending = true;
                             continue;
                         }
-                        try tableOne(db, sink, scratch, &done, deferred, bank, ordinal, readiness == .deferring, dry);
+                        try tableOne(v, sink, scratch, &done, deferred, bank, ordinal, readiness == .deferring, dry);
                         progress = true;
                         ordinal += 1;
                     }
                     if (types_pending and (progress or !pending)) {
-                        const sweep = try typesOf(db, sink, scratch, emitted, &done, dry);
+                        const sweep = try typesOf(v, sink, scratch, emitted, &done, dry);
                         types_pending = sweep.pending;
                         progress = progress or sweep.progress;
                     }
                     if (!pending) break;
                     if (progress) continue;
                     if (types_pending) {
-                        const sweep = try typesOf(db, sink, scratch, emitted, &done, dry);
+                        const sweep = try typesOf(v, sink, scratch, emitted, &done, dry);
                         types_pending = sweep.pending;
                         if (sweep.progress) continue;
                     }
                     // Only a reference cycle is left (no progress otherwise).
                     const bank = cycle orelse return error.SnapshotUnsupportedState;
-                    try tableOne(db, sink, scratch, &done, deferred, bank, ordinal, true, dry);
+                    try tableOne(v, sink, scratch, &done, deferred, bank, ordinal, true, dry);
                     ordinal += 1;
                 }
                 return @intCast(ordinal);
             }
 
-            fn tableOne(db: *const Database, sink: anytype, scratch: []u8, done: *TableBits, deferred: *TableBits, bank: usize, ordinal: usize, deferring: bool, comptime dry: bool) !void {
+            fn tableOne(v: *const View, sink: anytype, scratch: []u8, done: *TableBits, deferred: *TableBits, bank: usize, ordinal: usize, deferring: bool, comptime dry: bool) !void {
+                const db = v.db;
                 const table = &db.tables[bank];
                 // As exportTables: an earlier vacant slot that fits
                 // would take this table on restore.
@@ -807,19 +920,21 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
                 if (deferring) deferred.set(bank);
                 if (!dry) {
                     var header: [table_header_size]u8 = undefined;
-                    writeTableHeader(&header, if (comptime S.dynamic_banks) ordinal else bank, table);
+                    const rows = try rowsAt(v, table);
+                    writeTableHeader(&header, if (comptime S.dynamic_banks) ordinal else bank, rows);
                     try appendTag(sink, table_part, table_header_size);
                     try sink.appendAll(&header);
                     if (deferring)
-                        try writeTableWith(table, sink, scratch, Keep{ .db = db, .done = done, .oid = table.oid })
+                        try writeTableWith(v, table, rows, sink, scratch, Keep{ .db = db, .done = done, .oid = table.oid })
                     else
-                        try writeTable(table, sink, scratch);
+                        try writeTableWith(v, table, rows, sink, scratch, {});
                 }
                 done.set(bank);
             }
 
-            fn routinesOf(db: *const Database, sink: anytype, scratch: []u8, comptime dry: bool) !void {
-                const snap: storage.Snapshot = .{ .csn = db.csn };
+            fn routinesOf(v: *const View, sink: anytype, scratch: []u8, comptime dry: bool) !void {
+                const db = v.db;
+                const snap = v.snap();
                 // Functions first: casts, triggers and rules name them.
                 inline for (.{ routine_catalog.Class.routine, routine_catalog.Class.cast, routine_catalog.Class.trigger, routine_catalog.Class.rule }) |class| {
                     const field = switch (class) {
@@ -929,27 +1044,52 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
             }
         };
 
-        fn writeTableHeader(header: *[table_header_size]u8, bank: usize, table: *const S.Table) void {
+        /// Batch size at which a pinned image with a pause ends an insert
+        /// part (a row larger than this still goes in its own part).
+        const pinned_batch_bytes: usize = 64 * 1024;
+
+        fn writeTableHeader(header: *[table_header_size]u8, bank: usize, rows: u32) void {
             std.mem.writeInt(u32, header[0..4], @intCast(bank), .little);
-            std.mem.writeInt(u32, header[4..8], @intCast(S.liveRows(table)), .little);
+            std.mem.writeInt(u32, header[4..8], rows, .little);
         }
 
-        fn writeTable(table: *const S.Table, sink: anytype, scratch: []u8) !void {
-            return writeTableWith(table, sink, scratch, {});
+        /// The rows of a table visible at the image's snapshot (as
+        /// S.liveRows counts the committed ones of a live image).
+        fn rowsAt(v: *const View, table: *const S.Table) !u32 {
+            const snap = v.snap();
+            var count: u32 = 0;
+            var position: usize = 0;
+            while (position < table.row_high) : (position += 1) {
+                if (table.rows[position].newest != 0 and S.visibleAt(table, position, snap) != null) count += 1;
+                try v.step();
+            }
+            return count;
         }
 
         /// `filter`: `{}`, or the constraints the definition keeps (RSBASE11).
-        fn writeTableWith(table: *const S.Table, sink: anytype, scratch: []u8, filter: anytype) !void {
+        /// Exactly `rows` rows (rowsAt) follow the definition: a pinned
+        /// image that would find another count refuses (SnapshotInterrupted)
+        /// rather than seal a header its rows contradict.
+        fn writeTableWith(v: *const View, table: *const S.Table, rows: u32, sink: anytype, scratch: []u8, filter: anytype) !void {
             var definition = try change_log.Writer.init(scratch, 0);
             if (@TypeOf(filter) == void) try C.encodeCreate(&definition, table) else try C.encodeCreateKeeping(&definition, table, filter);
             try appendPart(sink, .create_table, scratch[0..try definition.finish()]);
 
+            const snap = v.snap();
             var row: S.VersionRowScratch = undefined;
+            var written: u32 = 0;
             var position: usize = 0;
             while (position < table.row_high) {
                 var batch = try change_log.Writer.init(scratch, 0);
                 while (position < table.row_high and batch.ops < config.tx_writes) {
-                    const version = S.visible(table, position) orelse {
+                    // A pinned image hands its sink at most about
+                    // pinned_batch_bytes at a time: the caller writes it
+                    // with the writers' exclusion held.
+                    if (v.pause != null and batch.ops != 0 and batch.used >= pinned_batch_bytes) break;
+                    // The scratch batch holds copies: writers may run here.
+                    try v.step();
+                    if (position >= table.row_high) break;
+                    const version = S.visibleAt(table, position, snap) orelse {
                         position += 1;
                         continue;
                     };
@@ -959,10 +1099,13 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
                         return err;
                     };
                     batch = next;
+                    written += 1;
                     position += 1;
                 }
+                if (written > rows) return error.SnapshotInterrupted;
                 if (batch.ops != 0) try appendPart(sink, .insert, scratch[0..try batch.finish()]);
             }
+            if (written != rows) return error.SnapshotInterrupted;
         }
 
         fn restoreTable(db: *Database, file: anytype, length: u64, offset: *u64, header: *const [table_header_size]u8, csn: u64, previous_bank: ?usize, scratch: []u8, replay: *C.Scratch, with_defaults: bool, with_schemas: bool, full: bool) !usize {
@@ -988,7 +1131,8 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
         /// A failure discards this staged destination. The enclosing receipt
         /// provides the expected SQL CSN independently of the WAL sequence.
         pub fn restore(db: *Database, file: anytype, expected_csn: u64, scratch: []u8, replay: *C.Scratch) !void {
-            const empty = try checkCatalog(db);
+            const empty_view: View = .{ .db = db, .csn = db.csn };
+            const empty = try checkCatalog(&empty_view);
             if (empty.hasObjects() or empty.pages != 0) return error.SnapshotUnsupportedState;
             if (db.csn != 0 or db.oid_counter != 0 or db.next_constraint_oid != change_log.first_oid or db.next_default_oid != change_log.first_oid) return error.SnapshotUnsupportedState;
             for (&db.schemas) |*schema| if (schema.live) return error.SnapshotUnsupportedState;

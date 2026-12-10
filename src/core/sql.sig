@@ -3312,6 +3312,15 @@ pub fn Database(comptime config: Config) type {
         large_object_files: ?LargeObjectFiles = null,
         /// Sequence slots (Config.sequences); values are non-transactional.
         seqs: [config.sequences]Q.Seq = @splat(.{}),
+        /// A checkpoint image being written from this snapshot (its commit
+        /// sequence number), outside the writer's exclusion: a snapshot
+        /// point like a reader's (snapshotPoints), so every version it can
+        /// see stays owned until BaseSnapshot.unpin.
+        checkpoint_pin: ?u64 = null,
+        /// Incremented whenever a transaction with a structural write
+        /// (Tx.structural) commits or rolls back: a pinned checkpoint image
+        /// read before and after it would mix catalogs, so it stops.
+        catalog_epoch: u64 = 0,
         /// Globally pending log-ahead values, including live owners. Any
         /// acknowledged consumer must persist them before publication; later
         /// cache hits need no record once that watermark has been published.
@@ -4870,6 +4879,7 @@ pub fn Database(comptime config: Config) type {
                 tx.statement_checks = false;
                 tx.constraints_all = null;
                 tx.xid_assigned = false;
+                tx.structural = false;
                 tx.constraint_mode_count = 0;
                 tx.trigger_handled = @splat(0);
                 tx.isolation = .read_committed;
@@ -4887,6 +4897,12 @@ pub fn Database(comptime config: Config) type {
 
         pub fn active(self: *const Self, slot: u16) bool {
             return slot < config.transactions and self.txs[slot].active;
+        }
+
+        /// An open transaction has a structural write (Tx.structural).
+        pub fn structuralActive(self: *const Self) bool {
+            for (&self.txs) |*tx| if (tx.active and tx.structural) return true;
+            return false;
         }
 
         /// Read-only (commit needs no record): no write, no sequence
@@ -5128,6 +5144,7 @@ pub fn Database(comptime config: Config) type {
             const tx = &self.txs[slot];
             const wrote = tx.write_len != 0;
             self.database_stats.xact_commit +%= 1;
+            if (tx.structural) self.catalog_epoch +%= 1;
             if (wrote) {
                 const csn = self.csn + 1;
                 M.stamp(self, slot, csn);
@@ -5194,6 +5211,7 @@ pub fn Database(comptime config: Config) type {
             if (!self.active(slot)) return;
             self.database_stats.xact_rollback +%= 1;
             const tx = &self.txs[slot];
+            if (tx.structural) self.catalog_epoch +%= 1;
             M.abortSlice(self, slot, 0, 0);
             self.write_pool.release(tx);
             self.seq_carried.merge(&tx.seq_dirty);
@@ -5205,6 +5223,7 @@ pub fn Database(comptime config: Config) type {
         fn free(self: *Self, slot: u16) void {
             const tx = &self.txs[slot];
             tx.active = false;
+            tx.structural = false;
             if (tx.large_objects.used) tx.large_objects = .{};
             tx.running_snap = null;
             tx.sub_len = 0;
@@ -7061,7 +7080,7 @@ pub fn Database(comptime config: Config) type {
 
         /// Snapshot points of every live reader (capacity lane, B12 wave 7,
         /// RB-13), at most six per transaction slot plus the current csn.
-        const snapshot_point_capacity = config.transactions * 6 + 1 + config.cursors;
+        const snapshot_point_capacity = config.transactions * 6 + 2 + config.cursors;
         pub const SnapshotPoints = struct {
             csns: [snapshot_point_capacity]u64 = undefined,
             len: usize = 0,
@@ -7090,6 +7109,7 @@ pub fn Database(comptime config: Config) type {
         fn snapshotPoints(self: *const Self, points: *SnapshotPoints) void {
             points.len = 0;
             points.add(self.csn);
+            if (self.checkpoint_pin) |csn| points.add(csn);
             for (&self.txs) |*tx| if (tx.active) {
                 if (tx.result_scan) |scan| points.add(scan.snapshot.csn);
                 if (tx.running_snap) |snap| points.add(snap.csn);
