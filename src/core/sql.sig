@@ -352,6 +352,9 @@ pub fn Database(comptime config: Config) type {
         pub const ActivityVisit = activity.Visit;
         pub const ActivitySignal = activity.Signal;
         pub const ActivityState = activity.State;
+        pub const ServerStats = activity.ServerStats;
+        pub const MemoryRegion = activity.MemoryRegion;
+        pub const MemoryVisit = activity.MemoryVisit;
         pub const Zone = temporal_module.Zone;
         pub const SessionValues = value_module.Session;
         pub const ExecutionControl = types.ExecutionControl;
@@ -5451,6 +5454,7 @@ pub fn Database(comptime config: Config) type {
             self.workspace.query.holding = .none;
             // Value-heap lane: a top-level statement opens a heap epoch, and
             // its result keeps no out-of-line handle afterwards.
+            if (self.nested_depth == 0 and !options.@"resume") self.database_stats.statements +%= 1;
             if (self.value_heap.enabled()) {
                 const top = self.nested_depth == 0;
                 if (top) {
@@ -18068,6 +18072,7 @@ pub fn Database(comptime config: Config) type {
             return switch (view) {
                 .pg_stat_activity, .pg_locks, .pg_stat_all_tables, .pg_stat_user_tables, .pg_statio_all_tables, .pg_statio_user_tables,
                 .pg_stat_database, .pg_stat_all_indexes, .pg_stat_user_indexes, .pg_statio_all_indexes, .pg_statio_user_indexes => true,
+                .ramsql_stat_server, .ramsql_stat_memory => true,
                 else => false,
             };
         }
@@ -32860,8 +32865,58 @@ pub fn Database(comptime config: Config) type {
                         for (table.indexes[0..table.index_count]) |*entry| try self.indexStatsRow(table, entry.name.slice(), entry.oid, io, sink);
                     }
                 },
+                .ramsql_stat_server => {
+                    const registry = self.activity_registry orelse return;
+                    const fill = registry.server_stats orelse return;
+                    var stats: activity.ServerStats = .{};
+                    fill(registry.ptr, &stats);
+                    try serverStatsRow(&stats, sink);
+                },
+                .ramsql_stat_memory => {
+                    const registry = self.activity_registry orelse return;
+                    const regions = registry.memory orelse return;
+                    const Visitor = struct {
+                        sink: *X.RowSink,
+                        fn each(context: *anyopaque, region: *const activity.MemoryRegion) Error!void {
+                            const visitor: *@This() = @ptrCast(@alignCast(context));
+                            try memoryRegionRow(region, visitor.sink);
+                        }
+                    };
+                    var visitor: Visitor = .{ .sink = sink };
+                    try regions(registry.ptr, .{ .context = &visitor, .each = &Visitor.each });
+                },
                 else => return error.UnsupportedStatement,
             }
+        }
+
+        /// ramsql_stat_server's row (catalog ramsql_stat_server_columns).
+        noinline fn serverStatsRow(stats: *const activity.ServerStats, sink: *X.RowSink) Error!void {
+            const optional = struct {
+                fn of(value: ?i64) Cell {
+                    return if (value) |number| intCell(number) else .null_value;
+                }
+            }.of;
+            try sink.add(&.{
+                if (stats.start_us) |us| .{ .timestamptz = us } else .null_value,
+                .{ .float8 = @as(f64, @floatFromInt(stats.uptime_us)) / 1000000.0 },
+                intCell(stats.connections), intCell(stats.max_connections), intCell(stats.connections_total),
+                intCell(stats.admission_rejections), intCell(stats.auth_failures), intCell(stats.statements),
+                intCell(stats.xact_commit), intCell(stats.xact_rollback), intCell(stats.wal_bytes), intCell(stats.wal_fsyncs),
+                intCell(stats.wal_fsync_avg_us), intCell(stats.wal_fsync_max_us), intCell(stats.checkpoints), intCell(stats.checkpoints_abandoned),
+                optional(stats.checkpoint_last_duration_us), optional(stats.checkpoint_last_stall_us), intCell(stats.memory_refusals),
+            });
+        }
+
+        /// One ramsql_stat_memory row (catalog ramsql_stat_memory_columns).
+        noinline fn memoryRegionRow(region: *const activity.MemoryRegion, sink: *X.RowSink) Error!void {
+            const server_wide = region.database_oid == 0;
+            try sink.add(&.{
+                if (server_wide) .null_value else intCell(region.database_oid),
+                if (server_wide) .null_value else nameCell(region.database),
+                try objectTextCell(region.region),
+                if (region.used_bytes) |used| intCell(used) else .null_value,
+                intCell(region.capacity_bytes),
+            });
         }
 
         /// A table the statement's snapshot can see (and an ordinary,

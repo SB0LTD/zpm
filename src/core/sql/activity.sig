@@ -1,6 +1,7 @@
 //! Server activity for the monitoring views (B12 wave 7, ddl-compat):
 //! pg_stat_activity, pg_locks, pg_stat_database and the backend signal
-//! functions (pg_cancel_backend, pg_terminate_backend).
+//! functions (pg_cancel_backend, pg_terminate_backend), and the server's
+//! own statistics views ramsql_stat_server and ramsql_stat_memory.
 //!
 //! The engine knows its own transactions, locks and the running session;
 //! the server knows every connection. A server installs a `Registry` on
@@ -83,6 +84,55 @@ pub const Registry = struct {
     /// interrupts the running statement (57014); terminate ends the
     /// connection (FATAL 57P01) after its current statement is aborted.
     signal: *const fn (ptr: *anyopaque, pid: i32, signal: Signal) bool,
+    /// ramsql_stat_server: the server's counters (null: the view is empty).
+    server_stats: ?*const fn (ptr: *anyopaque, out: *ServerStats) void = null,
+    /// ramsql_stat_memory: every memory region of the server, each passed
+    /// to `visit.each` (null: the view is empty).
+    memory: ?*const fn (ptr: *anyopaque, visit: MemoryVisit) Error!void = null,
+};
+
+/// Server-wide counters (ramsql_stat_server, operations lane 0.5.0): what
+/// only the server knows. Cumulative counters start at zero when the
+/// server starts; they are statistics, not durable state.
+pub const ServerStats = struct {
+    /// PostgreSQL-epoch microseconds of the server start (null: unknown).
+    start_us: ?i64 = null,
+    uptime_us: i64 = 0,
+    connections: i64 = 0,
+    max_connections: i64 = 0,
+    connections_total: i64 = 0,
+    admission_rejections: i64 = 0,
+    auth_failures: i64 = 0,
+    statements: i64 = 0,
+    xact_commit: i64 = 0,
+    xact_rollback: i64 = 0,
+    wal_bytes: i64 = 0,
+    wal_fsyncs: i64 = 0,
+    wal_fsync_avg_us: i64 = 0,
+    wal_fsync_max_us: i64 = 0,
+    checkpoints: i64 = 0,
+    checkpoints_abandoned: i64 = 0,
+    checkpoint_last_duration_us: ?i64 = null,
+    checkpoint_last_stall_us: ?i64 = null,
+    memory_refusals: i64 = 0,
+};
+
+/// One memory region (ramsql_stat_memory). Slices stay valid during the
+/// `MemoryVisit` call that receives the region.
+pub const MemoryRegion = struct {
+    /// The database the region belongs to; 0 for a server-wide region.
+    database_oid: u32 = 0,
+    database: []const u8 = "",
+    region: []const u8,
+    /// Bytes in use; null when the region does not track its use.
+    used_bytes: ?i64 = null,
+    capacity_bytes: i64 = 0,
+};
+
+/// Receives the regions of one `Registry.memory` call.
+pub const MemoryVisit = struct {
+    context: *anyopaque,
+    each: *const fn (context: *anyopaque, region: *const MemoryRegion) Error!void,
 };
 
 /// track_activity_query_size: bytes of statement text kept per session.
@@ -119,6 +169,8 @@ pub const TableStats = struct {
 
 /// Cumulative counters of the database (pg_stat_database).
 pub const DatabaseStats = struct {
+    /// Top-level statements this engine started (ramsql_stat_server).
+    statements: i64 = 0,
     xact_commit: i64 = 0,
     xact_rollback: i64 = 0,
     deadlocks: i64 = 0,
