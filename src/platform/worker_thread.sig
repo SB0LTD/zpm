@@ -11,18 +11,28 @@
 //!   one of a fixed table of pthread mutex/condition-variable buckets chosen
 //!   by address (POSIX API only; __ulock_wait is private, and
 //!   os_sync_wait_on_address needs macOS 14.4).
+//! - Native SB0: thread_create on a kernel-mapped stack (the kernel caps a
+//!   native stack at 8 MiB, so stack_bytes is clamped there) and
+//!   thread_join. The consolidated ABI has no address wait yet, so waits
+//!   park the thread with thread_sleep_until in a bounded backoff (yield,
+//!   then 50 us doubling to 1 ms, never past the caller's timeout) and
+//!   wakeAll is a no-op: a woken word is seen within one backoff step.
 const std = @import("std");
 const builtin = @import("builtin");
 const root = @import("root");
+/// Named module so one file serves every platform module of an SB0 build.
+const sb0 = if (builtin.os.tag == .sb0) @import("sb0_sys") else struct {};
+const is_sb0 = builtin.os.tag == .sb0;
 pub const affinity = @import("worker_affinity.sig");
 /// libc-linked targets start workers with pthreads.
 const posix_threads = builtin.link_libc and (builtin.os.tag == .linux or builtin.os.tag == .macos);
-pub const available = builtin.os.tag == .windows or builtin.os.tag == .linux or builtin.os.tag == .macos;
+pub const available = builtin.os.tag == .windows or builtin.os.tag == .linux or builtin.os.tag == .macos or is_sb0;
 /// The thread and wait backend of this build (contracts print it).
 pub const backend: []const u8 = switch (builtin.os.tag) {
     .windows => "windows-thread+wait-on-address",
     .linux => if (builtin.link_libc) "pthread+futex" else "linux-thread+futex",
     .macos => "pthread+condvar-buckets",
+    .sb0 => "sb0-thread+sleep-park",
     else => "none",
 };
 const Win = struct {
@@ -48,7 +58,8 @@ pub const Entry = *const fn (?*anyopaque) void;
 /// Callers that budget memory per worker should count this.
 /// An executable sizes its workers by declaring `pub const worker_stack_bytes`
 /// in its root file (rows wider than the default frames assume need more).
-pub const stack_bytes: usize = if (@hasDecl(root, "worker_stack_bytes")) root.worker_stack_bytes else default_stack_bytes;
+pub const stack_bytes: usize = if (is_sb0) @min(requested_stack_bytes, sb0.max_thread_stack) else requested_stack_bytes;
+const requested_stack_bytes: usize = if (@hasDecl(root, "worker_stack_bytes")) root.worker_stack_bytes else default_stack_bytes;
 pub const default_stack_bytes: usize = if (builtin.mode == .debug) 16 * 1024 * 1024 else 4 * 1024 * 1024;
 /// Inaccessible pages below a pthread worker's stack (a multiple of every
 /// page size in use: 4 KiB and Apple silicon's 16 KiB).
@@ -59,7 +70,7 @@ const Stack = []align(std.heap.page_size_min) u8;
 /// Must remain at a stable address until join returns. The context must also
 /// outlive join. No detach operation: ownership never escapes the caller.
 pub const Thread = struct {
-    handle: if (builtin.os.tag == .windows) ?*anyopaque else if (posix_threads) ?std.c.pthread_t else ?std.Thread = null,
+    handle: if (builtin.os.tag == .windows) ?*anyopaque else if (is_sb0) ?sb0.Handle else if (posix_threads) ?std.c.pthread_t else ?std.Thread = null,
     /// pthread workers: the guard plus stack mapping, unmapped after join.
     stack: if (posix_threads) ?Stack else void = if (posix_threads) null else {},
     entry: Entry = undefined,
@@ -76,6 +87,13 @@ pub const Thread = struct {
         self.run();
         return null;
     }
+    /// The kernel enters with x0 = arg on a fresh stack and no return
+    /// address: the thread must leave through thread_exit.
+    fn sb0Entry(raw: usize) callconv(.c) noreturn {
+        const self: *Thread = @ptrFromInt(raw);
+        self.run();
+        sb0.threadExit(0);
+    }
     pub fn start(self: *Thread, entry: Entry, context: ?*anyopaque) Error!void {
         if (!available) return error.UnsupportedPlatform;
         if (self.handle != null) return error.AlreadyStarted;
@@ -84,6 +102,13 @@ pub const Thread = struct {
         if (builtin.os.tag == .windows) {
             // STACK_SIZE_PARAM_IS_A_RESERVATION; commit grows through OS faults.
             self.handle = Win.CreateThread(null, stack_bytes, &windowsEntry, self, 0x10000, null) orelse return error.ThreadCreationFailed;
+        } else if (is_sb0) {
+            const params: sb0.ThreadParams = .{
+                .entry = @intFromPtr(&sb0Entry),
+                .arg = @intFromPtr(self),
+                .stack_size = @max(stack_bytes, sb0.min_thread_stack),
+            };
+            self.handle = sb0.threadCreate(&params) orelse return error.ThreadCreationFailed;
         } else if (posix_threads) {
             try self.startPosix();
         } else if (builtin.os.tag == .linux) {
@@ -114,6 +139,8 @@ pub const Thread = struct {
             if (builtin.os.tag == .windows) {
                 if (Win.WaitForSingleObject(handle, 0xffffffff) != 0) return error.ThreadJoinFailed;
                 if (Win.CloseHandle(handle) == 0) return error.ThreadJoinFailed;
+            } else if (is_sb0) {
+                if (!sb0.threadJoin(handle)) return error.ThreadJoinFailed;
             } else if (posix_threads) {
                 if (std.c.pthread_join(handle, null) != .SUCCESS) return error.ThreadJoinFailed;
                 // The thread has ended: its stack is ours again.
@@ -184,7 +211,29 @@ pub fn waitForChange(word: *const std.atomic.Value(u32), expected: u32, timeout_
         _ = linux.futex_4arg(word, .{ .cmd = .WAIT, .private = true }, expected, &timeout);
     } else if (builtin.os.tag == .macos) {
         Park.wait(word, expected, timeout_ms);
+    } else if (is_sb0) {
+        sb0Park(word, expected, timeout_ms);
     } else std.atomic.spinLoopHint();
+}
+
+/// SB0 park: a few yields, then sleeps of 50 us doubling to 1 ms until the
+/// word changes or the timeout passes. Without a timer frequency (no BHB) it
+/// yields once and returns, which callers treat as a spurious wakeup.
+fn sb0Park(word: *const std.atomic.Value(u32), expected: u32, timeout_ms: u32) void {
+    for (0..4) |_| {
+        sb0.yield();
+        if (word.load(.acquire) != expected) return;
+    }
+    const per_ms = sb0.ticksFromMs(1);
+    if (per_ms == 0) return;
+    const deadline = sb0.ticks() +| sb0.ticksFromMs(timeout_ms);
+    var step = @max(per_ms / 20, 1);
+    while (word.load(.acquire) == expected) {
+        const now = sb0.ticks();
+        if (now >= deadline) return;
+        sb0.sleepUntil(@min(now +| step, deadline));
+        step = @min(step * 2, per_ms);
+    }
 }
 
 pub fn wakeAll(word: *const std.atomic.Value(u32)) void {
@@ -192,6 +241,7 @@ pub fn wakeAll(word: *const std.atomic.Value(u32)) void {
     else if (builtin.os.tag == .linux) {
         _ = std.os.linux.futex_3arg(word, .{ .cmd = .WAKE, .private = true }, 0x7fffffff);
     } else if (builtin.os.tag == .macos) Park.wake(word);
+    // SB0: parked waiters re-check their word within one backoff step.
 }
 
 /// Offer the rest of this time slice to another runnable thread.
@@ -202,6 +252,8 @@ pub fn yieldProcessor() void {
         _ = std.os.linux.sched_yield();
     } else if (builtin.os.tag == .macos) {
         _ = std.c.sched_yield();
+    } else if (is_sb0) {
+        sb0.yield();
     } else std.atomic.spinLoopHint();
 }
 

@@ -2,14 +2,20 @@
 //! Caller-owned receive/send buffers; no allocator and no background threads.
 //! The small wait wrapper uses Winsock select or native POSIX poll.
 //! The caller-backed wait uses WSAPoll, Linux syscalls or Darwin libSystem.
+//! Native SB0 uses the kernel TCP service (sb0/sys.sig: listen, accept,
+//! read, write, close and a pollfd-shaped tcp_poll that blocks only the
+//! calling thread); sockets are kernel ids, never a hosted descriptor.
 const std = @import("std");
 const builtin = @import("builtin");
 const win = @import("win32.sig");
 const linux = std.os.linux;
 const darwin = std.c;
 const is_windows = builtin.os.tag == .windows;
+const is_sb0 = builtin.os.tag == .sb0;
+/// Named module so one file serves every platform module of an SB0 build.
+const sb0 = if (builtin.os.tag == .sb0) @import("sb0_sys") else struct {};
 
-pub const Socket = if (is_windows) win.SOCKET else linux.fd_t;
+pub const Socket = if (is_windows) win.SOCKET else if (is_sb0) i32 else linux.fd_t;
 pub const invalid_socket: Socket = if (is_windows) win.INVALID_SOCKET else -1;
 
 /// The Linux CPU that most recently received packets for this socket.
@@ -24,7 +30,7 @@ pub fn incomingCpu(socket: Socket) ?usize {
 /// Capacity of the legacy stack-backed wait wrapper. Winsock select reserves
 /// one additional descriptor for the listener.
 pub const max_clients: usize = 63;
-pub const WaitDescriptor = if (is_windows) win.WSAPOLLFD else if (builtin.os.tag == .macos) darwin.pollfd else linux.pollfd;
+pub const WaitDescriptor = if (is_windows) win.WSAPOLLFD else if (is_sb0) sb0.PollItem else if (builtin.os.tag == .macos) darwin.pollfd else linux.pollfd;
 pub const Error = error{
     UnsupportedPlatform,
     StartupFailed,
@@ -45,7 +51,7 @@ pub fn init() Error!void {
     if (is_windows) {
         var data: win.WSADATA = .{};
         if (win.WSAStartup(0x0202, &data) != 0) return error.StartupFailed;
-    } else if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.UnsupportedPlatform;
+    } else if (builtin.os.tag != .linux and builtin.os.tag != .macos and !is_sb0) return error.UnsupportedPlatform;
 }
 
 pub fn deinit() void {
@@ -87,7 +93,23 @@ pub fn listen(address: [4]u8, port: u16) Error!Socket {
         if (darwin.bind(fd, @ptrCast(&addr), @sizeOf(darwin.sockaddr.in)) != 0) return error.BindFailed;
         if (darwin.listen(fd, 128) != 0) return error.ListenFailed;
         return fd;
+    } else if (is_sb0) {
+        return switch (sb0.tcpListen(address, port, 128)) {
+            .ok => |id| sb0Id(id) orelse error.SocketFailed,
+            .would_block => error.ListenFailed,
+            .failed => |status| switch (status) {
+                .not_supported => error.UnsupportedPlatform,
+                .already_exists, .resource_busy, .permission_denied => error.BindFailed,
+                .quota_exceeded, .out_of_memory => error.SocketFailed,
+                else => error.ListenFailed,
+            },
+        };
     } else return error.UnsupportedPlatform;
+}
+
+/// Kernel ids are small non-negative integers; anything else is a broken reply.
+fn sb0Id(value: u64) ?Socket {
+    return if (value <= 0x7fffffff) @intCast(value) else null;
 }
 
 pub fn localPort(fd: Socket) Error!u16 {
@@ -106,6 +128,11 @@ pub fn localPort(fd: Socket) Error!u16 {
         var size: darwin.socklen_t = @sizeOf(darwin.sockaddr.in);
         if (darwin.getsockname(fd, @ptrCast(&addr), &size) != 0) return error.AddressFailed;
         return networkPort(addr.port);
+    } else if (is_sb0) {
+        return switch (sb0.tcpLocalPort(fd)) {
+            .ok => |port| if (port != 0 and port <= 0xffff) @intCast(port) else error.AddressFailed,
+            else => error.AddressFailed,
+        };
     } else return error.UnsupportedPlatform;
 }
 
@@ -171,6 +198,13 @@ pub fn accept(listener: Socket) Error!?Socket {
             const enabled: c_int = 1;
             if (darwin.setsockopt(fd, darwin.IPPROTO.TCP, darwin.TCP.NODELAY, &enabled, @sizeOf(c_int)) != 0) return error.ConfigureFailed;
             return fd;
+        } else if (is_sb0) {
+            // Kernel connections are nonblocking and send without Nagle delay.
+            return switch (sb0.tcpAccept(listener)) {
+                .ok => |id| sb0Id(id) orelse error.AcceptFailed,
+                .would_block => null,
+                .failed => |status| if (status == .interrupted) continue else error.AcceptFailed,
+            };
         } else return error.UnsupportedPlatform;
     }
 }
@@ -203,6 +237,12 @@ pub fn recv(fd: Socket, buf: []u8) Error!?usize {
                 .INTR => continue,
                 else => return error.ReceiveFailed,
             }
+        } else if (is_sb0) {
+            return switch (sb0.tcpRead(fd, buf, false)) {
+                .ok => |n| if (n <= buf.len) @intCast(n) else error.ReceiveFailed,
+                .would_block => null,
+                .failed => |status| if (status == .interrupted) continue else error.ReceiveFailed,
+            };
         } else return error.UnsupportedPlatform;
     }
 }
@@ -236,6 +276,12 @@ pub fn send(fd: Socket, buf: []const u8) Error!?usize {
                 .INTR => continue,
                 else => return error.SendFailed,
             }
+        } else if (is_sb0) {
+            return switch (sb0.tcpWrite(fd, buf)) {
+                .ok => |n| if (n <= buf.len) @intCast(n) else error.SendFailed,
+                .would_block => null,
+                .failed => |status| if (status == .interrupted) continue else error.SendFailed,
+            };
         } else return error.UnsupportedPlatform;
     }
 }
@@ -272,6 +318,12 @@ pub fn peerClosed(fd: Socket) bool {
             .AGAIN, .INTR => false,
             else => true,
         };
+    } else if (is_sb0) {
+        return switch (sb0.tcpRead(fd, &byte, true)) {
+            .ok => |n| n == 0,
+            .would_block => false,
+            .failed => |status| status != .interrupted,
+        };
     }
     return false;
 }
@@ -286,6 +338,8 @@ pub fn close(fd: Socket) void {
     } else if (builtin.os.tag == .macos) {
         // A retry could close a descriptor reused by another operation.
         _ = darwin.close(fd);
+    } else if (is_sb0) {
+        sb0.tcpClose(fd);
     }
 }
 
@@ -344,8 +398,8 @@ pub fn waitMasked(listener: Socket, clients: []const Socket, readable: []bool, w
 pub fn waitMaskedWithScratch(listener: Socket, clients: []const Socket, readable: []bool, writable: []bool, timeout_ms: u32, scratch: []WaitDescriptor) Error!bool {
     if (clients.len != readable.len or clients.len != writable.len or
         clients.len >= std.math.maxInt(u32) or scratch.len <= clients.len) return error.InvalidSet;
-    if (comptime !is_windows and builtin.os.tag != .linux and builtin.os.tag != .macos) return error.UnsupportedPlatform;
-    const Poll = if (is_windows) win.SOCKET_POLL else if (builtin.os.tag == .macos) darwin.POLL else linux.POLL;
+    if (comptime !is_windows and builtin.os.tag != .linux and builtin.os.tag != .macos and !is_sb0) return error.UnsupportedPlatform;
+    const Poll = if (is_windows) win.SOCKET_POLL else if (is_sb0) sb0.POLL else if (builtin.os.tag == .macos) darwin.POLL else linux.POLL;
     // Winsock's priority band is the exceptional condition monitored by the
     // small select wrapper. It also supplies interest on write-blocked sockets.
     const priority: i16 = if (is_windows) win.SOCKET_POLL.RDBAND else 0;
@@ -365,6 +419,12 @@ pub fn waitMaskedWithScratch(listener: Socket, clients: []const Socket, readable
         if (win.WSAPoll(descriptors.ptr, @intCast(descriptors.len), timeout) == win.SOCKET_ERROR) {
             if (win.WSAGetLastError() == 10004) return false;
             return error.WaitFailed;
+        }
+    } else if (is_sb0) {
+        // Items with fd -1 are skipped, as with POSIX poll.
+        switch (sb0.tcpPoll(descriptors, @intCast(timeout))) {
+            .ok, .would_block => {},
+            .failed => |status| if (status == .interrupted or status == .timeout) return false else return error.WaitFailed,
         }
     } else if (builtin.os.tag == .linux) {
         const rc = linux.poll(descriptors.ptr, descriptors.len, timeout);

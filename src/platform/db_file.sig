@@ -1,4 +1,7 @@
-//! Single-writer durable database files for Windows, Linux and macOS, no heap.
+//! Single-writer durable database files for Windows, Linux, macOS and native
+//! SB0, no heap. SB0 has no OS file namespace: its prongs use the crash-atomic
+//! block_fs store on the delegated storage window (sb0/files.sig), where a
+//! path is a flat name and every durable operation is one metadata commit.
 //! All operations are synchronous; a handle belongs to one reactor/thread.
 //! Windows share modes and POSIX flock exclude cooperating writer processes.
 //! Every append/sync failure poisons this handle until it is closed and recovered.
@@ -7,7 +10,9 @@ const builtin = @import("builtin");
 const linux = std.os.linux;
 const darwin = std.c;
 const windows = builtin.os.tag == .windows;
-const Handle = if (windows) ?*anyopaque else linux.fd_t;
+const sb0 = builtin.os.tag == .sb0;
+const sb0_files = if (sb0) @import("sb0/files.sig") else struct {};
+const Handle = if (windows) ?*anyopaque else if (sb0) i32 else linux.fd_t;
 const invalid: Handle = if (windows) @ptrFromInt(~@as(usize, 0)) else -1;
 /// FileNotFound is returned only by openExisting, and only when the path or a
 /// directory component does not exist; every other open failure is FileOpenFailed.
@@ -133,6 +138,13 @@ pub const File = struct {
             const fd = darwin.open(z.ptr, flags, @as(c_uint, 0));
             if (fd < 0) return error.FileOpenFailed;
             file.handle = fd;
+        } else if (sb0) {
+            try validatePath(path);
+            file.handle = sb0_files.open(path, .{}) catch |err| return switch (err) {
+                error.NameTooLong => error.PathTooLong,
+                error.InvalidName => error.InvalidPath,
+                else => error.FileOpenFailed,
+            };
         } else return error.UnsupportedPlatform;
         return file;
     }
@@ -179,6 +191,16 @@ pub const File = struct {
                 file.close();
                 return error.DataDirectoryBusy;
             }
+        } else if (sb0) {
+            try validatePath(path);
+            // Creating a name commits it before returning (the directory sync).
+            file.handle = sb0_files.open(path, .{ .create = create, .exclusive = exclusive, .lock = true }) catch |err| return switch (err) {
+                error.Busy => error.DataDirectoryBusy,
+                error.NotFound => if (create) error.FileOpenFailed else error.FileNotFound,
+                error.NameTooLong => error.PathTooLong,
+                error.InvalidName => error.InvalidPath,
+                else => error.FileOpenFailed,
+            };
         } else return error.UnsupportedPlatform;
         errdefer file.close();
         // Sync directory entries before any durable transaction can be promised.
@@ -193,6 +215,8 @@ pub const File = struct {
             _ = linux.close(self.handle);
         } else if (builtin.os.tag == .macos) {
             _ = darwin.close(self.handle);
+        } else if (sb0) {
+            sb0_files.close(self.handle);
         }
         self.handle = invalid;
     }
@@ -215,6 +239,7 @@ pub const File = struct {
         } else return error.UnsupportedPlatform;
     }
     pub fn length(self: *File) Error!u64 {
+        if (sb0) return sb0_files.length(self.handle) catch error.FileSeekFailed;
         return self.seek(0, 2);
     }
     pub fn readAt(self: *File, offset: u64, buffer: []u8) Error!usize {
@@ -240,16 +265,21 @@ pub const File = struct {
                 if (rc >= 0) return @intCast(rc);
                 if (darwin.errno(rc) != .INTR) return error.FileReadFailed;
             }
+        } else if (sb0) {
+            return sb0_files.readAt(self.handle, offset, buffer) catch error.FileReadFailed;
         } else return error.UnsupportedPlatform;
     }
     pub fn appendAll(self: *File, bytes: []const u8) Error!void {
         if (self.poisoned) return error.WriterPoisoned;
         errdefer self.poisoned = true;
-        _ = try self.seek(0, 2);
+        if (!sb0) _ = try self.seek(0, 2);
         try self.writeAll(bytes);
     }
 
     fn writeAll(self: *File, bytes: []const u8) Error!void {
+        // block_fs writes only at the end of a file: appendAll and
+        // StreamFile (truncated, then written sequentially) both append.
+        if (sb0) return sb0_files.append(self.handle, bytes) catch error.FileWriteFailed;
         var done: usize = 0;
         while (done < bytes.len) {
             var count: usize = 0;
@@ -313,6 +343,9 @@ pub const File = struct {
             while (darwin.fcntl(self.handle, darwin.F.FULLFSYNC, @as(c_int, 0)) != 0) {
                 if (darwin.errno(@as(c_int, -1)) != .INTR) return error.FileSyncFailed;
             }
+        } else if (sb0) {
+            // One block_fs commit: data flushed, then size/extents published.
+            sb0_files.sync(self.handle) catch return error.FileSyncFailed;
         } else return error.UnsupportedPlatform;
     }
     pub fn truncate(self: *File, size: u64) Error!void {
@@ -334,6 +367,8 @@ pub const File = struct {
             while (darwin.ftruncate(self.handle, @intCast(size)) != 0) {
                 if (darwin.errno(@as(c_int, -1)) != .INTR) return error.FileTruncateFailed;
             }
+        } else if (sb0) {
+            sb0_files.truncate(self.handle, size) catch return error.FileTruncateFailed;
         } else return error.UnsupportedPlatform;
     }
 };
@@ -401,6 +436,14 @@ pub const StreamFile = struct {
             if (darwin.fstat(fd, &status) != 0) return error.FileOpenFailed;
             if (!darwin.S.ISREG(status.mode)) return error.NotRegularFile;
             if (created and darwin.fchmod(fd, 0o644) != 0) return error.FilePermissionDenied;
+        } else if (sb0) {
+            try validatePath(path);
+            file.handle = sb0_files.open(path, .{ .create = writing, .write = writing }) catch |err| return switch (err) {
+                error.NotFound => error.FileNotFound,
+                error.NameTooLong => error.PathTooLong,
+                error.InvalidName => error.InvalidPath,
+                else => error.FileOpenFailed,
+            };
         } else return error.UnsupportedPlatform;
         if (writing) try file.truncate(0);
         return if (windows) @intFromPtr(file.handle) else @intCast(file.handle);
@@ -432,6 +475,8 @@ pub const StreamFile = struct {
                 if (count >= 0) return @intCast(count);
                 if (darwin.errno(count) != .INTR) return error.FileReadFailed;
             }
+        } else if (sb0) {
+            return sb0_files.readNext(fd, output) catch error.FileReadFailed;
         } else return error.UnsupportedPlatform;
     }
 
@@ -448,6 +493,9 @@ pub const StreamFile = struct {
             if (linux.errno(linux.close(fd)) != .SUCCESS) return error.FileCloseFailed;
         } else if (builtin.os.tag == .macos) {
             if (darwin.close(fd) != 0) return error.FileCloseFailed;
+        } else if (sb0) {
+            // Exported files are committed when closed.
+            sb0_files.closeSynced(fd) catch return error.FileCloseFailed;
         } else return error.UnsupportedPlatform;
     }
 };
@@ -490,6 +538,12 @@ pub fn replaceAtomic(temporary: []const u8, target: []const u8) Error!void {
         try syncParent(target);
         try syncParent(temporary);
         try syncDarwinPublished(target);
+    } else if (sb0) {
+        try validatePath(temporary);
+        try validatePath(target);
+        // One commit: the old target (still readable through open handles)
+        // or the new one, never neither.
+        sb0_files.rename(temporary, target, true) catch return error.FileRenameFailed;
     } else return error.UnsupportedPlatform;
 }
 
@@ -567,6 +621,10 @@ pub fn publishNew(temporary: []const u8, target: []const u8) Error!void {
         try syncParent(target);
         try syncParent(temporary);
         try syncDarwinPublished(target);
+    } else if (sb0) {
+        try validatePath(temporary);
+        try validatePath(target);
+        sb0_files.rename(temporary, target, false) catch return error.FileRenameFailed;
     } else return error.UnsupportedPlatform;
 }
 
@@ -587,6 +645,7 @@ fn syncDarwinPublished(path: []const u8) Error!void {
 
 fn syncParent(path: []const u8) Error!void {
     if (windows) return; // MoveFileEx WRITE_THROUGH; file FlushFileBuffers on commits.
+    if (sb0) return; // Every block_fs name change is its own metadata commit.
     if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.UnsupportedPlatform;
     var end: usize = 0;
     for (path, 0..) |byte, i| if (byte == '/') {
@@ -633,5 +692,8 @@ pub fn remove(path: []const u8) Error!void {
         const z = try narrowPath(path, &buf);
         if (darwin.unlinkat(darwin.AT.FDCWD, z.ptr, 0) != 0) return error.FileRemoveFailed;
         try syncParent(path);
+    } else if (sb0) {
+        try validatePath(path);
+        sb0_files.remove(path) catch return error.FileRemoveFailed;
     } else return error.UnsupportedPlatform;
 }
