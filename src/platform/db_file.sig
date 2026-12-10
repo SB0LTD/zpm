@@ -1,4 +1,7 @@
-//! Single-writer durable database files for Windows, Linux and macOS, no heap.
+//! Single-writer durable database files for Windows, Linux, macOS and native
+//! SB0, no heap. SB0 has no OS file namespace: its prongs use the crash-atomic
+//! block_fs store on the delegated storage window (sb0/files.sig), where a
+//! path is a flat name and every durable operation is one metadata commit.
 //! All operations are synchronous; a handle belongs to one reactor/thread.
 //! Windows share modes and POSIX flock exclude cooperating writer processes.
 //! Every append/sync failure poisons this handle until it is closed and recovered.
@@ -7,7 +10,9 @@ const builtin = @import("builtin");
 const linux = std.os.linux;
 const darwin = std.c;
 const windows = builtin.os.tag == .windows;
-const Handle = if (windows) ?*anyopaque else linux.fd_t;
+const sb0 = builtin.os.tag == .sb0;
+const sb0_files = if (sb0) @import("sb0/files.sig") else struct {};
+const Handle = if (windows) ?*anyopaque else if (sb0) i32 else linux.fd_t;
 const invalid: Handle = if (windows) @ptrFromInt(~@as(usize, 0)) else -1;
 /// FileNotFound is returned only by openExisting, and only when the path or a
 /// directory component does not exist; every other open failure is FileOpenFailed.
@@ -24,6 +29,8 @@ const Win = struct {
     extern "kernel32" fn GetFileType(?*anyopaque) callconv(.winapi) u32;
     extern "kernel32" fn MoveFileExW([*:0]const u16, [*:0]const u16, u32) callconv(.winapi) c_int;
     extern "kernel32" fn DeleteFileW([*:0]const u16) callconv(.winapi) c_int;
+    extern "kernel32" fn GetFullPathNameW([*:0]const u16, u32, [*]u16, ?*anyopaque) callconv(.winapi) u32;
+    extern "kernel32" fn SetFileInformationByHandle(?*anyopaque, u32, *const anyopaque, u32) callconv(.winapi) c_int;
 };
 const path_capacity = 4096;
 fn validatePath(path: []const u8) Error!void {
@@ -99,12 +106,23 @@ pub const File = struct {
     /// data); follows symbolic links, never creates. Only readAt/length/close
     /// are meaningful on the handle.
     pub fn openReadOnly(path: []const u8) Error!File {
+        return openReading(path, 3);
+    }
+    /// Read-only and unlocked like openReadOnly, and the owner may rename
+    /// another file over this name or delete it while it is open (Windows
+    /// FILE_SHARE_DELETE; POSIX always allows both). For readers of a live
+    /// database's files, such as an online backup, that must never make the
+    /// writer's atomic replace or cleanup fail.
+    pub fn openReadShared(path: []const u8) Error!File {
+        return openReading(path, 7);
+    }
+    fn openReading(path: []const u8, share: u32) Error!File {
         var file: File = .{};
         if (windows) {
             var path_buf: [path_capacity]u16 = undefined;
             const z = try widePath(path, &path_buf);
-            // GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING.
-            file.handle = Win.CreateFileW(z.ptr, 0x80000000, 3, null, 3, 0x80, null);
+            // GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE (| FILE_SHARE_DELETE), OPEN_EXISTING.
+            file.handle = Win.CreateFileW(z.ptr, 0x80000000, share, null, 3, 0x80, null);
             if (file.handle == invalid) return error.FileOpenFailed;
         } else if (builtin.os.tag == .linux) {
             var path_buf: [path_capacity]u8 = undefined;
@@ -120,6 +138,13 @@ pub const File = struct {
             const fd = darwin.open(z.ptr, flags, @as(c_uint, 0));
             if (fd < 0) return error.FileOpenFailed;
             file.handle = fd;
+        } else if (sb0) {
+            try validatePath(path);
+            file.handle = sb0_files.open(path, .{}) catch |err| return switch (err) {
+                error.NameTooLong => error.PathTooLong,
+                error.InvalidName => error.InvalidPath,
+                else => error.FileOpenFailed,
+            };
         } else return error.UnsupportedPlatform;
         return file;
     }
@@ -166,6 +191,16 @@ pub const File = struct {
                 file.close();
                 return error.DataDirectoryBusy;
             }
+        } else if (sb0) {
+            try validatePath(path);
+            // Creating a name commits it before returning (the directory sync).
+            file.handle = sb0_files.open(path, .{ .create = create, .exclusive = exclusive, .lock = true }) catch |err| return switch (err) {
+                error.Busy => error.DataDirectoryBusy,
+                error.NotFound => if (create) error.FileOpenFailed else error.FileNotFound,
+                error.NameTooLong => error.PathTooLong,
+                error.InvalidName => error.InvalidPath,
+                else => error.FileOpenFailed,
+            };
         } else return error.UnsupportedPlatform;
         errdefer file.close();
         // Sync directory entries before any durable transaction can be promised.
@@ -180,6 +215,8 @@ pub const File = struct {
             _ = linux.close(self.handle);
         } else if (builtin.os.tag == .macos) {
             _ = darwin.close(self.handle);
+        } else if (sb0) {
+            sb0_files.close(self.handle);
         }
         self.handle = invalid;
     }
@@ -202,6 +239,7 @@ pub const File = struct {
         } else return error.UnsupportedPlatform;
     }
     pub fn length(self: *File) Error!u64 {
+        if (sb0) return sb0_files.length(self.handle) catch error.FileSeekFailed;
         return self.seek(0, 2);
     }
     pub fn readAt(self: *File, offset: u64, buffer: []u8) Error!usize {
@@ -227,16 +265,21 @@ pub const File = struct {
                 if (rc >= 0) return @intCast(rc);
                 if (darwin.errno(rc) != .INTR) return error.FileReadFailed;
             }
+        } else if (sb0) {
+            return sb0_files.readAt(self.handle, offset, buffer) catch error.FileReadFailed;
         } else return error.UnsupportedPlatform;
     }
     pub fn appendAll(self: *File, bytes: []const u8) Error!void {
         if (self.poisoned) return error.WriterPoisoned;
         errdefer self.poisoned = true;
-        _ = try self.seek(0, 2);
+        if (!sb0) _ = try self.seek(0, 2);
         try self.writeAll(bytes);
     }
 
     fn writeAll(self: *File, bytes: []const u8) Error!void {
+        // block_fs writes only at the end of a file: appendAll and
+        // StreamFile (truncated, then written sequentially) both append.
+        if (sb0) return sb0_files.append(self.handle, bytes) catch error.FileWriteFailed;
         var done: usize = 0;
         while (done < bytes.len) {
             var count: usize = 0;
@@ -300,6 +343,9 @@ pub const File = struct {
             while (darwin.fcntl(self.handle, darwin.F.FULLFSYNC, @as(c_int, 0)) != 0) {
                 if (darwin.errno(@as(c_int, -1)) != .INTR) return error.FileSyncFailed;
             }
+        } else if (sb0) {
+            // One block_fs commit: data flushed, then size/extents published.
+            sb0_files.sync(self.handle) catch return error.FileSyncFailed;
         } else return error.UnsupportedPlatform;
     }
     pub fn truncate(self: *File, size: u64) Error!void {
@@ -321,6 +367,8 @@ pub const File = struct {
             while (darwin.ftruncate(self.handle, @intCast(size)) != 0) {
                 if (darwin.errno(@as(c_int, -1)) != .INTR) return error.FileTruncateFailed;
             }
+        } else if (sb0) {
+            sb0_files.truncate(self.handle, size) catch return error.FileTruncateFailed;
         } else return error.UnsupportedPlatform;
     }
 };
@@ -388,6 +436,14 @@ pub const StreamFile = struct {
             if (darwin.fstat(fd, &status) != 0) return error.FileOpenFailed;
             if (!darwin.S.ISREG(status.mode)) return error.NotRegularFile;
             if (created and darwin.fchmod(fd, 0o644) != 0) return error.FilePermissionDenied;
+        } else if (sb0) {
+            try validatePath(path);
+            file.handle = sb0_files.open(path, .{ .create = writing, .write = writing }) catch |err| return switch (err) {
+                error.NotFound => error.FileNotFound,
+                error.NameTooLong => error.PathTooLong,
+                error.InvalidName => error.InvalidPath,
+                else => error.FileOpenFailed,
+            };
         } else return error.UnsupportedPlatform;
         if (writing) try file.truncate(0);
         return if (windows) @intFromPtr(file.handle) else @intCast(file.handle);
@@ -419,6 +475,8 @@ pub const StreamFile = struct {
                 if (count >= 0) return @intCast(count);
                 if (darwin.errno(count) != .INTR) return error.FileReadFailed;
             }
+        } else if (sb0) {
+            return sb0_files.readNext(fd, output) catch error.FileReadFailed;
         } else return error.UnsupportedPlatform;
     }
 
@@ -435,6 +493,9 @@ pub const StreamFile = struct {
             if (linux.errno(linux.close(fd)) != .SUCCESS) return error.FileCloseFailed;
         } else if (builtin.os.tag == .macos) {
             if (darwin.close(fd) != 0) return error.FileCloseFailed;
+        } else if (sb0) {
+            // Exported files are committed when closed.
+            sb0_files.closeSynced(fd) catch return error.FileCloseFailed;
         } else return error.UnsupportedPlatform;
     }
 };
@@ -444,13 +505,21 @@ pub const StreamFile = struct {
 /// does not transfer its inode/handle lock. WAL itself must never be replaced.
 /// temporary and target must reside on the same filesystem. Keeps old target on
 /// failure before rename; after rename failure to sync means outcome is uncertain.
+/// On Windows a reader may hold the old target open (File.openReadShared): the
+/// replacement then uses POSIX rename semantics, as on Linux and macOS.
 pub fn replaceAtomic(temporary: []const u8, target: []const u8) Error!void {
     if (windows) {
         var a: [path_capacity]u16 = undefined;
         var b: [path_capacity]u16 = undefined;
         const az = try widePath(temporary, &a);
         const bz = try widePath(target, &b);
-        if (Win.MoveFileExW(az.ptr, bz.ptr, 1 | 8) == 0) return error.FileRenameFailed;
+        if (Win.MoveFileExW(az.ptr, bz.ptr, 1 | 8) == 0) {
+            // ERROR_ACCESS_DENIED / ERROR_SHARING_VIOLATION: the old target
+            // is open elsewhere and nothing was renamed.
+            const code = Win.GetLastError();
+            if (code != 5 and code != 32) return error.FileRenameFailed;
+            try replaceOpenTarget(az, bz);
+        }
     } else if (builtin.os.tag == .linux) {
         var a: [path_capacity]u8 = undefined;
         var b: [path_capacity]u8 = undefined;
@@ -469,7 +538,40 @@ pub fn replaceAtomic(temporary: []const u8, target: []const u8) Error!void {
         try syncParent(target);
         try syncParent(temporary);
         try syncDarwinPublished(target);
+    } else if (sb0) {
+        try validatePath(temporary);
+        try validatePath(target);
+        // One commit: the old target (still readable through open handles)
+        // or the new one, never neither.
+        sb0_files.rename(temporary, target, true) catch return error.FileRenameFailed;
     } else return error.UnsupportedPlatform;
+}
+
+/// FileRenameInfoEx with FILE_RENAME_FLAG_REPLACE_IF_EXISTS |
+/// FILE_RENAME_FLAG_POSIX_SEMANTICS (Windows 10 1607+): replaces a target that
+/// readers hold open with FILE_SHARE_DELETE; their handles keep the old file.
+fn replaceOpenTarget(temporary: [:0]const u16, target: [:0]const u16) Error!void {
+    var full: [path_capacity + 4]u16 = undefined;
+    const length = Win.GetFullPathNameW(target.ptr, path_capacity, full[4..].ptr, null);
+    if (length == 0 or length >= path_capacity) return error.FileRenameFailed;
+    // Local paths take the \\?\ prefix; UNC paths stay as they are.
+    const unc = length >= 2 and full[4] == '\\' and full[5] == '\\';
+    if (!unc) full[0..4].* = .{ '\\', '\\', '?', '\\' };
+    const name = if (unc) full[4..][0..length] else full[0 .. 4 + length];
+    const word = @sizeOf(usize);
+    // FILE_RENAME_INFO: u32 flags, HANDLE root (pointer aligned), u32 length, name.
+    const name_offset = 2 * word + 4;
+    var info: [2 * @sizeOf(usize) + 4 + (path_capacity + 5) * 2]u8 align(@alignOf(usize)) = undefined;
+    @memset(info[0..name_offset], 0);
+    std.mem.writeInt(u32, info[0..4], 1 | 2, .little);
+    std.mem.writeInt(u32, info[2 * word ..][0..4], @intCast(name.len * 2), .little);
+    @memcpy(info[name_offset..][0 .. name.len * 2], std.mem.sliceAsBytes(name));
+    info[name_offset + name.len * 2 ..][0..2].* = .{ 0, 0 };
+    // DELETE access, FILE_SHARE_READ | WRITE | DELETE, OPEN_EXISTING.
+    const handle = Win.CreateFileW(temporary.ptr, 0x00010000, 7, null, 3, 0x80, null);
+    if (handle == invalid) return error.FileRenameFailed;
+    defer _ = Win.CloseHandle(handle);
+    if (Win.SetFileInformationByHandle(handle, 22, &info, @intCast(name_offset + name.len * 2 + 2)) == 0) return error.FileRenameFailed;
 }
 
 /// Publish a fully synced, closed temporary file atomically at a NEW target.
@@ -519,6 +621,10 @@ pub fn publishNew(temporary: []const u8, target: []const u8) Error!void {
         try syncParent(target);
         try syncParent(temporary);
         try syncDarwinPublished(target);
+    } else if (sb0) {
+        try validatePath(temporary);
+        try validatePath(target);
+        sb0_files.rename(temporary, target, false) catch return error.FileRenameFailed;
     } else return error.UnsupportedPlatform;
 }
 
@@ -539,6 +645,7 @@ fn syncDarwinPublished(path: []const u8) Error!void {
 
 fn syncParent(path: []const u8) Error!void {
     if (windows) return; // MoveFileEx WRITE_THROUGH; file FlushFileBuffers on commits.
+    if (sb0) return; // Every block_fs name change is its own metadata commit.
     if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.UnsupportedPlatform;
     var end: usize = 0;
     for (path, 0..) |byte, i| if (byte == '/') {
@@ -569,6 +676,37 @@ fn syncParent(path: []const u8) Error!void {
     }
 }
 
+/// Read a whole small named file (configuration such as a SCRAM verifier or
+/// a TLS certificate/key) into `buffer`; returns its length. Read-only and
+/// unlocked like File.openReadOnly. A missing file is FileNotFound (other
+/// open failures FileOpenFailed); a file larger than `buffer` or one that
+/// changes length while read is FileReadFailed. On SB0 the name lives in the
+/// block_fs store on the storage window.
+pub fn readNamed(path: []const u8, buffer: []u8) Error!usize {
+    var file = File.openReadOnly(path) catch |err| switch (err) {
+        error.FileOpenFailed => return if (exists(path)) error.FileOpenFailed else error.FileNotFound,
+        else => return err,
+    };
+    defer file.close();
+    const size = try file.length();
+    if (size > buffer.len) return error.FileReadFailed;
+    const total: usize = @intCast(size);
+    var done: usize = 0;
+    while (done < total) {
+        const n = try file.readAt(done, buffer[done..total]);
+        if (n == 0) return error.FileReadFailed;
+        done += n;
+    }
+    return total;
+}
+
+/// Whether openExisting would find `path` (it is closed again at once).
+fn exists(path: []const u8) bool {
+    var file = File.openExisting(path) catch |err| return err == error.DataDirectoryBusy;
+    file.close();
+    return true;
+}
+
 /// Intended for caller-owned retired snapshots/test artifacts; never active WAL.
 pub fn remove(path: []const u8) Error!void {
     if (windows) {
@@ -585,5 +723,8 @@ pub fn remove(path: []const u8) Error!void {
         const z = try narrowPath(path, &buf);
         if (darwin.unlinkat(darwin.AT.FDCWD, z.ptr, 0) != 0) return error.FileRemoveFailed;
         try syncParent(path);
+    } else if (sb0) {
+        try validatePath(path);
+        sb0_files.remove(path) catch return error.FileRemoveFailed;
     } else return error.UnsupportedPlatform;
 }

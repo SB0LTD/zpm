@@ -48,7 +48,7 @@ fn render(target: *const DB.Result) ![]const u8 {
                 text_buffer[at] = '|';
                 at += 1;
             }
-            const cell = &target.rows[row].cells[column];
+            const cell = &target.row(row)[column];
             const text = if (cell.* == .null_value) "NULL" else try DB.Io.format(cell, false, DB.Result.default_session, &cell_buffer);
             @memcpy(text_buffer[at..][0..text.len], text);
             at += text.len;
@@ -106,7 +106,7 @@ fn rejects(source: []const u8, wanted: anyerror) !void {
         if (err != wanted) std.debug.print("{s}: {s} (wanted {s})\n", .{ source, @errorName(err), @errorName(wanted) });
         try check(err == wanted);
     }
-    try check(result.row_count == 1 and result.column_count == 1 and result.rows[0].cells[0].integer == 4242);
+    try check(result.row_count == 1 and result.column_count == 1 and result.row(0)[0].integer == 4242);
     const usage = db.usage();
     try check(usage.transactions == 0 and usage.pending_versions == 0 and usage.table_locks == 0 and usage.row_locks == 0);
 }
@@ -536,8 +536,8 @@ fn sameResult(a: *const DB.Result, b: *const DB.Result) !bool {
             !std.mem.eql(u8, a.column_names[column].slice(), b.column_names[column].slice())) return false;
     }
     for (0..a.row_count) |index| for (0..a.column_count) |column| {
-        const x = &a.rows[index].cells[column];
-        const y = &b.rows[index].cells[column];
+        const x = &a.row(index)[column];
+        const y = &b.row(index)[column];
         if (std.meta.activeTag(x.*) != std.meta.activeTag(y.*) or DB.compareCells(x, y) != 0) return false;
         if (x.* == .null_value) continue;
         var p: [DB.Io.format_bytes]u8 = undefined;

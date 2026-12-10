@@ -27,9 +27,9 @@ fn grouped(n: usize) !void {
     for (0..64) |g| {
         const size = (n - 1 - g) / 64 + 1;
         const sum = size * g + 64 * size * (size - 1) / 2;
-        try check(result.rows[g].cells[0].integer == g);
-        try check(result.rows[g].cells[1].integer == size);
-        try check(result.rows[g].cells[2].integer == sum);
+        try check(result.row(g)[0].integer == g);
+        try check(result.row(g)[1].integer == size);
+        try check(result.row(g)[2].integer == sum);
     }
     try check(db.workspace.query.stream_stats.rows == n);
     try check(db.workspace.query.stream_stats.groups == 64);
@@ -47,7 +47,7 @@ fn partialGrouped(n:usize) !void {
     for(0..64) |g| {
         const size=(n-1-g)/64+1;
         const sum=size*g+64*size*(size-1)/2;
-        try check(result.rows[g].cells[0].integer==g and result.rows[g].cells[1].integer==sum);
+        try check(result.row(g)[0].integer==g and result.row(g)[1].integer==sum);
     }
     try check(db.workspace.query.stream_stats.rows==n and db.workspace.query.stream_stats.gathered_rows==0);
 }
@@ -57,7 +57,7 @@ fn rejected(source: []const u8, expected: sql.Error) !void {
     if (db.execute(source, &result)) |_| return error.FailureExpected else |err| try check(err == expected);
     try check(result.row_count == before.row_count and result.column_count == before.column_count);
     for (0..before.row_count) |r| for (0..before.column_count) |c| {
-        try check(DB.compareCells(&result.rows[r].cells[c], &before.rows[r].cells[c]) == 0);
+        try check(DB.compareCells(&result.row(r)[c], &before.row(r)[c]) == 0);
     };
     const usage = db.usage();
     try check(usage.transactions == 0 and usage.row_locks == 0 and usage.pending_versions == 0);
@@ -70,9 +70,9 @@ fn roundedGroups() !void {
         const size=(count-1-g)/64+1;
         const sum=size*g+64*size*(size-1)/2;
         const cents=(2*sum*100+size)/(2*size);
-        try check(result.rows[g].cells[0].integer==g);
-        try check(result.rows[g].cells[1].numeric.dscale==0 and result.rows[g].cells[1].numeric.coef()==sum);
-        try check(result.rows[g].cells[2].numeric.dscale==2 and result.rows[g].cells[2].numeric.coef()==cents);
+        try check(result.row(g)[0].integer==g);
+        try check(result.row(g)[1].numeric.dscale==0 and result.row(g)[1].numeric.coef()==sum);
+        try check(result.row(g)[2].numeric.dscale==2 and result.row(g)[2].numeric.coef()==cents);
     }
     // An immutable function in the OUTER plan must not disable streaming of
     // the large CTE input merely because both plans share one expression pool.
@@ -81,7 +81,7 @@ fn roundedGroups() !void {
     for(0..64) |g| {
         const size=(count-1-g)/64+1;
         const sum=size*g+64*size*(size-1)/2;
-        try check(result.rows[g].cells[0].integer==g and result.rows[g].cells[1].numeric.coef()==sum);
+        try check(result.row(g)[0].integer==g and result.row(g)[1].numeric.coef()==sum);
     }
     try check(db.workspace.query.stream_stats.scratch_refs<=refs.len);
     // A pure wrapper must not hide the side effects of its argument from the
@@ -90,7 +90,7 @@ fn roundedGroups() !void {
     try db.execute("SELECT 123",&result);
     try rejected("SELECT g,ROUND(SUM(n),0),ROUND(nextval('counted_round')) FROM data GROUP BY g ORDER BY g",error.WorkspaceCapacity);
     try db.execute("SELECT nextval('counted_round')",&result);
-    try check(result.rows[0].cells[0].integer==1);
+    try check(result.row(0)[0].integer==1);
 }
 
 const Cancel = struct {
@@ -107,7 +107,7 @@ fn large() !void {
         .row_index = &row_index, .key_index = &key_index }}, &refs);
     try db.execute("CREATE TABLE data (id INT PRIMARY KEY, g INT, n INT, label TEXT)", &result);
     try db.execute("SELECT COUNT(*), SUM(n), MIN(n) FROM data", &result);
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == 0 and result.rows[0].cells[1] == .null_value and result.rows[0].cells[2] == .null_value);
+    try check(result.row_count == 1 and result.row(0)[0].integer == 0 and result.row(0)[1] == .null_value and result.row(0)[2] == .null_value);
     try db.execute("SELECT g, COUNT(*) FROM data GROUP BY g", &result);
     try check(result.row_count == 0);
     var text: [192]u8 = undefined;
@@ -122,22 +122,22 @@ fn large() !void {
     try partialGrouped(count);
     try roundedGroups();
     try db.execute("SELECT COUNT(*), SUM(n), MIN(n), MAX(n) FROM data", &result);
-    try check(result.rows[0].cells[0].integer == count and result.rows[0].cells[1].integer == @as(i64, count)*(count-1)/2 and result.rows[0].cells[2].integer == 0 and result.rows[0].cells[3].integer == count-1);
+    try check(result.row(0)[0].integer == count and result.row(0)[1].integer == @as(i64, count)*(count-1)/2 and result.row(0)[2].integer == 0 and result.row(0)[3].integer == count-1);
     try check(db.workspace.query.stream_stats.scratch_refs == 0);
     try db.execute("SELECT COUNT(*) FROM data LIMIT 1", &result);
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == count and db.workspace.query.stream_stats.rows == 0 and db.workspace.query.stream_stats.summary_rows == count);
+    try check(result.row_count == 1 and result.row(0)[0].integer == count and db.workspace.query.stream_stats.rows == 0 and db.workspace.query.stream_stats.summary_rows == count);
     try db.execute("SELECT COUNT(*) FROM data LIMIT 1 OFFSET 1", &result);
     try check(result.row_count == 0 and db.workspace.query.stream_stats.rows == 0 and db.workspace.query.stream_stats.summary_rows == count);
     try db.execute("SELECT g, label, COUNT(*) FROM data GROUP BY g, label ORDER BY g", &result);
-    try check(result.row_count == 64 and result.rows[7].cells[1] == .text and result.rows[7].cells[2].integer == (count-1-7)/64+1);
+    try check(result.row_count == 64 and result.row(7)[1] == .text and result.row(7)[2].integer == (count-1-7)/64+1);
     try db.execute("SELECT g FROM data WHERE id < 256 GROUP BY g HAVING SUM(n) >= 0 ORDER BY g DESC LIMIT 4", &result);
-    try check(result.row_count == 4 and result.rows[0].cells[0].integer == 63 and result.rows[3].cells[0].integer == 60);
+    try check(result.row_count == 4 and result.row(0)[0].integer == 63 and result.row(3)[0].integer == 60);
     try db.execute("SELECT g, SUM(n) FROM data WHERE id < 0 GROUP BY g", &result);
     try check(result.row_count == 0 and db.workspace.query.stream_stats.groups == 0);
     try db.execute("SELECT COUNT(*), SUM(n) FROM data WHERE id < 0", &result);
-    try check(result.rows[0].cells[0].integer == 0 and result.rows[0].cells[1] == .null_value);
+    try check(result.row(0)[0].integer == 0 and result.row(0)[1] == .null_value);
     try db.execute("SELECT g, COUNT(*) FILTER (WHERE n % 2 = 0) FROM data WHERE id < 256 GROUP BY g HAVING COUNT(*) > 0 ORDER BY g DESC LIMIT 3 OFFSET 1", &result);
-    try check(result.row_count == 3 and result.rows[0].cells[0].integer == 62 and result.rows[0].cells[1].integer == 4 and result.rows[1].cells[0].integer == 61 and result.rows[1].cells[1].integer == 0);
+    try check(result.row_count == 3 and result.row(0)[0].integer == 62 and result.row(0)[1].integer == 4 and result.row(1)[0].integer == 61 and result.row(1)[1].integer == 0);
     try rejected("SELECT id, COUNT(*) FROM data GROUP BY id ORDER BY id", error.WorkspaceCapacity);
     try rejected("SELECT SUM(n * 100000) FROM data", error.IntegerOverflow);
     // Cancel after group state exists; also exercise budget cancellation on
@@ -176,14 +176,14 @@ fn large() !void {
     try db.statement(writer, "UPDATE data SET n = -1, g = NULL WHERE id = 0", &result, .{});
     const reader = try db.begin();
     try db.statement(reader, "SELECT SUM(n) FROM data", &result, .{});
-    try check(result.rows[0].cells[0].integer == @as(i64,count)*(count-1)/2);
+    try check(result.row(0)[0].integer == @as(i64,count)*(count-1)/2);
     try db.statement(writer, "SELECT g, COUNT(*), SUM(n) FROM data WHERE id = 0 GROUP BY g", &result, .{});
-    try check(result.row_count == 1 and result.rows[0].cells[0] == .null_value and result.rows[0].cells[1].integer == 1 and result.rows[0].cells[2].integer == -1);
+    try check(result.row_count == 1 and result.row(0)[0] == .null_value and result.row(0)[1].integer == 1 and result.row(0)[2].integer == -1);
     const partial_visible="SELECT g,total FROM (SELECT g,SUM(n) AS total,SUM(1/(id-id)) AS unused FROM data WHERE id=0 GROUP BY g) q";
     try db.statement(reader,partial_visible,&result,.{});
-    try check(result.row_count==1 and result.rows[0].cells[0].integer==0 and result.rows[0].cells[1].integer==0);
+    try check(result.row_count==1 and result.row(0)[0].integer==0 and result.row(0)[1].integer==0);
     try db.statement(writer,partial_visible,&result,.{});
-    try check(result.row_count==1 and result.rows[0].cells[0]==.null_value and result.rows[0].cells[1].integer==-1);
+    try check(result.row_count==1 and result.row(0)[0]==.null_value and result.row(0)[1].integer==-1);
     db.abort(reader); db.abort(writer);
     try grouped(count);
 }
@@ -194,7 +194,7 @@ var small: Small = .{};
 var sr: Small.Result = .{};
 fn equivalent(source: []const u8) !void {
     try small.execute(source, &sr);
-    try check(sr.row_count == 1 and sr.rows[0].cells[1].integer == 2);
+    try check(sr.row_count == 1 and sr.row(0)[1].integer == 2);
 }
 fn equality() !void {
     try small.execute("CREATE TABLE numbers (n NUMERIC)", &sr);
@@ -214,7 +214,7 @@ fn equality() !void {
     try equivalent("SELECT n, COUNT(*) FROM documents GROUP BY n");
     // The independent DISTINCT aggregate path retains exact semantics.
     try small.execute("SELECT COUNT(DISTINCT n) FROM numbers", &sr);
-    try check(sr.rows[0].cells[0].integer == 1 and small.workspace.query.stream_stats.rows == 0);
+    try check(sr.row(0)[0].integer == 1 and small.workspace.query.stream_stats.rows == 0);
     try small.execute("SELECT n, COUNT(*) FROM numbers GROUP BY n ORDER BY n LIMIT 0", &sr);
     try check(sr.row_count == 0 and small.workspace.query.stream_stats.rows == 0);
 }
@@ -232,7 +232,7 @@ fn highCardinalityFallback() !void {
     try dense.execute("SELECT g, COUNT(id), SUM(n), MIN(n), MAX(n), AVG(n), COUNT(n), SUM(g) FROM t GROUP BY g ORDER BY g", &dr);
     try check(dr.row_count == 350 and dense.workspace.query.stream_stats.rows == 0);
     for (0..350) |i| {
-        try check(dr.rows[i].cells[0].integer == i and dr.rows[i].cells[1].integer == 1 and dr.rows[i].cells[2].integer == 350-i and dr.rows[i].cells[3].integer == 350-i and dr.rows[i].cells[4].integer == 350-i and dr.rows[i].cells[6].integer == 1 and dr.rows[i].cells[7].integer == i);
+        try check(dr.row(i)[0].integer == i and dr.row(i)[1].integer == 1 and dr.row(i)[2].integer == 350-i and dr.row(i)[3].integer == 350-i and dr.row(i)[4].integer == 350-i and dr.row(i)[6].integer == 1 and dr.row(i)[7].integer == i);
     }
     // Volatile evaluation must neither repeat on retry nor lose old capacity.
     // Conservative eligibility routes functions directly to the existing path.
@@ -240,7 +240,7 @@ fn highCardinalityFallback() !void {
     try dense.execute("SELECT g, COUNT(id), SUM(n), MIN(n), MAX(n), AVG(n), COUNT(n), SUM(g) FROM t WHERE nextval('s') > 0 GROUP BY g ORDER BY g", &dr);
     try check(dr.row_count == 350 and dense.workspace.query.stream_stats.rows == 0);
     try dense.execute("SELECT lastval()", &dr);
-    try check(dr.rows[0].cells[0].integer == 350);
+    try check(dr.row(0)[0].integer == 350);
 }
 
 // A fact scan and two unique-key dimensions must not materialize N handles.
@@ -269,7 +269,7 @@ fn starRejected(source:[]const u8,expected:sql.Error) !void {
     if(star.execute(source,&star_result)) |_| return error.FailureExpected else |err| try check(err==expected);
     try check(star_result.row_count==before.row_count and star_result.column_count==before.column_count);
     for(0..before.row_count) |row| for(0..before.column_count) |column| {
-        try check(Star.compareCells(&star_result.rows[row].cells[column],&before.rows[row].cells[column])==0);
+        try check(Star.compareCells(&star_result.row(row)[column],&before.row(row)[column])==0);
     };
     const usage=star.usage();
     try check(usage.transactions==0 and usage.row_locks==0 and usage.pending_versions==0);
@@ -285,10 +285,10 @@ fn starModel(n:usize) !void {
         if(id%19!=0) sums[group]+=(@as(i64,@intCast(id%97))-48)*@as(i64,@intCast(id%8+1));
     }
     for(0..5) |group| {
-        if(group==4) try check(star_result.rows[group].cells[0]==.null_value)
-        else try check(star_result.rows[group].cells[0].integer==group);
-        try check(star_result.rows[group].cells[1].integer==sizes[group]);
-        try check(star_result.rows[group].cells[2].integer==sums[group]);
+        if(group==4) try check(star_result.row(group)[0]==.null_value)
+        else try check(star_result.row(group)[0].integer==group);
+        try check(star_result.row(group)[1].integer==sizes[group]);
+        try check(star_result.row(group)[2].integer==sums[group]);
     }
     try check(star.workspace.query.stream_stats.rows==n);
     try check(star.workspace.query.stream_stats.groups==5);
@@ -309,7 +309,7 @@ fn starDistinctModel(expected_bitmap_bytes:usize) !void {
         var a:i64=0;var u:i64=0;
         for(amounts[group]) |present| a+=@intFromBool(present);
         for(units[group]) |present| u+=@intFromBool(present);
-        try check(star_result.rows[group].cells[1].integer==a and star_result.rows[group].cells[2].integer==u and star_result.rows[group].cells[3].integer==totals[group]);
+        try check(star_result.row(group)[1].integer==a and star_result.row(group)[2].integer==u and star_result.row(group)[3].integer==totals[group]);
     }
     try check(star.workspace.query.stream_stats.rows==count and star.workspace.query.stream_stats.distinct_bitmap_bytes==expected_bitmap_bytes);
     try check(star.workspace.query.stream_stats.scratch_refs<=star_refs.len);
@@ -352,14 +352,14 @@ fn joinedGroups() !void {
         if(id%19!=0) sum+=(@as(i64,@intCast(id%97))-48)*@as(i64,@intCast(id%8+1));
     }
     try star.execute("SELECT COUNT(*),SUM(f.amt*p.unit) FROM facts f JOIN shops s ON s.id=f.shop JOIN products p ON p.id=f.product WHERE f.id>=13 AND p.unit>4",&star_result);
-    try check(star_result.rows[0].cells[0].integer==total and star_result.rows[0].cells[1].integer==sum);
+    try check(star_result.row(0)[0].integer==total and star_result.row(0)[1].integer==sum);
     try check(star.workspace.query.stream_stats.scratch_refs==0 and star.workspace.query.stream_stats.summary_plans==0);
     // A later probe can depend on a preceding dimension, rather than the fact.
     var chained:[4]i64=@splat(0);
     for(0..count) |id| if(id%23!=0 and id%16!=7) {chained[id%4]+=1;};
     try star.execute("SELECT s.region,COUNT(*) FROM facts f JOIN shops s ON s.id=f.shop JOIN products p ON p.id=s.region GROUP BY s.region ORDER BY s.region",&star_result);
     try check(star_result.row_count==4);
-    for(0..4) |region| try check(star_result.rows[region].cells[0].integer==region and star_result.rows[region].cells[1].integer==chained[region]);
+    for(0..4) |region| try check(star_result.row(region)[0].integer==region and star_result.row(region)[1].integer==chained[region]);
     total=0;sum=0;
     for(0..count) |id| {
         const amount=@as(i64,@intCast(id%97))-48;
@@ -367,25 +367,25 @@ fn joinedGroups() !void {
         total+=1;sum+=amount*@as(i64,@intCast(id%8+1));
     }
     try star.execute("SELECT COUNT(*),SUM(f.amt*p.unit) FROM facts f JOIN shops s ON s.id=f.shop JOIN products p ON p.id=f.product AND f.amt>0",&star_result);
-    try check(star_result.rows[0].cells[0].integer==total and star_result.rows[0].cells[1].integer==sum);
+    try check(star_result.row(0)[0].integer==total and star_result.row(0)[1].integer==sum);
     try star.execute("SELECT COUNT(*),SUM(f.amt*p.unit) FROM facts f JOIN shops s ON s.id=f.shop JOIN products p ON p.id=f.product WHERE f.id<0",&star_result);
-    try check(star_result.rows[0].cells[0].integer==0 and star_result.rows[0].cells[1]==.null_value);
+    try check(star_result.row(0)[0].integer==0 and star_result.row(0)[1]==.null_value);
     try starDistinctModel(120);
     try star.execute("SELECT COUNT(DISTINCT f.amt) FROM facts f JOIN shops s ON s.id=f.shop",&star_result);
-    try check(star_result.rows[0].cells[0].integer==97);
+    try check(star_result.row(0)[0].integer==97);
     try star.execute("SELECT COUNT(DISTINCT amt) FILTER(WHERE id%2=0) FROM facts",&star_result);
-    try check(star_result.rows[0].cells[0].integer==97);
+    try check(star_result.row(0)[0].integer==97);
     try star.execute("SELECT COUNT(DISTINCT amt) FROM facts WHERE id<0",&star_result);
-    try check(star_result.rows[0].cells[0].integer==0);
+    try check(star_result.row(0)[0].integer==0);
     // A LEFT JOIN through a primary key streams as the inner join does
     // (planner lane, Exec.streamShape): one row per fact row, NULLs for a
     // fact row without its shop.
     try star.execute("SELECT COUNT(*) FROM facts f JOIN shops s ON s.id=f.shop",&star_result);
-    const with_shop=star_result.rows[0].cells[0].integer;
+    const with_shop=star_result.row(0)[0].integer;
     try star.execute("SELECT COUNT(*) FROM facts",&star_result);
-    const every_fact=star_result.rows[0].cells[0].integer;
+    const every_fact=star_result.row(0)[0].integer;
     try star.execute("SELECT COUNT(*),COUNT(s.id) FROM facts f LEFT JOIN shops s ON s.id=f.shop",&star_result);
-    try check(star_result.rows[0].cells[0].integer==every_fact and star_result.rows[0].cells[1].integer==with_shop);
+    try check(star_result.row(0)[0].integer==every_fact and star_result.row(0)[1].integer==with_shop);
     // Non-count DISTINCT, non-key joins and excessive groups retain bounded
     // failure/previous-result behavior rather than silently changing semantics.
     try starRejected("SELECT SUM(DISTINCT f.amt) FROM facts f JOIN shops s ON s.id=f.shop",error.WorkspaceCapacity);
@@ -416,20 +416,20 @@ fn joinedGroups() !void {
         const unit:i64=if(id%8==0) 100 else @intCast(id%8+1);
         own_sum+=(@as(i64,@intCast(id%97))-48)*unit;
     }
-    try check(star_result.rows[0].cells[2].integer==own_sum);
+    try check(star_result.row(0)[2].integer==own_sum);
     star.abort(writer);
     try starModel(count);
     const pending=try star.begin();
     try star.statement(pending,"UPDATE facts SET shop=0,product=0,amt=5 WHERE id=0",&star_result,.{});
     try starModel(count);
     try star.statement(pending,"SELECT COUNT(*),SUM(f.amt*p.unit) FROM facts f JOIN shops s ON s.id=f.shop JOIN products p ON p.id=f.product WHERE f.id=0",&star_result,.{});
-    try check(star_result.rows[0].cells[0].integer==1 and star_result.rows[0].cells[1].integer==5);
+    try check(star_result.row(0)[0].integer==1 and star_result.row(0)[1].integer==5);
     try check(star.workspace.query.stream_stats.gathered_rows==0);
     try star.statement(pending,"UPDATE facts SET amt=-1000 WHERE id=0",&star_result,.{});
     try star.statement(pending,"SELECT COUNT(DISTINCT amt) FROM facts WHERE id=0",&star_result,.{});
-    try check(star_result.rows[0].cells[0].integer==1);
+    try check(star_result.row(0)[0].integer==1);
     try star.execute("SELECT COUNT(DISTINCT amt) FROM facts WHERE id=0",&star_result);
-    try check(star_result.rows[0].cells[0].integer==0);
+    try check(star_result.row(0)[0].integer==0);
     star.abort(pending);
     try starModel(count);
     @memset(&star_refs,0xaaaaaaaa);@memset(&star.workspace.query.cells,.{.integer=0x55555555});
@@ -451,20 +451,20 @@ fn mixedInputs() !void {
     try mixed.execute("INSERT INTO d VALUES(1,10),(2,20)",&mixed_result);
     const integral="SELECT d.m,COUNT(*),SUM(f.id) FROM f JOIN d ON d.id=f.p GROUP BY d.m ORDER BY d.m";
     try mixed.execute(integral,&mixed_result);
-    try check(mixed_result.row_count==2 and mixed_result.rows[0].cells[1].integer==2 and mixed_result.rows[0].cells[2].integer==3);
+    try check(mixed_result.row_count==2 and mixed_result.row(0)[1].integer==2 and mixed_result.row(0)[2].integer==3);
     try check(mixed.workspace.query.stream_stats.gathered_rows==3);
     try mixed.execute("SELECT f.label,COUNT(*) FROM f JOIN d ON d.id=f.p GROUP BY f.label ORDER BY f.label NULLS LAST",&mixed_result);
-    try check(mixed_result.row_count==3 and std.mem.eql(u8,mixed_result.rows[0].cells[0].text.slice(),"a") and
-        std.mem.eql(u8,mixed_result.rows[1].cells[0].text.slice(),"bb") and mixed_result.rows[2].cells[0]==.null_value);
+    try check(mixed_result.row_count==3 and std.mem.eql(u8,mixed_result.row(0)[0].text.slice(),"a") and
+        std.mem.eql(u8,mixed_result.row(1)[0].text.slice(),"bb") and mixed_result.row(2)[0]==.null_value);
     try check(mixed.workspace.query.stream_stats.gathered_rows==0);
     try mixed.execute("SELECT COUNT(f.n),SUM(f.n*d.m)=37.5 FROM f JOIN d ON d.id=f.p",&mixed_result);
-    try check(mixed_result.rows[0].cells[0].integer==2 and mixed_result.rows[0].cells[1].boolean);
+    try check(mixed_result.row(0)[0].integer==2 and mixed_result.row(0)[1].boolean);
     try check(mixed.workspace.query.stream_stats.gathered_rows==0);
     try mixed.execute("SELECT COUNT(*) FROM f JOIN d ON d.id=f.p WHERE f.label IS NULL",&mixed_result);
-    try check(mixed_result.rows[0].cells[0].integer==1 and mixed.workspace.query.stream_stats.gathered_rows==0);
+    try check(mixed_result.row(0)[0].integer==1 and mixed.workspace.query.stream_stats.gathered_rows==0);
     try mixed.execute("DELETE FROM f WHERE id=1",&mixed_result);
     try mixed.execute(integral,&mixed_result);
-    try check(mixed_result.row_count==2 and mixed_result.rows[0].cells[1].integer==1 and mixed_result.rows[0].cells[2].integer==2);
+    try check(mixed_result.row_count==2 and mixed_result.row(0)[1].integer==1 and mixed_result.row(0)[2].integer==2);
     try check(mixed.workspace.query.stream_stats.gathered_rows==2);
 }
 
@@ -474,16 +474,16 @@ fn distinctFallbackCases() !void {
     try database.execute("CREATE TABLE d(id INT PRIMARY KEY,g INT,n BIGINT,label TEXT)",&output);
     try database.execute("INSERT INTO d VALUES(1,0,-9223372036854775808,'a'),(2,0,0,'a'),(3,0,9223372036854775807,'b'),(4,1,0,NULL),(5,1,NULL,NULL)",&output);
     try database.execute("SELECT COUNT(DISTINCT n) FROM d",&output);
-    try check(output.rows[0].cells[0].integer==3 and database.workspace.query.stream_stats.distinct_bitmap_bytes==0);
+    try check(output.row(0)[0].integer==3 and database.workspace.query.stream_stats.distinct_bitmap_bytes==0);
     try database.execute("SELECT g,COUNT(DISTINCT n) FROM d GROUP BY g ORDER BY g",&output);
-    try check(output.row_count==2 and output.rows[0].cells[1].integer==3 and output.rows[1].cells[1].integer==1);
+    try check(output.row_count==2 and output.row(0)[1].integer==3 and output.row(1)[1].integer==1);
     try database.execute("SELECT COUNT(DISTINCT label) FROM d",&output);
-    try check(output.rows[0].cells[0].integer==2);
+    try check(output.row(0)[0].integer==2);
     try database.execute("DROP TABLE d",&output);
     try database.execute("CREATE TABLE d(id INT PRIMARY KEY,n INT)",&output);
     try database.execute("INSERT INTO d VALUES(1,NULL),(2,NULL)",&output);
     try database.execute("SELECT COUNT(DISTINCT n) FROM d",&output);
-    try check(output.rows[0].cells[0].integer==0 and database.workspace.query.stream_stats.distinct_bitmap_bytes==0);
+    try check(output.row(0)[0].integer==0 and database.workspace.query.stream_stats.distinct_bitmap_bytes==0);
 }
 
 const DistinctLarge=sql.Database(.{.external_storage=true,.tables=1,.columns=3,.rows_per_table=4,
@@ -504,7 +504,7 @@ fn realisticDistinctDomain() !void {
     try check(distinct_result.row_count==20);
     for(0..20) |group| {
         var wanted:i64=0;for(expected_distinct[group]) |present| wanted+=@intFromBool(present);
-        try check(distinct_result.rows[group].cells[0].integer==group and distinct_result.rows[group].cells[1].integer==wanted and distinct_result.rows[group].cells[2].integer==5000);
+        try check(distinct_result.row(group)[0].integer==group and distinct_result.row(group)[1].integer==wanted and distinct_result.row(group)[2].integer==5000);
     }
     try check(distinct_db.workspace.query.stream_stats.distinct_bitmap_bytes==125120);
     try check(distinct_db.workspace.query.stream_stats.scratch_refs<=512);

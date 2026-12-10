@@ -76,12 +76,12 @@ fn putInt(value: i64) void {
 }
 
 fn integer() i64 {
-    return r.rows[0].cells[0].integer;
+    return r.row(0)[0].integer;
 }
 
 /// The truth value of the statement's one boolean cell: null, false, true.
 fn truth() ?bool {
-    return switch (r.rows[0].cells[0]) {
+    return switch (r.row(0)[0]) {
         .null_value => null,
         .boolean => |value| value,
         else => unreachable,
@@ -160,7 +160,7 @@ fn arithmetic() !void {
     put(" + 0.5");
     for (0..40) |_| put(" + 0");
     try run(text[0..len]);
-    try check(std.mem.eql(u8, try DB.Io.format(&r.rows[0].cells[0], false, DB.Result.default_session, &format), "3.5"));
+    try check(std.mem.eql(u8, try DB.Io.format(&r.row(0)[0], false, DB.Result.default_session, &format), "3.5"));
     // NULL in any run is the value of the whole chain.
     for ([_]usize{ 0, 3, 31, 32, 40, 99 }) |position| {
         begin("SELECT ");
@@ -196,7 +196,7 @@ fn concatenation() !void {
     begin("SELECT 'a'");
     for (1..terms) |index| put(if (index % 8 != 0) " || ''" else if (index / 8 % 2 == 0) " || 'a'" else " || 'b'");
     try run(text[0..len]);
-    const got = try DB.Io.format(&r.rows[0].cells[0], false, DB.Result.default_session, &format);
+    const got = try DB.Io.format(&r.row(0)[0], false, DB.Result.default_session, &format);
     try check(got.len == terms / 8);
     for (got, 0..) |byte, index| try check(byte == @as(u8, if (index % 2 == 0) 'a' else 'b'));
     // Mixed operand types, resolved step by step: text || integer.
@@ -322,12 +322,12 @@ fn operators() !void {
     for (0..100) |_| put(" + 1 - 1");
     put(" ORDER BY k");
     try run(text[0..len]);
-    try check(r.row_count == 7 and r.rows[0].cells[0].integer == 0 and r.rows[6].cells[0].integer == 6);
+    try check(r.row_count == 7 and r.row(0)[0].integer == 0 and r.row(6)[0].integer == 6);
     // A chain as a key bound: the constant is one value, the lookup a probe.
     begin("SELECT s FROM t WHERE id = 1");
     for (0..120) |_| put(" + 1");
     try run(text[0..len]);
-    try check(r.row_count == 1 and std.mem.eql(u8, try DB.Io.format(&r.rows[0].cells[0], false, DB.Result.default_session, &format), "v121"));
+    try check(r.row_count == 1 and std.mem.eql(u8, try DB.Io.format(&r.row(0)[0], false, DB.Result.default_session, &format), "v121"));
     // A prepared statement keeps its chain.
     begin("PREPARE long_chain (int) AS SELECT $1");
     for (0..200) |_| put(" + 2");
@@ -349,12 +349,12 @@ fn operators() !void {
     put(" FROM t GROUP BY a ORDER BY a");
     for (0..60) |_| put(" + 0");
     try run(text[0..len]);
-    try check(r.row_count == 7 and r.rows[0].cells[1].integer == 43 and r.rows[6].cells[1].integer == 42);
+    try check(r.row_count == 7 and r.row(0)[1].integer == 43 and r.row(6)[1].integer == 42);
     // ORDER BY a chain, and a chain inside a call inside a chain.
     begin("SELECT id FROM t WHERE id < 5 ORDER BY 0 - id");
     for (0..80) |_| put(" - 1 + 1");
     try run(text[0..len]);
-    try check(r.row_count == 5 and r.rows[0].cells[0].integer == 4 and r.rows[4].cells[0].integer == 0);
+    try check(r.row_count == 5 and r.row(0)[0].integer == 4 and r.row(4)[0].integer == 0);
     begin("SELECT abs(0 - id");
     for (0..70) |_| put(" - 1");
     put(")");

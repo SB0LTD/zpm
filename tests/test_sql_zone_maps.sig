@@ -14,12 +14,12 @@ var assertions:usize=0;var line:u32=0;var text:[1024]u8=undefined;var rng=std.Ra
 fn check(ok:bool) !void {assertions+=1;if(!ok) {std.debug.print("zone assertion {d} after line {d}\n",.{assertions,line});return error.ZoneMapContract;}}
 fn sameFast(a:*const Fast.Result,b:*const Fast.Result) !void {
     try check(a.row_count==b.row_count and a.column_count==b.column_count);
-    for(a.rows[0..a.row_count],b.rows[0..b.row_count]) |x,y| for(0..a.column_count) |c| try check(Fast.compareCells(&x.cells[c],&y.cells[c])==0);
+    for (0..a.row_count,0..b.row_count) |x_index, y_index| for(0..a.column_count) |c| try check(Fast.compareCells(&a.row(x_index)[c],&b.row(y_index)[c])==0);
 }
 fn equal() !void {
     try check(fr.row_count==sr.row_count and fr.column_count==sr.column_count);
-    for(fr.rows[0..fr.row_count],sr.rows[0..sr.row_count]) |a,b| for(0..fr.column_count) |column| {
-        const x=a.cells[column];const y=b.cells[column];try check(std.meta.activeTag(x)==std.meta.activeTag(y));
+    for (0..fr.row_count,0..sr.row_count) |a_index, b_index| for(0..fr.column_count) |column| {
+        const x=fr.row(a_index)[column];const y=sr.row(b_index)[column];try check(std.meta.activeTag(x)==std.meta.activeTag(y));
         switch(x) {.null_value=>{},.integer=>|v|try check(v==y.integer),.numeric=>|v|try check(std.meta.eql(v,y.numeric)),.date=>|v|try check(v==y.date),else=>return error.UnexpectedValue}
     };
 }
@@ -51,7 +51,7 @@ fn model(lo:i64,hi:i64) !void {
         const g:usize=@intCast(item.g);counts[g]+=1;if(item.v) |v| {nonnull[g]+=1;sums[g]+=v;}
     }
     var row:usize=0;for(0..3) |g| {
-        if(counts[g]==0) continue;const cells=fr.rows[row].cells;row+=1;
+        if(counts[g]==0) continue;const cells=fr.row(row);row+=1;
         try check(cells[0].integer==g and cells[1].integer==counts[g] and cells[2].integer==nonnull[g]);
         if(nonnull[g]==0) try check(cells[3]==.null_value) else try check(cells[3]==.integer and cells[3].integer==sums[g]);
     }try check(fr.row_count==row);

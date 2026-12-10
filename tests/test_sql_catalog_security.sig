@@ -62,7 +62,7 @@ fn renderResult(comptime T: type, result: *const T.Result) ![]const u8 {
                 text_buffer[at] = '|';
                 at += 1;
             }
-            const cell = &result.rows[row].cells[column];
+            const cell = &result.row(row)[column];
             const text = if (cell.* == .null_value) "NULL" else try T.Io.format(cell, false, T.Result.default_session, &cell_buffer);
             @memcpy(text_buffer[at..][0..text.len], text);
             at += text.len;
@@ -1795,14 +1795,14 @@ fn largeObjectAclValues() !void {
     const projection = "SELECT lomacl,lomacl::text FROM pg_largeobject_metadata ORDER BY lomacl::text";
     try db.execute(projection, &original);
     try check(original.row_count == 1 and original.column_count == 2);
-    try same(original.rows[0].cells[1].text.slice(), expected);
+    try same(original.row(0)[1].text.slice(), expected);
     try copy.copyFromChecked(&original);
 
     try run("REVOKE SELECT ON LARGE OBJECT 56001 FROM " ++ second);
     try db.execute(projection, &original);
-    try same(copy.rows[0].cells[1].text.slice(), expected);
+    try same(copy.row(0)[1].text.slice(), expected);
     var buffer: [512]u8 = undefined;
-    try same(try DB.Io.format(&copy.rows[0].cells[0], false, DB.Result.default_session, &buffer), expected);
+    try same(try DB.Io.format(&copy.row(0)[0], false, DB.Result.default_session, &buffer), expected);
 
     try run("CREATE TABLE lo_acl_value(value text)");
     try fails("INSERT INTO lo_acl_value SELECT lomacl::text FROM pg_largeobject_metadata", error.TextCapacity);

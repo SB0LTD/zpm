@@ -55,7 +55,7 @@ fn render() ![]const u8 {
                 rendered[at] = '|';
                 at += 1;
             }
-            const cell = &result.rows[index].cells[column];
+            const cell = &result.row(index)[column];
             const text = if (cell.* == .null_value) "NULL" else try Io.format(cell, false, &db.session, &cell_text);
             @memcpy(rendered[at..][0..text.len], text);
             at += text.len;
@@ -116,8 +116,8 @@ fn battery(entries: []const [2][]const u8) !void {
 
 fn integer(source: []const u8) !i64 {
     try exec(source);
-    try check(result.row_count == 1 and result.rows[0].cells[0] == .integer, @src());
-    return result.rows[0].cells[0].integer;
+    try check(result.row_count == 1 and result.row(0)[0] == .integer, @src());
+    return result.row(0)[0].integer;
 }
 
 fn print(comptime format: []const u8, args: anytype) ![]const u8 {

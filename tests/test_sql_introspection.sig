@@ -462,7 +462,7 @@ fn render(result: *const DB.Result) ![]const u8 {
                 text_buffer[at] = '|';
                 at += 1;
             }
-            const cell = &result.rows[index].cells[column];
+            const cell = &result.row(index)[column];
             const text = if (cell.* == .null_value) "NULL" else try DB.Io.format(cell, false, DB.Result.default_session, &cell_buffer);
             if (text.len + 2 > text_buffer.len - at) return error.RenderCapacity;
             @memcpy(text_buffer[at..][0..text.len], text);

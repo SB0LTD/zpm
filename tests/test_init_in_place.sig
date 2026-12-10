@@ -344,7 +344,7 @@ var mysql_session: MySqlSession = undefined;
 var greeting: [MySqlSession.responseCapacity()]u8 = undefined;
 
 fn cellText(row: usize, column: usize) []const u8 {
-    return switch (result.rows[row].cells[column]) {
+    return switch (result.row(row)[column]) {
         .text => |*text| text.slice(),
         else => "",
     };

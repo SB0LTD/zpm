@@ -59,7 +59,7 @@ fn render(target: *const DB.Result, session: *const sql.Session) ![]const u8 {
                 text_buffer[at] = '|';
                 at += 1;
             }
-            const cell = &target.rows[index].cells[column];
+            const cell = &target.row(index)[column];
             var buffer: [Io.format_bytes]u8 = undefined;
             const text = if (cell.* == .null_value) "NULL" else try Io.format(cell, false, session, &buffer);
             @memcpy(text_buffer[at..][0..text.len], text);
@@ -104,7 +104,7 @@ fn rejects(source: []const u8, wanted: anyerror) !void {
         if (err != wanted) std.debug.print("{s}: {s} (wanted {s})\n", .{ source, @errorName(err), @errorName(wanted) });
         try check(err == wanted);
     }
-    try check(result.row_count == 1 and result.column_count == 1 and result.rows[0].cells[0].integer == 4242);
+    try check(result.row_count == 1 and result.column_count == 1 and result.row(0)[0].integer == 4242);
     const usage = db.usage();
     try check(usage.transactions == 0 and usage.pending_versions == 0 and usage.table_locks == 0 and usage.row_locks == 0);
 }
@@ -211,8 +211,8 @@ fn sameResult(a: *const DB.Result, b: *const DB.Result, a_db: *DB, b_db: *DB) !b
             !std.mem.eql(u8, a.column_names[column].slice(), b.column_names[column].slice())) return false;
     }
     for (0..a.row_count) |index| for (0..a.column_count) |column| {
-        const x = &a.rows[index].cells[column];
-        const y = &b.rows[index].cells[column];
+        const x = &a.row(index)[column];
+        const y = &b.row(index)[column];
         if (std.meta.activeTag(x.*) != std.meta.activeTag(y.*) or DB.compareCells(x, y) != 0) return false;
         if (x.* == .null_value) continue;
         var p: [Io.format_bytes]u8 = undefined;
@@ -354,8 +354,8 @@ fn discovery() !void {
     // Wire: regtype is oidsend in binary and the type name in text.
     try exec("SELECT pg_typeof(1)");
     try check(Wire.oid(.regtype) == 2206 and Wire.length(.regtype) == 4);
-    try sendText(&result.rows[0].cells[0], "integer");
-    try sendBinary(&result.rows[0].cells[0], .regtype, &.{ 0, 0, 0, 23 });
+    try sendText(&result.row(0)[0], "integer");
+    try sendBinary(&result.row(0)[0], .regtype, &.{ 0, 0, 0, 23 });
     try receive(&.{ 0, 0, 0, 23 }, .regtype, "integer");
 
     // Durability: a regtype column (CREATE TABLE AS) uses value tag 30.
@@ -483,7 +483,7 @@ fn single(source: []const u8, want: []const u8) !void {
         if (!std.mem.eql(u8, state, want[1..])) std.debug.print("{s}: {s} (wanted {s})\n", .{ source, @errorName(err), want[1..] });
         try check(std.mem.eql(u8, state, want[1..]));
     }
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == 4242);
+    try check(result.row_count == 1 and result.row(0)[0].integer == 4242);
     const usage = db.usage();
     try check(usage.transactions == 0 and usage.pending_versions == 0);
 }
@@ -1339,10 +1339,10 @@ fn textSearch() !void {
     // from native PostgreSQL 18.7.
     try exec("SELECT 'a:1 b'::tsvector, 'a & b'::tsquery");
     try check(Wire.oid(.tsvector) == 3614 and Wire.oid(.tsquery) == 3615 and Wire.length(.tsvector) == -1);
-    try sendText(&result.rows[0].cells[0], "'a':1 'b'");
-    try sendText(&result.rows[0].cells[1], "'a' & 'b'");
-    try sendBinary(&result.rows[0].cells[0], .tsvector, &.{ 0, 0, 0, 2, 'a', 0, 0, 1, 0, 1, 'b', 0, 0, 0 });
-    try sendBinary(&result.rows[0].cells[1], .tsquery, &.{ 0, 0, 0, 3, 2, 2, 1, 0, 0, 'b', 0, 1, 0, 0, 'a', 0 });
+    try sendText(&result.row(0)[0], "'a':1 'b'");
+    try sendText(&result.row(0)[1], "'a' & 'b'");
+    try sendBinary(&result.row(0)[0], .tsvector, &.{ 0, 0, 0, 2, 'a', 0, 0, 1, 0, 1, 'b', 0, 0, 0 });
+    try sendBinary(&result.row(0)[1], .tsquery, &.{ 0, 0, 0, 3, 2, 2, 1, 0, 0, 'b', 0, 1, 0, 0, 'a', 0 });
     try exec("SELECT 'a:1A b'::tsvector, ''::tsvector, 'it''s:3,1B b\\\\c'::tsvector, 'a & !b <-> c:*A'::tsquery, ''::tsquery, '(a | b) <3> c'::tsquery");
     const vector_bytes = [_][]const u8{
         &.{ 0, 0, 0, 2, 'a', 0, 0, 1, 0xc0, 1, 'b', 0, 0, 0 },
@@ -1357,11 +1357,11 @@ fn textSearch() !void {
     const vector_texts = [_][]const u8{ "'a':1A 'b'", "", "'b\\\\c' 'it''s':1B,3" };
     const query_texts = [_][]const u8{ "'a' & !'b' <-> 'c':*A", "", "( 'a' | 'b' ) <3> 'c'" };
     for (vector_bytes, vector_texts, 0..) |bytes, text, column| {
-        try sendBinary(&result.rows[0].cells[column], .tsvector, bytes);
+        try sendBinary(&result.row(0)[column], .tsvector, bytes);
         try receive(bytes, .tsvector, text);
     }
     for (query_bytes, query_texts, 3..) |bytes, text, column| {
-        try sendBinary(&result.rows[0].cells[column], .tsquery, bytes);
+        try sendBinary(&result.row(0)[column], .tsquery, bytes);
         try receive(bytes, .tsquery, text);
     }
     // tsvectorrecv sorts lexemes; tsqueryrecv rebuilds the tree.

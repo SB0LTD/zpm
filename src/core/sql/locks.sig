@@ -139,7 +139,7 @@ pub fn Locks(comptime config: types.Config) type {
 
         pub const RowLock = struct {
             used: bool = false,
-            table: u8 = 0,
+            table: types.TableSlot(config) = 0,
             rowid: u64 = 0,
             count: u8 = 0,
             holders: [row_holders]Holder = undefined,
@@ -168,7 +168,7 @@ pub fn Locks(comptime config: types.Config) type {
         pub const EntryKind = enum(u8) { table, row, upgrade, advisory };
 
         /// One acquisition in a transaction's lock list.
-        pub const Entry = struct { kind: EntryKind, table: u8, mode: u8, index: u16 = 0, prior: u8 = 0 };
+        pub const Entry = struct { kind: EntryKind, table: types.TableSlot(config), mode: u8, index: u16 = 0, prior: u8 = 0 };
 
         /// Table locks: one mode mask per (table, transaction slot).
         modes: [config.tables][config.transactions]u8 = @splat(@splat(0)),

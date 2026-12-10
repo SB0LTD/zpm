@@ -52,7 +52,7 @@ fn render(result: *const DB.Result) ![]const u8 {
                 text_buffer[at] = '|';
                 at += 1;
             }
-            const cell = &result.rows[row].cells[column];
+            const cell = &result.row(row)[column];
             const text = if (cell.* == .null_value) "NULL" else try DB.Io.format(cell, false, DB.Result.default_session, &cell_buffer);
             @memcpy(text_buffer[at..][0..text.len], text);
             at += text.len;
@@ -806,13 +806,13 @@ fn capacity() !void {
     try small.execute("CREATE FUNCTION f2() RETURNS INT LANGUAGE plpgsql AS $$BEGIN RETURN 1; END$$", &result);
     if (small.execute("CREATE FUNCTION f3() RETURNS INT LANGUAGE SQL AS 'SELECT 1'", &result)) |_| try check(false) else |err| try check(err == error.TableCapacity);
     try small.execute("SELECT f1()", &result);
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == 1);
+    try check(result.row_count == 1 and result.row(0)[0].integer == 1);
     // Replacing needs a free slot for the new version (54000 without one).
     if (small.execute("CREATE OR REPLACE FUNCTION f2() RETURNS INT LANGUAGE plpgsql AS $$BEGIN RETURN 2; END$$", &result)) |_| try check(false) else |err| try check(err == error.TableCapacity);
     try small.execute("DROP FUNCTION f1", &result);
     try small.execute("CREATE OR REPLACE FUNCTION f2() RETURNS INT LANGUAGE plpgsql AS $$BEGIN RETURN 2; END$$", &result);
     try small.execute("SELECT f2()", &result);
-    try check(result.rows[0].cells[0].integer == 2);
+    try check(result.row(0)[0].integer == 2);
     // Config.routine_bytes bounds a body (54000).
     var long: [400]u8 = undefined;
     const head = "CREATE FUNCTION f4() RETURNS INT LANGUAGE SQL AS '";
@@ -885,7 +885,7 @@ fn changeRecords() !void {
     if (fresh.applyChangeRecord(good[0..length], &scratch)) |_| try check(false) else |err| try check(err == error.ChangeRecordConflict);
     var fresh_result: DB.Result = .{};
     try fresh.execute("SELECT rf(5)", &fresh_result);
-    try check(fresh_result.rows[0].cells[0].integer == 5);
+    try check(fresh_result.row(0)[0].integer == 5);
     // A trigger naming an unknown function or table conflicts.
     used = 0;
     try db.executeChanges("CREATE FUNCTION rt() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NEW; END$$", &result, &record, &used, null, null);
@@ -1058,9 +1058,9 @@ fn routineGrantWalValidation() !void {
     try run("REVOKE EXECUTE ON FUNCTION wal_fn() FROM PUBLIC");
     var result: DB.Result = .{};
     try db.execute("SELECT oid FROM pg_roles WHERE rolname='wal_a'", &result);
-    const recipient: u32 = @intCast(result.rows[0].cells[0].integer);
+    const recipient: u32 = @intCast(result.row(0)[0].integer);
     try db.execute("SELECT oid FROM pg_roles WHERE rolname='wal_b'", &result);
-    const unsupported_grantor: u32 = @intCast(result.rows[0].cells[0].integer);
+    const unsupported_grantor: u32 = @intCast(result.row(0)[0].integer);
     var used: usize = 0;
     try db.executeChanges("GRANT EXECUTE ON FUNCTION wal_fn() TO wal_a WITH GRANT OPTION", &result, &record, &used, null, null);
     var entry: [9]u8 = undefined;
@@ -1106,7 +1106,7 @@ fn routineGrantCapacity() !void {
     }
     try acl_limited.execute("SET ROLE acl_0", &result);
     try acl_limited.execute("SELECT acl_fn()", &result);
-    try check(result.rows[0].cells[0].integer == 1);
+    try check(result.row(0)[0].integer == 1);
 }
 
 fn routineDefaultCapacity() !void {
@@ -1120,13 +1120,13 @@ fn routineDefaultCapacity() !void {
     if (limited_defaults.execute("CREATE FUNCTION default_overflow() RETURNS INT LANGUAGE SQL AS 'SELECT 1'", &result)) |_| return error.DefaultRoutineAclCapacityIgnored else |err| try check(err == error.ProgramLimitExceeded);
     try check(limited_defaults.oid_counter == before);
     try limited_defaults.execute("SELECT count(*) FROM pg_proc WHERE proname='default_overflow'", &result);
-    try check(result.rows[0].cells[0].integer == 0 and limited_defaults.usage().transactions == 0);
+    try check(result.row(0)[0].integer == 0 and limited_defaults.usage().transactions == 0);
     try limited_defaults.execute("ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM default_b", &result);
     try limited_defaults.execute("ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT EXECUTE ON FUNCTIONS TO default_a WITH GRANT OPTION", &result);
     // The same role in two scopes occupies only one materialized ACL slot.
     try limited_defaults.execute("CREATE FUNCTION default_fits() RETURNS INT LANGUAGE SQL AS 'SELECT 1'", &result);
     try limited_defaults.execute("SELECT proacl::text LIKE '%default_a=X*/ramsql%' FROM pg_proc WHERE proname='default_fits'", &result);
-    try check(result.rows[0].cells[0].boolean);
+    try check(result.row(0)[0].boolean);
     try limited_defaults.execute("DROP FUNCTION default_fits()", &result);
     try limited_defaults.execute("ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT EXECUTE ON FUNCTIONS TO default_b", &result);
     const merged_before = limited_defaults.oid_counter;
@@ -1137,9 +1137,9 @@ fn routineDefaultCapacity() !void {
     var values: [Defaults.Result.value_bytes]u8 = undefined;
     result.bindValueMemory(&values);
     try limited_defaults.execute("SELECT acldefault('f',oid) FROM pg_roles WHERE rolname='" ++ owner ++ "'", &result);
-    try check(result.rows[0].cells[0].array.indirect());
+    try check(result.row(0)[0].array.indirect());
     var formatted: [512]u8 = undefined;
-    const shown = try Defaults.Io.format(&result.rows[0].cells[0], false, Defaults.Result.default_session, &formatted);
+    const shown = try Defaults.Io.format(&result.row(0)[0], false, Defaults.Result.default_session, &formatted);
     try same(shown, "{=X/" ++ owner ++ "," ++ owner ++ "=X/" ++ owner ++ "}");
 }
 
@@ -1462,9 +1462,9 @@ fn routineDefaultWalValidation() !void {
     try run("CREATE ROLE wal_scope");
     var result: DB.Result = .{};
     try db.execute("SELECT oid FROM pg_roles WHERE rolname='wal_default'", &result);
-    const grantee: u32 = @intCast(result.rows[0].cells[0].integer);
+    const grantee: u32 = @intCast(result.row(0)[0].integer);
     try db.execute("SELECT oid FROM pg_roles WHERE rolname='wal_scope'", &result);
-    const scope: u32 = @intCast(result.rows[0].cells[0].integer);
+    const scope: u32 = @intCast(result.row(0)[0].integer);
     var used: usize = 0;
     try db.executeChanges("ALTER DEFAULT PRIVILEGES GRANT EXECUTE ON FUNCTIONS TO wal_default WITH GRANT OPTION", &result, &record, &used, null, null);
     // Object kind, OID, owner-role target, grantee, sub-key, grantor.
@@ -1509,13 +1509,13 @@ fn viewReplacement() !void {
     try completes("CREATE OR REPLACE VIEW replace_me AS SELECT id,v FROM view_source", .create_view, 0);
     var oid_result: DB.Result = .{};
     try db.execute("SELECT 'replace_me'::regclass::oid", &oid_result);
-    const oid = oid_result.rows[0].cells[0].integer;
+    const oid = oid_result.row(0)[0].integer;
     try run("CREATE VIEW replace_child AS SELECT id,v FROM replace_me");
     try completes("CREATE OR REPLACE VIEW replace_me AS SELECT id,v*2 AS v FROM view_source WHERE v>0", .create_view, 0);
     try expect("SELECT id,v FROM replace_me", "1|14");
     try expect("SELECT id,v FROM replace_child", "1|14");
     try db.execute("SELECT 'replace_me'::regclass::oid", &oid_result);
-    try check(oid_result.rows[0].cells[0].integer == oid);
+    try check(oid_result.row(0)[0].integer == oid);
     try rejects("CREATE OR REPLACE VIEW replace_me AS SELECT id FROM view_source", error.InvalidTableDefinition, "SELECT id,v FROM replace_me", "1|14");
     try rejects("CREATE OR REPLACE VIEW replace_me AS SELECT id,v AS renamed FROM view_source", error.InvalidTableDefinition, "SELECT id,v FROM replace_me", "1|14");
     try rejects("CREATE OR REPLACE VIEW replace_me AS SELECT id,v::bigint AS v FROM view_source", error.InvalidTableDefinition, "SELECT id,v FROM replace_me", "1|14");
@@ -1609,10 +1609,10 @@ fn longViewDefinitions() !void {
     try expect("SELECT length(definition)>128 FROM pg_matviews WHERE matviewname='long_materialized'", "t");
     // The held result keeps the replaced definition, as PostgreSQL 18.7
     // deparses it (pg_views.definition, catalog lane wave 6).
-    try check(std.mem.startsWith(u8, held.rows[0].cells[0].text.slice(), " SELECT id,\n    v\n   FROM long_source\n  WHERE ((id = 1) OR"));
+    try check(std.mem.startsWith(u8, held.row(0)[0].text.slice(), " SELECT id,\n    v\n   FROM long_source\n  WHERE ((id = 1) OR"));
     var count: DB.Result = .{};
     try db.execute("SELECT count(*) FROM pg_views", &count);
-    try check(count.rows[0].cells[0].integer == 1);
+    try check(count.row(0)[0].integer == 1);
     try sameState(&.{
         "SELECT id,v FROM long_definition ORDER BY id",
         "SELECT pg_get_viewdef('long_definition'::regclass)",

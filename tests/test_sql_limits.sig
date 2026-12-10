@@ -13,6 +13,7 @@ const config: sql.Config = .{
     .tables = 4,
     .columns = 6,
     .projection_columns = 8,
+    .list_keys = 6,
     .rows_per_table = 256,
     .work_rows = 32,
     .result_rows = 16,
@@ -152,7 +153,7 @@ fn statementShape() !void {
     try check(deep > 1 and deep < 40);
     try refused(nested(deep), error.StatementTooComplex, &.{"deeper than 12 (the expr_depth limit, a build option)"});
     try run(repeated("SELECT 1", " + 1", "", 36, ""));
-    try check(r.rows[0].cells[0].integer == 37);
+    try check(r.row(0)[0].integer == 37);
     phase = "relations";
     try run("SELECT count(*) FROM t x, t y, t z");
     try refused("SELECT count(*) FROM t x, t y, t z, t u", error.StatementTooComplex, &.{"more than 3 FROM items (the relations limit, a build option)"});
@@ -164,10 +165,10 @@ fn statementShape() !void {
     try refused("SELECT * FROM t x, t y, t z", error.ColumnCapacity, &.{"more than 8 output columns (the projection_columns limit, a build option)"});
     phase = "grouping keys";
     try run("SELECT count(*) FROM t GROUP BY a, b, c, d, a + b, a + c");
-    try refused("SELECT count(*) FROM t GROUP BY a, b, c, d, a + b, a + c, a + d", error.ColumnCapacity, &.{"more than 6 entries (the columns limit, a build option)"});
+    try refused("SELECT count(*) FROM t GROUP BY a, b, c, d, a + b, a + c, a + d", error.ColumnCapacity, &.{"more than 6 GROUP BY, ORDER BY or DISTINCT ON keys in one list (the list_keys limit, a build option)"});
     phase = "ordering keys";
     try run("SELECT a FROM t ORDER BY a, b, c, d, a + b, a + c");
-    try refused("SELECT a FROM t ORDER BY a, b, c, d, a + b, a + c, a + d", error.ColumnCapacity, &.{"more than 6 entries (the columns limit, a build option)"});
+    try refused("SELECT a FROM t ORDER BY a, b, c, d, a + b, a + c, a + d", error.ColumnCapacity, &.{"more than 6 GROUP BY, ORDER BY or DISTINCT ON keys in one list (the list_keys limit, a build option)"});
     phase = "table columns";
     try refused("CREATE TABLE wide (c1 int, c2 int, c3 int, c4 int, c5 int, c6 int, c7 int)", error.ColumnCapacity, &.{"more than 6 entries (the columns limit, a build option)"});
     phase = "table constraints";
@@ -196,13 +197,15 @@ fn statementShape() !void {
 }
 
 fn workspace() !void {
-    // The result: room for 16 rows, from the single-table path and from
-    // the general one.
+    // The result: room for 16 rows of 8 cells (result_rows at the full
+    // output width), from the single-table path and from the general one.
+    // Narrower rows take fewer cells: one-column rows fit 128 times.
     phase = "result rows";
-    try run("SELECT id FROM big WHERE id < 16");
-    try refused("SELECT id FROM big WHERE id < 17", error.WorkspaceCapacity, &.{result});
-    try run("SELECT x.id FROM big x, t WHERE x.id < 16 AND t.a = 1");
-    try refused("SELECT x.id FROM big x, t WHERE x.id < 17 AND t.a = 1", error.RowCapacity, &.{result});
+    try run("SELECT id, v, w, id, v, w, id, v FROM big WHERE id < 16");
+    try refused("SELECT id, v, w, id, v, w, id, v FROM big WHERE id < 17", error.RowCapacity, &.{result});
+    try run("SELECT id FROM big WHERE id < 17");
+    try run("SELECT x.id, x.id, x.id, x.id, x.id, x.id, x.id, x.id FROM big x, t WHERE x.id < 16 AND t.a = 1");
+    try refused("SELECT x.id, x.id, x.id, x.id, x.id, x.id, x.id, x.id FROM big x, t WHERE x.id < 17 AND t.a = 1", error.RowCapacity, &.{result});
     try refused("DELETE FROM big WHERE id >= 0 RETURNING id", error.RowCapacity, &.{result});
     // A single-table query holds every row it matched: work_rows of them.
     phase = "work rows: matched rows";
@@ -244,7 +247,7 @@ fn workspace() !void {
     // it names the result.
     phase = "no stale record";
     try run("SELECT count(*) FROM big");
-    try refused("SELECT id FROM big WHERE id < 17", error.WorkspaceCapacity, &.{result});
+    try refused("SELECT id, v, w, id, v, w, id, v FROM big WHERE id < 17", error.RowCapacity, &.{result});
 }
 
 fn fromTheError() !void {
@@ -298,15 +301,15 @@ fn readContext() !void {
     try detached("SELECT count(*) FROM t x, t y, t z, t u", error.StatementTooComplex, "(the relations limit, a build option)");
     try detached("SELECT 1, 2, 3, 4, 5, 6, 7, 8, 9", error.ColumnCapacity, "(the projection_columns limit, a build option)");
     try detached("SELECT * FROM t x, t y, t z", error.ColumnCapacity, "(the projection_columns limit, a build option)");
-    try detached("SELECT count(*) FROM t GROUP BY a, b, c, d, a + b, a + c, a + d", error.ColumnCapacity, "(the columns limit, a build option)");
+    try detached("SELECT count(*) FROM t GROUP BY a, b, c, d, a + b, a + c, a + d", error.ColumnCapacity, "(the list_keys limit, a build option)");
     phase = "read context: query blocks";
     try detached("SELECT (SELECT 1) + (SELECT 2) + (SELECT 3) + (SELECT 4)", error.StatementTooComplex, "more than 4 query blocks (the subqueries limit)");
     try detached("SELECT (SELECT 1) + (SELECT 1) + (SELECT 1) + (SELECT 1) + (SELECT 1) + (SELECT 1) + (SELECT 1) + (SELECT 1)", error.StatementTooComplex, "more than 8 query blocks (twice the subqueries limit)");
     try detached("SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3", error.StatementTooComplex, "more than 4 query blocks (the subqueries limit)");
     try detached("WITH p AS (SELECT 1 AS v), q AS (SELECT 2 AS v), s AS (SELECT 3 AS v) SELECT p.v FROM p, q, s", error.StatementTooComplex, "more than 2 WITH queries (the ctes limit)");
     phase = "read context: result rows";
-    try detached("SELECT id FROM big WHERE id < 17", error.WorkspaceCapacity, result);
-    try detached("SELECT x.id FROM big x, t WHERE x.id < 17 AND t.a = 1", error.RowCapacity, result);
+    try detached("SELECT id, v, w, id, v, w, id, v FROM big WHERE id < 17", error.RowCapacity, result);
+    try detached("SELECT x.id, x.id, x.id, x.id, x.id, x.id, x.id, x.id FROM big x, t WHERE x.id < 17 AND t.a = 1", error.RowCapacity, result);
     phase = "read context: work rows";
     try detached("SELECT id FROM big", error.WorkspaceCapacity, "matched more than 32 rows");
     try detached("SELECT id, v FROM big WHERE w > 3 ORDER BY v", error.WorkspaceCapacity, "matched more than 32 rows");
@@ -325,8 +328,8 @@ fn readContext() !void {
     // refusal is its own.
     phase = "read context: no stale record";
     try context.execute(&db, "SELECT count(*) FROM big", .{ .csn = db.csn }, &read);
-    try check(context.errorReport(error.WorkspaceCapacity) == null and read.rows[0].cells[0].integer == 240);
-    try detached("SELECT id FROM big WHERE id < 17", error.WorkspaceCapacity, result);
+    try check(context.errorReport(error.WorkspaceCapacity) == null and read.row(0)[0].integer == 240);
+    try detached("SELECT id, v, w, id, v, w, id, v FROM big WHERE id < 17", error.RowCapacity, result);
 }
 
 pub fn main(init: std.process.Init) !void {

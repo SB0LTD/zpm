@@ -312,8 +312,9 @@ pub fn Eval(comptime config: types.Config) type {
         pub const Context = struct {
             source: []const u8,
             pool: *const Ast.Pool,
-            /// Single-table row (simple SELECT and DML): relation 0.
-            row: ?*const Row = null,
+            /// Single-table row (simple SELECT and DML): relation 0, at least
+            /// the table's column_count cells (not a config.columns array).
+            row: ?[*]const V.Cell = null,
             grouping_mask:u64=0,
             session: *const Session = &value_module.default_session,
             /// General engine: one row per FROM item plus the grouped row

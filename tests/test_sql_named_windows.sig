@@ -8,10 +8,10 @@ fn rows(source:[]const u8,expected:[]const [3]?[]const u8) !void {
  try check(result.row_count==expected.len and result.column_count==2);
  try check(std.mem.eql(u8,result.column_names[1].slice(),"value"));
  for(expected,0..) |wanted,i| {
-  try check(result.rows[i].cells[0].integer==try std.fmt.parseInt(i64,wanted[0].?,10));
+  try check(result.row(i)[0].integer==try std.fmt.parseInt(i64,wanted[0].?,10));
   const oid:u32=if(std.mem.eql(u8,wanted[2].?,"integer")) 23 else if(std.mem.eql(u8,wanted[2].?,"bigint")) 20 else if(std.mem.eql(u8,wanted[2].?,"text")) 25 else if(std.mem.eql(u8,wanted[2].?,"numeric")) 1700 else if(std.mem.eql(u8,wanted[2].?,"jsonb")) 3802 else if(std.mem.eql(u8,wanted[2].?,"date")) 1082 else if(std.mem.eql(u8,wanted[2].?,"timestamp without time zone")) 1114 else if(std.mem.eql(u8,wanted[2].?,"double precision")) 701 else return error.UnknownFixtureType;
   try check(sql.typeOid(result.column_types[1])==oid);
-  const cell=&result.rows[i].cells[1];
+  const cell=&result.row(i)[1];
   if(wanted[1]) |value| {var buffer:[DB.Io.format_bytes]u8=undefined;const got=try DB.Io.format(cell,false,&db.session,&buffer);
    if(!std.mem.eql(u8,got,value)) std.debug.print("{s}: row{d} got{s} want{s}\n",.{source,i,got,value});
    try check(std.mem.eql(u8,got,value));
@@ -29,11 +29,11 @@ fn equivalent(inline_sql:[]const u8,named_sql:[]const u8) !void {
  const Saved=struct{id:i64,is_null:bool,bytes:[128]u8=undefined,len:usize=0};
  var saved:[8]Saved=undefined;var buffer:[DB.Io.format_bytes]u8=undefined;
  try db.execute(inline_sql,&result);const count=result.row_count;const ty=result.column_types[1];try check(count<=saved.len);
- for(0..count) |i| {const cell=&result.rows[i].cells[1];saved[i]=.{.id=result.rows[i].cells[0].integer,.is_null=cell.*==.null_value};
+ for(0..count) |i| {const cell=&result.row(i)[1];saved[i]=.{.id=result.row(i)[0].integer,.is_null=cell.*==.null_value};
   if(!saved[i].is_null){const text=try DB.Io.format(cell,false,&db.session,&buffer);@memcpy(saved[i].bytes[0..text.len],text);saved[i].len=text.len;}
  }
  try db.execute(named_sql,&result);try check(result.row_count==count and result.column_types[1]==ty);
- for(0..count) |i| {try check(result.rows[i].cells[0].integer==saved[i].id);const cell=&result.rows[i].cells[1];try check((cell.*==.null_value)==saved[i].is_null);
+ for(0..count) |i| {try check(result.row(i)[0].integer==saved[i].id);const cell=&result.row(i)[1];try check((cell.*==.null_value)==saved[i].is_null);
   if(!saved[i].is_null) try check(std.mem.eql(u8,try DB.Io.format(cell,false,&db.session,&buffer),saved[i].bytes[0..saved[i].len]));
  }
 }
@@ -56,7 +56,7 @@ fn resources() !void {
  var limit:u64=1;while(limit<work):(limit+=1){control.reset(limit);try rejects(query,error.QueryWorkLimit);}
  control.reset(0);control.poll=cancel;try rejects(query,error.QueryCanceled);
 }
-const Small=sql.Database(.{.tables=1,.columns=4,.rows_per_table=2,.expr_nodes=32,.subqueries=4,.work_rows=32});
+const Small=sql.Database(.{.tables=1,.columns=4,.rows_per_table=2,.expr_nodes=32,.subqueries=4,.work_rows=32,.windows=16,.window_keys=8,.window_key_pool=16,.block_windows=4,.block_window_keys=8});
 var small:Small=.{};var small_result:Small.Result=.{};
 fn capacities() !void {
  var source:[2048]u8=undefined;var at:usize=0;
@@ -112,11 +112,11 @@ pub fn main() !void {
  try rows("SELECT 1 AS id,currval('key_seq') AS value",&.{.{"1","6","bigint"}});
  try db.execute("CREATE SEQUENCE scalar_key_seq",&result);
  try db.execute("SELECT id,rank() OVER n*10+row_number() OVER n AS value FROM w WINDOW n AS(ORDER BY (SELECT nextval('scalar_key_seq'))) ORDER BY id",&result);
- try check(result.row_count==6);var total:i64=0;for(0..6) |i| {total+=result.rows[i].cells[1].integer;}try check(total==81);
+ try check(result.row_count==6);var total:i64=0;for(0..6) |i| {total+=result.row(i)[1].integer;}try check(total==81);
  try rows("SELECT 1 AS id,currval('scalar_key_seq') AS value",&.{.{"1","1","bigint"}});
  try db.execute("CREATE SEQUENCE correlated_key_seq",&result);
  try db.execute("SELECT id,rank() OVER n*10+row_number() OVER n AS value FROM w WINDOW n AS(ORDER BY (SELECT nextval('correlated_key_seq')+w.id)) ORDER BY id",&result);
- try check(result.row_count==6);total=0;for(0..6) |i| {total+=result.rows[i].cells[1].integer;}try check(total==231);
+ try check(result.row_count==6);total=0;for(0..6) |i| {total+=result.row(i)[1].integer;}try check(total==231);
  try rows("SELECT 1 AS id,currval('correlated_key_seq') AS value",&.{.{"1","6","bigint"}});
  try rows("SELECT id,count(v) OVER n*1000+sum(v) OVER n AS value FROM w WINDOW n AS(ORDER BY id ROWS (SELECT 1 UNION SELECT 1) PRECEDING) ORDER BY id",&.{.{"1","1010","bigint"},.{"2","1010","bigint"},.{"3","1030","bigint"},.{"4","2070","bigint"},.{"5","2090","bigint"},.{"6","2110","bigint"}});
  std.debug.print("{{\"suite\":\"named-windows\",\"pass\":true,\"assertions\":{d}}}\n",.{assertions});

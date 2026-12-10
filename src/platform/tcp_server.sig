@@ -1,15 +1,23 @@
-//! Bounded nonblocking IPv4 TCP sockets for single-threaded servers (Layer 1).
+//! Bounded nonblocking IPv4/IPv6 TCP sockets for single-threaded servers (Layer 1).
 //! Caller-owned receive/send buffers; no allocator and no background threads.
 //! The small wait wrapper uses Winsock select or native POSIX poll.
 //! The caller-backed wait uses WSAPoll, Linux syscalls or Darwin libSystem.
+//! Native SB0 uses the kernel TCP device on the net_obj handle (sb0_abi
+//! revision 1, via sb0/sys.sig): sockets are kernel ids, the pollfd-shaped
+//! tcp_poll never blocks, so waits park the thread between polls. SB0 has
+//! no ephemeral listen (port 0 is BindFailed) and no peek (peerClosed is
+//! true once the peer sent FIN, even with unread bytes).
 const std = @import("std");
 const builtin = @import("builtin");
 const win = @import("win32.sig");
 const linux = std.os.linux;
 const darwin = std.c;
 const is_windows = builtin.os.tag == .windows;
+const is_sb0 = builtin.os.tag == .sb0;
+/// Named module so one file serves every platform module of an SB0 build.
+const sb0 = if (builtin.os.tag == .sb0) @import("sb0_sys") else struct {};
 
-pub const Socket = if (is_windows) win.SOCKET else linux.fd_t;
+pub const Socket = if (is_windows) win.SOCKET else if (is_sb0) i32 else linux.fd_t;
 pub const invalid_socket: Socket = if (is_windows) win.INVALID_SOCKET else -1;
 
 /// The Linux CPU that most recently received packets for this socket.
@@ -24,7 +32,7 @@ pub fn incomingCpu(socket: Socket) ?usize {
 /// Capacity of the legacy stack-backed wait wrapper. Winsock select reserves
 /// one additional descriptor for the listener.
 pub const max_clients: usize = 63;
-pub const WaitDescriptor = if (is_windows) win.WSAPOLLFD else if (builtin.os.tag == .macos) darwin.pollfd else linux.pollfd;
+pub const WaitDescriptor = if (is_windows) win.WSAPOLLFD else if (is_sb0) sb0.PollItem else if (builtin.os.tag == .macos) darwin.pollfd else linux.pollfd;
 pub const Error = error{
     UnsupportedPlatform,
     StartupFailed,
@@ -38,6 +46,8 @@ pub const Error = error{
     WaitFailed,
     InvalidSet,
     AddressFailed,
+    /// No local interface has the address, or its family is unavailable.
+    AddressUnavailable,
 };
 
 /// Pair each successful init with deinit; Winsock maintains its own refcount.
@@ -45,69 +55,430 @@ pub fn init() Error!void {
     if (is_windows) {
         var data: win.WSADATA = .{};
         if (win.WSAStartup(0x0202, &data) != 0) return error.StartupFailed;
-    } else if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.UnsupportedPlatform;
+    } else if (builtin.os.tag != .linux and builtin.os.tag != .macos and !is_sb0) return error.UnsupportedPlatform;
 }
 
 pub fn deinit() void {
     if (is_windows) _ = win.WSACleanup();
 }
 
+/// An IPv4 or IPv6 host address. IPv4 occupies bytes[0..4]. Text forms are
+/// bounded (max_text bytes) and need no allocation.
+pub const Address = struct {
+    family: Family = .ipv4,
+    bytes: [16]u8 = @splat(0),
+    /// IPv6 zone (interface index) for link-local addresses; 0 otherwise.
+    scope_id: u32 = 0,
+
+    pub const Family = enum { ipv4, ipv6 };
+    /// "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255%4294967295"
+    pub const max_text = 56;
+    pub const any_ipv4: Address = .ipv4(.{ 0, 0, 0, 0 });
+    pub const loopback_ipv4: Address = .ipv4(.{ 127, 0, 0, 1 });
+    pub const any_ipv6: Address = .ipv6(@splat(0));
+    pub const loopback_ipv6: Address = .ipv6(.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 });
+
+    pub fn ipv4(octets: [4]u8) Address {
+        var bytes: [16]u8 = @splat(0);
+        bytes[0..4].* = octets;
+        return .{ .family = .ipv4, .bytes = bytes };
+    }
+
+    pub fn ipv6(bytes: [16]u8) Address {
+        return .{ .family = .ipv6, .bytes = bytes };
+    }
+
+    pub fn eql(a: Address, b: Address) bool {
+        return a.family == b.family and a.scope_id == b.scope_id and
+            std.mem.eql(u8, a.bytes[0..a.byteLen()], b.bytes[0..b.byteLen()]);
+    }
+
+    fn byteLen(self: Address) usize {
+        return if (self.family == .ipv4) 4 else 16;
+    }
+
+    /// The IPv4 address an IPv4-mapped IPv6 address (::ffff:a.b.c.d) carries,
+    /// as reported for IPv4 peers of a dual-stack listener.
+    pub fn ipv4Mapped(self: Address) ?[4]u8 {
+        if (self.family != .ipv6) return null;
+        const prefix = [12]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
+        if (!std.mem.eql(u8, self.bytes[0..12], &prefix)) return null;
+        return self.bytes[12..16].*;
+    }
+
+    /// 127.0.0.0/8, ::1 and IPv4-mapped 127.0.0.0/8.
+    pub fn isLoopback(self: Address) bool {
+        if (self.family == .ipv4) return self.bytes[0] == 127;
+        if (self.ipv4Mapped()) |octets| return octets[0] == 127;
+        return std.mem.eql(u8, &self.bytes, &loopback_ipv6.bytes);
+    }
+
+    /// 0.0.0.0 or :: (every local address of the family).
+    pub fn isUnspecified(self: Address) bool {
+        for (self.bytes[0..self.byteLen()]) |byte| if (byte != 0) return false;
+        return true;
+    }
+
+    /// Dotted IPv4, or IPv6 with at most one "::", an optional trailing
+    /// dotted IPv4 and an optional numeric "%zone". Square brackets are
+    /// accepted around IPv6. Host names are not resolved here.
+    pub fn parse(text: []const u8) ?Address {
+        var body = text;
+        if (body.len >= 2 and body[0] == '[' and body[body.len - 1] == ']') body = body[1 .. body.len - 1];
+        if (std.mem.indexOfScalar(u8, body, ':') == null) {
+            if (body.len != text.len) return null;
+            return .ipv4(parseIpv4(body) orelse return null);
+        }
+        var scope: u32 = 0;
+        if (std.mem.indexOfScalar(u8, body, '%')) |at| {
+            const zone = body[at + 1 ..];
+            if (zone.len == 0 or zone.len > 10) return null;
+            scope = std.fmt.parseInt(u32, zone, 10) catch return null;
+            body = body[0..at];
+        }
+        var result: Address = .ipv6(parseIpv6(body) orelse return null);
+        result.scope_id = scope;
+        return result;
+    }
+
+    fn parseIpv4(text: []const u8) ?[4]u8 {
+        var octets: [4]u8 = undefined;
+        var part: usize = 0;
+        var start: usize = 0;
+        var index: usize = 0;
+        while (index <= text.len) : (index += 1) {
+            if (index != text.len and text[index] != '.') {
+                if (text[index] < '0' or text[index] > '9') return null;
+                continue;
+            }
+            const digits = text[start..index];
+            if (part == 4 or digits.len == 0 or digits.len > 3 or (digits.len > 1 and digits[0] == '0')) return null;
+            const value = std.fmt.parseInt(u16, digits, 10) catch return null;
+            if (value > 255) return null;
+            octets[part] = @intCast(value);
+            part += 1;
+            start = index + 1;
+        }
+        return if (part == 4) octets else null;
+    }
+
+    fn parseIpv6(text: []const u8) ?[16]u8 {
+        if (text.len < 2) return null;
+        var groups: [8]u16 = @splat(0);
+        var count: usize = 0;
+        var gap: ?usize = null;
+        var index: usize = 0;
+        if (std.mem.startsWith(u8, text, "::")) {
+            gap = 0;
+            index = 2;
+        } else if (text[0] == ':') return null;
+        while (index < text.len) {
+            const end = std.mem.indexOfScalarPos(u8, text, index, ':') orelse text.len;
+            const piece = text[index..end];
+            if (piece.len == 0) return null;
+            if (end == text.len and std.mem.indexOfScalar(u8, piece, '.') != null) {
+                if (count > 6) return null;
+                const octets = parseIpv4(piece) orelse return null;
+                groups[count] = @as(u16, octets[0]) << 8 | octets[1];
+                groups[count + 1] = @as(u16, octets[2]) << 8 | octets[3];
+                count += 2;
+                break;
+            }
+            if (piece.len > 4 or count == 8) return null;
+            groups[count] = std.fmt.parseInt(u16, piece, 16) catch return null;
+            count += 1;
+            if (end == text.len) break;
+            if (end + 1 < text.len and text[end + 1] == ':') {
+                if (gap != null) return null;
+                gap = count;
+                index = end + 2;
+            } else {
+                if (end + 1 == text.len) return null;
+                index = end + 1;
+            }
+        }
+        if (gap) |at| {
+            if (count == 8) return null;
+            const tail = count - at;
+            var moved: usize = 0;
+            while (moved < tail) : (moved += 1) groups[7 - moved] = groups[count - 1 - moved];
+            for (groups[at .. 8 - tail]) |*group| group.* = 0;
+        } else if (count != 8) return null;
+        var bytes: [16]u8 = undefined;
+        for (groups, 0..) |group, slot| {
+            bytes[slot * 2] = @intCast(group >> 8);
+            bytes[slot * 2 + 1] = @truncate(group);
+        }
+        return bytes;
+    }
+
+    /// Dotted IPv4, or RFC 5952 IPv6 (lowercase, longest zero run as "::",
+    /// IPv4-mapped as ::ffff:a.b.c.d) with "%zone" when scoped.
+    pub fn format(self: Address, buffer: []u8) error{NoSpaceLeft}![]const u8 {
+        if (self.family == .ipv4)
+            return std.fmt.bufPrint(buffer, "{d}.{d}.{d}.{d}", .{ self.bytes[0], self.bytes[1], self.bytes[2], self.bytes[3] });
+        var writer: FixedText = .{ .buffer = buffer };
+        if (self.ipv4Mapped()) |octets| {
+            try writer.print("::ffff:{d}.{d}.{d}.{d}", .{ octets[0], octets[1], octets[2], octets[3] });
+        } else {
+            var groups: [8]u16 = undefined;
+            for (&groups, 0..) |*group, slot| group.* = @as(u16, self.bytes[slot * 2]) << 8 | self.bytes[slot * 2 + 1];
+            var best_start: usize = 8;
+            var best_len: usize = 0;
+            var slot: usize = 0;
+            while (slot < 8) {
+                if (groups[slot] != 0) {
+                    slot += 1;
+                    continue;
+                }
+                const start = slot;
+                while (slot < 8 and groups[slot] == 0) slot += 1;
+                if (slot - start > best_len) {
+                    best_start = start;
+                    best_len = slot - start;
+                }
+            }
+            if (best_len < 2) best_start = 8;
+            slot = 0;
+            while (slot < 8) {
+                if (slot == best_start) {
+                    try writer.print("::", .{});
+                    slot += best_len;
+                    continue;
+                }
+                if (slot != 0 and slot != best_start + best_len) try writer.print(":", .{});
+                try writer.print("{x}", .{groups[slot]});
+                slot += 1;
+            }
+        }
+        if (self.scope_id != 0) try writer.print("%{d}", .{self.scope_id});
+        return buffer[0..writer.end];
+    }
+};
+
+const FixedText = struct {
+    buffer: []u8,
+    end: usize = 0,
+    fn print(self: *FixedText, comptime layout: []const u8, values: anytype) error{NoSpaceLeft}!void {
+        const text = try std.fmt.bufPrint(self.buffer[self.end..], layout, values);
+        self.end += text.len;
+    }
+};
+
+/// An address and TCP port, as bound or connected.
+pub const Endpoint = struct {
+    address: Address,
+    port: u16,
+
+    /// "a.b.c.d:port" or "[ipv6]:port".
+    pub const max_text = Address.max_text + 8;
+
+    pub fn format(self: Endpoint, buffer: []u8) error{NoSpaceLeft}![]const u8 {
+        if (self.address.family == .ipv4) {
+            const host = try self.address.format(buffer);
+            const tail = try std.fmt.bufPrint(buffer[host.len..], ":{d}", .{self.port});
+            return buffer[0 .. host.len + tail.len];
+        }
+        if (buffer.len < 2) return error.NoSpaceLeft;
+        buffer[0] = '[';
+        const host = try self.address.format(buffer[1..]);
+        const tail = try std.fmt.bufPrint(buffer[1 + host.len ..], "]:{d}", .{self.port});
+        return buffer[0 .. 1 + host.len + tail.len];
+    }
+};
+
+pub const ListenOptions = struct {
+    /// IPv6 listeners accept only IPv6 (IPV6_V6ONLY). False makes "::" a
+    /// dual-stack listener whose IPv4 peers appear IPv4-mapped; it then
+    /// conflicts with an IPv4 listener on the same port.
+    ipv6_only: bool = true,
+};
+
+const In4 = if (is_windows) win.sockaddr_in else if (builtin.os.tag == .macos) darwin.sockaddr.in else linux.sockaddr.in;
+const In6 = if (is_windows) win.sockaddr_in6 else if (builtin.os.tag == .macos) darwin.sockaddr.in6 else linux.sockaddr.in6;
+const SocketAddress = extern union { v4: In4, v6: In6 };
+const family_ipv4: c_int = if (is_windows) win.AF_INET else if (builtin.os.tag == .macos) darwin.AF.INET else linux.AF.INET;
+const family_ipv6: c_int = if (is_windows) win.AF_INET6 else if (builtin.os.tag == .macos) darwin.AF.INET6 else linux.AF.INET6;
+
+fn socketAddress(address: Address, port: u16, storage: *SocketAddress) u32 {
+    if (address.family == .ipv4) {
+        const octets: [4]u8 = address.bytes[0..4].*;
+        storage.* = .{ .v4 = if (is_windows)
+            .{ .sin_port = networkPort(port), .sin_addr = @bitCast(octets) }
+        else
+            .{ .port = networkPort(port), .addr = @bitCast(octets) } };
+        return @sizeOf(In4);
+    }
+    storage.* = .{ .v6 = .{ .port = networkPort(port), .flowinfo = 0, .addr = address.bytes, .scope_id = address.scope_id } };
+    return @sizeOf(In6);
+}
+
+fn decodeAddress(storage: *const SocketAddress) Error!Endpoint {
+    const family: c_int = if (is_windows) storage.v4.sin_family else storage.v4.family;
+    if (family == family_ipv4) {
+        const port = if (is_windows) storage.v4.sin_port else storage.v4.port;
+        const raw: u32 = if (is_windows) storage.v4.sin_addr else storage.v4.addr;
+        return .{ .address = .ipv4(@bitCast(raw)), .port = networkPort(port) };
+    }
+    if (family != family_ipv6) return error.AddressFailed;
+    var address: Address = .ipv6(storage.v6.addr);
+    address.scope_id = storage.v6.scope_id;
+    return .{ .address = address, .port = networkPort(storage.v6.port) };
+}
+
 /// Listen on the exact IPv4 address supplied by the application. Port 0 asks
 /// the OS for an ephemeral port; use localPort to retrieve it.
 pub fn listen(address: [4]u8, port: u16) Error!Socket {
+    return listenOn(.ipv4(address), port, .{});
+}
+
+/// Listen on an IPv4 or IPv6 address (unspecified = every local address of
+/// that family). Windows sets SO_EXCLUSIVEADDRUSE: no other socket can bind
+/// the port's address while this listener exists, not even with
+/// SO_REUSEADDR or a more specific address. Linux and macOS set SO_REUSEADDR
+/// (a restart may bind over TIME_WAIT); a second live listener on the same
+/// address and port still fails. BindFailed means the address is in use;
+/// AddressUnavailable means no local interface has it, or the address
+/// family (IPv6) is not available on this host.
+pub fn listenOn(address: Address, port: u16, options: ListenOptions) Error!Socket {
+    var storage: SocketAddress = undefined;
+    const size = socketAddress(address, port, &storage);
+    const family = if (address.family == .ipv4) family_ipv4 else family_ipv6;
+    const v6only: c_int = @intFromBool(options.ipv6_only);
     if (is_windows) {
-        const fd = win.socket(win.AF_INET, win.SOCK_STREAM, win.IPPROTO_TCP);
-        if (fd == invalid_socket) return error.SocketFailed;
+        const fd = win.socket(family, win.SOCK_STREAM, win.IPPROTO_TCP);
+        if (fd == invalid_socket) return if (win.WSAGetLastError() == 10047) error.AddressUnavailable else error.SocketFailed;
         errdefer close(fd);
         try nonblocking(fd);
-        var addr: win.sockaddr_in = .{ .sin_port = networkPort(port), .sin_addr = @bitCast(address) };
-        if (win.bind(fd, &addr, @sizeOf(win.sockaddr_in)) != 0) return error.BindFailed;
+        const exclusive: c_int = 1;
+        if (win.setsockopt(fd, win.SOL_SOCKET, win.SO_EXCLUSIVEADDRUSE, &exclusive, @sizeOf(c_int)) != 0) return error.ConfigureFailed;
+        if (address.family == .ipv6 and win.setsockopt(fd, win.IPPROTO_IPV6, win.IPV6_V6ONLY, &v6only, @sizeOf(c_int)) != 0)
+            return error.ConfigureFailed;
+        if (win.bind(fd, @ptrCast(&storage), @intCast(size)) != 0)
+            return if (win.WSAGetLastError() == 10049) error.AddressUnavailable else error.BindFailed;
         if (win.listen(fd, 128) != 0) return error.ListenFailed;
         return fd;
     } else if (builtin.os.tag == .linux) {
-        const rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, linux.IPPROTO.TCP);
-        if (linux.errno(rc) != .SUCCESS) return error.SocketFailed;
+        const rc = linux.socket(@intCast(family), linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, linux.IPPROTO.TCP);
+        switch (linux.errno(rc)) {
+            .SUCCESS => {},
+            .AFNOSUPPORT => return error.AddressUnavailable,
+            else => return error.SocketFailed,
+        }
         const fd: Socket = @intCast(rc);
         errdefer close(fd);
         const enabled: c_int = 1;
         if (linux.errno(linux.setsockopt(fd, linux.SOL.SOCKET, linux.SO.REUSEADDR, @ptrCast(&enabled), @sizeOf(c_int))) != .SUCCESS)
             return error.ConfigureFailed;
-        const addr: linux.sockaddr.in = .{ .port = networkPort(port), .addr = @bitCast(address) };
-        if (linux.errno(linux.bind(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.in))) != .SUCCESS) return error.BindFailed;
+        if (address.family == .ipv6 and linux.errno(linux.setsockopt(fd, linux.IPPROTO.IPV6, linux.IPV6.V6ONLY, @ptrCast(&v6only), @sizeOf(c_int))) != .SUCCESS)
+            return error.ConfigureFailed;
+        switch (linux.errno(linux.bind(fd, @ptrCast(&storage), size))) {
+            .SUCCESS => {},
+            .ADDRNOTAVAIL => return error.AddressUnavailable,
+            else => return error.BindFailed,
+        }
         if (linux.errno(linux.listen(fd, 128)) != .SUCCESS) return error.ListenFailed;
         return fd;
     } else if (builtin.os.tag == .macos) {
-        const fd = darwin.socket(darwin.AF.INET, darwin.SOCK.STREAM, darwin.IPPROTO.TCP);
-        if (fd < 0) return error.SocketFailed;
+        const fd = darwin.socket(@intCast(family), darwin.SOCK.STREAM, darwin.IPPROTO.TCP);
+        if (fd < 0) return if (darwin.errno(fd) == .AFNOSUPPORT) error.AddressUnavailable else error.SocketFailed;
         errdefer close(fd);
         try nonblocking(fd);
         const enabled: c_int = 1;
         if (darwin.setsockopt(fd, darwin.SOL.SOCKET, darwin.SO.REUSEADDR, &enabled, @sizeOf(c_int)) != 0) return error.ConfigureFailed;
-        const addr: darwin.sockaddr.in = .{ .port = networkPort(port), .addr = @bitCast(address) };
-        if (darwin.bind(fd, @ptrCast(&addr), @sizeOf(darwin.sockaddr.in)) != 0) return error.BindFailed;
+        if (address.family == .ipv6 and darwin.setsockopt(fd, darwin.IPPROTO.IPV6, darwin.IPV6.V6ONLY, &v6only, @sizeOf(c_int)) != 0)
+            return error.ConfigureFailed;
+        if (darwin.bind(fd, @ptrCast(&storage), size) != 0)
+            return if (darwin.errno(@as(c_int, -1)) == .ADDRNOTAVAIL) error.AddressUnavailable else error.BindFailed;
         if (darwin.listen(fd, 128) != 0) return error.ListenFailed;
         return fd;
+    } else if (is_sb0) {
+        // The SB0 ABI revision 1 TCP device is IPv4 only.
+        if (address.family != .ipv4) return error.AddressUnavailable;
+        return switch (sb0.tcpListen(address.bytes[0..4].*, port, 128)) {
+            .ok => |id| sb0Id(id) orelse error.SocketFailed,
+            .would_block => error.ListenFailed,
+            .failed => |status| switch (status) {
+                .not_supported => error.UnsupportedPlatform,
+                // invalid_argument: port 0 (the SB0 ABI has no ephemeral listen).
+                .already_exists, .resource_busy, .permission_denied, .invalid_argument => error.BindFailed,
+                .quota_exceeded, .out_of_memory => error.SocketFailed,
+                else => error.ListenFailed,
+            },
+        };
     } else return error.UnsupportedPlatform;
 }
 
+/// Kernel ids are small non-negative integers; anything else is a broken reply.
+fn sb0Id(value: u64) ?Socket {
+    return if (value <= 0x7fffffff) @intCast(value) else null;
+}
+
 pub fn localPort(fd: Socket) Error!u16 {
+    return (try localEndpoint(fd)).port;
+}
+
+/// The address and port a socket is bound to (a listener's actual address).
+pub fn localEndpoint(fd: Socket) Error!Endpoint {
+    return socketName(fd, false);
+}
+
+/// The connected peer's address and port.
+pub fn peerEndpoint(fd: Socket) Error!Endpoint {
+    return socketName(fd, true);
+}
+
+fn socketName(fd: Socket, peer: bool) Error!Endpoint {
+    var storage: SocketAddress = std.mem.zeroes(SocketAddress);
+    if (is_windows) {
+        var size: c_int = @sizeOf(SocketAddress);
+        const rc = if (peer) win.getpeername(fd, @ptrCast(&storage), &size) else win.getsockname(fd, @ptrCast(&storage), &size);
+        if (rc != 0) return error.AddressFailed;
+    } else if (builtin.os.tag == .linux) {
+        var size: linux.socklen_t = @sizeOf(SocketAddress);
+        const rc = if (peer) linux.getpeername(fd, @ptrCast(&storage), &size) else linux.getsockname(fd, @ptrCast(&storage), &size);
+        if (linux.errno(rc) != .SUCCESS) return error.AddressFailed;
+    } else if (builtin.os.tag == .macos) {
+        var size: darwin.socklen_t = @sizeOf(SocketAddress);
+        const rc = if (peer) darwin.getpeername(fd, @ptrCast(&storage), &size) else darwin.getsockname(fd, @ptrCast(&storage), &size);
+        if (rc != 0) return error.AddressFailed;
+    } else if (is_sb0) {
+        const endpoints = sb0.tcpEndpoints(fd) orelse return error.AddressFailed;
+        const ip = if (peer) endpoints.remote_ip else endpoints.local_ip;
+        const port = if (peer) endpoints.remote_port else endpoints.local_port;
+        if (port == 0) return error.AddressFailed;
+        return .{ .address = .ipv4(ip), .port = port };
+    } else return error.UnsupportedPlatform;
+    return decodeAddress(&storage);
+}
+
+/// The connected peer's IPv4 address (network byte order), or null when
+/// the socket has no IPv4 peer or the query fails.
+pub fn peerIpv4(fd: Socket) ?[4]u8 {
+    if (fd == invalid_socket) return null;
     if (is_windows) {
         var addr: win.sockaddr_in = .{};
         var size: c_int = @sizeOf(win.sockaddr_in);
-        if (win.getsockname(fd, &addr, &size) != 0) return error.AddressFailed;
-        return networkPort(addr.sin_port);
+        if (WinPeer.getpeername(fd, &addr, &size) != 0 or addr.sin_family != win.AF_INET) return null;
+        return @bitCast(addr.sin_addr);
     } else if (builtin.os.tag == .linux) {
         var addr: linux.sockaddr.in = .{ .port = 0, .addr = 0 };
         var size: linux.socklen_t = @sizeOf(linux.sockaddr.in);
-        if (linux.errno(linux.getsockname(fd, @ptrCast(&addr), &size)) != .SUCCESS) return error.AddressFailed;
-        return networkPort(addr.port);
+        if (linux.errno(linux.getpeername(fd, @ptrCast(&addr), &size)) != .SUCCESS or addr.family != linux.AF.INET) return null;
+        return @bitCast(addr.addr);
     } else if (builtin.os.tag == .macos) {
         var addr: darwin.sockaddr.in = .{ .port = 0, .addr = 0 };
         var size: darwin.socklen_t = @sizeOf(darwin.sockaddr.in);
-        if (darwin.getsockname(fd, @ptrCast(&addr), &size) != 0) return error.AddressFailed;
-        return networkPort(addr.port);
-    } else return error.UnsupportedPlatform;
+        if (darwin.getpeername(fd, @ptrCast(&addr), &size) != 0 or addr.family != darwin.AF.INET) return null;
+        return @bitCast(addr.addr);
+    } else if (is_sb0) {
+        return sb0.tcpPeerIpv4(fd);
+    }
+    return null;
 }
+const WinPeer = struct {
+    extern "ws2_32" fn getpeername(win.SOCKET, *win.sockaddr_in, *c_int) callconv(.winapi) c_int;
+};
 
 /// Linux's stable kernel identity for this socket, across file descriptor
 /// reuse. Other platforms and unavailable socket options have no cookie.
@@ -171,6 +542,13 @@ pub fn accept(listener: Socket) Error!?Socket {
             const enabled: c_int = 1;
             if (darwin.setsockopt(fd, darwin.IPPROTO.TCP, darwin.TCP.NODELAY, &enabled, @sizeOf(c_int)) != 0) return error.ConfigureFailed;
             return fd;
+        } else if (is_sb0) {
+            // Kernel connections are nonblocking and send without Nagle delay.
+            return switch (sb0.tcpAccept(listener)) {
+                .ok => |id| sb0Id(id) orelse error.AcceptFailed,
+                .would_block => null,
+                .failed => |status| if (status == .interrupted) continue else error.AcceptFailed,
+            };
         } else return error.UnsupportedPlatform;
     }
 }
@@ -203,6 +581,12 @@ pub fn recv(fd: Socket, buf: []u8) Error!?usize {
                 .INTR => continue,
                 else => return error.ReceiveFailed,
             }
+        } else if (is_sb0) {
+            return switch (sb0.tcpRead(fd, buf)) {
+                .ok => |n| if (n <= buf.len) @intCast(n) else error.ReceiveFailed,
+                .would_block => null,
+                .failed => |status| if (status == .interrupted) continue else error.ReceiveFailed,
+            };
         } else return error.UnsupportedPlatform;
     }
 }
@@ -236,6 +620,12 @@ pub fn send(fd: Socket, buf: []const u8) Error!?usize {
                 .INTR => continue,
                 else => return error.SendFailed,
             }
+        } else if (is_sb0) {
+            return switch (sb0.tcpWrite(fd, buf)) {
+                .ok => |n| if (n <= buf.len) @intCast(n) else error.SendFailed,
+                .would_block => null,
+                .failed => |status| if (status == .interrupted) continue else error.SendFailed,
+            };
         } else return error.UnsupportedPlatform;
     }
 }
@@ -272,6 +662,12 @@ pub fn peerClosed(fd: Socket) bool {
             .AGAIN, .INTR => false,
             else => true,
         };
+    } else if (is_sb0) {
+        // The SB0 TCP device has no peek: a peer that finished sending
+        // (FIN) or a gone connection counts as closed even with unread bytes.
+        _ = &byte;
+        const events = sb0.tcpEvents(fd) orelse return true;
+        return events.peer_closed or events.hangup or events.invalid;
     }
     return false;
 }
@@ -286,6 +682,8 @@ pub fn close(fd: Socket) void {
     } else if (builtin.os.tag == .macos) {
         // A retry could close a descriptor reused by another operation.
         _ = darwin.close(fd);
+    } else if (is_sb0) {
+        sb0.tcpClose(fd);
     }
 }
 
@@ -344,8 +742,8 @@ pub fn waitMasked(listener: Socket, clients: []const Socket, readable: []bool, w
 pub fn waitMaskedWithScratch(listener: Socket, clients: []const Socket, readable: []bool, writable: []bool, timeout_ms: u32, scratch: []WaitDescriptor) Error!bool {
     if (clients.len != readable.len or clients.len != writable.len or
         clients.len >= std.math.maxInt(u32) or scratch.len <= clients.len) return error.InvalidSet;
-    if (comptime !is_windows and builtin.os.tag != .linux and builtin.os.tag != .macos) return error.UnsupportedPlatform;
-    const Poll = if (is_windows) win.SOCKET_POLL else if (builtin.os.tag == .macos) darwin.POLL else linux.POLL;
+    if (comptime !is_windows and builtin.os.tag != .linux and builtin.os.tag != .macos and !is_sb0) return error.UnsupportedPlatform;
+    const Poll = if (is_windows) win.SOCKET_POLL else if (is_sb0) sb0.POLL else if (builtin.os.tag == .macos) darwin.POLL else linux.POLL;
     // Winsock's priority band is the exceptional condition monitored by the
     // small select wrapper. It also supplies interest on write-blocked sockets.
     const priority: i16 = if (is_windows) win.SOCKET_POLL.RDBAND else 0;
@@ -365,6 +763,12 @@ pub fn waitMaskedWithScratch(listener: Socket, clients: []const Socket, readable
         if (win.WSAPoll(descriptors.ptr, @intCast(descriptors.len), timeout) == win.SOCKET_ERROR) {
             if (win.WSAGetLastError() == 10004) return false;
             return error.WaitFailed;
+        }
+    } else if (is_sb0) {
+        // Parks between non-blocking polls; slots with fd -1 come back clear.
+        switch (sb0.tcpPoll(descriptors, @intCast(timeout))) {
+            .ok, .would_block => {},
+            .failed => |status| if (status == .interrupted or status == .timeout) return false else return error.WaitFailed,
         }
     } else if (builtin.os.tag == .linux) {
         const rc = linux.poll(descriptors.ptr, descriptors.len, timeout);

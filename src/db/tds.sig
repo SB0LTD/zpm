@@ -352,7 +352,7 @@ pub fn Session(comptime DB: type) type {
         }
 
         pub fn requiredCapacity(self: *const Self) Error!usize {
-            return responseCapacityFor(self.result.rows.len);
+            return responseCapacityFor(self.result.boundRows());
         }
 
         pub fn begin(_: *Self, _: []u8) Error!usize {
@@ -671,8 +671,8 @@ pub fn Session(comptime DB: type) type {
             for (0..self.result.column_count) |column| {
                 if (try utf16Length(self.result.column_names[column].slice()) > 255) return error.UnsupportedValue;
             }
-            for (self.result.rows[0..self.result.row_count]) |*row| {
-                for (row.cells[0..self.result.column_count], 0..) |*cell, column| {
+            for (0..self.result.row_count) |row_index| {
+                for (self.result.row(row_index)[0..self.result.column_count], 0..) |*cell, column| {
                     if (self.fixedInt4(column) and
                         (cell.* != .integer or cell.integer < -2147483648 or cell.integer > 2147483647))
                         return error.UnsupportedValue;
@@ -718,9 +718,9 @@ pub fn Session(comptime DB: type) type {
                     try writer.byte(@intCast(try utf16Length(name)));
                     try writer.unicode(name);
                 }
-                for (self.result.rows[0..self.result.row_count]) |*row| {
+                for (0..self.result.row_count) |row_index| {
                     try writer.byte(0xd1);
-                    for (row.cells[0..self.result.column_count], 0..) |*cell, column| switch (cell.*) {
+                    for (self.result.row(row_index)[0..self.result.column_count], 0..) |*cell, column| switch (cell.*) {
                         .null_value => switch (self.result.column_types[column]) {
                             .integer, .integer32, .boolean, .date => try writer.byte(0),
                             else => try writer.number(0xffff, 2),

@@ -84,8 +84,8 @@ fn text(cell: *const DB.Cell) ![]const u8 {
 
 fn integer(target: *DB, source: []const u8) !i64 {
     try run(target, source);
-    try check(result.row_count == 1 and result.rows[0].cells[0] == .integer, @src());
-    return result.rows[0].cells[0].integer;
+    try check(result.row_count == 1 and result.row(0)[0] == .integer, @src());
+    return result.row(0)[0].integer;
 }
 
 /// `count` bytes of a repeating pattern.
@@ -159,9 +159,9 @@ fn storedText() !void {
     try logged(try std.fmt.bufPrint(&statement, "INSERT INTO docs (id, body, note) VALUES (1, '{s}', '{s}')", .{ body, body[0..1000] }));
     try run(&db, "SELECT body, note, length(body), length(note) FROM docs WHERE id = 1");
     try check(result.row_count == 1, @src());
-    try check(std.mem.eql(u8, try text(&result.rows[0].cells[0]), body), @src());
-    try check(std.mem.eql(u8, try text(&result.rows[0].cells[1]), body[0..1000]), @src());
-    try check(result.rows[0].cells[2].integer == 3000 and result.rows[0].cells[3].integer == 1000, @src());
+    try check(std.mem.eql(u8, try text(&result.row(0)[0]), body), @src());
+    try check(std.mem.eql(u8, try text(&result.row(0)[1]), body[0..1000]), @src());
+    try check(result.row(0)[2].integer == 3000 and result.row(0)[3].integer == 1000, @src());
     try check(db.valueHeapStats().used_blocks == 2, @src());
     // Doubled quotes and E'' escapes decode into statement scratch.
     var quoted: [2200]u8 = undefined;
@@ -172,10 +172,10 @@ fn storedText() !void {
     }
     try logged(try std.fmt.bufPrint(&statement, "INSERT INTO docs (id, body) VALUES (2, '{s}'), (3, E'{s}\\n')", .{ &quoted, body[0..500] }));
     try run(&db, "SELECT length(body), position('''' in body), substr(body, 20, 3) FROM docs WHERE id = 2");
-    try check(result.rows[0].cells[0].integer == 2100 and result.rows[0].cells[1].integer == 1, @src());
-    try check(std.mem.eql(u8, try text(&result.rows[0].cells[2]), "'qq"), @src());
+    try check(result.row(0)[0].integer == 2100 and result.row(0)[1].integer == 1, @src());
+    try check(std.mem.eql(u8, try text(&result.row(0)[2]), "'qq"), @src());
     try run(&db, "SELECT length(body), right(body, 1) = chr(10) FROM docs WHERE id = 3");
-    try check(result.rows[0].cells[0].integer == 501 and result.rows[0].cells[1].boolean, @src());
+    try check(result.row(0)[0].integer == 501 and result.row(0)[1].boolean, @src());
     // Comparisons, LIKE and equality against a long literal.
     try check(try integer(&db, try std.fmt.bufPrint(&statement, "SELECT id FROM docs WHERE body = '{s}'", .{body})) == 1, @src());
     try check(try integer(&db, "SELECT count(*) FROM docs WHERE body LIKE 'dkry%'") == 2, @src());
@@ -188,12 +188,12 @@ fn storedText() !void {
     try logged("UPDATE docs SET note = 'short' WHERE id = 1");
     try check(db.valueHeapStats().used_blocks == before, @src());
     try run(&db, "SELECT body FROM docs WHERE id = 1");
-    try check(std.mem.eql(u8, try text(&result.rows[0].cells[0]), body), @src());
+    try check(std.mem.eql(u8, try text(&result.row(0)[0]), body), @src());
     // UPDATE of the long column stores the new value.
     try logged("UPDATE docs SET body = body || 'xyz' WHERE id = 3");
     try run(&db, "SELECT length(body), right(body, 4) FROM docs WHERE id = 3");
-    try check(result.rows[0].cells[0].integer == 504, @src());
-    try check(std.mem.eql(u8, try text(&result.rows[0].cells[1]), "\nxyz"), @src());
+    try check(result.row(0)[0].integer == 504, @src());
+    try check(std.mem.eql(u8, try text(&result.row(0)[1]), "\nxyz"), @src());
 }
 
 /// A canonical (PostgreSQL output form) JSON document of about `target`
@@ -221,10 +221,10 @@ fn storedJson() !void {
     for ([_]*DB{ &db, &replica }) |target| {
         try run(target, "SELECT data, js, jsonb_typeof(data), data->'total', data #>> '{items,5,name}' FROM docs WHERE id = 10");
         try check(result.row_count == 1, @src());
-        try check(std.mem.eql(u8, try text(&result.rows[0].cells[0]), doc), @src());
-        try check(std.mem.eql(u8, try text(&result.rows[0].cells[1]), doc), @src());
-        try check(std.mem.eql(u8, try text(&result.rows[0].cells[2]), "object"), @src());
-        try check(std.mem.eql(u8, try text(&result.rows[0].cells[4]), "item-5-abcdefghijklmnopqrstuvwxyz"), @src());
+        try check(std.mem.eql(u8, try text(&result.row(0)[0]), doc), @src());
+        try check(std.mem.eql(u8, try text(&result.row(0)[1]), doc), @src());
+        try check(std.mem.eql(u8, try text(&result.row(0)[2]), "object"), @src());
+        try check(std.mem.eql(u8, try text(&result.row(0)[4]), "item-5-abcdefghijklmnopqrstuvwxyz"), @src());
         try check(try integer(target, "SELECT count(*) FROM docs WHERE data @> '{\"items\": [{\"id\": 17}]}'") == 1, @src());
     }
 }
@@ -245,10 +245,10 @@ fn storedBytea() !void {
     for ([_]*DB{ &db, &replica }) |target| {
         // (length(bytea) is not an engine function yet; the outputs show the bytes.)
         try run(target, "SELECT raw, raw || '\\x0102'::bytea, raw || ''::bytea = raw FROM docs WHERE id = 20");
-        try check(std.mem.eql(u8, try text(&result.rows[0].cells[0]), &hex), @src());
-        const longer = try text(&result.rows[0].cells[1]);
+        try check(std.mem.eql(u8, try text(&result.row(0)[0]), &hex), @src());
+        const longer = try text(&result.row(0)[1]);
         try check(longer.len == hex.len + 4 and std.mem.eql(u8, longer[0..hex.len], &hex) and std.mem.eql(u8, longer[hex.len..], "0102"), @src());
-        try check(result.rows[0].cells[2].boolean, @src());
+        try check(result.row(0)[2].boolean, @src());
     }
     try check(try integer(&db, try std.fmt.bufPrint(&statement, "SELECT id FROM docs WHERE raw = '{s}'::bytea", .{&hex})) == 20, @src());
 }
@@ -285,24 +285,24 @@ fn computed() !void {
     try check(try integer(&db, "SELECT length(repeat('ab', 300000))") == 600000, @src());
     try check(try integer(&db, "SELECT length(upper(repeat('ab', 1000)) || lower('XY'))") == 2002, @src());
     try run(&db, "SELECT right(upper(repeat('ab', 1000)), 3), left(replace(repeat('ab', 1000), 'b', 'cd'), 5), length(lpad('x', 5000, 'yz'))");
-    try check(std.mem.eql(u8, try text(&result.rows[0].cells[0]), "BAB"), @src());
-    try check(std.mem.eql(u8, try text(&result.rows[0].cells[1]), "acdac"), @src());
-    try check(result.rows[0].cells[2].integer == 5000, @src());
+    try check(std.mem.eql(u8, try text(&result.row(0)[0]), "BAB"), @src());
+    try check(std.mem.eql(u8, try text(&result.row(0)[1]), "acdac"), @src());
+    try check(result.row(0)[2].integer == 5000, @src());
     try logged("CREATE TABLE items (id INT PRIMARY KEY, name TEXT)");
     var at: usize = 0;
     at += (try std.fmt.bufPrint(statement[at..], "INSERT INTO items VALUES ", .{})).len;
     for (0..60) |index| at += (try std.fmt.bufPrint(statement[at..], "{s}({d}, 'name-{d}-abcdefghijklmnopqrstuvwxyz')", .{ if (index == 0) "" else ", ", index, index })).len;
     try logged(statement[0..at]);
     try run(&db, "SELECT length(string_agg(name, ',' ORDER BY id)), length(json_agg(name ORDER BY id)::text), jsonb_array_length(jsonb_agg(name)), string_agg(name, ',' ORDER BY id) FROM items");
-    try check(result.rows[0].cells[0].integer > 2000 and result.rows[0].cells[1].integer > 2000 and result.rows[0].cells[2].integer == 60, @src());
-    try check(std.mem.startsWith(u8, try text(&result.rows[0].cells[3]), "name-0-abcdefghijklmnopqrstuvwxyz,name-1-"), @src());
+    try check(result.row(0)[0].integer > 2000 and result.row(0)[1].integer > 2000 and result.row(0)[2].integer == 60, @src());
+    try check(std.mem.startsWith(u8, try text(&result.row(0)[3]), "name-0-abcdefghijklmnopqrstuvwxyz,name-1-"), @src());
     // A computed value is stored out of line like a literal.
     try logged("INSERT INTO docs (id, body, data) SELECT 40, string_agg(name, ';' ORDER BY id), jsonb_agg(name ORDER BY id) FROM items");
     for ([_]*DB{ &db, &replica }) |target| {
         try run(target, "SELECT length(body), data->>59, jsonb_array_length(data) FROM docs WHERE id = 40");
-        try check(result.rows[0].cells[0].integer > 2000, @src());
-        try check(std.mem.eql(u8, try text(&result.rows[0].cells[1]), "name-59-abcdefghijklmnopqrstuvwxyz"), @src());
-        try check(result.rows[0].cells[2].integer == 60, @src());
+        try check(result.row(0)[0].integer > 2000, @src());
+        try check(std.mem.eql(u8, try text(&result.row(0)[1]), "name-59-abcdefghijklmnopqrstuvwxyz"), @src());
+        try check(result.row(0)[2].integer == 60, @src());
     }
     // One value beyond the bound per-value limit (2 MB here) is 54000.
     try expectError(error.ProgramLimitExceeded, db.execute("SELECT repeat('x', 3000000)", &result), @src());
@@ -335,7 +335,7 @@ fn reclamation() !void {
     try run(&db, "DELETE FROM churn");
     // Earlier documents survived every collection.
     try run(&db, "SELECT data FROM docs WHERE id = 10");
-    try check(std.mem.eql(u8, try text(&result.rows[0].cells[0]), try jsonDocument(&document, 1_000_000)), @src());
+    try check(std.mem.eql(u8, try text(&result.row(0)[0]), try jsonDocument(&document, 1_000_000)), @src());
 }
 
 var fresh: DB = .{};
@@ -397,7 +397,7 @@ fn copiesAndResults() !void {
     copy_result.bindValueMemory(&tiny);
     try expectError(error.WorkspaceCapacity, copy.execute("SELECT body FROM docs WHERE id = 2", &copy_result), @src());
     try copy.execute("SELECT id FROM docs WHERE id = 2", &copy_result);
-    try check(copy_result.rows[0].cells[0].integer == 2, @src());
+    try check(copy_result.row(0)[0].integer == 2, @src());
     // Rebinding while values live is refused.
     try expectError(error.InvalidParameterValue, db.bindValueMemory(&heap_bytes, &value_scratch, 1 << 20), @src());
 }
@@ -441,8 +441,8 @@ fn checkpointImage() !void {
     try restored.bindValueMemory(&restored_heap, &.{}, 2 << 20);
     try DB.BaseSnapshot.restore(&restored, &image, side.csn, &record, &scratch);
     try run(&restored, "SELECT data, raw FROM img WHERE id = 1");
-    try check(std.mem.eql(u8, try text(&result.rows[0].cells[0]), doc), @src());
-    try check(std.mem.eql(u8, (try text(&result.rows[0].cells[1]))[2..], &hex), @src());
+    try check(std.mem.eql(u8, try text(&result.row(0)[0]), doc), @src());
+    try check(std.mem.eql(u8, (try text(&result.row(0)[1]))[2..], &hex), @src());
     try check(try integer(&restored, "SELECT length(body) FROM t WHERE id = 51") == 5000, @src());
     try check(restored.valueHeapStats().used_blocks == 3, @src());
 }
@@ -461,18 +461,18 @@ fn detachedReads() !void {
     reader_result.bindValueMemory(&reader_values);
     try reader.prepare(&db, "SELECT length(t) FROM dr", .{ .csn = db.csn });
     try reader.run(&reader_result);
-    try check(reader_result.row_count == 1 and reader_result.rows[0].cells[0].integer == 1000, @src());
+    try check(reader_result.row_count == 1 and reader_result.row(0)[0].integer == 1000, @src());
     reader.bindValueMemory(&reader_scratch, 1 << 20);
     try reader.prepare(&db, "SELECT length(t || 'a'), upper(t) = repeat('D', 1000) FROM dr", .{ .csn = db.csn });
     try reader.run(&reader_result);
-    try check(reader_result.rows[0].cells[0].integer == 1001 and reader_result.rows[0].cells[1].boolean, @src());
+    try check(reader_result.row(0)[0].integer == 1001 and reader_result.row(0)[1].boolean, @src());
     try reader.prepare(&db, "SELECT t || 'a' FROM dr", .{ .csn = db.csn });
     try reader.run(&reader_result);
-    const long = try text(&reader_result.rows[0].cells[0]);
+    const long = try text(&reader_result.row(0)[0]);
     try check(long.len == 1001 and long[1000] == 'a', @src());
     // A second run reuses the region from its start.
     try reader.run(&reader_result);
-    try check((try text(&reader_result.rows[0].cells[0])).len == 1001, @src());
+    try check((try text(&reader_result.row(0)[0])).len == 1001, @src());
     try run(&db, "DROP TABLE dr");
 }
 

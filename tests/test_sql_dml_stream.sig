@@ -99,14 +99,14 @@ fn same(name: []const u8) !i64 {
     var a: Line = .{};
     var b: Line = .{};
     var c: Line = .{};
-    try render(&result.rows[0].cells, result.column_count, &a);
-    try render(&rep_result.rows[0].cells, rep_result.column_count, &b);
-    try render(&ref_result.rows[0].cells, ref_result.column_count, &c);
+    try render(result.row(0), result.column_count, &a);
+    try render(rep_result.row(0), rep_result.column_count, &b);
+    try render(ref_result.row(0), ref_result.column_count, &c);
     if (!std.mem.eql(u8, a.bytes[0..a.len], c.bytes[0..c.len]) or !std.mem.eql(u8, a.bytes[0..a.len], b.bytes[0..b.len]))
         std.debug.print("{s}\n  windowed {s}\n  replica  {s}\n  ref      {s}\n", .{ name, a.bytes[0..a.len], b.bytes[0..b.len], c.bytes[0..c.len] });
     try check(std.mem.eql(u8, a.bytes[0..a.len], c.bytes[0..c.len]));
     try check(std.mem.eql(u8, a.bytes[0..a.len], b.bytes[0..b.len]));
-    return result.rows[0].cells[0].integer;
+    return result.row(0)[0].integer;
 }
 
 /// One row of values, the same on all three databases.
@@ -117,9 +117,9 @@ fn sameScalar(query: []const u8) !bool {
     var a: Line = .{};
     var b: Line = .{};
     var c: Line = .{};
-    try render(&result.rows[0].cells, result.column_count, &a);
-    try render(&rep_result.rows[0].cells, rep_result.column_count, &b);
-    try render(&ref_result.rows[0].cells, ref_result.column_count, &c);
+    try render(result.row(0), result.column_count, &a);
+    try render(rep_result.row(0), rep_result.column_count, &b);
+    try render(ref_result.row(0), ref_result.column_count, &c);
     return std.mem.eql(u8, a.bytes[0..a.len], c.bytes[0..c.len]) and std.mem.eql(u8, a.bytes[0..a.len], b.bytes[0..b.len]);
 }
 
@@ -156,7 +156,7 @@ const memory: Raw.ResultOrderMemory = .{ .context = &grants, .acquire = &acquire
 
 fn scalar(source: []const u8) !i64 {
     try db.execute(source, &result);
-    return result.rows[0].cells[0].integer;
+    return result.row(0)[0].integer;
 }
 
 fn schema(source: []const u8) !void {
@@ -285,7 +285,7 @@ pub fn main() !void {
         try check(result.affected_rows == rows);
         try check(db.dml_source_windows > 1);
         try db.statement(slot, "SELECT count(*) FROM w", &result, .{});
-        try check(result.rows[0].cells[0].integer == rows);
+        try check(result.row(0)[0].integer == rows);
         db.abort(slot);
         try check(try same("w") == 0);
     }

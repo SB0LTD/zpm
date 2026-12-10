@@ -6,7 +6,7 @@ fn check(ok:bool) !void {checks+=1;if(!ok){std.debug.print("minmax assertion {d}
 fn value(source:[]const u8,wanted:?[]const u8,ty:sql.DataType) !void {
     db.execute(source,&r) catch |err| {std.debug.print("{s}: {s}\n",.{source,@errorName(err)});return err;};
     try check(r.row_count==1 and r.column_count==1 and r.column_types[0]==ty);
-    const cell=&r.rows[0].cells[0];
+    const cell=&r.row(0)[0];
     if(wanted) |text| {var buffer:[DB.Io.format_bytes]u8=undefined;try check(cell.*!=.null_value and std.mem.eql(u8,text,try DB.Io.format(cell,false,&db.session,&buffer)));}
     else try check(cell.*==.null_value);
 }
@@ -49,7 +49,7 @@ pub fn main(init:std.process.Init) !void {
     try replayed.applyChangeRecord(record[0..used],&scratch);
     try replayed.execute("INSERT INTO d(id) VALUES(2)",&r);
     try replayed.execute("SELECT v,g FROM d",&r);
-    try check(r.row_count==1 and r.rows[0].cells[0].integer==2 and r.rows[0].cells[1].integer==2);
+    try check(r.row_count==1 and r.row(0)[0].integer==2 and r.row(0)[1].integer==2);
     var buffer:[128]u8=undefined;
     const report=try std.fmt.bufPrint(&buffer,"{{\"suite\":\"sql-minmax\",\"pass\":true,\"assertions\":{d}}}\n",.{checks});
     try std.Io.File.stdout().writeStreamingAll(init.io,report);

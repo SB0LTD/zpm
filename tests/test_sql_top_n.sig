@@ -128,7 +128,7 @@ fn compare() !void {
         try exec(case.query);
         const rows = result.row_count;
         try check(rows <= expected.len);
-        for (expected[0..rows], result.rows[0..rows]) |*want, row| @memcpy(want[0..columns], row.cells[0..columns]);
+        for (expected[0..rows], 0..rows) |*want, row_index| @memcpy(want[0..columns], result.row(row_index)[0..columns]);
         for (pages) |page| {
             try exec(try std.fmt.bufPrint(&text, "{s} LIMIT {d} OFFSET {d}", .{ case.query, page.limit, page.offset }));
             const stats = db.workspace.query.stream_stats;
@@ -142,8 +142,8 @@ fn compare() !void {
             const count = @min(page.limit, rows - first);
             if (result.row_count != count) std.debug.print("top-n case {d} limit {d} offset {d}: {d} rows, expected {d}\n", .{ index, page.limit, page.offset, result.row_count, count });
             try check(result.row_count == count);
-            for (expected[first..][0..count], result.rows[0..count], 0..) |*want, *row, at| {
-                for (want[0..columns], row.cells[0..columns], 0..) |*a, *b, column| {
+            for (expected[first..][0..count], 0..count, 0..) |*want, row_index, at| {
+                for (want[0..columns], result.row(row_index)[0..columns], 0..) |*a, *b, column| {
                     if (Db.compareCells(a, b) != 0) std.debug.print("top-n case {d} limit {d} offset {d}: row {d} column {d} differs\n", .{ index, page.limit, page.offset, at, column });
                     try check(Db.compareCells(a, b) == 0);
                 }

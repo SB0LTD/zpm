@@ -181,7 +181,27 @@ pub fn observe(b:Buffers,owned_commit_bytes:u64) Error!Observation {
     }
     if(builtin.os.tag==.windows) return observeWindows(b);
     if(builtin.os.tag==.macos) return observeMac(b,owned_commit_bytes);
+    if(builtin.os.tag==.sb0) return observeSb0(owned_commit_bytes);
     return error.UnsupportedPlatform;
+}
+/// Native SB0: no OS memory probe exists. The process's memory is what
+/// page_region can reserve: the kernel's memory objects, served from the
+/// process heap the Boot Handoff Block names (heap_size), plus page_region's
+/// optional static arena (root `sb0_page_arena_bytes`, default 0), less the
+/// memory objects already mapped (sb0_sys.mappedBytes). One CPU:
+/// no CPU count reaches userspace, and an SB0 build is single-threaded by
+/// default (see worker_thread). Owned commits are subtracted from it.
+fn observeSb0(owned_commit_bytes:u64) Error!Observation {
+    const root=@import("root");
+    const sys=@import("sb0_sys");
+    const arena:u64=if(@hasDecl(root,"sb0_page_arena_bytes")) root.sb0_page_arena_bytes else 0;
+    const heap:u64=if(sys.bhb()) |block| block.heap_size else 0;
+    const total=heap+arena;
+    // Memory objects already mapped (page_region reservations) are this
+    // process's: resident and committed, no longer available.
+    const held=@max(sys.mappedBytes(),owned_commit_bytes);
+    return .{.machine=.{.usable_cpus=1,.physical_total=total,.available_physical=total -| held,
+        .process_resident=held,.process_committed=held,.available_commit=total -| held}};
 }
 const Mac=struct {
     extern "c" fn sysctlbyname([*:0]const u8,?*anyopaque,?*usize,?*anyopaque,usize) c_int;

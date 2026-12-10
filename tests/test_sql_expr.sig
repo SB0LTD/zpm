@@ -38,15 +38,15 @@ fn sameResult(a: anytype, b: @TypeOf(a)) bool {
         if (a.column_types[column] != b.column_types[column] or !same(a.column_names[column].slice(), b.column_names[column].slice())) return false;
     }
     for (0..a.row_count) |row| for (0..a.column_count) |column| {
-        if (!sameCell(a.rows[row].cells[column], b.rows[row].cells[column])) return false;
+        if (!sameCell(a.row(row)[column], b.row(row)[column])) return false;
     };
     return true;
 }
 
-fn cellOf(db: anytype, result: anytype, source: []const u8) !@TypeOf(result.rows[0].cells[0]) {
+fn cellOf(db: anytype, result: anytype, source: []const u8) !@TypeOf(result.row(0)[0]) {
     try db.execute(source, result);
     try check(result.row_count == 1);
-    return result.rows[0].cells[0];
+    return result.row(0)[0];
 }
 
 fn integer(db: anytype, result: anytype, source: []const u8, expected: i64) !void {
@@ -72,7 +72,7 @@ fn rejects(db: anytype, result: anytype, source: []const u8, wanted: anyerror) !
 fn ids(db: anytype, result: anytype, source: []const u8, expected: []const i64) !void {
     try db.execute(source, result);
     try check(result.row_count == expected.len);
-    for (expected, 0..) |id, row| try check(result.rows[row].cells[0].integer == id);
+    for (expected, 0..) |id, row| try check(result.row(row)[0].integer == id);
 }
 
 fn base(db: *DB, result: *DB.Result) !void {
@@ -192,16 +192,16 @@ fn valuesAndNames() !void {
     const names = [_][]const u8{ "Ident", "l", "?column?", "text", "id", "id", "coalesce", "nullif" };
     const kinds = [_]sql.DataType{ .integer32, .text, .boolean, .text, .integer, .text, .text, .integer32 };
     for (names, kinds, 0..) |name, kind, column| try check(same(r.column_names[column].slice(), name) and r.column_types[column] == kind);
-    try check(same(r.rows[1].cells[6].text.slice(), "none") and r.rows[1].cells[7] == .null_value and r.rows[0].cells[7].integer == 1);
-    try check(same(r.rows[2].cells[5].text.slice(), "3") and r.rows[2].cells[4].integer == 3);
+    try check(same(r.row(1)[6].text.slice(), "none") and r.row(1)[7] == .null_value and r.row(0)[7].integer == 1);
+    try check(same(r.row(2)[5].text.slice(), "3") and r.row(2)[4].integer == 3);
     try db.execute("SELECT CASE WHEN flag THEN 'yes' WHEN NOT flag THEN 'no' ELSE 'unknown' END, CASE id WHEN 2 THEN 'two' END FROM t ORDER BY id", &r);
-    try check(same(r.column_names[0].slice(), "case") and same(r.rows[0].cells[0].text.slice(), "yes") and same(r.rows[1].cells[0].text.slice(), "no"));
-    try check(same(r.rows[2].cells[0].text.slice(), "unknown") and r.rows[0].cells[1] == .null_value and same(r.rows[1].cells[1].text.slice(), "two"));
+    try check(same(r.column_names[0].slice(), "case") and same(r.row(0)[0].text.slice(), "yes") and same(r.row(1)[0].text.slice(), "no"));
+    try check(same(r.row(2)[0].text.slice(), "unknown") and r.row(0)[1] == .null_value and same(r.row(1)[1].text.slice(), "two"));
     try db.execute("SELECT label || '!', id || ':' || label, flag || 'x' FROM t ORDER BY id", &r);
-    try check(same(r.rows[0].cells[0].text.slice(), "one!") and same(r.rows[0].cells[1].text.slice(), "1:one") and same(r.rows[0].cells[2].text.slice(), "truex"));
-    try check(r.rows[1].cells[0] == .null_value and r.rows[2].cells[2] == .null_value);
+    try check(same(r.row(0)[0].text.slice(), "one!") and same(r.row(0)[1].text.slice(), "1:one") and same(r.row(0)[2].text.slice(), "truex"));
+    try check(r.row(1)[0] == .null_value and r.row(2)[2] == .null_value);
     try db.execute("SELECT id, label FROM t ORDER BY 2 DESC NULLS LAST, id", &r);
-    try check(r.rows[0].cells[0].integer == 3 and r.rows[1].cells[0].integer == 1 and r.rows[2].cells[0].integer == 2);
+    try check(r.row(0)[0].integer == 3 and r.row(1)[0].integer == 1 and r.row(2)[0].integer == 2);
     try ids(&db, &r, "SELECT id FROM t ORDER BY id % 2, id DESC", &.{ 2, 3, 1 });
     try ids(&db, &r, "SELECT id AS k FROM t ORDER BY k DESC", &.{ 3, 2, 1 });
     try ids(&db, &r, "SELECT x.id FROM t x WHERE x.label = 'one'", &.{1});
@@ -260,7 +260,7 @@ fn errors() !void {
     try rejects(&db, &r, "SELECT id FROM t ORDER BY 2", error.InvalidColumnReference);
     // Decimal literals are NUMERIC since step 3.2 (test_sql_types covers them).
     try db.execute("SELECT 1.5", &r);
-    try check(r.column_types[0] == .numeric and r.rows[0].cells[0] == .numeric);
+    try check(r.column_types[0] == .numeric and r.row(0)[0] == .numeric);
     try rejects(&db, &r, "SELECT id FROM t AS x WHERE t.id = 1", error.TableNotFound);
     try rejects(&db, &r, "SELECT *", error.Syntax);
     try rejects(&db, &r, "SELECT id", error.ColumnNotFound);
@@ -291,9 +291,9 @@ fn assignmentAndDialects() !void {
     try db.execute("INSERT INTO t VALUES ('4', 'yes', 44)", &r);
     try db.execute("INSERT INTO t (id, label) VALUES (5, FALSE)", &r);
     try db.execute("SELECT flag, label FROM t WHERE id = 4", &r);
-    try check(r.rows[0].cells[0].boolean and same(r.rows[0].cells[1].text.slice(), "44"));
+    try check(r.row(0)[0].boolean and same(r.row(0)[1].text.slice(), "44"));
     try db.execute("SELECT label FROM t WHERE id = 5", &r);
-    try check(same(r.rows[0].cells[0].text.slice(), "false"));
+    try check(same(r.row(0)[0].text.slice(), "false"));
     try rejects(&db, &r, "INSERT INTO t VALUES (6, 1, 'x')", error.TypeMismatch);
     try rejects(&db, &r, "UPDATE t SET id = 'x'", error.InvalidTextRepresentation);
     try rejects(&db, &r, "UPDATE t SET id = label", error.TypeMismatch);
@@ -312,7 +312,7 @@ fn assignmentAndDialects() !void {
     try check(r.column_types[0] == .integer);
     db.dialect = .postgres;
     try db.execute("SELECT flag FROM t WHERE id = 6", &r);
-    try check(r.rows[0].cells[0] == .boolean and !r.rows[0].cells[0].boolean);
+    try check(r.row(0)[0] == .boolean and !r.row(0)[0].boolean);
     try db.execute("CREATE TABLE p (n INTEGER, w INT8)", &r);
     try db.execute("SELECT n, w FROM p", &r);
     try check(r.column_types[0] == .integer32 and r.column_types[1] == .integer);
@@ -396,11 +396,11 @@ fn borrowedOperands() !void {
     try check(r.row_count==3 and r.column_count==6);
     const expected=[2][6]i64{.{1,9,5,14,3,1},.{3,-5,-9,-14,-3,-1}};
     for(expected,0..) |row,index| for(row,0..) |value,column| {
-        try check(r.rows[index*2].cells[column]==.integer and r.rows[index*2].cells[column].integer==value);
+        try check(r.row(index*2)[column]==.integer and r.row(index*2)[column].integer==value);
     };
-    for(1..6) |column| try check(r.rows[1].cells[column]==.null_value);
+    for(1..6) |column| try check(r.row(1)[column]==.null_value);
     try db.execute("SELECT n+b=3.25,n*b=2.50,f+b=3.5,f*b=3.0 FROM opvals WHERE id=1",&r);
-    for(0..4) |column| try check(r.rows[0].cells[column]==.boolean and r.rows[0].cells[column].boolean);
+    for(0..4) |column| try check(r.row(0)[column]==.boolean and r.row(0)[column].boolean);
     try integer(&db,&r,"SELECT (a+3)*(b+4) FROM opvals WHERE id=3",-24);
     try integer(&db,&r,"SELECT a+(SELECT SUM(b) FROM opvals) FROM opvals WHERE id=1",14);
     try truth(&db,&r,"SELECT (n+1.5)*(n-0.5)=2.0625 FROM opvals WHERE id=1",true);

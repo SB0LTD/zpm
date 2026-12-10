@@ -10,16 +10,16 @@ fn row(query:[]const u8,oid:u32,wanted:?[]const u8) !void {
     try check(sql.typeOid(result.column_types[0])==oid and result.column_typmods[0]==-1);
     if(wanted)|text| {
         var bytes:[DB.Io.format_bytes]u8=undefined;
-        const actual=try DB.Io.format(&result.rows[0].cells[0],false,&db.session,&bytes);
+        const actual=try DB.Io.format(&result.row(0)[0],false,&db.session,&bytes);
         if(!std.mem.eql(u8,text,actual))std.debug.print("{s}: {s} expected {s}\n",.{query,actual,text});
         try check(std.mem.eql(u8,text,actual));
-    } else try check(result.rows[0].cells[0]==.null_value);
+    } else try check(result.row(0)[0]==.null_value);
 }
 fn rejects(query:[]const u8,wanted:anyerror) !void {
     const before=result;
     if(db.execute(query,&result)) |_| return error.InvalidSquareRootAccepted else |err| {try check(err==wanted);}
     try check(before.row_count==result.row_count and before.column_count==result.column_count);
-    for(0..result.row_count)|i|for(0..result.column_count)|j|try check(std.meta.eql(before.rows[i].cells[j],result.rows[i].cells[j]));
+    for(0..result.row_count)|i|for(0..result.column_count)|j|try check(std.meta.eql(before.row(i)[j],result.row(i)[j]));
 }
 pub fn main() !void {
     // BEGIN frozen native cases
@@ -161,7 +161,7 @@ pub fn main() !void {
     try replayed.execute("INSERT INTO root_replay(id,v) VALUES(1,4)",&result);
     try replayed.execute("SELECT g FROM root_replay",&result);
     var format:[DB.Io.format_bytes]u8=undefined;
-    try check(std.mem.eql(u8,"2.000000000000000",try DB.Io.format(&result.rows[0].cells[0],false,&replayed.session,&format)));
+    try check(std.mem.eql(u8,"2.000000000000000",try DB.Io.format(&result.row(0)[0],false,&replayed.session,&format)));
     // The input fits64 digits, but its required display coefficient does not.
     try rejects("SELECT sqrt(0.000000000000000000000000000000000000000000000000000000009999999999999999999999999999999999999999999999999999999999999999::numeric)",error.NumericCapacity);
     var control:sql.ExecutionControl=.{.max_work=1};db.session.control=&control;

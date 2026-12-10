@@ -57,7 +57,7 @@ fn render(result: *const DB.Result) ![]const u8 {
                 text_buffer[at] = '|';
                 at += 1;
             }
-            const cell = &result.rows[row].cells[column];
+            const cell = &result.row(row)[column];
             const text = if (cell.* == .null_value) "NULL" else try DB.Io.format(cell, false, DB.Result.default_session, &cell_buffer);
             @memcpy(text_buffer[at..][0..text.len], text);
             at += text.len;
@@ -532,7 +532,7 @@ fn workAndCapacity() !void {
     try small.execute("CREATE TRIGGER w BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION w()", &small_result);
     if (small.execute("INSERT INTO t SELECT a FROM (SELECT 1 AS a UNION ALL SELECT 2) s", &small_result)) |_| return error.InvalidStatementAccepted else |err| try check(err == error.WorkspaceCapacity);
     try small.execute("SELECT count(*) FROM log", &small_result);
-    try check(small_result.row_count == 1 and small_result.rows[0].cells[0].integer == 0);
+    try check(small_result.row_count == 1 and small_result.row(0)[0].integer == 0);
     try sameState(&.{ "SELECT id FROM t", "SELECT count(*) FROM log" });
 }
 

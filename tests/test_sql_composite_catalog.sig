@@ -43,19 +43,19 @@ const point_relation = "SELECT oid,relkind,relnatts,relnamespace FROM pg_class W
 
 fn catalog(db: *DB) ![5]i64 {
     try db.execute("SELECT oid,typarray,typrelid,typowner,typnamespace,typlen,typcategory,typinput FROM pg_type WHERE typname='Point' AND typtype='c'", &result);
-    try check(result.row_count == 1 and result.column_count == 8 and result.rows[0].cells[5].integer == -1);
-    const cells = &result.rows[0].cells;
+    try check(result.row_count == 1 and result.column_count == 8 and result.row(0)[5].integer == -1);
+    const cells = result.row(0);
     try check(cells[6].pg_internal_char == 'C' and equal(cells[7].text.slice(), "record_in"));
     const identity = [5]i64{ cells[0].integer, cells[1].integer, cells[2].integer, cells[3].integer, cells[4].integer };
     try check(identity[0] >= sql.change_records.first_oid and identity[1] > identity[0] and identity[2] > identity[1]);
     try check(identity[3] != 10 and identity[4] != 2200);
     try db.execute(point_relation, &result);
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == identity[2]);
-    try check(result.rows[0].cells[1] == .pg_internal_char and result.rows[0].cells[1].pg_internal_char == 'c' and result.rows[0].cells[2].integer == 6);
-    try check(result.rows[0].cells[3].integer == identity[4]);
+    try check(result.row_count == 1 and result.row(0)[0].integer == identity[2]);
+    try check(result.row(0)[1] == .pg_internal_char and result.row(0)[1].pg_internal_char == 'c' and result.row(0)[2].integer == 6);
+    try check(result.row(0)[3].integer == identity[4]);
     try db.execute("SELECT oid,typelem,typrelid FROM pg_type WHERE typname='_Point'", &result);
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == identity[1]);
-    try check(result.rows[0].cells[1].integer == identity[0] and result.rows[0].cells[2].integer == 0);
+    try check(result.row_count == 1 and result.row(0)[0].integer == identity[1]);
+    try check(result.row(0)[1].integer == identity[0] and result.row(0)[2].integer == 0);
 
     var query: [256]u8 = undefined;
     try db.execute(try std.fmt.bufPrint(&query,
@@ -65,10 +65,10 @@ fn catalog(db: *DB) ![5]i64 {
     const oids = [_]i64{ 23, 21, 1700, 1009, 1043, 1114 };
     const typmods = [_]i64{ -1, -1, (9 << 16) + 2 + 4, -1, 9, 3 };
     try check(result.row_count == names.len);
-    for (result.rows[0..names.len], names, oids, typmods, 1..) |*row, name, oid, typmod, ordinal| {
-        try check(equal(row.cells[0].text.slice(), name) and row.cells[1].integer == oid);
-        try check(row.cells[2].integer == typmod and row.cells[3].integer == @as(i64, @intCast(ordinal)));
-        try check(!row.cells[4].boolean and !row.cells[5].boolean);
+    for (0..names.len, names, oids, typmods, 1..) |row_index, name, oid, typmod, ordinal| {
+        try check(equal(result.row(row_index)[0].text.slice(), name) and result.row(row_index)[1].integer == oid);
+        try check(result.row(row_index)[2].integer == typmod and result.row(row_index)[3].integer == @as(i64, @intCast(ordinal)));
+        try check(!result.row(row_index)[4].boolean and !result.row(row_index)[5].boolean);
     }
     return identity;
 }
@@ -115,9 +115,9 @@ fn recordText(db: *DB, statement: []const u8, expected: []const u8, name: []cons
     try check(result.row_count == 1 and result.column_count == 1 and equal(result.column_names[0].slice(), name));
     try check(result.column_types[0] == .record and result.column_typmods[0] == -1);
     try check(result.nominalColumnType(0).?.oid >= sql.change_records.first_oid);
-    try check(result.rows[0].cells[0] == .record);
+    try check(result.row(0)[0] == .record);
     try result.textify(DB.Result.default_session);
-    try check(result.column_types[0] == .text and equal(result.rows[0].cells[0].text.slice(), expected));
+    try check(result.column_types[0] == .text and equal(result.row(0)[0].text.slice(), expected));
 }
 
 fn flatRecordContracts() !void {
@@ -131,7 +131,7 @@ fn flatRecordContracts() !void {
         try recordText(db, "SELECT ROW('003','nice')::pair", "(3,nice)", "row");
         try recordText(db, "SELECT ROW(1+2,'x')::pair", "(3,x)", "row");
         try db.execute("SELECT CAST(NULL AS pair)", &result);
-        try check(result.rows[0].cells[0] == .null_value and result.column_types[0] == .record and result.nominalColumnType(0).?.oid >= sql.change_records.first_oid);
+        try check(result.row(0)[0] == .null_value and result.column_types[0] == .record and result.nominalColumnType(0).?.oid >= sql.change_records.first_oid);
         try check(equal(result.column_names[0].slice(), "pair"));
         try db.execute("DECLARE records CURSOR WITH HOLD FOR SELECT ROW(1,'x')::pair", &result);
         try recordText(db, "FETCH NEXT FROM records", "(1,x)", "row");
@@ -142,7 +142,7 @@ fn flatRecordContracts() !void {
     try rejects("SELECT ROW('invalid','x')::pair", error.InvalidTextRepresentation);
     try rejects("SELECT ROW(32768,1,TRUE)::narrow_fields", error.NumericValueOutOfRange);
     try primary.execute("SELECT ROW(1,'x')::pair::TEXT, ROW(1,'x')::pair = ROW(1,'x')::pair", &result);
-    try check(equal(result.rows[0].cells[0].text.slice(), "(1,x)") and result.rows[0].cells[1].boolean);
+    try check(equal(result.row(0)[0].text.slice(), "(1,x)") and result.row(0)[1].boolean);
 }
 
 fn contract() !void {
@@ -162,7 +162,7 @@ fn contract() !void {
     try corruptRecords(@intCast(original[2]));
     try check(primary.oid_counter == restored.oid_counter);
     try restored.execute("SELECT 'old'::old_enum, 7::old_domain", &result);
-    try check(result.nominalColumnType(0) != null and result.rows[0].cells[1].integer == 7);
+    try check(result.nominalColumnType(0) != null and result.row(0)[1].integer == 7);
 
     try rejects("CREATE TYPE duplicate_fields AS (x INT, x TEXT)", error.DuplicateColumn);
     try rejects("CREATE TYPE trailing_comma AS (x INT,)", error.Syntax);
@@ -176,7 +176,7 @@ fn contract() !void {
     try durable("DROP TABLE stored");
     try primary.execute("SELECT ROW(1, 2, NULL, NULL, NULL, NULL)::coords.\"Point\"", &result);
     try result.textify(DB.Result.default_session);
-    try check(equal(result.rows[0].cells[0].text.slice(), "(1,2,,,,)"));
+    try check(equal(result.row(0)[0].text.slice(), "(1,2,,,,)"));
     // ADD ATTRIBUTE works since B11 wave 6 (records lane; checked against
     // native PostgreSQL 18.7). A scratch type keeps Point's shape for the
     // catalog() checks below.
@@ -212,7 +212,7 @@ fn contract() !void {
     try rejects("CREATE SEQUENCE empty_shape", error.TableExists);
     try durable("CREATE SEQUENCE _empty_shape");
     try restored.execute("SELECT relnatts FROM pg_class WHERE relname='empty_shape' AND relkind='c'", &result);
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == 0);
+    try check(result.row_count == 1 and result.row(0)[0].integer == 0);
     try durable("DROP TYPE IF EXISTS absent, empty_shape");
     try check(result.command == .drop_type);
     try durable("DROP SCHEMA coords CASCADE");

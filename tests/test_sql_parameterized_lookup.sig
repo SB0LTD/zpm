@@ -76,7 +76,7 @@ fn compare() !void {
     for (0..result.column_count) |column| {
         try check(std.mem.eql(u8, result.column_names[column].slice(), expected.column_names[column].slice()));
         try check(result.column_types[column] == expected.column_types[column] and result.column_typmods[column] == expected.column_typmods[column]);
-        for (0..result.row_count) |row| try check(std.meta.eql(result.rows[row].cells[column], expected.rows[row].cells[column]));
+        for (0..result.row_count) |row| try check(std.meta.eql(result.row(row)[column], expected.row(row)[column]));
     }
 }
 
@@ -114,7 +114,7 @@ fn ordinary() !void {
     context.session.control = &control;
     try rejected(error.QueryCanceled, context.runPrimaryKey(&db, snap(), &minus_one, &result));
     context.session.control = null;
-    try check(result.row_count == 1 and result.rows[0].cells[1].integer == -1);
+    try check(result.row_count == 1 and result.row(0)[1].integer == -1);
     var overlap: DB.Result = .{};
     try overlap.bindMemory(scratch[0..@sizeOf(DB.Row)], 1);
     try rejected(error.InvalidParameterValue, context.runPrimaryKey(&db, snap(), &minus_one, &overlap));
@@ -137,27 +137,27 @@ fn snapshots() !void {
     try check(try context.preparePrimaryKey(&db, lookup, old, .integer32));
     try run("UPDATE points SET title='newer' WHERE id=-1");
     try check(!(try context.runPrimaryKey(&db, old, &minus_one, &result)));
-    try check(result.row_count == 1 and std.mem.eql(u8, result.rows[0].cells[0].text.slice(), "older"));
+    try check(result.row_count == 1 and std.mem.eql(u8, result.row(0)[0].text.slice(), "older"));
     try check(try context.preparePrimaryKey(&db, lookup, old, .integer32));
     try check(try context.runPrimaryKey(&db, old, &minus_one, &result));
     try db.statement(reader, "SELECT title AS caption,id,qty FROM points WHERE id=-1", &expected, .{});
     try compare();
-    try check(std.mem.eql(u8, result.rows[0].cells[0].text.slice(), "older"));
+    try check(std.mem.eql(u8, result.row(0)[0].text.slice(), "older"));
     db.abort(reader);
     try check(!(try context.runPrimaryKey(&db, snap(), &minus_one, &result)));
     try check(try context.preparePrimaryKey(&db, lookup, snap(), .integer32));
     try check(try context.runPrimaryKey(&db, snap(), &minus_one, &result));
-    try check(std.mem.eql(u8, result.rows[0].cells[0].text.slice(), "newer"));
+    try check(std.mem.eql(u8, result.row(0)[0].text.slice(), "newer"));
 
     const writer = try db.begin();
     try db.statement(writer, "UPDATE points SET title='mine' WHERE id=-1", &expected, .{});
     try check(try context.runPrimaryKey(&db, snap(), &minus_one, &result));
-    try check(std.mem.eql(u8, result.rows[0].cells[0].text.slice(), "newer"));
+    try check(std.mem.eql(u8, result.row(0)[0].text.slice(), "newer"));
     const own: DB.Snapshot = .{ .csn = db.csn, .slot = writer, .epoch = db.txs[writer].epoch, .cid = db.txs[writer].cid + 1 };
     try check(!(try context.runPrimaryKey(&db, own, &minus_one, &result)));
     try check(!(try context.preparePrimaryKey(&db, lookup, own, .integer32)));
     try db.statement(writer, "SELECT title FROM points WHERE id=-1", &expected, .{});
-    try check(std.mem.eql(u8, expected.rows[0].cells[0].text.slice(), "mine"));
+    try check(std.mem.eql(u8, expected.row(0)[0].text.slice(), "mine"));
     db.abort(writer);
 
     try check(try context.preparePrimaryKey(&db, lookup, snap(), .integer32));
@@ -182,18 +182,18 @@ fn admission() !void {
     try check(!(try context.preparePrimaryKey(&db, lookup, snap(), .integer)));
     try check(try context.preparePrimaryKey(&db, "SELECT qty,id FROM points WHERE $1=id", snap(), .integer32));
     try check(try context.runPrimaryKey(&db, snap(), &minus_one, &result));
-    try check(result.rows[0].cells[0].integer == 3 and result.rows[0].cells[1].integer == -1);
+    try check(result.row(0)[0].integer == 3 and result.row(0)[1].integer == -1);
     try run("CREATE TABLE short_keys (id SMALLINT PRIMARY KEY)");
     try run("INSERT INTO short_keys VALUES (32767)");
     try check(try context.preparePrimaryKey(&db, "SELECT id FROM short_keys WHERE id=$1", snap(), .smallint));
     try check(try context.runPrimaryKey(&db, snap(), &.{ .integer = 32767 }, &result));
-    try check(result.rows[0].cells[0].integer == 32767 and result.column_types[0] == .smallint);
+    try check(result.row(0)[0].integer == 32767 and result.column_types[0] == .smallint);
     try rejected(error.NumericValueOutOfRange, context.runPrimaryKey(&db, snap(), &.{ .integer = 32768 }, &result));
     try run("CREATE TABLE wide_keys (id BIGINT PRIMARY KEY)");
     try run("INSERT INTO wide_keys VALUES (9223372036854775807)");
     try check(try context.preparePrimaryKey(&db, "SELECT id FROM wide_keys WHERE id=$1", snap(), .integer));
     try check(try context.runPrimaryKey(&db, snap(), &.{ .integer = 9223372036854775807 }, &result));
-    try check(result.rows[0].cells[0].integer == 9223372036854775807 and result.column_types[0] == .integer);
+    try check(result.row(0)[0].integer == 9223372036854775807 and result.column_types[0] == .integer);
     try run("CREATE TABLE composite (id INT, qty INT, PRIMARY KEY(id,qty))");
     try check(!(try context.preparePrimaryKey(&db, "SELECT id FROM composite WHERE id=$1", snap(), .integer32)));
     try run("CREATE VIEW projected AS SELECT id,title,qty FROM points");
@@ -206,7 +206,7 @@ fn admission() !void {
     try run("ALTER TABLE points ENABLE ROW LEVEL SECURITY");
     try run("CREATE POLICY hide_negative ON points USING (id>0)");
     try run("SELECT oid FROM pg_roles WHERE rolname='read_points'");
-    context.session.role = @intCast(expected.rows[0].cells[0].integer);
+    context.session.role = @intCast(expected.row(0)[0].integer);
     try check(!(try context.preparePrimaryKey(&db, lookup, snap(), .integer32)));
     try context.execute(&db, "SELECT id FROM points WHERE id=-1", snap(), &result);
     try check(result.row_count == 0);

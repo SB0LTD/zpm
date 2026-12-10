@@ -28,7 +28,9 @@ pub fn main(init:std.process.Init) !void {
     // at run time. About 100 KiB of it is the embedded session state
     // (64 KiB of shared PREPARE text and 64 prepared statements, LIM-21);
     // binding those per session at run time is open (docs/SQL_CAPACITY.md).
-    try check(@sizeOf(DB)<1088*1024);
+    // Nested DDL (Config.ddl_depth, default 3) keeps a definition frame
+    // per level in the image: about 7.6 KiB each at this shape.
+    try check(@sizeOf(DB)<1104*1024);
     try check(try DB.queryWorkspaceBytes(1000000)==1000000*2*cfg.columns*@sizeOf(DB.Cell));
     if(DB.queryWorkspaceBytes(0)) |_| return error.ZeroAccepted else |err| try check(err==error.InvalidParameterValue);
     try check(asymmetric_bytes<bytes);
@@ -53,18 +55,18 @@ pub fn main(init:std.process.Init) !void {
     if(db.execute("INSERT INTO products VALUES(7,99)",&result)) |_| return error.DuplicateAccepted
         else |err| try check(err==error.PrimaryKeyViolation);
     try db.execute("SELECT s.id,COUNT(*),SUM(f.id) FROM facts f JOIN products p ON p.id=f.p JOIN shops s ON s.id=f.shop WHERE f.shop=3 AND p.unit=13 GROUP BY s.id",&result);
-    try check(result.row_count==1 and result.rows[0].cells[0].integer==3 and result.rows[0].cells[1].integer==4 and result.rows[0].cells[2].integer==204);
+    try check(result.row_count==1 and result.row(0)[0].integer==3 and result.row(0)[1].integer==4 and result.row(0)[2].integer==204);
     try db.execute("SELECT COUNT(*),SUM(f.id) FROM facts f JOIN products p ON p.id=f.p JOIN shops s ON s.id=f.shop WHERE f.shop=3 OR f.shop=4",&result);
-    try check(result.row_count==1 and result.rows[0].cells[0].integer==8 and result.rows[0].cells[1].integer==412);
+    try check(result.row_count==1 and result.row(0)[0].integer==8 and result.row(0)[1].integer==412);
     // An OR depending on a later source must never discard earlier tuples.
     // Unique-key grouped joins now stream without the old intermediate bank.
     try db.execute("SELECT COUNT(*) FROM facts f JOIN products p ON p.id=f.p JOIN shops s ON s.id=f.shop WHERE f.shop=3 OR s.id=2",&result);
-    try check(result.row_count==1 and result.rows[0].cells[0].integer==8);
+    try check(result.row_count==1 and result.row(0)[0].integer==8);
     // Unique-key projection streams exactly the surviving rows as well.
     try db.execute("SELECT f.id FROM facts f JOIN products p ON p.id=f.p JOIN shops s ON s.id=f.shop WHERE f.shop=3 OR s.id=2 ORDER BY f.id",&result);
     const expected = [_]i64{ 2, 3, 34, 35, 66, 67, 98, 99 };
     try check(result.row_count==expected.len and db.workspace.query.stream_stats.joined_projection_plans==1);
-    for (expected, result.rows[0..expected.len]) |id, row| try check(row.cells[0].integer==id);
+    for (expected, 0..expected.len) |id, row_index| try check(result.row(row_index)[0].integer==id);
     // General outer joins still require a bounded intermediate bank.
     result.row_count=27;
     if(db.execute("SELECT f.id FROM facts f LEFT JOIN products p ON p.id=f.p LEFT JOIN shops s ON s.id=f.shop WHERE f.shop=3 OR s.id=2",&result)) |_| return error.ExpectedCapacity
@@ -73,28 +75,33 @@ pub fn main(init:std.process.Init) !void {
     try db.execute("DELETE FROM facts WHERE id>=2",&result);
     try db.execute("INSERT INTO facts VALUES(200,99,31)",&result);
     try db.execute("SELECT COUNT(*) FROM facts f LEFT JOIN products p ON p.id=f.p LEFT JOIN shops s ON s.id=f.shop WHERE p.id IS NULL",&result);
-    try check(result.row_count==1 and result.rows[0].cells[0].integer==1);
+    try check(result.row_count==1 and result.row(0)[0].integer==1);
     try copy.bindMemory(&other_memory,256,512,512);
     try copy.bindWorkspace(&other_scratch);
     const copied_cells=copy.workspace.query.cells.ptr;
     try copy.copyFromInto(&db);
     try check(copy.workspace.query.cells.ptr==copied_cells);
     try copy.execute("SELECT COUNT(*) FROM facts",&result);
-    try check(result.rows[0].cells[0].integer==3);
+    try check(result.row(0)[0].integer==3);
     try copy.execute("SELECT COUNT(*),SUM(unit) FROM products WHERE unit>=11",&result);
-    try check(result.rows[0].cells[0].integer==7 and result.rows[0].cells[1].integer==98);
+    try check(result.row(0)[0].integer==7 and result.row(0)[1].integer==98);
     try check(copy.workspace.query.stream_stats.compact_plans==1);
     var small:DB.Result=.{};
     try small.bindMemory(&small_bytes,1);
-    if(copy.execute("UPDATE facts SET shop=0 RETURNING id",&small)) |_| return error.SmallResultAccepted
+    // One default-width row (4 cells): three rows of three cells do not fit.
+    if(copy.execute("UPDATE facts SET shop=0 RETURNING id,p,shop",&small)) |_| return error.SmallResultAccepted
         else |err| try check(err==error.RowCapacity);
+    // Rows are as wide as the statement: four one-cell rows fit in it.
+    try check(small.rowCapacityFor(1)==4 and small.boundRows()==1);
+    try copy.execute("SELECT id FROM facts ORDER BY id",&small);
+    try check(small.row_count==3 and small.row(2)[0].integer==200);
     try copy.execute("SELECT COUNT(*) FROM facts WHERE shop=0",&result);
-    try check(result.rows[0].cells[0].integer==1);
-    try copy.execute("SELECT id FROM facts ORDER BY id",&result);
-    try check(result.row_count==3 and result.rows[2].cells[0].integer==200);
-    small.row_count=1; small.column_count=1; small.rows[0].cells[0]=.{.integer=777};
+    try check(result.row(0)[0].integer==1);
+    try copy.execute("SELECT id,p FROM facts ORDER BY id",&result);
+    try check(result.row_count==3 and result.row(2)[0].integer==200);
+    small.clear(0); small.row_count=1; small.setColumns(1); small.rowMut(0)[0]=.{.integer=777};
     if(small.copyFromChecked(&result)) |_| return error.SmallCopyAccepted else |err| try check(err==error.RowCapacity);
-    try check(small.row_count==1 and small.rows[0].cells[0].integer==777);
+    try check(small.row_count==1 and small.row(0)[0].integer==777);
     var output:[160]u8=undefined;
     try std.Io.File.stdout().writeStreamingAll(init.io,try std.fmt.bufPrint(&output,"{{\"suite\":\"runtime-workspace\",\"passed\":true,\"assertions\":{d},\"inline_bytes\":{d}}}\n",.{assertions,@sizeOf(DB)}));
 }

@@ -110,6 +110,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-large-object-pages", "tests/test_sql_large_object_pages.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-change-log", "tests/test_sql_change_log.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-base-snapshot", "tests/test_sql_base_snapshot.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-full-image", "tests/test_sql_full_image.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-two-phase", "tests/test_sql_two_phase.sig", &.{importEntry("sql", "src/core/sql.sig"), importEntry("db_store", "src/db/store.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-expr", "tests/test_sql_expr.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-distinct", "tests/test_sql_distinct.sig", &.{importEntry("sql", "src/core/sql.sig")});
@@ -142,6 +143,11 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     // B12 wave 7 capacity lane: runtime write sets, snapshot-interval
     // reclamation, per-session pool quotas and Config capacities.
     _ = try addContract(ctx, test_sql, "contract-sql-capacity", "tests/test_sql_capacity.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-wide-lists", "tests/test_sql_wide_lists.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-wide-stack", "tests/test_sql_wide_stack.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-wide-ddl", "tests/test_sql_wide_ddl.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-wide-results", "tests/test_sql_wide_results.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-wide-select", "tests/test_sql_wide_select.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-split-versions", "tests/test_sql_split_versions.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-integral-versions", "tests/test_sql_integral_versions.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-compact-version-stamps", "tests/test_sql_compact_version_stamps.sig", &.{importEntry("sql", "src/core/sql.sig")});
@@ -197,11 +203,14 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-narrow-scan", "tests/test_sql_narrow_scan.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-fact-summaries", "tests/test_sql_fact_summaries.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-wide-columns", "tests/test_sql_wide_columns.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-wide-log", "tests/test_sql_wide_log.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-detached-row-json", "tests/test_sql_detached_row_json.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-radix-join", "tests/test_sql_radix_join.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-top-n", "tests/test_sql_top_n.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-scan-budget", "tests/test_sql_scan_budget.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-runtime-workspace", "tests/test_sql_runtime_workspace.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-runtime-schema", "tests/test_sql_runtime_schema.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-runtime-storage", "tests/test_sql_runtime_storage.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-ddl-core", "tests/test_sql_ddl_core.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-schema-objects", "tests/test_sql_schema_objects.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-ddl-dml", "tests/test_sql_ddl_dml.sig", &.{importEntry("sql", "src/core/sql.sig")});
@@ -315,6 +324,15 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
             importEntry("tcp_server", "src/platform/tcp_server.sig"), importEntry("tcp_completion", "src/platform/tcp_completion.sig"),
         });
     }
+    // Service lifecycle: shutdown signals, Windows service control, systemd
+    // readiness, and the bounded TCP client a health probe connects with.
+    _ = try ctx.addModule("process_lifecycle", "src/platform/process_lifecycle.sig");
+    const tcp_client_module = try ctx.addModule("tcp_client", "src/platform/tcp_client.sig");
+    try ctx.addImport(tcp_client_module, "tcp_server", "src/platform/tcp_server.sig");
+    _ = try addContract(ctx, test_db, "contract-process-lifecycle", "tests/test_process_lifecycle.sig", &.{
+        importEntry("process_lifecycle", "src/platform/process_lifecycle.sig"), importEntry("tcp_server", "src/platform/tcp_server.sig"),
+        importEntry("tcp_client", "src/platform/tcp_client.sig"),
+    });
     _ = try ctx.addModule("wall_clock", "src/platform/wall_clock.sig");
     inline for (.{ "postgres", "mysql", "tds", "db_store", "tcp_server", "scram", "durable_log", "db_file", "entropy", "db_stream", "pg_stream", "wall_clock", "pg_copy", "pg_explain", "page_region" }) |name| {
         _ = try addContract(ctx, test_db, "contract-" ++ name, "tests/test_" ++ name ++ ".sig", &.{
@@ -820,6 +838,21 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
 
     // Platform: SB0 native image format (Layer 1, pure byte encoder).
     _ = try ctx.addModule("sb0x_format", "src/platform/sb0x/format.sig");
+    // Platform: the consolidated SB0 userspace ABI (Layer 1, wire contract)
+    // and the app SDK over it. Kernels and apps import `sb0_abi` from here.
+    _ = try ctx.addModule("sb0_abi", "src/platform/sb0/abi_v0.sig");
+    const sb0_app = try ctx.addModule("sb0_app", "src/platform/sb0/app_v1.sig");
+    try wire(ctx, sb0_app, "sb0_abi", "src/platform/sb0/abi_v0.sig");
+    // Native SB0 platform backends: the syscall adapter every platform module
+    // of an SB0 build imports as `sb0_sys`, and host contracts of its pure
+    // parts (crash-atomic block store, page arena). The aarch64-sb0 compile
+    // check is tools/check_sb0_platform.sh.
+    const sb0_sys = try ctx.addModule("sb0_sys", "src/platform/sb0/sys.sig");
+    try wire(ctx, sb0_sys, "sb0_abi", "src/platform/sb0/abi_v0.sig");
+    const test_sb0_platform = try ctx.addStep("test-sb0-platform", "Execute SB0 block store crash and page arena contracts", &noopStep);
+    try ctx.addDependency(test_all, test_sb0_platform);
+    _ = try addContract(ctx, test_sb0_platform, "contract-sb0-block-fs", "tests/test_sb0_block_fs.sig", &.{importEntry("sb0_block_fs", "src/platform/sb0/block_fs.sig")});
+    _ = try addContract(ctx, test_sb0_platform, "contract-sb0-page-arena", "tests/test_sb0_page_arena.sig", &.{importEntry("sb0_page_arena", "src/platform/sb0/page_arena.sig")});
 
     const cognitive_receipt = try ctx.addModule("cognitive_receipt", "src/core/cognitive_receipt.sig");
     try wire(ctx, cognitive_receipt, "vector_memory", "src/core/vector_memory.sig");
@@ -909,6 +942,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
         importEntry("sig_testing", "src/core/sig_testing.sig"),
     });
     _ = try addTest(ctx, test_all, "test-sb0x-format", "src/platform/sb0x/format.sig", &.{});
+    _ = try addTest(ctx, test_all, "test-sb0-abi", "src/platform/sb0/abi_v0.sig", &.{});
     _ = try addTest(ctx, test_all, "test-cognitive-receipt", "src/core/cognitive_receipt.sig", &.{
         importEntry("vector_memory", "src/core/vector_memory.sig"),
         importEntry("moment_activation", "src/core/moment_activation.sig"),

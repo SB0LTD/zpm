@@ -346,7 +346,7 @@ fn exerciseSelection(pid: u32, writer: *Store.Connection, first: manifest.Select
     try check(staged.database.csn == live.database.csn);
     var reader: Store.Connection = .{ .store = &staged, .id = 2 };
     try reader.execute("SELECT cents FROM ledger WHERE id=9", &result);
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == 90);
+    try check(result.row_count == 1 and result.row(0)[0].integer == 90);
 
     try disk.publishNew(image_path, hidden_path);
     defer disk.remove(hidden_path) catch {};
@@ -487,9 +487,9 @@ pub fn main() !void {
     }
     var reader: Store.Connection = .{ .store = &staged, .id = 2 };
     try reader.execute("SELECT cents FROM ledger ORDER BY id", &result);
-    try check(result.row_count == 2 and result.rows[0].cells[0].integer == 30 and result.rows[1].cells[0] == .null_value);
+    try check(result.row_count == 2 and result.row(0)[0].integer == 30 and result.row(1)[0] == .null_value);
     try reader.execute("SELECT id,name FROM labels ORDER BY id", &result);
-    try check(result.row_count == 2 and result.rows[0].cells[0].integer == 2 and std.mem.eql(u8, result.rows[1].cells[1].text.slice(), "suffix"));
+    try check(result.row_count == 2 and result.row(0)[0].integer == 2 and std.mem.eql(u8, result.row(1)[1].text.slice(), "suffix"));
 
     wal.file.close();
     wal.file = try disk.File.openExisting(wal_path);

@@ -106,7 +106,7 @@ pub fn main() !void {
         try check(ready == 10 and commands == 10 and rows == 4);
         var result: Raw.Result = .{};
         try store.database.execute("SELECT * FROM events", &result);
-        try check(result.row_count == 1 and result.rows[0].cells[0].integer == 8);
+        try check(result.row_count == 1 and result.row(0)[0].integer == 8);
         connection.disconnect();
     }
     std.debug.print("{{\"suite\":\"postgres-stream\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});

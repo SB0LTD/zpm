@@ -23,6 +23,13 @@ pub const Span = struct {
     }
 };
 
+/// A list kept in a statement pool (Ast.Pool names, assignments, column
+/// definitions ...): `len` entries from `start`.
+pub const Run = struct {
+    start: u32 = 0,
+    len: u32 = 0,
+};
+
 /// An identifier as written. Unquoted names fold to lower case; quoted
 /// names keep their case and collapse doubled delimiters.
 pub const Ident = struct {
@@ -829,8 +836,16 @@ pub fn Ast(comptime config: types.Config) type {
         pub const chain_step: usize = @min(8, chain_run);
 
         pub const Pool = struct {
-            windows:[config.columns*config.subqueries]Window=undefined,
+            windows:[config.windows]Window=undefined,
             window_len:usize=0,
+            /// PARTITION BY and ORDER BY keys of the windows, each window's
+            /// keys contiguous (Window.partition_start / order_start).
+            window_partition:[config.window_key_pool]u16=undefined,
+            window_partition_origin:[config.window_key_pool]u16=undefined,
+            window_partition_len:usize=0,
+            window_order:[config.window_key_pool]OrderKey=undefined,
+            window_order_origin:[config.window_key_pool]u16=undefined,
+            window_order_len:usize=0,
             nodes: [config.expr_nodes]Node = undefined,
             len: usize = 0,
             /// Query blocks of the statement (top query, subqueries, CTE
@@ -885,10 +900,278 @@ pub fn Ast(comptime config: types.Config) type {
             syntax_start: usize = 0,
             syntax_end: usize = 0,
             syntax_kind: SyntaxKind = .none,
+            /// Column-name lists of the statement (Config.statement_lists):
+            /// CREATE TABLE AS, view, CTE, INSERT, COPY, ON CONFLICT and
+            /// MERGE INSERT columns, constraint keys and referenced
+            /// columns, index INCLUDE columns, USING lists. Each list is a
+            /// Run; `name_tags` holds a constraint key's EXCLUDE operator
+            /// (1 `=`, 2 `&&`). Statements used to carry a [columns] array
+            /// per list, copied with them through every parse and bind.
+            names: [types.statementLists(config)]Ident = undefined,
+            name_tags: [types.statementLists(config)]u8 = undefined,
+            name_len: usize = 0,
+            /// SET items of UPDATE, ON CONFLICT DO UPDATE and MERGE.
+            assignments: [types.statementLists(config)]Assignment = undefined,
+            assignment_len: usize = 0,
+            /// CREATE TABLE column definitions, ALTER TABLE actions and
+            /// CREATE INDEX elements (one list of each per statement, up to
+            /// `columns` entries); RETURNING targets and ON CONFLICT
+            /// inference expressions (data-modifying WITH entries add
+            /// theirs, so these take statement_lists).
+            column_defs: [config.columns]ColumnDef = undefined,
+            column_def_len: usize = 0,
+            actions: [config.columns]AlterAction = undefined,
+            action_len: usize = 0,
+            index_elements: [config.columns]IndexElement = undefined,
+            index_element_len: usize = 0,
+            returning_targets: [types.statementLists(config)]Target = undefined,
+            returning_target_len: usize = 0,
+            node_lists: [types.statementLists(config)]u16 = undefined,
+            node_list_len: usize = 0,
+            /// COPY FORCE_QUOTE column names, decoded.
+            quote_names: [config.columns]types.Values(config).Name = undefined,
+            quote_name_len: usize = 0,
+            /// Select lists of every query block (Config.statement_targets):
+            /// each block's `targets` is a run of this list.
+            targets: [types.statementTargets(config)]Target = undefined,
+            target_len: usize = 0,
+
+            /// Where the pooled lists end, for a speculative parse to undo
+            /// (restoreLists).
+            pub const ListMark = struct { names: u32 = 0, assignments: u32 = 0, column_defs: u32 = 0, actions: u32 = 0, index_elements: u32 = 0, returning_targets: u32 = 0, node_lists: u32 = 0, quote_names: u32 = 0, targets: u32 = 0 };
+
+            pub fn markLists(self: *const Pool) ListMark {
+                return .{ .names = @intCast(self.name_len), .assignments = @intCast(self.assignment_len), .column_defs = @intCast(self.column_def_len), .actions = @intCast(self.action_len), .index_elements = @intCast(self.index_element_len), .returning_targets = @intCast(self.returning_target_len), .node_lists = @intCast(self.node_list_len), .quote_names = @intCast(self.quote_name_len), .targets = @intCast(self.target_len) };
+            }
+
+            pub fn restoreLists(self: *Pool, mark: ListMark) void {
+                self.name_len = mark.names;
+                self.assignment_len = mark.assignments;
+                self.column_def_len = mark.column_defs;
+                self.action_len = mark.actions;
+                self.index_element_len = mark.index_elements;
+                self.returning_target_len = mark.returning_targets;
+                self.node_list_len = mark.node_lists;
+                self.quote_name_len = mark.quote_names;
+                self.target_len = mark.targets;
+            }
+
+            /// Appends `item` to `run` in `items[0..used.*]`. A run that is
+            /// not the last of the list (another list grew after it, as a
+            /// nested parse does) moves to the end first. False when full.
+            fn pushRun(comptime T: type, items: []T, used: *usize, run: *Run, item: T) bool {
+                if (run.len == 0) {
+                    run.start = @intCast(used.*);
+                } else if (run.start + run.len != used.*) {
+                    if (items.len - used.* < @as(usize, run.len) + 1) return false;
+                    const at = used.*;
+                    for (0..run.len) |i| items[at + i] = items[run.start + i];
+                    run.start = @intCast(at);
+                    used.* += run.len;
+                }
+                if (used.* == items.len) return false;
+                items[used.*] = item;
+                used.* += 1;
+                run.len += 1;
+                return true;
+            }
+
+            pub fn namesOf(self: *const Pool, run: Run) []const Ident {
+                return self.names[run.start..][0..run.len];
+            }
+            pub fn nameTagsOf(self: *const Pool, run: Run) []const u8 {
+                return self.name_tags[run.start..][0..run.len];
+            }
+            /// Appends a name (and its tag) to `run`.
+            pub fn pushName(self: *Pool, run: *Run, name: Ident, tag: u8) Error!void {
+                const moved = run.len != 0 and run.start + run.len != self.name_len;
+                const old_start = run.start;
+                if (!pushRun(Ident, &self.names, &self.name_len, run, name)) return self.over(.statement_lists);
+                if (moved) for (0..run.len - 1) |i| {
+                    self.name_tags[run.start + i] = self.name_tags[old_start + i];
+                };
+                self.name_tags[run.start + run.len - 1] = tag;
+            }
+            /// A new run holding `names` (a copy).
+            pub fn nameRun(self: *Pool, names: []const Ident) Error!Run {
+                var run: Run = .{};
+                for (names) |name| try self.pushName(&run, name, 0);
+                return run;
+            }
+
+            /// TRUNCATE and LOCK table lists live in `names`: a table is its
+            /// name entry, tagged `table_only` for ONLY, after its schema's
+            /// entry (tagged `table_schema`) when qualified. Statements used
+            /// to carry [tables]TableRef (450 KB at 4,096 tables) in every
+            /// parsed statement, on the stack of every nested parse.
+            pub const table_only: u8 = 1;
+            pub const table_schema: u8 = 2;
+            pub fn pushTableRef(self: *Pool, run: *Run, ref: TableRef, only: bool) Error!void {
+                if (ref.schema) |schema| try self.pushName(run, schema, table_schema);
+                try self.pushName(run, ref.name, if (only) table_only else 0);
+            }
+            pub const TableRefItem = struct { ref: TableRef, only: bool };
+            pub const TableRefs = struct {
+                names: []const Ident,
+                tags: []const u8,
+                at: usize = 0,
+                pub fn next(self: *TableRefs) ?TableRefItem {
+                    if (self.at >= self.names.len) return null;
+                    var ref: TableRef = .{};
+                    if (self.tags[self.at] == table_schema) {
+                        ref.schema = self.names[self.at];
+                        self.at += 1;
+                    }
+                    ref.name = self.names[self.at];
+                    const only = self.tags[self.at] == table_only;
+                    self.at += 1;
+                    return .{ .ref = ref, .only = only };
+                }
+            };
+            pub fn tableRefsOf(self: *const Pool, run: Run) TableRefs {
+                return .{ .names = self.namesOf(run), .tags = self.nameTagsOf(run) };
+            }
+
+            pub fn assignmentsOf(self: *const Pool, run: Run) []const Assignment {
+                return self.assignments[run.start..][0..run.len];
+            }
+            pub fn assignmentsMut(self: *Pool, run: Run) []Assignment {
+                return self.assignments[run.start..][0..run.len];
+            }
+            pub fn pushAssignment(self: *Pool, run: *Run, item: Assignment) Error!void {
+                if (!pushRun(Assignment, &self.assignments, &self.assignment_len, run, item)) return self.over(.statement_lists);
+            }
+
+            pub fn columnDefsOf(self: *const Pool, run: Run) []const ColumnDef {
+                return self.column_defs[run.start..][0..run.len];
+            }
+            pub fn columnDefsMut(self: *Pool, run: Run) []ColumnDef {
+                return self.column_defs[run.start..][0..run.len];
+            }
+            pub fn pushColumnDef(self: *Pool, run: *Run, item: *const ColumnDef) Error!void {
+                if (!pushRun(ColumnDef, &self.column_defs, &self.column_def_len, run, item.*)) return self.over(.columns);
+            }
+
+            pub fn actionsOf(self: *const Pool, run: Run) []const AlterAction {
+                return self.actions[run.start..][0..run.len];
+            }
+            pub fn actionsMut(self: *Pool, run: Run) []AlterAction {
+                return self.actions[run.start..][0..run.len];
+            }
+            pub fn pushAction(self: *Pool, run: *Run, item: *const AlterAction) Error!void {
+                if (!pushRun(AlterAction, &self.actions, &self.action_len, run, item.*)) return self.over(.columns);
+            }
+
+            pub fn indexElementsOf(self: *const Pool, run: Run) []const IndexElement {
+                return self.index_elements[run.start..][0..run.len];
+            }
+            pub fn pushIndexElement(self: *Pool, run: *Run, item: IndexElement) Error!void {
+                if (!pushRun(IndexElement, &self.index_elements, &self.index_element_len, run, item)) return self.over(.columns);
+            }
+
+            pub fn returningOf(self: *const Pool, run: Run) []const Target {
+                return self.returning_targets[run.start..][0..run.len];
+            }
+            pub fn pushReturning(self: *Pool, run: *Run, item: Target) Error!void {
+                if (!pushRun(Target, &self.returning_targets, &self.returning_target_len, run, item)) return self.over(.statement_lists);
+            }
+
+            pub fn quoteNamesOf(self: *const Pool, run: Run) []const types.Values(config).Name {
+                return self.quote_names[run.start..][0..run.len];
+            }
+            /// Appends an empty name to `run`; the caller fills it.
+            pub fn pushQuoteName(self: *Pool, run: *Run) Error!*types.Values(config).Name {
+                if (!pushRun(types.Values(config).Name, &self.quote_names, &self.quote_name_len, run, .{})) return self.over(.columns);
+                return &self.quote_names[run.start + run.len - 1];
+            }
+
+            /// Appends `item` to block `q`'s select list (a run of
+            /// `targets`; 54001 past statement_targets, ColumnCapacity past
+            /// projection_columns in one block).
+            pub fn pushTarget(self: *Pool, q: *Select, item: Target) Error!void {
+                if (q.targets.len == types.projectionColumns(config)) {
+                    self.limit = .projection_columns;
+                    self.limit_error = error.ColumnCapacity;
+                    return error.ColumnCapacity;
+                }
+                const len = q.targets.len;
+                var start: usize = if (len == 0) self.target_len else self.targetStart(q.targets);
+                if (len >= q.target_room) {
+                    if (len == 0 or start + q.target_room == self.target_len) {
+                        // The last run of the list: it grows in place.
+                        if (self.target_len == self.targets.len) return self.over(.statement_targets);
+                        self.target_len += 1;
+                        q.target_room = @intCast(len + 1);
+                    } else {
+                        // Another block's list follows (a subquery in a
+                        // select list): the run moves to the end with
+                        // room to grow, so a list of n subqueries moves
+                        // about log n times, not n.
+                        const free = self.targets.len - self.target_len;
+                        var room = @min(@max(2 * len, 8), types.projectionColumns(config));
+                        if (room > free) room = len + 1;
+                        if (room > free) return self.over(.statement_targets);
+                        const at = self.target_len;
+                        for (0..len) |i| self.targets[at + i] = self.targets[start + i];
+                        start = at;
+                        self.target_len += room;
+                        q.target_room = @intCast(room);
+                    }
+                }
+                self.targets[start + len] = item;
+                q.targets = self.targets[start..][0 .. len + 1];
+                q.count = len + 1;
+            }
+            /// Gives block `q` (a copy of another block) a select list of
+            /// its own, equal to the one it shares.
+            pub fn ownTargets(self: *Pool, q: *Select) Error!void {
+                const shared = q.targets;
+                q.targets = &.{};
+                q.target_room = 0;
+                q.count = 0;
+                for (shared) |item| try self.pushTarget(q, item);
+            }
+            fn targetStart(self: *const Pool, list: []const Target) u32 {
+                return @intCast((@intFromPtr(list.ptr) - @intFromPtr(&self.targets)) / @sizeOf(Target));
+            }
+
+            pub fn nodeListOf(self: *const Pool, run: Run) []const u16 {
+                return self.node_lists[run.start..][0..run.len];
+            }
+            pub fn pushNodeList(self: *Pool, run: *Run, item: u16) Error!void {
+                if (!pushRun(u16, &self.node_lists, &self.node_list_len, run, item)) return self.over(.statement_lists);
+            }
+
+            pub fn partitionOf(self:*const Pool,w:*const Window) []const u16 {return self.window_partition[w.partition_start..][0..w.partition_count];}
+            pub fn partitionOriginOf(self:*const Pool,w:*const Window) []const u16 {return self.window_partition_origin[w.partition_start..][0..w.partition_count];}
+            pub fn orderOf(self:*const Pool,w:*const Window) []const OrderKey {return self.window_order[w.order_start..][0..w.order_count];}
+            pub fn orderMut(self:*Pool,w:*const Window) []OrderKey {return self.window_order[w.order_start..][0..w.order_count];}
+            pub fn orderOriginOf(self:*const Pool,w:*const Window) []const u16 {return self.window_order_origin[w.order_start..][0..w.order_count];}
+
+            /// Append one window's keys contiguously; false when the
+            /// statement's key pool is full.
+            pub fn commitWindowKeys(self:*Pool,w:*Window,partition:[]const u16,partition_origin:[]const u16,order:[]const OrderKey,order_origin:[]const u16) bool {
+                if(partition.len>self.window_partition.len-self.window_partition_len or order.len>self.window_order.len-self.window_order_len) return false;
+                const p=self.window_partition_len;const o=self.window_order_len;
+                @memcpy(self.window_partition[p..][0..partition.len],partition);@memcpy(self.window_partition_origin[p..][0..partition.len],partition_origin);
+                @memcpy(self.window_order[o..][0..order.len],order);@memcpy(self.window_order_origin[o..][0..order.len],order_origin);
+                w.partition_start=@intCast(p);w.partition_count=partition.len;w.order_start=@intCast(o);w.order_count=order.len;
+                self.window_partition_len+=partition.len;self.window_order_len+=order.len;
+                return true;
+            }
+
+            /// Drop the windows from `len` on (a speculative parse undone)
+            /// and the keys only they used.
+            pub fn truncateWindows(self:*Pool,len:usize) void {
+                self.window_len=len;
+                var p:usize=0;var o:usize=0;
+                for(self.windows[0..len]) |*w| {p=@max(p,w.partition_start+w.partition_count);o=@max(o,w.order_start+w.order_count);}
+                self.window_partition_len=p;self.window_order_len=o;
+            }
 
             pub fn reset(self: *Pool) void {
                 self.syntax_kind = .none;
-                self.window_len=0;
+                self.window_len=0;self.window_partition_len=0;self.window_order_len=0;
                 self.truncated = null;
                 self.len = 0;
                 self.query_len = 0;
@@ -900,6 +1183,7 @@ pub fn Ast(comptime config: types.Config) type {
                 self.planned_nulls = false;
                 self.catalog_ref_len = 0;
                 self.collation_name_len = 0;
+                self.restoreLists(.{});
             }
 
             /// Records a collation name; its slot (54001 past the capacity).
@@ -1086,22 +1370,20 @@ pub fn Ast(comptime config: types.Config) type {
             kind: ConstraintKind = .check,
             expression: Span = .{},
             node: u16 = none,
-            columns: [config.columns]Ident = undefined,
-            column_count: usize = 0,
+            /// Key columns (Pool.namesOf; Pool.nameTagsOf: EXCLUDE
+            /// operators, 1 `=`, 2 `&&`).
+            columns: Run = .{},
             nulls_not_distinct: bool = false,
             deferrable: bool = false,
             initially_deferred: bool = false,
             /// FOREIGN KEY: REFERENCES table [(columns)] and actions.
             ref_table: TableRef = .{},
-            ref_columns: [config.columns]Ident = undefined,
-            ref_count: usize = 0,
+            ref_columns: Run = .{},
             on_delete: ForeignAction = .no_action,
             on_update: ForeignAction = .no_action,
             /// MATCH FULL: a foreign key whose columns are all NULL or all
             /// non-NULL (MATCH SIMPLE is the default).
             match_full: bool = false,
-            /// EXCLUDE: operator per element (1 `=`, 2 `&&`).
-            operators: [config.columns]u8 = undefined,
             /// NOT VALID (ddl-dml, wave 4): ALTER TABLE ADD skips the
             /// existing rows of a CHECK or FOREIGN KEY constraint.
             not_valid: bool = false,
@@ -1139,8 +1421,8 @@ pub fn Ast(comptime config: types.Config) type {
             invalid_definition: bool = false,
             schema: ?Ident = null,
             name: Ident = .{},
-            columns: [config.columns]ColumnDef = undefined,
-            count: usize = 0,
+            /// Column definitions (Pool.columnDefsOf).
+            columns: Run = .{},
             constraints: [config.table_constraints]ConstraintDef = undefined,
             constraint_count: usize = 0,
             /// CREATE [LOCAL | GLOBAL] TEMP / TEMPORARY (B11 wave 5): a
@@ -1155,8 +1437,7 @@ pub fn Ast(comptime config: types.Config) type {
             bound: PartitionBound = .{},
             /// CREATE TABLE ... AS query [WITH [NO] DATA]: Pool.queries index.
             as_query: u16 = none,
-            as_columns: [config.columns]Ident = undefined,
-            as_column_count: usize = 0,
+            as_columns: Run = .{},
             with_data: bool = true,
             /// GLOBAL TEMP (PostgreSQL's deprecation WARNING, then LOCAL).
             global_temp: bool = false,
@@ -1182,10 +1463,9 @@ pub fn Ast(comptime config: types.Config) type {
             if_not_exists: bool = false,
             name: ?Ident = null,
             table: TableRef = .{},
-            elements: [config.columns]IndexElement = undefined,
-            count: usize = 0,
-            includes: [config.columns]Ident = undefined,
-            include_count: usize = 0,
+            /// Pool.indexElementsOf.
+            elements: Run = .{},
+            includes: Run = .{},
             nulls_not_distinct: bool = false,
             predicate: Span = .{},
             predicate_node: u16 = none,
@@ -1203,8 +1483,7 @@ pub fn Ast(comptime config: types.Config) type {
             replace: bool = false,
             if_not_exists: bool = false,
             name: TableRef = .{},
-            columns: [config.columns]Ident = undefined,
-            column_count: usize = 0,
+            columns: Run = .{},
             query: u16 = none,
             text: Span = .{},
             with_data: bool = true,
@@ -1225,10 +1504,8 @@ pub fn Ast(comptime config: types.Config) type {
             by_source: bool = false,
             condition: u16 = none,
             action: MergeAction = .nothing,
-            assignments: [config.columns]Assignment = undefined,
-            count: usize = 0,
-            columns: [config.columns]Ident = undefined,
-            column_count: usize = 0,
+            assignments: Run = .{},
+            columns: Run = .{},
             /// INSERT VALUES row (a values_row node) or none (DEFAULT VALUES).
             values: u16 = none,
         };
@@ -1291,8 +1568,8 @@ pub fn Ast(comptime config: types.Config) type {
 
         /// RETURNING or T-SQL OUTPUT target list (count 0: none).
         pub const Returning = struct {
-            targets: [config.columns]Target = undefined,
-            count: usize = 0,
+            /// Pool.returningOf.
+            targets: Run = .{},
             output: bool = false,
         };
 
@@ -1301,17 +1578,15 @@ pub fn Ast(comptime config: types.Config) type {
         /// ON CONFLICT [(columns) | ON CONSTRAINT name] DO NOTHING |
         /// DO UPDATE SET ... [WHERE ...].
         pub const OnConflict = struct {
-            columns: [config.columns]Ident = undefined,
-            column_count: usize = 0,
+            columns: Run = .{},
             constraint: ?Ident = null,
             action: ConflictAction = .nothing,
-            assignments: [config.columns]Assignment = undefined,
-            count: usize = 0,
+            assignments: Run = .{},
             where: u16 = none,
             /// Expression elements of the inference target (B11 wave 6:
             /// `ON CONFLICT (lower(email))` infers a unique expression index).
-            expressions: [config.columns]u16 = undefined,
-            expression_count: usize = 0,
+            /// Pool.nodeListOf.
+            expressions: Run = .{},
             /// `ON CONFLICT (target) WHERE index_predicate` (B11 wave 7,
             /// functions lane): infers a partial unique index it implies.
             index_where: u16 = none,
@@ -1322,8 +1597,7 @@ pub fn Ast(comptime config: types.Config) type {
             table: Ident = .{},
             alias: ?Ident = null,
             explicit_columns: bool = false,
-            columns: [config.columns]Ident = undefined,
-            column_count: usize = 0,
+            columns: Run = .{},
             source: InsertSource = .values,
             /// First values_row node (VALUES rows linked by `next`).
             rows: u16 = none,
@@ -1353,9 +1627,9 @@ pub fn Ast(comptime config: types.Config) type {
         pub const Window=struct {
             definition:?Ident=null,base:?Ident=null,direct:bool=false,framed:bool=false,next:u16=none,
             partition_typed:bool=false,order_typed:bool=false,bounds_typed:bool=false,
-            partition_origin:[config.columns]u16=undefined,order_origin:[config.columns]u16=undefined,
-            partition:[config.columns]u16=undefined,partition_count:usize=0,
-            order:[config.columns]OrderKey=undefined,order_count:usize=0,
+            /// Keys live in the statement's Pool (partitionOf, orderOf).
+            partition_start:u16=0,partition_count:usize=0,
+            order_start:u16=0,order_count:usize=0,
             frame:Frame=.default,
             start:FrameBound=.{.kind=.unbounded_preceding},end:FrameBound=.{},
             exclude:Exclusion=.no_others,
@@ -1379,8 +1653,7 @@ pub fn Ast(comptime config: types.Config) type {
             /// A separate FROM operand, rather than SQL CROSS JOIN.
             comma_separated: bool = false,
             on: u16 = none,
-            using: [config.columns]Ident = undefined,
-            using_count: usize = 0,
+            using: Run = .{},
             /// FROM ONLY name: no inheritance children.
             only: bool = false,
             /// A derived table expanded from a stored view definition.
@@ -1415,8 +1688,7 @@ pub fn Ast(comptime config: types.Config) type {
 
         pub const Cte = struct {
             name: Ident = .{},
-            columns: [config.columns]Ident = undefined,
-            column_count: usize = 0,
+            columns: Run = .{},
             query: u16 = none,
             // Query composition (B11).
             /// [NOT] MATERIALIZED as written (0 default, 1 MATERIALIZED,
@@ -1457,7 +1729,15 @@ pub fn Ast(comptime config: types.Config) type {
         /// blocks `left` and `right` (set_op != none). ORDER BY, LIMIT and
         /// OFFSET apply to the block's result.
         pub const Select = struct {
-            targets: [types.projectionColumns(config)]Target = undefined,
+            /// The select list: a run of the statement's list
+            /// (Pool.targets, Pool.pushTarget), up to projection_columns
+            /// entries. A block held [projection_columns] of them inline,
+            /// in every block of the pool. A VALUES block has none (its
+            /// `count` is its width).
+            targets: []Target = &.{},
+            /// Entries of Pool.targets reserved for `targets` from its
+            /// start (pushTarget).
+            target_room: u32 = 0,
             count: usize = 0,
             /// The single FROM table of a simple statement.
             from: ?TableRef = null,
@@ -1465,14 +1745,14 @@ pub fn Ast(comptime config: types.Config) type {
             item_count: usize = 0,
             where: u16 = none,
             distinct: bool = false,
-            distinct_on: [config.columns]u16 = undefined,
+            distinct_on: [config.list_keys]u16 = undefined,
             distinct_on_count: usize = 0,
-            group: [config.columns]u16 = undefined,
+            group: [config.list_keys]u16 = undefined,
             group_count: usize = 0,
             rollup:bool=false,
             having: u16 = none,
             window_defs:u16=none,
-            order: [config.columns]OrderKey = undefined,
+            order: [config.list_keys]OrderKey = undefined,
             order_count: usize = 0,
             /// No LIMIT (or LIMIT ALL) is maxInt(u64).
             limit: u64 = 0xffffffffffffffff,
@@ -1518,8 +1798,7 @@ pub fn Ast(comptime config: types.Config) type {
             only: bool = false,
             schema: ?Ident = null,
             table: Ident = .{},
-            assignments: [config.columns]Assignment = undefined,
-            count: usize = 0,
+            assignments: Run = .{},
             where: u16 = none,
             returning: Returning = .{},
             alias: ?Ident = null,
@@ -1558,24 +1837,23 @@ pub fn Ast(comptime config: types.Config) type {
         pub const Copy = struct {
             table: TableRef = .{},
             explicit_columns: bool = false,
-            columns: [config.columns]Ident = undefined,
-            column_count: usize = 0,
+            columns: Run = .{},
             query: ?Span = null,
             direction: CopyDirection = .from,
             options: CopyOptions = .{},
             force_quote_all: bool = false,
-            force_quote_columns: [config.columns]types.Values(config).Name = undefined,
-            force_quote_count: usize = 0,
+            /// FORCE_QUOTE column names (Pool.quoteNamesOf).
+            force_quote_columns: Run = .{},
         };
 
         /// TRUNCATE [TABLE] [ONLY] name [, ...] [RESTART | CONTINUE IDENTITY]
         /// [CASCADE | RESTRICT].
         pub const Truncate = struct {
-            tables: [config.tables]TableRef = undefined,
+            /// The listed tables (Pool.tableRefsOf; ONLY name: no
+            /// inheritance children, ddl-dml wave 4).
+            tables: Run = .{},
             count: usize = 0,
             restart_identity: bool = false,
-            /// TRUNCATE ONLY name: no inheritance children (ddl-dml, wave 4).
-            only: [config.tables]bool = @splat(false),
             /// CASCADE: tables referencing a truncated table are truncated.
             cascade: bool = false,
         };
@@ -1644,8 +1922,8 @@ pub fn Ast(comptime config: types.Config) type {
             /// ALTER VIEW (B11 wave 6): the relation must be a view.
             view: bool = false,
             table: TableRef = .{},
-            actions: [config.columns]AlterAction = undefined,
-            count: usize = 0,
+            /// Pool.actionsOf.
+            actions: Run = .{},
             constraints: [config.table_constraints]ConstraintDef = undefined,
             constraint_count: usize = 0,
             /// ALTER TABLE ONLY (wave 6 planner: ALTER COLUMN TYPE checks it).
@@ -1691,7 +1969,8 @@ pub fn Ast(comptime config: types.Config) type {
         /// `body`: byte offset of the inner statement (DECLARE's query,
         /// PREPARE's statement) in the source; it is re-parsed at run time.
         pub const SessionCommand = union(enum) {
-            lock_table: struct { tables: [config.tables]TableRef = undefined, only: [config.tables]bool = undefined, count: usize = 0, mode: TableLockMode = .access_exclusive, nowait: bool = false },
+            /// `tables`: Pool.tableRefsOf.
+            lock_table: struct { tables: Run = .{}, count: usize = 0, mode: TableLockMode = .access_exclusive, nowait: bool = false },
             declare: struct { name: Ident, scroll: ?bool = null, hold: bool = false, binary: bool = false, body: usize = 0 },
             fetch: struct { name: Ident, direction: FetchDirection = .forward, count: i64 = 1, all: bool = false, move: bool = false },
             close: struct { name: Ident = .{}, all: bool = false },

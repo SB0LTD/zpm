@@ -104,7 +104,7 @@ fn grammarWithoutEffects() !void {
     }
     try check(db.csn == before);
     try db.execute("SELECT COUNT(*) FROM target", &result);
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == 0);
+    try check(result.row_count == 1 and result.row(0)[0].integer == 0);
 
     const simple = "SELECT 1;";
     var many: [600 * simple.len]u8 = undefined;

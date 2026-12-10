@@ -2601,8 +2601,7 @@ pub fn Routines(comptime config: types.Config) type {
                     if (item.typmod > 0) {
                         fields.bytes = value_module.compositeLayout(self.host.routineSession(), @intCast(item.typmod)) orelse return error.UndefinedObject;
                     } else if (item.shape != 0) {
-                        const shape = &self.frame.variables.record_shapes[item.shape - 1];
-                        fields.bytes = shape.bytes[0..shape.len];
+                        fields.bytes = self.frame.variables.shapeBytes(item.shape - 1);
                     } else {
                         // A record variable's fields are known once assigned.
                         if (mode == .check) return .{ .index = index, .field = 0, .ty = .unknown };
@@ -2619,28 +2618,27 @@ pub fn Routines(comptime config: types.Config) type {
 
                 /// The row shape of `record` variable `index`: its slot of
                 /// record_shapes (ColumnCapacity past Config.routine_records).
-                fn shapeOf(self: *Self, index: usize) Error!*B.RecordShape {
+                fn shapeOf(self: *Self, index: usize) Error!B.ShapeWriter {
                     const variables = &self.frame.variables;
                     if (variables.items[index].shape == 0) {
                         if (variables.record_shape_count == variables.record_shapes.len) return error.ColumnCapacity;
+                        variables.record_shapes[variables.record_shape_count] = .{ .start = variables.record_bytes_len };
                         variables.record_shape_count += 1;
                         variables.items[index].shape = @intCast(variables.record_shape_count);
                     }
-                    const shape = &variables.record_shapes[variables.items[index].shape - 1];
-                    shape.len = 0;
-                    return shape;
+                    return variables.restartShape(variables.items[index].shape - 1);
                 }
 
-                fn shapeAppend(shape: *B.RecordShape, name: []const u8, oid: u32, typmod: i32) Error!void {
+                fn shapeAppend(shape: B.ShapeWriter, name: []const u8, oid: u32, typmod: i32) Error!void {
+                    if (name.len == 0 or name.len > 255) return error.ColumnCapacity;
+                    var out: [1 + 255 + 8]u8 = undefined;
                     const length = 1 + name.len + 8;
-                    if (name.len == 0 or name.len > 255 or length > shape.bytes.len - shape.len) return error.ColumnCapacity;
-                    const out = shape.bytes[shape.len..][0..length];
                     out[0] = @intCast(name.len);
                     @memcpy(out[1..][0..name.len], name);
                     for ([_]u32{ oid, @bitCast(typmod) }, 0..) |word, part| {
                         for (0..4) |byte| out[1 + name.len + part * 4 + byte] = @truncate(word >> @intCast(byte * 8));
                     }
-                    shape.len += length;
+                    try shape.append(out[0..length]);
                 }
 
                 /// A `record` variable takes the shape of the record it is
@@ -2651,9 +2649,7 @@ pub fn Routines(comptime config: types.Config) type {
                     const bytes = value.record.slice();
                     const oid = V.Records.typeOf(bytes);
                     if (oid != types.record_oid) if (value_module.compositeLayout(self.host.routineSession(), oid)) |layout| {
-                        if (layout.len > shape.bytes.len) return error.ColumnCapacity;
-                        @memcpy(shape.bytes[0..layout.len], layout);
-                        shape.len = layout.len;
+                        try shape.append(layout);
                         return;
                     };
                     var reader = V.Records.Reader.init(bytes);
@@ -4105,11 +4101,7 @@ pub fn Routines(comptime config: types.Config) type {
                             try self.host.routineCheckStatement(buffer[0 .. 7 + text.len]);
                             return .normal;
                         }
-                        var capture: Capture = .{ .rows_only = true };
-                        const rows = try self.spiStatement(self.frame, buffer[0 .. 7 + text.len], &capture);
-                        self.frame.cells[self.frame.found] = .{ .boolean = rows != 0 };
-                        self.frame.row_count = rows;
-                        return .normal;
+                        return self.performQuery(buffer[0 .. 7 + text.len]);
                     }
                     if (mode == .run) {
                         try self.host.routineContextEnter(.{ .kind = .statement, .source = buffer[0 .. 7 + text.len] });
@@ -4209,6 +4201,16 @@ pub fn Routines(comptime config: types.Config) type {
                     return .normal;
                 }
 
+                /// PERFORM of a query: counts its rows (FOUND). Out of line so
+                /// its capture is off statementKind's frame.
+                noinline fn performQuery(self: *Self, text: []const u8) Error!Signal {
+                    var capture: Capture = .{ .rows_only = true };
+                    const rows = try self.spiStatement(self.frame, text, &capture);
+                    self.frame.cells[self.frame.found] = .{ .boolean = rows != 0 };
+                    self.frame.row_count = rows;
+                    return .normal;
+                }
+
                 /// A SQL statement: runs as its own statement (procedures and
                 /// DO blocks only); `INTO [STRICT] targets` takes the first row.
                 fn sqlStatement(self: *Self, mode: Mode) Error!Signal {
@@ -4269,31 +4271,43 @@ pub fn Routines(comptime config: types.Config) type {
                     }
                     const select = types.keyword(firstWord(text), "select") or types.keyword(firstWord(text), "with") or types.keyword(firstWord(text), "values");
                     if (select and into_start == null) return error.Syntax;
+                    if (into_start == null) {
+                        const rows = try self.spiStatement(self.frame, text, null);
+                        self.frame.row_count = rows;
+                        self.frame.cells[self.frame.found] = .{ .boolean = rows != 0 };
+                        return .normal;
+                    }
+                    return self.intoStatement(text, strict, targets[0..target_count]);
+                }
+
+                /// sqlStatement's INTO: its row capture (columns x ~220
+                /// bytes) stays off the frame of every statement without one,
+                /// which nested calls and triggers run under.
+                noinline fn intoStatement(self: *Self, text: []const u8, strict: bool, targets: []const Target) Error!Signal {
+                    const target_count = targets.len;
                     var capture: Capture = .{};
-                    const rows = try self.spiStatement(self.frame, text, if (into_start != null) &capture else null);
+                    const rows = try self.spiStatement(self.frame, text, &capture);
                     self.frame.row_count = rows;
                     self.frame.cells[self.frame.found] = .{ .boolean = rows != 0 };
-                    if (into_start != null) {
-                        if (strict and capture.rows == 0) return error.NoDataFound;
-                        if (strict and capture.rows > 1) return error.TooManyRows;
-                        const lone = targets[0];
-                        // A composite variable takes the columns as its fields
-                        // even from one record column (records lane: PostgreSQL
-                        // assigns that record to the first field).
-                        if (target_count == 1 and lone.record == 0 and lone.field == null and lone.ty == .record) {
-                            if (lone.typmod > 0 and capture.rows != 0) try self.ioRecordColumns(lone, &capture);
-                            const row = if (capture.rows == 0) V.Cell.null_value else try self.rowRecord(lone, &capture);
-                            // A record variable keeps the row's own shape.
-                            if (lone.typmod <= 0) {
-                                self.frame.cells[lone.index] = row;
-                            } else try self.storeCast(lone, row, .record);
-                            return .normal;
-                        }
-                        if (capture.count != target_count and !(capture.rows == 0)) return error.Syntax;
-                        for (targets[0..target_count], 0..) |place, index| {
-                            const value: V.Cell = if (capture.rows == 0 or index >= capture.count) .null_value else capture.cells[index];
-                            try self.storeCast(place, value, if (index < capture.count) capture.tys[index] else .unknown);
-                        }
+                    if (strict and capture.rows == 0) return error.NoDataFound;
+                    if (strict and capture.rows > 1) return error.TooManyRows;
+                    const lone = targets[0];
+                    // A composite variable takes the columns as its fields
+                    // even from one record column (records lane: PostgreSQL
+                    // assigns that record to the first field).
+                    if (target_count == 1 and lone.record == 0 and lone.field == null and lone.ty == .record) {
+                        if (lone.typmod > 0 and capture.rows != 0) try self.ioRecordColumns(lone, &capture);
+                        const row = if (capture.rows == 0) V.Cell.null_value else try self.rowRecord(lone, &capture);
+                        // A record variable keeps the row's own shape.
+                        if (lone.typmod <= 0) {
+                            self.frame.cells[lone.index] = row;
+                        } else try self.storeCast(lone, row, .record);
+                        return .normal;
+                    }
+                    if (capture.count != target_count and !(capture.rows == 0)) return error.Syntax;
+                    for (targets[0..target_count], 0..) |place, index| {
+                        const value: V.Cell = if (capture.rows == 0 or index >= capture.count) .null_value else capture.cells[index];
+                        try self.storeCast(place, value, if (index < capture.count) capture.tys[index] else .unknown);
                     }
                     return .normal;
                 }

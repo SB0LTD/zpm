@@ -36,7 +36,7 @@ fn render(result: *const DB.Result) ![]const u8 {
                 text_buffer[at] = '|';
                 at += 1;
             }
-            const cell = &result.rows[row].cells[column];
+            const cell = &result.row(row)[column];
             const text = if (cell.* == .null_value) "NULL" else try DB.Io.format(cell, false, DB.Result.default_session, &cell_buffer);
             @memcpy(text_buffer[at..][0..text.len], text);
             at += text.len;
@@ -390,10 +390,10 @@ fn lifecycle() !void {
     var result: DB.Result = .{};
     try db.statement(owner, "DROP TABLE b", &result, .{});
     try db.statement(owner, "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public'", &result, .{});
-    try check(result.rows[0].cells[0].integer == 1);
+    try check(result.row(0)[0].integer == 1);
     const other = try db.begin();
     try db.statement(other, "SELECT COUNT(*) FROM pg_class WHERE relname = 'b'", &result, .{});
-    try check(result.rows[0].cells[0].integer == 1);
+    try check(result.row(0)[0].integer == 1);
     db.abort(other);
     db.abort(owner);
     try expect(public_tables, "a;b");

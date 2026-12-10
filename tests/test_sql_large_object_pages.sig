@@ -218,8 +218,8 @@ var replay_scratch: DB.ReplayScratch = .{};
 fn queryBytes(db: *DB, sql: []const u8, expected: []const u8) !void {
     var result: DB.Result = .{};
     try db.execute(sql, &result);
-    try expect(result.row_count == 1 and result.rows[0].cells[0] == .bytea);
-    try expect(std.mem.eql(u8, result.rows[0].cells[0].bytea.slice(), expected));
+    try expect(result.row_count == 1 and result.row(0)[0] == .bytea);
+    try expect(std.mem.eql(u8, result.row(0)[0].bytea.slice(), expected));
 }
 
 fn executeWAL(db: *DB, sql: []const u8, wal: []u8) ![]u8 {
@@ -283,10 +283,10 @@ fn sqlPageRecovery() !void {
     try primary.savepoint(slot, "lo");
     var result: DB.Result = .{};
     try primary.statement(slot, "SELECT lo_unlink(55000)", &result, .{});
-    try expect(result.rows[0].cells[0].integer == 1);
+    try expect(result.row(0)[0].integer == 1);
     _ = try primary.rollbackTo(slot, "lo");
     try primary.statement(slot, "SELECT lo_get(55000)", &result, .{});
-    try expect(std.mem.eql(u8, result.rows[0].cells[0].bytea.slice(), "abc"));
+    try expect(std.mem.eql(u8, result.row(0)[0].bytea.slice(), "abc"));
     primary.abort(slot);
 
     try copied.copyFromInto(&primary);
@@ -323,7 +323,7 @@ fn sqlPageRecovery() !void {
     try queryBytes(&primary, "SELECT lo_get(55000,2047,4)", "ABCD");
     if (primary.execute("SELECT lo_from_bytea(55001,'full'::bytea)", &result)) |_| return error.FullPageArenaAccepted else |err| try expect(err == error.RowCapacity);
     try primary.execute("SELECT COUNT(*) FROM pg_largeobject_metadata WHERE oid=55001", &result);
-    try expect(result.rows[0].cells[0].integer == 0);
+    try expect(result.row(0)[0].integer == 0);
 }
 
 const ImageBuffer = struct {
@@ -365,11 +365,11 @@ fn compactRoundTrip() !void {
     try queryBytes(&checkpointed, "SELECT lo_get(55000,2047,4)", "ABCD");
     try checkpointed.execute("RESET ROLE", &result);
     try checkpointed.execute("SELECT obj_description(oid,'pg_largeobject') FROM pg_largeobject_metadata WHERE oid=55000", &result);
-    try expect(std.mem.eql(u8, result.rows[0].cells[0].text.slice(), "compact bytes"));
+    try expect(std.mem.eql(u8, result.row(0)[0].text.slice(), "compact bytes"));
     const suffix = try executeWAL(&primary, "SELECT lo_unlink(55000)", &bytes);
     try checkpointed.applyChangeRecord(suffix, &replay_scratch);
     try checkpointed.execute("SELECT COUNT(*) FROM pg_largeobject WHERE loid=55000", &result);
-    try expect(result.rows[0].cells[0].integer == 0);
+    try expect(result.row(0)[0].integer == 0);
 }
 
 fn truncateRecovery() !void {
@@ -387,16 +387,16 @@ fn truncateRecovery() !void {
 
     try primary.savepoint(slot, "truncate");
     try primary.statement(slot, "SELECT lo_truncate64(0,6149)", &result, .{});
-    try expect(result.rows[0].cells[0].integer == 0);
+    try expect(result.row(0)[0].integer == 0);
     try expect((try primary.largeObjectStatement(slot, .{ .tell = .{ .fd = descriptor, .wide = true } }, &.{}, true)).int8 == 4);
     try primary.statement(slot, "SELECT lo_get(55010,6145,16)", &result, .{});
-    try expect(std.mem.eql(u8, result.rows[0].cells[0].bytea.slice(), &.{0, 0, 0, 0}));
+    try expect(std.mem.eql(u8, result.row(0)[0].bytea.slice(), &.{0, 0, 0, 0}));
     var old: [12]u8 = undefined;
     const prior = (try primary.largeObjectStatement(slot, .{ .read = .{ .fd = frozen, .count = 12 } }, &old, true)).bytes;
     try expect(std.mem.eql(u8, old[0..prior], "abcdef"));
     _ = try primary.rollbackTo(slot, "truncate");
     try primary.statement(slot, "SELECT lo_get(55010)", &result, .{});
-    try expect(std.mem.eql(u8, result.rows[0].cells[0].bytea.slice(), "abcdef"));
+    try expect(std.mem.eql(u8, result.row(0)[0].bytea.slice(), "abcdef"));
 
     _ = try primary.largeObjectStatement(slot, .{ .truncate = .{ .fd = descriptor, .length = wide_end } }, &.{}, true);
     try expect((try primary.largeObjectStatement(slot, .{ .seek = .{ .fd = descriptor, .offset = 0, .whence = 2, .wide = true } }, &.{}, true)).int8 == wide_end);
@@ -405,9 +405,9 @@ fn truncateRecovery() !void {
     try checkpointed.applyChangeRecord(growth, &replay_scratch);
     primary.publishCommit(slot);
     try checkpointed.execute("SELECT COUNT(*) FROM pg_largeobject WHERE loid=55010", &result);
-    try expect(result.rows[0].cells[0].integer == 2);
+    try expect(result.row(0)[0].integer == 2);
     try checkpointed.execute("SELECT data FROM pg_largeobject WHERE loid=55010 AND pageno=2147483647", &result);
-    try expect(result.row_count == 1 and result.rows[0].cells[0].bytea.len == 0);
+    try expect(result.row_count == 1 and result.row(0)[0].bytea.len == 0);
 
     const shrink = try primary.begin();
     _ = try primary.largeObjectStatement(shrink, .{ .open = .{ .oid = 55010, .mode = command.inv_write } }, &.{}, true);
@@ -425,7 +425,7 @@ fn truncateRecovery() !void {
     try checkpointed.applyChangeRecord(clear, &replay_scratch);
     primary.publishCommit(zero);
     try checkpointed.execute("SELECT data FROM pg_largeobject WHERE loid=55010 AND pageno=0", &result);
-    try expect(result.row_count == 1 and result.rows[0].cells[0].bytea.len == 0);
+    try expect(result.row_count == 1 and result.row(0)[0].bytea.len == 0);
 
     const removal = try executeWAL(&primary, "SELECT lo_unlink(55010)", &wal);
     try expect(removal[8] == 72 and removal[4] == 2);
@@ -436,7 +436,7 @@ fn truncateRecovery() !void {
     try rejectsReplay(&checkpointed, orphan[0..removal.len - 11], error.ChangeRecordConflict);
     try checkpointed.applyChangeRecord(removal, &replay_scratch);
     try checkpointed.execute("SELECT COUNT(*) FROM pg_largeobject WHERE loid=55010", &result);
-    try expect(result.rows[0].cells[0].integer == 0);
+    try expect(result.row(0)[0].integer == 0);
 }
 
 const FileFixture = struct {
@@ -494,9 +494,9 @@ fn fileTransfers() !void {
     try file_replay.applyChangeRecord(creation, &replay_scratch);
     var result: DB.Result = .{};
     try file_replay.execute("SELECT lo_get(56000)", &result);
-    try expect(std.mem.eql(u8, result.rows[0].cells[0].bytea.slice(), &FileFixture.input));
+    try expect(std.mem.eql(u8, result.row(0)[0].bytea.slice(), &FileFixture.input));
     try file_db.execute("SELECT lo_export(56000,'output')", &result);
-    try expect(result.rows[0].cells[0].integer == 1);
+    try expect(result.row(0)[0].integer == 1);
     try expect(FileFixture.written == FileFixture.input.len);
     try expect(std.mem.eql(u8, &FileFixture.output, &FileFixture.input));
     try expect(FileFixture.opens == FileFixture.closes);
@@ -518,7 +518,7 @@ fn fileTransfers() !void {
     if (file_db.execute("SELECT lo_import('source',56001)", &result)) |_| return error.FailedCloseCommitted else |err| try expect(err == error.FileAccessFailure);
     FileFixture.fail_close = false;
     try file_db.execute("SELECT COUNT(*) FROM pg_largeobject_metadata WHERE oid=56001", &result);
-    try expect(result.rows[0].cells[0].integer == 0);
+    try expect(result.row(0)[0].integer == 0);
     try expect(FileFixture.opens == FileFixture.closes);
 }
 
@@ -549,14 +549,14 @@ fn fileExecuteGrants() !void {
     grant_replay.setLargeObjectFiles(Access.native(FileFixture));
     var result: DB.Result = .{};
     try grant_db.execute("SELECT pg_get_function_arguments(767),pg_get_function_identity_arguments(765),pg_get_function_result(764),pg_get_function_sqlbody(764)", &result);
-    try expect(std.mem.eql(u8, result.rows[0].cells[0].text.slice(), "text, oid"));
-    try expect(std.mem.eql(u8, result.rows[0].cells[1].text.slice(), "oid, text"));
-    try expect(std.mem.eql(u8, result.rows[0].cells[2].text.slice(), "oid"));
-    try expect(result.rows[0].cells[3] == .null_value);
+    try expect(std.mem.eql(u8, result.row(0)[0].text.slice(), "text, oid"));
+    try expect(std.mem.eql(u8, result.row(0)[1].text.slice(), "oid, text"));
+    try expect(std.mem.eql(u8, result.row(0)[2].text.slice(), "oid"));
+    try expect(result.row(0)[3] == .null_value);
     try grant_db.execute("SELECT p.proretset,p.prosecdef,p.procost,p.proparallel,p.prosupport,l.lanname FROM pg_proc p,pg_language l WHERE p.oid=764 AND l.oid=p.prolang", &result);
-    try expect(result.row_count == 1 and !result.rows[0].cells[0].boolean and !result.rows[0].cells[1].boolean);
-    try expect(result.rows[0].cells[2].float4 == 1 and result.rows[0].cells[3].pg_internal_char == 'u' and result.rows[0].cells[4].regproc == 0);
-    try expect(std.mem.eql(u8, result.rows[0].cells[5].text.slice(), "internal"));
+    try expect(result.row_count == 1 and !result.row(0)[0].boolean and !result.row(0)[1].boolean);
+    try expect(result.row(0)[2].float4 == 1 and result.row(0)[3].pg_internal_char == 'u' and result.row(0)[4].regproc == 0);
+    try expect(std.mem.eql(u8, result.row(0)[5].text.slice(), "internal"));
     try grantBoth("CREATE ROLE file_delegate");
     try grantBoth("CREATE ROLE file_member");
     try grantBoth("GRANT file_delegate TO file_member");
@@ -564,7 +564,7 @@ fn fileExecuteGrants() !void {
     for ([_]*DB{ &grant_db, &grant_replay }) |db| {
         try db.execute("SET ROLE file_member", &result);
         try db.execute("SELECT lo_import(NULL::text,0::oid)", &result);
-        try expect(result.rows[0].cells[0] == .null_value);
+        try expect(result.row(0)[0] == .null_value);
         try deniedFile(db, "SELECT lo_import(NULL::text)");
         try deniedFile(db, "SELECT lo_export(NULL::oid,NULL::text)");
         try db.execute("RESET ROLE", &result);
@@ -660,10 +660,10 @@ fn fileExecuteLists() !void {
     try grant_db.execute("RESET ROLE", &result);
     for ([_]*DB{ &grant_db, &grant_replay, &grant_checkpoint }) |db| {
         try db.execute("SELECT proacl::text FROM pg_proc WHERE oid=764", &result);
-        try expect(std.mem.count(u8, result.rows[0].cells[0].text.slice(), "list_a=X*/ramsql") == 1);
+        try expect(std.mem.count(u8, result.row(0)[0].text.slice(), "list_a=X*/ramsql") == 1);
         try db.execute("SET ROLE list_leaf", &result);
         try db.execute("SELECT lo_import(NULL::text),lo_import(NULL::text,0::oid),lo_export(56020,'output')", &result);
-        try expect(result.rows[0].cells[2].integer == 1);
+        try expect(result.row(0)[2].integer == 1);
         try db.execute("RESET ROLE", &result);
         try db.execute("SET ROLE list_revoked", &result);
         try deniedFile(db, "SELECT lo_import(NULL::text,0::oid)");
@@ -720,19 +720,19 @@ fn routineDefaultCheckpoint() !void {
     try routine_default_copy_arena.bind(&routine_default_copy);
     try DB.BaseSnapshot.restore(&routine_default_copy, &image, routine_default_db.csn, &wal, &replay_scratch);
     try routine_default_copy.execute("SELECT count(*) FROM pg_default_acl WHERE defaclnamespace<>0", &result);
-    try expect(result.rows[0].cells[0].integer == 2);
+    try expect(result.row(0)[0].integer == 2);
     try routine_default_copy.execute("DROP SCHEMA restored_defaults", &result);
     try routine_default_copy.execute("SELECT count(*) FROM pg_default_acl WHERE defaclnamespace<>0", &result);
-    try expect(result.rows[0].cells[0].integer == 1);
+    try expect(result.row(0)[0].integer == 1);
     try routine_default_copy.execute("CREATE FUNCTION restored_default() RETURNS INT LANGUAGE SQL AS 'SELECT 7'", &result);
     try routine_default_copy.execute("SET ROLE default_member", &result);
     try routine_default_copy.execute("SELECT restored_default()", &result);
-    try expect(result.rows[0].cells[0].integer == 7);
+    try expect(result.row(0)[0].integer == 7);
     try routine_default_copy.execute("GRANT EXECUTE ON FUNCTION restored_default() TO default_recipient", &result);
     try routine_default_copy.execute("RESET ROLE", &result);
     try routine_default_copy.execute("SET ROLE default_recipient", &result);
     try routine_default_copy.execute("SELECT restored_default()", &result);
-    try expect(result.rows[0].cells[0].integer == 7);
+    try expect(result.row(0)[0].integer == 7);
     try routine_default_copy.execute("RESET ROLE", &result);
     // Live routines, their delegated ACLs and their dependents must survive
     // a second compact checkpoint, not force retention of the whole WAL.
@@ -750,14 +750,14 @@ fn routineDefaultCheckpoint() !void {
     try routine_image_arena.bind(&routine_image_copy);
     try DB.BaseSnapshot.restore(&routine_image_copy, &live_image, routine_default_copy.csn, &wal, &replay_scratch);
     try routine_image_copy.execute("SELECT pg_get_userbyid(proowner)='default_recipient' FROM pg_proc WHERE proname='owned_image'", &result);
-    try expect(result.rows[0].cells[0].boolean);
+    try expect(result.row(0)[0].boolean);
     // The selected image is followed by normal routine DDL/ACL WAL. Its
     // preserved OIDs and grant graph must accept replacement and revocation.
     const replacement = try executeWAL(&routine_default_copy, "CREATE OR REPLACE FUNCTION restored_default() RETURNS INT LANGUAGE SQL AS 'SELECT 9'", &wal);
     try routine_image_copy.applyChangeRecord(replacement, &replay_scratch);
     try routine_image_copy.execute("SET ROLE default_recipient", &result);
     try routine_image_copy.execute("SELECT restored_default()", &result);
-    try expect(result.rows[0].cells[0].integer == 9);
+    try expect(result.row(0)[0].integer == 9);
     try routine_image_copy.execute("RESET ROLE", &result);
     const revocation = try executeWAL(&routine_default_copy, "REVOKE EXECUTE ON FUNCTION restored_default() FROM default_member CASCADE", &wal);
     try routine_image_copy.applyChangeRecord(revocation, &replay_scratch);
@@ -765,22 +765,22 @@ fn routineDefaultCheckpoint() !void {
     if (routine_image_copy.execute("SELECT restored_default()", &result)) |_| return error.RestoredRoutineRevokeLost else |err| try expect(err == error.InsufficientPrivilege);
     try routine_image_copy.execute("RESET ROLE", &result);
     try routine_image_copy.execute("SELECT v FROM image_rows WHERE id=2", &result);
-    try expect(result.rows[0].cells[0].integer == 15); // Restore does not refire the INSERT trigger.
+    try expect(result.row(0)[0].integer == 15); // Restore does not refire the INSERT trigger.
     try routine_image_copy.execute("CALL image_proc()", &result);
     try routine_image_copy.execute("DELETE FROM image_rows", &result);
     try routine_image_copy.execute("SELECT v FROM image_rows WHERE id=1", &result);
-    try expect(result.rows[0].cells[0].integer == 12);
+    try expect(result.row(0)[0].integer == 12);
     try routine_image_copy.execute("CREATE FUNCTION after_image() RETURNS INT LANGUAGE SQL AS 'SELECT 8'", &result);
     try routine_image_copy.execute("SET ROLE default_member", &result);
     try routine_image_copy.execute("SELECT after_image()", &result);
-    try expect(result.rows[0].cells[0].integer == 8);
+    try expect(result.row(0)[0].integer == 8);
     try routine_image_copy.execute("RESET ROLE", &result);
-    // Unsupported non-routine catalog classes still fail before emitting.
+    // Role memberships need the full catalog image (RSBASE11).
     try routine_image_copy.execute("CREATE ROLE image_group", &result);
     try routine_image_copy.execute("GRANT image_group TO default_recipient", &result);
-    var unsupported: ImageBuffer = .{};
-    if (DB.BaseSnapshot.write(&routine_image_copy, &unsupported, &wal)) |_| return error.UnsupportedCatalogSilentlyDropped else |err| try expect(err == error.SnapshotUnsupportedState);
-    try expect(unsupported.used == 0);
+    var full: ImageBuffer = .{};
+    try DB.BaseSnapshot.write(&routine_image_copy, &full, &wal);
+    try expect(std.mem.eql(u8, full.bytes[0..8], "RSBASE11"));
 }
 
 // Exercise the view binder and transactional rewrite with 4 KiB cells on
@@ -797,7 +797,7 @@ fn wideViewReplacementCapacity() !void {
         try expect(err == error.TableCapacity);
     try expect(copied.csn == before and copied.usage().transactions == 0);
     try copied.execute("SELECT n FROM wide_view", &result);
-    try expect(result.row_count == 1 and result.rows[0].cells[0].integer == 1);
+    try expect(result.row_count == 1 and result.row(0)[0].integer == 1);
 }
 
 pub fn main(init: std.process.Init) !void {

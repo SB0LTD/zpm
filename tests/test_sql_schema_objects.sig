@@ -50,7 +50,7 @@ fn render(result: *const DB.Result) ![]const u8 {
                 text_buffer[at] = '|';
                 at += 1;
             }
-            const cell = &result.rows[row].cells[column];
+            const cell = &result.row(row)[column];
             const text = if (cell.* == .null_value) "NULL" else try DB.Io.format(cell, false, DB.Result.default_session, &cell_buffer);
             @memcpy(text_buffer[at..][0..text.len], text);
             at += text.len;
@@ -357,7 +357,7 @@ fn indexCapacity() !void {
     try check(small.execute("INSERT INTO s VALUES (7, 7)", &result) == error.IndexCapacity);
     try check(small.execute("UPDATE s SET v = 0 WHERE id = 1", &result) == error.IndexCapacity);
     try small.execute("SELECT COUNT(*), SUM(v) FROM s", &result);
-    try check(result.rows[0].cells[0].integer == 6 and result.rows[0].cells[1].integer == 21);
+    try check(result.row(0)[0].integer == 6 and result.row(0)[1].integer == 21);
     try check(small.usage().pending_versions == 0 and small.indexConsistent("s").?);
     // Deleted versions are reclaimed, after which the index has room again.
     try small.execute("DELETE FROM s WHERE id > 4", &result);
@@ -369,7 +369,7 @@ fn indexCapacity() !void {
     try small.execute("INSERT INTO s VALUES (8, 8), (9, 9)", &result);
     try check(small.execute("CREATE INDEX s_v ON s (v)", &result) == error.IndexCapacity);
     try small.execute("SELECT COUNT(*) FROM pg_indexes WHERE tablename = 's'", &result);
-    try check(result.rows[0].cells[0].integer == 1);
+    try check(result.row(0)[0].integer == 1);
 }
 
 // ---- ON CONFLICT on non-primary unique keys (PG.DML.UPSERT_UNIQUE) ----------
@@ -794,7 +794,7 @@ fn viewCapacity() !void {
     try small.execute("CREATE VIEW sv AS SELECT id, v FROM s WHERE v IS NOT NULL", &result);
     try small.execute("INSERT INTO s VALUES (1, 1)", &result);
     try small.execute("SELECT COUNT(*) FROM sv", &result);
-    try check(result.rows[0].cells[0].integer == 1);
+    try check(result.row(0)[0].integer == 1);
     try check(small.execute("SELECT COUNT(*) FROM sv a JOIN sv b ON a.id = b.id JOIN sv c ON c.id = a.id", &result) == error.TextCapacity);
     try check(small.usage().transactions == 0);
 }

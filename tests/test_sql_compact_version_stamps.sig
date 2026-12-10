@@ -66,10 +66,10 @@ fn exactRows() !void {
     try packed_replay.execute(source, &packed_replay_result);
     inline for (.{ &replay_result, &packed_replay_result }) |other| {
         try check(live_result.row_count == other.row_count);
-        for (live_result.rows[0..live_result.row_count], other.rows[0..other.row_count]) |left, right| {
-            try check(left.cells[0].integer == right.cells[0].integer);
-            try check((left.cells[1] == .null_value and right.cells[1] == .null_value) or
-                (left.cells[1] == .integer and right.cells[1] == .integer and left.cells[1].integer == right.cells[1].integer));
+        for (0..live_result.row_count, 0..other.row_count) |left_index, right_index| {
+            try check(live_result.row(left_index)[0].integer == other.row(right_index)[0].integer);
+            try check((live_result.row(left_index)[1] == .null_value and other.row(right_index)[1] == .null_value) or
+                (live_result.row(left_index)[1] == .integer and other.row(right_index)[1] == .integer and live_result.row(left_index)[1].integer == other.row(right_index)[1].integer));
         }
     }
 }
@@ -102,13 +102,13 @@ fn oldSnapshotTruncate() !void {
     try check(live.tables[0].versions[version].deletionCsn() == live.csn);
     const committed = live.tables[0].versions[version].deletionCsn();
     try live.statement(reader, "SELECT id FROM ledger WHERE id = 1", &live_result, .{});
-    try check(live_result.row_count == 1 and live_result.rows[0].cells[0].integer == 1);
+    try check(live_result.row_count == 1 and live_result.row(0)[0].integer == 1);
     try live.statement(reader, "TRUNCATE ledger", &live_result, .{});
     try live.statement(reader, "SELECT id FROM ledger", &live_result, .{});
     try check(live_result.row_count == 0);
     try live.statement(reader, "INSERT INTO ledger VALUES (8,80)", &live_result, .{});
     try live.statement(reader, "SELECT id FROM ledger", &live_result, .{});
-    try check(live_result.row_count == 1 and live_result.rows[0].cells[0].integer == 8);
+    try check(live_result.row_count == 1 and live_result.row(0)[0].integer == 8);
     const retired = &live.tables[0].versions[version];
     try check(retired.rowLink() != 0 and retired.deletionCsn() == committed and retired.pendingDeletion() == null);
 }
