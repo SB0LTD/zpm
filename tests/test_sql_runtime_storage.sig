@@ -102,6 +102,9 @@ fn acquireRows(context: *anyopaque, words: usize) ?[]u64 {
 
 fn releaseRows(context: *anyopaque, block: []u64) void {
     const arena: *sql.WordArena = @ptrCast(@alignCast(context));
+    // Released typed rows are overwritten at once: a reader still holding
+    // a block a table moved out of (pinnedGrowth) sees garbage.
+    @memset(block, 0xa5a5_a5a5_a5a5_a5a5);
     arena.release(block);
 }
 
@@ -419,9 +422,139 @@ fn body() !void {
     Db.BaseSnapshot.restore(&restored, &image, primary.csn, &image_scratch, &replay) catch |err| return trace("restore", err);
     try sameDatabase(&primary, &restored);
     try check(try scalar(&restored, "SELECT COUNT(*) FROM big2 WHERE v = 10") == 1);
+    try pinnedGrowth();
     const usage = primary.bankUsage();
     report("{{\"suite\":\"runtime-storage\",\"passed\":true,\"assertions\":{d},\"image_bytes\":{d},\"slot_bytes_8_rows\":{d},\"slot_bytes_4096_rows\":{d},\"small_table_bytes\":{d},\"arena_used_bytes\":{d},\"arena_peak_bytes\":{d},\"moves\":{d}}}",
         .{ assertions, @sizeOf(Db), small_slot, ramsql_slot, small_words * 8, usage.used_words * 8, usage.peak_words * 8, usage.grown });
+}
+
+/// Statements a pinned image's pause runs on `db`, one every `every` calls.
+const Growers = struct {
+    db: *Db,
+    statements: []const []const u8,
+    every: usize,
+    calls: usize = 0,
+    ran: usize = 0,
+    failed: bool = false,
+
+    fn run(raw: ?*anyopaque) bool {
+        const self: *Growers = @ptrCast(@alignCast(raw.?));
+        self.calls += 1;
+        if (self.calls % self.every != 0 or self.ran == self.statements.len) return false;
+        const source = self.statements[self.ran];
+        self.ran += 1;
+        self.db.execute(source, &result) catch |err| {
+            std.debug.print("pinned writer {s}: {s}\n", .{ source[0..@min(source.len, 80)], @errorName(err) });
+            self.failed = true;
+        };
+        return true;
+    }
+};
+
+var grow_text: [8][24 << 10]u8 = undefined;
+
+/// `INSERT INTO name VALUES ...` of `count` rows from `first`, in its own buffer.
+fn growRows(buffer: usize, name: []const u8, first: usize, count: usize) ![]const u8 {
+    const made = try insertRows(name, first, count);
+    @memcpy(grow_text[buffer][0..made.len], made);
+    return grow_text[buffer][0..made.len];
+}
+
+fn blockOf(db: *Db, name: []const u8) usize {
+    return @intFromPtr(db.tables[slotIndex(db, name).?].rows.ptr);
+}
+
+/// A pinned image (checkpoint rotation) while tables move to larger blocks
+/// between its rows: the table being scanned, one scanned before and one
+/// after. Moves keep slot positions; the scan re-reads the table's block
+/// for every row, and the blocks moved out of (released at each statement
+/// end and reused by later ones) are never read after a pause. The image
+/// equals the image of the pinned state byte for byte and restores it. A
+/// DROP between rows (its storage released) ends the image.
+fn pinnedGrowth() !void {
+    @memset(std.mem.asBytes(&copy), 0);
+    copy.initFresh();
+    try bind(&copy, 2, &banks[2], policy);
+    copy.bank_pool.poison_released = true;
+    try exec(&copy, "CREATE TABLE early (id INT PRIMARY KEY, v INT)");
+    try exec(&copy, try insertRows("early", 1, 4));
+    try exec(&copy, "CREATE TABLE scanned (id INT PRIMARY KEY, v INT)");
+    try exec(&copy, try insertRows("scanned", 1, 60));
+    try exec(&copy, "CREATE TABLE late (id INT PRIMARY KEY, v INT)");
+    try exec(&copy, try insertRows("late", 1, 4));
+    try exec(&copy, "CREATE TABLE doomed (id INT PRIMARY KEY, v INT)");
+    try exec(&copy, try insertRows("doomed", 1, 30));
+    var reference: Image = .{};
+    reference = .{};
+    Db.BaseSnapshot.write(&copy, &reference, &image_scratch) catch |err| return trace("reference image", err);
+    const csn = copy.csn;
+    const grown = copy.bankUsage().grown;
+    const blocks = [_]usize{ blockOf(&copy, "early"), blockOf(&copy, "scanned"), blockOf(&copy, "late") };
+
+    var frozen: Db.BaseSnapshot.Frozen = .{};
+    try Db.BaseSnapshot.pin(&copy, &frozen);
+    // Pauses come once per row slot counted and per row written, over the
+    // slots in use at the pin (early 4 + 4, scanned 60 + 60, ...): with one
+    // statement every 9th call, scanned moves to a larger block while it
+    // is counted and twice (statements 7, 8) while its rows are written.
+    // Moved-out blocks are poisoned as they are released: a scan that kept
+    // reading one fails (checked by caching the table across pauses).
+    var writers: Growers = .{ .db = &copy, .every = 9, .statements = &.{
+        try growRows(0, "early", 100, 40),     try growRows(1, "scanned", 1000, 100),
+        "UPDATE scanned SET v = v + 1",        try growRows(2, "late", 100, 60),
+        "DELETE FROM scanned WHERE id < 30",   try growRows(3, "early", 1000, 500),
+        try growRows(4, "late", 1000, 300),    try growRows(5, "scanned", 2000, 200),
+        try growRows(6, "scanned", 5000, 400), try growRows(7, "scanned", 9000, 800),
+        "UPDATE late SET v = v + 1",
+    } };
+    var pinned: Image = .{};
+    pinned = .{};
+    Db.BaseSnapshot.writePinned(&copy, &frozen, &pinned, &image_scratch, .{ .context = &writers, .run = Growers.run }) catch |err| return trace("pinned image", err);
+    Db.BaseSnapshot.unpin(&copy);
+    try check(!writers.failed and writers.ran == writers.statements.len);
+    // Each table moved, at least twice for the scanned one.
+    try check(copy.bankUsage().grown >= grown + 5);
+    try check(blockOf(&copy, "early") != blocks[0] and blockOf(&copy, "scanned") != blocks[1] and blockOf(&copy, "late") != blocks[2]);
+    try check(pinned.used == reference.used and std.mem.eql(u8, pinned.bytes[0..pinned.used], reference.bytes[0..reference.used]));
+
+    @memset(std.mem.asBytes(&restored), 0);
+    restored.initFresh();
+    try bind(&restored, 4, &banks[3], policy);
+    Db.BaseSnapshot.restore(&restored, &pinned, csn, &image_scratch, &replay) catch |err| return trace("pinned restore", err);
+    try check(try scalar(&restored, "SELECT COUNT(*) FROM scanned") == 60);
+    try check(try scalar(&restored, "SELECT SUM(v) FROM scanned") == 3 * 60 * 61 / 2);
+    try check(try scalar(&restored, "SELECT COUNT(*) FROM early") == 4 and try scalar(&restored, "SELECT COUNT(*) FROM late") == 4);
+    try check(try scalar(&restored, "SELECT COUNT(*) FROM doomed") == 30);
+
+    // Growth, then a DROP that returns its table's storage, between rows.
+    try Db.BaseSnapshot.pin(&copy, &frozen);
+    var dropping: Growers = .{ .db = &copy, .every = 5, .statements = &.{
+        try growRows(0, "early", 20_000, 900), "DROP TABLE doomed", try growRows(1, "late", 20_000, 900),
+    } };
+    var interrupted: Image = .{};
+    interrupted = .{};
+    if (Db.BaseSnapshot.writePinned(&copy, &frozen, &interrupted, &image_scratch, .{ .context = &dropping, .run = Growers.run })) |_| {
+        return error.DropAccepted;
+    } else |err| try check(err == error.SnapshotInterrupted);
+    Db.BaseSnapshot.unpin(&copy);
+    try check(!dropping.failed and dropping.ran == 2);
+    try check(slotIndex(&copy, "doomed") == null);
+    // The next pinned image is the current state's and restores it.
+    try exec(&copy, try insertRows("late", 30_000, 50));
+    try Db.BaseSnapshot.pin(&copy, &frozen);
+    var again: Image = .{};
+    again = .{};
+    Db.BaseSnapshot.writePinned(&copy, &frozen, &again, &image_scratch, null) catch |err| return trace("image after drop", err);
+    Db.BaseSnapshot.unpin(&copy);
+    var current: Image = .{};
+    current = .{};
+    Db.BaseSnapshot.write(&copy, &current, &image_scratch) catch |err| return trace("current image", err);
+    try check(again.used == current.used and std.mem.eql(u8, again.bytes[0..again.used], current.bytes[0..current.used]));
+    @memset(std.mem.asBytes(&restored), 0);
+    restored.initFresh();
+    try bind(&restored, 4, &banks[3], policy);
+    Db.BaseSnapshot.restore(&restored, &again, copy.csn, &image_scratch, &replay) catch |err| return trace("restore after drop", err);
+    try sameDatabase(&copy, &restored);
 }
 
 /// 1600-column statements need more stack than a main thread has in Debug

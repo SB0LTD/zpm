@@ -107,6 +107,10 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
             csn: u64 = 0,
             epoch: u64 = 0,
             next_rowids: [config.tables]u64 = undefined,
+            /// Row slots in use at the pin: a slot above can hold no row
+            /// the image reads (moves keep slot positions), so the scan
+            /// does not follow rows appended meanwhile.
+            row_high: [config.tables]usize = undefined,
             sequences: [config.sequences]SequenceState = undefined,
         };
         pub const SequenceState = struct { value: i64 = 0, called: bool = false };
@@ -146,6 +150,13 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
             fn nextRowids(self: *const View) ?*const [config.tables]u64 {
                 return if (self.frozen) |frozen| &frozen.next_rowids else null;
             }
+
+            /// The row slots to scan: those in use at the pin.
+            fn rowHigh(self: *const View, table: *const S.Table) usize {
+                const frozen = self.frozen orelse return table.row_high;
+                const slot = (@intFromPtr(table) - @intFromPtr(&self.db.tables[0])) / @sizeOf(S.Table);
+                return frozen.row_high[slot];
+            }
         };
 
         /// Pin the committed state for a checkpoint image written later
@@ -159,7 +170,10 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
             for (&db.txs) |*tx| if (tx.active) return error.SnapshotUnsupportedState;
             frozen.csn = db.csn;
             frozen.epoch = db.catalog_epoch;
-            for (db.tables[0..], 0..) |*table, slot| frozen.next_rowids[slot] = table.next_rowid;
+            for (db.tables[0..], 0..) |*table, slot| {
+                frozen.next_rowids[slot] = table.next_rowid;
+                frozen.row_high[slot] = table.row_high;
+            }
             for (&db.seqs, 0..) |*seq, index| frozen.sequences[index] = .{ .value = seq.logged_value, .called = seq.logged_called };
             db.checkpoint_pin = db.csn;
         }
@@ -1059,7 +1073,8 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
             const snap = v.snap();
             var count: u32 = 0;
             var position: usize = 0;
-            while (position < table.row_high) : (position += 1) {
+            const high = v.rowHigh(table);
+            while (position < @min(high, table.row_high)) : (position += 1) {
                 if (table.rows[position].newest != 0 and S.visibleAt(table, position, snap) != null) count += 1;
                 try v.step();
             }
@@ -1079,16 +1094,17 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
             var row: S.VersionRowScratch = undefined;
             var written: u32 = 0;
             var position: usize = 0;
-            while (position < table.row_high) {
+            const high = v.rowHigh(table);
+            while (position < @min(high, table.row_high)) {
                 var batch = try change_log.Writer.init(scratch, 0);
-                while (position < table.row_high and batch.ops < config.tx_writes) {
+                while (position < @min(high, table.row_high) and batch.ops < config.tx_writes) {
                     // A pinned image hands its sink at most about
                     // pinned_batch_bytes at a time: the caller writes it
                     // with the writers' exclusion held.
                     if (v.pause != null and batch.ops != 0 and batch.used >= pinned_batch_bytes) break;
                     // The scratch batch holds copies: writers may run here.
                     try v.step();
-                    if (position >= table.row_high) break;
+                    if (position >= @min(high, table.row_high)) break;
                     const version = S.visibleAt(table, position, snap) orelse {
                         position += 1;
                         continue;

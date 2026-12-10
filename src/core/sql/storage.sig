@@ -4180,6 +4180,9 @@ pub fn Storage(comptime config: types.Config) type {
             /// Tables moved to a larger block, and moves refused for memory.
             grown: u64 = 0,
             refused: u64 = 0,
+            /// Overwrite every block a table moved out of as it is returned
+            /// (contracts: a reader still holding one then sees garbage).
+            poison_released: bool = false,
 
             fn retire(pool: *BankPool, entry: Retired) void {
                 if (entry.block.len == 0) return;
@@ -4195,6 +4198,7 @@ pub fn Storage(comptime config: types.Config) type {
 
             fn releaseMoved(pool: *BankPool, entry: Retired) void {
                 if (entry.block.len == 0) return;
+                if (pool.poison_released) @memset(entry.block, 0xa5a5_a5a5_a5a5_a5a5);
                 if (comptime integral_enabled) if (entry.arenas) |arenas| {
                     arenas.release(arenas.context, entry.block);
                     return;
