@@ -17,6 +17,7 @@
 //! '={x0}'"), which also keeps sb0_app's inline svc from building there.
 //!
 //! No allocator. Every function is a single trap or a fixed-size ring step.
+const std = @import("std");
 const builtin = @import("builtin");
 pub const abi = @import("sb0_abi");
 
@@ -91,6 +92,41 @@ comptime {
     }
 }
 
+/// zpmSb0CallOnStack(arg, entry, stack_top): calls entry(arg) with SP =
+/// stack_top (16-byte aligned), then returns on the caller's stack.
+extern fn zpmSb0CallOnStack(usize, *const fn (usize) callconv(.c) void, usize) callconv(.c) void;
+
+comptime {
+    if (is_sb0 and builtin.cpu.arch == .aarch64) {
+        asm (
+            \\.global zpmSb0CallOnStack
+            \\.type zpmSb0CallOnStack, %function
+            \\.p2align 2
+            \\zpmSb0CallOnStack:
+            \\  stp x29, x30, [sp, #-16]!
+            \\  mov x29, sp
+            \\  mov x3, sp
+            \\  sub x2, x2, #16
+            \\  mov sp, x2
+            \\  str x3, [sp]
+            \\  blr x1
+            \\  ldr x3, [sp]
+            \\  mov sp, x3
+            \\  ldp x29, x30, [sp], #16
+            \\  ret
+        );
+    }
+}
+
+/// Run `entry(arg)` on caller-owned stack memory (e.g. a page_region
+/// reservation) instead of the kernel's process stack, which Galaxy caps at
+/// 16 MiB. Returns when entry returns. No guard page: size it like a worker.
+pub fn callOnStack(stack: []u8, arg: usize, entry: *const fn (usize) callconv(.c) void) void {
+    if (comptime !is_sb0 or builtin.cpu.arch != .aarch64) return entry(arg);
+    const top = (@intFromPtr(stack.ptr) + stack.len) & ~@as(usize, 15);
+    zpmSb0CallOnStack(arg, entry, top);
+}
+
 pub fn trap(code: u16, a: u64, b: u64, c: u64, d: u64) Result {
     if (comptime !is_sb0 or builtin.cpu.arch != .aarch64) return .{ .value = 0, .status = .not_supported, .extra = 0 };
     var out: Registers = .{};
@@ -127,6 +163,18 @@ pub fn bhb() ?*const volatile abi.BootHandoffBlock {
         @atomicStore(usize, &cached_bhb, address, .monotonic);
     }
     return @ptrFromInt(address);
+}
+
+/// Revision 1: the launcher's argument block (NUL-terminated strings, in
+/// order; e.g. APP.MFT `arg=` lines), or empty when none was given or the
+/// kernel predates revision 1. null: the BHB names a block larger than
+/// MAX_ARGS_BYTES or at address 0 (a broken handoff).
+pub fn arguments() ?[]const u8 {
+    const block = bhb() orelse return &.{};
+    if (block.abi_revision < 1 or block.args_size == 0) return &.{};
+    if (block.args_base == 0 or block.args_size > abi.MAX_ARGS_BYTES) return null;
+    const first: [*]const u8 = @ptrFromInt(block.args_base);
+    return first[0..block.args_size];
 }
 
 /// Revision-1 feature bits the kernel announced (zero before revision 1).
@@ -236,11 +284,19 @@ pub fn threadExit(code: u64) noreturn {
 
 // ── Memory objects ───────────────────────────────────────────────────────
 
+/// Bytes this process holds in memory objects (mapAnonymous minus unmap):
+/// machine_resources subtracts them from the heap the kernel serves them from.
+var mapped_bytes: std.atomic.Value(u64) = .init(0);
+
+pub fn mappedBytes() u64 {
+    return mapped_bytes.load(.monotonic);
+}
+
 /// memobj_create(x0 = bytes, x1 = MemObjFlags{readable, writable}) then
 /// memobj_map(x0 = memobj, x1 = 0: kernel-chosen address, x2 = MapFlags
-/// {guard_below, guard_above}) -> x0 = address. The ABI does not yet pin
-/// these registers and Galaxy answers not_supported: then null, and
-/// page_region uses its static arena.
+/// {guard_below, guard_above}) -> x0 = address. Galaxy serves memory
+/// objects from the process heap (zero-filled); a kernel that answers
+/// not_supported gives null, and page_region uses its static arena.
 pub fn mapAnonymous(bytes: usize) ?[*]u8 {
     const flags: u32 = @bitCast(abi.MemObjFlags{ .readable = true, .writable = true });
     const created = trap(opcode(.memobj_create), bytes, flags, 0, 0);
@@ -251,11 +307,14 @@ pub fn mapAnonymous(bytes: usize) ?[*]u8 {
         _ = trap(opcode(.handle_close), created.value, 0, 0, 0);
         return null;
     }
+    _ = mapped_bytes.fetchAdd(bytes, .monotonic);
     return @ptrFromInt(mapped.value);
 }
 
 pub fn unmap(address: [*]u8, bytes: usize) bool {
-    return trap(opcode(.memobj_unmap), @intFromPtr(address), bytes, 0, 0).status == .success;
+    if (trap(opcode(.memobj_unmap), @intFromPtr(address), bytes, 0, 0).status != .success) return false;
+    _ = mapped_bytes.fetchSub(bytes, .monotonic);
+    return true;
 }
 
 // ── Device queues ────────────────────────────────────────────────────────

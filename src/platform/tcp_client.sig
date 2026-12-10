@@ -22,6 +22,8 @@ fn networkPort(value: u16) u16 {
 /// reset connections are ConnectFailed; no answer in time is ConnectTimedOut.
 /// Windows callers pair this with tcp_server.init/deinit (Winsock startup).
 pub fn connect(address: [4]u8, port: u16, timeout_ms: u32) Error!Socket {
+    // SB0 ABI revision 1 TCP is passive open only (listen/accept).
+    if (comptime builtin.os.tag == .sb0) return error.UnsupportedPlatform;
     const fd = try open();
     errdefer tcp.close(fd);
     const started = try begin(fd, address, port);

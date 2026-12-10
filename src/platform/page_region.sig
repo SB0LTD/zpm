@@ -1,8 +1,10 @@
 //! One caller-owned OS page reservation. No heap allocator, object allocation,
 //! free list or hidden growth: callers define and validate their typed layout.
-//! Native SB0 maps a kernel memory object (memobj_create + memobj_map) and,
-//! while the kernel has none, falls back to a static page arena in .bss
-//! (sb0/page_arena.sig) sized by the root's `sb0_page_arena_bytes`.
+//! Native SB0 maps a kernel memory object (memobj_create + memobj_map; Galaxy
+//! serves them from the process heap the BHB names). A kernel without memory
+//! objects leaves only an optional static page arena in .bss
+//! (sb0/page_arena.sig), sized by the root's `sb0_page_arena_bytes` (default
+//! 0: none, since .bss counts against the SB0X image size cap).
 const std = @import("std");
 const builtin = @import("builtin");
 const root = @import("root");
@@ -10,7 +12,7 @@ const is_sb0 = builtin.os.tag == .sb0;
 const Sb0Pages = if (is_sb0) struct {
     const sys = @import("sb0_sys");
     const arenas = @import("sb0/page_arena.sig");
-    pub const arena_bytes: usize = if (@hasDecl(root, "sb0_page_arena_bytes")) root.sb0_page_arena_bytes else 48 * 1024 * 1024;
+    pub const arena_bytes: usize = if (@hasDecl(root, "sb0_page_arena_bytes")) root.sb0_page_arena_bytes else 0;
     // Zero-initialized: SB0X places it in .bss (an `undefined` array would be
     // file-backed and grow the image by its full size).
     var storage: [arena_bytes]u8 align(arenas.page_bytes) = @splat(0);

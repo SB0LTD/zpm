@@ -19,6 +19,8 @@
 //!   logoff and system shutdown) and the Service Control Manager
 //!   (`serviceRun`: StartServiceCtrlDispatcherW, RegisterServiceCtrlHandlerExW,
 //!   SetServiceStatus; STOP, SHUTDOWN and PRESHUTDOWN request a shutdown).
+//! - Native SB0: no signals or console events exist; `install` succeeds and
+//!   `requested()` stays 0 (the kernel ends the process without a request).
 //! - systemd `Type=notify`: `systemdNotify` sends one datagram to the
 //!   NOTIFY_SOCKET path the caller read from its environment (Linux only).
 const std = @import("std");
@@ -108,6 +110,10 @@ pub fn install(options: Options) Error!void {
             _ = Win.SetConsoleCtrlHandler(null, 0);
             if (Win.SetConsoleCtrlHandler(&consoleHandler, 1) == 0) return error.InstallFailed;
         },
+        // Native SB0 delivers no signals or console events: the kernel ends
+        // the process (power-off, kill) without a request, which a
+        // crash-safe store recovers from. There is nothing to install.
+        .sb0 => {},
         else => return error.UnsupportedPlatform,
     }
     installed = true;
