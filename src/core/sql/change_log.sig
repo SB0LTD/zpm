@@ -765,6 +765,25 @@ pub fn ChangeLog(comptime config: types.Config) type {
             try encodeViewOptions(writer, table);
         }
 
+        /// Op 1 with only the constraints `filter.keep(constraint)` holds
+        /// (RSBASE11: a foreign key of a reference cycle follows as op 12,
+        /// encodeConstraintsAdded). The definition keeps the format version
+        /// of the whole table; its constraint list and OIDs shrink alike.
+        pub fn encodeCreateKeeping(writer: *Writer, table: *const S.Table, filter: anytype) Error!void {
+            try writer.op(.create_table);
+            try writer.int(u32, table.oid);
+            try encodeDefinitionWith(writer, table, false, filter);
+            try encodeViewOptions(writer, table);
+        }
+
+        /// Op 12 as ALTER TABLE ... ADD CONSTRAINT logs it: the whole
+        /// definition, every column its own source.
+        pub fn encodeConstraintsAdded(writer: *Writer, table: *const S.Table) Error!void {
+            var sources: [config.columns]Column = undefined;
+            for (sources[0..table.column_count], 0..) |*source, column| source.* = @intCast(column);
+            try encodeAlter(writer, table, sources[0..table.column_count], &.{});
+        }
+
         /// Op 115 after a view definition with a check option.
         fn encodeViewOptions(writer: *Writer, table: *const S.Table) Error!void {
             // security_barrier / security_invoker (B11 wave 6): op 125 carries
@@ -793,7 +812,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
         }
 
         pub fn encodeDefinition(writer: *Writer, table: *const S.Table) Error!void {
-            return encodeDefinitionWith(writer, table, false);
+            return encodeDefinitionWith(writer, table, false, {});
         }
 
         /// Whether a definition needs format 10: a column number or count
@@ -808,7 +827,10 @@ pub fn ChangeLog(comptime config: types.Config) type {
         }
 
         /// `force_wide`: ALTER sources that need format 10 (encodeAlter).
-        fn encodeDefinitionWith(writer: *Writer, table: *const S.Table, force_wide: bool) Error!void {
+        /// `filter`: `{}` for every constraint, else `filter.keep(constraint)`
+        /// selects those written (encodeCreateKeeping).
+        fn encodeDefinitionWith(writer: *Writer, table: *const S.Table, force_wide: bool, filter: anytype) Error!void {
+            const filtered = @TypeOf(filter) != void;
             const wide = force_wide or wideDefinition(table);
             var v9 = wide;
             for (table.columns[0..table.column_count]) |*column| v9 = v9 or enumColumn(column.data_type);
@@ -837,8 +859,14 @@ pub fn ChangeLog(comptime config: types.Config) type {
             }
             if (!extended) return;
             try writer.int(u32, table.namespace);
-            try writer.number(wide, table.constraint_count);
+            var kept: usize = table.constraint_count;
+            if (filtered) {
+                kept = 0;
+                for (table.constraints[0..table.constraint_count]) |*constraint| kept += @intFromBool(filter.keep(constraint));
+            }
+            try writer.number(wide, kept);
             for (table.constraints[0..table.constraint_count]) |*constraint| {
+                if (filtered and !filter.keep(constraint)) continue;
                 try writer.int(u8, @intFromEnum(constraint.kind));
                 try writer.name(constraint.name.slice());
                 try writer.int(u8, @as(u8, @intFromBool(constraint.nulls_not_distinct)) | (@as(u8, @intFromBool(constraint.deferrable)) << 1) | (@as(u8, @intFromBool(constraint.initially_deferred)) << 2) | (@as(u8, @intFromBool(constraint.not_valid)) << 3) | (@as(u8, @intFromBool(constraint.not_enforced)) << 4) | (@as(u8, @intFromBool(constraint.match_full)) << 5));
@@ -900,6 +928,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
             if (v4) {
                 try writer.int(u32, table.primary_constraint_oid);
                 for (table.constraints[0..table.constraint_count]) |*constraint| {
+                    if (filtered and !filter.keep(constraint)) continue;
                     if (constraint.kind != .primary) try writer.int(u32, constraint.oid);
                 }
             }
@@ -1008,7 +1037,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
             try writer.op(.alter_table);
             try writer.int(u32, table.oid);
             const wide = wideSources(table, sources, 0xff);
-            try encodeDefinitionWith(writer, table, wide);
+            try encodeDefinitionWith(writer, table, wide, {});
             for (sources, 0..) |origin, column| {
                 try writer.number(wide, sourceCode(wide, origin));
                 if (origin == S.added_column) try encodeValue(writer, &fills[column]);
@@ -1037,7 +1066,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
             try writer.op(.alter_table_rewrite);
             try writer.int(u32, table.oid);
             const wide = wideSources(table, sources, 0xfe);
-            try encodeDefinitionWith(writer, table, wide);
+            try encodeDefinitionWith(writer, table, wide, {});
             for (sources, 0..) |origin, column| {
                 if (rewritten[column]) {
                     try writer.number(wide, if (wide) 0xfffe else 0xfe);
@@ -3608,6 +3637,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 if (!image.with_defaults or !image.with_schemas or !image.with_routines) return error.InvalidChangeRecord;
                 switch (image.op) {
                     .create_table, .insert => if (image.bank >= config.tables) return error.InvalidChangeRecord,
+                    // A foreign key of a reference cycle, added after every table.
+                    .alter_table => {},
                     .create_sequence, .create_schema, .create_routine, .create_trigger, .create_rule,
                     .create_routine_extended, .create_trigger_extended, .create_rule_action, .create_cast => {},
                     .object_create => if (image.catalog_kind == null) return error.InvalidChangeRecord,

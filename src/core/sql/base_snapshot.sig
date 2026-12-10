@@ -468,14 +468,24 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
         ///   0xf0 (8 bytes: slot, rows), create_table, insert batches: each
         ///                   table, view, materialized view, partition and
         ///                   foreign table with its indexes, constraints and
-        ///                   generated columns; referenced tables first
+        ///                   generated columns; referenced tables first.
+        ///                   A type naming a table's row type (and the types
+        ///                   and tables naming it) follows that table, so
+        ///                   type parts may come between table parts.
+        ///   alter_table     tables in a foreign-key cycle: each foreign key
+        ///                   to a table later in the image is left out of
+        ///                   its create_table and added here, after every
+        ///                   table and its rows, as op 12 exactly as ALTER
+        ///                   TABLE ... ADD CONSTRAINT logs it (images
+        ///                   without a cycle have no such part)
         ///   create_sequence sequences and their logged values
         ///   routine ops     functions, casts, triggers, rules
         ///   object_create   every remaining kind, comments last
         ///   0xf1 (length = page count) raw large-object pages
         ///   catalog_counters, last
         /// Fixed table slots restore first-fit, so there a table may name
-        /// only tables of earlier slots; banked slots (external_banks) are
+        /// only tables of earlier slots (save foreign keys, which wait for
+        /// the alter_table parts); banked slots (external_banks) are
         /// numbered in dependency order and restore packs them.
         const Full = struct {
             const ObjectBits = std.StaticBitSet(O.capacity);
@@ -529,8 +539,16 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
                     try appendPart(sink, .create_schema, scratch[0..try definition.finish()]);
                 }
                 for (early_kinds) |kind| try objectsOf(db, sink, scratch, emitted, kind, dry);
-                try typesOf(db, sink, scratch, emitted, dry);
-                var counts: Counts = .{ .tables = try tablesOf(db, sink, scratch, dry) };
+                // Tables holding a foreign key deferred out of a cycle.
+                var deferred: TableBits = .empty;
+                var counts: Counts = .{ .tables = try tablesOf(db, sink, scratch, emitted, &deferred, dry) };
+                // Their whole definitions, once every table has its rows.
+                if (!dry) for (db.tables[0..], 0..) |*table, bank| {
+                    if (!deferred.isSet(bank)) continue;
+                    var writer = try change_log.Writer.init(scratch, 0);
+                    try C.encodeConstraintsAdded(&writer, table);
+                    try appendPart(sink, .alter_table, scratch[0..try writer.finish()]);
+                };
                 for (&db.seqs) |*seq| {
                     if (!seq.live or seq.dead_csn != 0 or db.temporaryNamespace(seq.namespace)) continue;
                     if (seq.pending_create or seq.pending_drop or !liveNamespace(db, seq.namespace))
@@ -616,8 +634,8 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
             }
 
             /// Whether every user type, collation or domain an object names
-            /// is already in the image.
-            fn typeReady(db: *const Database, emitted: *const ObjectBits, object: *const O.Object) !bool {
+            /// is already in the image (a table's row type: that table).
+            fn typeReady(db: *const Database, emitted: *const ObjectBits, done: *const TableBits, object: *const O.Object) !bool {
                 switch (object.kind) {
                     .domain => {
                         if (object.domain.version == 1) return true;
@@ -635,8 +653,11 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
                             const array = field.oid == types.record_array_oid;
                             if (!array and types.typeFromOid(field.oid) != null) continue;
                             const oid: u32 = if (array) @intCast(@max(field.typmod, 0)) else field.oid;
-                            // A field of a table's row type: types precede tables.
-                            if (row_types.relationOfRowType(oid) != null) return error.SnapshotUnsupportedState;
+                            // A field of a table's row type follows that table.
+                            if (row_types.relationOfRowType(oid)) |relation| {
+                                if (!try tableDone(db, done, relation)) return false;
+                                continue;
+                            }
                             if (!emittedOid(db, emitted, .composite_type, oid)) return false;
                         }
                         return true;
@@ -645,20 +666,34 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
                 }
             }
 
-            fn typesOf(db: *const Database, sink: anytype, scratch: []u8, emitted: *ObjectBits, comptime dry: bool) !void {
+            const TypeSweep = struct { pending: bool, progress: bool };
+
+            /// Every type ready by now; `pending` types wait for a table
+            /// (row types) or for a type that waits for one. Any left at
+            /// the end of the image refuse it (emit's final check).
+            fn typesOf(db: *const Database, sink: anytype, scratch: []u8, emitted: *ObjectBits, done: *const TableBits, comptime dry: bool) !TypeSweep {
+                var any = false;
                 while (true) {
                     var progress = false;
                     var pending = false;
                     for (&db.catalog_objects.items, 0..) |*object, index| {
                         if (std.mem.indexOfScalar(objects.Kind, &type_kinds, object.kind) == null or emitted.isSet(index) or !durable(db, object)) continue;
-                        if (try typeReady(db, emitted, object)) {
+                        if (try typeReady(db, emitted, done, object)) {
                             try one(db, sink, scratch, emitted, index, dry);
                             progress = true;
                         } else pending = true;
                     }
-                    if (!pending) return;
-                    if (!progress) return error.SnapshotUnsupportedState;
+                    any = any or progress;
+                    if (!pending or !progress) return .{ .pending = pending, .progress = any };
                 }
+            }
+
+            /// A type object of `kind` and `oid` not yet in the image.
+            fn pendingOid(db: *const Database, emitted: *const ObjectBits, kind: objects.Kind, oid: u32) bool {
+                for (&db.catalog_objects.items, 0..) |*object, index| {
+                    if (object.kind == kind and object.oid == oid and !emitted.isSet(index) and durable(db, object)) return true;
+                }
+                return false;
             }
 
             fn tableDone(db: *const Database, done: *const TableBits, oid: u32) !bool {
@@ -667,56 +702,120 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
                 return done.isSet(bank);
             }
 
-            /// Whether the tables a table names (referenced keys, its
-            /// parent, row types of its columns) are already in the image.
-            fn tableReady(db: *const Database, table: *const S.Table, done: *const TableBits) !bool {
+            const Readiness = enum { ready, deferring, blocked };
+
+            /// Whether the tables a table names (its parent, row types of
+            /// its columns) and the types of its columns are already in the
+            /// image: `blocked` if not, else `deferring` while a table it
+            /// references is not.
+            fn tableReady(db: *const Database, table: *const S.Table, done: *const TableBits, emitted: *const ObjectBits, types_pending: bool) !Readiness {
+                if (table.parent != 0 and table.parent != table.oid and !try tableDone(db, done, table.parent)) return .blocked;
+                for (table.columns[0..table.column_count]) |*column| {
+                    // Types wait only for row types of tables (typesOf).
+                    if (types_pending and column.domain != 0 and
+                        (pendingOid(db, emitted, .domain, column.domain) or pendingOid(db, emitted, .domain, column.domain -% 1))) return .blocked;
+                    if ((column.data_type != .record and types.elementData(column.data_type) != .record) or column.typmod <= 0) continue;
+                    const oid: u32 = @intCast(column.typmod);
+                    const relation = row_types.relationOfRowType(oid) orelse {
+                        if (types_pending and pendingOid(db, emitted, .composite_type, oid)) return .blocked;
+                        continue;
+                    };
+                    if (relation != table.oid and !try tableDone(db, done, relation)) return .blocked;
+                }
                 for (table.constraints[0..table.constraint_count]) |*constraint| {
                     if (constraint.kind != .foreign or constraint.ref_oid == table.oid) continue;
-                    if (!try tableDone(db, done, constraint.ref_oid)) return false;
+                    if (!try tableDone(db, done, constraint.ref_oid)) return .deferring;
                 }
-                if (table.parent != 0 and table.parent != table.oid and !try tableDone(db, done, table.parent)) return false;
-                for (table.columns[0..table.column_count]) |*column| {
-                    if ((column.data_type != .record and types.elementData(column.data_type) != .record) or column.typmod <= 0) continue;
-                    const relation = row_types.relationOfRowType(@intCast(column.typmod)) orelse continue;
-                    if (relation != table.oid and !try tableDone(db, done, relation)) return false;
-                }
-                return true;
+                return .ready;
             }
 
-            fn tablesOf(db: *const Database, sink: anytype, scratch: []u8, comptime dry: bool) !u32 {
+            /// The constraints a deferring table's create_table part holds:
+            /// all but its foreign keys to tables not yet in the image.
+            const Keep = struct {
+                db: *const Database,
+                done: *const TableBits,
+                oid: u32,
+
+                pub fn keep(self: Keep, constraint: anytype) bool {
+                    if (constraint.kind != .foreign or constraint.ref_oid == self.oid) return true;
+                    const bank = ownerBank(self.db, constraint.ref_oid) orelse return false;
+                    return self.done.isSet(bank);
+                }
+            };
+
+            /// Tables in dependency order, with the types that wait for
+            /// them. When only a reference cycle holds the rest back, the
+            /// first table in it goes in without its foreign keys to tables
+            /// not yet in the image; `deferred` marks it for alter_table.
+            /// Fixed slots go in slot order, deferring such keys alike.
+            fn tablesOf(db: *const Database, sink: anytype, scratch: []u8, emitted: *ObjectBits, deferred: *TableBits, comptime dry: bool) !u32 {
                 var done: TableBits = .empty;
                 var ordinal: usize = 0;
+                var types_pending = (try typesOf(db, sink, scratch, emitted, &done, dry)).pending;
                 while (true) {
                     var progress = false;
                     var pending = false;
+                    var cycle: ?usize = null;
                     for (db.tables[0..], 0..) |*table, bank| {
                         if (!durableTable(db, table) or done.isSet(bank)) continue;
                         if (!liveNamespace(db, table.namespace)) return error.SnapshotUnsupportedState;
-                        if (!try tableReady(db, table, &done)) {
-                            if (comptime !S.dynamic_banks) return error.SnapshotUnsupportedState;
+                        var readiness = try tableReady(db, table, &done, emitted, types_pending);
+                        if (comptime !S.dynamic_banks) {
+                            // Types waiting for earlier slots go first.
+                            if (readiness == .blocked and types_pending) {
+                                types_pending = (try typesOf(db, sink, scratch, emitted, &done, dry)).pending;
+                                readiness = try tableReady(db, table, &done, emitted, types_pending);
+                            }
+                            if (readiness == .blocked) return error.SnapshotUnsupportedState;
+                        } else if (readiness != .ready) {
+                            if (readiness == .deferring and cycle == null) cycle = bank;
                             pending = true;
                             continue;
                         }
-                        // As exportTables: an earlier vacant slot that fits
-                        // would take this table on restore.
-                        if (comptime !S.dynamic_banks) for (db.tables[0..bank]) |*earlier| {
-                            if (!durableTable(db, earlier) and S.createBankFits(earlier, table.columns[0..table.column_count], table.index_count))
-                                return error.SnapshotUnsupportedState;
-                        };
-                        done.set(bank);
+                        try tableOne(db, sink, scratch, &done, deferred, bank, ordinal, readiness == .deferring, dry);
                         progress = true;
-                        if (!dry) {
-                            var header: [table_header_size]u8 = undefined;
-                            writeTableHeader(&header, if (comptime S.dynamic_banks) ordinal else bank, table);
-                            try appendTag(sink, table_part, table_header_size);
-                            try sink.appendAll(&header);
-                            try writeTable(table, sink, scratch);
-                        }
                         ordinal += 1;
                     }
-                    if (!pending) return @intCast(ordinal);
-                    if (!progress) return error.SnapshotUnsupportedState;
+                    if (types_pending and (progress or !pending)) {
+                        const sweep = try typesOf(db, sink, scratch, emitted, &done, dry);
+                        types_pending = sweep.pending;
+                        progress = progress or sweep.progress;
+                    }
+                    if (!pending) break;
+                    if (progress) continue;
+                    if (types_pending) {
+                        const sweep = try typesOf(db, sink, scratch, emitted, &done, dry);
+                        types_pending = sweep.pending;
+                        if (sweep.progress) continue;
+                    }
+                    // Only a reference cycle is left (no progress otherwise).
+                    const bank = cycle orelse return error.SnapshotUnsupportedState;
+                    try tableOne(db, sink, scratch, &done, deferred, bank, ordinal, true, dry);
+                    ordinal += 1;
                 }
+                return @intCast(ordinal);
+            }
+
+            fn tableOne(db: *const Database, sink: anytype, scratch: []u8, done: *TableBits, deferred: *TableBits, bank: usize, ordinal: usize, deferring: bool, comptime dry: bool) !void {
+                const table = &db.tables[bank];
+                // As exportTables: an earlier vacant slot that fits
+                // would take this table on restore.
+                if (comptime !S.dynamic_banks) for (db.tables[0..bank]) |*earlier| {
+                    if (!durableTable(db, earlier) and S.createBankFits(earlier, table.columns[0..table.column_count], table.index_count))
+                        return error.SnapshotUnsupportedState;
+                };
+                if (deferring) deferred.set(bank);
+                if (!dry) {
+                    var header: [table_header_size]u8 = undefined;
+                    writeTableHeader(&header, if (comptime S.dynamic_banks) ordinal else bank, table);
+                    try appendTag(sink, table_part, table_header_size);
+                    try sink.appendAll(&header);
+                    if (deferring)
+                        try writeTableWith(table, sink, scratch, Keep{ .db = db, .done = done, .oid = table.oid })
+                    else
+                        try writeTable(table, sink, scratch);
+                }
+                done.set(bank);
             }
 
             fn routinesOf(db: *const Database, sink: anytype, scratch: []u8, comptime dry: bool) !void {
@@ -811,6 +910,8 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
                                     if (counts.sequences == sequence_total) return error.InvalidSnapshotImage;
                                     counts.sequences += 1;
                                 },
+                                // A foreign key out of a cycle: every table is in.
+                                .alter_table => if (counts.tables != table_total) return error.InvalidSnapshotImage,
                                 .object_create => {
                                     if (record.len <= change_log.header_size + 1) return error.InvalidSnapshotImage;
                                     const kind: objects.Kind = @enumFromInt(record[change_log.header_size + 1]);
@@ -834,8 +935,13 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
         }
 
         fn writeTable(table: *const S.Table, sink: anytype, scratch: []u8) !void {
+            return writeTableWith(table, sink, scratch, {});
+        }
+
+        /// `filter`: `{}`, or the constraints the definition keeps (RSBASE11).
+        fn writeTableWith(table: *const S.Table, sink: anytype, scratch: []u8, filter: anytype) !void {
             var definition = try change_log.Writer.init(scratch, 0);
-            try C.encodeCreate(&definition, table);
+            if (@TypeOf(filter) == void) try C.encodeCreate(&definition, table) else try C.encodeCreateKeeping(&definition, table, filter);
             try appendPart(sink, .create_table, scratch[0..try definition.finish()]);
 
             var row: S.VersionRowScratch = undefined;

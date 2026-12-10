@@ -5,8 +5,10 @@
 //! routines is written, restored into a fresh store and compared probe by
 //! probe (catalog and data, PostgreSQL text output). Restored constraints
 //! and indexes keep working, the restored store accepts the WAL that
-//! follows the image, and layouts an image cannot keep (a table naming a
-//! later fixed slot) still fail before a byte is written.
+//! follows the image. Foreign keys to later fixed slots and reference
+//! cycles are added after every table (alter_table parts); a composite type
+//! with a field of a table's row type follows that table. Layouts an image
+//! cannot keep still fail before a byte is written.
 //! The assertion counter proves this suite ran.
 const std = @import("std");
 const sql = @import("sql");
@@ -54,6 +56,21 @@ const Image = struct {
 };
 var image: Image = .{};
 var image_scratch: [4096]u8 = undefined;
+
+/// The position (part number) of the first RSBASE11 part with `tag` at or
+/// after part `from`. Every part is (tag, u32 length, bytes); a table's 0xf0
+/// part holds its 8-byte header and its create_table and insert parts follow.
+fn partIndex(tag: u8, from: usize) ?usize {
+    var offset: usize = 24;
+    var part: usize = 0;
+    while (offset + 5 <= image.used) : (part += 1) {
+        const found = image.bytes[offset];
+        const size = std.mem.readInt(u32, image.bytes[offset + 1 ..][0..4], .little);
+        if (found == tag and part >= from) return part;
+        offset += 5 + size;
+    }
+    return null;
+}
 
 /// The text of every row, `|` between cells and `;` between rows.
 fn render(db: *DB, source: []const u8, out: []u8) ![]const u8 {
@@ -133,8 +150,12 @@ const probes = [_][]const u8{
 };
 
 fn compare() !void {
+    return compareProbes(&probes);
+}
+
+fn compareProbes(list: []const []const u8) !void {
     var compared: usize = 0;
-    for (probes) |probe| {
+    for (list) |probe| {
         const want = render(&live, probe, &text_buffer) catch |err| {
             std.debug.print("probe skipped ({s}): {s}\n", .{ @errorName(err), probe });
             continue;
@@ -149,8 +170,8 @@ fn compare() !void {
         compared += 1;
     }
     // Most probes must run: a failing engine probe cannot hide a lost class.
-    if (compared + 3 < probes.len) std.debug.print("only {d} of {d} probes ran\n", .{ compared, probes.len });
-    try check(compared + 3 >= probes.len);
+    if (compared + 3 < list.len) std.debug.print("only {d} of {d} probes ran\n", .{ compared, list.len });
+    try check(compared + 3 >= list.len);
 }
 
 const setup = [_][]const u8{
@@ -200,6 +221,7 @@ fn fullCatalog() !void {
     image.used = 0;
     try DB.BaseSnapshot.write(&live, &image, &image_scratch);
     try check(std.mem.eql(u8, image.bytes[0..8], "RSBASE11"));
+    try check(partIndex(12, 0) == null);
     try DB.BaseSnapshot.restore(&restored, &image, live.csn, &image_scratch, &replay);
     try check(restored.csn == live.csn and restored.oid_counter == live.oid_counter);
     try check(restored.next_constraint_oid == live.next_constraint_oid and restored.next_default_oid == live.next_default_oid);
@@ -239,7 +261,7 @@ fn fullCatalog() !void {
 }
 
 /// Fixed slots restore first-fit: a table that references a table of a
-/// later slot cannot keep its slot, so the image refuses before writing.
+/// later slot keeps its slot, its foreign key added after every table.
 fn forwardReference() !void {
     live = .{};
     try exec(&live, "CREATE TABLE placeholder (a INT, b INT, c INT)");
@@ -248,8 +270,15 @@ fn forwardReference() !void {
     try exec(&live, "CREATE TABLE child (id INT PRIMARY KEY, parent INT REFERENCES parent(id))");
     try check(live.tables[0].live and std.mem.eql(u8, live.tables[0].name.slice(), "child"));
     image.used = 0;
-    if (DB.BaseSnapshot.write(&live, &image, &image_scratch)) |_| return error.ForwardReferenceAccepted else |err| try check(err == error.SnapshotUnsupportedState);
-    try check(image.used == 0);
+    try DB.BaseSnapshot.write(&live, &image, &image_scratch);
+    try check(std.mem.eql(u8, image.bytes[0..8], "RSBASE11"));
+    try check(partIndex(12, 0) != null and partIndex(12, partIndex(12, 0).? + 1) == null);
+    restored = .{};
+    try DB.BaseSnapshot.restore(&restored, &image, live.csn, &image_scratch, &replay);
+    try check(std.mem.eql(u8, restored.tables[0].name.slice(), "child"));
+    try check(restored.next_constraint_oid == live.next_constraint_oid and restored.oid_counter == live.oid_counter);
+    try compareProbes(cycle_probes[0..3]);
+    try fails(&restored, "INSERT INTO child VALUES (11,2)", error.ForeignKeyViolation);
     // In slot order it round-trips.
     try exec(&live, "CREATE TABLE filler (id INT)");
     try exec(&live, "DROP TABLE child");
@@ -263,6 +292,118 @@ fn forwardReference() !void {
         try DB.BaseSnapshot.restore(&restored, &image, live.csn, &image_scratch, &replay);
         try fails(&restored, "INSERT INTO child VALUES (11,2)", error.ForeignKeyViolation);
     } else |err| try check(err == error.SnapshotUnsupportedState);
+}
+
+const cycle_probes = [_][]const u8{
+    "SELECT c.oid::text, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' ORDER BY 1",
+    "SELECT oid::text, conname, contype::text, conrelid::regclass::text, pg_get_constraintdef(oid), condeferrable::text, condeferred::text FROM pg_constraint WHERE connamespace='public'::regnamespace ORDER BY 2",
+    "SELECT table_name, column_name, data_type FROM information_schema.columns WHERE table_schema='public' ORDER BY 1,ordinal_position",
+    "SELECT t.typname, t.typtype::text FROM pg_type t WHERE t.typnamespace='public'::regnamespace AND t.typtype='c' AND t.typrelid=0 ORDER BY 1",
+    "SELECT id, b FROM ca ORDER BY id",
+    "SELECT id, a FROM cb ORDER BY id",
+    "SELECT id, c, up FROM cc ORDER BY id",
+    "SELECT id, (w).n, ((w).r).id, ((w).r).v FROM holder ORDER BY id",
+};
+
+/// ALTER TABLE moves a table to a new fixed slot: fill the vacated ones
+/// below the last table, which would take a table on restore (first-fit).
+fn fillVacantSlots() !void {
+    const names = [_][]const u8{ "CREATE TABLE fill1 (x INT)", "CREATE TABLE fill2 (x INT)", "CREATE TABLE fill3 (x INT)", "CREATE TABLE fill4 (x INT)", "CREATE TABLE fill5 (x INT)", "CREATE TABLE fill6 (x INT)" };
+    for (names) |statement| {
+        var last: usize = 0;
+        for (live.tables[0..], 0..) |*table, bank| if (table.live) {
+            last = bank;
+        };
+        var vacant = false;
+        for (live.tables[0..last]) |*table| vacant = vacant or !table.live;
+        if (!vacant) return;
+        try exec(&live, statement);
+    }
+    return error.SlotsNotFilled;
+}
+
+/// Tables that reference each other (with a self reference and a
+/// three-table ring): each foreign key to a table later in the image is
+/// added after every table, as ALTER TABLE ADD CONSTRAINT logs it.
+fn cycles() !void {
+    live = .{};
+    const statements = [_][]const u8{
+        "CREATE TABLE ca (id INT PRIMARY KEY, b INT)",
+        "CREATE TABLE cb (id INT PRIMARY KEY, a INT REFERENCES ca(id) ON DELETE CASCADE)",
+        "ALTER TABLE ca ADD CONSTRAINT ca_b FOREIGN KEY (b) REFERENCES cb(id) ON DELETE SET NULL DEFERRABLE INITIALLY DEFERRED",
+        "CREATE TABLE cc (id INT PRIMARY KEY, c INT, up INT REFERENCES cc(id))",
+        "ALTER TABLE ca ADD CONSTRAINT ca_check CHECK (id > 0)",
+        "ALTER TABLE cc ADD CONSTRAINT cc_a FOREIGN KEY (c) REFERENCES ca(id)",
+        "ALTER TABLE cb ADD CONSTRAINT cb_c FOREIGN KEY (id) REFERENCES cc(id) MATCH FULL",
+        "INSERT INTO ca VALUES (1,NULL),(2,NULL)",
+        "INSERT INTO cc VALUES (10,1,NULL),(20,2,10)",
+        "INSERT INTO cb VALUES (10,1),(20,2)",
+        "UPDATE ca SET b=10 WHERE id=1",
+    };
+    for (statements) |statement| try exec(&live, statement);
+    try fillVacantSlots();
+    const constraints_before = live.next_constraint_oid;
+    image.used = 0;
+    try DB.BaseSnapshot.write(&live, &image, &image_scratch);
+    try check(std.mem.eql(u8, image.bytes[0..8], "RSBASE11"));
+    // ALTER TABLE moved the tables between slots: at least one waits.
+    try check(partIndex(12, 0) != null);
+    restored = .{};
+    try DB.BaseSnapshot.restore(&restored, &image, live.csn, &image_scratch, &replay);
+    try check(restored.csn == live.csn and restored.oid_counter == live.oid_counter);
+    try check(restored.next_constraint_oid == constraints_before and restored.next_default_oid == live.next_default_oid);
+    try compareProbes(cycle_probes[0..7]);
+    // Every key of the cycle enforces, its actions too.
+    try fails(&restored, "INSERT INTO ca VALUES (3,99)", error.ForeignKeyViolation);
+    try fails(&restored, "INSERT INTO cb VALUES (30,1)", error.ForeignKeyViolation);
+    try fails(&restored, "INSERT INTO cc VALUES (30,9,NULL)", error.ForeignKeyViolation);
+    try fails(&restored, "INSERT INTO cc VALUES (30,1,99)", error.ForeignKeyViolation);
+    // A cycle grows both ways after the image, live and in the WAL suffix.
+    const suffix = [_][]const u8{
+        "INSERT INTO ca VALUES (3,NULL)",
+        "INSERT INTO cc VALUES (30,3,20)",
+        "INSERT INTO cb VALUES (30,3)",
+        "UPDATE ca SET b=30 WHERE id=3",
+        "DELETE FROM cb WHERE id=20",
+    };
+    for (suffix) |statement| {
+        var result: DB.Result = .{};
+        var used: usize = 0;
+        try live.executeChanges(statement, &result, &record, &used, null, null);
+        if (used != 0) try restored.applyChangeRecord(record[0..used], &replay);
+    }
+    try check(restored.csn == live.csn);
+    try compareProbes(cycle_probes[0..7]);
+    // ON DELETE CASCADE / SET NULL through the restored keys.
+    try exec(&restored, "DELETE FROM ca WHERE id=1");
+    try check(std.mem.eql(u8, try render(&restored, "SELECT count(*) FROM cb WHERE a=1", &other_buffer), "0"));
+}
+
+/// A composite type with a field of a table's row type follows that table,
+/// and a table with a column of it follows the type.
+fn compositeOfRowType() !void {
+    live = .{};
+    const statements = [_][]const u8{
+        "CREATE TABLE rowsrc (id INT, v TEXT)",
+        "CREATE TYPE wrapper AS (r rowsrc, n INT)",
+        "CREATE TABLE holder (id INT PRIMARY KEY, w wrapper)",
+        "INSERT INTO rowsrc VALUES (1,'x')",
+        "INSERT INTO holder VALUES (1, ROW(ROW(7,'seven'),5)), (2, NULL)",
+    };
+    for (statements) |statement| try exec(&live, statement);
+    image.used = 0;
+    try DB.BaseSnapshot.write(&live, &image, &image_scratch);
+    try check(std.mem.eql(u8, image.bytes[0..8], "RSBASE11"));
+    // The composite type part comes after the first table part.
+    try check(partIndex(70, 0).? > partIndex(0xf0, 0).? and partIndex(12, 0) == null);
+    restored = .{};
+    try DB.BaseSnapshot.restore(&restored, &image, live.csn, &image_scratch, &replay);
+    try check(restored.csn == live.csn and restored.oid_counter == live.oid_counter);
+    try compareProbes(&(cycle_probes[0..4].* ++ cycle_probes[7..8].*));
+    try check(std.mem.eql(u8, try render(&restored, "SELECT ((w).r).v FROM holder WHERE id=1", &other_buffer), "seven"));
+    // The row type stays in use: its table cannot go.
+    var result: DB.Result = .{};
+    if (restored.execute("DROP TABLE rowsrc", &result)) |_| try check(false) else |_| try check(true);
 }
 
 /// A tampered RSBASE11 image fails closed.
@@ -297,6 +438,8 @@ fn tampered() !void {
 pub fn main() !void {
     try fullCatalog();
     try forwardReference();
+    try cycles();
+    try compositeOfRowType();
     try tampered();
     std.debug.print("{{\"suite\":\"sql_full_image\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }
