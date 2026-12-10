@@ -49,11 +49,11 @@ fn check(ok: bool) !void {
     }
 }
 
-const Stats = struct { joins: usize, semi: usize, partitions: usize };
+const Stats = struct { joins: usize, semi: usize, partitions: usize, membership: usize = 0 };
 
 fn statsOf(target: *Db) Stats {
     const s = target.workspace.query.stream_stats;
-    return .{ .joins = s.radix_joins, .semi = s.radix_semi_joins, .partitions = s.radix_partitions };
+    return .{ .joins = s.radix_joins, .semi = s.radix_semi_joins, .partitions = s.radix_partitions, .membership = s.membership_projection_rows };
 }
 
 fn execOn(target: *Db, slot: ?u16, source: []const u8) !Stats {
@@ -174,7 +174,10 @@ fn compare(target: *Db, slot: ?u16, expect: Expect) !Stats {
         const source = try substitute(case.sql, "", &source_buffer);
         const stats = try execOn(target, slot, source);
         try same(label, case.width);
-        const used = stats.joins + stats.semi != 0;
+        // A semi join may instead be answered by the membership set built
+        // from the subquery table's compact projection (exec.sig
+        // membership_projection_rows): as exact, and not the general join.
+        const used = stats.joins + stats.semi != 0 or (case.path == .semi and stats.membership != 0);
         if (expect == .radix and case.path != .any and !used) std.debug.print("radix join {s}: not answered by a radix join\n", .{label});
         if (expect == .radix and case.path != .any) try check(used);
         if (expect == .general) try check(!used);
