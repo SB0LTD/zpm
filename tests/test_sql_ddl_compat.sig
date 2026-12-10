@@ -557,6 +557,23 @@ fn dropLists() !void {
     try empty();
 }
 
+/// SERIAL in a table created unqualified in the search path's schema:
+/// its default names the sequence in that schema (was 3F000).
+fn serialOnPath() !void {
+    try exec("CREATE SCHEMA sp");
+    try exec("SET search_path TO sp");
+    try exec("CREATE TABLE st (id SERIAL PRIMARY KEY, v INT)");
+    try exec("INSERT INTO st (v) VALUES (10), (20)");
+    try expect("SELECT id, v FROM st ORDER BY id", "1|10;2|20");
+    try expect("SELECT pg_get_serial_sequence('st', 'id')", "sp.st_id_seq");
+    try exec("RESET search_path");
+    try expect("SELECT count(*) FROM sp.st", "2");
+    try exec("INSERT INTO sp.st (v) VALUES (30)");
+    try expect("SELECT max(id) FROM sp.st", "3");
+    try exec("DROP SCHEMA sp CASCADE");
+    try empty();
+}
+
 pub fn main(init: std.process.Init) !void {
     const sections = [_]struct { name: []const u8, run: *const fn () anyerror!void }{
         .{ .name = "row locking", .run = &rowLocking },
@@ -570,6 +587,7 @@ pub fn main(init: std.process.Init) !void {
         .{ .name = "alter function", .run = &alterFunctions },
         .{ .name = "explain", .run = &explainForms },
         .{ .name = "drop lists", .run = &dropLists },
+        .{ .name = "serial on search path", .run = &serialOnPath },
     };
     for (sections) |section| {
         section.run() catch |err| {

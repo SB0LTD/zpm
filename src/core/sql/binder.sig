@@ -16224,10 +16224,18 @@ pub fn Binder(comptime config: types.Config) type {
                             // A temporary table's sequence resolves through the
                             // session's search path (F531), like PostgreSQL's
                             // nextval('t_a_seq'::regclass).
-                            const schema = if (namespace != catalog.public_namespace and namespace != context.temp_namespace)
-                                toName(context, create.schema orelse return error.UndefinedSchema)
-                            else
-                                null;
+                            // An unqualified CREATE names the search path's
+                            // schema: qualify by the namespace it resolved to.
+                            const schema: ?V.Name = if (namespace == catalog.public_namespace or namespace == context.temp_namespace)
+                                null
+                            else if (create.schema) |qualifier|
+                                toName(context, qualifier)
+                            else found: {
+                                var found: V.Name = .{};
+                                const name = context.catalog.schemaName(namespace, context.snapshot, &found.bytes) orelse return error.UndefinedSchema;
+                                found.len = @intCast(name.len);
+                                break :found found;
+                            };
                             column.expression = try serialDefault(if (schema) |qualifier| qualifier.slice() else null, seq_name);
                             out.sequences[out.sequence_count] = .{ .column = @intCast(index), .name = seq_name, .spec = try sequence.resolve(.{ .type_oid = definition.serial }) };
                             out.sequence_count += 1;

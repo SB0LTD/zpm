@@ -1320,6 +1320,23 @@ pub fn Catalog(comptime config: types.Config) type {
             return null;
         }
 
+        /// The name of user schema `oid` visible to `snap`, copied into
+        /// `out` (null when there is none or it does not fit).
+        pub fn schemaName(self: *const Self, oid: u32, snap: storage.Snapshot, out: []u8) ?[]const u8 {
+            const relations = self.relationConst(.relations);
+            var row_scratch: SC.VersionRowScratch = undefined;
+            for (0..relations.row_high) |row| {
+                const version = SC.visibleAt(relations, row, snap) orelse continue;
+                const cells = SC.borrowVersionRow(relations, version, &row_scratch);
+                if (cells[2].text.bytes[0] != 'n' or cells[0].integer != oid or cells[1] != .text) continue;
+                const name = cells[1].text.slice();
+                if (name.len > out.len) return null;
+                @memcpy(out[0..name.len], name);
+                return out[0..name.len];
+            }
+            return null;
+        }
+
         /// Every user schema visible to `snap`, in catalog row order.
         pub fn visibleSchemas(self: *const Self, snap: storage.Snapshot, out: *[relation_rows]SchemaFound) usize {
             const relations = self.relationConst(.relations);
