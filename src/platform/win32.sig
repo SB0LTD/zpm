@@ -576,6 +576,11 @@ pub const SOCK_STREAM: c_int = 1;
 pub const IPPROTO_TCP: c_int = 6;
 pub const SOL_SOCKET: c_int = 0xFFFF;
 pub const SO_REUSEADDR: c_int = 0x0004;
+/// ~SO_REUSEADDR: no other socket may bind this port's address, even with SO_REUSEADDR.
+pub const SO_EXCLUSIVEADDRUSE: c_int = ~SO_REUSEADDR;
+pub const AF_INET6: c_int = 23;
+pub const IPPROTO_IPV6: c_int = 41;
+pub const IPV6_V6ONLY: c_int = 27;
 pub const SO_RCVTIMEO: c_int = 0x1006; // recv timeout (ms as DWORD on Windows)
 pub const SO_SNDTIMEO: c_int = 0x1005; // send timeout (ms as DWORD on Windows)
 pub const SO_ERROR: c_int = 0x1007;    // pending socket error (connect result)
@@ -599,6 +604,15 @@ pub const sockaddr_in = extern struct {
     sin_port: u16 = 0,
     sin_addr: u32 = 0,
     sin_zero: [8]u8 = @as([8]u8, @splat(0)),
+};
+
+/// Field names follow std.posix sockaddr.in6 so IPv6 code is shared across platforms.
+pub const sockaddr_in6 = extern struct {
+    family: u16 = AF_INET6,
+    port: u16 = 0,
+    flowinfo: u32 = 0,
+    addr: [16]u8 = @as([16]u8, @splat(0)),
+    scope_id: u32 = 0,
 };
 
 pub const fd_set = extern struct {
@@ -669,6 +683,7 @@ pub extern "ws2_32" fn recvfrom(SOCKET, [*]u8, c_int, c_int, *sockaddr_in, *c_in
 pub extern "ws2_32" fn htons(u16) callconv(.c) u16;
 pub extern "ws2_32" fn ntohs(u16) callconv(.c) u16;
 pub extern "ws2_32" fn getsockname(SOCKET, *sockaddr_in, *c_int) callconv(.c) c_int;
+pub extern "ws2_32" fn getpeername(SOCKET, *sockaddr_in, *c_int) callconv(.c) c_int;
 
 // ============================================================
 // SChannel — TLS 1.3 handshake (QUIC transport)
