@@ -434,6 +434,11 @@ pub fn Exec(comptime config: types.Config) type {
         /// materialized CTEs and uncorrelated subquery results are copied
         /// to the top and live for the statement.
         pub const Work = struct {
+            /// Rows a single-table SELECT can hold before ordering and
+            /// returning them (selectMode's matched-row capacity).
+            pub fn matchedCapacity(self: *const Work) usize {
+                return if (config.external_workspace) @min(self.refs.len / 2, self.cells.len / (2 * types.workRowCells(config))) else types.workRows(config);
+            }
             cells: if (config.external_workspace) []V.Cell else [work_cells]V.Cell = if (config.external_workspace) &.{} else undefined,
             cell_low: usize = 0,
             cell_high: usize = if (config.external_workspace) 0 else work_cells,
@@ -18409,7 +18414,7 @@ pub fn Exec(comptime config: types.Config) type {
             const table = &tables[table_index];
             const locking = @TypeOf(locker).active;
             var inline_indices: [if (config.external_workspace) 0 else types.workRows(config)]u32 = undefined;
-            const index_capacity = if (config.external_workspace) @min(work.refs.len / 2, work.cells.len / (2 * types.workRowCells(config))) else inline_indices.len;
+            const index_capacity = if (config.external_workspace) work.matchedCapacity() else inline_indices.len;
             work.limit_count = index_capacity;
             if (index_capacity == 0) return work.shortOf(.matched_rows, 0);
             const indices = if (config.external_workspace) work.refs[0..index_capacity] else inline_indices[0..];

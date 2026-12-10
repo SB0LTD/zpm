@@ -2543,7 +2543,7 @@ pub fn Database(comptime config: Config) type {
                 const prepared = self.prepared orelse return false;
                 const database = self.database orelse return false;
                 return switch (prepared) {
-                    .simple => |*select| streamableSelect(&database.tables, &self.workspace.nodes, select, cells) or
+                    .simple => |*select| streamableSelect(&database.tables, &self.workspace.nodes, select, cells, self.workspace.query.matchedCapacity()) or
                         queryStreamable(&database.tables, select, cells),
                     else => false,
                 };
@@ -4537,6 +4537,14 @@ pub fn Database(comptime config: Config) type {
         fn copyState(self: *Self, source: *const Self) void {
             if (self == source) return;
             self.activity_query = "";
+            // The copy runs no statement: no DDL definition is bound in it
+            // (the destination may be uninitialised memory).
+            self.ddl.len = 0;
+            // No image is pinned in the copy, and its structure changed: any
+            // image of the destination in progress must stop.
+            self.checkpoint_pin = null;
+            self.checkpoint_requested = false;
+            self.catalog_epoch = @max(self.catalog_epoch, source.catalog_epoch) +% 1;
             self.oid_counter = source.oid_counter;
             self.row_layout_oids = @splat(0);
             self.row_layout_next = 0;
@@ -6235,8 +6243,10 @@ pub fn Database(comptime config: Config) type {
             return hash.final();
         }
 
-        fn streamableSelect(tables: []const S.Table, pool: *const A.Pool, select: *const B.Select, cells: usize) bool {
-            const capacity = cells / @max(select.count, 1);
+        fn streamableSelect(tables: []const S.Table, pool: *const A.Pool, select: *const B.Select, cells: usize, matched: usize) bool {
+            // A materialized SELECT needs its rows in the result and its
+            // matches in the query workspace: stream past the smaller.
+            const capacity = @min(cells / @max(select.count, 1), matched);
             const index = select.table orelse return false;
             const table = &tables[index];
             if (select.where != ast.none or select.key != ast.none or select.order_count != 0 or
@@ -6428,13 +6438,13 @@ pub fn Database(comptime config: Config) type {
             };
             if (comptime @TypeOf(output) == *Result) if (self.result_scan_capture) |scan| {
                 if (self.nested_depth == 0 and self.routine_depth == 0 and self.cursor_capture == null and
-                    !streamableSelect(self.tables[0..], &self.workspace.nodes, select, output.cells.len) and
+                    !streamableSelect(self.tables[0..], &self.workspace.nodes, select, output.cells.len, self.workspace.query.matchedCapacity()) and
                     queryStreamable(self.tables[0..], select, output.cells.len))
                 {
                     if (try self.captureQueryScan(slot, source, select, snap, scan, output)) return;
                 }
                 if (self.nested_depth == 0 and self.routine_depth == 0 and self.cursor_capture == null and
-                    streamableSelect(self.tables[0..], &self.workspace.nodes, select, output.cells.len))
+                    streamableSelect(self.tables[0..], &self.workspace.nodes, select, output.cells.len, self.workspace.query.matchedCapacity()))
                 {
                     const table = &self.tables[select.table.?];
                     scan.* = .{ .active = true, .table = select.table.?, .oid = table.oid,
