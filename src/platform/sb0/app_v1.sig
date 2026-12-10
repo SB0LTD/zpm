@@ -31,23 +31,39 @@ pub const InitError = error{
     CompletionMapFailed,
 };
 
-pub const SvcResult = struct { r0: u64, r1: u64, r2: u64 };
+pub const SvcResult = extern struct { r0: u64, r1: u64, r2: u64 };
 
+/// One trap: opcode in x8, arguments in x0-x2, results x0 (value), x1
+/// (SB0Error) and x2 (extra). Through a global-assembly gate: the SB0
+/// backend takes no register-named inline constraints (zpmSb0AppTrap's
+/// name is unique so the SDK links beside other SB0 platform modules).
 pub fn svc(opcode: sb0.SB0OpCode, x0: u64, x1: u64, x2: u64) SvcResult {
-    var r0 = x0;
-    var r1 = x1;
-    var r2 = x2;
-    asm volatile ("svc #0"
-        : [_r0] "={x0}" (r0),
-          [_r1] "={x1}" (r1),
-          [_r2] "={x2}" (r2),
-        : [_x0] "{x0}" (r0),
-          [_x1] "{x1}" (r1),
-          [_x2] "{x2}" (r2),
-          [_x8] "{x8}" (@as(u64, @intFromEnum(opcode))),
-        : .{ .memory = true }
-    );
-    return .{ .r0 = r0, .r1 = r1, .r2 = r2 };
+    var out: SvcResult = .{ .r0 = 0, .r1 = 0, .r2 = 0 };
+    _ = zpmSb0AppTrap(@intFromEnum(opcode), x0, x1, x2, &out);
+    return out;
+}
+
+extern fn zpmSb0AppTrap(op: u64, a0: u64, a1: u64, a2: u64, out: *SvcResult) callconv(.c) u64;
+
+comptime {
+    if (@import("builtin").cpu.arch == .aarch64) {
+        asm (
+            \\.global zpmSb0AppTrap
+            \\.type zpmSb0AppTrap, %function
+            \\.p2align 2
+            \\zpmSb0AppTrap:
+            \\  mov x9, x4
+            \\  mov x8, x0
+            \\  mov x0, x1
+            \\  mov x1, x2
+            \\  mov x2, x3
+            \\  svc #0
+            \\  stp x0, x1, [x9]
+            \\  str x2, [x9, #16]
+            \\  mov x0, x1
+            \\  ret
+        );
+    }
 }
 
 pub fn debugPrint(message: []const u8) void {
