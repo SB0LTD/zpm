@@ -17,7 +17,10 @@
 //!   revision 1  server parity: TCP on the net_obj handle (DeviceIoOp
 //!               0x0060-0x0067), storage flush (0x0033) and window flags,
 //!               entropy_fill (0x0a00), time_wall (0x0804), feature bits
-//!               7-10, BootHandoffBlock.abi_revision.
+//!               7-10, BootHandoffBlock.abi_revision, app arguments
+//!               (BootHandoffBlock.args_base/args_size), and EL0 may read
+//!               the virtual counter (CNTVCT_EL0 / CNTFRQ_EL0; time_now
+//!               stays the portable monotonic clock).
 
 /// Runtime syscall/BHB ABI version — the kernel↔process handshake contract
 /// (Boot Handoff Block version, process_info result). Independent of the SB0X
@@ -272,9 +275,21 @@ pub const BootHandoffBlock = extern struct {
     /// Revision 1: the ABI_REVISION the kernel implements (0 from a kernel
     /// older than this field, whose reserved bytes were zero).
     abi_revision: u16 = ABI_REVISION,
+    _reserved0: [6]u8 = @splat(0),
+    /// Revision 1: the app's arguments, a read-only block of NUL-terminated
+    /// strings in order (the launcher's, e.g. APP.MFT `arg=` lines), at most
+    /// MAX_ARGS_BYTES; it lives in the BHB page right after the BHB
+    /// (BHB_ARGS_OFFSET). args_size 0: no arguments were given (use the
+    /// image's defaults).
+    args_base: u64 = 0,
+    args_size: u64 = 0,
 
-    _reserved: [142]u8 = @splat(0),
+    _reserved: [120]u8 = @splat(0),
 };
+
+/// Revision 1: where the arguments block sits in the BHB page, and its cap.
+pub const BHB_ARGS_OFFSET: u64 = 256;
+pub const MAX_ARGS_BYTES: usize = PAGE_SIZE - BHB_ARGS_OFFSET;
 
 pub const MemObjFlags = packed struct(u32) {
     readable: bool = true,
@@ -823,6 +838,8 @@ comptime {
     if (@sizeOf(SB0XHeader) != 64) @compileError("SB0X header must be 64 bytes");
     if (@sizeOf(SB0XSegment) != 40) @compileError("SB0X segment must be 40 bytes");
     if (@offsetOf(BootHandoffBlock, "abi_revision") != 112) @compileError("BHB abi_revision must follow feature_flags");
+    if (@offsetOf(BootHandoffBlock, "args_base") != 120) @compileError("BHB args_base must be at 120");
+    if (@offsetOf(BootHandoffBlock, "args_size") != 128) @compileError("BHB args_size must be at 128");
     if (@sizeOf(TcpPollEntry) != 8) @compileError("TcpPollEntry must be 8 bytes");
     if (@sizeOf(TcpEndpoints) != 16) @compileError("TcpEndpoints must be 16 bytes");
     if (@offsetOf(StorageMetadata, "flags") != 20) @compileError("StorageMetadata.flags must replace the first reserved word");
@@ -883,6 +900,7 @@ test "a revision 0 kernel's zeroed reserved bytes read as revision 0" {
     const bytes: *[256]u8 = @ptrCast(&bhb);
     @memset(bytes[112..], 0);
     try testing.expectEqual(@as(u16, 0), bhb.abi_revision);
+    try testing.expectEqual(@as(u64, 0), bhb.args_size);
     const meta = StorageMetadata{};
     const flags: u32 = @bitCast(meta.flags);
     try testing.expectEqual(@as(u32, 0), flags);
