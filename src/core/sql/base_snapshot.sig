@@ -9,6 +9,7 @@ const objects = @import("catalog_objects.sig");
 const change_log = @import("change_log.sig");
 const large = @import("large_object_pages.sig");
 const routine_catalog = @import("routine_catalog.sig");
+const row_types = @import("row_types.sig");
 
 const single_magic = "RSBASE01";
 const multi_magic = "RSBASE02";
@@ -21,6 +22,12 @@ const large_defaults_magic = "RSBASE07";
 const builtin_acl_magic = "RSBASE08";
 const routine_defaults_magic = "RSBASE09";
 const routine_objects_magic = "RSBASE10";
+// Version 11 (full catalog image): after the header, self-describing parts
+// in dependency order up to a final counters part. See Image.Full.
+const full_magic = "RSBASE11";
+/// RSBASE11 part tags outside the change-log op space.
+const table_part: u8 = 0xf0;
+const pages_part: u8 = 0xf1;
 const header_size = 24;
 const table_header_size = 8;
 const part_size = 5;
@@ -223,11 +230,21 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
             for (db.objects.routines[0..db.objects.routines_end]) |*item| {
                 if (item.live and item.stamp.visible(snap) and item.extended()) return error.SnapshotUnsupportedState;
             }
+            // Nor for transition tables, constraint triggers or rule actions
+            // (ops 120 and 85): RSBASE11 carries them.
+            for (db.objects.triggers[0..db.objects.triggers_end]) |*item| {
+                if (item.live and item.stamp.visible(snap) and item.extended()) return error.SnapshotUnsupportedState;
+            }
+            for (db.objects.rules[0..db.objects.rules_end]) |*item| {
+                if (item.live and item.stamp.visible(snap) and item.action.len != 0) return error.SnapshotUnsupportedState;
+            }
             if (image.hasObjects() and image.counts[1] == 0 and !image.hasLargeDefaults() and !image.hasBuiltinAcls() and !image.hasRoutineDefaults() and !image.hasRoutines()) return error.SnapshotUnsupportedState;
             return image;
         }
 
-        fn exportTables(db: *const Database) !struct { count: usize, first_bank: usize, with_defaults: bool } {
+        const Selected = struct { count: usize, first_bank: usize, with_defaults: bool };
+
+        fn exportTables(db: *const Database) !Selected {
             if (db.csn == 0) return error.SnapshotUnsupportedState;
             var count: usize = 0;
             var first_bank: usize = 0;
@@ -312,10 +329,16 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
             return true;
         }
 
-        /// Write schema definitions, batches of committed rows and exact
-        /// allocation counters. Scratch need only hold one schema or row.
-        pub fn write(db: *const Database, sink: anytype, scratch: []u8) !void {
-            if (scratch.len > 0xffffffff or config.tx_writes == 0) return error.SnapshotWorkspaceTooSmall;
+        const LegacyPlan = struct {
+            catalog_image: CatalogImage,
+            selected: Selected,
+            schema_count: u32,
+            sequence_count: usize,
+            with_defaults: bool,
+        };
+
+        /// Whether RSBASE01-10 can hold the database (else RSBASE11).
+        fn legacyPlan(db: *const Database) !LegacyPlan {
             const catalog_image = try checkCatalog(db);
             const with_pages = catalog_image.hasObjects();
             const selected = try exportTables(db);
@@ -337,6 +360,26 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
             }
             if (with_defaults and !validSequenceOwnership(db)) return error.SnapshotUnsupportedState;
             if (selected.count == 0 and sequence_count == 0 and schema_count == 0 and !with_pages) return error.SnapshotUnsupportedState;
+            return .{ .catalog_image = catalog_image, .selected = selected, .schema_count = schema_count, .sequence_count = sequence_count, .with_defaults = with_defaults };
+        }
+
+        /// Write schema definitions, batches of committed rows and exact
+        /// allocation counters. Scratch need only hold one schema or row.
+        /// Databases the RSBASE01-10 layouts hold keep them byte for byte;
+        /// any other catalog writes RSBASE11 (full catalog image).
+        pub fn write(db: *const Database, sink: anytype, scratch: []u8) !void {
+            if (scratch.len > 0xffffffff or config.tx_writes == 0) return error.SnapshotWorkspaceTooSmall;
+            for (&db.txs) |*tx| if (tx.active) return error.SnapshotUnsupportedState;
+            const plan = legacyPlan(db) catch |err| {
+                if (err != error.SnapshotUnsupportedState) return err;
+                return Full.write(db, sink, scratch);
+            };
+            const catalog_image = plan.catalog_image;
+            const with_pages = catalog_image.hasObjects();
+            const selected = plan.selected;
+            const schema_count = plan.schema_count;
+            const sequence_count = plan.sequence_count;
+            const with_defaults = plan.with_defaults;
             if (sequence_count != 0 and config.tx_writes < 2) return error.SnapshotWorkspaceTooSmall;
             var header: [header_size]u8 = undefined;
             std.mem.writeInt(u64, header[8..16], db.csn, .little);
@@ -410,6 +453,381 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
             try appendPart(sink, .catalog_counters, scratch[0..try counters.finish()]);
         }
 
+        /// RSBASE11, the full catalog image: every committed class WAL replay
+        /// restores, in dependency order. After the 24-byte header (magic,
+        /// CSN, u32 tables, u32 sequences) come parts of (tag u8, u32
+        /// length, bytes), each validated exactly as WAL replay validates
+        /// the same op, so every reference is restored before its part:
+        ///   object_create   roles, memberships, role settings
+        ///   create_schema   schemas (owned and private ones too)
+        ///   object_create   schema owners and grants, FDWs, servers,
+        ///                   publications, extensions, database and
+        ///                   default privileges
+        ///   object_create   collations, enums, domains and their
+        ///                   constraints, composite types, type grants
+        ///   0xf0 (8 bytes: slot, rows), create_table, insert batches: each
+        ///                   table, view, materialized view, partition and
+        ///                   foreign table with its indexes, constraints and
+        ///                   generated columns; referenced tables first
+        ///   create_sequence sequences and their logged values
+        ///   routine ops     functions, casts, triggers, rules
+        ///   object_create   every remaining kind, comments last
+        ///   0xf1 (length = page count) raw large-object pages
+        ///   catalog_counters, last
+        /// Fixed table slots restore first-fit, so there a table may name
+        /// only tables of earlier slots; banked slots (external_banks) are
+        /// numbered in dependency order and restore packs them.
+        const Full = struct {
+            const ObjectBits = std.StaticBitSet(O.capacity);
+            const TableBits = std.StaticBitSet(config.tables);
+            const NullSink = struct {
+                pub fn appendAll(_: NullSink, _: []const u8) !void {}
+            };
+            const Counts = struct { tables: u32 = 0, sequences: u32 = 0 };
+
+            const role_kinds = [_]objects.Kind{ .role, .member, .role_settings };
+            const early_kinds = [_]objects.Kind{ .schema_owner, .schema_acl_state, .schema_acl, .fdw, .server, .publication, .publication_schema, .extension, .database_acl, .builtin_routine_acl, .default_acl, .routine_default_acl, .large_object_default_acl };
+            const type_kinds = [_]objects.Kind{ .collation, .enum_type, .domain, .domain_constraint, .composite_type, .type_acl };
+            const late_kinds = [_]objects.Kind{ .relation, .acl, .column_acl, .policy, .statistics, .publication_table, .sequence_acl, .large_object, .large_object_acl };
+
+            fn listed(kind: objects.Kind) bool {
+                inline for (.{ &role_kinds, &early_kinds, &type_kinds, &late_kinds }) |list| {
+                    if (std.mem.indexOfScalar(objects.Kind, list, kind) != null) return true;
+                }
+                return kind == .comment;
+            }
+
+            fn durable(db: *const Database, object: *const O.Object) bool {
+                return O.visible(object, .{ .csn = db.csn }) and !db.temporaryObject(object);
+            }
+
+            fn write(db: *const Database, sink: anytype, scratch: []u8) !void {
+                // A dry pass refuses before the sink sees a byte.
+                var emitted: ObjectBits = .empty;
+                const counts = try emit(db, NullSink{}, scratch, &emitted, true, .{});
+                emitted = .empty;
+                _ = try emit(db, sink, scratch, &emitted, false, counts);
+            }
+
+            fn emit(db: *const Database, sink: anytype, scratch: []u8, emitted: *ObjectBits, comptime dry: bool, totals: Counts) !Counts {
+                if (db.csn == 0) return error.SnapshotUnsupportedState;
+                if (!dry) {
+                    var header: [header_size]u8 = undefined;
+                    @memcpy(header[0..8], full_magic);
+                    std.mem.writeInt(u64, header[8..16], db.csn, .little);
+                    std.mem.writeInt(u32, header[16..20], totals.tables, .little);
+                    std.mem.writeInt(u32, header[20..24], totals.sequences, .little);
+                    try sink.appendAll(&header);
+                }
+                for (role_kinds) |kind| try objectsOf(db, sink, scratch, emitted, kind, dry);
+                for (&db.schemas) |*schema| {
+                    if (!schema.live or schema.dead_csn != 0) continue;
+                    if (schema.pending_create or schema.pending_drop) return error.SnapshotUnsupportedState;
+                    if (dry) continue;
+                    var definition = try change_log.Writer.init(scratch, 0);
+                    try C.encodeCreateSchema(&definition, schema);
+                    try appendPart(sink, .create_schema, scratch[0..try definition.finish()]);
+                }
+                for (early_kinds) |kind| try objectsOf(db, sink, scratch, emitted, kind, dry);
+                try typesOf(db, sink, scratch, emitted, dry);
+                var counts: Counts = .{ .tables = try tablesOf(db, sink, scratch, dry) };
+                for (&db.seqs) |*seq| {
+                    if (!seq.live or seq.dead_csn != 0 or db.temporaryNamespace(seq.namespace)) continue;
+                    if (seq.pending_create or seq.pending_drop or !liveNamespace(db, seq.namespace))
+                        return error.SnapshotUnsupportedState;
+                    counts.sequences += 1;
+                    if (dry) continue;
+                    var state = try change_log.Writer.init(scratch, 0);
+                    var automatic = false;
+                    if (seq.namespace != catalog.public_namespace and seq.owner != 0) {
+                        const owner = &db.tables[ownerBank(db, seq.owner).?];
+                        const kind = owner.columns[seq.owner_column].default_kind;
+                        automatic = kind != .identity_always and kind != .identity_by_default;
+                    }
+                    try C.encodeCreateSequence(&state, seq, automatic);
+                    try C.encodeSequenceValue(&state, seq.oid, seq.logged_value, seq.logged_called);
+                    try appendPart(sink, .create_sequence, scratch[0..try state.finish()]);
+                }
+                if (counts.sequences != 0 and config.tx_writes < 2) return error.SnapshotWorkspaceTooSmall;
+                if (!validSequenceOwnership(db)) return error.SnapshotUnsupportedState;
+                try routinesOf(db, sink, scratch, dry);
+                for (late_kinds) |kind| try objectsOf(db, sink, scratch, emitted, kind, dry);
+                // Kinds of later lanes follow every class they may name.
+                for (&db.catalog_objects.items, 0..) |*object, index| {
+                    if (listed(object.kind) or emitted.isSet(index) or !durable(db, object)) continue;
+                    try one(db, sink, scratch, emitted, index, dry);
+                }
+                try objectsOf(db, sink, scratch, emitted, .comment, dry);
+                for (&db.catalog_objects.items, 0..) |*object, index| {
+                    if (durable(db, object) and !emitted.isSet(index)) return error.SnapshotUnsupportedState;
+                }
+                if (db.large_pages) |*pages| if (pages.committed_count != 0 and !dry) {
+                    try appendTag(sink, pages_part, @intCast(pages.committed_count));
+                    try writePages(db, sink);
+                };
+                if (!dry) {
+                    var counters = try change_log.Writer.init(scratch, 0);
+                    const temporary = db.temporaryTables();
+                    try C.encodeDurableCounters(&counters, change_log.first_oid + db.oid_counter, db.next_constraint_oid, db.next_default_oid, db.tables[0..], &temporary);
+                    try appendPart(sink, .catalog_counters, scratch[0..try counters.finish()]);
+                }
+                return counts;
+            }
+
+            fn appendTag(sink: anytype, tag: u8, value: u32) !void {
+                var header: [part_size]u8 = undefined;
+                header[0] = tag;
+                std.mem.writeInt(u32, header[1..5], value, .little);
+                try sink.appendAll(&header);
+            }
+
+            fn one(db: *const Database, sink: anytype, scratch: []u8, emitted: *ObjectBits, index: usize, comptime dry: bool) !void {
+                emitted.set(index);
+                if (dry) return;
+                var writer = try change_log.Writer.init(scratch, 0);
+                try writer.op(.object_create);
+                try O.encodeCreate(&writer, &db.catalog_objects.items[index]);
+                try appendPart(sink, .object_create, scratch[0..try writer.finish()]);
+            }
+
+            fn objectsOf(db: *const Database, sink: anytype, scratch: []u8, emitted: *ObjectBits, kind: objects.Kind, comptime dry: bool) !void {
+                // A default ACL's explicit entries precede the entries that
+                // name them.
+                const passes: usize = if (objects.defaultAcl(kind) or kind == .default_acl) 2 else 1;
+                for (0..passes) |pass| for (&db.catalog_objects.items, 0..) |*object, index| {
+                    if (object.kind != kind or emitted.isSet(index) or !durable(db, object)) continue;
+                    if (passes == 2) {
+                        const explicit = if (kind == .default_acl) object.oid >= change_log.first_oid else object.oid != 0;
+                        if (explicit != (pass == 0)) continue;
+                    }
+                    try one(db, sink, scratch, emitted, index, dry);
+                };
+            }
+
+            fn emittedOid(db: *const Database, emitted: *const ObjectBits, kind: objects.Kind, oid: u32) bool {
+                for (&db.catalog_objects.items, 0..) |*object, index| {
+                    if (emitted.isSet(index) and object.kind == kind and object.oid == oid) return true;
+                }
+                return false;
+            }
+
+            fn emittedType(db: *const Database, emitted: *const ObjectBits, oid: u32) bool {
+                return emittedOid(db, emitted, .domain, oid) or emittedOid(db, emitted, .enum_type, oid) or emittedOid(db, emitted, .composite_type, oid);
+            }
+
+            /// Whether every user type, collation or domain an object names
+            /// is already in the image.
+            fn typeReady(db: *const Database, emitted: *const ObjectBits, object: *const O.Object) !bool {
+                switch (object.kind) {
+                    .domain => {
+                        if (object.domain.version == 1) return true;
+                        const base = object.domain.base_oid;
+                        if (base >= change_log.first_oid and !emittedType(db, emitted, base) and
+                            !(base > change_log.first_oid and emittedType(db, emitted, base - 1))) return false;
+                        const collation = object.domain.collation;
+                        return collation < change_log.first_oid or emittedOid(db, emitted, .collation, collation);
+                    },
+                    .domain_constraint => return emittedOid(db, emitted, .domain, object.target),
+                    .type_acl => return emittedType(db, emitted, object.target),
+                    .composite_type => {
+                        var fields = object.compositeFields();
+                        while (fields.next()) |field| {
+                            const array = field.oid == types.record_array_oid;
+                            if (!array and types.typeFromOid(field.oid) != null) continue;
+                            const oid: u32 = if (array) @intCast(@max(field.typmod, 0)) else field.oid;
+                            // A field of a table's row type: types precede tables.
+                            if (row_types.relationOfRowType(oid) != null) return error.SnapshotUnsupportedState;
+                            if (!emittedOid(db, emitted, .composite_type, oid)) return false;
+                        }
+                        return true;
+                    },
+                    else => return true,
+                }
+            }
+
+            fn typesOf(db: *const Database, sink: anytype, scratch: []u8, emitted: *ObjectBits, comptime dry: bool) !void {
+                while (true) {
+                    var progress = false;
+                    var pending = false;
+                    for (&db.catalog_objects.items, 0..) |*object, index| {
+                        if (std.mem.indexOfScalar(objects.Kind, &type_kinds, object.kind) == null or emitted.isSet(index) or !durable(db, object)) continue;
+                        if (try typeReady(db, emitted, object)) {
+                            try one(db, sink, scratch, emitted, index, dry);
+                            progress = true;
+                        } else pending = true;
+                    }
+                    if (!pending) return;
+                    if (!progress) return error.SnapshotUnsupportedState;
+                }
+            }
+
+            fn tableDone(db: *const Database, done: *const TableBits, oid: u32) !bool {
+                const bank = ownerBank(db, oid) orelse return error.SnapshotUnsupportedState;
+                if (!durableTable(db, &db.tables[bank])) return error.SnapshotUnsupportedState;
+                return done.isSet(bank);
+            }
+
+            /// Whether the tables a table names (referenced keys, its
+            /// parent, row types of its columns) are already in the image.
+            fn tableReady(db: *const Database, table: *const S.Table, done: *const TableBits) !bool {
+                for (table.constraints[0..table.constraint_count]) |*constraint| {
+                    if (constraint.kind != .foreign or constraint.ref_oid == table.oid) continue;
+                    if (!try tableDone(db, done, constraint.ref_oid)) return false;
+                }
+                if (table.parent != 0 and table.parent != table.oid and !try tableDone(db, done, table.parent)) return false;
+                for (table.columns[0..table.column_count]) |*column| {
+                    if ((column.data_type != .record and types.elementData(column.data_type) != .record) or column.typmod <= 0) continue;
+                    const relation = row_types.relationOfRowType(@intCast(column.typmod)) orelse continue;
+                    if (relation != table.oid and !try tableDone(db, done, relation)) return false;
+                }
+                return true;
+            }
+
+            fn tablesOf(db: *const Database, sink: anytype, scratch: []u8, comptime dry: bool) !u32 {
+                var done: TableBits = .empty;
+                var ordinal: usize = 0;
+                while (true) {
+                    var progress = false;
+                    var pending = false;
+                    for (db.tables[0..], 0..) |*table, bank| {
+                        if (!durableTable(db, table) or done.isSet(bank)) continue;
+                        if (!liveNamespace(db, table.namespace)) return error.SnapshotUnsupportedState;
+                        if (!try tableReady(db, table, &done)) {
+                            if (comptime !S.dynamic_banks) return error.SnapshotUnsupportedState;
+                            pending = true;
+                            continue;
+                        }
+                        // As exportTables: an earlier vacant slot that fits
+                        // would take this table on restore.
+                        if (comptime !S.dynamic_banks) for (db.tables[0..bank]) |*earlier| {
+                            if (!durableTable(db, earlier) and S.createBankFits(earlier, table.columns[0..table.column_count], table.index_count))
+                                return error.SnapshotUnsupportedState;
+                        };
+                        done.set(bank);
+                        progress = true;
+                        if (!dry) {
+                            var header: [table_header_size]u8 = undefined;
+                            writeTableHeader(&header, if (comptime S.dynamic_banks) ordinal else bank, table);
+                            try appendTag(sink, table_part, table_header_size);
+                            try sink.appendAll(&header);
+                            try writeTable(table, sink, scratch);
+                        }
+                        ordinal += 1;
+                    }
+                    if (!pending) return @intCast(ordinal);
+                    if (!progress) return error.SnapshotUnsupportedState;
+                }
+            }
+
+            fn routinesOf(db: *const Database, sink: anytype, scratch: []u8, comptime dry: bool) !void {
+                const snap: storage.Snapshot = .{ .csn = db.csn };
+                // Functions first: casts, triggers and rules name them.
+                inline for (.{ routine_catalog.Class.routine, routine_catalog.Class.cast, routine_catalog.Class.trigger, routine_catalog.Class.rule }) |class| {
+                    const field = switch (class) {
+                        .routine => "routines",
+                        .cast => "casts",
+                        .trigger => "triggers",
+                        .rule => "rules",
+                    };
+                    for (@field(db.objects, field)[0..@field(db.objects, field ++ "_end")], 0..) |*item, index| {
+                        if (!item.live or !item.stamp.visible(snap) or db.temporaryRoutineObject(class, index) or dry) continue;
+                        var bytes: [RC.payload_bytes]u8 = undefined;
+                        var payload: RC.Payload = .{ .buffer = &bytes };
+                        // The ops the change log writes (Database.encodeObject).
+                        const op: change_log.Op = switch (class) {
+                            .routine => if (item.extended()) .create_routine_extended else .create_routine,
+                            .cast => .create_cast,
+                            .trigger => if (item.extended()) .create_trigger_extended else .create_trigger,
+                            .rule => if (item.action.len != 0) .create_rule_action else .create_rule,
+                        };
+                        switch (class) {
+                            .routine => if (item.extended()) try RC.encodeRoutineExtended(&payload, item) else try RC.encodeRoutine(&payload, item),
+                            .cast => try RC.encodeCast(&payload, item),
+                            .trigger => if (item.extended()) try RC.encodeTriggerExtended(&payload, item) else try RC.encodeTrigger(&payload, item),
+                            .rule => if (item.action.len != 0) try RC.encodeRuleAction(&payload, item) else try RC.encodeRule(&payload, item),
+                        }
+                        var writer = try change_log.Writer.init(scratch, 0);
+                        try C.encodeObject(&writer, op, bytes[0..payload.used]);
+                        try appendPart(sink, op, scratch[0..try writer.finish()]);
+                    }
+                }
+            }
+
+            fn restore(db: *Database, file: anytype, length: u64, header: *const [header_size]u8, csn: u64, scratch: []u8, replay: *C.Scratch) !void {
+                const table_total = std.mem.readInt(u32, header[16..20], .little);
+                const sequence_total = std.mem.readInt(u32, header[20..24], .little);
+                if (table_total > db.tables.len or sequence_total > db.seqs.len) return error.InvalidSnapshotImage;
+                const base: C.BaseImageRecord = .{ .csn = csn, .op = .create_schema, .with_defaults = true, .with_schemas = true, .with_routines = true, .full = true };
+                var offset: u64 = header_size;
+                var counts: Counts = .{};
+                var previous_bank: ?usize = null;
+                var pages = false;
+                var grants = false;
+                while (true) {
+                    var part: [part_size]u8 = undefined;
+                    try readExact(file, offset, &part, length);
+                    offset += part.len;
+                    const size = std.mem.readInt(u32, part[1..5], .little);
+                    switch (part[0]) {
+                        table_part => {
+                            if (size != table_header_size or counts.tables == table_total) return error.InvalidSnapshotImage;
+                            var table_header: [table_header_size]u8 = undefined;
+                            try readExact(file, offset, &table_header, length);
+                            offset += table_header.len;
+                            previous_bank = try restoreTable(db, file, length, &offset, &table_header, csn, previous_bank, scratch, replay, true, true, true);
+                            counts.tables += 1;
+                        },
+                        pages_part => {
+                            if (pages or size == 0 or db.large_pages == null or size > db.large_pages.?.capacity()) return error.InvalidSnapshotImage;
+                            pages = true;
+                            try restorePages(db, file, length, &offset, scratch, csn, size);
+                        },
+                        else => {
+                            if (size > scratch.len) return error.SnapshotWorkspaceTooSmall;
+                            const record = scratch[0..size];
+                            try readExact(file, offset, record, length);
+                            offset += size;
+                            var image = base;
+                            image.op = std.enums.fromInt(change_log.Op, part[0]) orelse return error.InvalidSnapshotImage;
+                            switch (image.op) {
+                                .catalog_counters => {
+                                    if (offset != length or try file.length() != length or
+                                        counts.tables != table_total or counts.sequences != sequence_total) return error.InvalidSnapshotImage;
+                                    if (!validSequenceOwnership(db)) return error.InvalidSnapshotImage;
+                                    if (grants) {
+                                        replay.object_overlay.init(&db.catalog_objects);
+                                        try replay.object_overlay.verifyLargeObjectGrants();
+                                    }
+                                    image.op = if (record.len <= 8) .catalog_counters else switch (record[8]) {
+                                        @intFromEnum(change_log.Op.catalog_counters_with_constraints) => .catalog_counters_with_constraints,
+                                        @intFromEnum(change_log.Op.catalog_counters_with_defaults) => .catalog_counters_with_defaults,
+                                        @intFromEnum(change_log.Op.catalog_counters_wide) => .catalog_counters_wide,
+                                        else => .catalog_counters,
+                                    };
+                                    image.table_count = counts.tables;
+                                    return C.applyBaseImageRecord(db, record, replay, image);
+                                },
+                                .create_sequence => {
+                                    if (counts.sequences == sequence_total) return error.InvalidSnapshotImage;
+                                    counts.sequences += 1;
+                                },
+                                .object_create => {
+                                    if (record.len <= change_log.header_size + 1) return error.InvalidSnapshotImage;
+                                    const kind: objects.Kind = @enumFromInt(record[change_log.header_size + 1]);
+                                    image.catalog_kind = kind;
+                                    grants = grants or kind == .large_object_acl or kind == .builtin_routine_acl;
+                                },
+                                .create_schema, .create_routine, .create_trigger, .create_rule, .create_routine_extended,
+                                .create_trigger_extended, .create_rule_action, .create_cast => {},
+                                else => return error.InvalidSnapshotImage,
+                            }
+                            try C.applyBaseImageRecord(db, record, replay, image);
+                        },
+                    }
+                }
+            }
+        };
+
         fn writeTableHeader(header: *[table_header_size]u8, bank: usize, table: *const S.Table) void {
             std.mem.writeInt(u32, header[0..4], @intCast(bank), .little);
             std.mem.writeInt(u32, header[4..8], @intCast(S.liveRows(table)), .little);
@@ -441,7 +859,7 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
             }
         }
 
-        fn restoreTable(db: *Database, file: anytype, length: u64, offset: *u64, header: *const [table_header_size]u8, csn: u64, previous_bank: ?usize, scratch: []u8, replay: *C.Scratch, with_defaults: bool, with_schemas: bool) !usize {
+        fn restoreTable(db: *Database, file: anytype, length: u64, offset: *u64, header: *const [table_header_size]u8, csn: u64, previous_bank: ?usize, scratch: []u8, replay: *C.Scratch, with_defaults: bool, with_schemas: bool, full: bool) !usize {
             const bank = std.mem.readInt(u32, header[0..4], .little);
             const rows = std.mem.readInt(u32, header[4..8], .little);
             if (bank >= db.tables.len or (previous_bank != null and bank <= previous_bank.?) or
@@ -449,13 +867,13 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
             // A banked slot (external_banks) takes room for the image's rows at once.
             if (comptime S.dynamic_banks) S.planBank(&db.tables[bank], .{ .rows = @max(rows, db.bank_pool.policy.rows) });
             const definition = try readPart(file, offset, length, scratch, .create_table);
-            try C.applyBaseImageRecord(db, definition, replay, .{ .csn = csn, .op = .create_table, .bank = bank, .with_defaults = with_defaults, .with_schemas = with_schemas });
+            try C.applyBaseImageRecord(db, definition, replay, .{ .csn = csn, .op = .create_table, .bank = bank, .with_defaults = with_defaults, .with_schemas = with_schemas, .with_routines = full, .full = full });
             var remaining = rows;
             while (remaining != 0) {
                 const record = try readPart(file, offset, length, scratch, .insert);
                 const added = try change_log.opCount(record);
                 if (added == 0 or added > remaining) return error.InvalidSnapshotImage;
-                try C.applyBaseImageRecord(db, record, replay, .{ .csn = csn, .op = .insert, .bank = bank });
+                try C.applyBaseImageRecord(db, record, replay, .{ .csn = csn, .op = .insert, .bank = bank, .with_defaults = full, .with_schemas = full, .with_routines = full, .full = full });
                 remaining -= added;
             }
             return bank;
@@ -478,6 +896,7 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
             const csn = std.mem.readInt(u64, header[8..16], .little);
             // The last csn cannot be followed by a WAL record (RB-10).
             if (csn == 0 or csn == std.math.maxInt(u64) or csn != expected_csn) return error.InvalidSnapshotImage;
+            if (std.mem.eql(u8, header[0..8], full_magic)) return Full.restore(db, file, length, &header, csn, scratch, replay);
 
             var offset: u64 = header_size;
             var sequence_count: u32 = 0;
@@ -521,7 +940,7 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
             const with_defaults = with_schemas or std.mem.eql(u8, header[0..8], defaults_magic);
             const table_count = blk: {
                 if (std.mem.eql(u8, header[0..8], single_magic)) {
-                    _ = try restoreTable(db, file, length, &offset, header[16..24], csn, null, scratch, replay, false, false);
+                    _ = try restoreTable(db, file, length, &offset, header[16..24], csn, null, scratch, replay, false, false, false);
                     break :blk 1;
                 }
                 const count = std.mem.readInt(u32, header[16..20], .little);
@@ -550,7 +969,7 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
                     var table_header: [table_header_size]u8 = undefined;
                     try readExact(file, offset, &table_header, length);
                     offset += table_header.len;
-                    previous_bank = try restoreTable(db, file, length, &offset, &table_header, csn, previous_bank, scratch, replay, with_defaults, with_schemas);
+                    previous_bank = try restoreTable(db, file, length, &offset, &table_header, csn, previous_bank, scratch, replay, with_defaults, with_schemas, false);
                 }
                 break :blk count;
             };

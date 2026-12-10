@@ -2899,6 +2899,11 @@ pub fn ChangeLog(comptime config: types.Config) type {
             with_schemas: bool = false,
             with_routines: bool = false,
             catalog_kind: ?catalog_objects.Kind = null,
+            /// RSBASE11 (full catalog image): every table layout WAL replay
+            /// accepts, every catalog object kind and extended routine op.
+            /// Parts arrive in dependency order, each validated as replay
+            /// validates the same op.
+            full: bool = false,
         };
 
         fn baseImageSchema(relkind: u8, indexes: usize, parent: u32, dependencies: usize, constraints: usize, columns: []const V.Column, with_defaults: bool) bool {
@@ -3027,7 +3032,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         (tag == @intFromEnum(Op.create_scoped_sequence) or tag == @intFromEnum(Op.create_scoped_identity_sequence) or
                             tag == @intFromEnum(Op.create_scoped_serial_sequence));
                     const private_schema = image.with_schemas and required == .create_schema and tag == @intFromEnum(Op.create_private_schema);
-                    if (tag != @intFromEnum(required) and !cached_definition and !scoped_sequence and !private_schema) return error.InvalidChangeRecord;
+                    const owned_schema = image.full and required == .create_schema and tag == @intFromEnum(Op.create_owned_schema);
+                    if (tag != @intFromEnum(required) and !cached_definition and !scoped_sequence and !private_schema and !owned_schema) return error.InvalidChangeRecord;
                 }
                 switch (tag) {
                     @intFromEnum(Op.create_table) => {
@@ -3053,8 +3059,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         if (comptime base_image) {
                             const extras = &definition.extras;
                             if (index != image.bank or (!image.with_schemas and definition.namespace != public_namespace) or
-                                !baseImageSchema(extras.relkind, extras.index_count,
-                                extras.parent, extras.depend_count, definition.constraint_count, columns, image.with_defaults)) return error.ChangeRecordConflict;
+                                (!image.full and !baseImageSchema(extras.relkind, extras.index_count,
+                                extras.parent, extras.depend_count, definition.constraint_count, columns, image.with_defaults))) return error.ChangeRecordConflict;
                         }
                         if (!S.indexFits(&db.tables[index], definition.extras.index_count, 0)) return error.ChangeRecordConflict;
                         try validateExtras(db, scratch, definition, null);
@@ -3419,7 +3425,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         const object = try O.decodeCreate(record, &reader.position);
                         if (comptime base_image) {
                             if (image.catalog_kind != object.kind or
-                                (object.kind == .comment and object.grantee != catalog_objects.class_large_object))
+                                (!image.full and object.kind == .comment and object.grantee != catalog_objects.class_large_object))
                                 return error.InvalidChangeRecord;
                         }
                         if (object.kind == .large_object and object.largeObjectLength() != 0 and db.large_pages == null)
@@ -3593,6 +3599,18 @@ pub fn ChangeLog(comptime config: types.Config) type {
         /// All image parts share the original committed SQL CSN.
         pub fn applyBaseImageRecord(db: anytype, record: []const u8, scratch: *Scratch, image: BaseImageRecord) Error!void {
             if (image.csn == 0 or (db.csn != 0 and db.csn != image.csn)) return error.InvalidParameterValue;
+            if (image.full) {
+                if (!image.with_defaults or !image.with_schemas or !image.with_routines) return error.InvalidChangeRecord;
+                switch (image.op) {
+                    .create_table, .insert => if (image.bank >= config.tables) return error.InvalidChangeRecord,
+                    .create_sequence, .create_schema, .create_routine, .create_trigger, .create_rule,
+                    .create_routine_extended, .create_trigger_extended, .create_rule_action, .create_cast => {},
+                    .object_create => if (image.catalog_kind == null) return error.InvalidChangeRecord,
+                    .catalog_counters, .catalog_counters_with_constraints, .catalog_counters_with_defaults, .catalog_counters_wide => if (image.table_count > config.tables) return error.InvalidChangeRecord,
+                    else => return error.InvalidChangeRecord,
+                }
+                return applyRecord(db, record, scratch, image);
+            }
             switch (image.op) {
                 .create_table, .insert => if (image.bank >= config.tables) return error.InvalidChangeRecord,
                 .create_sequence => {},

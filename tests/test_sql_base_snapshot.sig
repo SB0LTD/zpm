@@ -456,10 +456,21 @@ pub fn main() !void {
     try exercise(true);
     try exercise(false);
     try exerciseMultiple();
+    try reset(&live, 0);
+    try live.execute("CREATE TABLE mirror (id INT PRIMARY KEY, value BIGINT)", &result);
+    try live.execute("INSERT INTO mirror VALUES (1,11),(2,22)", &result);
     try live.execute("CREATE ROLE image_reader", &result);
+    // A role beside the tables needs the full catalog image (RSBASE11).
     var image: Image = .{};
     var scratch: [192]u8 = undefined;
-    if (DB.BaseSnapshot.write(&live, &image, &scratch)) |_| return error.CatalogImageAccepted else |err| try check(err == error.SnapshotUnsupportedState);
-    try check(image.used == 0);
+    try DB.BaseSnapshot.write(&live, &image, &scratch);
+    try check(std.mem.eql(u8, image.bytes[0..8], "RSBASE11"));
+    try reset(&restored, 1);
+    try DB.BaseSnapshot.restore(&restored, &image, live.csn, &scratch, &replay);
+    try restored.execute("SELECT count(*) FROM pg_roles WHERE rolname='image_reader'", &result);
+    try check(result.row(0)[0].integer == 1);
+    try restored.execute("SELECT id,value FROM mirror ORDER BY id", &result);
+    try check(result.row_count == 2 and result.row(1)[1].integer == 22);
+    try check(restored.oid_counter == live.oid_counter and restored.csn == live.csn);
     std.debug.print("{{\"suite\":\"sql_base_snapshot\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }

@@ -775,12 +775,12 @@ fn routineDefaultCheckpoint() !void {
     try routine_image_copy.execute("SELECT after_image()", &result);
     try expect(result.row(0)[0].integer == 8);
     try routine_image_copy.execute("RESET ROLE", &result);
-    // Unsupported non-routine catalog classes still fail before emitting.
+    // Role memberships need the full catalog image (RSBASE11).
     try routine_image_copy.execute("CREATE ROLE image_group", &result);
     try routine_image_copy.execute("GRANT image_group TO default_recipient", &result);
-    var unsupported: ImageBuffer = .{};
-    if (DB.BaseSnapshot.write(&routine_image_copy, &unsupported, &wal)) |_| return error.UnsupportedCatalogSilentlyDropped else |err| try expect(err == error.SnapshotUnsupportedState);
-    try expect(unsupported.used == 0);
+    var full: ImageBuffer = .{};
+    try DB.BaseSnapshot.write(&routine_image_copy, &full, &wal);
+    try expect(std.mem.eql(u8, full.bytes[0..8], "RSBASE11"));
 }
 
 // Exercise the view binder and transactional rewrite with 4 KiB cells on
