@@ -97,6 +97,29 @@ pub fn abiRevision() u16 {
     return bhb.abi_revision;
 }
 
+/// The app's arguments (revision 1): NUL-terminated strings in order.
+pub const Args = struct {
+    block: []const u8,
+    pos: usize = 0,
+
+    pub fn next(self: *Args) ?[]const u8 {
+        if (self.pos >= self.block.len) return null;
+        const rest = self.block[self.pos..];
+        var end: usize = 0;
+        while (end < rest.len and rest[end] != 0) end += 1;
+        self.pos += end + 1;
+        return rest[0..end];
+    }
+};
+
+/// The launcher's arguments, or null when none were given (use defaults).
+pub fn args() ?Args {
+    const bhb = bootHandoff() orelse return null;
+    if (bhb.args_size == 0 or bhb.args_base == 0 or bhb.args_size > sb0.MAX_ARGS_BYTES) return null;
+    const p: [*]const u8 = @ptrFromInt(bhb.args_base);
+    return .{ .block = p[0..@intCast(bhb.args_size)] };
+}
+
 /// Fill `buffer` from the kernel CSPRNG (any length; split into
 /// MAX_ENTROPY_FILL requests).
 pub fn entropyFill(buffer: []u8) sb0.SB0Error {
