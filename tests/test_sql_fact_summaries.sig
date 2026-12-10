@@ -432,6 +432,15 @@ pub fn main(init: std.process.Init) !void {
     try exec("UPDATE sales SET quantity = quantity + 1, amount_cents = amount_cents + 17 WHERE id % 501 = 3");
     _ = try compare();
     try mixedWrites();
+    // A dimension rewrite that keeps every key and class value maps every
+    // key as before: the dictionaries over it follow the dimension's commit
+    // sequence, every shape stays summarised and exact, nothing rebuilds.
+    _ = try compare();
+    builds = 0;
+    try exec("UPDATE customers SET signup_year = signup_year WHERE id % 7 = 0");
+    const kept = try compare();
+    if (builds != 0) std.debug.print("fact summaries: {d} builds after a dimension rewrite\n", .{builds});
+    try check(kept >= cases.len - 1 and builds == 0);
     // Dimension changes move keys between classes and groups.
     try exec("UPDATE customers SET tier = 'Gold' WHERE id % 5 = 0");
     try exec("UPDATE stores SET region_id = region_id % 5 + 1 WHERE id % 3 = 0");
