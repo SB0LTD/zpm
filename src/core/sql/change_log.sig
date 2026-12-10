@@ -2996,6 +2996,9 @@ pub fn ChangeLog(comptime config: types.Config) type {
             var region: types.ValueBytes = .{ .bytes = replayRegion(db) };
             var reader = Reader{ .bytes = record, .values = &region };
             var row: V.Row = .{};
+            // One definition for the CREATE and ALTER ops (each used to
+            // hold its own: about columns x 360 bytes apiece).
+            var definition_store: Definition = undefined;
             var check_schema_owners = false;
             // Composite types the record drops (records lane: ALTER TYPE
             // drops and re-creates a version, so the in-use check waits for
@@ -3028,7 +3031,9 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 }
                 switch (tag) {
                     @intFromEnum(Op.create_table) => {
-                        var definition = try decodeCreate(&reader);
+                        const definition = &definition_store;
+                        definition.* = .{ .oid = try reader.int(u32), .name = .{}, .columns = @splat(.{}), .count = 0 };
+                        try decodeDefinition(&reader, definition);
                         // OIDs are taken when CREATE runs, so concurrent DDL
                         // commits in any OID order (STO-01): an OID need only
                         // be unused, not ascending. A primary key's index owns
@@ -3038,7 +3043,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         if (definition.oid < first_oid or definition.oid >= 0xfffffffe or oidTaken(db, scratch, definition.oid, width)) return error.ChangeRecordConflict;
                         if (definition.primary_index_oid != 0 and oidTaken(db, scratch, definition.primary_index_oid, 1)) return error.ChangeRecordConflict;
                         if (nameTaken(scratch, definition.name.slice(), definition.namespace)) return error.ChangeRecordConflict;
-                        try compositeColumns(scratch, &definition);
+                        try compositeColumns(scratch, definition);
                         const columns = definition.columns[0..definition.count];
                         var free: ?usize = null;
                         for (&scratch.tables, 0..) |*vt, index| {
@@ -3052,11 +3057,11 @@ pub fn ChangeLog(comptime config: types.Config) type {
                                 extras.parent, extras.depend_count, definition.constraint_count, columns, image.with_defaults)) return error.ChangeRecordConflict;
                         }
                         if (!S.indexFits(&db.tables[index], definition.extras.index_count, 0)) return error.ChangeRecordConflict;
-                        try validateExtras(db, scratch, &definition, null);
-                        try resolveConstraintOids(&definition, &.{}, &next_constraint_oid);
-                        try validateConstraintOids(scratch, &definition, &.{});
-                        try resolveDefaultOids(&definition, &.{}, &.{}, &next_default_oid);
-                        try validateDefaultOids(scratch, &definition, null, &.{});
+                        try validateExtras(db, scratch, definition, null);
+                        try resolveConstraintOids(definition, &.{}, &next_constraint_oid);
+                        try validateConstraintOids(scratch, definition, &.{});
+                        try resolveDefaultOids(definition, &.{}, &.{}, &next_default_oid);
+                        try validateDefaultOids(scratch, definition, null, &.{});
                         purge(scratch, @intCast(index));
                         const vt = &scratch.tables[index];
                         vt.* = .{ .live = true, .mutated = true, .keyed = definition.keyed(), .primary_index_oid = definition.primary_index_oid, .namespace = definition.namespace, .oid = definition.oid, .name = definition.name, .next_rowid = 1, .relkind = definition.extras.relkind };
@@ -3065,7 +3070,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                             vt.primary = position;
                         };
                         next_oid = @max(next_oid, definition.oid + width, definition.primary_index_oid + 1);
-                        noteIndexes(vt, &definition, &next_oid);
+                        noteIndexes(vt, definition, &next_oid);
                         vt.constraint_ids = ConstraintIdentities.from(definition.primary_constraint_oid, definition.constraints[0..definition.constraint_count]);
                     },
                     @intFromEnum(Op.drop_table) => {
@@ -3083,8 +3088,9 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         const index = try findVTable(scratch, try reader.int(u32));
                         if (S.heterogeneousBanks(db.tables[0..])) return error.ChangeRecordConflict;
                         const vt = &scratch.tables[index];
-                        var definition: Definition = .{ .oid = vt.oid, .name = .{}, .columns = @splat(.{}), .count = 0 };
-                        try decodeDefinition(&reader, &definition);
+                        const definition = &definition_store;
+                        definition.* = .{ .oid = vt.oid, .name = .{}, .columns = @splat(.{}), .count = 0 };
+                        try decodeDefinition(&reader, definition);
                         // ALTER VIEW SET SCHEMA (B11 wave 6): a view may move to
                         // another live schema where its name is free.
                         if (definition.namespace != vt.namespace and vt.relkind == 'v' and definition.extras.relkind == 'v') {
@@ -3092,7 +3098,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                             vt.namespace = definition.namespace;
                         }
                         if (definition.namespace != vt.namespace) return error.ChangeRecordConflict;
-                        try compositeColumns(scratch, &definition);
+                        try compositeColumns(scratch, definition);
                         if (!types.same(definition.name.slice(), vt.name.slice()) and nameTaken(scratch, definition.name.slice(), vt.namespace)) return error.ChangeRecordConflict;
                         // ALTER COLUMN TYPE (op 105, ddl-alter): 0xfe marks a
                         // rewritten column, followed by its old position;
@@ -3168,12 +3174,12 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         }
                         if (definition.extras.relkind != vt.relkind) return error.ChangeRecordConflict;
                         if (!S.indexFits(&db.tables[index], definition.extras.index_count, 0)) return error.ChangeRecordConflict;
-                        try validateExtras(db, scratch, &definition, vt);
-                        try resolveConstraintOids(&definition, &vt.constraint_ids, &next_constraint_oid);
-                        try validateConstraintOids(scratch, &definition, &vt.constraint_ids);
-                        try resolveDefaultOids(&definition, vt.columns[0..vt.column_count], sources[0..definition.count], &next_default_oid);
-                        try validateDefaultOids(scratch, &definition, index, sources[0..definition.count]);
-                        noteIndexes(vt, &definition, &next_oid);
+                        try validateExtras(db, scratch, definition, vt);
+                        try resolveConstraintOids(definition, &vt.constraint_ids, &next_constraint_oid);
+                        try validateConstraintOids(scratch, definition, &vt.constraint_ids);
+                        try resolveDefaultOids(definition, vt.columns[0..vt.column_count], sources[0..definition.count], &next_default_oid);
+                        try validateDefaultOids(scratch, definition, index, sources[0..definition.count]);
+                        noteIndexes(vt, definition, &next_oid);
                         vt.constraint_ids = ConstraintIdentities.from(definition.primary_constraint_oid, definition.constraints[0..definition.constraint_count]);
                         // Identity sequences keep their column positions.
                         for (&db.seqs) |*seq| {
@@ -3602,6 +3608,98 @@ pub fn ChangeLog(comptime config: types.Config) type {
             return applyRecord(db, record, scratch, image);
         }
 
+        /// applyRecord's CREATE TABLE and ALTER TABLE ops, out of line: each
+        /// holds a table definition (about columns x 360 bytes), and an
+        /// applyRecord frame held both, and both again for validate.
+        noinline fn replayCreate(db: anytype, reader: *Reader, csn: u64) Error!void {
+            var definition: Definition = .{ .oid = try reader.int(u32), .name = .{}, .columns = @splat(.{}), .count = 0 };
+            try decodeDefinition(reader, &definition);
+            try resolveConstraintOids(&definition, &.{}, &db.next_constraint_oid);
+            try resolveDefaultOids(&definition, &.{}, &.{}, &db.next_default_oid);
+            const columns = definition.columns[0..definition.count];
+            for (db.tables[0..], 0..) |*table, index| if (!table.live and S.createBankFits(table, columns, definition.extras.index_count)) {
+                if (!S.indexFits(table, definition.extras.index_count, 0)) return error.ChangeRecordConflict;
+                S.planCreate(table, &definition.extras);
+                try S.prepareTypedRows(table, columns, definition.extras.query.len);
+                S.reset(table, definition.oid, definition.name, columns);
+                table.namespace = definition.namespace;
+                table.primary_constraint_oid = definition.primary_constraint_oid;
+                table.primary_index_oid = definition.primary_index_oid;
+                S.setConstraints(table, definition.constraints[0..definition.constraint_count]);
+                S.setExtras(table, &definition.extras);
+                S.initSummary(table, csn);
+                try db.replayCreate(index, csn);
+                // Creates arrive in any OID order: keep the maximum.
+                db.oid_counter = @max(db.oid_counter, definition.oid + S.oidWidth(table) - first_oid, indexOidWidth(&definition.extras), explicitPrimaryHighWater(&definition), constraintHighWater(&definition));
+                break;
+            };
+        }
+
+        noinline fn replayAlterTable(db: anytype, reader: *Reader, tag: u8, csn: u64, row: *V.Row, region: *types.ValueBytes) Error!void {
+            const table = try tableByOid(db, try reader.int(u32));
+            var definition: Definition = .{ .oid = table.oid, .name = .{}, .columns = @splat(.{}), .count = 0 };
+            try decodeDefinition(reader, &definition);
+            const prior = ConstraintIdentities.from(table.primary_constraint_oid, table.constraints[0..table.constraint_count]);
+            try resolveConstraintOids(&definition, &prior, &db.next_constraint_oid);
+            const rewrite = tag == @intFromEnum(Op.alter_table_rewrite);
+            const wide = definition.wide;
+            var sources: [config.columns]Column = undefined;
+            // A rewritten column starts NULL; op 105's rows set it.
+            var layout: [config.columns]Column = undefined;
+            var fills: [config.columns]V.Cell = @splat(.null_value);
+            for (0..definition.count) |position| {
+                const origin = try reader.number(wide);
+                if (rewrite and origin == @as(u16, if (wide) 0xfffe else 0xfe)) {
+                    sources[position] = @intCast(try reader.number(wide));
+                    layout[position] = S.added_column;
+                    continue;
+                }
+                sources[position] = if (origin == @as(u16, if (wide) 0xffff else 0xff)) S.added_column else @intCast(origin);
+                layout[position] = sources[position];
+                if (sources[position] == S.added_column) fills[position] = (try decodeValue(reader)).cell;
+            }
+            try resolveDefaultOids(&definition, table.columns[0..table.column_count], sources[0..definition.count], &db.next_default_oid);
+            const old_count = table.column_count;
+            if (!S.indexFits(table, definition.extras.index_count, 0)) return error.ChangeRecordConflict;
+            // Existing rows must fit every ordered index entry
+            // (a replica with a smaller index_key_bytes).
+            var identity = !rewrite and definition.count == table.column_count;
+            for (sources[0..definition.count], 0..) |origin, position| identity = identity and origin == position;
+            if (identity) for (definition.extras.indexes[0..definition.extras.index_count]) |*index| {
+                if (!S.keysFit(table, index)) return error.ChangeRecordConflict;
+            };
+            if (rewrite) {
+                try S.redefinePending(table, definition.name, definition.columns[0..definition.count], definition.constraints[0..definition.constraint_count], &definition.extras, layout[0..definition.count], fills[0..definition.count]);
+                // Replay keeps no old snapshots: each row keeps its
+                // current version, which takes its rewritten row.
+                for (0..table.row_high) |slot| {
+                    if (table.rows[slot].newest == 0) continue;
+                    S.pruneRow(table, @intCast(slot), S.visible(table, slot));
+                }
+                const rows = try reader.int(u32);
+                for (0..rows) |_| {
+                    const rowid = try reader.int(u64);
+                    const columns = try reader.number(definition.count > 0xff);
+                    row.* = .{};
+                    region.used = 0;
+                    reader.values = region;
+                    for (0..columns) |position| row.cells[position] = (try decodeValue(reader)).cell;
+                    reader.values = null;
+                    const slot = S.findRow(table, rowid) orelse return error.ChangeRecordConflict;
+                    const version = S.visible(table, slot) orelse return error.ChangeRecordConflict;
+                    for (0..columns) |position| S.setVersionCell(table, version, position, try ownedReplayCell(db, row.cells[position]));
+                }
+                S.finishRelayout(table);
+            } else try S.redefine(table, definition.name, definition.columns[0..definition.count], definition.constraints[0..definition.constraint_count], &definition.extras, sources[0..definition.count], fills[0..definition.count]);
+            table.primary_constraint_oid = definition.primary_constraint_oid;
+            table.primary_index_oid = definition.primary_index_oid;
+            // ALTER VIEW SET SCHEMA (B11 wave 6; validated above).
+            if (table.relkind == 'v') table.namespace = definition.namespace;
+            db.oid_counter = @max(db.oid_counter, indexOidWidth(&definition.extras), explicitPrimaryHighWater(&definition), constraintHighWater(&definition));
+            S.rebuildCommitted(table, csn);
+            try db.replayAlter((@intFromPtr(table) - @intFromPtr(&db.tables[0])) / @sizeOf(S.Table), old_count, csn);
+        }
+
         fn applyRecord(db: anytype, record: []const u8, scratch: *Scratch, image: anytype) Error!void {
             const scratch_start = @intFromPtr(scratch);
             if (rangesOverlap(scratch_start, @sizeOf(Scratch), @intFromPtr(db), @sizeOf(@TypeOf(db.*))) or
@@ -3642,90 +3740,10 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 const tag = op_tag.tag;
                 switch (tag) {
                     @intFromEnum(Op.create_table) => {
-                        var definition = try decodeCreate(&reader);
-                        try resolveConstraintOids(&definition, &.{}, &db.next_constraint_oid);
-                        try resolveDefaultOids(&definition, &.{}, &.{}, &db.next_default_oid);
-                        const columns = definition.columns[0..definition.count];
-                        for (db.tables[0..], 0..) |*table, index| if (!table.live and S.createBankFits(table, columns, definition.extras.index_count)) {
-                            if (!S.indexFits(table, definition.extras.index_count, 0)) return error.ChangeRecordConflict;
-                            S.planCreate(table, &definition.extras);
-                            try S.prepareTypedRows(table, columns, definition.extras.query.len);
-                            S.reset(table, definition.oid, definition.name, columns);
-                            table.namespace = definition.namespace;
-                            table.primary_constraint_oid = definition.primary_constraint_oid;
-                            table.primary_index_oid = definition.primary_index_oid;
-                            S.setConstraints(table, definition.constraints[0..definition.constraint_count]);
-                            S.setExtras(table, &definition.extras);
-                            S.initSummary(table, csn);
-                            try db.replayCreate(index, csn);
-                            // Creates arrive in any OID order: keep the maximum.
-                            db.oid_counter = @max(db.oid_counter, definition.oid + S.oidWidth(table) - first_oid, indexOidWidth(&definition.extras), explicitPrimaryHighWater(&definition), constraintHighWater(&definition));
-                            break;
-                        };
+                        try replayCreate(db, &reader, csn);
                     },
                     @intFromEnum(Op.alter_table), @intFromEnum(Op.alter_table_rewrite) => {
-                        const table = try tableByOid(db, try reader.int(u32));
-                        var definition: Definition = .{ .oid = table.oid, .name = .{}, .columns = @splat(.{}), .count = 0 };
-                        try decodeDefinition(&reader, &definition);
-                        const prior = ConstraintIdentities.from(table.primary_constraint_oid, table.constraints[0..table.constraint_count]);
-                        try resolveConstraintOids(&definition, &prior, &db.next_constraint_oid);
-                        const rewrite = tag == @intFromEnum(Op.alter_table_rewrite);
-                        const wide = definition.wide;
-                        var sources: [config.columns]Column = undefined;
-                        // A rewritten column starts NULL; op 105's rows set it.
-                        var layout: [config.columns]Column = undefined;
-                        var fills: [config.columns]V.Cell = @splat(.null_value);
-                        for (0..definition.count) |position| {
-                            const origin = try reader.number(wide);
-                            if (rewrite and origin == @as(u16, if (wide) 0xfffe else 0xfe)) {
-                                sources[position] = @intCast(try reader.number(wide));
-                                layout[position] = S.added_column;
-                                continue;
-                            }
-                            sources[position] = if (origin == @as(u16, if (wide) 0xffff else 0xff)) S.added_column else @intCast(origin);
-                            layout[position] = sources[position];
-                            if (sources[position] == S.added_column) fills[position] = (try decodeValue(&reader)).cell;
-                        }
-                        try resolveDefaultOids(&definition, table.columns[0..table.column_count], sources[0..definition.count], &db.next_default_oid);
-                        const old_count = table.column_count;
-                        if (!S.indexFits(table, definition.extras.index_count, 0)) return error.ChangeRecordConflict;
-                        // Existing rows must fit every ordered index entry
-                        // (a replica with a smaller index_key_bytes).
-                        var identity = !rewrite and definition.count == table.column_count;
-                        for (sources[0..definition.count], 0..) |origin, position| identity = identity and origin == position;
-                        if (identity) for (definition.extras.indexes[0..definition.extras.index_count]) |*index| {
-                            if (!S.keysFit(table, index)) return error.ChangeRecordConflict;
-                        };
-                        if (rewrite) {
-                            try S.redefinePending(table, definition.name, definition.columns[0..definition.count], definition.constraints[0..definition.constraint_count], &definition.extras, layout[0..definition.count], fills[0..definition.count]);
-                            // Replay keeps no old snapshots: each row keeps its
-                            // current version, which takes its rewritten row.
-                            for (0..table.row_high) |slot| {
-                                if (table.rows[slot].newest == 0) continue;
-                                S.pruneRow(table, @intCast(slot), S.visible(table, slot));
-                            }
-                            const rows = try reader.int(u32);
-                            for (0..rows) |_| {
-                                const rowid = try reader.int(u64);
-                                const columns = try reader.number(definition.count > 0xff);
-                                row = .{};
-                                region.used = 0;
-                                reader.values = &region;
-                                for (0..columns) |position| row.cells[position] = (try decodeValue(&reader)).cell;
-                                reader.values = null;
-                                const slot = S.findRow(table, rowid) orelse return error.ChangeRecordConflict;
-                                const version = S.visible(table, slot) orelse return error.ChangeRecordConflict;
-                                for (0..columns) |position| S.setVersionCell(table, version, position, try ownedReplayCell(db, row.cells[position]));
-                            }
-                            S.finishRelayout(table);
-                        } else try S.redefine(table, definition.name, definition.columns[0..definition.count], definition.constraints[0..definition.constraint_count], &definition.extras, sources[0..definition.count], fills[0..definition.count]);
-                        table.primary_constraint_oid = definition.primary_constraint_oid;
-                        table.primary_index_oid = definition.primary_index_oid;
-                        // ALTER VIEW SET SCHEMA (B11 wave 6; validated above).
-                        if (table.relkind == 'v') table.namespace = definition.namespace;
-                        db.oid_counter = @max(db.oid_counter, indexOidWidth(&definition.extras), explicitPrimaryHighWater(&definition), constraintHighWater(&definition));
-                        S.rebuildCommitted(table, csn);
-                        try db.replayAlter((@intFromPtr(table) - @intFromPtr(&db.tables[0])) / @sizeOf(S.Table), old_count, csn);
+                        try replayAlterTable(db, &reader, tag, csn, &row, &region);
                     },
                     @intFromEnum(Op.view_check_option) => {
                         const table = try tableByOid(db, try reader.int(u32));

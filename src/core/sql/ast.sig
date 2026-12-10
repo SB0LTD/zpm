@@ -999,6 +999,39 @@ pub fn Ast(comptime config: types.Config) type {
                 return run;
             }
 
+            /// TRUNCATE and LOCK table lists live in `names`: a table is its
+            /// name entry, tagged `table_only` for ONLY, after its schema's
+            /// entry (tagged `table_schema`) when qualified. Statements used
+            /// to carry [tables]TableRef (450 KB at 4,096 tables) in every
+            /// parsed statement, on the stack of every nested parse.
+            pub const table_only: u8 = 1;
+            pub const table_schema: u8 = 2;
+            pub fn pushTableRef(self: *Pool, run: *Run, ref: TableRef, only: bool) Error!void {
+                if (ref.schema) |schema| try self.pushName(run, schema, table_schema);
+                try self.pushName(run, ref.name, if (only) table_only else 0);
+            }
+            pub const TableRefItem = struct { ref: TableRef, only: bool };
+            pub const TableRefs = struct {
+                names: []const Ident,
+                tags: []const u8,
+                at: usize = 0,
+                pub fn next(self: *TableRefs) ?TableRefItem {
+                    if (self.at >= self.names.len) return null;
+                    var ref: TableRef = .{};
+                    if (self.tags[self.at] == table_schema) {
+                        ref.schema = self.names[self.at];
+                        self.at += 1;
+                    }
+                    ref.name = self.names[self.at];
+                    const only = self.tags[self.at] == table_only;
+                    self.at += 1;
+                    return .{ .ref = ref, .only = only };
+                }
+            };
+            pub fn tableRefsOf(self: *const Pool, run: Run) TableRefs {
+                return .{ .names = self.namesOf(run), .tags = self.nameTagsOf(run) };
+            }
+
             pub fn assignmentsOf(self: *const Pool, run: Run) []const Assignment {
                 return self.assignments[run.start..][0..run.len];
             }
@@ -1816,11 +1849,11 @@ pub fn Ast(comptime config: types.Config) type {
         /// TRUNCATE [TABLE] [ONLY] name [, ...] [RESTART | CONTINUE IDENTITY]
         /// [CASCADE | RESTRICT].
         pub const Truncate = struct {
-            tables: [config.tables]TableRef = undefined,
+            /// The listed tables (Pool.tableRefsOf; ONLY name: no
+            /// inheritance children, ddl-dml wave 4).
+            tables: Run = .{},
             count: usize = 0,
             restart_identity: bool = false,
-            /// TRUNCATE ONLY name: no inheritance children (ddl-dml, wave 4).
-            only: [config.tables]bool = @splat(false),
             /// CASCADE: tables referencing a truncated table are truncated.
             cascade: bool = false,
         };
@@ -1936,7 +1969,8 @@ pub fn Ast(comptime config: types.Config) type {
         /// `body`: byte offset of the inner statement (DECLARE's query,
         /// PREPARE's statement) in the source; it is re-parsed at run time.
         pub const SessionCommand = union(enum) {
-            lock_table: struct { tables: [config.tables]TableRef = undefined, only: [config.tables]bool = undefined, count: usize = 0, mode: TableLockMode = .access_exclusive, nowait: bool = false },
+            /// `tables`: Pool.tableRefsOf.
+            lock_table: struct { tables: Run = .{}, count: usize = 0, mode: TableLockMode = .access_exclusive, nowait: bool = false },
             declare: struct { name: Ident, scroll: ?bool = null, hold: bool = false, binary: bool = false, body: usize = 0 },
             fetch: struct { name: Ident, direction: FetchDirection = .forward, count: i64 = 1, all: bool = false, move: bool = false },
             close: struct { name: Ident = .{}, all: bool = false },

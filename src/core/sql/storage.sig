@@ -2135,19 +2135,24 @@ pub fn Storage(comptime config: types.Config) type {
 
         /// Whether two versions have equal plain key elements in index `which`.
         pub fn sameIndexKey(table: *const Table, which: usize, left: u32, right: u32) bool {
-            var left_scratch: VersionRowScratch = undefined;
-            var right_scratch: VersionRowScratch = undefined;
+            // The left key's elements are copied out, so one row scratch
+            // reads both versions.
+            var scratch: VersionRowScratch = undefined;
+            var keys: [key_capacity]V.Cell = undefined;
             const index = &table.indexes[which];
-            const a = borrowVersionRow(table, left, &left_scratch);
-            const b = borrowVersionRow(table, right, &right_scratch);
+            const left_key = versionTarget(table, index, left, &scratch, &keys);
+            const b = borrowVersionRow(table, right, &scratch);
             var ordinal: usize = 0;
-            for (index.keyColumns(), index.options[0..index.key_count]) |column, option| {
+            for (index.keyColumns(), index.options[0..index.key_count], 0..) |column, option, i| {
                 if (column == expression_key) {
-                    if (index.ordersExpressions() and expressionRowsOrder(index, ordinal, a, b, option) != 0) return false;
+                    if (index.ordersExpressions()) {
+                        const value = KeyPrograms.orderValue(&index.program, ordinal, b);
+                        if (elementOrder(left_key.cell(index, i), &value, option) != 0) return false;
+                    }
                     ordinal += 1;
                     continue;
                 }
-                if (elementOrder(&a[column], &b[column], option) != 0) return false;
+                if (elementOrder(left_key.cell(index, i), &b[column], option) != 0) return false;
             }
             return true;
         }
@@ -2246,16 +2251,20 @@ pub fn Storage(comptime config: types.Config) type {
             return abbreviate(target.cell(index, 0), index.options[0]);
         }
 
-        /// The target of a version's own entry; `values` holds its
-        /// expression element values while the target is in use.
-        fn versionTarget(table: *const Table, index: *const Index, version: u32, scratch: *VersionRowScratch, values: *[KeyPrograms.element_capacity]V.Cell) Target {
+        /// The target of a version's own entry: its key elements, copied
+        /// into `keys` (the row is read through `scratch`, which is free for
+        /// the comparisons after; one row scratch serves a whole descent).
+        fn versionTarget(table: *const Table, index: *const Index, version: u32, scratch: *VersionRowScratch, keys: *[key_capacity]V.Cell) Target {
             const row = borrowVersionRow(table, version, scratch);
-            var target: Target = .{ .row = row, .count = index.key_count, .key = rowKey(index, row), .slot = table.versions[version].rowSlot(), .version = version };
-            if (index.ordersExpressions()) {
-                for (0..index.program.elements) |element| values[element] = KeyPrograms.orderValue(&index.program, element, row);
-                target.values = values;
+            var ordinal: usize = 0;
+            for (0..index.key_count) |i| {
+                const column = index.keys[i];
+                if (column == expression_key) {
+                    keys[i] = if (index.ordersExpressions()) KeyPrograms.orderValue(&index.program, ordinal, row) else .null_value;
+                    ordinal += 1;
+                } else keys[i] = row[column];
             }
-            return target;
+            return .{ .cells = keys, .count = index.key_count, .key = rowKey(index, row), .slot = table.versions[version].rowSlot(), .version = version };
         }
 
         /// Order of entry (version, cached key) against a target.
@@ -2403,10 +2412,9 @@ pub fn Storage(comptime config: types.Config) type {
         fn treeInsert(table: *Table, which: usize, version: u32) void {
             const index = &table.indexes[which];
             const run = runOf(table, which);
-            var target_scratch: VersionRowScratch = undefined;
             var scratch: VersionRowScratch = undefined;
-            var values: [KeyPrograms.element_capacity]V.Cell = undefined;
-            const target = versionTarget(table, index, version, &target_scratch, &values);
+            var keys: [key_capacity]V.Cell = undefined;
+            const target = versionTarget(table, index, version, &scratch, &keys);
             const meta = nodeAt(run, 0);
             meta[meta_entries] += 1;
             if (meta[meta_root] == 0) {
@@ -2496,10 +2504,9 @@ pub fn Storage(comptime config: types.Config) type {
             const run = runOf(table, which);
             const meta = nodeAt(run, 0);
             if (meta[meta_root] == 0) return;
-            var target_scratch: VersionRowScratch = undefined;
             var scratch: VersionRowScratch = undefined;
-            var values: [KeyPrograms.element_capacity]V.Cell = undefined;
-            const target = versionTarget(table, index, version, &target_scratch, &values);
+            var keys: [key_capacity]V.Cell = undefined;
+            const target = versionTarget(table, index, version, &scratch, &keys);
             var path: Path = undefined;
             var depth: usize = 0;
             const leaf = descend(table, index, run, &target, &path, &depth, &scratch);
@@ -2641,7 +2648,6 @@ pub fn Storage(comptime config: types.Config) type {
         pub fn indexTreeValid(table: *const Table, which: usize) bool {
             if (!hasIndexTree(table, which)) return true;
             var scratch: VersionRowScratch = undefined;
-            var target_scratch: VersionRowScratch = undefined;
             const index = &table.indexes[which];
             const run = runConst(table, which);
             const meta = nodeConst(run, 0);
@@ -2665,8 +2671,8 @@ pub fn Storage(comptime config: types.Config) type {
                     const version = entryRef(n, i);
                     if (version >= table.version_high or table.versions[version].rowLink() == 0) return false;
                     if (entryMin(n, i) != version) return false;
-                    var values: [KeyPrograms.element_capacity]V.Cell = undefined;
-                    const own = versionTarget(table, index, version, &target_scratch, &values);
+                    var keys: [key_capacity]V.Cell = undefined;
+                    const own = versionTarget(table, index, version, &scratch, &keys);
                     if (own.key != entryKey(n, i)) return false;
                     if (last) |before| {
                         if (compareEntry(table, index, before, rowKey(index, borrowVersionRow(table, before, &scratch)), &own, &scratch) >= 0) return false;
@@ -5046,7 +5052,12 @@ pub fn Storage(comptime config: types.Config) type {
         fn observeFact(table: *const Table, removed: ?u32, added: ?u32, csn: u64) void {
             const address = @atomicLoad(usize, &fact_observer, .acquire);
             if (address == 0) return;
-            const observer: FactObserver = @ptrFromInt(address);
+            observeFactRows(table, @ptrFromInt(address), removed, added, csn);
+        }
+
+        /// observeFact with an observer: out of line, so that the two rows
+        /// it lends are no part of the callers' frames.
+        noinline fn observeFactRows(table: *const Table, observer: FactObserver, removed: ?u32, added: ?u32, csn: u64) void {
             var removed_scratch: VersionRowScratch = undefined;
             var added_scratch: VersionRowScratch = undefined;
             observer(table, .{
@@ -5077,8 +5088,12 @@ pub fn Storage(comptime config: types.Config) type {
         }
 
         fn changeSummary(table: *Table, version: u32, add: bool, csn: u64) void {
-            var row_scratch: VersionRowScratch = undefined;
             if (!table.summary.valid) return;
+            changeValidSummary(table, version, add, csn);
+        }
+
+        noinline fn changeValidSummary(table: *Table, version: u32, add: bool, csn: u64) void {
+            var row_scratch: VersionRowScratch = undefined;
             const cells = versionValues(table, version, &row_scratch);
             observeSummary(&table.summary, cells, table.primary_column, add, csn);
             summarizeGroups(table, cells, add);

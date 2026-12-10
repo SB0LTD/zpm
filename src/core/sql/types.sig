@@ -409,6 +409,11 @@ pub const Config = struct {
     /// Nested routine calls and trigger firings (functions calling
     /// functions, triggers fired by routines); deeper is 54001.
     routine_depth: usize = 16,
+    /// Bound CREATE / ALTER definitions alive at once: a DDL statement
+    /// whose evaluation (a DEFAULT, CREATE TABLE AS's query) runs a routine
+    /// that runs DDL holds one each (54001 deeper). Each holds a table
+    /// definition (about columns x 480 bytes), kept off the native stack.
+    ddl_depth: usize = 3,
     /// PL/pgSQL variables per routine frame (parameters, DECLAREd
     /// variables, FOUND, loop variables, TG_*); more are ColumnCapacity.
     routine_variables: usize = 24,

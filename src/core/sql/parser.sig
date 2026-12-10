@@ -1897,8 +1897,7 @@ pub fn Parser(comptime config: types.Config) type {
             while (true) {
                 const only = try self.takeRaw("only");
                 if (out.count == config.tables) return self.over(.tables, error.TableCapacity);
-                out.tables[out.count] = try self.qualifiedName();
-                out.only[out.count] = only;
+                try self.pool.pushTableRef(&out.tables, try self.qualifiedName(), only);
                 out.count += 1;
                 // `name *` names the children explicitly (ONLY name * is ONLY).
                 _ = try self.takeSymbol(.star);
@@ -2672,9 +2671,8 @@ pub fn Parser(comptime config: types.Config) type {
             while (true) {
                 if (lock.count == config.tables) return self.over(.tables, error.TableCapacity);
                 const only = try self.takeRaw("only");
-                lock.tables[lock.count] = try self.qualifiedName();
+                try self.pool.pushTableRef(&lock.tables, try self.qualifiedName(), only);
                 _ = try self.takeSymbol(.star);
-                lock.only[lock.count] = only;
                 lock.count += 1;
                 if (!try self.takeSymbol(.comma)) break;
             }

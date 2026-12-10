@@ -1718,7 +1718,7 @@ pub fn Database(comptime config: Config) type {
         };
 
         /// A visible table inheriting from (or partitioning) `oid`.
-        fn hasChildren(self: *const Self, oid: u32, snap: Snapshot) bool {
+        noinline fn hasChildren(self: *const Self, oid: u32, snap: Snapshot) bool {
             var relations: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.visibleRelations(snap, &relations);
             for (relations[0..count]) |found| {
@@ -3434,6 +3434,8 @@ pub fn Database(comptime config: Config) type {
         /// Settings saved by routines with SET clauses, one per nesting
         /// level (kept off the stack).
         routine_saved: [config.routine_depth]Sess.Values = undefined,
+        /// Bound DDL definitions of running statements (B.DdlStack).
+        ddl: B.DdlStack = .{},
         /// Transaction control inside procedures (B11 wave 5, proc-tx): the
         /// running statement's caller hook (StatementOptions), how many
         /// transactions a COMMIT / ROLLBACK inside it ended (a lock wait
@@ -5613,7 +5615,7 @@ pub fn Database(comptime config: Config) type {
                 .temp_creation = self.tempLeadsPath(snap), .temp_schema = .{ .ptr = self, .resolve = &bindTempQualifier },
                 .temp_view_text = self.workspace.temp_view_text[0..self.workspace.temp_view_count],
                 .inline_calls = if (inlined) self.workspace.inline_calls[0..self.workspace.inline_count] else &.{}, .routine_path = self.routine_path_items[0..self.routine_path_len], .routine_path_known = true, .catalog_rank = catalog_rank, .source = source, .tables = self.tables[0..], .catalog = &self.catalog, .snapshot = snap, .pool = &self.workspace.nodes, .legacy = mode == .legacy_alpha, .dialect = self.dialect, .session = &self.session, .plans = &self.workspace.plans, .params = self.active_params,
-                .routines = &self.objects, .variables = if (self.routine_frame) |frame| &frame.variables else null,
+                .routines = &self.objects, .variables = if (self.routine_frame) |frame| &frame.variables else null, .ddl = &self.ddl,
                 .composite_types = if (self.dialect == .postgres) &self.catalog_objects else null,
                 .namespace_usage = .{ .ptr = self, .check = &bindNamespaceUsage },
                 .namespace_create = .{ .ptr = self, .check = &bindNamespaceCreate },
@@ -5639,6 +5641,8 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn body(self: *Self, slot: u16, original: []const u8, parsed: *const A.Statement, snap: Snapshot, result: *Result, execution_options: BodyOptions) Error!void {
+            // Each wide frame on the nesting chain checks the stack.
+            try stack_guard.check();
             const mode = execution_options.mode;
             const explain = execution_options.explain;
             self.workspace.query.read_stats = .{};
@@ -5720,6 +5724,8 @@ pub fn Database(comptime config: Config) type {
             // Domains resolve in any query (S071, B11 wave 5); enum and
             // composite values only as a simple SELECT's projected roots.
             if ((parsed.* == .select or statement_copy == .query) and self.routine_frame == null and self.active_params == null) context.user_type_catalog = &self.catalog_objects;
+            const ddl_mark = self.ddl.len;
+            defer self.ddl.len = ddl_mark;
             var bound: B.Bound = undefined;
             try B.bindInto(&context, &statement_copy, &bound);
             self.flushPendingNotices();
@@ -5775,7 +5781,7 @@ pub fn Database(comptime config: Config) type {
             }
             const affected: usize = switch (bound.*) {
                 .noop => 0,
-                .create_table => |*create| blk: {
+                .create_table => |create| blk: {
                     const definition = create;
                     // Views depend on the views they expanded, too (recorded
                     // in the bound definition itself, not a copy).
@@ -5868,7 +5874,7 @@ pub fn Database(comptime config: Config) type {
                     for (truncate.tables[0..truncate.count]) |index| try self.statementTriggers(index, 0, &.{routine_catalog.tg_truncate}, snap);
                     break :blk 0;
                 },
-                .alter_table => |*alter| blk: {
+                .alter_table => |alter| blk: {
                     const definition = alter;
                     if (definition.command == .create_view) {
                         for (self.workspace.expanded[0..self.workspace.expanded_count]) |dependency| {
@@ -5938,7 +5944,7 @@ pub fn Database(comptime config: Config) type {
                 .select, .query, .control => unreachable,
             };
             const create_query_data = switch (bound.*) {
-                .create_table => |*create| create.plan != ast.none,
+                .create_table => |create| create.plan != ast.none,
                 else => false,
             };
             self.outcome = .{ .affected = affected, .command = B.command(bound), .create_query_data = create_query_data,
@@ -6014,11 +6020,13 @@ pub fn Database(comptime config: Config) type {
                 var statement_copy = top.command;
                 var context = self.bindContext(source, .standard, snap);
                 context.family_target = member;
+                const ddl_mark = self.ddl.len;
+                defer self.ddl.len = ddl_mark;
                 var bound: B.Bound = undefined;
                 try B.bindInto(&context, &statement_copy, &bound);
                 if (bound != .alter_table) return error.UnsupportedStatement;
                 try self.checkPrivileges(&bound, snap);
-                try self.alterTable(slot, &bound.alter_table, snap);
+                try self.alterTable(slot, bound.alter_table, snap);
             }
         }
 
@@ -6056,6 +6064,8 @@ pub fn Database(comptime config: Config) type {
             for (members[1..count]) |member| if (self.anyRule(member, snap)) return error.UnsupportedStatement;
             self.family_root = root;
             defer self.family_root = null;
+            const ddl_mark = self.ddl.len;
+            defer self.ddl.len = ddl_mark;
             var bound: B.Bound = undefined;
             _ = try self.bindFamily(original, mode, root, snap, &bound);
             const is_update = bound == .update;
@@ -15130,7 +15140,7 @@ pub fn Database(comptime config: Config) type {
                 },
                 .drop_table => |table_slot| try self.needOwner(table_slot, snap),
                 .drop_relation => |*drop| try self.needOwner(drop.slot, snap),
-                .alter_table => |*alter| {
+                .alter_table => |alter| {
                     try self.needOwner(alter.table, snap);
                     const table = &self.tables[alter.table];
                     // A new composite column, or one changing type, needs
@@ -15149,7 +15159,7 @@ pub fn Database(comptime config: Config) type {
                 .legacy_attribute_options => |options| try self.needOwner(options.table, snap),
                 // PostgreSQL 17+: REFRESH needs MAINTAIN (owners hold it).
                 .refresh_view => |*refresh| try self.needTable(refresh.slot, CO.priv_maintain, snap),
-                .create_table => |*create| {
+                .create_table => |create| {
                     if (self.dialect != .postgres or !create.plain_definition) return error.InsufficientPrivilege;
                     for (create.columns[0..create.count]) |*column| try self.columnTypeUsage(column, snap);
                     for (create.constraints[0..create.constraint_count]) |*constraint| try self.foreignKeyPrivileges(constraint, 0, snap);
@@ -15217,6 +15227,21 @@ pub fn Database(comptime config: Config) type {
         /// INSERT / UPDATE new rows under row security: the WITH CHECK
         /// expressions (USING where a policy has none) bound over the
         /// table's row, checked for every new row (42501 unless true).
+        /// secureNewRows of a query: its data-modifying WITH entries' tables
+        /// have no row security (the security check is reset by the caller).
+        fn secureQueryRows(self: *Self, snap: Snapshot) Error!void {
+            const role = self.session.role;
+            const plans = &self.workspace.plans;
+            for (plans.dml[0..plans.dml_len]) |*dml| {
+                const table_slot = switch (dml.*) {
+                    .insert => |*insert| insert.table,
+                    .update => |*update| update.table,
+                    .delete => |*delete| delete.table,
+                };
+                if (try self.checkRowSecurity(role, self.tables[table_slot].oid, self.session.row_security, snap)) return error.UnsupportedStatement;
+            }
+        }
+
         fn secureNewRows(self: *Self, bound: *const B.Bound, source: []const u8, snap: Snapshot) Error!void {
             self.workspace.security_check = ast.none;
             const role = self.session.role;
@@ -15230,18 +15255,7 @@ pub fn Database(comptime config: Config) type {
                     if (try self.checkRowSecurity(role, self.tables[merge.table].oid, self.session.row_security, snap)) return error.UnsupportedStatement;
                     return;
                 },
-                .query => {
-                    const plans = &self.workspace.plans;
-                    for (plans.dml[0..plans.dml_len]) |*dml| {
-                        const table_slot = switch (dml.*) {
-                            .insert => |*insert| insert.table,
-                            .update => |*update| update.table,
-                            .delete => |*delete| delete.table,
-                        };
-                        if (try self.checkRowSecurity(role, self.tables[table_slot].oid, self.session.row_security, snap)) return error.UnsupportedStatement;
-                    }
-                    return;
-                },
+                .query => return self.secureQueryRows(snap),
                 else => return,
             };
             // A family member's new rows meet the named root's policies.
@@ -20974,7 +20988,7 @@ pub fn Database(comptime config: Config) type {
         /// deleted in place (one truncate entry), then the query's rows under
         /// the statement snapshot. A change of populated state rewrites the
         /// definition first (ALTER TABLE copy, durable op 12).
-        fn refreshView(self: *Self, slot: u16, refresh: *const B.Refresh, source: []const u8, snap: Snapshot) Error!usize {
+        noinline fn refreshView(self: *Self, slot: u16, refresh: *const B.Refresh, source: []const u8, snap: Snapshot) Error!usize {
             if (refresh.concurrently) {
                 // CONCURRENTLY (B12 wave 7): a populated view with a unique
                 // index over plain columns and no WHERE clause, refreshed
@@ -21108,7 +21122,7 @@ pub fn Database(comptime config: Config) type {
         /// Acquire AccessExclusive on every target before writing. One
         /// truncate entry per table covers all latest rows. Commit stamps
         /// those marks, and abort or ROLLBACK TO clears them.
-        fn truncateTables(self: *Self, slot: u16, truncate: *const B.Truncate, snap: Snapshot) Error!void {
+        noinline fn truncateTables(self: *Self, slot: u16, truncate: *const B.Truncate, snap: Snapshot) Error!void {
             for (truncate.tables[0..truncate.count]) |index| try self.checkNotInUse(index);
             for (truncate.tables[0..truncate.count]) |index| try self.lockTable(slot, index, .access_exclusive);
             var current = snap;
@@ -21511,6 +21525,8 @@ pub fn Database(comptime config: Config) type {
             var context = self.bindContext(expanded, .standard, snap);
             context.stored_source_start = text.len;
             context.column_usage = columns_used;
+            const ddl_mark = self.ddl.len;
+            defer self.ddl.len = ddl_mark;
             var bound: B.Bound = undefined;
             try B.bindInto(&context, &parsed, &bound);
         }
@@ -21704,6 +21720,7 @@ pub fn Database(comptime config: Config) type {
         /// order. A resumed statement continues after the rows it already
         /// handled (Tx.progress); their writes are in its write slice.
         fn insertRows(self: *Self, slot: u16, source: []const u8, insert: *const B.Insert, snap: Snapshot) Error!usize {
+            try stack_guard.check();
             const tx = &self.txs[slot];
             const done = tx.progress;
             var ctx = self.evalContext(source);
@@ -21901,7 +21918,7 @@ pub fn Database(comptime config: Config) type {
         /// A primary-key replacement is one real delete and one insert. More
         /// than one uniqueness key, trigger and foreign-key effects require
         /// their own replacement path before those schemas can be admitted.
-        fn validateMysqlReplace(self: *const Self, slot: u16, table_index: usize, snap: Snapshot) Error!void {
+        noinline fn validateMysqlReplace(self: *const Self, slot: u16, table_index: usize, snap: Snapshot) Error!void {
             const table = &self.tables[table_index];
             if (self.dialect != .mysql or self.txs[slot].isolation != .read_committed or table.relkind != 'r' or
                 table.index_count != 0 or self.hasChildren(table.oid, snap) or
@@ -22325,7 +22342,7 @@ pub fn Database(comptime config: Config) type {
 
         /// The table slot with `oid` visible to `snap` (ALTER keeps the OID
         /// across slots), if any.
-        fn visibleTableSlot(self: *const Self, oid: u32, snap: Snapshot) ?usize {
+        noinline fn visibleTableSlot(self: *const Self, oid: u32, snap: Snapshot) ?usize {
             var relations: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.visibleRelations(snap, &relations);
             for (relations[0..count]) |found| {
@@ -23583,7 +23600,7 @@ pub fn Database(comptime config: Config) type {
         /// is 21000. Live writers are waited for (EvalPlanQual re-checks ON on
         /// the newest version; a row that no longer matches is left alone).
         /// A resumed statement continues after the source rows it handled.
-        fn mergeRows(self: *Self, slot: u16, source: []const u8, merge: *const B.Merge, snap: Snapshot) Error!usize {
+        noinline fn mergeRows(self: *Self, slot: u16, source: []const u8, merge: *const B.Merge, snap: Snapshot) Error!usize {
             const tx = &self.txs[slot];
             const done = tx.progress;
             const table = &self.tables[merge.table];
@@ -23672,7 +23689,7 @@ pub fn Database(comptime config: Config) type {
             tx.progress_affected += 1;
         }
 
-        fn mergeInsert(self: *Self, slot: u16, ctx: *E.Context, merge: *const B.Merge, snap: Snapshot) Error!void {
+        noinline fn mergeInsert(self: *Self, slot: u16, ctx: *E.Context, merge: *const B.Merge, snap: Snapshot) Error!void {
             const nulls: E.Row = @splat(.null_value);
             for (merge.whens[0..merge.when_count]) |*when| {
                 if (when.matched) continue;
@@ -23755,6 +23772,7 @@ pub fn Database(comptime config: Config) type {
         /// On resume, rows this statement already handled are skipped by
         /// authorship and still counted.
         fn updateRows(self: *Self, slot: u16, source: []const u8, update: *const B.Update, snap: Snapshot) Error!usize {
+            try stack_guard.check();
             const table = &self.tables[update.table];
             var ctx = self.evalContext(source);
             var row_scratch: S.VersionRowScratch = undefined;
@@ -23898,6 +23916,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn deleteRows(self: *Self, slot: u16, source: []const u8, delete: *const B.Delete, snap: Snapshot) Error!usize {
+            try stack_guard.check();
             const table = &self.tables[delete.table];
             var ctx = self.evalContext(source);
             var row_scratch: S.VersionRowScratch = undefined;
@@ -26208,7 +26227,7 @@ pub fn Database(comptime config: Config) type {
         /// order like any table lock (NOWAIT: 55P03). Only in a transaction
         /// block (25P01); modes above ROW EXCLUSIVE are 25006 in a READ ONLY
         /// transaction. Views are 0A000, sequences 42809.
-        fn lockTables(self: *Self, slot: u16, source: []const u8, lock: anytype, snap: Snapshot) Error!void {
+        noinline fn lockTables(self: *Self, slot: u16, source: []const u8, lock: anytype, snap: Snapshot) Error!void {
             if (self.statement_implicit) return error.NoActiveTransaction;
             if (self.txs[slot].read_only and @intFromEnum(lock.mode) > @intFromEnum(ast.TableLockMode.row_exclusive)) return error.ReadOnlyTransaction;
             const mode: locks_module.TableMode = switch (lock.mode) {
@@ -26221,7 +26240,10 @@ pub fn Database(comptime config: Config) type {
                 .exclusive => .exclusive,
                 .access_exclusive => .access_exclusive,
             };
-            for (lock.tables[0..lock.count], lock.only[0..lock.count]) |reference, only| {
+            var named = self.workspace.nodes.tableRefsOf(lock.tables);
+            while (named.next()) |item| {
+                const reference = item.ref;
+                const only = item.only;
                 const schema_name = if (reference.schema) |qualifier| identName(source, qualifier) else Name{};
                 const namespace = (try self.relationNamespace(self.session.role, if (reference.schema != null) schema_name.slice() else null, identName(source, reference.name).slice(), snap)) orelse return error.TableNotFound;
                 const found = self.catalog.findIn(namespace, identName(source, reference.name).slice(), snap) orelse return error.TableNotFound;
@@ -26807,6 +26829,8 @@ pub fn Database(comptime config: Config) type {
             var context = self.bindContext(expanded, mode, snap);
             context.stored_source_start = text.len;
             context.describe_only = true;
+            const ddl_mark = self.ddl.len;
+            defer self.ddl.len = ddl_mark;
             var bound: B.Bound = undefined;
             try B.bindInto(&context, &copy, &bound);
             const stored = state.appendPrepared(text) catch |err| return self.raiseWith(err).message("prepared statement memory exhausted ({d} bytes)", .{config.prepared_text_bytes}).raise();
@@ -27120,7 +27144,7 @@ pub fn Database(comptime config: Config) type {
 
         /// `SELECT expr` as a statement of the routine: its one value,
         /// converted like an assignment to `goal`.
-        fn routineQueryValue(self: *Self, frame: *R.Frame, expression: []const u8, goal: ?*const V.Column, ty: ?*types.Type) Error!V.Cell {
+        noinline fn routineQueryValue(self: *Self, frame: *R.Frame, expression: []const u8, goal: ?*const V.Column, ty: ?*types.Type) Error!V.Cell {
             const prefix = "SELECT ";
             var buffer: [config.routine_bytes + prefix.len]u8 = undefined;
             if (expression.len > config.routine_bytes) return error.TextCapacity;
@@ -27532,7 +27556,7 @@ pub fn Database(comptime config: Config) type {
         /// isolation level, READ WRITE or DEFERRABLE once a query ran; the
         /// CALL / DO itself counts until a COMMIT / ROLLBACK in it began a
         /// new transaction that has run nothing yet).
-        fn routineSetTransaction(self: *Self, slot: u16, text: []const u8) Error!usize {
+        noinline fn routineSetTransaction(self: *Self, slot: u16, text: []const u8) Error!usize {
             const parsed = try P.parse(text, &self.workspace.nodes, .standard);
             const modes = switch (parsed) {
                 .control => |command| switch (command) {
@@ -27678,6 +27702,22 @@ pub fn Database(comptime config: Config) type {
             return .{ .csn = csn, .slot = slot, .epoch = tx.epoch, .cid = cid };
         }
 
+        /// Binds a routine's query and returns its root plan. Out of line:
+        /// the Bound union (the size of its largest DDL variant) lives only
+        /// while binding, not under the query's nested routine calls.
+        noinline fn bindQueryRoot(self: *Self, source: []const u8, stored_source_start: usize, parsed: *const A.Statement, snap: Snapshot) Error!u16 {
+            var context = self.bindContext(source, .standard, snap);
+            context.stored_source_start = stored_source_start;
+            const ddl_mark = self.ddl.len;
+            defer self.ddl.len = ddl_mark;
+            var bound: B.Bound = undefined;
+            try B.bindInto(&context, parsed, &bound);
+            return switch (bound) {
+                .query => |root| root,
+                else => error.UnsupportedStatement,
+            };
+        }
+
         fn subStatement(self: *Self, slot: u16, text: []const u8, parsed: *A.Statement, snap: Snapshot, capture: ?*R.Capture, read_only: bool, staging: ?*RowStaging, portal: ?*PortalStaging) Error!usize {
             // A query that locks rows (FOR UPDATE / SHARE), or a portal's
             // simple query (WHERE CURRENT OF needs its rowids), runs on the
@@ -27733,14 +27773,7 @@ pub fn Database(comptime config: Config) type {
             try self.session.checkpoint();
             // Routine statements run with the invoker's privileges (SECURITY INVOKER).
             const source = try expandRelations(self, &self.workspace, text, snap, parsed, self.session.role, &self.session);
-            var context = self.bindContext(source, .standard, snap);
-            context.stored_source_start = text.len;
-            var bound: B.Bound = undefined;
-            try B.bindInto(&context, parsed, &bound);
-            const root = switch (bound) {
-                .query => |root| root,
-                else => return error.UnsupportedStatement,
-            };
+            const root = try self.bindQueryRoot(source, text.len, parsed, snap);
             const plans = &self.workspace.plans;
             self.use_tables = @splat(0);
             for (plans.items[0..plans.len]) |*plan| {
@@ -27755,7 +27788,8 @@ pub fn Database(comptime config: Config) type {
             }
             if (plans.dml_len != 0) {
                 if (read_only) return error.UnsupportedStatement;
-                try self.secureNewRows(&bound, source, snap);
+                self.workspace.security_check = ast.none;
+                if (!self.privilegedRole(snap)) try self.secureQueryRows(snap);
                 try self.modifyingCtes(slot, source, snap);
                 try self.afterTriggers(slot, self.statement_start, null, snap);
             }
@@ -28636,6 +28670,8 @@ pub fn Database(comptime config: Config) type {
                 const source = try expandRelations(self, &self.workspace, text, snap, &parsed, CO.bootstrap_role, &self.session);
                 var context = self.bindContext(source, .standard, snap);
                 context.stored_source_start = text.len;
+                const ddl_mark = self.ddl.len;
+                defer self.ddl.len = ddl_mark;
                 var bound: B.Bound = undefined;
                 try B.bindInto(&context, &parsed, &bound);
                 self.routine_frame = saved_frame;
@@ -29149,7 +29185,7 @@ pub fn Database(comptime config: Config) type {
             typmod: i32 = -1,
             nominal: u32 = 0 };
 
-        fn evaluateArgument(self: *Self, source: []const u8, span: R.Span) Error!Argument {
+        noinline fn evaluateArgument(self: *Self, source: []const u8, span: R.Span) Error!Argument {
             const pool = &self.workspace.nodes;
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
@@ -29172,7 +29208,7 @@ pub fn Database(comptime config: Config) type {
 
         /// CALL: the visible procedure whose parameters accept the
         /// arguments (42809 when only a function matches), then its body.
-        fn callProcedure(self: *Self, slot: u16, source: []const u8, call: *const R.Call, snap: Snapshot) Error!void {
+        noinline fn callProcedure(self: *Self, slot: u16, source: []const u8, call: *const R.Call, snap: Snapshot) Error!void {
             _ = slot;
             var path: [routine_path_capacity]u32 = undefined;
             const path_len = try self.routineSearch(call.has_schema, call.schema, snap, &path);
@@ -29414,7 +29450,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// DO: the whole block is checked first, then run.
-        fn doBlock(self: *Self, block: *const R.DoBlock) Error!void {
+        noinline fn doBlock(self: *Self, block: *const R.DoBlock) Error!void {
             try self.enterRoutine();
             defer self.routine_depth -= 1;
             const saved_volatility = self.routine_volatility;
@@ -29521,8 +29557,9 @@ pub fn Database(comptime config: Config) type {
             };
             const q = simple orelse {
                 poolRestore(pool, mark);
-                var result_columns: [config.columns]V.Column = undefined;
-                if (columns > config.columns) return error.ColumnCapacity;
+                // One column per OUT parameter (or the one result).
+                var result_columns: [@max(1, @typeInfo(@TypeOf(routine.out_oids)).array.len)]V.Column = undefined;
+                if (columns > result_columns.len) return error.ColumnCapacity;
                 for (0..columns) |column| result_columns[column] = if (routine.out_count != 0) self.columnOfOid(routine.out_oids[column], routine.out_typmods[column]) else result_column;
                 return self.sqlFunctionRows(&frame, text_body, result_columns[0..columns], routine.retset, .{ .ptr = sink, .call = emit }, index);
             };
@@ -29968,7 +30005,7 @@ pub fn Database(comptime config: Config) type {
             return false;
         }
 
-        fn triggerWhen(self: *Self, trigger: *const RC.Trigger, table_index: usize, new: ?*E.Row, old: ?*E.Row) Error!bool {
+        noinline fn triggerWhen(self: *Self, trigger: *const RC.Trigger, table_index: usize, new: ?*E.Row, old: ?*E.Row) Error!bool {
             if (trigger.when.len == 0) return true;
             var frame: R.Frame = .{};
             frame.variables.record_table = &self.tables[table_index];
@@ -29984,6 +30021,7 @@ pub fn Database(comptime config: Config) type {
         /// nested statements, B11 wave 4) with NEW / OLD and the TG_*
         /// variables; returns what it RETURNed.
         fn callTrigger(self: *Self, trigger: *const RC.Trigger, table_index: usize, timing: u8, row: bool, event: u8, new: ?*E.Row, old: ?*E.Row, snap: Snapshot) Error!R.Record {
+            try stack_guard.check();
             const function = self.objects.routineByOid(trigger.function_oid, snap) orelse return error.UndefinedFunction;
             const routine = &self.objects.routines[function];
             if (routine.language != 1 or routine.return_oid != tg.trigger_oid) return error.UnsupportedStatement;
@@ -30096,6 +30134,7 @@ pub fn Database(comptime config: Config) type {
         /// BEFORE ROW triggers of a row: NEW changes in place; false when a
         /// trigger returned NULL (the row is skipped).
         fn beforeRow(self: *Self, table_index: usize, event: u8, new: ?*E.Row, old: ?*const E.Row, assigned: ?*const [config.columns]u16, snap: Snapshot) Error!bool {
+            try stack_guard.check();
             var list: [config.triggers]u8 = undefined;
             const count = self.rowTriggerList(table_index, snap, &list);
             for (list[0..count]) |position| {
@@ -30217,6 +30256,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn afterTriggersIn(self: *Self, slot: u16, start: usize, assigned: ?*const [config.columns]u16, snap: Snapshot, scope: AfterScope) Error!void {
+            try stack_guard.check();
             if (!self.anyTrigger(0, true, tg.tg_insert, snap) and !self.anyTrigger(0, true, tg.tg_update, snap) and !self.anyTrigger(0, true, tg.tg_delete, snap)) {
                 if (scope.cascaded) try self.cascadedStatements(snap, null);
                 return;
@@ -30335,7 +30375,7 @@ pub fn Database(comptime config: Config) type {
         /// were not handled: in write order, each row's triggers in name
         /// order (PostgreSQL's after-trigger queue); new writes they make
         /// are handled by their own statements.
-        fn firePendingTriggers(self: *Self, slot: u16, snap: Snapshot) Error!void {
+        noinline fn firePendingTriggers(self: *Self, slot: u16, snap: Snapshot) Error!void {
             const tx = &self.txs[slot];
             var order: [config.triggers]u8 = undefined;
             var count: usize = 0;
@@ -30975,6 +31015,8 @@ pub fn Database(comptime config: Config) type {
             var context = self.bindContext(source, mode, snap);
             context.stored_source_start = original.len;
             context.view_target = true;
+            const ddl_mark = self.ddl.len;
+            defer self.ddl.len = ddl_mark;
             var bound: B.Bound = undefined;
             try B.bindInto(&context, &statement_copy, &bound);
             if (self.txs[slot].read_only) try readOnlyCheck(&bound, &self.workspace.plans);
@@ -31010,7 +31052,7 @@ pub fn Database(comptime config: Config) type {
         /// Every row of a view under the statement snapshot, materialized in
         /// the query workspace and kept below its floors while the
         /// statement runs (the caller restores them).
-        fn viewRowList(self: *Self, slot: u16, view: usize, snap: Snapshot) Error!X.List {
+        noinline fn viewRowList(self: *Self, slot: u16, view: usize, snap: Snapshot) Error!X.List {
             const table = &self.tables[view];
             var text: [2 * 2 * config.name_bytes + 32]u8 = undefined;
             var used: usize = 0;
@@ -31028,6 +31070,8 @@ pub fn Database(comptime config: Config) type {
             }
             var context = self.bindContext(source, .standard, snap);
             context.stored_source_start = query_text.len;
+            const ddl_mark = self.ddl.len;
+            defer self.ddl.len = ddl_mark;
             var bound: B.Bound = undefined;
             try B.bindInto(&context, &parsed, &bound);
             const root = switch (bound) {
@@ -31112,7 +31156,7 @@ pub fn Database(comptime config: Config) type {
             return true;
         }
 
-        fn viewInsert(self: *Self, slot: u16, source: []const u8, insert: *const B.Insert, view: usize, snap: Snapshot, staged: *ViewStaging, plan: ViewPlan, count: *RuleCount) Error!usize {
+        noinline fn viewInsert(self: *Self, slot: u16, source: []const u8, insert: *const B.Insert, view: usize, snap: Snapshot, staged: *ViewStaging, plan: ViewPlan, count: *RuleCount) Error!usize {
             _ = slot;
             if (insert.conflict.action != .none or insert.replace) return error.UnsupportedStatement;
             const table = &self.tables[view];
@@ -31161,7 +31205,7 @@ pub fn Database(comptime config: Config) type {
             return affected;
         }
 
-        fn viewUpdate(self: *Self, source: []const u8, update: *const B.Update, view: usize, rows: X.List, snap: Snapshot, staged: *ViewStaging, plan: ViewPlan, count: *RuleCount) Error!usize {
+        noinline fn viewUpdate(self: *Self, source: []const u8, update: *const B.Update, view: usize, rows: X.List, snap: Snapshot, staged: *ViewStaging, plan: ViewPlan, count: *RuleCount) Error!usize {
             const table = &self.tables[view];
             var ctx = self.evalContext(source);
             const derived: D.Derived = .{ .defaults = &update.defaults, .generated = &update.generated, .checks = &update.checks };
@@ -31183,7 +31227,7 @@ pub fn Database(comptime config: Config) type {
             return affected;
         }
 
-        fn viewDelete(self: *Self, source: []const u8, delete: *const B.Delete, view: usize, rows: X.List, snap: Snapshot, staged: *ViewStaging, plan: ViewPlan, count: *RuleCount) Error!usize {
+        noinline fn viewDelete(self: *Self, source: []const u8, delete: *const B.Delete, view: usize, rows: X.List, snap: Snapshot, staged: *ViewStaging, plan: ViewPlan, count: *RuleCount) Error!usize {
             const table = &self.tables[view];
             var ctx = self.evalContext(source);
             const joined = try self.joinedRows(source, delete.using, &delete.offsets, snap);
@@ -32541,6 +32585,8 @@ pub fn Database(comptime config: Config) type {
             const source = try expandRelations(self, &self.workspace, text, snap, &parsed, self.session.role, &self.session);
             var context = self.bindContext(source, .standard, snap);
             context.stored_source_start = text.len;
+            const ddl_mark = self.ddl.len;
+            defer self.ddl.len = ddl_mark;
             var bound: B.Bound = undefined;
             try B.bindInto(&context, &parsed, &bound);
             const root = switch (bound) {
@@ -33879,6 +33925,8 @@ pub fn Database(comptime config: Config) type {
             context.stored_source_start = source.len;
             context.describe_only=true;
             if (parsed.* == .select) context.user_type_catalog = &self.catalog_objects;
+            const ddl_mark = self.ddl.len;
+            defer self.ddl.len = ddl_mark;
             var bound: B.Bound = undefined;
             try B.bindInto(&context, &statement_copy, &bound);
             if (top.explain != null) {

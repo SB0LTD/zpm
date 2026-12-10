@@ -668,7 +668,11 @@ pub fn Binder(comptime config: types.Config) type {
 
         pub const Bound = union(enum) {
             noop: types.CommandTag,
-            create_table: Create,
+            /// The DDL payloads are the size of a table definition (777 KB
+            /// at 1,600 columns): they live in the database's DdlStack, so
+            /// a Bound on the stack of every statement and nested routine
+            /// statement is the size of a DML one.
+            create_table: *Create,
             drop_table: usize,
             create_sequence: CreateSequence,
             /// Sequence slot.
@@ -681,7 +685,7 @@ pub fn Binder(comptime config: types.Config) type {
             delete: Delete,
             control: ast.Control,
             truncate: Truncate,
-            alter_table: AlterTable,
+            alter_table: *AlterTable,
             legacy_attribute_options: struct { table: usize, validation: ?Error },
             alter_sequence: AlterSequence,
             create_schema: CreateSchema,
@@ -774,6 +778,37 @@ pub fn Binder(comptime config: types.Config) type {
             family_type: bool = false,
         };
 
+        /// Storage of one Bound.create_table or Bound.alter_table.
+        pub const DdlSlot = struct {
+            bytes: [@max(@sizeOf(Create), @sizeOf(AlterTable))]u8 align(@max(@alignOf(Create), @alignOf(AlterTable))) = undefined,
+            pub fn create(self: *DdlSlot) *Create {
+                return @ptrCast(@alignCast(&self.bytes));
+            }
+            pub fn alter(self: *DdlSlot) *AlterTable {
+                return @ptrCast(@alignCast(&self.bytes));
+            }
+            /// The slot holding a bound definition.
+            pub fn of(payload: anytype) *DdlSlot {
+                return @ptrCast(@alignCast(payload));
+            }
+        };
+
+        /// Bound DDL definitions of the statements running now, nested ones
+        /// above their callers (Config.ddl_depth; 54001 past it). Whoever
+        /// binds marks `len` and restores it when its Bound is done.
+        pub const DdlStack = struct {
+            slots: [config.ddl_depth]DdlSlot = undefined,
+            len: usize = 0,
+        };
+
+        /// A free DdlStack slot for the statement being bound.
+        fn ddlSlot(context: *const Context) Error!*DdlSlot {
+            const stack = context.ddl orelse return error.UnsupportedStatement;
+            if (stack.len == stack.slots.len) return error.StackDepthExceeded;
+            stack.len += 1;
+            return &stack.slots[stack.len - 1];
+        }
+
         /// CREATE SCHEMA name [AUTHORIZATION role] (ddl-dml, wave 4).
         /// `elements`: CREATE TABLE / VIEW / INDEX / SEQUENCE / TRIGGER and
         /// GRANT text run in the new schema (ddl-alter, wave 5).
@@ -815,6 +850,8 @@ pub fn Binder(comptime config: types.Config) type {
             /// Statement snapshot: every name lookup reads the catalog under it.
             snapshot: storage.Snapshot,
             pool: *Ast.Pool,
+            /// Where create_table / alter_table bind (null: DDL is 0A000).
+            ddl: ?*DdlStack = null,
             /// legacy_alpha replay: alpha INTEGER width and boolean integers.
             legacy: bool,
             dialect: types.Dialect,
@@ -1005,9 +1042,28 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// The field names and types of the row a `record` variable last
         /// took (catalog_objects.CompositeFields layout).
+        /// Its bytes are RoutineVariables.record_bytes[start..][0..len]:
+        /// the `record` variables of a frame share one row's worth of
+        /// field bytes (routine_records of them used to take one each,
+        /// 460 KB a frame at 1,600 columns).
         pub const RecordShape = struct {
-            bytes: [config.columns * (1 + config.name_bytes + 8)]u8 = undefined,
+            start: usize = 0,
             len: usize = 0,
+        };
+
+        /// Writes the shape of record_shapes[index], the last shape in
+        /// record_bytes (RoutineVariables.restartShape).
+        pub const ShapeWriter = struct {
+            variables: *RoutineVariables,
+            index: usize,
+
+            pub fn append(self: ShapeWriter, bytes: []const u8) error{ColumnCapacity}!void {
+                const v = self.variables;
+                if (bytes.len > v.record_bytes.len - v.record_bytes_len) return error.ColumnCapacity;
+                @memcpy(v.record_bytes[v.record_bytes_len..][0..bytes.len], bytes);
+                v.record_bytes_len += bytes.len;
+                v.record_shapes[self.index].len += bytes.len;
+            }
         };
 
         /// The variables of a routine frame, in frame order.
@@ -1026,6 +1082,10 @@ pub fn Binder(comptime config: types.Config) type {
             /// Row shapes of `record` variables (B11 wave 5, composite lane).
             record_shapes: [config.routine_records]RecordShape = undefined,
             record_shape_count: usize = 0,
+            /// Field bytes of every record shape, in shape order of last
+            /// assignment (catalog_objects.CompositeFields layout).
+            record_bytes: [config.columns * (1 + config.name_bytes + 8)]u8 = undefined,
+            record_bytes_len: usize = 0,
             /// REFERENCING transition tables of the firing trigger (T212,
             /// B11 wave 5): FROM names reading its statement's rows through
             /// the trigger's window (Database.transition_windows).
@@ -1042,6 +1102,28 @@ pub fn Binder(comptime config: types.Config) type {
             pub fn covers(self: *const RoutineVariables, pool: *const Ast.Pool, n: *const ast.Node) bool {
                 const index = (@intFromPtr(n) - @intFromPtr(&pool.nodes[0])) / @sizeOf(ast.Node);
                 return index >= self.node_low and index < self.node_high;
+            }
+
+            /// The field bytes of record_shapes[shape].
+            pub fn shapeBytes(self: *const RoutineVariables, shape: usize) []const u8 {
+                const item = self.record_shapes[shape];
+                return self.record_bytes[item.start..][0..item.len];
+            }
+
+            /// Empties record_shapes[shape] and moves it after the others,
+            /// for a ShapeWriter to fill.
+            pub fn restartShape(self: *RoutineVariables, shape: usize) ShapeWriter {
+                const item = self.record_shapes[shape];
+                if (item.len != 0) {
+                    const end = item.start + item.len;
+                    std.mem.copyForwards(u8, self.record_bytes[item.start..self.record_bytes_len - item.len], self.record_bytes[end..self.record_bytes_len]);
+                    self.record_bytes_len -= item.len;
+                    for (self.record_shapes[0..self.record_shape_count]) |*other| {
+                        if (other.start >= end) other.start -= item.len;
+                    }
+                }
+                self.record_shapes[shape] = .{ .start = self.record_bytes_len, .len = 0 };
+                return .{ .variables = self, .index = shape };
             }
 
             pub fn find(self: *const RoutineVariables, name: []const u8) ?usize {
@@ -1741,7 +1823,7 @@ pub fn Binder(comptime config: types.Config) type {
         pub fn command(bound: *const Bound) types.CommandTag {
             return switch (bound.*) {
                 .noop => |tag| tag,
-                .create_table => |*create| create.command,
+                .create_table => |create| create.command,
                 .drop_relation => |*drop| drop.command,
                 .refresh_view => .refresh_materialized_view,
                 .set_constraints => .set_constraints,
@@ -1754,7 +1836,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .update => .update,
                 .delete => .delete,
                 .truncate => .truncate,
-                .alter_table => |*alter| alter.command,
+                .alter_table => |alter| alter.command,
             .legacy_attribute_options => .alter_table,
                 .alter_sequence => .alter_sequence,
                 .create_schema => .create_schema,
@@ -9480,8 +9562,8 @@ pub fn Binder(comptime config: types.Config) type {
                 }
             } else definition.name = chooseIndexName(context, entry.name.slice(), entry.namespace, entry.columns[0..entry.column_count], definition.keyColumns(), definition.expressions.slice(), entry.indexes[0..entry.index_count]);
             if (entry.index_count == S.index_capacity or !S.index_storage) return overList(context, "indexes on one table", if (S.index_storage) S.index_capacity else 0, error.IndexCapacity);
-            bound.* = .{ .alter_table = undefined };
-            const out = &bound.alter_table;
+            const out = (try ddlSlot(context)).alter();
+            bound.* = .{ .alter_table = out };
             alterOfInto(context, index, .create_index, out);
             out.extras.indexes[out.extras.index_count] = definition;
             if (create.unique) out.check_index = out.extras.index_count;
@@ -9591,8 +9673,8 @@ pub fn Binder(comptime config: types.Config) type {
                 if (entry.namespace != namespace) continue;
                 for (entry.indexes[0..entry.index_count], 0..) |*index, position| {
                     if (!types.same(index.name.slice(), wanted.slice())) continue;
-                    bound.* = .{ .alter_table = undefined };
-                    const out = &bound.alter_table;
+                    const out = (try ddlSlot(context)).alter();
+                    bound.* = .{ .alter_table = out };
                     alterOfInto(context, slot, .drop_index, out);
                     var at = position;
                     while (at + 1 < out.extras.index_count) : (at += 1) out.extras.indexes[at] = out.extras.indexes[at + 1];
@@ -10356,8 +10438,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (index < variables.count) {
                     const shape = variables.items[index].shape;
                     if (shape == 0) return error.ObjectNotInPrerequisiteState;
-                    const layout = &variables.record_shapes[shape - 1];
-                    var fields: catalog_objects.CompositeFields = .{ .bytes = layout.bytes[0..layout.len] };
+                    var fields: catalog_objects.CompositeFields = .{ .bytes = variables.shapeBytes(shape - 1) };
                     var position: usize = 0;
                     while (fields.next()) |field| : (position += 1) {
                         const hit = if (name) |wanted| types.same(field.name, wanted) else position == want;
@@ -16112,8 +16193,9 @@ pub fn Binder(comptime config: types.Config) type {
                         return;
                     }
                     if (create.inherits != null and (create.like != null or create.partition_by != .none)) return error.UnsupportedStatement;
-                    bound.* = .{ .create_table = .{ .name = table_name, .columns = @splat(.{}), .count = create.columns.len, .namespace = namespace, .plain_definition = plain } };
-                    const out = &bound.create_table;
+                    const out = (try ddlSlot(context)).create();
+                    out.* = .{ .name = table_name, .columns = @splat(.{}), .count = create.columns.len, .namespace = namespace, .plain_definition = plain };
+                    bound.* = .{ .create_table = out };
                     if (namespace != catalog.public_namespace) for (context.pool.columnDefsOf(create.columns)) |*definition| {
                         if (definition.default_kind == .mysql_auto_increment) return error.UnsupportedStatement;
                     };
@@ -17021,8 +17103,8 @@ pub fn Binder(comptime config: types.Config) type {
         fn bindAlterView(context: *const Context, alter: *const Ast.AlterTable, index: usize, bound: *Bound) Error!void {
             const entry = &context.tables[index];
             if (entry.relkind != 'v') return error.WrongObjectType;
-            bound.* = .{ .alter_table = undefined };
-            const out = &bound.alter_table;
+            const out = (try ddlSlot(context)).alter();
+            bound.* = .{ .alter_table = out };
             alterOfInto(context, index, if (alter.view) .alter_view else .alter_table, out);
             out.rewrite_source = context.source;
             const dependents = dependentViews(context, entry.oid);
@@ -17157,8 +17239,8 @@ pub fn Binder(comptime config: types.Config) type {
             if (entry.relkind != 'r' and !(entry.relkind == 'p' and type_only)) return error.WrongObjectType;
             for (entry.columns[0..entry.column_count]) |column| if (column.default_kind == .mysql_auto_increment)
                 return error.UnsupportedStatement;
-            bound.* = .{ .alter_table = undefined };
-            const out = &bound.alter_table;
+            const out = (try ddlSlot(context)).alter();
+            bound.* = .{ .alter_table = out };
             alterOfInto(context, index, .alter_table, out);
             out.sets_defaults = sets_defaults;
             // Inheritance and partition definitions keep their column lists:
@@ -17675,8 +17757,8 @@ pub fn Binder(comptime config: types.Config) type {
                 if (S.partitionsOverlap(&sibling.partition, &bound)) return error.InvalidObjectDefinition;
                 if (sibling.partition.bound == .default) default_sibling = slot;
             }
-            result.* = .{ .alter_table = undefined };
-            const out = &result.alter_table;
+            const out = (try ddlSlot(context)).alter();
+            result.* = .{ .alter_table = out };
             alterOfInto(context, index, .alter_table, out);
             // The parent's PRIMARY KEY / UNIQUE constraints: the partition
             // keeps an equivalent one or gets a copy checked over its rows.
@@ -17760,8 +17842,8 @@ pub fn Binder(comptime config: types.Config) type {
             const index = try resolveQualified(context, reference.schema, reference.name);
             const entry = &context.tables[index];
             if (entry.parent != parent.oid or entry.partition.bound == .none) return error.TableNotFound;
-            bound.* = .{ .alter_table = undefined };
-            const out = &bound.alter_table;
+            const out = (try ddlSlot(context)).alter();
+            bound.* = .{ .alter_table = out };
             alterOfInto(context, index, .alter_table, out);
             out.extras.parent = 0;
             out.extras.partition.bound = .none;
@@ -18185,7 +18267,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// definition in `bound` becomes an ALTER of the view (its own
         /// frame: the AlterTable is built apart from the definition).
         noinline fn replaceView(context: *const Context, slot: usize, bound: *Bound) Error!void {
-            const out = &bound.create_table;
+            const out = bound.create_table;
             const old = &context.tables[slot];
             var replacement = alterOf(context, slot, .create_view);
             replacement.extras.check_option = out.extras.check_option;
@@ -18197,7 +18279,10 @@ pub fn Binder(comptime config: types.Config) type {
                 replacement.sources[index] = S.added_column;
             }
             replacement.count = out.count;
-            bound.* = .{ .alter_table = replacement };
+            // The definition's slot takes the ALTER (out is read above).
+            const alter = DdlSlot.of(out).alter();
+            alter.* = replacement;
+            bound.* = .{ .alter_table = alter };
         }
 
         fn bindCreateView(context: *const Context, create: *const Ast.CreateView, bound: *Bound) Error!void {
@@ -18232,8 +18317,9 @@ pub fn Binder(comptime config: types.Config) type {
                 for (top.targets[0..top.count]) |*target| star = star or target.star;
                 if (star) return error.UnsupportedStatement;
             }
-            bound.* = .{ .create_table = .{ .name = name, .columns = @splat(.{}), .count = plan.count, .namespace = namespace, .command = tag, .qualified = create.name.schema != null } };
-            const out = &bound.create_table;
+            const out = (try ddlSlot(context)).create();
+            out.* = .{ .name = name, .columns = @splat(.{}), .count = plan.count, .namespace = namespace, .command = tag, .qualified = create.name.schema != null };
+            bound.* = .{ .create_table = out };
             if (plan.count > config.columns) return over(context, .columns, error.ColumnCapacity);
             for (0..plan.count) |index| {
                 const typmod = if (plan.typmods[index] == ast.mysql_unsigned_sum_typmod) -1 else plan.typmods[index];
@@ -18393,8 +18479,9 @@ pub fn Binder(comptime config: types.Config) type {
             const plan = &plans.items[root];
             if (create.as_columns.len > plan.count) return error.Syntax;
             if (plan.count > config.columns) return over(context, .columns, error.ColumnCapacity);
-            bound.* = .{ .create_table = .{ .name = name, .columns = @splat(.{}), .count = plan.count, .namespace = namespace, .command = .create_table_as } };
-            const out = &bound.create_table;
+            const out = (try ddlSlot(context)).create();
+            out.* = .{ .name = name, .columns = @splat(.{}), .count = plan.count, .namespace = namespace, .command = .create_table_as };
+            bound.* = .{ .create_table = out };
             for (0..plan.count) |index| {
                 const typmod = if (plan.typmods[index] == ast.mysql_unsigned_sum_typmod) -1 else plan.typmods[index];
                 // PostgreSQL: column has pseudo-type record (42P16).
@@ -18628,8 +18715,9 @@ pub fn Binder(comptime config: types.Config) type {
             const parent_index = try resolveQualified(context, parent.schema, parent.name);
             const entry = &context.tables[parent_index];
             if (entry.relkind != 'p') return error.WrongObjectType;
-            result.* = .{ .create_table = .{ .name = name, .columns = @splat(.{}), .count = 0, .namespace = namespace } };
-            const out = &result.create_table;
+            const out = (try ddlSlot(context)).create();
+            out.* = .{ .name = name, .columns = @splat(.{}), .count = 0, .namespace = namespace };
+            result.* = .{ .create_table = out };
             // The partition's own PRIMARY KEY / UNIQUE constraints enforce
             // the partitioned table's (ddl-dml, wave 4).
             const like: Ast.Like = .{ .table = parent, .position = 0, .defaults = true, .constraints = true, .generated = true, .indexes = true };
@@ -18737,7 +18825,10 @@ pub fn Binder(comptime config: types.Config) type {
             var out: Truncate = .{ .restart_identity = truncate.restart_identity };
             // ONLY names keep their children unless another item names them.
             var only: [config.tables]bool = @splat(false);
-            for (truncate.tables[0..truncate.count], truncate.only[0..truncate.count]) |reference, only_item| {
+            var named = context.pool.tableRefsOf(truncate.tables);
+            while (named.next()) |item| {
+                const reference = item.ref;
+                const only_item = item.only;
                 const index: types.TableSlot(config) = @intCast(try resolveRelationTable(context, reference));
                 // A partitioned table holds no rows: ONLY is 42809.
                 if (only_item and context.tables[index].relkind == 'p') return error.WrongObjectType;
