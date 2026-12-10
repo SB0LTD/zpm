@@ -147,7 +147,7 @@
     }
   ],
   "failures": [],
-  "contract_sha256": "9daa7eccc1c6b6841fe515f88b45d79eb77e8d2122e99842e0ba52a7167ec065",
+  "contract_sha256": "b5a7630ddb755e18951c5812060d89ea8c3248b283a514c14adc079036caae56",
   "oracle_script_sha256": "5ef9a3c875f497d369bad4b8d777521cfc0e5ed941d345a0ae8b4ff434e1108a",
   "hash_encoding": "UTF-8 with LF newlines"
 }
