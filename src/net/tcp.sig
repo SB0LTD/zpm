@@ -698,7 +698,34 @@ pub fn close(handle: u8) void {
     const c = conn(handle) orelse return;
     c.user_closed = true;
     switch (c.state) {
-        .closed, .listen, .syn_sent, .syn_received => c.reset(),
+        .listen => {
+            // Its connections nobody accepted go with it (RST on the peer's
+            // next segment): a listener later given this slot must not
+            // inherit them.
+            for (pool()) |*p| {
+                if (p.active and p != c and p.listener == handle and !p.accepted) p.reset();
+            }
+            c.reset();
+        },
+        .closed, .syn_sent, .syn_received => c.reset(),
+        .established => {
+            c.fin_queued = true;
+            c.state = .fin_wait_1;
+        },
+        .close_wait => {
+            c.fin_queued = true;
+            c.state = .last_ack;
+        },
+        else => {},
+    }
+}
+
+/// Half-close: FIN after the queued data; receiving goes on. Unlike close()
+/// the slot stays the caller's (state .closed once both sides finished)
+/// until close() or abort().
+pub fn shutdownWrite(handle: u8) void {
+    const c = conn(handle) orelse return;
+    switch (c.state) {
         .established => {
             c.fin_queued = true;
             c.state = .fin_wait_1;
@@ -752,6 +779,32 @@ pub fn isClosed(handle: u8) bool {
 pub fn localPort(handle: u8) u16 {
     const c = conn(handle) orelse return 0;
     return c.local_port;
+}
+
+/// Both ends of a connection; a LISTEN slot's remote half is zero.
+pub const Endpoints = struct {
+    local_ip: [4]u8,
+    local_port: u16,
+    remote_ip: [4]u8,
+    remote_port: u16,
+};
+
+pub fn endpoints(handle: u8) ?Endpoints {
+    const c = conn(handle) orelse return null;
+    return .{ .local_ip = c.local_ip, .local_port = c.local_port, .remote_ip = c.remote_ip, .remote_port = c.remote_port };
+}
+
+/// Connections of a LISTEN slot that accept() would hand out now, fully
+/// established (or already finished by the peer) ones only.
+pub fn pendingAccepts(listen_handle: u8) usize {
+    const l = conn(listen_handle) orelse return 0;
+    if (l.state != .listen) return 0;
+    var n: usize = 0;
+    for (pool()) |*c| {
+        if (!c.active or c.accepted or c.listener != listen_handle) continue;
+        if (c.state == .established or c.state == .close_wait) n += 1;
+    }
+    return n;
 }
 
 pub fn writable(handle: u8) usize {
@@ -2182,4 +2235,60 @@ test "tcp: connect and listen allocate slots; abort frees them" {
     try testing.expect(accept(l) == null);
     abort(l);
     try testing.expectEqual(State.closed, getState(l));
+}
+
+test "tcp: a listener tells its peer, counts pending accepts, half-closes and refuses the unaccepted on close" {
+    resetPool();
+    var pkt_buf: [1600]u8 = undefined;
+    try openPair(&pkt_buf);
+    const e = endpoints(t_server) orelse return error.NoEndpoints;
+    try testing.expectEqualSlices(u8, &SERVER_IP, &e.local_ip);
+    try testing.expectEqual(@as(u16, 443), e.local_port);
+    try testing.expectEqualSlices(u8, &CLIENT_IP, &e.remote_ip);
+    try testing.expectEqual(localPort(t_client), e.remote_port);
+    const le = endpoints(t_listener) orelse return error.NoEndpoints;
+    try testing.expectEqual(@as(u16, 0), le.remote_port);
+    try testing.expectEqual(@as(usize, 0), pendingAccepts(t_listener));
+
+    // Half-close from the server: the client sees FIN, the server still reads.
+    shutdownWrite(t_server);
+    var i: usize = 0;
+    while (i < 200 and !eof(t_client)) : (i += 1) {
+        const now = clock_us + 1000;
+        tick(now, &pkt_buf, wireSend);
+        wire.deliver(now);
+    }
+    try testing.expect(eof(t_client));
+    try testing.expectEqual(@as(usize, 5), send(t_client, "hello"));
+    var got: [8]u8 = undefined;
+    var n: usize = 0;
+    i = 0;
+    while (i < 200 and n == 0) : (i += 1) {
+        const now = clock_us + 1000;
+        tick(now, &pkt_buf, wireSend);
+        wire.deliver(now);
+        n = recv(t_server, &got);
+    }
+    try testing.expectEqualStrings("hello", got[0..n]);
+    try testing.expect(conn(t_server) != null);
+
+    // A second client waits unaccepted; closing the listener takes it away.
+    const c2 = connect(CLIENT_IP, SERVER_IP, 443) orelse return error.Pool;
+    i = 0;
+    while (i < 200 and pendingAccepts(t_listener) == 0) : (i += 1) {
+        const now = clock_us + 1000;
+        tick(now, &pkt_buf, wireSend);
+        wire.deliver(now);
+    }
+    try testing.expectEqual(@as(usize, 1), pendingAccepts(t_listener));
+    var child: ?u8 = null;
+    for (pool(), 0..) |*p, h| {
+        if (p.active and p.listener == t_listener and !p.accepted) child = @intCast(h);
+    }
+    close(t_listener);
+    try testing.expect(!pool()[child.?].active);
+    try testing.expect(!pool()[t_listener].active);
+    abort(c2);
+    abort(t_client);
+    abort(t_server);
 }

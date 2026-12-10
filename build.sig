@@ -829,6 +829,11 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
 
     // Platform: SB0 native image format (Layer 1, pure byte encoder).
     _ = try ctx.addModule("sb0x_format", "src/platform/sb0x/format.sig");
+    // Platform: the consolidated SB0 userspace ABI (Layer 1, wire contract)
+    // and the app SDK over it. Kernels and apps import `sb0_abi` from here.
+    _ = try ctx.addModule("sb0_abi", "src/platform/sb0/abi_v0.sig");
+    const sb0_app = try ctx.addModule("sb0_app", "src/platform/sb0/app_v1.sig");
+    try wire(ctx, sb0_app, "sb0_abi", "src/platform/sb0/abi_v0.sig");
 
     const cognitive_receipt = try ctx.addModule("cognitive_receipt", "src/core/cognitive_receipt.sig");
     try wire(ctx, cognitive_receipt, "vector_memory", "src/core/vector_memory.sig");
@@ -918,6 +923,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
         importEntry("sig_testing", "src/core/sig_testing.sig"),
     });
     _ = try addTest(ctx, test_all, "test-sb0x-format", "src/platform/sb0x/format.sig", &.{});
+    _ = try addTest(ctx, test_all, "test-sb0-abi", "src/platform/sb0/abi_v0.sig", &.{});
     _ = try addTest(ctx, test_all, "test-cognitive-receipt", "src/core/cognitive_receipt.sig", &.{
         importEntry("vector_memory", "src/core/vector_memory.sig"),
         importEntry("moment_activation", "src/core/moment_activation.sig"),
