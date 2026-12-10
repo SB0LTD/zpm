@@ -181,7 +181,19 @@ pub fn observe(b:Buffers,owned_commit_bytes:u64) Error!Observation {
     }
     if(builtin.os.tag==.windows) return observeWindows(b);
     if(builtin.os.tag==.macos) return observeMac(b,owned_commit_bytes);
+    if(builtin.os.tag==.sb0) return observeSb0(owned_commit_bytes);
     return error.UnsupportedPlatform;
+}
+/// Native SB0: no OS memory probe exists. The process's memory is the
+/// static page arena page_region reserves from (root `sb0_page_arena_bytes`,
+/// default 48 MiB, kept equal to page_region's default) and one CPU (no CPU
+/// count reaches userspace, and the aarch64-sb0 backend is single-threaded
+/// by default, see worker_thread). Owned commits are subtracted from it.
+fn observeSb0(owned_commit_bytes:u64) Error!Observation {
+    const root=@import("root");
+    const arena:u64=if(@hasDecl(root,"sb0_page_arena_bytes")) root.sb0_page_arena_bytes else 48*1024*1024;
+    return .{.machine=.{.usable_cpus=1,.physical_total=arena,.available_physical=arena -| owned_commit_bytes,
+        .process_committed=owned_commit_bytes,.available_commit=arena -| owned_commit_bytes}};
 }
 const Mac=struct {
     extern "c" fn sysctlbyname([*:0]const u8,?*anyopaque,?*usize,?*anyopaque,usize) c_int;

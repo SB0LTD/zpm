@@ -139,6 +139,34 @@ pub fn localPort(fd: Socket) Error!u16 {
     } else return error.UnsupportedPlatform;
 }
 
+/// The connected peer's IPv4 address (network byte order), or null when
+/// the socket has no IPv4 peer or the query fails.
+pub fn peerIpv4(fd: Socket) ?[4]u8 {
+    if (fd == invalid_socket) return null;
+    if (is_windows) {
+        var addr: win.sockaddr_in = .{};
+        var size: c_int = @sizeOf(win.sockaddr_in);
+        if (WinPeer.getpeername(fd, &addr, &size) != 0 or addr.sin_family != win.AF_INET) return null;
+        return @bitCast(addr.sin_addr);
+    } else if (builtin.os.tag == .linux) {
+        var addr: linux.sockaddr.in = .{ .port = 0, .addr = 0 };
+        var size: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+        if (linux.errno(linux.getpeername(fd, @ptrCast(&addr), &size)) != .SUCCESS or addr.family != linux.AF.INET) return null;
+        return @bitCast(addr.addr);
+    } else if (builtin.os.tag == .macos) {
+        var addr: darwin.sockaddr.in = .{ .port = 0, .addr = 0 };
+        var size: darwin.socklen_t = @sizeOf(darwin.sockaddr.in);
+        if (darwin.getpeername(fd, @ptrCast(&addr), &size) != 0 or addr.family != darwin.AF.INET) return null;
+        return @bitCast(addr.addr);
+    } else if (is_sb0) {
+        return sb0.tcpPeerIpv4(fd);
+    }
+    return null;
+}
+const WinPeer = struct {
+    extern "ws2_32" fn getpeername(win.SOCKET, *win.sockaddr_in, *c_int) callconv(.winapi) c_int;
+};
+
 /// Linux's stable kernel identity for this socket, across file descriptor
 /// reuse. Other platforms and unavailable socket options have no cookie.
 pub fn socketCookie(fd: Socket) ?u64 {

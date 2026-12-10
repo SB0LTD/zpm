@@ -16,6 +16,7 @@ const threads = @import("worker_thread");
 const pages = @import("page_region");
 const lane_pool = @import("lane_pool");
 const sys = @import("sb0_sys");
+const machine = @import("machine_resources");
 
 pub const sb0_page_arena_bytes: usize = 8 * 1024 * 1024;
 
@@ -73,6 +74,10 @@ fn files() !void {
     var shared = try db_file.File.openReadShared("smoke.manifest");
     defer shared.close();
     if (try shared.length() != "generation=1".len) return error.Readback;
+    var named: [32]u8 = undefined;
+    const n = try db_file.readNamed("smoke.manifest", &named);
+    if (!eql(named[0..n], "generation=1")) return error.Readback;
+    if (db_file.readNamed("smoke.absent", &named)) |_| return error.Readback else |err| if (err != error.FileNotFound) return err;
 }
 
 fn eql(a: []const u8, b: []const u8) bool {
@@ -107,22 +112,34 @@ export fn nativeMain() callconv(.c) noreturn {
         region.tryClose() catch {};
         verdict("page_region", zeroed and region.bytes.len == 0);
     } else |_| verdict("page_region", false);
-    // Threads, locks, lanes.
-    var pool: [2]threads.Thread = .{ .{}, .{} };
-    var started = true;
-    for (&pool) |*thread| thread.start(&worker, null) catch {
-        started = false;
-    };
-    for (&pool) |*thread| thread.join() catch {
-        started = false;
-    };
-    verdict("worker_thread", started and total == 2000);
+    // Threads (only with the root's sb0_native_threads), timer sleep, lanes.
+    if (threads.available) {
+        var pool: [2]threads.Thread = .{ .{}, .{} };
+        var started = true;
+        for (&pool) |*thread| thread.start(&worker, null) catch {
+            started = false;
+        };
+        for (&pool) |*thread| thread.join() catch {
+            started = false;
+        };
+        verdict("worker_thread", started and total == 2000);
+    } else report("worker_thread", "single-threaded");
+    if (wall_clock.monotonicNs()) |before| {
+        threads.sleepMicroseconds(2000);
+        const after = wall_clock.monotonicNs() catch before;
+        verdict("sleep_us", after - before >= 2_000_000);
+    } else |_| report("sleep_us", "unavailable");
     if (lanes.start(2, 3, null)) |_| {
         var arg: u8 = 0;
         const used = lanes.run(2, &laneTask, &arg);
         lanes.stop();
         verdict("lane_pool", used >= 1 and lane_hits[0] == 1);
     } else |_| verdict("lane_pool", false);
+    // Machine observation.
+    var scratch: [6 * 64]u8 align(16) = undefined;
+    if (machine.Buffers.partition(&scratch)) |buffers| {
+        if (machine.observe(buffers, 0)) |seen| verdict("machine_resources", seen.machine.usable_cpus == 1 and seen.machine.physical_total == sb0_page_arena_bytes) else |_| verdict("machine_resources", false);
+    } else |_| verdict("machine_resources", false);
     // Durable files.
     if (files()) |_| verdict("db_file", true) else |err| switch (err) {
         error.FileOpenFailed => report("db_file", "unavailable"),
@@ -134,7 +151,7 @@ export fn nativeMain() callconv(.c) noreturn {
         const port = tcp.localPort(listener) catch 0;
         var none: [0]tcp.Socket = .{};
         _ = tcp.waitMasked(listener, &none, &.{}, &.{}, 1) catch {};
-        const idle = (tcp.accept(listener) catch null) == null;
+        const idle = (tcp.accept(listener) catch null) == null and tcp.peerIpv4(listener) == null;
         tcp.close(listener);
         verdict("tcp_server", port == 15432 and idle);
     } else |err| switch (err) {

@@ -676,6 +676,37 @@ fn syncParent(path: []const u8) Error!void {
     }
 }
 
+/// Read a whole small named file (configuration such as a SCRAM verifier or
+/// a TLS certificate/key) into `buffer`; returns its length. Read-only and
+/// unlocked like File.openReadOnly. A missing file is FileNotFound (other
+/// open failures FileOpenFailed); a file larger than `buffer` or one that
+/// changes length while read is FileReadFailed. On SB0 the name lives in the
+/// block_fs store on the storage window.
+pub fn readNamed(path: []const u8, buffer: []u8) Error!usize {
+    var file = File.openReadOnly(path) catch |err| switch (err) {
+        error.FileOpenFailed => return if (exists(path)) error.FileOpenFailed else error.FileNotFound,
+        else => return err,
+    };
+    defer file.close();
+    const size = try file.length();
+    if (size > buffer.len) return error.FileReadFailed;
+    const total: usize = @intCast(size);
+    var done: usize = 0;
+    while (done < total) {
+        const n = try file.readAt(done, buffer[done..total]);
+        if (n == 0) return error.FileReadFailed;
+        done += n;
+    }
+    return total;
+}
+
+/// Whether openExisting would find `path` (it is closed again at once).
+fn exists(path: []const u8) bool {
+    var file = File.openExisting(path) catch |err| return err == error.DataDirectoryBusy;
+    file.close();
+    return true;
+}
+
 /// Intended for caller-owned retired snapshots/test artifacts; never active WAL.
 pub fn remove(path: []const u8) Error!void {
     if (windows) {

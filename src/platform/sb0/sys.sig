@@ -436,6 +436,14 @@ pub fn tcpLocalPort(id: i32) TcpResult {
     return .{ .ok = endpoints.local_port };
 }
 
+/// The remote IPv4 address of a connection (network byte order).
+pub fn tcpPeerIpv4(id: i32) ?[4]u8 {
+    var endpoints: abi.TcpEndpoints = .{};
+    const r = tcpSubmit(device(.tcp_peer), .{ @as(u32, @bitCast(id)), @intFromPtr(&endpoints), 0, 0, 0 });
+    if (r.status != .success or endpoints.remote_port == 0) return null;
+    return endpoints.remote_ip;
+}
+
 /// One non-blocking tcp_poll pass over `items` (chunks of TCP_MAX_POLL).
 /// Unused slots (fd -1) are cleared afterwards. ok = slots in use with
 /// nonzero revents.

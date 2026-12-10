@@ -13,7 +13,11 @@
 //!   os_sync_wait_on_address needs macOS 14.4).
 //! - Native SB0: thread_create on a kernel-mapped stack (the kernel caps a
 //!   native stack at 8 MiB, so stack_bytes is clamped there) and
-//!   thread_join. The consolidated ABI has no address wait yet, so waits
+//!   thread_join. OFF unless the root declares `pub const
+//!   sb0_native_threads = true`: Sig 0.6.9's aarch64-sb0 backend is
+//!   single-threaded (threadlocal lowers to a plain global), so a default
+//!   SB0 build reports available = false and runs one reactor; waits and
+//!   sleepMicroseconds still park on the kernel timer. The consolidated ABI has no address wait yet, so waits
 //!   park the thread with thread_sleep_until in a bounded backoff (yield,
 //!   then 50 us doubling to 1 ms, never past the caller's timeout) and
 //!   wakeAll is a no-op: a woken word is seen within one backoff step.
@@ -26,7 +30,9 @@ const is_sb0 = builtin.os.tag == .sb0;
 pub const affinity = @import("worker_affinity.sig");
 /// libc-linked targets start workers with pthreads.
 const posix_threads = builtin.link_libc and (builtin.os.tag == .linux or builtin.os.tag == .macos);
-pub const available = builtin.os.tag == .windows or builtin.os.tag == .linux or builtin.os.tag == .macos or is_sb0;
+pub const available = builtin.os.tag == .windows or builtin.os.tag == .linux or builtin.os.tag == .macos or
+    (is_sb0 and sb0_threads);
+const sb0_threads = is_sb0 and @hasDecl(root, "sb0_native_threads") and root.sb0_native_threads;
 /// The thread and wait backend of this build (contracts print it).
 pub const backend: []const u8 = switch (builtin.os.tag) {
     .windows => "windows-thread+wait-on-address",
@@ -48,6 +54,7 @@ const Win = struct {
     extern "ntdll" fn RtlWaitOnAddress(*const anyopaque, *const anyopaque, usize, *const i64) callconv(.winapi) i32;
     extern "ntdll" fn RtlWakeAddressAll(*const anyopaque) callconv(.winapi) void;
     extern "kernel32" fn SwitchToThread() callconv(.winapi) c_int;
+    extern "kernel32" fn Sleep(u32) callconv(.winapi) void;
 };
 pub const Entry = *const fn (?*anyopaque) void;
 /// Worker stack size. Debug frames are far larger than optimized ones: no
@@ -232,6 +239,32 @@ pub fn wakeAll(word: *const std.atomic.Value(u32)) void {
         _ = std.os.linux.futex_3arg(word, .{ .cmd = .WAKE, .private = true }, 0x7fffffff);
     } else if (builtin.os.tag == .macos) Park.wake(word);
     // SB0: parked waiters re-check their word within one backoff step.
+}
+
+/// Sleep the calling thread for about `us` microseconds (at least one
+/// scheduler tick on Windows, which rounds up to whole milliseconds).
+/// Interrupted sleeps resume. SB0 parks on the kernel timer.
+pub fn sleepMicroseconds(us: u64) void {
+    if (us == 0) return;
+    if (builtin.os.tag == .windows) {
+        Win.Sleep(@intCast(@min((us + 999) / 1000, 0xfffffffe)));
+    } else if (builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        var request: linux.timespec = .{ .sec = @intCast(us / 1000000), .nsec = @intCast((us % 1000000) * 1000) };
+        var remaining: linux.timespec = undefined;
+        while (linux.errno(linux.nanosleep(&request, &remaining)) == .INTR) request = remaining;
+    } else if (builtin.os.tag == .macos) {
+        var request: std.c.timespec = .{ .sec = @intCast(us / 1000000), .nsec = @intCast((us % 1000000) * 1000) };
+        var remaining: std.c.timespec = undefined;
+        while (std.c.nanosleep(&request, &remaining) != 0) request = remaining;
+    } else if (is_sb0) {
+        const freq = sb0.timerFrequency();
+        if (freq == 0) return sb0.yield();
+        const whole = us / 1000000;
+        const delta = whole *| freq +| (us % 1000000) * freq / 1000000;
+        const deadline = sb0.ticks() +| @max(delta, 1);
+        while (sb0.ticks() < deadline) sb0.sleepUntil(deadline);
+    }
 }
 
 /// Offer the rest of this time slice to another runnable thread.
