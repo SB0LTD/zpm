@@ -2931,7 +2931,9 @@ pub fn ChangeLog(comptime config: types.Config) type {
             const base_sequence = if (comptime base_image) image.op == .create_sequence else false;
             if (comptime base_image) {
                 const required: usize = if (base_sequence) 2 else 1;
-                if (count == 0 or count > config.tx_writes or (image.op != .insert and count != required))
+                // A view definition may carry its options op (115 / 125).
+                const view_options = image.full and image.op == .create_table and count == 2;
+                if (count == 0 or count > config.tx_writes or (image.op != .insert and count != required and !view_options))
                     return error.InvalidChangeRecord;
             }
             // An unbound external overlay validates nothing (capacity lane).
@@ -3033,7 +3035,10 @@ pub fn ChangeLog(comptime config: types.Config) type {
                             tag == @intFromEnum(Op.create_scoped_serial_sequence));
                     const private_schema = image.with_schemas and required == .create_schema and tag == @intFromEnum(Op.create_private_schema);
                     const owned_schema = image.full and required == .create_schema and tag == @intFromEnum(Op.create_owned_schema);
-                    if (tag != @intFromEnum(required) and !cached_definition and !scoped_sequence and !private_schema and !owned_schema) return error.InvalidChangeRecord;
+                    if (image.full and image.op == .create_table and part == 1) {
+                        // Only the definition's own view options follow it.
+                        if (tag != @intFromEnum(Op.view_check_option) and tag != @intFromEnum(Op.view_options)) return error.InvalidChangeRecord;
+                    } else if (tag != @intFromEnum(required) and !cached_definition and !scoped_sequence and !private_schema and !owned_schema) return error.InvalidChangeRecord;
                 }
                 switch (tag) {
                     @intFromEnum(Op.create_table) => {
