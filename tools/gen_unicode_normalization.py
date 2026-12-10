@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Generate src/core/sql/unicode_tables.sig from the Unicode Character Database.
+"""Generate src/core/unicode/normalization_tables.sig from the Unicode Character Database.
 
 PostgreSQL 18 normalizes with Unicode 16.0 (src/include/common/unicode_version.h).
 Inputs: UnicodeData.txt and DerivedNormalizationProps.txt of that version, from
 https://www.unicode.org/Public/16.0.0/ucd/. The output holds canonical combining
 classes, single-level decomposition mappings and the primary composites
 (canonical pairs that are not Full_Composition_Exclusion); Hangul syllables are
-algorithmic in functions_unicode.sig. Entries are packed u64 values.
+algorithmic in sql/functions_unicode.sig and unicode/unicode.sig. Entries are packed u64 values.
 
 usage: gen_unicode_normalization.py <ucd-dir> <output.sig>
 """
