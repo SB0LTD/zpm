@@ -324,6 +324,15 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
             importEntry("tcp_server", "src/platform/tcp_server.sig"), importEntry("tcp_completion", "src/platform/tcp_completion.sig"),
         });
     }
+    // Service lifecycle: shutdown signals, Windows service control, systemd
+    // readiness, and the bounded TCP client a health probe connects with.
+    _ = try ctx.addModule("process_lifecycle", "src/platform/process_lifecycle.sig");
+    const tcp_client_module = try ctx.addModule("tcp_client", "src/platform/tcp_client.sig");
+    try ctx.addImport(tcp_client_module, "tcp_server", "src/platform/tcp_server.sig");
+    _ = try addContract(ctx, test_db, "contract-process-lifecycle", "tests/test_process_lifecycle.sig", &.{
+        importEntry("process_lifecycle", "src/platform/process_lifecycle.sig"), importEntry("tcp_server", "src/platform/tcp_server.sig"),
+        importEntry("tcp_client", "src/platform/tcp_client.sig"),
+    });
     _ = try ctx.addModule("wall_clock", "src/platform/wall_clock.sig");
     inline for (.{ "postgres", "mysql", "tds", "db_store", "tcp_server", "scram", "durable_log", "db_file", "entropy", "db_stream", "pg_stream", "wall_clock", "pg_copy", "pg_explain", "page_region" }) |name| {
         _ = try addContract(ctx, test_db, "contract-" ++ name, "tests/test_" ++ name ++ ".sig", &.{
