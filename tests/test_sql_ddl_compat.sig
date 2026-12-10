@@ -359,6 +359,55 @@ const FakeServer = struct {
 };
 var app_role: u32 = 10;
 
+/// A server that reports its counters and memory regions (operations lane:
+/// ramsql_stat_server, ramsql_stat_memory).
+const StatsServer = struct {
+    fn sessions(_: *anyopaque, _: DB.ActivityVisit) sql.Error!void {}
+    fn signal(_: *anyopaque, _: i32, _: DB.ActivitySignal) bool {
+        return false;
+    }
+    fn serverStats(_: *anyopaque, out: *DB.ServerStats) void {
+        out.* = .{ .start_us = 0, .uptime_us = 2500000, .connections = 3, .max_connections = 64, .connections_total = 9, .admission_rejections = 1,
+            .auth_failures = 2, .statements = 77, .xact_commit = 40, .xact_rollback = 4, .wal_bytes = 4096, .wal_fsyncs = 12,
+            .wal_fsync_avg_us = 150, .wal_fsync_max_us = 900, .checkpoints = 5, .checkpoints_abandoned = 1, .checkpoint_last_duration_us = 31000,
+            .memory_refusals = 6 };
+    }
+    fn memory(_: *anyopaque, visit: DB.MemoryVisit) sql.Error!void {
+        const regions = [_]DB.MemoryRegion{
+            .{ .region = "ledger", .used_bytes = 1024, .capacity_bytes = 8192 },
+            .{ .database_oid = 5, .database = "postgres", .region = "table_banks", .used_bytes = 64, .capacity_bytes = 4096 },
+            .{ .database_oid = 5, .database = "postgres", .region = "wal_buffer", .capacity_bytes = 65540 },
+        };
+        for (&regions) |*region| try visit.each(visit.context, region);
+    }
+};
+
+fn serverStatistics() !void {
+    // Without a registry (or without its statistics hooks) the views are empty.
+    try expect("SELECT count(*) FROM ramsql_stat_server", "0");
+    try expect("SELECT count(*) FROM pg_catalog.ramsql_stat_memory", "0");
+    var server: FakeServer = .{};
+    db.activity_registry = .{ .ptr = &server, .sessions = &FakeServer.sessions, .signal = &FakeServer.signal };
+    try expect("SELECT count(*) FROM ramsql_stat_server", "0");
+    var stats: StatsServer = .{};
+    db.activity_registry = .{ .ptr = &stats, .sessions = &StatsServer.sessions, .signal = &StatsServer.signal, .server_stats = &StatsServer.serverStats, .memory = &StatsServer.memory };
+    defer db.activity_registry = null;
+    try expect("SELECT server_start, uptime_seconds, connections, max_connections, connections_total, admission_rejections, auth_failures, statements FROM ramsql_stat_server",
+        "2000-01-01 00:00:00+00|2.5|3|64|9|1|2|77");
+    try expect("SELECT xact_commit, xact_rollback, wal_bytes, wal_fsyncs, wal_fsync_avg_us, wal_fsync_max_us FROM ramsql_stat_server", "40|4|4096|12|150|900");
+    try expect("SELECT checkpoints, checkpoints_abandoned, checkpoint_last_duration_us, checkpoint_last_stall_us, memory_refusals FROM ramsql_stat_server", "5|1|31000|NULL|6");
+    try expect("SELECT datid, datname, region, used_bytes, capacity_bytes FROM ramsql_stat_memory ORDER BY region",
+        "NULL|NULL|ledger|1024|8192;5|postgres|table_banks|64|4096;5|postgres|wal_buffer|NULL|65540");
+    try expect("SELECT sum(capacity_bytes) FROM ramsql_stat_memory WHERE datid IS NOT NULL", "69636");
+    // The engine counts its top-level statements (pg_stat_database has no
+    // such column; the server sums them into ramsql_stat_server).
+    const before = db.database_stats.statements;
+    try exec("SELECT 1");
+    try exec("SELECT 2");
+    try check(db.database_stats.statements == before + 2);
+    try empty();
+}
+
 fn monitoring() !void {
     // Without a server registry: the running session alone.
     try expect("SELECT state, query, backend_type, datname, leader_pid IS NULL FROM pg_stat_activity", "active|SELECT state, query, backend_type, datname, leader_pid IS NULL FROM pg_stat_activity|client backend|postgres|t");
@@ -582,6 +631,7 @@ pub fn main(init: std.process.Init) !void {
         .{ .name = "locking errors", .run = &lockingErrors },
         .{ .name = "maintenance", .run = &maintenanceCommands },
         .{ .name = "monitoring", .run = &monitoring },
+        .{ .name = "server statistics", .run = &serverStatistics },
         .{ .name = "family columns", .run = &familyColumns },
         .{ .name = "small forms", .run = &smallForms },
         .{ .name = "alter function", .run = &alterFunctions },

@@ -79,7 +79,10 @@ pub const View = enum(u8) { pg_type, pg_namespace, pg_class, pg_attribute, pg_in
     pg_stat_activity, pg_locks, pg_stat_all_tables, pg_stat_user_tables, pg_statio_all_tables, pg_statio_user_tables,
     pg_stat_database, pg_stat_all_indexes, pg_stat_user_indexes, pg_statio_all_indexes, pg_statio_user_indexes,
     // B11 wave 7 (functions lane): the extensions CREATE EXTENSION offers.
-    pg_available_extensions };
+    pg_available_extensions,
+    // The embedding server's statistics (operations lane 0.5.0;
+    // activity.Registry.server_stats / .memory).
+    ramsql_stat_server, ramsql_stat_memory };
 
 /// The server_version the PostgreSQL wire reports (src/db/store.sig) and
 /// version()'s text: PostgreSQL's format with this build's target.
@@ -1048,6 +1051,19 @@ const pg_statio_indexes_columns = [_]ViewColumn{
     col("idx_blks_read", .int8), col("idx_blks_hit", .int8),
 };
 
+// Server statistics (operations lane 0.5.0, activity.ServerStats): one row.
+const ramsql_stat_server_columns = [_]ViewColumn{
+    col("server_start", .timestamptz), col("uptime_seconds", .float8), col("connections", .int8), col("max_connections", .int8),
+    col("connections_total", .int8), col("admission_rejections", .int8), col("auth_failures", .int8), col("statements", .int8),
+    col("xact_commit", .int8), col("xact_rollback", .int8), col("wal_bytes", .int8), col("wal_fsyncs", .int8),
+    col("wal_fsync_avg_us", .int8), col("wal_fsync_max_us", .int8), col("checkpoints", .int8), col("checkpoints_abandoned", .int8),
+    col("checkpoint_last_duration_us", .int8), col("checkpoint_last_stall_us", .int8), col("memory_refusals", .int8),
+};
+/// One row per memory region (activity.MemoryRegion).
+const ramsql_stat_memory_columns = [_]ViewColumn{
+    col("datid", .oid), col("datname", .name), col("region", .text), col("used_bytes", .int8), col("capacity_bytes", .int8),
+};
+
 const pg_cursors_columns = [_]ViewColumn{ col("name", .text), col("statement", .text), col("is_holdable", .boolean), col("is_binary", .boolean), col("is_scrollable", .boolean), col("creation_time", .timestamptz) };
 
 const pg_settings_columns = [_]ViewColumn{
@@ -1136,6 +1152,8 @@ pub fn viewColumns(view: View) []const ViewColumn {
         .pg_stat_all_indexes, .pg_stat_user_indexes => &pg_stat_indexes_columns,
         .pg_statio_all_indexes, .pg_statio_user_indexes => &pg_statio_indexes_columns,
         .pg_available_extensions => &pg_available_extensions_columns,
+        .ramsql_stat_server => &ramsql_stat_server_columns,
+        .ramsql_stat_memory => &ramsql_stat_memory_columns,
         else => information_schema.columnsOf(view),
     };
 }
@@ -1164,13 +1182,21 @@ pub fn findView(schema: ?[]const u8, name: []const u8) ?View {
     const pg_named = name.len >= 3 and name[0] == 'p' and name[1] == 'g' and name[2] == '_';
     const qualified = schema orelse {
         if (pg_named) for (catalog_views) |view| if (types.same(@tagName(view), name)) return view;
-        return null;
+        return serverView(name);
     };
     if (types.same(qualified, "pg_catalog")) {
-        if (pg_named) for (catalog_views) |view| if (types.same(@tagName(view), name)) return view;
+        if (!pg_named) return serverView(name);
+        for (catalog_views) |view| if (types.same(@tagName(view), name)) return view;
     } else if (types.same(qualified, "information_schema")) {
         return information_schema.find(name);
     }
+    return null;
+}
+
+/// The server statistics views (pg_catalog, resolved unqualified).
+fn serverView(name: []const u8) ?View {
+    if (name.len < 7 or (name[0] != 'r' and name[0] != 'R')) return null;
+    for ([_]View{ .ramsql_stat_server, .ramsql_stat_memory }) |view| if (types.same(@tagName(view), name)) return view;
     return null;
 }
 

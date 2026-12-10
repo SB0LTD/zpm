@@ -1283,6 +1283,7 @@ fn routedStartupContracts() !void {
     const denied = try wrong.handle(&db, proof.slice(), &output);
     try check(denied.close and db.calls == 0);
     try state(output[0..denied.written], "28P01");
+    try check(equal(wrong.loginUser(), "wrong"));
 
     const trusted = &struct { var static_fixture: RoutedSession = undefined; }.static_fixture;
     trusted.* = .{};
@@ -1371,6 +1372,9 @@ fn channelBindingContracts() !void {
     const rejected = try session.handle(db, initial.slice(), &output);
     try check(rejected.close and session.authentication.?.state == .failed);
     try state(output[0..rejected.written], "28P01");
+    // The login a server logs for the failure: the StartupMessage user, and
+    // the database defaulting to it (no secrets are kept).
+    try check(equal(session.loginUser(), "user") and equal(session.loginDatabase(), "user"));
 }
 
 fn authenticationContracts() !void {

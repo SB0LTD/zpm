@@ -839,6 +839,13 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         oversize_remaining: usize = 0,
         oversize_tag: u8 = 0,
         authentication: ?scram.Server = null,
+        /// StartupMessage user and database as the client sent them (cut at
+        /// 64 bytes): a server's log names the login of a failed or
+        /// completed authentication without reading secrets (loginUser).
+        login_user: [64]u8 = @splat(0),
+        login_user_len: u8 = 0,
+        login_database: [64]u8 = @splat(0),
+        login_database_len: u8 = 0,
         role_authentication: bool = false,
         role_credentials: ?*const scram.Credentials = null,
         /// Role logins also check catalog-stored passwords (rolpassword).
@@ -1722,9 +1729,30 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             while (try params.next()) |param| try db.startupParameter(param.key, param.value);
         }
 
+        /// The StartupMessage user (empty before it arrived).
+        pub fn loginUser(self: *const Self) []const u8 {
+            return self.login_user[0..self.login_user_len];
+        }
+
+        /// The StartupMessage database; the user name when none was given,
+        /// as PostgreSQL defaults it (empty before the StartupMessage).
+        pub fn loginDatabase(self: *const Self) []const u8 {
+            return if (self.login_database_len != 0) self.login_database[0..self.login_database_len] else self.loginUser();
+        }
+
+        fn noteLogin(self: *Self, user: []const u8, database: []const u8) void {
+            const kept_user = @min(user.len, self.login_user.len);
+            @memcpy(self.login_user[0..kept_user], user[0..kept_user]);
+            self.login_user_len = @intCast(kept_user);
+            const kept_database = @min(database.len, self.login_database.len);
+            @memcpy(self.login_database[0..kept_database], database[0..kept_database]);
+            self.login_database_len = @intCast(kept_database);
+        }
+
         fn handshake(self: *Self, db: *DB, payload: []const u8, minor: u16, w: *Writer) !bool {
             if (has_admission and self.routing()) {
                 const startup_request = try inspectRoutedStartup(payload, if (self.authentication == null) .trusted else .scram);
+                self.noteLogin(startup_request.user, startup_request.database);
                 if (payload.len > routed_startup_capacity) return error.ProtocolViolation;
                 try negotiateProtocol(minor, payload, w);
                 if (self.authentication != null) {
@@ -1740,6 +1768,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
 
             var r: Reader = .{ .bytes = payload };
             var user: ?[]const u8 = null;
+            var database: []const u8 = "";
             while (true) {
                 const key = try r.string();
                 if (key.len == 0) break;
@@ -1748,10 +1777,12 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     if (user != null) return error.ProtocolViolation;
                     user = value;
                 }
+                if (equal(key, "database")) database = value;
                 if (equal(key, "client_encoding") and !clientEncodingAccepted(value)) return error.UnsupportedEncoding;
             }
             try r.done();
             if (user == null or user.?.len == 0) return error.UserRequired;
+            self.noteLogin(user.?, database);
             try negotiateProtocol(minor, payload, w);
             if (self.authentication != null) {
                 // Settings apply once the client has authenticated (RB-30):
