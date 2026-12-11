@@ -65,7 +65,11 @@ pub const Entry = *const fn (?*anyopaque) void;
 /// Callers that budget memory per worker should count this.
 /// An executable sizes its workers by declaring `pub const worker_stack_bytes`
 /// in its root file (rows wider than the default frames assume need more).
-pub const stack_bytes: usize = if (is_sb0) @min(requested_stack_bytes, sb0.max_thread_stack) else requested_stack_bytes;
+/// Rounded up to `guard_bytes`, a multiple of every page size in use: macOS
+/// refuses a pthread stack whose size is not a multiple of its page size
+/// (16 KiB on Apple silicon), and an executable's `worker_stack_bytes` is
+/// computed from row shapes, not pages.
+pub const stack_bytes: usize = std.mem.alignForward(usize, if (is_sb0) @min(requested_stack_bytes, sb0.max_thread_stack) else requested_stack_bytes, guard_bytes);
 const requested_stack_bytes: usize = if (@hasDecl(root, "worker_stack_bytes")) root.worker_stack_bytes else default_stack_bytes;
 pub const default_stack_bytes: usize = if (builtin.mode == .debug) 16 * 1024 * 1024 else 4 * 1024 * 1024;
 /// Inaccessible pages below a pthread worker's stack (a multiple of every
