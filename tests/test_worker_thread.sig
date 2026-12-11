@@ -70,8 +70,28 @@ fn affinityContract() !void {
     try check(std.mem.eql(usize, before, after));
 }
 
+const Idle = struct {
+    idle: bool = false,
+    fn entry(raw: ?*anyopaque) void {
+        const self: *Idle = @ptrCast(@alignCast(raw.?));
+        workers.affinity.idlePriorityCurrent() catch return;
+        self.idle = workers.affinity.idlePriority();
+    }
+};
+
+/// SCHED_IDLE applies to the calling thread only, not to the process.
+fn idlePriorityContract() !void {
+    var worker: workers.Thread = .{};
+    var plan: Idle = .{};
+    try worker.start(&Idle.entry, &plan);
+    try worker.join();
+    try check(plan.idle);
+    try check(!workers.affinity.idlePriority());
+}
+
 pub fn main(init: std.process.Init) !void {
     if (comptime workers.affinity.available) try affinityContract();
+    if (comptime workers.affinity.available) try idlePriorityContract();
     try check(mutex.tryLock());
     try check(!mutex.tryLock());
     mutex.unlock();
