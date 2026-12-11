@@ -861,8 +861,9 @@ pub fn pair() Error![2]Socket {
 /// A wakeup one thread delivers to another that waits in waitMasked (the
 /// self-pipe pattern over `pair`): the waiting thread passes `receiver` as
 /// the wait's listener, which reports ready once notify ran. Wakeups
-/// coalesce: notify sends a byte only when none is pending, and drain clears
-/// that before reading, so a notify after drain always wakes the next wait.
+/// coalesce: notify sends a byte only when none is pending; drain reads
+/// what was sent, then clears that, so a notify after drain always wakes
+/// the next wait.
 /// A wakeup carries no data: the woken thread re-checks its own state after
 /// drain. No allocation; two sockets per waker.
 pub const Waker = struct {
@@ -893,15 +894,20 @@ pub const Waker = struct {
         _ = send(self.sender, "w") catch {};
     }
 
-    /// The waiting thread, after its wait reported `receiver` ready.
+    /// The waiting thread, after its wait reported `receiver` ready. Reads
+    /// first, then clears `pending`: clearing first would let a notify
+    /// between the two set `pending` and have its byte read here, leaving
+    /// `pending` set with no byte, so every later notify would be skipped.
+    /// In this order a notify that still sees `pending` set ran before the
+    /// clear, and the caller's state check after drain sees its change.
     pub fn drain(self: *Waker) void {
         if (self.receiver == invalid_socket) return;
-        self.pending.store(false, .seq_cst);
         var buffer: [16]u8 = undefined;
         while (true) {
-            const received = (recv(self.receiver, &buffer) catch return) orelse return;
-            if (received == 0) return;
+            const received = (recv(self.receiver, &buffer) catch break) orelse break;
+            if (received == 0) break;
         }
+        self.pending.store(false, .seq_cst);
     }
 };
 
