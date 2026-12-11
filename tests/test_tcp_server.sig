@@ -434,10 +434,57 @@ fn addressing() !bool {
     return true;
 }
 
+/// pair() carries bytes both ways; a Waker wakes a waitMasked at once,
+/// coalesces repeated notifies into one wakeup and is quiet once drained.
+fn pairAndWakerContract() !void {
+    phase = "pair";
+    const ends = try tcp.pair();
+    defer tcp.close(ends[0]);
+    defer tcp.close(ends[1]);
+    try check(((try tcp.send(ends[1], "ping")) orelse 0) == 4);
+    var buffer: [8]u8 = undefined;
+    var got: usize = 0;
+    var spins: usize = 0;
+    while (got < 4 and spins < 100) : (spins += 1) {
+        got += (try tcp.recv(ends[0], buffer[got..])) orelse {
+            var r = [1]bool{true};
+            var w = [1]bool{false};
+            _ = try tcp.waitMasked(tcp.invalid_socket, &.{ends[0]}, &r, &w, 10);
+            continue;
+        };
+    }
+    try check(got == 4 and std.mem.eql(u8, buffer[0..4], "ping"));
+    try check(((try tcp.send(ends[0], "ok")) orelse 0) == 2);
+    phase = "waker";
+    var waker: tcp.Waker = .{};
+    try waker.open();
+    defer waker.close();
+    try check(waker.opened());
+    var readable = [1]bool{false};
+    var writable = [1]bool{false};
+    try check(!try tcp.waitMasked(waker.receiver, &.{tcp.invalid_socket}, &readable, &writable, 20));
+    waker.notify();
+    waker.notify();
+    waker.notify();
+    var woke = false;
+    spins = 0;
+    while (!woke and spins < 100) : (spins += 1) woke = try tcp.waitMasked(waker.receiver, &.{tcp.invalid_socket}, &readable, &writable, 50);
+    try check(woke);
+    waker.drain();
+    try check(!try tcp.waitMasked(waker.receiver, &.{tcp.invalid_socket}, &readable, &writable, 20));
+    waker.notify();
+    woke = false;
+    spins = 0;
+    while (!woke and spins < 100) : (spins += 1) woke = try tcp.waitMasked(waker.receiver, &.{tcp.invalid_socket}, &readable, &writable, 50);
+    try check(woke);
+    waker.drain();
+}
+
 pub fn main(init: std.process.Init) !void {
     report_io = init.io;
     try tcp.init();
     defer tcp.deinit();
+    try pairAndWakerContract();
     const listener = try tcp.listen(.{ 127, 0, 0, 1 }, 0);
     defer tcp.close(listener);
     const port = try tcp.localPort(listener);

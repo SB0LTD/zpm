@@ -789,6 +789,124 @@ pub fn waitMaskedWithScratch(listener: Socket, clients: []const Socket, readable
     return listener != invalid_socket and descriptors[0].revents & Poll.IN != 0;
 }
 
+/// Two connected stream sockets that never leave the process, both
+/// nonblocking and usable with send, recv, waitMasked and close (bytes
+/// written to one are read from the other). Linux and macOS: an AF_UNIX
+/// socketpair. Windows (no socketpair): a loopback TCP connection accepted
+/// from a listener on an ephemeral port. SB0: DeviceIoOp.tcp_pair (ABI
+/// revision 2; an older kernel gives UnsupportedPlatform). Windows callers
+/// pair this with init/deinit.
+pub fn pair() Error![2]Socket {
+    if (is_windows) {
+        const loopback: [4]u8 = .{ 127, 0, 0, 1 };
+        const listener = try listen(loopback, 0);
+        defer close(listener);
+        var storage: SocketAddress = undefined;
+        const size = socketAddress(.ipv4(loopback), try localPort(listener), &storage);
+        // A blocking connect to a listening loopback socket completes from
+        // the backlog at once; the socket turns nonblocking afterwards.
+        const sender = win.socket(win.AF_INET, win.SOCK_STREAM, win.IPPROTO_TCP);
+        if (sender == invalid_socket) return error.SocketFailed;
+        errdefer close(sender);
+        if (win.connect(sender, @ptrCast(&storage), @intCast(size)) != 0) return error.SocketFailed;
+        try nonblocking(sender);
+        const enabled: c_int = 1;
+        if (win.setsockopt(sender, win.IPPROTO_TCP, win.TCP_NODELAY, &enabled, @sizeOf(c_int)) != 0) return error.ConfigureFailed;
+        const sender_port = try localPort(sender);
+        // This pair's own connection; a stranger that found the ephemeral
+        // port first is closed.
+        var tries: usize = 0;
+        while (tries < 500) : (tries += 1) {
+            var none_read = [1]bool{false};
+            var none_write = [1]bool{false};
+            if (!try waitMasked(listener, &.{invalid_socket}, &none_read, &none_write, 10)) continue;
+            const accepted = (try accept(listener)) orelse continue;
+            const peer = peerEndpoint(accepted) catch {
+                close(accepted);
+                continue;
+            };
+            if (peer.port != sender_port) {
+                close(accepted);
+                continue;
+            }
+            return .{ accepted, sender };
+        }
+        return error.AcceptFailed;
+    } else if (builtin.os.tag == .linux) {
+        var fds: [2]linux.fd_t = undefined;
+        if (linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0, &fds)) != .SUCCESS)
+            return error.SocketFailed;
+        return fds;
+    } else if (builtin.os.tag == .macos) {
+        var fds: [2]c_int = undefined;
+        if (darwin.socketpair(darwin.AF.UNIX, darwin.SOCK.STREAM, 0, &fds) != 0) return error.SocketFailed;
+        errdefer {
+            close(fds[0]);
+            close(fds[1]);
+        }
+        try nonblocking(fds[0]);
+        try nonblocking(fds[1]);
+        return fds;
+    } else if (is_sb0) {
+        return switch (sb0.tcpPair()) {
+            .ok => |ids| .{ ids[0], ids[1] },
+            .failed => |status| switch (status) {
+                .not_supported => error.UnsupportedPlatform,
+                else => error.SocketFailed,
+            },
+        };
+    } else return error.UnsupportedPlatform;
+}
+
+/// A wakeup one thread delivers to another that waits in waitMasked (the
+/// self-pipe pattern over `pair`): the waiting thread passes `receiver` as
+/// the wait's listener, which reports ready once notify ran. Wakeups
+/// coalesce: notify sends a byte only when none is pending, and drain clears
+/// that before reading, so a notify after drain always wakes the next wait.
+/// A wakeup carries no data: the woken thread re-checks its own state after
+/// drain. No allocation; two sockets per waker.
+pub const Waker = struct {
+    receiver: Socket = invalid_socket,
+    sender: Socket = invalid_socket,
+    pending: std.atomic.Value(bool) = .init(false),
+
+    pub fn open(self: *Waker) Error!void {
+        const ends = try pair();
+        self.* = .{ .receiver = ends[0], .sender = ends[1] };
+    }
+
+    pub fn close(self: *Waker) void {
+        if (self.sender != invalid_socket) tcp_close(self.sender);
+        if (self.receiver != invalid_socket) tcp_close(self.receiver);
+        self.* = .{};
+    }
+
+    pub fn opened(self: *const Waker) bool {
+        return self.receiver != invalid_socket;
+    }
+
+    /// Any thread. At most one byte is in flight, so the send cannot find
+    /// the buffer full; a failed send leaves the waiter to its timeout.
+    pub fn notify(self: *Waker) void {
+        if (self.sender == invalid_socket) return;
+        if (self.pending.swap(true, .seq_cst)) return;
+        _ = send(self.sender, "w") catch {};
+    }
+
+    /// The waiting thread, after its wait reported `receiver` ready.
+    pub fn drain(self: *Waker) void {
+        if (self.receiver == invalid_socket) return;
+        self.pending.store(false, .seq_cst);
+        var buffer: [16]u8 = undefined;
+        while (true) {
+            const received = (recv(self.receiver, &buffer) catch return) orelse return;
+            if (received == 0) return;
+        }
+    }
+};
+
+const tcp_close = close;
+
 fn nonblocking(fd: Socket) Error!void {
     if (is_windows) {
         var enabled: c_ulong = 1;
