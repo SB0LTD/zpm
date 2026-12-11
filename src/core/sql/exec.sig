@@ -357,6 +357,9 @@ pub fn Exec(comptime config: types.Config) type {
             run: *const fn (ptr: *anyopaque, wanted: usize, task: LaneTask, arg: *anyopaque) usize,
         };
         pub const max_scan_lanes: usize = 16;
+
+        /// Work.prematched: which statement and snapshot the matches are of.
+        pub const Prematch = struct { table: usize, where: u16, csn: u64, count: usize, slots: bool };
         /// Rows one lane claims at a time, and the rows a lane must have
         /// before a scan asks for it.
         pub const lane_chunk_rows: usize = 16384;
@@ -458,6 +461,9 @@ pub fn Exec(comptime config: types.Config) type {
             /// Helper lanes for large fact scans; kept across resets. Null
             /// runs every scan on the statement's thread.
             lanes: ?LaneHook = null,
+            /// A projected filter run ahead of its statement (prematch): its
+            /// matches are refs[0..count]; the statement's select takes them.
+            prematched: ?Prematch = null,
             /// RETURNING rows of data-modifying WITH entries (B11), held at
             /// the top of the workspace across resets until the statement ends.
             pinned_cells: usize = 0,
@@ -17967,6 +17973,13 @@ pub fn Exec(comptime config: types.Config) type {
             indices:[]u32,committed_only:bool,synchronize_scan:bool,stats:*ReadStats,lanes:?LaneHook,scratch:[]u32,slots:bool) Error!?usize {
             var predicates:[config.predicates]Query.CompactPredicate=undefined;
             const used = projectedFilterInputs(ctx.pool, table, query, snap, committed_only, &predicates, ctx.session) orelse return null;
+            return try projectedFilterScanWith(ctx, table, predicates[0..used], snap, indices, synchronize_scan, stats, lanes, scratch, slots);
+        }
+
+        /// projectedFilterScan with its admitted predicates.
+        fn projectedFilterScanWith(ctx:*E.Context,table:*const S.Table,predicates:[]Query.CompactPredicate,snap:storage.Snapshot,
+            indices:[]u32,synchronize_scan:bool,stats:*ReadStats,lanes:?LaneHook,scratch:[]u32,slots:bool) Error!?usize {
+            const used = predicates.len;
             stats.projected_filter_scans+=1;
             if (slots) stats.projected_filter_slots += 1;
             if (lanes) |hook| if (try laneFilterScan(ctx, table, predicates[0..used], snap, indices, scratch, hook, synchronize_scan, stats, slots)) |count| return count;
@@ -18518,6 +18531,12 @@ pub fn Exec(comptime config: types.Config) type {
                    const synchronize_scan = !observing and !locking and query.order_count == 0 and session.synchronize_seqscans;
                    const want_slots = comptime !observing and !locking and !@hasDecl(@TypeOf(locker), "capture");
                    const use_slots = want_slots and plain and query.order_count == 0 and slotProjection(pool, table, query);
+                   if (!locking and !top_k) if (work.prematched) |kept| if (kept.table == table_index and kept.where == query.where and kept.csn == snap.csn) {
+                    // prematch ran this very scan for the statement.
+                    work.prematched = null;
+                    if (comptime observing) observation.operation = .compact_filter;
+                    found = kept.count;slot_rows = kept.slots;break :scan;
+                  };
                    if(!locking and !top_k) if(try projectedFilterScan(&ctx,table,query,snap,indices,committed_only,synchronize_scan,stats,work.lanes,if (config.external_workspace) work.refs[index_capacity..@max(index_capacity, work.refs.len -| (work.top_refs + work.pinned_refs))] else &.{},use_slots)) |count| {
                     if (comptime observing) observation.operation = .compact_filter;
                     found=count;slot_rows=use_slots;break :scan;
@@ -18685,14 +18704,78 @@ pub fn Exec(comptime config: types.Config) type {
             }
         }
 
+        /// Runs a statement's projected filter ahead of select() into the
+        /// matched rows select() reads (Work.prematched), so a caller learns
+        /// how many rows it returns before choosing how to run it. Null: the
+        /// statement's select would not reach that scan; WorkspaceCapacity:
+        /// more rows match than the workspace holds.
+        pub fn prematch(tables: []const S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, snap: storage.Snapshot,
+            session: *const value_module.Session, committed_only: bool, work: *Work) Error!?usize {
+            work.prematched = null;
+            if (comptime !config.external_workspace) return null;
+            // selectMode's earlier scan paths: keys, indexes, ordered and
+            // limited plans.
+            const table_index = query.table orelse return null;
+            if (query.order_count != 0 or query.limit != 0xffffffffffffffff or query.key != none or
+                query.index.primary_list != none or query.index.which != B.no_index or query.where == none) return null;
+            const table = &tables[table_index];
+            var plain = true;
+            for (query.targets[0..query.count]) |id| plain = plain and simple(pool, id);
+            const slots = plain and slotProjection(pool, table, query);
+            const capacity = work.matchedCapacity();
+            if (capacity == 0) return null;
+            var ctx: E.Context = .{ .source = source, .pool = pool, .session = session };
+            var stats: ReadStats = .{};
+            const scratch = work.refs[capacity..@max(capacity, work.refs.len -| (work.top_refs + work.pinned_refs))];
+            const count = (try projectedFilterScan(&ctx, table, query, snap, work.refs[0..capacity], committed_only,
+                session.synchronize_seqscans, &stats, work.lanes, scratch, slots)) orelse return null;
+            work.prematched = .{ .table = table_index, .where = query.where, .csn = snap.csn, .count = count, .slots = slots };
+            return count;
+        }
+
+        /// collectProjected admits the statement: the committed projection
+        /// is current for `snap` and WHERE is non-null integral comparisons.
+        pub fn collectAdmitted(pool: *const Ast.Pool, table: *const S.Table, query: *const B.Select, snap: storage.Snapshot,
+            committed_only: bool, session: *const value_module.Session) bool {
+            var predicates: [config.predicates]Query.CompactPredicate = undefined;
+            return collectInputs(pool, table, query, snap, committed_only, &predicates, session) != null;
+        }
+
+        fn collectInputs(pool: *const Ast.Pool, table: *const S.Table, query: *const B.Select, snap: storage.Snapshot,
+            committed_only: bool, predicates: []Query.CompactPredicate, session: *const value_module.Session) ?usize {
+            if (comptime !S.compact_enabled) return null;
+            if (!S.hasCompactScan(table) or !committed_only or !table.summary.valid or table.summary.csn > snap.csn or
+                table.scan_high != table.row_high or query.where == none) return null;
+            var count: usize = 0;
+            if (!Query.compactPredicates(pool, query.where, table, predicates, &count, session) or count == 0) return null;
+            for (predicates[0..count]) |predicate| if (!predicate.nonnull) return null;
+            return count;
+        }
+
+        /// collectMatches over the committed narrow projection (the filter
+        /// projectedFilterScan runs), in heap order. Null: not admitted,
+        /// nothing was charged.
+        fn collectProjected(ctx: *E.Context, table: *const S.Table, query: *const B.Select, snap: storage.Snapshot,
+            committed_only: bool, list: []u32) Error!?usize {
+            if (list.len < table.row_high) return null;
+            var predicates: [config.predicates]Query.CompactPredicate = undefined;
+            const count = collectInputs(ctx.pool, table, query, snap, committed_only, &predicates, ctx.session) orelse return null;
+            var stats: ReadStats = .{};
+            return try projectedFilterScanWith(ctx, table, predicates[0..count], snap, list, false, &stats, null, &.{}, false);
+        }
+
         /// The versions of a streamed single-table SELECT with ORDER BY
         /// (result scans, Database.ResultOrderMemory) that `snap` sees and
         /// WHERE keeps, in heap order, in `list`. Null: more rows matched
         /// than `list` holds.
-        pub fn collectMatches(tables: []const S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, snap: storage.Snapshot, session: *const value_module.Session, list: []u32) Error!?usize {
+        pub fn collectMatches(tables: []const S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, snap: storage.Snapshot, session: *const value_module.Session, list: []u32, committed_only: bool) Error!?usize {
             try session.checkpoint();
             var ctx: E.Context = .{ .source = source, .pool = pool, .session = session };
             const table = &tables[query.table.?];
+            // Integral comparisons over the committed narrow projection, as an
+            // unordered SELECT filters (projectedFilterScan); the collected
+            // versions are sorted afterwards, so ORDER BY does not exclude it.
+            if (try collectProjected(&ctx, table, query, snap, committed_only, list)) |found| return found;
             var row_scratch: S.VersionRowScratch = undefined;
             var found: usize = 0;
             for (0..table.row_high) |slot| {
