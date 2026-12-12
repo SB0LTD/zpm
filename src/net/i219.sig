@@ -47,9 +47,8 @@
 
 /// The MAC generations this driver knows: Sunrise Point (100/200 series)
 /// and Cannon Point (300 series and the Ice Lake / Comet Lake parts Intel
-/// groups with it). Tiger Lake and later need a K1 exit-timeout change this
-/// driver does not make, and are not claimed.
-pub const Family = enum { spt, cnp };
+/// groups with it). Tiger Point and later use a longer K1 exit timeout.
+pub const Family = enum { spt, cnp, tgp };
 
 /// The family of an Intel (8086) Ethernet device id, or null when it is not
 /// an I219 this driver takes.
@@ -59,6 +58,8 @@ pub fn family(device: u16) ?Family {
         0x156F, 0x1570, 0x15B7, 0x15B8, 0x15B9, 0x15D7, 0x15D8, 0x15E3, 0x15D6, 0x0D53, 0x0D55 => .spt,
         // (6), (7): Cannon Lake; (8), (9): Ice Lake; (10), (11): Comet Lake
         0x15BD, 0x15BE, 0x15BB, 0x15BC, 0x15DF, 0x15E0, 0x15E1, 0x15E2, 0x0D4E, 0x0D4F, 0x0D4C, 0x0D4D => .cnp,
+        // I219-LM/V 13-17, 19, 22, 23 (Tiger, Alder and Raptor Lake).
+        0x15FB, 0x15FC, 0x15F9, 0x15FA, 0x15F4, 0x15F5, 0x1A1E, 0x1A1F, 0x1A1C, 0x1A1D, 0x550C, 0x550D, 0x0DC7, 0x0DC8, 0x0DC5, 0x0DC6 => .tgp,
         else => null,
     };
 }
@@ -105,6 +106,8 @@ pub const R = struct {
     pub const RAH0: u32 = 0x5404;
     pub const H2ME: u32 = 0x5B50;
     pub const FWSM: u32 = 0x5B54;
+    pub const FEXTNVM12: u32 = 0x5BC0;
+    pub const FFLT_DBG: u32 = 0x5F04;
     pub const FEXTNVM11: u32 = 0x5BBC;
 };
 
@@ -627,6 +630,14 @@ pub fn Driver(comptime Io: type) type {
         /// while the ME also wakes on this port; no low power idle.
         fn afterPhyReset(self: *Self) PhyError!void {
             try self.acquire();
+            if (self.fam == .tgp) {
+                // P1 power-down mode must settle before changing K1 exit.
+                self.w(R.FEXTNVM12, (self.r(R.FEXTNVM12) & ~@as(u32, 0x00C00000)) | 0x00800000);
+                self.io.delayUs(1000);
+                const timeouts = phyReg(770, 21);
+                const old = try self.phyRead(timeouts);
+                try self.phyWrite(timeouts, (old & ~@as(u16, 0x0FC0)) | 0x0F00);
+            }
             const gen = try self.phyRead(P.PORT_GEN_CFG);
             try self.phyWrite(P.PORT_GEN_CFG, gen & ~PORT_GEN_HOST_WAKE);
             const lpi = try self.phyRead(P.LPI_CTRL);
@@ -635,6 +646,8 @@ pub fn Driver(comptime Io: type) type {
 
         /// The MAC's fixed settings for a PCH port.
         fn setBits(self: *Self) void {
+            // Keep the wake DMA clock running on Tiger Point and successors.
+            if (self.fam == .tgp) self.w(R.FFLT_DBG, self.r(R.FFLT_DBG) | 0x1000);
             self.w(R.CTRL_EXT, self.r(R.CTRL_EXT) | CTRL_EXT_DMA_GATING | CTRL_EXT_PHYPDEN);
             self.w(R.TXDCTL0, self.r(R.TXDCTL0) | (1 << 22));
             self.w(R.TXDCTL1, self.r(R.TXDCTL1) | (1 << 22));
@@ -1128,7 +1141,20 @@ test "i219: the device ids, by family" {
     try expect(family(0x1570) == .spt);
     try expect(family(0x0D55) == .spt);
     try expect(family(0x10D3) == null); // (an 82574L: e1000's)
-    try expect(family(0x15FC) == null); // (Tiger Lake: not claimed)
+    try expect(family(0x15FC) == .tgp);
+    try expect(family(0x1A1E) == .tgp);
+    try expect(family(0x0DC6) == .tgp);
+    try expect(family(0x15F3) == null); // I225-V
+}
+
+test "i219: newer PCH wake clock and K1 timeout" {
+    const m = Bench.fresh();
+    var n = Bench.nic(.tgp);
+    try n.bringUp();
+    try expect(n.phy_ok and !n.held);
+    try expect(m.pages[Model.pageIndex(770).?][21] & 0x0FC0 == 0x0F00);
+    try expect(m.regs[R.FEXTNVM12 / 4] & 0x00C00000 == 0x00800000);
+    try expect(m.regs[R.FFLT_DBG / 4] & 0x1000 != 0);
 }
 
 test "i219: PHY registers by page and address" {
