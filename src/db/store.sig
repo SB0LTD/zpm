@@ -759,7 +759,7 @@ pub fn Store(comptime Raw: type) type {
         pub const FlushFn = *const fn (?*anyopaque) anyerror!u64;
         /// Staged commits: at most one per transaction slot.
         pub const staged_capacity = if (@hasDecl(Raw, "transaction_capacity") and @hasDecl(Raw, "publishStagedCommit")) Raw.transaction_capacity else 0;
-        const Staged = struct { slot: u16, sequence: u64, connection: *Connection };
+        const Staged = struct { slot: u16, sequence: u64, connection: *Connection, published: bool = false };
         pub const PreparedOperation = enum { prepare, resolve };
         pub const PreparedCheck = if (PreparedWal != void)
             *const fn (*const Self, *const PreparedWal.Gid, PreparedOperation) anyerror!void
@@ -816,6 +816,19 @@ pub fn Store(comptime Raw: type) type {
         staged: [staged_capacity]Staged = undefined,
         staged_head: usize = 0,
         staged_len: usize = 0,
+        /// Early lock release (controlled lock violation): a staged commit
+        /// publishes at once (versions stamped, row locks released) while
+        /// its record is still being flushed. The log is one ordered stream,
+        /// so a later commit that used those rows can never be durable
+        /// before them. The owner must then hold every reply that could show
+        /// undurable state until the log is durable through visible_sequence
+        /// (a reply ending outside a transaction block; the committer's own
+        /// reply waits for its own record as before). Off: publication waits
+        /// for publishStagedThrough (flush-before-publication).
+        early_publication: bool = false,
+        /// Highest WAL sequence of an early-published commit (atomic store;
+        /// readers outside the writer gate load it with acquire ordering).
+        visible_sequence: u64 = 0,
         /// A cluster owner may enforce a shared prepared namespace and grant.
         /// Calls run under the same serialization as WAL preparation.
         prepared_check: if (PreparedWal != void) ?PreparedCheck else void = if (PreparedWal != void) null else {},
@@ -1013,7 +1026,13 @@ pub fn Store(comptime Raw: type) type {
                             return err;
                         };
                         db.markCommitStaged(slot);
-                        self.staged[(self.staged_head + self.staged_len) % staged_capacity] = .{ .slot = slot, .sequence = sequence, .connection = connection };
+                        if (self.early_publication) {
+                            // Before the versions become visible: a reader
+                            // that sees them also sees this sequence.
+                            @atomicStore(u64, &self.visible_sequence, sequence, .release);
+                            db.publishStagedCommit(slot);
+                        }
+                        self.staged[(self.staged_head + self.staged_len) % staged_capacity] = .{ .slot = slot, .sequence = sequence, .connection = connection, .published = self.early_publication };
                         self.staged_len += 1;
                         connection.staged_sequence = sequence;
                         return;
@@ -1051,8 +1070,10 @@ pub fn Store(comptime Raw: type) type {
                 if (entry.sequence > durable) break;
                 self.staged_head = (self.staged_head + 1) % staged_capacity;
                 self.staged_len -= 1;
-                _ = entry.connection.db();
-                self.database.publishStagedCommit(entry.slot);
+                if (!entry.published) {
+                    _ = entry.connection.db();
+                    self.database.publishStagedCommit(entry.slot);
+                }
                 entry.connection.staged_sequence = 0;
             }
         }
@@ -1067,8 +1088,14 @@ pub fn Store(comptime Raw: type) type {
                 const entry = self.staged[self.staged_head];
                 self.staged_head = (self.staged_head + 1) % staged_capacity;
                 self.staged_len -= 1;
-                _ = entry.connection.db();
-                self.database.abort(entry.slot);
+                // An early-published commit cannot be undone: it stays in
+                // memory unacknowledged, and with storage failed nothing
+                // that could show it is acknowledged either (the owner's
+                // durability wait fails).
+                if (!entry.published) {
+                    _ = entry.connection.db();
+                    self.database.abort(entry.slot);
+                }
                 entry.connection.staged_sequence = 0;
                 entry.connection.staged_failed = true;
             }
