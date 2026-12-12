@@ -436,6 +436,9 @@ const WorkerFlag = struct {
 /// a reader that sees no writer after publishing its slot cannot be missed by
 /// that writer's drain. An acquire/release-only store-buffering handshake would
 /// allow both sides to miss each other on weakly ordered machines.
+/// Spins before a ReaderSlotGate waiter sleeps (a few microseconds).
+const gate_spins: u32 = 2048;
+
 pub fn ReaderSlotGate(comptime capacity: usize) type {
     if (capacity == 0) @compileError("reader slot gate needs at least one slot");
     return struct {
@@ -466,6 +469,14 @@ pub fn ReaderSlotGate(comptime capacity: usize) type {
 
         pub fn lockRead(self: *Self, slot: usize) void {
             if (self.tryLockRead(slot)) return;
+            // Writer sections are short (one statement under the gate): a
+            // reader that spins through one usually enters without the
+            // sleep and wake, which cost more than the section itself.
+            var spins: u32 = 0;
+            while (spins < gate_spins) : (spins += 1) {
+                std.atomic.spinLoopHint();
+                if (self.writers.load(.monotonic) == 0 and self.tryLockRead(slot)) return;
+            }
             _ = self.readers_waiting.fetchAdd(1, .seq_cst);
             defer _ = self.readers_waiting.fetchSub(1, .seq_cst);
             while (true) {
@@ -507,6 +518,14 @@ pub fn ReaderSlotGate(comptime capacity: usize) type {
         pub fn lockWrite(self: *Self) void {
             if (self.writers.fetchAdd(1, .seq_cst) == std.math.maxInt(u32)) @panic("writer count overflow");
             self.writer_mutex.lock();
+            // Readers in flight usually finish within a brief spin; while
+            // this writer waits, new readers queue behind it, so a shorter
+            // wait helps both sides.
+            var spins: u32 = 0;
+            while (spins < gate_spins) : (spins += 1) {
+                if (self.drained()) return;
+                std.atomic.spinLoopHint();
+            }
             while (true) {
                 const epoch = self.signal.epoch.load(.acquire);
                 if (self.drained()) return;
