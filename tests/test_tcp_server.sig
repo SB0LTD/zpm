@@ -434,10 +434,105 @@ fn addressing() !bool {
     return true;
 }
 
+/// pair() carries bytes both ways; a Waker wakes a waitMasked at once,
+/// coalesces repeated notifies into one wakeup and is quiet once drained.
+fn pairAndWakerContract() !void {
+    phase = "pair";
+    const ends = try tcp.pair();
+    defer tcp.close(ends[0]);
+    defer tcp.close(ends[1]);
+    try check(((try tcp.send(ends[1], "ping")) orelse 0) == 4);
+    var buffer: [8]u8 = undefined;
+    var got: usize = 0;
+    var spins: usize = 0;
+    while (got < 4 and spins < 100) : (spins += 1) {
+        got += (try tcp.recv(ends[0], buffer[got..])) orelse {
+            var r = [1]bool{true};
+            var w = [1]bool{false};
+            _ = try tcp.waitMasked(tcp.invalid_socket, &.{ends[0]}, &r, &w, 10);
+            continue;
+        };
+    }
+    try check(got == 4 and std.mem.eql(u8, buffer[0..4], "ping"));
+    try check(((try tcp.send(ends[0], "ok")) orelse 0) == 2);
+    phase = "waker";
+    var waker: tcp.Waker = .{};
+    try waker.open();
+    defer waker.close();
+    try check(waker.opened());
+    var readable = [1]bool{false};
+    var writable = [1]bool{false};
+    try check(!try tcp.waitMasked(waker.receiver, &.{tcp.invalid_socket}, &readable, &writable, 20));
+    waker.notify();
+    waker.notify();
+    waker.notify();
+    var woke = false;
+    spins = 0;
+    while (!woke and spins < 100) : (spins += 1) woke = try tcp.waitMasked(waker.receiver, &.{tcp.invalid_socket}, &readable, &writable, 50);
+    try check(woke);
+    waker.drain();
+    try check(!try tcp.waitMasked(waker.receiver, &.{tcp.invalid_socket}, &readable, &writable, 20));
+    waker.notify();
+    woke = false;
+    spins = 0;
+    while (!woke and spins < 100) : (spins += 1) woke = try tcp.waitMasked(waker.receiver, &.{tcp.invalid_socket}, &readable, &writable, 50);
+    try check(woke);
+    waker.drain();
+    try wakerRaceContract();
+}
+
+/// A notifier thread advances a counter and notifies, many times, while
+/// this thread waits, drains and re-checks. A wait that times out while the
+/// counter moved past what was seen is a lost wakeup (the waiter would sleep
+/// out its timeout with work pending).
+fn wakerRaceContract() !void {
+    phase = "waker race";
+    const Shared = struct {
+        waker: tcp.Waker = .{},
+        counter: std.atomic.Value(u64) = .init(0),
+        done: std.atomic.Value(bool) = .init(false),
+        fn notifier(shared: *@This()) void {
+            var round: u64 = 0;
+            while (round < 20000) : (round += 1) {
+                _ = shared.counter.fetchAdd(1, .seq_cst);
+                shared.waker.notify();
+                if (round % 64 == 0) std.Thread.yield() catch {};
+            }
+            shared.done.store(true, .seq_cst);
+            shared.waker.notify();
+        }
+    };
+    var shared: Shared = .{};
+    try shared.waker.open();
+    defer shared.waker.close();
+    const thread = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, Shared.notifier, .{&shared});
+    defer thread.join();
+    var seen: u64 = 0;
+    var r = [1]bool{false};
+    var w = [1]bool{false};
+    while (true) {
+        const now = shared.counter.load(.seq_cst);
+        if (now != seen) {
+            seen = now;
+            continue;
+        }
+        if (shared.done.load(.seq_cst) and shared.counter.load(.seq_cst) == seen) break;
+        const woke = try tcp.waitMasked(shared.waker.receiver, &.{tcp.invalid_socket}, &r, &w, 2000);
+        if (woke) {
+            shared.waker.drain();
+            continue;
+        }
+        // Timed out: nothing may have changed since the last check.
+        try check(shared.counter.load(.seq_cst) == seen and !(shared.done.load(.seq_cst) and seen != 20000));
+    }
+    try check(seen == 20000);
+}
+
 pub fn main(init: std.process.Init) !void {
     report_io = init.io;
     try tcp.init();
     defer tcp.deinit();
+    try pairAndWakerContract();
     const listener = try tcp.listen(.{ 127, 0, 0, 1 }, 0);
     defer tcp.close(listener);
     const port = try tcp.localPort(listener);

@@ -21,13 +21,16 @@
 //!               (BootHandoffBlock.args_base/args_size), and EL0 may read
 //!               the virtual counter (CNTVCT_EL0 / CNTFRQ_EL0; time_now
 //!               stays the portable monotonic clock).
+//!   revision 2  tcp_pair (DeviceIoOp 0x0068, feature bit 11): a connected
+//!               pair of in-process TCP connection ids, so one thread can
+//!               wake another that waits in tcp_poll (socketpair).
 
 /// Runtime syscall/BHB ABI version — the kernel↔process handshake contract
 /// (Boot Handoff Block version, process_info result). Independent of the SB0X
 /// container format version below.
 pub const ABI_VERSION: u16 = 0;
 /// Additive revision of ABI_VERSION this file describes (see above).
-pub const ABI_REVISION: u16 = 1;
+pub const ABI_REVISION: u16 = 2;
 /// SB0X container format version — the on-disk image layout emitted by the Sig
 /// compiler's SB0 link backend (src/link/Sb0Format.sig) and consumed by the
 /// kernel loader (src/kernel/sb0x.sig). This is the SINGLE format the toolchain
@@ -241,13 +244,17 @@ pub const Feature = packed struct(u64) {
     entropy: bool = false,
     /// SB0OpCode.time_wall is implemented.
     wall_clock: bool = false,
-    _reserved: u53 = 0,
+    // ── Revision 2 ──
+    /// The net_obj handle answers DeviceIoOp.tcp_pair.
+    tcp_pair: bool = false,
+    _reserved: u52 = 0,
 };
 
 pub const FEATURE_TCP_QUEUE: u64 = @as(u64, 1) << 7;
 pub const FEATURE_STORAGE_FLUSH: u64 = @as(u64, 1) << 8;
 pub const FEATURE_ENTROPY: u64 = @as(u64, 1) << 9;
 pub const FEATURE_WALL_CLOCK: u64 = @as(u64, 1) << 10;
+pub const FEATURE_TCP_PAIR: u64 = @as(u64, 1) << 11;
 
 pub const BootHandoffBlock = extern struct {
     magic: u32 = BHB_MAGIC,
@@ -534,6 +541,9 @@ pub const TcpShutdown = enum(u64) {
 pub const TCP_MAX_BACKLOG: u64 = 64;
 /// Largest tcp_poll array.
 pub const TCP_MAX_POLL: u64 = 256;
+/// Bytes one end of a tcp_pair holds unread (at least this many; a write
+/// beyond what is free accepts part, then would_block).
+pub const TCP_PAIR_BUFFER: u64 = 256;
 
 // ── Network Device Structures ────────────────────────────────────────────────
 // These are written into EL0-mapped buffers by the kernel net_device processor.
@@ -775,6 +785,18 @@ pub const DeviceIoOp = enum(u16) {
     /// Both endpoints of a connection (or a listener's local one).
     /// param[0] = id, param[1] = TcpEndpoints output address.
     tcp_peer = 0x0067,
+
+    /// Revision 2 (Feature.tcp_pair): a connected pair of connections that
+    /// never leave the process, the socketpair of this ABI: bytes written
+    /// to one are read from the other, in order. Both ids take tcp_read,
+    /// tcp_write, tcp_shutdown, tcp_close, tcp_poll and tcp_peer like
+    /// accepted connections (closing one end is the other's FIN; tcp_peer
+    /// reports 127.0.0.1 with port 0 on both halves). Each end buffers at
+    /// least TCP_PAIR_BUFFER unread bytes. The pair counts as two sockets
+    /// of the process's TCP quota.
+    /// param[0] = address of a [2]u32 that receives the two ids
+    /// CQE result = 0; quota_exceeded: fewer than two TCP slots left.
+    tcp_pair = 0x0068,
 };
 
 pub const SB0XHeader = extern struct {
@@ -874,7 +896,7 @@ test "Nevo device features stay in reserved feature bits" {
 }
 
 test "revision 1 opcodes, device operations and feature bits" {
-    try testing.expectEqual(@as(u16, 1), ABI_REVISION);
+    try testing.expect(ABI_REVISION >= 1);
     try testing.expectEqual(@as(u16, 0x0804), @intFromEnum(SB0OpCode.time_wall));
     try testing.expectEqual(@as(u16, 0x0a00), @intFromEnum(SB0OpCode.entropy_fill));
     try testing.expectEqual(@as(u16, 0x0033), @intFromEnum(DeviceIoOp.flush));
@@ -892,6 +914,14 @@ test "revision 1 opcodes, device operations and feature bits" {
     try testing.expectEqual(@as(u64, 0x780), bits);
     const net: u64 = @bitCast(Feature{ .net_queue = true });
     try testing.expectEqual(FEATURE_NET_QUEUE, net);
+}
+
+test "revision 2: tcp_pair" {
+    try testing.expectEqual(@as(u16, 2), ABI_REVISION);
+    try testing.expectEqual(@as(u16, 0x0068), @intFromEnum(DeviceIoOp.tcp_pair));
+    const bits: u64 = @bitCast(Feature{ .tcp_pair = true });
+    try testing.expectEqual(FEATURE_TCP_PAIR, bits);
+    try testing.expectEqual(@as(u64, 0x800), bits);
 }
 
 test "a revision 0 kernel's zeroed reserved bytes read as revision 0" {

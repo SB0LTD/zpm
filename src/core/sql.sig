@@ -457,8 +457,11 @@ pub fn Database(comptime config: Config) type {
             source_len: usize = 0,
             source_hash: u64 = 0,
             signature: u64 = 0,
-            /// `.query` with ORDER BY: sorted row slots [0, high).
+            /// `.query` whose input is `order`, row slots [0, high) that WHERE
+            /// already kept: sorted with ORDER BY (`sorted`), else in heap
+            /// order (a projected filter collected them).
             ordered: bool = false,
+            sorted: bool = false,
             order: []u32 = &.{},
             order_memory: ?*const ResultOrderMemory = null,
             /// `.query`: its LIMIT (a cursor scan read again from the start
@@ -2542,14 +2545,27 @@ pub fn Database(comptime config: Config) type {
             /// A detached call cannot own a scan across transport backpressure.
             /// The embedding must hand these plans to a transactional caller.
             /// `cells`: the result's row cells (Result.cells.len).
-            pub fn requiresResultStreaming(self: *const Context, cells: usize) bool {
+            pub fn requiresResultStreaming(self: *Context, cells: usize) bool {
+                self.workspace.query.prematched = null;
                 const prepared = self.prepared orelse return false;
                 const database = self.database orelse return false;
                 return switch (prepared) {
                     .simple => |*select| streamableSelect(&database.tables, &self.workspace.nodes, select, cells, self.workspace.query.matchedCapacity()) or
-                        queryStreamable(&database.tables, select, cells),
+                        (queryStreamable(&database.tables, select, cells) and !self.prematchFits(database, select, cells)),
                     else => false,
                 };
+            }
+
+            /// A large table's filtered read whose matches fit the result:
+            /// its projected filter runs now (Exec.prematch) and execution
+            /// returns them without streaming. An error or a miss streams.
+            fn prematchFits(self: *Context, db: *const Self, select: *const B.Select, cells: usize) bool {
+                const work = &self.workspace.query;
+                const found = (X.prematch(db.tables[0..], self.effective, &self.workspace.nodes, select, self.snapshot, &self.session,
+                    self.snapshot.epoch == 0, work) catch null) orelse return false;
+                if (found <= cells / @max(select.count, 1)) return true;
+                work.prematched = null;
+                return false;
             }
 
             /// Binds a PostgreSQL integral PK lookup using a declared parameter
@@ -2989,6 +3005,7 @@ pub fn Database(comptime config: Config) type {
                 if (self.preparation_error == null) self.statementStarts() else self.messageStorage();
                 const db=self.database orelse return error.InvalidParameterValue;
                 try self.validate(db,self.source,result);
+                defer self.workspace.query.prematched = null;
                 if(self.preparation_error) |err| return err;
                 var plan=self.prepared orelse return error.InvalidParameterValue;
                 if(config.external_results and result.cells.len == 0) return error.InvalidParameterValue;
@@ -3183,6 +3200,7 @@ pub fn Database(comptime config: Config) type {
                 if (self.preparation_error == null) self.statementStarts();
                 const db=self.database orelse return error.InvalidParameterValue;
                 try self.validate(db,self.source,result);
+                defer self.workspace.query.prematched = null;
                 if(self.preparation_error) |err| return err;
                 var plan=self.prepared orelse return error.InvalidParameterValue;
                 if (plan == .cached) {
@@ -6396,7 +6414,7 @@ pub fn Database(comptime config: Config) type {
                 errdefer granted.release(granted.context, list);
                 if (list.len < table.row_high) return error.InvalidParameterValue;
                 const pool = &self.workspace.nodes;
-                const found = (try X.collectMatches(self.tables[0..], source, pool, select, snap, &self.session, list)) orelse return error.InvalidParameterValue;
+                const found = (try X.collectMatches(self.tables[0..], source, pool, select, snap, &self.session, list, self.txs[snap.slot].write_len == 0)) orelse return error.InvalidParameterValue;
                 if (found > 1) {
                     const scratch = granted.acquire(granted.context, found) orelse {
                         granted.release(granted.context, list);
@@ -6409,10 +6427,23 @@ pub fn Database(comptime config: Config) type {
                 high = found;
                 order = list;
                 memory = granted;
+            } else if (select.limit == 0xffffffffffffffff and X.collectAdmitted(&self.workspace.nodes, table, select, snap, self.txs[snap.slot].write_len == 0, &self.session)) listed: {
+                // A projected filter's matches are collected once, in heap
+                // order, instead of WHERE evaluated row by row in each batch.
+                const granted = self.result_order_memory orelse break :listed;
+                const list = granted.acquire(granted.context, table.row_high) orelse break :listed;
+                const found = (try X.collectMatches(self.tables[0..], source, &self.workspace.nodes, select, snap, &self.session, list, true)) orelse {
+                    granted.release(granted.context, list);
+                    return error.InvalidParameterValue;
+                };
+                for (list[0..found]) |*entry| entry.* = table.versions[entry.*].rowSlot();
+                high = found;
+                order = list;
+                memory = granted;
             }
             scan.* = .{ .active = true, .kind = .query, .table = table_index, .oid = table.oid, .snapshot = snap,
                 .width = select.count, .high = high, .remaining = select.limit, .limit = select.limit, .signature = selectSignature(select),
-                .ordered = select.order_count != 0, .order = order, .order_memory = memory };
+                .ordered = memory != null, .sorted = select.order_count != 0, .order = order, .order_memory = memory };
             X.writeHeader(select, output);
             return true;
         }
@@ -6422,7 +6453,7 @@ pub fn Database(comptime config: Config) type {
             const table_index = select.table orelse return error.ObjectNotInPrerequisiteState;
             const table = &self.tables[table_index];
             if (scan.kind != .query or slot != scan.snapshot.slot or table_index != scan.table or !table.live or table.oid != scan.oid or
-                select.count != scan.width or selectSignature(select) != scan.signature or (select.order_count != 0) != scan.ordered)
+                select.count != scan.width or selectSignature(select) != scan.signature or (select.order_count != 0) != scan.sorted)
                 return error.ObjectNotInPrerequisiteState;
             self.result_scan_resumed = true;
             try X.selectBatch(self.tables[0..], source, &self.workspace.nodes, select, scan.snapshot, output, &self.session, scan, scan.ordered, scan.order, self.result_scan_maximum);
@@ -26709,7 +26740,7 @@ pub fn Database(comptime config: Config) type {
             cursor.has_nominal_types = result.has_nominal_types;
             if (result.has_nominal_types) @memcpy(cursor.nominal_types[0..columns], result.nominal_types[0..columns]);
             // An unsorted single-table scan is simply updatable.
-            if (!stream.scan.ordered) {
+            if (!stream.scan.sorted) {
                 cursor.table = stream.scan.table;
                 cursor.table_oid = self.tables[stream.scan.table].oid;
             }

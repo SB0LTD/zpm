@@ -485,6 +485,14 @@ pub fn tcpRead(id: i32, out: []u8) TcpResult {
 pub fn tcpWrite(id: i32, bytes: []const u8) TcpResult {
     return tcpResult(tcpSubmit(device(.tcp_write), .{ @as(u32, @bitCast(id)), @intFromPtr(bytes.ptr), bytes.len, 0, 0 }));
 }
+/// Revision 2: a connected in-process pair of connection ids.
+pub fn tcpPair() union(enum) { ok: [2]i32, failed: Status } {
+    var ids: [2]u32 = .{ 0, 0 };
+    const r = tcpSubmit(device(.tcp_pair), .{ @intFromPtr(&ids), 0, 0, 0, 0 });
+    if (r.status != .success) return .{ .failed = r.status };
+    if (ids[0] == 0 or ids[1] == 0) return .{ .failed = .invalid_argument };
+    return .{ .ok = .{ @bitCast(ids[0]), @bitCast(ids[1]) } };
+}
 pub fn tcpClose(id: i32) void {
     _ = tcpSubmit(device(.tcp_close), .{ @as(u32, @bitCast(id)), 0, 0, 0, 0 });
 }

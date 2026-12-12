@@ -40,5 +40,30 @@ pub fn main() !void {
     try check(plain.bytes[big - 1] == 4);
     plain.close();
     pages.transparent_huge_pages = true;
-    std.debug.print("page-region: mapping, bounds, alignment, huge-page regions and idempotent release passed\n", .{});
+
+    // Resident bytes and minor faults: a fresh region has no resident page,
+    // each written page is one, a discard returns them, and the fault count
+    // grows with them. A tiny vector measures in many chunks.
+    if (pages.resident_tracking) {
+        const page = pages.pageSize();
+        var sparse = try pages.reserve(64 * page);
+        defer sparse.close();
+        var vec: [3]u8 = undefined;
+        try check(pages.residentBytes(&sparse, 0, sparse.bytes.len, &vec).? == 0);
+        const before = pages.minorFaults(.thread).?;
+        const process_before = pages.minorFaults(.process).?;
+        for ([_]usize{ 0, 5, 6, 63 }) |at| sparse.bytes[at * page + 7] = 1;
+        try check(pages.residentBytes(&sparse, 0, sparse.bytes.len, &vec).? == 4 * page);
+        try check(pages.residentBytes(&sparse, 5 * page + 1, page, &vec).? == 2 * page);
+        try check(pages.residentBytes(&sparse, 7 * page, 50 * page, &vec).? == 0);
+        try check(pages.minorFaults(.thread).? >= before + 4);
+        try check(pages.minorFaults(.process).? >= process_before + 4);
+        try sparse.discard(0, 32 * page);
+        try check(pages.residentBytes(&sparse, 0, sparse.bytes.len, &vec).? == page);
+        try check(pages.residentBytes(&sparse, 0, sparse.bytes.len + 1, &vec) == null);
+    } else {
+        var vec: [1]u8 = undefined;
+        try check(pages.residentBytes(&region, 0, 0, &vec) == null and pages.minorFaults(.process) == null);
+    }
+    std.debug.print("page-region: mapping, bounds, alignment, huge-page regions, resident bytes, faults and idempotent release passed\n", .{});
 }

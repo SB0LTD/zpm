@@ -86,6 +86,11 @@ fn eql(a: []const u8, b: []const u8) bool {
     return true;
 }
 
+// Sig 0.6.12's SB0X linker takes the entry from `_start` (or sb0_entry).
+comptime {
+    @export(&nativeMain, .{ .name = "_start" });
+}
+
 export fn nativeMain() callconv(.c) noreturn {
     sys.debugPrint("SB0-PLATFORM start\n");
     const features = sys.features();
@@ -157,6 +162,21 @@ export fn nativeMain() callconv(.c) noreturn {
     } else |err| switch (err) {
         error.UnsupportedPlatform => report("tcp_server", "unavailable"),
         else => verdict("tcp_server", false),
+    }
+    // A waker over tcp_pair (ABI revision 2) wakes a wait at once.
+    var waker: tcp.Waker = .{};
+    if (waker.open()) |_| {
+        var none_r = [1]bool{false};
+        var none_w = [1]bool{false};
+        const quiet = !(tcp.waitMasked(waker.receiver, &.{tcp.invalid_socket}, &none_r, &none_w, 0) catch true);
+        waker.notify();
+        const woke = tcp.waitMasked(waker.receiver, &.{tcp.invalid_socket}, &none_r, &none_w, 100) catch false;
+        waker.drain();
+        waker.close();
+        verdict("tcp_pair_waker", quiet and woke);
+    } else |err| switch (err) {
+        error.UnsupportedPlatform => report("tcp_pair_waker", "unavailable"),
+        else => verdict("tcp_pair_waker", false),
     }
     sys.processExit(failures);
 }

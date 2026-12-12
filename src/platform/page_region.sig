@@ -94,6 +94,49 @@ pub const Region = struct {
     }
 };
 
+/// Whether residentBytes and minorFaults answer here (Linux). Elsewhere a
+/// caller that charges only part of a region cannot measure the rest and
+/// must charge all of it.
+pub const resident_tracking = builtin.os.tag == .linux;
+
+/// Bytes of [offset, offset + len) of `region` backed by memory now, in
+/// whole pages (a partial page at either end counts whole). `vec` is the
+/// caller's scratch, one byte per page of a chunk; any length of at least
+/// one byte works, longer means fewer system calls. Null where
+/// resident_tracking is false or the kernel refuses.
+pub fn residentBytes(region: *const Region, offset: usize, len: usize, vec: []u8) ?usize {
+    if (comptime !resident_tracking) return null;
+    if (offset > region.bytes.len or len > region.bytes.len - offset or vec.len == 0) return null;
+    const page = pageSize();
+    if (page == 0) return null;
+    var start = offset / page * page;
+    const end = std.mem.alignForward(usize, offset + len, page);
+    var pages_resident: usize = 0;
+    while (start < end) {
+        const count = @min(vec.len, (end - start) / page);
+        const rc = std.os.linux.mincore(region.bytes.ptr + start, count * page, vec.ptr);
+        if (std.os.linux.errno(rc) != .SUCCESS) return null;
+        for (vec[0..count]) |state| pages_resident += state & 1;
+        start += count * page;
+    }
+    return pages_resident * page;
+}
+
+pub const FaultScope = enum { thread, process };
+
+/// Minor page faults so far of the calling thread or the whole process: a
+/// page of an anonymous region becomes resident only through one, so no
+/// new faults means no new resident pages. One fault may map up to
+/// huge_page_bytes (transparent huge pages). Null where resident_tracking
+/// is false.
+pub fn minorFaults(scope: FaultScope) ?u64 {
+    if (comptime !resident_tracking) return null;
+    var usage: std.os.linux.rusage = undefined;
+    const who: i32 = switch (scope) { .thread => std.os.linux.rusage.THREAD, .process => std.os.linux.rusage.SELF };
+    if (std.os.linux.errno(std.os.linux.getrusage(who, &usage)) != .SUCCESS) return null;
+    return @intCast(@max(usage.minflt, 0));
+}
+
 /// Reads the native page size; this standard-library query does not allocate.
 pub fn pageSize() usize { return if (is_sb0) 4096 else std.heap.pageSize(); }
 
