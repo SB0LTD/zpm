@@ -113,9 +113,74 @@ fn testWriterLock(pid: u32, first_generation: []const u8, manifest: []const u8, 
     try owner.acquire(lock_path);
 }
 
+const Seen = struct {
+    count: u64 = 0,
+    pub fn apply(self: *Seen, sequence: u64, payload: []const u8) !void {
+        try check(sequence == self.count + 1 and payload.len == 100);
+        self.count = sequence;
+    }
+};
+
+/// reserveAhead: appends overwrite a stable zero region; length() is the
+/// appended bytes; recovery (both policies) reads the zero tail a crash
+/// leaves as the end of the log; close() trims the region; a reader
+/// copying a live log stops at frameEnd, before bytes still being written.
+fn testReserveAhead(pid: u32) !void {
+    var name: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&name, "sig-out/db-file-contract-{d}.reserved", .{pid});
+    var file = try disk.File.createExclusive(path);
+    defer disk.remove(path) catch {};
+    var open = true;
+    defer if (open) file.close();
+    try file.reserveAhead(64 * 1024);
+    const payload: [100]u8 = @splat('r');
+    var sequence: u64 = 0;
+    while (sequence < 1000) {
+        sequence += 1;
+        try log.appendKindUnsynced(&file, sequence, &payload, 2);
+    }
+    try file.sync();
+    const appended = 1000 * (100 + log.overhead);
+    try check(try file.length() == appended);
+    var reader = try disk.File.openReadShared(path);
+    const physical = try reader.length();
+    try check(physical > appended and physical % (64 * 1024) == 0);
+    try check(try log.frameEnd(&reader, @as(u32, 1) << 2) == appended);
+    reader.close();
+    // A crash here leaves the zero region: recovery ends cleanly at it.
+    file.reserve_step = 0;
+    file.close();
+    {
+        // Live writers recover fail-closed: the zero tail reads as never
+        // written, and recovery truncates it.
+        var reopened = try disk.File.openExisting(path);
+        defer reopened.close();
+        var scratch: [256]u8 = undefined;
+        var seen: Seen = .{};
+        const recovery = try log.recoverKindPolicy(&reopened, &scratch, &seen, Seen.apply, 2, .fail_closed);
+        try check(recovery.sequence == 1000 and recovery.valid_bytes == appended and !recovery.corrupt_tail);
+        try check(recovery.truncated_tail and try reopened.length() == appended);
+    }
+    file = try disk.File.openExisting(path);
+    try file.reserveAhead(64 * 1024);
+    try check(try file.length() == appended);
+    try log.appendKindUnsynced(&file, 1001, &payload, 2);
+    try file.sync();
+    try file.truncate(appended);
+    try check(try file.length() == appended);
+    try log.appendKindUnsynced(&file, 1001, &payload, 2);
+    try file.sync();
+    file.close();
+    open = false;
+    var trimmed = try disk.File.openReadShared(path);
+    defer trimmed.close();
+    try check(try trimmed.length() == appended + 100 + log.overhead);
+}
+
 pub fn main(init: std.process.Init) !void {
     const pid: u32 = if (builtin.os.tag == .windows) Win.GetCurrentProcessId() else if (builtin.os.tag == .macos) @intCast(std.c.getpid()) else @intCast(std.os.linux.getpid());
     try testStreamFile(pid);
+    try testReserveAhead(pid);
     var path_buffer: [256]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buffer, "sig-out/db-file-contract-{d}.wal", .{pid});
     var snapshot_buffer: [256]u8 = undefined;

@@ -79,9 +79,37 @@ pub const WriterLock = struct {
     }
 };
 
+/// Zeros written ahead of an append-only log (reserveAhead); static, no heap.
+const zero_block: [64 * 1024]u8 = @splat(0);
+
 pub const File = struct {
     handle: Handle = invalid,
     poisoned: bool = false,
+    /// reserveAhead: appends land at `logical`; [logical, reserved) is zero
+    /// and already stable on disk. 0 = plain appends at the end of the file.
+    reserve_step: u64 = 0,
+    logical: u64 = 0,
+    reserved: u64 = 0,
+
+    /// Keep a stable, zero-filled region ahead of the appends, as PostgreSQL
+    /// zero-fills WAL segments before use: a commit then overwrites
+    /// allocated blocks without changing the file size, so its stable flush
+    /// (fdatasync) need not journal a size or extent change, which on Linux
+    /// ext4 costs about three times the flush itself. The region grows `step`
+    /// bytes at a time, each growth flushed before any append lands in it.
+    /// length() reports the appended bytes; truncate() drops the region;
+    /// close() trims it. Recovery readers must treat a zero tail at a frame
+    /// boundary as the end of the log (durable_log does). Call after
+    /// recovery, when every byte of the file is appended data. SB0 block_fs
+    /// appends only and publishes size with each commit: there this is off.
+    pub fn reserveAhead(self: *File, step: u64) Error!void {
+        if (sb0 or step == 0) return;
+        if (self.poisoned) return error.WriterPoisoned;
+        const size = try self.seek(0, 2);
+        self.reserve_step = step;
+        self.logical = size;
+        self.reserved = size;
+    }
 
     /// Refuse writes for the remaining lifetime of this writer lease.
     pub fn poison(self: *File) void {
@@ -209,6 +237,14 @@ pub const File = struct {
     }
     pub fn close(self: *File) void {
         if (self.handle == invalid) return;
+        // Best effort: leave only appended bytes behind. A crash keeps the
+        // zero region instead, which recovery reads as the end of the log.
+        if (self.reserve_step != 0 and !self.poisoned and self.reserved > self.logical) {
+            const size = self.logical;
+            self.reserve_step = 0;
+            if (self.truncate(size)) |_| self.flushStable() catch {} else |_| {}
+        }
+        self.reserve_step = 0;
         if (windows) {
             _ = Win.CloseHandle(self.handle);
         } else if (builtin.os.tag == .linux) {
@@ -239,6 +275,7 @@ pub const File = struct {
         } else return error.UnsupportedPlatform;
     }
     pub fn length(self: *File) Error!u64 {
+        if (self.reserve_step != 0) return self.logical;
         if (sb0) return sb0_files.length(self.handle) catch error.FileSeekFailed;
         return self.seek(0, 2);
     }
@@ -272,8 +309,60 @@ pub const File = struct {
     pub fn appendAll(self: *File, bytes: []const u8) Error!void {
         if (self.poisoned) return error.WriterPoisoned;
         errdefer self.poisoned = true;
+        if (self.reserve_step != 0) {
+            const end = self.logical + bytes.len;
+            if (end > self.reserved) try self.extendReserve(end);
+            try self.writeAllAt(self.logical, bytes);
+            self.logical = end;
+            return;
+        }
         if (!sb0) _ = try self.seek(0, 2);
         try self.writeAll(bytes);
+    }
+
+    /// Zero-fill the region up to at least `end` and make it stable before
+    /// any append lands in it, so a power cut can only ever expose zeros
+    /// (never stale blocks) past the appended bytes.
+    fn extendReserve(self: *File, end: u64) Error!void {
+        const step = self.reserve_step;
+        const target = (end + step - 1) / step * step;
+        var at = self.reserved;
+        while (at < target) {
+            const count: usize = @intCast(@min(@as(u64, zero_block.len), target - at));
+            try self.writeAllAt(at, zero_block[0..count]);
+            at += count;
+        }
+        try self.flushStable();
+        self.reserved = target;
+    }
+
+    fn writeAllAt(self: *File, offset: u64, bytes: []const u8) Error!void {
+        if (offset > 0x7fffffffffffffff) return error.FileSeekFailed;
+        if (windows) {
+            _ = try self.seek(offset, 0);
+            return self.writeAll(bytes);
+        }
+        var done: usize = 0;
+        while (done < bytes.len) {
+            var count: usize = 0;
+            if (builtin.os.tag == .linux) {
+                const rc = linux.pwrite(self.handle, bytes[done..].ptr, bytes.len - done, @intCast(offset + done));
+                switch (linux.errno(rc)) {
+                    .SUCCESS => count = rc,
+                    .INTR => continue,
+                    else => return error.FileWriteFailed,
+                }
+            } else if (builtin.os.tag == .macos) {
+                const rc = darwin.pwrite(self.handle, bytes[done..].ptr, bytes.len - done, @intCast(offset + done));
+                if (rc < 0) {
+                    if (darwin.errno(rc) == .INTR) continue;
+                    return error.FileWriteFailed;
+                }
+                count = @intCast(rc);
+            } else return error.UnsupportedPlatform;
+            if (count == 0 or count > bytes.len - done) return error.FileWriteFailed;
+            done += count;
+        }
     }
 
     fn writeAll(self: *File, bytes: []const u8) Error!void {
@@ -352,6 +441,10 @@ pub const File = struct {
         if (self.poisoned) return error.WriterPoisoned;
         errdefer self.poisoned = true;
         if (size > 0x7fffffffffffffff) return error.FileTruncateFailed;
+        if (self.reserve_step != 0) {
+            self.logical = size;
+            self.reserved = size;
+        }
         if (windows) {
             _ = try self.seek(size, 0);
             if (Win.SetEndOfFile(self.handle) == 0) return error.FileTruncateFailed;

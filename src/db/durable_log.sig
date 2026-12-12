@@ -231,6 +231,27 @@ fn readPayload(file: anytype, frame: Frame, scratch: []u8) ![]u8 {
     return payload;
 }
 
+/// End of the consecutive frames whose headers are intact, from offset 0:
+/// where a reader copying a live log should stop. A writer that reserves a
+/// zero region ahead (db_file.reserveAhead) keeps appending into bytes
+/// past this point while they are read, so a copy of the whole file could
+/// see zeros followed by later frames. The last frame counted may still be
+/// incomplete; recovery of the copy cuts it. Reads headers only (one per
+/// frame); never modifies the file.
+pub fn frameEnd(file: anytype, accepted_mask: u32) !u64 {
+    const length: u64 = try file.length();
+    var at: u64 = 0;
+    while (length - at >= header_size) {
+        const frame = readHeader(file, at, accepted_mask) catch |err| switch (err) {
+            error.CorruptLogHeader => return at,
+            else => return err,
+        };
+        if (frame.byteCount() > length - at) return length;
+        at += frame.byteCount();
+    }
+    return at;
+}
+
 /// Re-reads a previously observed frame into caller scratch and checks its
 /// offset, kind, sequence, payload length and checksums. Never repairs or
 /// modifies the file. The returned payload borrows the scratch buffer.
