@@ -1747,7 +1747,7 @@ pub fn Database(comptime config: Config) type {
             const tables = db.tables[0..];
             const catalog = &db.catalog;
             workspace.expanded_count = 0;
-            workspace.column_reads = .{};
+            workspace.column_reads.reset();
             workspace.view_qualifier_count = 0;
             workspace.temp_view_count = 0;
             const temp_namespace = db.ownTempNamespace();

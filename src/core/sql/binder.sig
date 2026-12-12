@@ -958,10 +958,26 @@ pub fn Binder(comptime config: types.Config) type {
         /// and the DML target after binding).
         pub const ColumnReads = struct {
             checked: std.StaticBitSet(config.tables) = .empty,
+            /// Table slots whose `columns` entry may be nonempty: reset()
+            /// clears only those. `columns` spans every slot (tables x
+            /// columns bits, 800 KiB at 4,096 x 1,600), far too much to
+            /// clear for each statement.
+            noted: std.StaticBitSet(config.tables) = .empty,
             columns: [config.tables]std.StaticBitSet(config.columns) = @splat(.empty),
 
             pub fn note(self: *ColumnReads, table: usize, column: usize) void {
-                if (table < config.tables and column < config.columns) self.columns[table].set(column);
+                if (table < config.tables and column < config.columns) {
+                    self.noted.set(table);
+                    self.columns[table].set(column);
+                }
+            }
+
+            /// The same state as `.{}`, clearing only the slots noted since.
+            pub fn reset(self: *ColumnReads) void {
+                var slots = self.noted.iterator(.{});
+                while (slots.next()) |table| self.columns[table] = .empty;
+                self.noted = .empty;
+                self.checked = .empty;
             }
 
             pub fn noteAll(self: *ColumnReads, table: usize, count: usize) void {
