@@ -311,13 +311,29 @@ pub const File = struct {
         errdefer self.poisoned = true;
         if (self.reserve_step != 0) {
             const end = self.logical + bytes.len;
-            if (end > self.reserved) try self.extendReserve(end);
-            try self.writeAllAt(self.logical, bytes);
-            self.logical = end;
-            return;
+            if (end > self.reserved) self.extendReserve(end) catch {
+                // No room for another zero region (a nearly full device):
+                // give the reserve back and append as without one. Only a
+                // failing plain append fails the commit, as before.
+                try self.dropReserve();
+            };
+            if (self.reserve_step != 0) {
+                try self.writeAllAt(self.logical, bytes);
+                self.logical = end;
+                return;
+            }
         }
         if (!sb0) _ = try self.seek(0, 2);
         try self.writeAll(bytes);
+    }
+
+    /// Leaves reserve mode: the file ends at the appended bytes again
+    /// (shrinking frees the zero region, partly written ones included).
+    fn dropReserve(self: *File) Error!void {
+        const size = self.logical;
+        self.reserve_step = 0;
+        try self.truncate(size);
+        try self.flushStable();
     }
 
     /// Zero-fill the region up to at least `end` and make it stable before
