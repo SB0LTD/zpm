@@ -1590,6 +1590,10 @@ pub const Engine = struct {
     bin_cap: u32 = raster.BIN_CAP,
     /// Bins a draw has at most (raster.MAX_BINS; a test lowers it).
     max_bins: u32 = raster.MAX_BINS,
+    /// A diagnosis: a float target's draw on the compute kernels runs each
+    /// kernel alone and waits for it (splitWait), naming the one that
+    /// loses the GPU.
+    split_float_draws: bool = false,
     /// Off: no draw is binned (every tile goes through every triangle).
     binning: bool = true,
     check: Check = .{},
@@ -2603,7 +2607,7 @@ pub const Engine = struct {
         c.prog = result catch |err| {
             e.why_pipe = err;
             c.refused_by = e;
-            report.say(.pipeline, "a compute kernel does not compile or load for the GPU ({s}): its dispatches run on the CPU", .{@errorName(err)});
+            report.say(.pipeline, "a compute kernel does not compile or load for the GPU ({s}{s}{s}): its dispatches run on the CPU", .{ @errorName(err), if (badWhy(err).len != 0) ": " else "", badWhy(err) });
             return false;
         };
         c.prog.?.label = c.name;
@@ -3022,10 +3026,15 @@ pub const Engine = struct {
         result catch |err| {
             e.why_pipe = err;
             p.gfx_refused_by = e;
-            report.say(.pipeline, "a program does not compile or load for the GPU's 3D engine ({s}): its draws stay on the compute kernels", .{@errorName(err)});
+            report.say(.pipeline, "a program does not compile or load for the GPU's 3D engine ({s}{s}{s}): its draws stay on the compute kernels", .{ @errorName(err), if (badWhy(err).len != 0) ": " else "", badWhy(err) });
             return false;
         };
         return true;
+    }
+
+    /// A BadProgram's reason (the NVIDIA loader's), or "".
+    fn badWhy(err: anyerror) []const u8 {
+        return if (err == error.BadProgram) gpu.nvidia_device.Adapter.bad_why else "";
     }
 
     fn uniBank(e: *const Engine) u8 {
@@ -3242,7 +3251,8 @@ pub const Engine = struct {
         const written = p.gfx[1].?.bin.extra[gpu.nvidia_gl.EXTRA_OUTPUTS];
         for (d.targets[1..], 0..) |tt, j| {
             const x = tt orelse continue;
-            if ((written >> @intCast(4 * (j + 1))) & 0xf == 0) {
+            const unwritten = (written >> @intCast(4 * (j + 1))) & 0xf == 0;
+            if (unwritten and !d.keep_unwritten) {
                 e.stats.compute_draws += 1;
                 e.sayCompute("a colour target the fragment code never writes");
                 return null;
@@ -3264,7 +3274,8 @@ pub const Engine = struct {
                 e.sayCompute("block-linear colour targets of different block heights (images of different heights) in one draw");
                 return null;
             }
-            more[j] = .{ .va = x.img.buf.gpu, .stride = x.img.stride, .format = targetFormatOf(x.img.format), .mask = maskOf(x.img.format, x.keep), .blend = x.blend };
+            // (unwritten, Draw.keep_unwritten: bound with every channel off)
+            more[j] = .{ .va = x.img.buf.gpu, .stride = x.img.stride, .format = targetFormatOf(x.img.format), .mask = if (unwritten) 0 else maskOf(x.img.format, x.keep), .blend = x.blend };
             more_imgs[j] = x.img;
         }
         // an indexed draw: the engine's index buffer (its vertex reuse, and
@@ -3618,6 +3629,23 @@ pub const Engine = struct {
         return null;
     }
 
+    /// split_float_draws: the open batch run and waited for; false (said)
+    /// when the GPU was lost in it, `what` the kernel last recorded.
+    fn splitWait(e: *Engine, what: []const u8) bool {
+        e.finish();
+        if (!e.lost) return true;
+        // (the kernel alone in its batch: op 0's bindings, the ranges a
+        // fault's address is matched against)
+        var line: [480]u8 = undefined;
+        var len: usize = 0;
+        if (e.ops[0].buffers.len != 0) for (e.ops[0].buffers, 0..) |b, j| {
+            const part = std.fmt.bufPrint(line[len..], " {d}:{x}+{x}", .{ j, b.gpu, b.bytes }) catch break;
+            len += part.len;
+        };
+        report.say(.lost, "a float target's draw lost the GPU in its {s} kernel (split_float_draws); its bindings{s}", .{ what, line[0..len] });
+        return false;
+    }
+
     fn floatTargetIn(d: *const raster.Draw) bool {
         if (!d.color_off and d.color.format.floatTarget()) return true;
         for (d.targets[1..]) |tt| if (tt) |x| if (x.img.format.floatTarget()) return true;
@@ -3745,12 +3773,15 @@ pub const Engine = struct {
         // (made at the first draw: an engine that never draws has none)
         if (e.zero.buf.cpu.len == 0) e.zero = e.newBuffer(256) orelse return false;
         if (e.graphicsDraw(d)) |done| return done;
-        // (a float colour target: the compute raster writes 8-bit pixels,
-        // so the draw is not made, said and counted)
-        if (floatTargetIn(d)) {
+        // (a float colour target: the compute raster keeps its channels in
+        // floats (Variant.floats), single-sampled; a multisampled one is
+        // not made, said and counted. Final Fantasy XIV's lighting passes,
+        // float targets of mipmapped or layered textures the 3D engine
+        // cannot take beside depth, were dropped so)
+        if (floatTargetIn(d) and d.samples() > 1) {
             e.stats.float_not_drawn += 1;
             e.sayFloat(d);
-            e.sayCompute("a float colour target off the 3D engine: not drawn (the compute raster writes 8-bit pixels)");
+            e.sayCompute("a multisampled float colour target off the 3D engine: not drawn (the compute raster keeps a sample's pixel packed in 8 bits)");
             return true;
         }
         const p = d.pipe;
@@ -3863,10 +3894,18 @@ pub const Engine = struct {
         // that differs)
         var recs: usize = 0;
         if (all_gpu) {
+            // (Engine.split_float_draws, a diagnosis: a float target's draw
+            // on the compute kernels, each kernel run and waited for alone,
+            // the one that lost the GPU named)
+            const split = e.split_float_draws and floatTargetIn(d);
             e.recordProg(&p.progs[0].?, groups_v, vb, 1, vparams, null);
+            if (split and !e.splitWait("vertex")) return false;
             e.recordProg(setup_prog.?, groups_s, &sb, 1, sparams, null);
+            if (split and !e.splitWait("setup")) return false;
             if (bins.on) e.recordProg(&e.progs[@backingInt(Prog.bin)], groups_b, &tb, 1, bparams, null);
+            if (split and bins.on and !e.splitWait("bin")) return false;
             e.recordProg(tile_prog.?, groups_r, rb, rw, rparams, null);
+            if (split and !e.splitWait("tile")) return false;
             if (!checking) return true;
             // the GPU's result aside, the rows back, the records cleared:
             // the CPU draws it next
