@@ -40004,11 +40004,11 @@ pub fn Database(comptime config: Config) type {
         /// converted to its element type and typmod by assignment (a slice
         /// as an array), as UPDATE SET a[...] = v. The caller stores the
         /// result through the variable's domain.
-        pub fn routineAssignSubscript(self: *Self, frame: *R.Frame, source: []const u8, target: R.Span, value: R.Span) Error!V.Cell {
+        pub fn routineAssignSubscript(self: *Self, frame: *R.Frame, source: []const u8, place: R.Span, value: R.Span) Error!V.Cell {
             const pool = self.workspace.pool();
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
-            const tree = try P.parseExpressionAt(source, target.start, target.end, pool);
+            const tree = try P.parseExpressionAt(source, place.start, place.end, pool);
             const assigned = try P.parseExpressionAt(source, value.start, value.end, pool);
             for (pool.nodes[mark.len..pool.len]) |*n| {
                 const reads = switch (n.kind) {

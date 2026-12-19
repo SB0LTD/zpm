@@ -658,7 +658,7 @@ pub fn describeFailure(text: []const u8, document: bool, namespaces: bool, out: 
         writer.print("line {d}: ", .{walk.lineOf(item.at)}) catch return "";
         const name = text[item.name_start..][0..item.name_len];
         const other = text[item.other_start..][0..item.other_len];
-        switch (item.problem) {
+        const written = switch (item.problem) {
             .start_tag_expected => writer.writeAll("Start tag expected, '<' not found"),
             .invalid_element_name => writer.writeAll("StartTag: invalid element name"),
             .entity_no_name => writer.writeAll("xmlParseEntityRef: no name"),
@@ -666,7 +666,8 @@ pub fn describeFailure(text: []const u8, document: bool, namespaces: bool, out: 
             .tag_mismatch => writer.print("Opening and ending tag mismatch: {s} line {d} and {s}", .{ name, item.open_line, other }),
             .extra_content => writer.writeAll("Extra content at the end of the document"),
             .namespace_prefix => writer.print("Namespace prefix {s} on {s} is not defined", .{ name, other }),
-        } catch return "";
+        };
+        written catch return "";
         fileContext(&writer, text, walk.base, item.at) catch return "";
     }
     return out[0..writer.end];
