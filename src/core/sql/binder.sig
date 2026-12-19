@@ -28768,7 +28768,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (partitionWholeRow(context, element.node, toName(context, create.name).slice(), columns)) @memset(seen[0..columns.len], true);
                     for (seen, 0..) |hit, at| if (hit and at < columns.len and columns[at].default_kind == .generated)
                         return failAt(context, error.InvalidObjectDefinition, element.start).message("cannot use generated column in partition key", .{}).detail("Column \"{s}\" is a generated column.", .{columns[at].name.slice()}).raise();
-                    try partitionExpressionShape(context, element.node, element.start);
+                    try partitionExpressionShape(context, element.node, element.start, position);
                     const text = element.expression.slice(context.source);
                     const needed = texts.len + @intFromBool(texts.len != 0) + text.len;
                     if (needed > texts.bytes.len) return error.TextCapacity;
@@ -28829,7 +28829,14 @@ pub fn Binder(comptime config: types.Config) type {
         /// Partition key expressions: no aggregates, window functions,
         /// subqueries or set-returning functions (parse analysis), no
         /// system columns; a constant is no key.
-        fn partitionExpressionShape(context: *const Context, id: u16, start: u32) Error!void {
+        fn partitionExpressionShape(context: *const Context, id: u16, start: u32, position: usize) Error!void {
+            // CheckAttributeType (CHKATYPE_IS_PARTKEY) comes first: an
+            // anonymous ROW(...) is record, an untyped literal unknown.
+            switch (context.node(id).kind) {
+                .row_constructor => return partitionKeyPseudoType(context, position, "record"),
+                .text_literal => return partitionKeyPseudoType(context, position, "unknown"),
+                else => {},
+            }
             if (try partitionExpressionWalk(context, id, start)) return;
             // ComputePartitionAttrs: mutable functions first, then a key
             // that folds to a constant.
@@ -28838,6 +28845,10 @@ pub fn Binder(comptime config: types.Config) type {
             if (!immutableExpression(context, id, false)) return fail(context, error.InvalidObjectDefinition)
                 .message("functions in partition key expression must be marked IMMUTABLE", .{}).raise();
             return fail(context, error.InvalidObjectDefinition).message("cannot use constant expression as partition key", .{}).raise();
+        }
+
+        noinline fn partitionKeyPseudoType(context: *const Context, position: usize, pseudo: []const u8) Error {
+            return fail(context, error.InvalidTableDefinition).message("partition key column {d} has pseudo-type {s}", .{ position + 1, pseudo }).raise();
         }
 
         /// True when the tree reads a column.
