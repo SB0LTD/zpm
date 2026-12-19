@@ -1250,7 +1250,10 @@ pub fn Binder(comptime config: types.Config) type {
             typmod: i32 = -1,
             /// The input has no determinable collation (B11 wave 6): min /
             /// max raise 42P22 when they compare two values.
-            indeterminate: bool = false };
+            indeterminate: bool = false,
+            /// A host aggregate's id (kind .host; value.HostFunctionHook;
+            /// 16 bits keep the plan image at its size).
+            host: u16 = 0 };
 
         /// One FROM item of a plan, joined to the items before it.
         pub const Source = struct {
@@ -4002,7 +4005,78 @@ pub fn Binder(comptime config: types.Config) type {
                 .{ .name = "mode", .agg = .mode },
             };
             for (table) |entry| if (types.same(name.slice(), entry.name)) return entry.agg;
+            // An aggregate the embedding program defines.
+            if (hostFunction(context, n)) |found| if (found.aggregate) return .host;
             return .none;
+        }
+
+        // ---- host functions (value.HostFunctionHook) ------------------------
+
+        /// The host function an unqualified call names (its argument count
+        /// as written), or null: no hook, or the hook does not take it.
+        fn hostFunction(context: *const Context, n: *const ast.Node) ?value.HostFunction {
+            const hook = context.session.host_functions orelse return null;
+            if (n.kind != .function or n.qualifier.len != 0 or n.name.len == 0 or n.star) return null;
+            var count: usize = 0;
+            var item = n.b;
+            if (item != none and context.node(item).kind == .function and context.node(item).func == .aggregate_input) return null;
+            while (item != none) : (item = context.node(item).next) count += 1;
+            return hook.resolve(hook.ptr, toName(context, n.name).slice(), count);
+        }
+
+        /// A scalar host function call (its arguments typed; untyped ones
+        /// become text). Its result type is the host's, or (`.unknown`) the
+        /// one context gives it, as an untyped literal's; never constant.
+        fn bindHostCall(context: *const Context, n: *ast.Node) Error!bool {
+            const found = hostFunction(context, n) orelse return false;
+            if (found.aggregate) return false;
+            if (n.window != none or n.within_group or n.order != none or n.distinct or n.c != none) return error.WrongObjectType;
+            var count: usize = 0;
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) {
+                if (count == value.host_function_args) return overList(context, "arguments in one host function call", value.host_function_args, error.ColumnCapacity);
+                if (context.node(item).kind == .named_argument) return error.UndefinedFunction;
+                if (context.node(item).ty == .unknown) try coerce(context, item, .text);
+                count += 1;
+            }
+            n.func = .host_function;
+            n.integer = found.id;
+            n.ty = found.result;
+            n.typmod = -1;
+            n.constant = false;
+            return true;
+        }
+
+        /// A host aggregate: every argument a value of the call (untyped
+        /// ones text), with its FILTER, DISTINCT and ORDER BY; its grouped
+        /// Agg carries the host's id.
+        fn typeHostAggregate(context: *const Context, scope: *const Scope, inner: *Scope, n: *ast.Node) Error!void {
+            if (n.star or n.window != none) return error.UnsupportedStatement;
+            const found = hostFunction(context, n) orelse return error.UndefinedFunction;
+            var count: usize = 0;
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) {
+                if (count == value.host_function_args) return overList(context, "arguments in one host function call", value.host_function_args, error.ColumnCapacity);
+                try typeExpr(context, inner, item);
+                if (context.node(item).ty == .unknown) try coerce(context, item, .text);
+                if (n.distinct) try keyCollation(context, item, false);
+                count += 1;
+            }
+            try aggregateInput(context, inner, n, count);
+            if (n.c != none) {
+                inner.window_error = error.WindowingError;
+                try typeExpr(context, inner, n.c);
+                try booleanArgument(context, n.c);
+            }
+            n.kind = .aggregate;
+            n.agg = .host;
+            n.a = n.b;
+            n.b = none;
+            n.integer = found.id;
+            n.ty = if (found.result == .unknown) .text else found.result;
+            n.typmod = -1;
+            n.constant = false;
+            if (scope.saw_aggregate) |flag| flag.* = true;
         }
 
         /// Collection and JSON aggregates (B11 json-agg lane, after
@@ -4255,6 +4329,7 @@ pub fn Binder(comptime config: types.Config) type {
             inner.windows = false;
             inner.window_error=if(scope.inside_window) error.WindowingError else error.GroupingError;
             var kind = kind_in;
+            if (kind == .host) return typeHostAggregate(context, scope, &inner, n);
             // WITHIN GROUP is required for an ordered-set aggregate (42809).
             if (ast.orderedSetAggregate(kind)) return error.WrongObjectType;
             if (ast.collectingAggregate(kind)) {
@@ -4311,6 +4386,8 @@ pub fn Binder(comptime config: types.Config) type {
                     .bool_and, .bool_or => try coerce(context, arg, .boolean),
                     // Every overload is numeric: float8 is preferred.
                     .stddev_pop, .stddev_samp, .var_pop, .var_samp => try coerce(context, arg, .float8),
+                    // A host function's undecided value sums as numeric.
+                    .sum, .avg => if (context.node(arg).kind == .function and context.node(arg).func == .host_function) try coerce(context, arg, .numeric) else return error.AmbiguousFunction,
                     else => return error.AmbiguousFunction,
                 };
                 arg_ty = context.node(arg).ty;
@@ -4445,7 +4522,7 @@ pub fn Binder(comptime config: types.Config) type {
                 // Collection / ordered-set aggregates type elsewhere; as
                 // window functions they are not provided (0A000).
                 .array_agg, .string_agg, .json_agg, .jsonb_agg, .json_object_agg, .jsonb_object_agg,
-                .percentile_cont, .percentile_disc, .mode, .hypothetical_rank, .hypothetical_dense_rank, .hypothetical_percent_rank, .hypothetical_cume_dist, .range_agg, .range_intersect_agg, .xmlagg => return error.UnsupportedStatement,
+                .percentile_cont, .percentile_disc, .mode, .hypothetical_rank, .hypothetical_dense_rank, .hypothetical_percent_rank, .hypothetical_cume_dist, .range_agg, .range_intersect_agg, .xmlagg, .host => return error.UnsupportedStatement,
                 .none => unreachable,
             };
         }
@@ -4687,6 +4764,8 @@ pub fn Binder(comptime config: types.Config) type {
             } else {
                 var kind=aggregateKind(context,n);
                 if(kind==.none) return error.UndefinedFunction;
+                // Host aggregates have no window form (0A000).
+                if(kind==.host) return error.UnsupportedStatement;
                 if(kind==.array_agg or kind==.string_agg) {
                     // B11 wave 4: collecting window aggregates (no ORDER BY
                     // inside, as PostgreSQL: 0A000).
@@ -4949,7 +5028,7 @@ pub fn Binder(comptime config: types.Config) type {
                     return;
                 },
                 // Bound routine calls and variables (B11 wave 3).
-                .routine, .routine_param => {
+                .routine, .routine_param, .host_function => {
                     n.constant = false;
                     return;
                 },
@@ -5021,8 +5100,12 @@ pub fn Binder(comptime config: types.Config) type {
                     if (n.ty == .bpchar) n.typmod = ast.mysql_date_text_typmod;
                     n.constant = listConstant(context, n.b);
                 },
-                .routine, .routine_param => {},
-                .none => return bindRoutineCall(context, n, count),
+                .routine, .routine_param, .host_function => {},
+                .none => return bindRoutineCall(context, n, count) catch |err| {
+                    // No user routine takes it: a host function may.
+                    if (err != error.UndefinedFunction or !try bindHostCall(context, n)) return err;
+                    if (context.report) |report| if (report.active and report.err == error.UndefinedFunction) report.reset();
+                },
                 .aggregate_input => return,
                 // Bound by bindJsonTable only (B11).
                 .json_table, .json_table_passing, .json_table_column, .json_table_nested, .json_table_path_name => return error.Syntax,
@@ -14227,12 +14310,13 @@ pub fn Binder(comptime config: types.Config) type {
         fn registerAgg(context: *const Context, p: *Plan, id: u16) Error!usize {
             const n = context.node(id);
             const variant: u8 = if (jsonAggregate(n.agg)) @intCast(n.integer & 3) else 0;
+            const host: u16 = if (n.agg == .host) @intCast(n.integer) else 0;
             for (p.aggs[0..p.agg_count], 0..) |*agg, index| {
-                if (agg.kind == n.agg and agg.variant == variant and agg.distinct == n.distinct and sameExpr(context, agg.arg, n.a) and sameExpr(context, agg.filter, n.c)) return index;
+                if (agg.kind == n.agg and agg.variant == variant and agg.host == host and agg.distinct == n.distinct and sameExpr(context, agg.arg, n.a) and sameExpr(context, agg.filter, n.c)) return index;
             }
             if (p.agg_count == p.aggs.len) return over(context, .aggregates, error.StatementTooComplex);
             p.aggs[p.agg_count] = .{ .kind = n.agg, .arg = n.a, .filter = n.c, .distinct = n.distinct, .arg_ty = if (n.a == none) .unknown else context.node(n.a).ty, .ty = n.ty, .variant = variant, .typmod = n.typmod,
-                .indeterminate = n.input_ctype == .indeterminate };
+                .indeterminate = n.input_ctype == .indeterminate, .host = host };
             p.agg_count += 1;
             return p.agg_count - 1;
         }

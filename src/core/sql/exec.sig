@@ -14242,7 +14242,7 @@ pub fn Exec(comptime config: types.Config) type {
                     // Collecting aggregates have no fixed-size transition
                     // state: other operators reject them (B11, 0A000).
                     .array_agg, .string_agg, .json_agg, .jsonb_agg, .json_object_agg, .jsonb_object_agg,
-                    .percentile_cont, .percentile_disc, .mode, .hypothetical_rank, .hypothetical_dense_rank, .hypothetical_percent_rank, .hypothetical_cume_dist, .range_agg, .range_intersect_agg, .xmlagg => return error.UnsupportedStatement,
+                    .percentile_cont, .percentile_disc, .mode, .hypothetical_rank, .hypothetical_dense_rank, .hypothetical_percent_rank, .hypothetical_cume_dist, .range_agg, .range_intersect_agg, .xmlagg, .host => return error.UnsupportedStatement,
                     .corr, .covar_pop, .covar_samp, .regr_sxx, .regr_syy, .regr_sxy, .regr_avgx, .regr_avgy, .regr_slope, .regr_intercept, .regr_r2 => {
                         if (comptime config.text_bytes < 16) {
                             return error.WorkspaceCapacity;
@@ -14437,6 +14437,8 @@ pub fn Exec(comptime config: types.Config) type {
                         .json_object_agg, .jsonb_object_agg => agg.variant & 1 != 0 and first_cell.* != .null_value and self.work.cells[slot + 1] == .null_value,
                         .string_agg, .percentile_cont, .percentile_disc, .mode => first_cell.* == .null_value,
                         .hypothetical_rank, .hypothetical_dense_rank, .hypothetical_percent_rank, .hypothetical_cume_dist => false,
+                        // A host aggregate sees every row (NULLs too).
+                        .host => false,
                         // Strict ordinary aggregates skip a NULL argument.
                         else => first_cell.* == .null_value,
                     };
@@ -14508,6 +14510,7 @@ pub fn Exec(comptime config: types.Config) type {
                         return C.percentileCont(sorted, percentile, agg.ty);
                     },
                     .mode => return C.mode(sorted, self.session),
+                    .host => return self.hostAggregate(agg, sorted.handles, layout.values),
                     .hypothetical_rank, .hypothetical_dense_rank, .hypothetical_percent_rank, .hypothetical_cume_dist => {
                         var keys: [24]C.Key = undefined;
                         for (0..layout.keys) |index| keys[index] = .{ .descending = (layout.descending >> @intCast(index)) & 1 != 0, .nulls_first = (layout.nulls_first >> @intCast(index)) & 1 != 0 };
@@ -14528,6 +14531,34 @@ pub fn Exec(comptime config: types.Config) type {
                         return self.finishAggregate(agg, &acc);
                     },
                 }
+            }
+
+            /// One group of a host aggregate (value.HostFunctionHook): its
+            /// rows' values to `step` in order, then `final` (also after a
+            /// failing step, to release the host's state).
+            fn hostAggregate(self: *Query, agg: *const B.Agg, rows: []const u32, values: usize) Error!V.Cell {
+                const hook = self.session.host_functions orelse return error.UndefinedFunction;
+                const step = hook.step orelse return error.UndefinedFunction;
+                const final = hook.final orelse return error.UndefinedFunction;
+                if (values > value_module.host_function_args) return error.ColumnCapacity;
+                var host_cells: [value_module.host_function_args]V.Cell = undefined;
+                var args: [value_module.host_function_args]value_module.HostValue = undefined;
+                var state: u64 = 0;
+                var out: value_module.HostResult = .{};
+                for (rows) |handle| {
+                    for (0..values) |index| {
+                        host_cells[index] = self.work.cells[handle + index];
+                        args[index] = try E.hostArgument(&host_cells[index], self.session);
+                    }
+                    step(hook.ptr, agg.host, &state, args[0..values], &out) catch |err| {
+                        var ignored: value_module.HostResult = .{};
+                        final(hook.ptr, agg.host, &state, &ignored) catch {};
+                        return E.hostFailure(self.session, err, &out);
+                    };
+                }
+                out = .{};
+                final(hook.ptr, agg.host, &state, &out) catch |err| return E.hostFailure(self.session, err, &out);
+                return E.hostCell(out.value, agg.ty, agg.typmod, self.session);
             }
 
             fn aggregate(self: *Query, p: *const B.Plan, agg: *const B.Agg, tuples: Tuples, order: u32, first: usize, end: usize, outer: ?*const E.Context) Error!V.Cell {

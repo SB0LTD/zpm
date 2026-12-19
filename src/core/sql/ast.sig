@@ -295,7 +295,11 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     // `next`) and is the value of the last: evaluated in a loop, with the
     // operands in written order and every operator applied as written, so
     // an expression's depth counts nesting and not the length of a chain.
-    chain, chain_carry };
+    chain, chain_carry,
+    // A call of a function the embedding program defines
+    // (value.HostFunctionHook): `integer` is the host's id, arguments `b`
+    // -> next; evaluation passes their values to the hook.
+    host_function };
 
 /// Nesting depth of JSON_TABLE NESTED PATH clauses (each level evaluates
 /// its own path on the stack); deeper is 54001.
@@ -539,7 +543,11 @@ pub const Agg = enum { none, count, count_star, sum, avg, min, max, bool_and, bo
     xmlagg,
     // ANY_VALUE (T626, wave 5): the first non-null input, any type; a
     // fixed-size transition like min/max, not collecting.
-    any_value };
+    any_value,
+    // An aggregate the embedding program defines (value.HostFunctionHook):
+    // collecting, its group's rows go to the host's step one by one; the
+    // binder's grouped Agg keeps the host's id.
+    host };
 
 /// Aggregates that need their group's whole input (Exec.collectAggregate).
 pub fn collectingAggregate(agg: Agg) bool {
