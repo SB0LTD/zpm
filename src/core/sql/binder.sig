@@ -5392,9 +5392,14 @@ pub fn Binder(comptime config: types.Config) type {
                 const resolved = best_resolver.resolve(routine.return_oid, &failure) orelse return error.TypeMismatch;
                 result = resolved.ty;
                 result_typmod = resolved.typmod;
-            } else {
-                const data = types.typeFromOid(routine.return_oid) orelse return error.UnsupportedStatement;
+            } else if (types.typeFromOid(routine.return_oid)) |data| {
                 result = types.typeOfData(data);
+            } else {
+                // A user result type (a composite, domain or enum type, or an
+                // array of a composite type: aggregates.sql's aggfns).
+                const typed = routineValueType(context, routine.return_oid, routine.return_typmod) orelse return error.UnsupportedStatement;
+                result = typed.ty;
+                result_typmod = if (typed.kind == .builtin) -1 else typed.typmod;
             }
             if (windowed) {
                 // A window aggregate: the arguments stay in n.b, evaluated
@@ -28434,6 +28439,10 @@ pub fn Binder(comptime config: types.Config) type {
         /// `SELECT * FROM source` plan, like UPDATE FROM); ON and every WHEN
         /// condition, SET and INSERT value bind over both.
         fn bindMerge(context: *const Context, merge: *const Ast.Merge, result: *Bound) Error!void {
+            // transformMergeStmt: WITH RECURSIVE is refused before anything
+            // else (0A000).
+            if (merge.with != none and context.pool.queries[merge.with].recursive)
+                return fail(context, error.UnsupportedStatement).message("WITH RECURSIVE is not supported for MERGE statement", .{}).raise();
             // Through a family (Database.familyMerge) each member, and the
             // root for the inserts, is bound as the target in turn.
             const family = context.family_target != null;
@@ -28450,6 +28459,10 @@ pub fn Binder(comptime config: types.Config) type {
                 scope.rels[0].name = toName(context, alias);
                 scope.rels[0].aliased = true;
             }
+            // The statement's WITH list: visible to the sources, the
+            // conditions and the actions' subqueries.
+            var with_env: CteEnv = .{};
+            if (merge.with != none) scope.ctes = try bindDmlWith(context, merge.with, &with_env);
             result.* = .{ .merge = .{ .table = index, .source = none, .on = none } };
             const out = &result.merge;
             if (merge.target_where != none) {

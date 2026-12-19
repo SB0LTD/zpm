@@ -1094,7 +1094,7 @@ pub fn Catalog(comptime config: types.Config) type {
             if (arg.unknown or arg.ty == .unknown) return true;
             if (arg.nominal == oid) return true;
             switch (typed.kind) {
-                .enum_type, .enum_array => {
+                .enum_type, .enum_array, .composite_array => {
                     if (arg.ty != typed.ty or arg.typmod != typed.typmod) return false;
                     exact.* += 2;
                     return true;

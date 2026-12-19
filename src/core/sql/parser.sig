@@ -5419,6 +5419,13 @@ pub fn Parser(comptime config: types.Config) type {
                 dest.* = .{ .delete = out };
                 return;
             }
+            if (self.rawWord("merge")) {
+                try self.advance();
+                var out = try self.merge();
+                out.with = with;
+                dest.* = .{ .merge = out };
+                return;
+            }
             return error.Syntax;
         }
 
@@ -5490,7 +5497,7 @@ pub fn Parser(comptime config: types.Config) type {
                 }
                 // WITH ... INSERT / UPDATE / DELETE at the top level (B12
                 // wave 7): topQuery parses the statement.
-                if (self.recursion == 1 and self.with_dml == none and (self.isWord("INSERT") or self.isWord("UPDATE") or self.isWord("DELETE"))) {
+                if (self.recursion == 1 and self.with_dml == none and (self.isWord("INSERT") or self.isWord("UPDATE") or self.isWord("DELETE") or self.rawWord("merge"))) {
                     const with = try self.pool.newQuery();
                     const block = &self.pool.queries[with];
                     block.ctes = try self.pool.cteRun(cte_slots[0..cte_count]);

@@ -8,8 +8,9 @@
 //! and typmod and an enum's identity never change after CREATE, so any
 //! catalog version of the type answers (a routine keeps its types alive).
 const types = @import("types.sig");
+const row_types = @import("row_types.sig");
 
-pub const Kind = enum { builtin, composite, domain, domain_array, enum_type, enum_array, base_type, base_array };
+pub const Kind = enum { builtin, composite, domain, domain_array, enum_type, enum_array, base_type, base_array, composite_array };
 
 pub const ValueType = struct {
     kind: Kind = .builtin,
@@ -65,7 +66,11 @@ pub fn resolve(items: anytype, oid: u32, typmod: i32) ?ValueType {
             }
             if (find(items, .enum_type, oid - 1) != null) return .{ .kind = .enum_array, .ty = types.arrayType(.enum_value).?, .typmod = @intCast(oid - 1) };
             if (find(items, .base_type, oid - 1) != null) return .{ .kind = .base_array, .ty = types.arrayType(baseValueOf(items, oid - 1)).?, .typmod = @intCast(oid - 1) };
+            // An array of a composite type or of a table's row type: a
+            // record[] whose typmod is the element type (as such a column).
+            if (find(items, .composite_type, oid - 1) != null) return .{ .kind = .composite_array, .ty = types.arrayType(.record).?, .typmod = @intCast(oid - 1) };
         }
+        if (row_types.relationOfArrayType(oid)) |relation| return .{ .kind = .composite_array, .ty = types.arrayType(.record).?, .typmod = @intCast(row_types.rowTypeOf(relation)) };
     }
     const typed = types.oidType(oid, typmod) orelse return null;
     const user = typed.ty == .record and oid >= first_oid;
