@@ -1796,6 +1796,9 @@ pub fn Ast(comptime config: types.Config) type {
             /// MERGE INTO ONLY: the named table alone, not its inheritance
             /// children.
             only: bool = false,
+            /// `WITH ... MERGE` (PostgreSQL 15+): the WITH list's block, as
+            /// Update.with.
+            with: u16 = none,
         };
 
         /// REFRESH MATERIALIZED VIEW name [WITH [NO] DATA]; `query` is the

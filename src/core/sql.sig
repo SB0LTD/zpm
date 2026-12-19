@@ -7109,6 +7109,13 @@ pub fn Database(comptime config: Config) type {
                     try self.lockSources(slot);
                     // MERGE is not supported for relations with rules (0A000).
                     if (self.anyRule(merge.table, snap)) return self.mergeRules(merge.table);
+                    // WITH (INSERT / UPDATE / DELETE ... RETURNING) MERGE: the
+                    // WITH entries run first. Their rows are pinned where a
+                    // MERGE RETURNING list collects its own (0A000 together).
+                    if (self.workspace.plans.dml_len != 0) {
+                        if (merge.returning.count != 0) return error.UnsupportedStatement;
+                        try self.modifyingCtes(slot, source, snap);
+                    }
                     var returned: MergeReturned = .{};
                     if (merge.returning.count != 0) {
                         // Subqueries in a MERGE RETURNING list would reset
@@ -7413,7 +7420,7 @@ pub fn Database(comptime config: Config) type {
             const ddl_mark = self.ddl.len;
             defer self.ddl.len = ddl_mark;
             var bound: B.Bound = undefined;
-            _ = try self.bindFamily(original, mode, root, snap, &bound, through);
+            const root_source = try self.bindFamily(original, mode, root, snap, &bound, through);
             // RETURNING through a family: each member's list is bound in
             // its own numbering, so every leaf must number its columns as
             // the root does (0A000 otherwise).
@@ -7440,6 +7447,12 @@ pub fn Database(comptime config: Config) type {
             self.workspace.security_check = ast.none;
             try self.lockTable(slot, root, .row_exclusive);
             if (self.anyRule(root, snap)) return self.mergeRules(root);
+            // Data-modifying WITH entries run once, first (as familyMutation).
+            if (self.workspace.plans.dml_len != 0) {
+                if (returns) return error.UnsupportedStatement;
+                try self.lockSources(slot);
+                try self.modifyingCtes(slot, root_source, snap);
+            }
             var kinds = [3]bool{ false, false, false };
             for (bound.merge.whens[0..bound.merge.when_count]) |*when| switch (when.action) {
                 .insert => kinds[0] = true,
