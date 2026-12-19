@@ -13467,7 +13467,12 @@ pub fn Binder(comptime config: types.Config) type {
             }
             const body = &context.pool.queries[cte.query];
             if (q.recursive and body.set_op == .@"union" and body.cte_count == 0) {
-                if (body.order_count != 0 or body.limit != 0xffffffffffffffff or body.offset != 0) return error.UnsupportedStatement;
+                // ORDER BY on the recursive body (SQLite's queue order) and
+                // FETCH ... WITH TIES are refused (0A000); LIMIT / OFFSET are
+                // bound below with SQLite's meaning (a superset: PostgreSQL
+                // refuses them).
+                if (body.order_count != 0) return fail(context, error.UnsupportedStatement).message("ORDER BY in a recursive query is not implemented", .{}).raise();
+                if (body.with_ties) return fail(context, error.UnsupportedStatement).message("FETCH ... WITH TIES in a recursive query is not implemented", .{}).raise();
                 const plan_id = try newPlan(context);
                 // The non-recursive term sees the query only to reject a
                 // reference to it (42P19).
@@ -13535,6 +13540,20 @@ pub fn Binder(comptime config: types.Config) type {
                 adoptOuter(p, l);
                 adoptOuter(p, r);
                 if (!plans.ctes[id].referenced) plans.ctes[id].recursive = false;
+                // LIMIT / OFFSET on the compound body (SQLite's recursive-CTE
+                // LIMIT, lang_with.html): the executor stops the recursion
+                // once OFFSET + LIMIT rows were made and keeps the rows after
+                // OFFSET (Exec.materializeCteBody). Expressions, parameters
+                // included, are evaluated once per execution; they may not
+                // read a column of an enclosing query.
+                try checkCounts(body, p);
+                var count_scope: Scope = .{ .parent = parent, .plan = plan_id, .ctes = local };
+                try bindCounts(context, &count_scope, body, p);
+                if (referencesOuter(context, p.limit_expr) or referencesOuter(context, p.offset_expr))
+                    return fail(context, error.UnsupportedStatement).message("LIMIT or OFFSET of a recursive query cannot reference an outer query's column", .{}).raise();
+                const counted = p.limit != 0xffffffffffffffff or p.offset != 0 or p.limit_expr != none or p.offset_expr != none;
+                if (counted and (cte.search.present or cte.cycle.present))
+                    return fail(context, error.UnsupportedStatement).message("LIMIT or OFFSET in a recursive query with SEARCH or CYCLE is not implemented", .{}).raise();
                 if (cte.search.present or cte.cycle.present) {
                     // PostgreSQL: WITH query is not recursive (42601).
                     if (!plans.ctes[id].recursive) return error.Syntax;

@@ -16459,13 +16459,26 @@ pub fn Exec(comptime config: types.Config) type {
                     state.state = .done;
                     return state.rows;
                 }
+                // LIMIT / OFFSET on the recursive body (SQLite's meaning,
+                // lang_with.html): evaluated once, the recursion stops once
+                // OFFSET + LIMIT rows were made (the last step is cut to
+                // that), and the first OFFSET rows feed the recursion but
+                // are not output. The binder refuses them with SEARCH/CYCLE.
+                if (p.limit_expr != none or p.offset_expr != none) try self.resolveCounts(p, outer);
+                if (p.limit == 0) {
+                    state.rows = .{};
+                    state.state = .done;
+                    return state.rows;
+                }
+                const budget: u64 = p.offset +| p.limit;
                 var at = self.mark();
                 var seed = try self.run(p.left, outer);
                 if (!p.set_all) seed = try self.fresh(.{}, seed, width);
+                if (seed.count > budget) seed.count = @intCast(budget);
                 var result = try self.persist(seed, width);
                 self.release(at);
                 var working = result;
-                while (true) {
+                while (result.count < budget) {
                     state.state = .iterating;
                     try self.session.checkpoint();
                     state.working = working;
@@ -16476,10 +16489,16 @@ pub fn Exec(comptime config: types.Config) type {
                         self.release(at);
                         break;
                     }
+                    const room = budget - result.count;
+                    if (step.count > room) step.count = @intCast(room);
                     const added = try self.persist(step, width);
                     self.release(at);
                     result = try self.concatPersistent(result, added);
                     working = added;
+                }
+                if (p.offset != 0) {
+                    const skipped: u32 = @intCast(@min(p.offset, result.count));
+                    result = .{ .start = result.start + skipped, .count = result.count - skipped };
                 }
                 state.rows = result;
                 state.state = .done;
