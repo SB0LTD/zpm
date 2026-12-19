@@ -893,7 +893,7 @@ pub fn Rows(comptime config: types.Config) type {
                 fn relationUpdatable(self: *Self, oid: u32, triggers: bool, column: usize) u8 {
                     var current = self.visibleTable(oid) orelse return 0;
                     const Columns = std.StaticBitSet(config.columns);
-                    var include: Columns = .initEmpty();
+                    var include: Columns = .empty;
                     var limited = column != 0;
                     if (limited) {
                         if (column > config.columns) return 0;
@@ -912,7 +912,7 @@ pub fn Rows(comptime config: types.Config) type {
                         events |= mask & own;
                         if (own == all_events or current.relkind != 'v') return events;
                         const shape = self.autoUpdatable(current) orelse return events;
-                        var updatable: Columns = .initEmpty();
+                        var updatable: Columns = .empty;
                         for (0..@min(current.column_count, config.columns)) |index| {
                             if (shape.plain[index] and (!limited or include.isSet(index))) updatable.set(index);
                         }
@@ -920,7 +920,7 @@ pub fn Rows(comptime config: types.Config) type {
                         const base = self.visibleTable(shape.base) orelse return events;
                         // adjust_view_column_set: the base columns of the
                         // updatable ones.
-                        include = .initEmpty();
+                        include = .empty;
                         var iterator = updatable.iterator(.{});
                         while (iterator.next()) |index| {
                             if (shape.source[index] != no_source) include.set(shape.source[index]);
