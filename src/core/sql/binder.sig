@@ -14457,8 +14457,10 @@ pub fn Binder(comptime config: types.Config) type {
                 if (!(pending.kind == .column and pending.name.len == 0 and !pending.star)) try typeExpr(context, scope, item);
                 const field = context.node(item);
                 // A record field nests (records lane; depth checked when
-                // the value is built).
-                if (field.ty == .record and field.kind == .row_constructor) try anonymousFields(context, item);
+                // the value is built). Its untyped fields stay untyped until
+                // the row meets its type (coerce_record_to_complex reads
+                // ROW(NULL, 4.4) as a complex), or read as text in an
+                // anonymous record (anonymousFields).
                 if (field.ty == .void) return error.UndefinedFunction;
                 constant = constant and isConstant(context, item);
                 count += 1;
@@ -14584,11 +14586,14 @@ pub fn Binder(comptime config: types.Config) type {
             n.collation_state = .none;
         }
 
-        /// An anonymous record's untyped fields read as text.
+        /// An anonymous record's untyped fields read as text, those of the
+        /// anonymous rows nested in it too.
         fn anonymousFields(context: *const Context, id: u16) Error!void {
             var item = context.node(id).b;
             while (item != none) : (item = context.node(item).next) {
-                if (context.node(item).ty == .unknown) try coerce(context, item, .text);
+                const field = context.node(item);
+                if (field.ty == .unknown) try coerce(context, item, .text);
+                if (field.ty == .record and field.kind == .row_constructor and field.typmod <= 0) try anonymousFields(context, item);
             }
         }
 
