@@ -5302,7 +5302,13 @@ pub fn Storage(comptime config: types.Config) type {
             exclusive.require();
             const bank = table.key_index[0..];
             if (columns.len == 0 or bank.len == 0 or bank.len & (bank.len - 1) != 0) return error.IndexCapacity;
-            for (bank) |entry| if (entry != 0) return error.IndexCapacity;
+            // Without a scalar primary key the bank holds no live entries;
+            // a reused slot (an ALTER TABLE rewrite copy, a dropped table's
+            // slot) can still carry its previous table's: they are stale,
+            // not a full index (ADD PRIMARY KEY (a, b) was 54000).
+            if (table.primary_column != null) {
+                for (bank) |entry| if (entry != 0) return error.IndexCapacity;
+            } else @memset(bank, 0);
             defer @memset(bank, 0);
             var entries: usize = 0;
             for (0..table.row_high) |row| {
