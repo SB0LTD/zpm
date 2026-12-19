@@ -413,6 +413,15 @@ pub fn Parser(comptime config: types.Config) type {
                 if (!try self.takeWord("FOR")) return error.Syntax;
                 if (!(self.isWord("SELECT") or self.isWord("WITH") or self.isWord("VALUES") or self.isWord("TABLE"))) return error.Syntax;
             }
+            // EXPLAIN EXECUTE name [(args)] (ExplainExecuteQuery): the
+            // prepared query's plan, its parameters the arguments' values.
+            if (self.rawWord("execute")) {
+                if (explain.json) return error.UnsupportedStatement;
+                try self.statementInto(&dest.command);
+                if (!(dest.command == .session and dest.command.session == .execute)) return error.UnsupportedStatement;
+                dest.explain = explain;
+                return;
+            }
             if (!self.queryWord() and !(self.isSymbol(.lparen) and try self.parenthesizedQuery(false))) return error.UnsupportedStatement;
             try self.statementInto(&dest.command);
             const root = switch (dest.command) {
@@ -3835,11 +3844,11 @@ pub fn Parser(comptime config: types.Config) type {
         }
 
         /// Catalog types without a keyword of their own, written bare
-        /// (xid, pg_snapshot, txid_snapshot).
+        /// (xid, pg_snapshot, txid_snapshot, aclitem).
         fn catalogPlainWord(source: []const u8, token: Token) bool {
             if (token.kind != .word or token.keyword != .none) return false;
             const raw = token.raw(source);
-            return types.keyword(raw, "xid") or types.keyword(raw, "pg_snapshot") or types.keyword(raw, "txid_snapshot") or
+            return types.keyword(raw, "xid") or types.keyword(raw, "pg_snapshot") or types.keyword(raw, "txid_snapshot") or types.keyword(raw, "aclitem") or
                 types.keyword(raw, "regoper") or types.keyword(raw, "regoperator") or types.keyword(raw, "regcollation") or
                 types.keyword(raw, "regconfig") or types.keyword(raw, "regdictionary");
         }

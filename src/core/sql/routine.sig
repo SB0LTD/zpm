@@ -5533,7 +5533,7 @@ pub fn Routines(comptime config: types.Config) type {
                                 // not the text cast's true / false).
                                 self.noteExpression(spans[next], false);
                                 var from: types.Type = .unknown;
-                                const raw = try self.host.routineEvaluateTyped(self.frame, self.source, spans[next].start, spans[next].end, null, &from);
+                                const raw = try self.host.routineEvaluateOutput(self.frame, self.source, spans[next].start, spans[next].end, &from);
                                 next += 1;
                                 if (raw == .boolean) {
                                     piece = if (raw.boolean) "t" else "f";

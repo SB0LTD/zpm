@@ -6685,6 +6685,7 @@ pub fn Database(comptime config: Config) type {
             }
             try self.session.checkpoint();
             if (explain != null and self.dialect != .postgres) return error.UnsupportedStatement;
+            if (explain) |options| if (parsed.* == .session and parsed.session == .execute) return self.explainPrepared(slot, original, &parsed.session.execute, snap, result, mode, options);
             switch (parsed.*) {
                 .control => |command| return self.runControl(slot, original, command, snap, result),
                 .session => |*command| return self.runSession(slot, original, command, snap, result, mode),
@@ -32909,13 +32910,27 @@ pub fn Database(comptime config: Config) type {
             // An expression key's text is not kept: no DETAIL then.
             var plain = true;
             for (columns) |column| plain = plain and column < table.column_count;
-            if (plain) {
+            if (plain and self.keyDescribable(table, columns)) {
                 self.messages.put(.detail, "Key ");
                 self.appendKey(table, columns, cells, columns);
                 self.messages.append(.detail, " already exists.");
             }
             _ = self.amendFailure(error.PrimaryKeyViolation).schema(self.namespaceName(table.namespace)).table(table.name.slice()).constraint(name);
             return error.PrimaryKeyViolation;
+        }
+
+        /// BuildIndexValueDescription's and ri_ReportViolation's check: a
+        /// key's values are shown only when row security does not apply to
+        /// the current user and it may SELECT the table or every key column.
+        fn keyDescribable(self: *const Self, table: *const S.Table, columns: []const S.ColumnNumber) bool {
+            const role = self.session.role;
+            const snap = self.seq_snap;
+            if (self.catalog_objects.rowSecurity(role, table.oid, snap)) return false;
+            if (self.catalog_objects.tablePrivileges(role, table.oid, CO.priv_select, snap)) return true;
+            for (columns) |column| {
+                if (self.catalog_objects.columnPrivilegeMask(role, table.oid, column, snap) & CO.priv_select == 0) return false;
+            }
+            return true;
         }
 
         /// _bt_load's 23505 building a unique index over existing rows:
@@ -32983,9 +32998,11 @@ pub fn Database(comptime config: Config) type {
         noinline fn foreignKeyViolation(self: *Self, table: *const S.Table, constraint: *const S.Constraint, cells: *const E.Row, snap: Snapshot) Error {
             const parent_name: []const u8 = if (self.visibleTableSlot(constraint.ref_oid, snap)) |index| self.tables[index].name.slice() else "";
             _ = self.raiseWith(error.ForeignKeyViolation).message("insert or update on table \"{s}\" violates foreign key constraint \"{s}\"", .{ table.name.slice(), constraint.name.slice() });
-            self.messages.put(.detail, "Key ");
-            self.appendKey(table, constraint.keyColumns(), cells, constraint.keyColumns());
-            self.messages.appendPrint(.detail, " is not present in table \"{s}\".", .{parent_name});
+            if (self.keyDescribable(table, constraint.keyColumns())) {
+                self.messages.put(.detail, "Key ");
+                self.appendKey(table, constraint.keyColumns(), cells, constraint.keyColumns());
+                self.messages.appendPrint(.detail, " is not present in table \"{s}\".", .{parent_name});
+            } else self.messages.print(.detail, "Key is not present in table \"{s}\".", .{parent_name});
             _ = self.amendFailure(error.ForeignKeyViolation).schema(self.namespaceName(table.namespace)).table(table.name.slice()).constraint(constraint.name.slice());
             return error.ForeignKeyViolation;
         }
@@ -33012,9 +33029,11 @@ pub fn Database(comptime config: Config) type {
             }
             _ = self.raiseWith(err).message("update or delete on table \"{s}\" violates {s}foreign key constraint \"{s}\" on table \"{s}\"", .{
                 parent.name.slice(), if (restrict) "RESTRICT setting of " else "", constraint.name.slice(), child.name.slice() });
-            self.messages.put(.detail, "Key ");
-            self.appendKey(parent, constraint.refColumns(), old, constraint.refColumns());
-            self.messages.appendPrint(.detail, " is {s}referenced from table \"{s}\".", .{ if (restrict) "" else "still ", child.name.slice() });
+            if (self.keyDescribable(parent, constraint.refColumns())) {
+                self.messages.put(.detail, "Key ");
+                self.appendKey(parent, constraint.refColumns(), old, constraint.refColumns());
+                self.messages.appendPrint(.detail, " is {s}referenced from table \"{s}\".", .{ if (restrict) "" else "still ", child.name.slice() });
+            } else self.messages.print(.detail, "Key is {s}referenced from table \"{s}\".", .{ if (restrict) "" else "still ", child.name.slice() });
             _ = self.amendFailure(err).schema(self.namespaceName(child.namespace)).table(child.name.slice()).constraint(constraint.name.slice());
             return err;
         }
@@ -39367,6 +39386,33 @@ pub fn Database(comptime config: Config) type {
             };
         }
 
+        /// EXPLAIN EXECUTE (ExplainExecuteQuery): the prepared query is
+        /// explained (with ANALYZE, run) as EXPLAIN of its text would be,
+        /// its parameters the arguments' values. EXPLAIN of anything but a
+        /// query is not supported here, as at the top level.
+        fn explainPrepared(self: *Self, slot: u16, source: []const u8, command: anytype, snap: Snapshot, result: *Result, mode: ParseMode, options: P.Explain) Error!void {
+            const state = self.sessionState();
+            var params: B.Parameters = .{};
+            const prepared = try self.preparedArguments(source, command.name, command.args, command.count, snap, mode, &params);
+            const text = state.preparedSource(prepared);
+            var inner: A.Statement = undefined;
+            try P.parseInto(text, self.workspace.pool(), .{ .mode = mode, .dialect = self.dialect }, &inner);
+            switch (inner) {
+                .select, .query => {},
+                else => return error.UnsupportedStatement,
+            }
+            self.active_params = &params;
+            self.session.params = @ptrCast(&self.param_values);
+            defer {
+                self.active_params = null;
+                self.session.params = null;
+            }
+            self.body(slot, text, &inner, snap, result, .{ .mode = mode, .explain = options }) catch |err| {
+                self.messages.position = 0;
+                return err;
+            };
+        }
+
         /// EXECUTE's prepared statement and its argument values (in
         /// param_values): 26000 for an unknown name, 42601 for a wrong count.
         fn preparedArguments(self: *Self, source: []const u8, ident: ast.Ident, args: u16, count: usize, snap: Snapshot, mode: ParseMode, params: *B.Parameters) Error!*const Sess.Prepared {
@@ -39690,6 +39736,17 @@ pub fn Database(comptime config: Config) type {
         /// routineEvaluate that also reports the expression's type (EXECUTE
         /// ... USING, B11 wave 5).
         pub fn routineEvaluateTyped(self: *Self, frame: *R.Frame, source: []const u8, start: usize, end: usize, goal: ?*const V.Column, ty: ?*types.Type) Error!V.Cell {
+            return self.routineEvaluateAs(frame, source, start, end, goal, ty, false);
+        }
+
+        /// RAISE's arguments: as routineEvaluateTyped, but a reg-typed
+        /// value (`TG_RELID::regclass`) is its output function's text, the
+        /// object's name, as exec_stmt_raise prints each argument.
+        pub fn routineEvaluateOutput(self: *Self, frame: *R.Frame, source: []const u8, start: usize, end: usize, ty: *types.Type) Error!V.Cell {
+            return self.routineEvaluateAs(frame, source, start, end, null, ty, true);
+        }
+
+        fn routineEvaluateAs(self: *Self, frame: *R.Frame, source: []const u8, start: usize, end: usize, goal: ?*const V.Column, ty: ?*types.Type, output: bool) Error!V.Cell {
             const pool = self.workspace.pool();
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
@@ -39712,7 +39769,7 @@ pub fn Database(comptime config: Config) type {
                 poolRestore(pool, mark);
                 return self.routineQueryValue(frame, source[start..end], goal, ty);
             }
-            return self.routineValue(frame, source, id, mark.len, goal, ty);
+            return self.routineValueAs(frame, source, id, mark.len, goal, ty, output);
         }
 
         /// `SELECT expr` as a statement of the routine: its one value,
@@ -39746,6 +39803,10 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn routineValue(self: *Self, frame: *R.Frame, source: []const u8, id: u16, low: usize, goal: ?*const V.Column, ty: ?*types.Type) Error!V.Cell {
+            return self.routineValueAs(frame, source, id, low, goal, ty, false);
+        }
+
+        fn routineValueAs(self: *Self, frame: *R.Frame, source: []const u8, id: u16, low: usize, goal: ?*const V.Column, ty: ?*types.Type, output: bool) Error!V.Cell {
             // A volatile routine's expression sees every earlier change of
             // its transaction (PostgreSQL: CommandCounterIncrement and a new
             // snapshot per evaluation); STABLE / IMMUTABLE keep the caller's.
@@ -39757,7 +39818,16 @@ pub fn Database(comptime config: Config) type {
             var context = self.bindContext(source, .standard, self.routine_snap);
             context.plans = null;
             context.variables = &frame.variables;
-            const bound = try B.bindRoutineExpression(&context, id, goal);
+            var bound = try B.bindRoutineExpression(&context, id, goal);
+            if (output) {
+                const pool = self.workspace.pool();
+                const reg = pool.nodes[bound].reg;
+                if (pool.nodes[bound].ty == .oid and reg != .none) {
+                    const out_id = try pool.add(.{ .kind = .function, .func = ast.regOutFunc(reg), .integer = @intFromEnum(reg), .b = bound, .ty = .text, .typmod = -1 });
+                    try pool.raise(out_id, bound);
+                    bound = out_id;
+                }
+            }
             if (ty) |out| out.* = self.workspace.pool().nodes[bound].ty;
             var ctx = self.evalContext(source);
             ctx.frame = frame.evalFrame();

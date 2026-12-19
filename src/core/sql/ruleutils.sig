@@ -1177,7 +1177,20 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 .int_literal => try setType(n, if (n.integer >= -2147483648 and n.integer <= 2147483647) R.INT4 else R.INT8, -1),
                 .decimal_literal => try setType(n, R.NUMERIC, -1),
                 .column => {
-                    if (n.star) return error.UnsupportedStatement;
+                    if (n.star) {
+                        // A trigger WHEN's whole-row `old.*` / `new.*`
+                        // (a whole-row Var of the OLD / NEW entry).
+                        if (n.qualifier.len == 0) return error.UnsupportedStatement;
+                        const qualifier = self.ident(n.qualifier);
+                        for (scope.rtes[0..scope.count], 0..) |*rte, rte_index| {
+                            if ((rte.kind == .old or rte.kind == .new) and types.same(rte.refname.slice(), qualifier.slice())) {
+                                n.relation = @intCast(rte_index);
+                                n.level = 0;
+                                return setType(n, R.RECORD, -1);
+                            }
+                        }
+                        return error.UnsupportedStatement;
+                    }
                     // A star-expanded column is bound already.
                     if (n.name.len == 0) return;
                     const qualifier = if (n.qualifier.len != 0) self.ident(n.qualifier) else null;
@@ -1197,6 +1210,12 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 },
                 .binary => {
                     if (n.op == .is_distinct or n.op == .is_not_distinct) {
+                        // Two whole rows compare with record_eq (no cast shown).
+                        if (self.node(n.a).kind == .column and self.node(n.a).star and self.node(n.b).kind == .column and self.node(n.b).star) {
+                            try self.expr(scope, n.a);
+                            try self.expr(scope, n.b);
+                            return setType(n, R.BOOL, -1);
+                        }
                         try self.binaryOperator(scope, id, "=");
                         return setType(n, R.BOOL, -1);
                     }
@@ -2293,6 +2312,11 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 var scope = self.scope orelse return error.UnsupportedStatement;
                 var level = n.level;
                 while (level > 0) : (level -= 1) scope = scope.parent orelse return error.UnsupportedStatement;
+                // A whole-row Var: `refname.*`.
+                if (n.star) {
+                    try self.quote(displayName(&scope.rtes[n.relation]));
+                    return self.add(".*");
+                }
                 var at: u8 = n.relation;
                 var column: usize = n.column;
                 while (scope.rtes[at].kind == .join) {
