@@ -11325,6 +11325,8 @@ pub fn Binder(comptime config: types.Config) type {
                     while (item != none) : (item = context.node(item).next) {
                         try typeExpr(context, scope, item);
                         try regLiteral(context, item, context.node(n.a).reg);
+                        // `proargtypes IN ('26 23', ...)`: oidvectorin.
+                        if (context.node(item).ty == .unknown) vectorLiteral(context, item, n.a);
                         unsigned = unsigned or context.node(item).ty == .mysql_bigint_unsigned;
                         base_operand = base_operand or types.userBaseType(context.node(item).ty);
                     }
