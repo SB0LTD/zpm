@@ -3044,8 +3044,14 @@ pub fn Binder(comptime config: types.Config) type {
                 try coerce(context, a.*, .text);
                 return coerce(context, b.*, .text);
             }
-            if (left == .unknown) return coerce(context, a.*, right);
-            if (right == .unknown) return coerce(context, b.*, left);
+            if (left == .unknown) {
+                vectorLiteral(context, a.*, b.*);
+                return coerce(context, a.*, right);
+            }
+            if (right == .unknown) {
+                vectorLiteral(context, b.*, a.*);
+                return coerce(context, b.*, left);
+            }
             if (left == .json or right == .json or left == .jsonpath or right == .jsonpath or left == .refcursor or right == .refcursor) return error.UndefinedFunction;
             // point and box have no ordinary comparison operators here.
             if (geometricType(left) or geometricType(right) or left == .xml or right == .xml) return error.UndefinedFunction;
@@ -3065,6 +3071,13 @@ pub fn Binder(comptime config: types.Config) type {
             const date_typmod = if (target == .timestamp or target == .timestamptz) ast.date_compare_typmod else -1;
             a.* = try convert(context, a.*, target, if (left == .date) date_typmod else -1, .implicit);
             b.* = try convert(context, b.*, target, if (right == .date) date_typmod else -1, .implicit);
+        }
+
+        /// An untyped literal compared with an int2vector / oidvector reads
+        /// with the vector input (`proargtypes <> ''`: oidvectorin).
+        fn vectorLiteral(context: *const Context, literal: u16, other: u16) void {
+            const typmod = outputTypmod(context, other);
+            if (typmod == ast.int2vector_typmod or typmod == ast.oidvector_typmod) context.node(literal).typmod = typmod;
         }
 
         /// `x::regclass IN ('a', 'b')`: the list's common type is the reg
@@ -9796,7 +9809,8 @@ pub fn Binder(comptime config: types.Config) type {
             while (l != none and r != none) { l = context.node(l).next; r = context.node(r).next; }
             if (l != none or r != none) return fail(context, error.Syntax).message("unequal number of entries in row expressions", .{}).raise();
             if (left == none) {
-                if (n.op != .is_distinct and n.op != .is_not_distinct) return fail(context, error.UnsupportedStatement).message("cannot compare rows of zero length", .{}).raise();
+                // make_row_comparison_op: at the operator.
+                if (n.op != .is_distinct and n.op != .is_not_distinct) return (if (n.text.start > 0) failAt(context, error.UnsupportedStatement, n.text.start - 1) else fail(context, error.UnsupportedStatement)).message("cannot compare rows of zero length", .{}).raise();
 
                 n.* = .{ .kind = .bool_literal, .boolean = n.op == .is_not_distinct, .ty = .boolean, .constant = true, .next = n.next, .name = n.name };
                 return;
@@ -10687,6 +10701,14 @@ pub fn Binder(comptime config: types.Config) type {
             return builder.raise();
         }
 
+        /// Where to look for a node's COLLATE keyword: its first token, in
+        /// the client's statement only (stored text is appended after it).
+        fn collateFrom(context: *const Context, id: u16) ?usize {
+            const start = frameStart(context, id) orelse return null;
+            if (context.stored_source_start != 0 and start >= context.stored_source_start) return null;
+            return start;
+        }
+
         fn collateKeyword(source: []const u8, from: usize) ?usize {
             return keywordAfter(source, from, "collate");
         }
@@ -10794,7 +10816,7 @@ pub fn Binder(comptime config: types.Config) type {
             // A chain and its carries take the collation of a run (typeChain).
             if (n.kind == .function and (n.func == .chain or n.func == .chain_carry)) return;
             if (n.collate_clause) {
-                if (!collation.collatable(n.ty)) return notCollatable(context, n.ty, null);
+                if (!collation.collatable(n.ty)) return notCollatable(context, n.ty, collateFrom(context, id));
                 switch (n.collation_state) {
                     .pending => {
                         n.collation = try resolveCollationName(context, n.collation);
@@ -10817,7 +10839,11 @@ pub fn Binder(comptime config: types.Config) type {
                     if (node.collation_state == .explicit and into.state == .explicit and node.collation != into.oid) {
                         const first = collation.nameOfOid(into.oid);
                         const second = collation.nameOfOid(node.collation);
-                        if (first.len != 0 and second.len != 0) return fail(c, error.CollationMismatch).message("collation mismatch between explicit collations \"{s}\" and \"{s}\"", .{ first, second }).raise();
+                        if (first.len != 0 and second.len != 0) {
+                            // At the second COLLATE clause (its location).
+                            const builder = if (if (node.collate_clause) collateFrom(c, child) else null) |start| (if (collateKeyword(c.source, start)) |at| failAt(c, error.CollationMismatch, at) else fail(c, error.CollationMismatch)) else fail(c, error.CollationMismatch);
+                            return builder.message("collation mismatch between explicit collations \"{s}\" and \"{s}\"", .{ first, second }).raise();
+                        }
                     }
                     try into.add(node.collation, node.collation_state);
                 }
@@ -13322,6 +13348,25 @@ pub fn Binder(comptime config: types.Config) type {
             }).hint("Cast the output of the non-recursive term to the correct type.", .{}).raise();
         }
 
+        /// analyzeCTE's collation rule: the union of the terms must keep the
+        /// non-recursive term's collation (42P21, at its column).
+        fn recursiveColumnCollation(context: *const Context, l: *const Plan, r: *const Plan, column: usize, name: []const u8) Error!void {
+            const left = branchCollation(context, l, column);
+            if (left.state != .implicit and left.state != .explicit) return;
+            var merged = left;
+            const right = branchCollation(context, r, column);
+            // Two explicit collations are the set operation's own error.
+            merged.add(right.oid, right.state) catch return;
+            if (merged.state != .implicit and merged.state != .explicit) return;
+            if (merged.oid == left.oid) return;
+            const first = collation.nameOfOid(left.oid);
+            const second = collation.nameOfOid(merged.oid);
+            if (first.len == 0 or second.len == 0) return error.CollationMismatch;
+            const located = if (leftmostStart(context, l.targets[column])) |offset| failAt(context, error.CollationMismatch, offset) else fail(context, error.CollationMismatch);
+            return located.message("recursive query \"{s}\" column {d} has collation \"{s}\" in non-recursive term but collation \"{s}\" overall", .{ name, column + 1, first, second })
+                .hint("Use the COLLATE clause to set the collation of the non-recursive term.", .{}).raise();
+        }
+
         /// The source offset of an expression's leftmost column (exprLocation
         /// of a column or a cast of one), if any.
         /// exprLocation of a subscript: a literal's or a column's start.
@@ -14253,7 +14298,15 @@ pub fn Binder(comptime config: types.Config) type {
             const layout = (try rowLayout(context, oid, &buffer)) orelse return error.UndefinedObject;
             if (E.longLiteral(context.node(id).text)) return error.TextCapacity;
             const text = E.literalText(context.source, context.node(id).text);
-            _ = try Io.parseRecord(text.slice(), oid, layout, context.session);
+            _ = Io.parseRecord(text.slice(), oid, layout, context.session) catch |err| {
+                // Located at the literal, as coerce_type's errposition
+                // callback places the input function's errors.
+                if (context.report) |report| if (report.active and report.err == err) {
+                    const quote = quotedStart(context.source, context.node(id).text);
+                    if (context.stored_source_start == 0 or quote < context.stored_source_start) report.at(quote);
+                };
+                return err;
+            };
         }
 
         /// The row type of the table or view named `name` in `namespace`.
@@ -17506,7 +17559,7 @@ pub fn Binder(comptime config: types.Config) type {
                 try orderableType(p.tys[index]);
                 // A column whose rows' collations conflict has none: sorting
                 // it is 42P22 (B11 wave 6).
-                if (collation.collatable(p.tys[index]) and p.collations[index] == collation.none_oid) return error.IndeterminateCollation;
+                if (collation.collatable(p.tys[index]) and p.collations[index] == collation.none_oid) return indeterminateComparison(context);
                 // A repeated column sorts nothing more: the list stays
                 // within the plan's columns however long ORDER BY is.
                 try usingOperator(context, key, p.tys[index]);
@@ -17643,6 +17696,7 @@ pub fn Binder(comptime config: types.Config) type {
                     const rt = r.tys[column];
                     const lt = p.tys[column];
                     if (plans.ctes[id].referenced) try recursiveColumnType(context, l, r, column, plans.ctes[id].name.slice());
+                    if (plans.ctes[id].referenced and rt == lt and collation.collatable(lt)) try recursiveColumnCollation(context, l, r, column, plans.ctes[id].name.slice());
                     if (rt == lt or (value.integral(rt) and value.integral(lt))) continue;
                     if (rt != .unknown and !value.castable(rt, lt, .implicit)) return error.TypeMismatch;
                     try castColumn(context, right, column, lt);
@@ -18288,9 +18342,16 @@ pub fn Binder(comptime config: types.Config) type {
                 // 42P21 except for UNION ALL, whose column has none.
                 if (collation.collatable(target)) {
                     var merged = branchCollation(context, l, column);
+                    const left_side = merged;
                     const right_side = branchCollation(context, r, column);
                     try merged.add(right_side.oid, right_side.state);
-                    if (merged.state == .conflict and !(q.set_op == .@"union" and q.set_all)) return error.CollationMismatch;
+                    if (merged.state == .conflict and !(q.set_op == .@"union" and q.set_all)) {
+                        // select_common_collation(lcolnode, rcolnode): the
+                        // right branch's column is location2.
+                        const at: ?usize = if (r.set_op == .none and r.values == none and r.function == none and column < r.count and r.targets[column] != none) leftmostStart(context, r.targets[column]) else null;
+                        if (left_side.state == .implicit and right_side.state == .implicit) return implicitMismatch(context, .{ .first = left_side.oid, .second = right_side.oid, .at = at });
+                        return error.CollationMismatch;
+                    }
                     p.collations[column] = switch (merged.state) {
                         .conflict => collation.none_oid,
                         .implicit, .explicit => merged.oid,
@@ -18318,7 +18379,7 @@ pub fn Binder(comptime config: types.Config) type {
                 try orderableType(p.tys[index]);
                 // A UNION ALL column whose branches' collations conflict has
                 // none: sorting it is 42P22 (B11 wave 6).
-                if (collation.collatable(p.tys[index]) and p.collations[index] == collation.none_oid) return error.IndeterminateCollation;
+                if (collation.collatable(p.tys[index]) and p.collations[index] == collation.none_oid) return indeterminateComparison(context);
                 // A repeated column sorts nothing more: the list stays
                 // within the plan's columns however long ORDER BY is.
                 try usingOperator(context, key, p.tys[index]);
@@ -19260,8 +19321,81 @@ pub fn Binder(comptime config: types.Config) type {
             if (id == none) return;
             const n = context.node(id);
             if (!collation.collatable(n.ty)) return;
-            if (n.collation_state == .conflict) return error.CollationMismatch;
+            if (n.collation_state == .conflict) return implicitMismatch(context, collationConflict(context, id));
             if (n.collation_state == .none and n.collation == collation.no_collation) return error.IndeterminateCollation;
+        }
+
+        /// merge_collation_state's record of a conflict of implicit
+        /// collations: the collation first met, the one that clashed with
+        /// it (collation2) and that input's location (location2).
+        const CollationConflict = struct { first: u32 = collation.none_oid, second: u32 = collation.none_oid, at: ?usize = null };
+
+        /// The conflict behind node `id` (state conflict), found as
+        /// assign_collations_walker met it: its collatable inputs merge in
+        /// order and a conflicted input passes its own conflict up.
+        fn collationConflict(context: *const Context, id: u16) CollationConflict {
+            var depth: usize = 0;
+            var current = id;
+            while (depth < 64) : (depth += 1) {
+                const n = context.node(current);
+                var children: [3]u16 = .{ n.a, n.b, n.c };
+                var oid: u32 = collation.none_oid;
+                var state: collation.State = .none;
+                var descend: u16 = none;
+                search: for (&children) |*first_child| {
+                    var child = first_child.*;
+                    var hops: usize = 0;
+                    while (child != none and hops < 4096) : (hops += 1) {
+                        const input = context.node(child);
+                        // Only argument lists chain through `next`.
+                        const follow = first_child == &children[1] and (n.kind == .function or n.kind == .coalesce or n.kind == .in_list);
+                        if (collation.collatable(input.ty)) switch (input.collation_state) {
+                            .conflict => if (state != .explicit) {
+                                descend = child;
+                                break :search;
+                            },
+                            .implicit => if (state == .none) {
+                                oid = input.collation;
+                                state = .implicit;
+                            } else if (state == .implicit and input.collation != oid) {
+                                if (oid == collation.default_oid) {
+                                    oid = input.collation;
+                                } else if (input.collation != collation.default_oid) {
+                                    return .{ .first = oid, .second = input.collation, .at = leftmostStart(context, child) };
+                                }
+                            },
+                            .explicit => {
+                                oid = input.collation;
+                                state = .explicit;
+                            },
+                            else => {},
+                        };
+                        if (!follow) break;
+                        child = input.next;
+                    }
+                }
+                if (descend == none) return .{};
+                current = descend;
+            }
+            return .{};
+        }
+
+        /// varstr_cmp without a collation (42P22): PostgreSQL raises it when
+        /// the sort compares two strings.
+        fn indeterminateComparison(context: *const Context) Error {
+            return fail(context, error.IndeterminateCollation).message("could not determine which collation to use for string comparison", .{})
+                .hint("Use the COLLATE clause to set the collation explicitly.", .{}).raise();
+        }
+
+        /// 42P21 for conflicting implicit collations, as parse_collate.c
+        /// words it (names, location2 and the hint when they are known).
+        fn implicitMismatch(context: *const Context, conflict: CollationConflict) Error {
+            const first = collation.nameOfOid(conflict.first);
+            const second = collation.nameOfOid(conflict.second);
+            if (first.len == 0 or second.len == 0) return error.CollationMismatch;
+            const builder = if (conflict.at) |offset| failAt(context, error.CollationMismatch, offset) else fail(context, error.CollationMismatch);
+            return builder.message("collation mismatch between implicit collations \"{s}\" and \"{s}\"", .{ first, second })
+                .hint("You can choose the collation by applying the COLLATE clause to one or both expressions.", .{}).raise();
         }
 
         /// JOIN ... USING (columns): records merged columns and returns the
@@ -27863,7 +27997,11 @@ pub fn Binder(comptime config: types.Config) type {
                 if (index < create.columns.len) column.name = toName(context, context.pool.namesOf(create.columns)[index]);
                 // "could not determine which collation to use for view
                 // column" (42P22, B11 wave 6).
-                column.collation = try outputColumnCollation(context, plan, index);
+                column.collation = outputColumnCollation(context, plan, index) catch |err| {
+                    if (err != error.IndeterminateCollation) return err;
+                    return fail(context, err).message("could not determine which collation to use for view column \"{s}\"", .{column.name.slice()})
+                        .hint("Use the COLLATE clause to set the collation explicitly.", .{}).raise();
+                };
                 for (out.columns[0..index]) |*previous| if (types.same(previous.name.slice(), column.name.slice()))
                     return fail(context, error.DuplicateColumn).message("column \"{s}\" specified more than once", .{column.name.slice()}).raise();
                 out.columns[index] = column;
@@ -28051,7 +28189,12 @@ pub fn Binder(comptime config: types.Config) type {
                 var column: V.Column = .{ .name = plan.names[index], .data_type = dataType(plan.tys[index]), .typmod = typmod };
                 if (index < create.as_columns.len) column.name = toName(context, context.pool.namesOf(create.as_columns)[index]);
                 // "no collation was derived for column" (42P22, B11 wave 6).
-                column.collation = try outputColumnCollation(context, plan, index);
+                column.collation = outputColumnCollation(context, plan, index) catch |err| {
+                    if (err != error.IndeterminateCollation) return err;
+                    var type_buffer: [64]u8 = undefined;
+                    return fail(context, err).message("no collation was derived for column \"{s}\" with collatable type {s}", .{ column.name.slice(), typeNameText(plan.tys[index], &type_buffer) })
+                        .hint("Use the COLLATE clause to set the collation explicitly.", .{}).raise();
+                };
                 for (out.columns[0..index]) |*previous| if (types.same(previous.name.slice(), column.name.slice()))
                     return fail(context, error.DuplicateColumn).message("column \"{s}\" specified more than once", .{column.name.slice()}).raise();
                 out.columns[index] = column;

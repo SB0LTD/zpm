@@ -16612,9 +16612,17 @@ pub fn Database(comptime config: Config) type {
         noinline fn collationSpec(self: *Self, source: []const u8, create: *const CO.CreateCollation, spec: *CollationSpec, snap: Snapshot) Error!void {
             const others = create.provider.kind != .absent or create.locale.kind != .absent or create.lc_collate.kind != .absent or
                 create.lc_ctype.kind != .absent or create.deterministic.kind != .absent or create.rules.kind != .absent or create.version.kind != .absent;
-            // FROM with other options, LOCALE with LC_COLLATE / LC_CTYPE (42601).
-            if (create.from_value.kind != .absent and others) return error.Syntax;
-            if (create.locale.kind != .absent and (create.lc_collate.kind != .absent or create.lc_ctype.kind != .absent)) return error.Syntax;
+            // The option loop: an unknown attribute or a repeated one (42601).
+            switch (create.bad_option) {
+                .none => {},
+                .unknown => return self.raiseWith(error.Syntax).message("collation attribute \"{s}\" not recognized", .{objectName(source, create.bad_name).slice()}).position(create.bad_name.span.start).raise(),
+                .repeat => return self.raiseWith(error.Syntax).message("conflicting or redundant options", .{}).position(create.bad_name.span.start).raise(),
+            }
+            // LOCALE with LC_COLLATE / LC_CTYPE, FROM with other options (42601).
+            if (create.locale.kind != .absent and (create.lc_collate.kind != .absent or create.lc_ctype.kind != .absent))
+                return self.raiseWith(error.Syntax).message("conflicting or redundant options", .{}).detail("LOCALE cannot be specified together with LC_COLLATE or LC_CTYPE.", .{}).raise();
+            if (create.from_value.kind != .absent and others)
+                return self.raiseWith(error.Syntax).message("conflicting or redundant options", .{}).detail("FROM cannot be specified together with any other options.", .{}).raise();
             var from: ?CO.Qualified = create.from;
             var from_name: [collation.segment_bytes + 2]u8 = undefined;
             var from_text: []const u8 = "";
@@ -16637,7 +16645,8 @@ pub fn Database(comptime config: Config) type {
                 switch (named_from orelse return error.UndefinedObject) {
                     .foreign => return error.UnsupportedStatement,
                     .builtin => |oid| {
-                        if (oid == collation.default_oid) return error.InvalidObjectDefinition;
+                        // COLLPROVIDER_DEFAULT cannot be copied (42P17).
+                        if (oid == collation.default_oid) return self.raiseWith(error.InvalidObjectDefinition).message("collation \"default\" cannot be copied", .{}).raise();
                         const index = collation.builtinIndex(oid).?;
                         const builtin_provider = collation.builtin_providers[index] == 'b';
                         spec.flags = collation.packFlags(builtin_provider, collation.builtin_encodings[index] == -1, collation.builtin_ctypes[index]);
@@ -16687,7 +16696,7 @@ pub fn Database(comptime config: Config) type {
                 } else if (types.keyword(text, "icu")) {
                     // ICU locales need ICU's data and order (honest gap).
                     return error.UnsupportedStatement;
-                } else if (!types.keyword(text, "libc")) return error.InvalidObjectDefinition;
+                } else if (!types.keyword(text, "libc")) return self.raiseWith(error.InvalidObjectDefinition).message("unrecognized collation provider: {s}", .{text}).raise();
             }
             var locale_buffer: [collation.segment_bytes + 2]u8 = undefined;
             var collate_buffer: [collation.segment_bytes + 2]u8 = undefined;
@@ -16707,7 +16716,7 @@ pub fn Database(comptime config: Config) type {
             if (create.lc_ctype.kind != .absent) ctype = try collationOption(source, create.lc_ctype, &ctype_buffer);
             var kind: collation.Ctype = .c;
             if (builtin_provider) {
-                const name = locale orelse return error.InvalidObjectDefinition;
+                const name = locale orelse return self.raiseWith(error.InvalidObjectDefinition).message("parameter \"{s}\" must be specified", .{"locale"}).raise();
                 switch (collation.builtinLocale(name)) {
                     .invalid => {
                         _ = self.messages.begin(error.WrongObjectType).message("invalid locale name \"{s}\" for builtin provider", .{name});
@@ -16726,7 +16735,8 @@ pub fn Database(comptime config: Config) type {
                 collate = null;
                 ctype = null;
             } else {
-                if (collate == null or ctype == null) return error.InvalidObjectDefinition;
+                if (collate == null) return self.raiseWith(error.InvalidObjectDefinition).message("parameter \"{s}\" must be specified", .{"lc_collate"}).raise();
+                if (ctype == null) return self.raiseWith(error.InvalidObjectDefinition).message("parameter \"{s}\" must be specified", .{"lc_ctype"}).raise();
             }
             if (!deterministic) return error.UnsupportedStatement;
             if (create.rules.kind != .absent) return error.InvalidObjectDefinition;
@@ -18017,8 +18027,18 @@ pub fn Database(comptime config: Config) type {
             var rounds: usize = 0;
             while (rounds <= config.tables * (config.columns + config.table_constraints + config.table_indexes) + config.catalog_objects) : (rounds += 1) {
                 const dependent = (try self.collationDependent(slot, oid, current)) orelse return;
-                if (!cascade) return error.DependentObjects;
                 const table = &self.tables[dependent.table];
+                if (!cascade) {
+                    // reportDependentObjects for a column (the one dependent
+                    // the regression suite drops a collation under).
+                    var name_buffer: [2 * config.name_bytes + 8]u8 = undefined;
+                    const name_len = self.collationName(oid, &name_buffer) orelse return error.DependentObjects;
+                    const name = name_buffer[0..name_len];
+                    if (dependent.kind != .column) return error.DependentObjects;
+                    return self.raiseWith(error.DependentObjects).message("cannot drop collation {s} because other objects depend on it", .{name})
+                        .detail("column {s} of table {s} depends on collation {s}", .{ table.columns[dependent.item].name.slice(), table.name.slice(), name })
+                        .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
+                }
                 switch (dependent.kind) {
                     // DROP DOMAIN ... CASCADE drops the domains and columns
                     // over it; a CHECK goes alone (domains lane).
@@ -43395,6 +43415,10 @@ pub fn Database(comptime config: Config) type {
                         writer.add("PL/pgSQL function ");
                         if (item.routine) |routine| self.writeRoutineSignature(&writer, routine) else writer.add("inline_code_block");
                         const current = item.current.?;
+                        if (current.casting) {
+                            writer.add(" while casting return value to function's return type");
+                            continue;
+                        }
                         if (current.outside) continue;
                         writer.add(" line ");
                         var line: usize = 1;

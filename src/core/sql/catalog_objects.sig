@@ -1335,6 +1335,11 @@ pub const CreateCollation = struct {
     deterministic: CollationOptionValue = .{},
     rules: CollationOptionValue = .{},
     version: CollationOptionValue = .{},
+    /// DefineCollation's option loop, in list order: the first attribute
+    /// it does not know (42601 "collation attribute ... not recognized")
+    /// or the first one given twice (errorConflictingDefElem), at its key.
+    bad_option: enum { none, unknown, repeat } = .none,
+    bad_name: Ident = .{},
 };
 pub const AlterCollationAction = enum { rename, owner, set_schema, refresh_version };
 /// ALTER TEXT SEARCH DICTIONARY (options) and ALTER TEXT SEARCH
@@ -2001,9 +2006,26 @@ const Parser = struct {
             for (raw[0..option_len], 0..) |byte, index| option[index] = if (quoted) byte else types.lower(byte);
             const known = option_len == raw.len;
             const name = option[0..option_len];
-            try self.advance();
-            const slot: *CollationOptionValue = if (!known) return error.Syntax else if (types.same(name, "provider")) &out.provider else if (types.same(name, "locale")) &out.locale else if (types.same(name, "lc_collate")) &out.lc_collate else if (types.same(name, "lc_ctype")) &out.lc_ctype else if (types.same(name, "deterministic")) &out.deterministic else if (types.same(name, "rules")) &out.rules else if (types.same(name, "version")) &out.version else if (types.same(name, "from")) &out.from_value else return error.Syntax;
-            if (slot.kind != .absent) return error.Syntax;
+            const key = try self.anyName();
+            // The grammar takes any key; DefineCollation refuses the first
+            // unknown or repeated one in list order (recorded, the list is
+            // still parsed).
+            var ignored: CollationOptionValue = .{};
+            const found: ?*CollationOptionValue = if (!known) null else if (types.same(name, "provider")) &out.provider else if (types.same(name, "locale")) &out.locale else if (types.same(name, "lc_collate")) &out.lc_collate else if (types.same(name, "lc_ctype")) &out.lc_ctype else if (types.same(name, "deterministic")) &out.deterministic else if (types.same(name, "rules")) &out.rules else if (types.same(name, "version")) &out.version else if (types.same(name, "from")) &out.from_value else null;
+            const slot: *CollationOptionValue = if (found) |known_slot| blk: {
+                if (known_slot.kind == .absent) break :blk known_slot;
+                if (out.bad_option == .none) {
+                    out.bad_option = .repeat;
+                    out.bad_name = key;
+                }
+                break :blk &ignored;
+            } else blk: {
+                if (out.bad_option == .none) {
+                    out.bad_option = .unknown;
+                    out.bad_name = key;
+                }
+                break :blk &ignored;
+            };
             slot.* = .{ .kind = .bare };
             if (try self.takeSymbol(.eq)) {
                 const token = self.current;

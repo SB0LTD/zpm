@@ -2878,6 +2878,10 @@ pub fn Routines(comptime config: types.Config) type {
             /// No statement runs (err_stmt NULL: the end of the body was
             /// reached); the context names the function only.
             outside: bool = false,
+            /// The RETURN value is being cast to the function's result type
+            /// (err_stmt NULL, err_text "while casting return value to
+            /// function's return type").
+            casting: bool = false,
             /// The expression being evaluated (an assignment's text runs
             /// from its target).
             expr_start: usize = 0,
@@ -4189,7 +4193,11 @@ pub fn Routines(comptime config: types.Config) type {
                     self.noteExpression(span, false);
                     var from: types.Type = .unknown;
                     const value = try self.host.routineEvaluateTyped(self.frame, self.source, span.start, span.end, null, &from);
-                    return self.ownLong(try D.storeValue(column, try self.castValue(value, from, to, column.typmod), self.host.routineSession()));
+                    // plpgsql_exec_function casts the result after the body.
+                    self.current.casting = true;
+                    const stored = try D.storeValue(column, try self.castValue(value, from, to, column.typmod), self.host.routineSession());
+                    self.current.casting = false;
+                    return self.ownLong(stored);
                 }
 
                 fn assignment(self: *Self, mode: Mode) Error!Signal {
@@ -4596,7 +4604,7 @@ pub fn Routines(comptime config: types.Config) type {
 
                 // ---- bound cursors ------------------------------------------
 
-                const CursorArg = struct { name: Name = .{}, ty: types.Type = .unknown, typmod: i32 = -1 };
+                const CursorArg = struct { name: Name = .{}, ty: types.Type = .unknown, typmod: i32 = -1, at: usize = 0 };
 
                 /// A bound cursor's declaration: `[NO] SCROLL CURSOR [(name
                 /// type, ...)] FOR | IS query ;`.
@@ -4624,10 +4632,11 @@ pub fn Routines(comptime config: types.Config) type {
                     if (try c.takeSymbol(.lparen)) {
                         while (true) {
                             if (spec.arg_count == spec.args.len) return error.ColumnCapacity;
+                            const arg_at = c.start();
                             const arg = try c.identifier();
                             const typed = try self.host.routineType(self.source, c.start());
                             c.* = try Cursor.init(self.source, typed.end);
-                            spec.args[spec.arg_count] = .{ .name = arg, .ty = typed.spec.ty, .typmod = typed.spec.typmod };
+                            spec.args[spec.arg_count] = .{ .name = arg, .ty = typed.spec.ty, .typmod = typed.spec.typmod, .at = arg_at };
                             spec.arg_count += 1;
                             if (!try c.takeSymbol(.comma)) break;
                         }
@@ -4658,6 +4667,8 @@ pub fn Routines(comptime config: types.Config) type {
                         // The query sees the arguments as variables.
                         const saved = self.frame.variables.count;
                         defer self.frame.variables.count = saved;
+                        // decl_cursor_arg's decl_varname: shadowed_variables.
+                        for (spec.args[0..spec.arg_count]) |arg| try self.shadowCheck(arg.name.slice(), arg.at);
                         for (spec.args[0..spec.arg_count]) |arg| _ = try self.frame.declare(arg.name.slice(), arg.ty, arg.typmod);
                         try self.host.routineCheckStatement(self.source[spec.query.start..spec.query.end]);
                     }
@@ -4988,14 +4999,16 @@ pub fn Routines(comptime config: types.Config) type {
                         var ty: types.Type = .unknown;
                         self.noteExpression(span, false);
                         const value = try self.host.routineEvaluateTyped(self.frame, self.source, span.start, span.end, null, &ty);
-                        if (value == .null_value) return error.NullValueNotAllowed;
+                        if (value == .null_value) return self.runFailure(error.NullValueNotAllowed, "22004", "FOREACH expression must not be null", .{});
                         const element = types.elementType(ty) orelse return error.TypeMismatch;
                         if (value != .array or value.array.indirect()) return error.TextCapacity;
                         const target_array = types.elementType(place.ty) != null;
-                        if (slice > 0 and !target_array) return error.TypeMismatch;
-                        if (slice == 0 and target_array) return error.TypeMismatch;
                         const layout = V.Arrays.shape(value.array.slice());
-                        if (slice > layout.ndim) return error.ArraySubscriptError;
+                        // exec_stmt_foreach_a's order: the slice, then the
+                        // loop variable.
+                        if (slice > layout.ndim) return self.runFailure(error.ArraySubscriptError, "2202E", "slice dimension ({d}) is out of the valid range 0..{d}", .{ slice, layout.ndim });
+                        if (slice > 0 and !target_array) return self.runFailure(error.TypeMismatch, "42804", "FOREACH ... SLICE loop variable must be of an array type", .{});
+                        if (slice == 0 and target_array) return self.runFailure(error.TypeMismatch, "42804", "FOREACH loop variable must not be of an array type", .{});
                         var reader = V.Arrays.Reader.init(value.array.slice());
                         var iterated = false;
                         while (reader.index < reader.total) {
@@ -5205,6 +5218,15 @@ pub fn Routines(comptime config: types.Config) type {
                     self.result = try self.resultValue(span);
                     self.returned = true;
                     return .returned;
+                }
+
+                /// A run-time error of a PL/pgSQL statement with its message.
+                noinline fn runFailure(self: *Self, err: Error, comptime state: *const [5]u8, comptime pattern: []const u8, args: anytype) Error {
+                    var diag: Diagnostics = .{ .active = true, .err = err, .state = state.* };
+                    var text: [160]u8 = undefined;
+                    setText(&diag.message, std.fmt.bufPrint(&text, pattern, args) catch pattern);
+                    self.host.routineRaise(&diag);
+                    return err;
                 }
 
                 /// A compile error (42601) without a position: the host adds

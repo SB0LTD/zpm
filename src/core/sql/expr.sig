@@ -1451,6 +1451,14 @@ pub fn Eval(comptime config: types.Config) type {
             return Io.cast(cell, from, to, typmod, session);
         }
 
+        /// check_collation_set and friends (42P22): a collation-aware
+        /// function met two values without a collation to use.
+        fn indeterminateCollation(ctx: *const Context, comptime what: []const u8) Error {
+            if (ctx.session.report) |report| _ = report.begin(error.IndeterminateCollation).message("could not determine which collation to use for " ++ what, .{})
+                .hint("Use the COLLATE clause to set the collation explicitly.", .{});
+            return error.IndeterminateCollation;
+        }
+
         fn node(ctx: *const Context, id: u16) *const ast.Node {
             return &ctx.pool.nodes[id];
         }
@@ -1699,7 +1707,7 @@ pub fn Eval(comptime config: types.Config) type {
                         const subject = try eval(ctx, n.a);
                         const pattern = try eval(ctx, n.b);
                         if (subject == .null_value or pattern == .null_value) return null;
-                        if (n.input_ctype == .indeterminate) return error.IndeterminateCollation;
+                        if (n.input_ctype == .indeterminate) return indeterminateCollation(ctx, "regular expression");
                         // bpchar ~ text reads the padded value (bpcharregexeq).
                         const bytes = if (subject == .bpchar) subject.bpchar.slice() else subject.text.slice();
                         return try regexMatch(ctx, bytes, pattern.text.slice(), .{ .icase = n.insensitive, .ascii = n.input_ctype == .c, .unicode = n.input_ctype == .unicode_fast }) != n.negated;
@@ -1712,7 +1720,7 @@ pub fn Eval(comptime config: types.Config) type {
                         const right = try operandRef(ctx, n.b, &right_value);
                         // Conflicting implicit collations (B11 wave 6): 42P22
                         // when two values meet (texteq is strict).
-                        if (n.input_ctype == .indeterminate and left.* != .null_value and right.* != .null_value) return error.IndeterminateCollation;
+                        if (n.input_ctype == .indeterminate and left.* != .null_value and right.* != .null_value) return indeterminateCollation(ctx, "string comparison");
                         // record_eq / record_cmp check the column counts and
                         // types of two record values (42804; records lane).
                         if (left.* == .record and right.* == .record) {
@@ -1755,7 +1763,7 @@ pub fn Eval(comptime config: types.Config) type {
                     // expands it); NOT BETWEEN is its 3VL negation.
                     const value = try eval(ctx, n.a);
                     const low = try eval(ctx, n.b);
-                    if (n.input_ctype == .indeterminate and value != .null_value and low != .null_value) return error.IndeterminateCollation;
+                    if (n.input_ctype == .indeterminate and value != .null_value and low != .null_value) return indeterminateCollation(ctx, "string comparison");
                     const first = compareOp(.ge, &value, &low);
                     var result: ?bool = false;
                     if (first != false) {
@@ -1773,7 +1781,7 @@ pub fn Eval(comptime config: types.Config) type {
                     var item = n.b;
                     while (item != none) : (item = node(ctx, item).next) {
                         const candidate = try eval(ctx, item);
-                        if (n.input_ctype == .indeterminate and value != .null_value and candidate != .null_value) return error.IndeterminateCollation;
+                        if (n.input_ctype == .indeterminate and value != .null_value and candidate != .null_value) return indeterminateCollation(ctx, "string comparison");
                         if (compareOp(.eq, &value, &candidate)) |equal| {
                             if (equal) found = true;
                         } else saw_null = true;
@@ -1794,7 +1802,7 @@ pub fn Eval(comptime config: types.Config) type {
                         var converted: [3 * config.text_bytes + 23]u8 = undefined;
                         const re = try regex.similarToRegexReported(pattern.text.slice(), if (n.c == none) null else escape.text.slice(), &converted, ctx.session.report);
                         if (value == .null_value) return null;
-                        if (n.input_ctype == .indeterminate) return error.IndeterminateCollation;
+                        if (n.input_ctype == .indeterminate) return indeterminateCollation(ctx, "regular expression");
                         const subject = if (value == .bpchar) value.bpchar.slice() else value.text.slice();
                         return try regexMatch(ctx, subject, re, .{ .ascii = n.input_ctype == .c, .unicode = n.input_ctype == .unicode_fast }) != n.negated;
                     }
@@ -2585,7 +2593,7 @@ pub fn Eval(comptime config: types.Config) type {
                         const candidate = try eval(ctx, item);
                         if (candidate == .null_value) continue;
                         if (best == .null_value) { best = candidate; continue; }
-                        if (n.input_ctype == .indeterminate) return error.IndeterminateCollation;
+                        if (n.input_ctype == .indeterminate) return indeterminateCollation(ctx, "string comparison");
                         const order = V.compare(&candidate, &best);
                         if ((n.func == .greatest and order > 0) or (n.func == .least and order < 0)) best = candidate;
                     }
@@ -3242,7 +3250,7 @@ pub fn Eval(comptime config: types.Config) type {
                         const hit = if (n.a == none) (try truth(ctx, entry.a)) == true else blk: {
                             const candidate = try eval(ctx, entry.a);
                             // The arm's comparison collation (B11 wave 6).
-                            if (entry.input_ctype == .indeterminate and operand != .null_value and candidate != .null_value) return error.IndeterminateCollation;
+                            if (entry.input_ctype == .indeterminate and operand != .null_value and candidate != .null_value) return indeterminateCollation(ctx, "string comparison");
                             break :blk compareOp(.eq, &operand, &candidate) == true;
                         };
                         if (hit) return eval(ctx, entry.b);
@@ -3267,13 +3275,13 @@ pub fn Eval(comptime config: types.Config) type {
                         const original = try eval(ctx, conversion.a);
                         const left = try cast(original, n.ty, conversion.cast_type, conversion.typmod, ctx.session);
                         const right = try eval(ctx, n.b);
-                        if (n.input_ctype == .indeterminate and left != .null_value and right != .null_value) return error.IndeterminateCollation;
+                        if (n.input_ctype == .indeterminate and left != .null_value and right != .null_value) return indeterminateCollation(ctx, "string comparison");
                         if (compareOp(.eq, &left, &right) == true) return .null_value;
                         return original;
                     }
                     const left = try eval(ctx, n.a);
                     const right = try eval(ctx, n.b);
-                    if (n.input_ctype == .indeterminate and left != .null_value and right != .null_value) return error.IndeterminateCollation;
+                    if (n.input_ctype == .indeterminate and left != .null_value and right != .null_value) return indeterminateCollation(ctx, "string comparison");
                     if (compareOp(.eq, &left, &right) == true) return .null_value;
                     return left;
                 },

@@ -72,6 +72,18 @@ pub fn text(value: []const u8, out: *Out) Error!void {
     };
 }
 
+/// xmlEncodeSpecialChars (xmltext): & < > " escaped, CR as &#13;.
+pub fn specialChars(value: []const u8, out: *Out) Error!void {
+    for (value) |c| switch (c) {
+        '&' => try out.add("&amp;"),
+        '<' => try out.add("&lt;"),
+        '>' => try out.add("&gt;"),
+        '"' => try out.add("&quot;"),
+        '\r' => try out.add("&#13;"),
+        else => try out.byte(c),
+    };
+}
+
 /// An attribute value as libxml2 writes it: & < " escaped (and > as in
 /// escape_xml's mapping of the value), CR/LF/TAB as character references.
 pub fn attribute(value: []const u8, out: *Out) Error!void {

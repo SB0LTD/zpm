@@ -7962,7 +7962,14 @@ pub fn Parser(comptime config: types.Config) type {
             return node;
         }
 
-        const CallNotation = struct { named: bool = false, variadic: bool = false };
+        const CallNotation = struct {
+            named: bool = false,
+            variadic: bool = false,
+            /// The argument names so far (ParseFuncOrColumn's duplicate
+            /// check; names past the capacity are not compared).
+            names: [16]ast.Ident = undefined,
+            name_count: usize = 0,
+        };
 
         /// One call argument: `[VARIADIC] [name => | name :=] expr` (B11
         /// wave 4). Named and VARIADIC arguments are wrapped in a
@@ -7978,11 +7985,25 @@ pub fn Parser(comptime config: types.Config) type {
             }
             var name: ast.Ident = .{};
             if (try self.namedArgumentAhead()) {
+                const name_at = self.current.start;
                 name = try self.identifier();
                 try self.advance();
                 try self.advance();
                 notation.named = true;
-            } else if (notation.named) return error.Syntax;
+                // "argument name used more than once" (42601, at the name).
+                var buffer: [64]u8 = undefined;
+                var earlier_buffer: [64]u8 = undefined;
+                if (identText(self.source, name, &buffer)) |text| {
+                    for (notation.names[0..notation.name_count]) |earlier| {
+                        const seen = identText(self.source, earlier, &earlier_buffer) orelse continue;
+                        if (std.mem.eql(u8, seen, text)) return self.syntaxMessage(name_at, "argument name \"{s}\" used more than once", .{text});
+                    }
+                }
+                if (notation.name_count < notation.names.len) {
+                    notation.names[notation.name_count] = name;
+                    notation.name_count += 1;
+                }
+            } else if (notation.named) return self.syntaxMessage(self.current.start, "positional argument cannot follow named argument", .{});
             const value = try self.expression();
             if (!variadic and name.len == 0) return value;
             const node = try self.pool.add(.{ .kind = .named_argument, .name = name, .a = value, .integer = @intFromBool(variadic) });
@@ -9020,6 +9041,9 @@ pub fn Parser(comptime config: types.Config) type {
                         if (self.isSymbol(.lbracket) or self.isSymbol(.dot)) return self.fieldTail(try self.subscriptTail(sublink));
                         return sublink;
                     }
+                    // exprLocation of the parenthesized expression: its
+                    // first token (a missing field's error position).
+                    const inner_start = self.current.start;
                     const inner = try self.expression();
                     if (self.mode == .standard and try self.takeSymbol(.comma)) {
                         const row = try self.pool.add(.{ .kind = .row_constructor, .b = inner });
@@ -9035,7 +9059,7 @@ pub fn Parser(comptime config: types.Config) type {
                         return self.overlapsTail(row);
                     }
                     try self.expectSymbol(.rparen);
-                    return self.fieldTailFrom(try self.subscriptTail(inner), token.start);
+                    return self.fieldTailFrom(try self.subscriptTail(inner), inner_start);
                 },
                 .end => return error.Syntax,
                 .word, .quoted_word => {},
@@ -9414,8 +9438,8 @@ pub fn Parser(comptime config: types.Config) type {
             return self.fieldTailFrom(base, 0);
         }
 
-        /// The same; `start`: the offset of the parenthesized base's `(`
-        /// (a missing field's error position; 0: none).
+        /// The same; `start`: the offset of the parenthesized base's first
+        /// token (a missing field's error position; 0: none).
         fn fieldTailFrom(self: *Self, base: u16, start: usize) Error!u16 {
             var current = base;
             while (self.mode == .standard and self.tokens.dialect == .postgres and self.isSymbol(.dot)) {

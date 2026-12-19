@@ -365,7 +365,7 @@ pub fn TypesExt(comptime config: types.Config, comptime E: type) type {
                     // xmltext(text) shares the node: its text, escaped.
                     var called: [16]u8 = undefined;
                     if (types.same(try identText(ctx, n.name, &called), "xmltext")) {
-                        try P.text(cell.text.slice(), out);
+                        try P.specialChars(cell.text.slice(), out);
                         return true;
                     }
                     try P.comment(cell.text.slice(), out);
