@@ -2829,8 +2829,8 @@ pub fn Eval(comptime config: types.Config) type {
                     switch (n.func) {
                         .xmlparse => {
                             const bytes = argument.text.slice();
-                            if (document and !xml_module.validDocument(bytes)) return error.InvalidXmlDocument;
-                            if (!document and !xml_module.validContent(bytes)) return error.InvalidXmlContent;
+                            if (document and !xml_module.validDocument(bytes)) return xml_eval.XmlEval(config, @This()).parseFailure(ctx, error.InvalidXmlDocument, bytes);
+                            if (!document and !xml_module.validContent(bytes)) return xml_eval.XmlEval(config, @This()).parseFailure(ctx, error.InvalidXmlContent, bytes);
                             return .{ .xml = argument.text };
                         },
                         .xmlserialize => {
