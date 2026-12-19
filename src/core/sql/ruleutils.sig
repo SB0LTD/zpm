@@ -1422,8 +1422,43 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 return;
             }
             const target = try castTarget(n);
+            // transformTypeCast over ARRAY[...] (transformArrayExpr with the
+            // cast's type): the elements are coerced to its element type
+            // and no cast remains.
+            const argument = self.node(n.a);
+            if (argument.kind == .function and argument.func == .array_constructor and argument.b != none and castTypmod(n) == -1 and !argument.collate_clause) {
+                if (R.arrayElement(target)) |element| {
+                    var slot: *u16 = &argument.b;
+                    while (slot.* != none) {
+                        try self.expr(scope, slot.*);
+                        const item = self.node(slot.*);
+                        if (typeOf(item) == R.UNKNOWN and (item.kind == .text_literal or item.kind == .null_literal)) {
+                            try setType(item, element, -1);
+                        } else if (typeOf(item) != element) {
+                            if (!R.canCoerce(typeOf(item), element)) return error.UnsupportedStatement;
+                            try self.coerce(slot, element, -1);
+                            // COERCION_EXPLICIT: shown as written.
+                            self.node(slot.*).distinct = false;
+                        }
+                        slot = &self.node(slot.*).next;
+                    }
+                    try setType(argument, target, -1);
+                    const next = n.next;
+                    n.* = argument.*;
+                    n.next = next;
+                    return;
+                }
+            }
             try self.expr(scope, n.a);
             const inner = self.node(n.a);
+            // coerce_type adds nothing for an expression already of the
+            // type (and no typmod): `(SELECT array[...])::text[]`.
+            if (inner.kind == .scalar_subquery and typeOf(inner) == target and castTypmod(n) == -1 and typmodOf(inner) == -1) {
+                const next = n.next;
+                n.* = inner.*;
+                n.next = next;
+                return;
+            }
             if (typeOf(inner) == R.UNKNOWN and (inner.kind == .text_literal or inner.kind == .null_literal)) {
                 // coerce_type turns an unknown literal into a constant.
                 try setType(inner, target, -1);
@@ -2096,7 +2131,14 @@ pub fn Ruleutils(comptime config: types.Config) type {
                         try self.add(" ");
                         try self.add(try opName(&.{ .op = quantifiedOp(n) }));
                         try self.add(if (n.negated) " ALL (" else " ANY (");
-                        try self.exprParen(self.node(n.b).next, true, id);
+                        const array = self.node(n.b).next;
+                        try self.exprParen(array, true, id);
+                        // A bare sub-SELECT would read as an ANY / ALL
+                        // SubLink: ruleutils adds a dummy coercion.
+                        if (self.node(array).kind == .scalar_subquery) {
+                            try self.add("::");
+                            try formatType(typeOf(self.node(array)), typmodOf(self.node(array)), self.out);
+                        }
                         try self.out.byte(')');
                         if (!self.flags.paren) try self.out.byte(')');
                         return;
@@ -2269,6 +2311,21 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 try self.quote(attname.slice());
             }
 
+            /// The name get_variable prints for a column reference.
+            fn variableName(self: *Printer, n: *const ast.Node, attname: *Name) Error!void {
+                var scope = self.scope orelse return error.UnsupportedStatement;
+                var level = n.level;
+                while (level > 0) : (level -= 1) scope = scope.parent orelse return error.UnsupportedStatement;
+                var at: u8 = n.relation;
+                var column: usize = n.column;
+                while (scope.rtes[at].kind == .join) {
+                    const source = (try self.rules.joinSource(scope, at, column)) orelse break;
+                    at = source.rte;
+                    column = source.column;
+                }
+                try self.rules.columnName(scope, at, column, attname);
+            }
+
             fn sublink(self: *Printer, id: u16) Error!void {
                 const n = self.node(id);
                 // NOT IN is NOT (= ANY).
@@ -2331,7 +2388,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 try self.basicSelect(&printer, index, &scope, result_names, col_names_visible);
                 for (block.order[0..block.order_count], 0..) |*key, position| {
                     if (position == 0) try printer.keyword(" ORDER BY ", -indent_std, indent_std, 1) else try printer.add(", ");
-                    try self.sortExpression(&printer, block, key.expr);
+                    try self.sortExpression(&printer, block, key.expr, result_names, true);
                     try self.orderOptions(&printer, key);
                 }
             }
@@ -2365,12 +2422,32 @@ pub fn Ruleutils(comptime config: types.Config) type {
         }
 
         /// get_rule_sortgroupclause for an expression or target reference.
-        fn sortExpression(self: *const Self, printer: *Printer, block: *const Ast.Select, key: u16) Error!void {
+        fn sortExpression(self: *const Self, printer: *Printer, block: *const Ast.Select, key: u16, result_names: ?*const ResultNames, in_order_by: bool) Error!void {
             const sort_expr = if (try self.targetReference(block, key)) |index| block.targets[index].expr else key;
             const n = self.node(sort_expr);
             switch (n.kind) {
                 .column => {
                     var attname: Name = .{};
+                    // get_variable's varInOrderBy: a plain Var whose name is
+                    // another output column's is qualified, so that
+                    // findTargetlistEntrySQL92 does not take it for that
+                    // column.
+                    const saved = printer.varprefix;
+                    defer printer.varprefix = saved;
+                    if (in_order_by and !saved) {
+                        try printer.variableName(n, &attname);
+                        for (block.targets[0..block.count], 0..) |*target, column| {
+                            var buffer: Name = .{};
+                            const colname: []const u8 = if (result_names) |names| (if (column < names.count) names.name(names.ptr, column) else "") else blk: {
+                                buffer = self.targetName(block, column);
+                                break :blk buffer.slice();
+                            };
+                            if (!std.mem.eql(u8, colname, attname.slice()) or self.sameVariable(target.expr, sort_expr)) continue;
+                            printer.varprefix = true;
+                            break;
+                        }
+                        attname = .{};
+                    }
                     return printer.variable(n, &attname);
                 },
                 .int_literal, .decimal_literal, .text_literal, .bool_literal, .null_literal => {
@@ -2383,6 +2460,14 @@ pub fn Ruleutils(comptime config: types.Config) type {
             if (paren) try printer.out.byte('(');
             try printer.expr(sort_expr, true);
             if (paren) try printer.out.byte(')');
+        }
+
+        /// equal() of two analyzed column references.
+        fn sameVariable(self: *const Self, a: u16, b: u16) bool {
+            if (a == b) return true;
+            const x = self.node(a);
+            const y = self.node(b);
+            return x.kind == .column and y.kind == .column and x.relation == y.relation and x.level == y.level and x.column == y.column;
         }
 
         /// get_with_clause's SEARCH and CYCLE clauses of `cte`.
@@ -2519,7 +2604,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
             }
             for (block.group[0..block.group_count], 0..) |key, position| {
                 if (position == 0) try printer.keyword(" GROUP BY ", -indent_std, indent_std, 1) else try printer.add(", ");
-                try self.sortExpression(printer, block, key);
+                try self.sortExpression(printer, block, key, result_names, false);
             }
             if (block.having != none) {
                 try printer.keyword(" HAVING ", -indent_std, indent_std, 0);

@@ -2558,8 +2558,10 @@ pub fn Routines(comptime config: types.Config) type {
                     count += 1;
                     continue;
                 }
-                const known = types.keyword(word, "insert") or types.keyword(word, "update") or types.keyword(word, "delete");
-                if (!known) return if (types.keyword(word, "select") or types.keyword(word, "with") or types.keyword(word, "values")) error.UnsupportedStatement else error.Syntax;
+                // WITH actions reach Database.createRule, which words
+                // transformRuleStmt's OLD / NEW check before refusing them.
+                const known = types.keyword(word, "insert") or types.keyword(word, "update") or types.keyword(word, "delete") or types.keyword(word, "with");
+                if (!known) return if (types.keyword(word, "select") or types.keyword(word, "values")) error.UnsupportedStatement else error.Syntax;
                 // RETURNING in non-INSTEAD or conditional rules: worded by
                 // Database.ruleReturningList.
                 count += 1;

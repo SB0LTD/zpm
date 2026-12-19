@@ -6951,6 +6951,7 @@ pub fn Database(comptime config: Config) type {
                     try self.lockSources(slot);
                     // WITH ... (INSERT/UPDATE/DELETE ... RETURNING) INSERT ...
                     // SELECT: the WITH queries run first (query lane).
+                    try self.insertSelectRules(insert.table, '3', snap);
                     if (self.workspace.plans.dml_len != 0) try self.modifyingCtes(slot, source, snap);
                     // Rules and triggers (B11 wave 3).
                     const upsert = insert.conflict.action == .update;
@@ -6985,6 +6986,7 @@ pub fn Database(comptime config: Config) type {
                     try self.lockSources(slot);
                     // WITH (INSERT / UPDATE / DELETE ... RETURNING) UPDATE:
                     // the WITH entries run first, as for INSERT.
+                    try self.insertSelectRules(update.table, '2', snap);
                     if (self.workspace.plans.dml_len != 0) try self.modifyingCtes(slot, source, snap);
                     // Rule actions run before the original (B11 wave 4).
                     const actions = try self.ruleEnter(update.table, '2', snap);
@@ -7006,6 +7008,7 @@ pub fn Database(comptime config: Config) type {
                     if (delete.returning.output) try self.validateTsqlOutput(delete.table, .delete, snap);
                     try self.ssiRead(slot, delete.table);
                     try self.lockSources(slot);
+                    try self.insertSelectRules(delete.table, '4', snap);
                     if (self.workspace.plans.dml_len != 0) try self.modifyingCtes(slot, source, snap);
                     const actions = try self.ruleEnter(delete.table, '4', snap);
                     defer if (actions) self.ruleLeave();
@@ -8435,6 +8438,12 @@ pub fn Database(comptime config: Config) type {
             work.pinned_refs = 0;
             const state = &self.modifying[slot];
             const tx = &self.txs[slot];
+            // RewriteQuery checks every entry's rules before anything runs.
+            for (plans.dml[0..plans.dml_len]) |*dml| switch (dml.*) {
+                .insert => |*insert| try self.modifyingCteRules(insert.table, '3', snap),
+                .update => |*update| try self.modifyingCteRules(update.table, '2', snap),
+                .delete => |*delete| try self.modifyingCteRules(delete.table, '4', snap),
+            };
             for (plans.dml[0..plans.dml_len], 0..) |*dml, k| {
                 if (!state.started[k]) {
                     state.started[k] = true;
@@ -8447,8 +8456,6 @@ pub fn Database(comptime config: Config) type {
                     .update => |*update| .{ update.table, &update.returning },
                     .delete => |*delete| .{ delete.table, &delete.returning },
                 };
-                // Rules are not supported for data-modifying WITH (0A000).
-                if (self.anyRule(table_index, snap)) return error.UnsupportedStatement;
                 self.runModifying(slot, source, dml, snap) catch |err| {
                     state.progress[k] = tx.progress;
                     state.affected[k] = tx.progress_affected;
@@ -9329,6 +9336,13 @@ pub fn Database(comptime config: Config) type {
                 if (other.oid == oid or other.namespace != namespace or other.pending_drop) continue;
                 for (other.constraints[0..other.constraint_count]) |*constraint| {
                     if (constraint.kind == .foreign and constraint.ref_oid == oid) return true;
+                }
+                // A member's column storing this relation's row type: that
+                // member goes first (dropTable refuses a row type a column
+                // still stores).
+                const row_type = row_types.rowTypeOf(oid);
+                for (other.columns[0..other.column_count]) |*column| {
+                    if ((column.data_type == .record or types.elementData(column.data_type) == .record) and column.typmod == @as(i64, row_type)) return true;
                 }
             }
             return false;
@@ -44565,6 +44579,102 @@ pub fn Database(comptime config: Config) type {
                 .detail("MERGE is not supported for relations with rules.", .{}).raise();
         }
 
+        /// RewriteQuery over a data-modifying WITH entry (0A000): the rules
+        /// of the entry's event must leave exactly one query in its place.
+        /// No rule's action leaves the entry as written; an unconditional
+        /// single-statement DO INSTEAD action (which PostgreSQL runs in
+        /// its place) and a conditional DO INSTEAD rule's inverted
+        /// qualification are outside the subset.
+        fn modifyingCteRules(self: *Self, table_index: usize, event: u8, snap: Snapshot) Error!void {
+            var list: [config.rules]RC.RuleIndex = undefined;
+            const count = self.objects.tableRules(self.tables[table_index].oid, event, snap, &list);
+            if (count == 0) return;
+            var queries: usize = 0;
+            var instead = false;
+            var conditional_instead = false;
+            var notify = false;
+            // querySource of the first rule action (fireRules order).
+            const Source = enum { none, conditional, also };
+            var first: Source = .none;
+            for (list[0..count]) |position| {
+                const rule = &self.objects.rules[position];
+                const conditional = rule.where.len != 0;
+                if (rule.instead and !conditional) instead = true;
+                if (rule.instead and conditional) conditional_instead = true;
+                var text_copy: RC.Text = rule.action;
+                const action = text_copy.slice();
+                var statements: R.Statements = .{ .source = action };
+                while (try statements.next()) |span| {
+                    queries += 1;
+                    notify = types.keyword(R.firstWordOf(action[span.start..span.end]), "notify");
+                    if (first == .none) first = if (!rule.instead) .also else if (conditional) .conditional else .none;
+                }
+            }
+            // The entry itself stays unless an unconditional INSTEAD rule
+            // replaces it.
+            if (!instead) queries += 1;
+            const message: []const u8 = switch (queries) {
+                0 => "DO INSTEAD NOTHING rules are not supported for data-modifying statements in WITH",
+                1 => {
+                    if (!instead and !conditional_instead) return;
+                    if (instead and notify) return self.raiseWith(error.UnsupportedStatement).message("DO INSTEAD NOTIFY rules are not supported for data-modifying statements in WITH", .{}).raise();
+                    return error.UnsupportedStatement;
+                },
+                else => switch (first) {
+                    .conditional => "conditional DO INSTEAD rules are not supported for data-modifying statements in WITH",
+                    .also => "DO ALSO rules are not supported for data-modifying statements in WITH",
+                    .none => "multi-statement DO INSTEAD rules are not supported for data-modifying statements in WITH",
+                },
+            };
+            return self.raiseWith(error.UnsupportedStatement).message("{s}", .{message}).raise();
+        }
+
+        /// rewriteRuleAction: a statement with data-modifying WITH entries
+        /// cannot take an INSERT ... SELECT rule action (0A000).
+        fn insertSelectRules(self: *Self, table_index: usize, event: u8, snap: Snapshot) Error!void {
+            if (self.workspace.plans.dml_len == 0) return;
+            var list: [config.rules]RC.RuleIndex = undefined;
+            const rules = self.ruleActionList(table_index, event, snap, &list);
+            for (list[0..rules]) |position| {
+                var text_copy: RC.Text = self.objects.rules[position].action;
+                const action = text_copy.slice();
+                var statements: R.Statements = .{ .source = action };
+                while (try statements.next()) |span| {
+                    if (try insertSelectAction(action[span.start..span.end]))
+                        return self.raiseWith(error.UnsupportedStatement).message("INSERT ... SELECT rule actions are not supported for queries having data-modifying statements in WITH", .{}).raise();
+                }
+            }
+        }
+
+        /// getInsertSelectQuery's case: an INSERT action whose rows come
+        /// from a query (INSERT ... SELECT), not VALUES or DEFAULT VALUES.
+        fn insertSelectAction(text: []const u8) Error!bool {
+            var cursor = try R.Cursor.init(text, 0);
+            if (!try cursor.take("insert")) return false;
+            var depth: usize = 0;
+            while (!cursor.atEnd()) : (try cursor.advance()) {
+                if (cursor.symbol(.lparen)) {
+                    if (depth == 0) {
+                        const next = try cursor.peek();
+                        if (next.kind == .word) {
+                            const word = next.raw(text);
+                            if (types.keyword(word, "select") or types.keyword(word, "with") or types.keyword(word, "values")) return true;
+                        }
+                    }
+                    depth += 1;
+                    continue;
+                }
+                if (cursor.symbol(.rparen)) {
+                    if (depth > 0) depth -= 1;
+                    continue;
+                }
+                if (depth != 0) continue;
+                if (cursor.is("values") or cursor.is("default") or cursor.is("returning") or cursor.is("on")) return false;
+                if (cursor.is("select") or cursor.is("with") or cursor.is("table")) return true;
+            }
+            return false;
+        }
+
         fn anyRule(self: *const Self, table_index: usize, snap: Snapshot) bool {
             for ([_]u8{ '2', '3', '4' }) |event| {
                 var list: [config.rules]RC.RuleIndex = undefined;
@@ -44675,6 +44785,7 @@ pub fn Database(comptime config: Config) type {
             if (where.len != 0) try self.validateRecordCondition(table_index, where, null, definition.event, true, false);
             const action = source[definition.action.start..definition.action.end];
             if (action.len > config.routine_bytes) return error.TextCapacity;
+            if (action.len != 0) try self.ruleWithAction(action);
             if (action.len != 0) try self.validateRuleAction(action, definition.event);
             if (action.len != 0) try self.ruleActionColumns(table_index, action, definition.action.start);
             if (action.len != 0) try self.ruleReturningList(table_index, action, definition.instead, where.len != 0, snap);
@@ -44890,6 +45001,44 @@ pub fn Database(comptime config: Config) type {
 
         /// PostgreSQL rejects OLD in ON INSERT rules and NEW in ON DELETE
         /// rules (42P17); every action must parse.
+        /// transformRuleStmt: OLD and NEW are not allowed in an action's
+        /// WITH queries (0A000, OLD checked first); WITH actions are
+        /// otherwise outside the subset.
+        fn ruleWithAction(self: *Self, action: []const u8) Error!void {
+            var statements: R.Statements = .{ .source = action };
+            while (try statements.next()) |span| {
+                const text = action[span.start..span.end];
+                if (!types.keyword(R.firstWordOf(text), "with")) continue;
+                var cursor = try R.Cursor.init(text, 0);
+                var depth: usize = 0;
+                var old = false;
+                var new = false;
+                while (!cursor.atEnd()) : (try cursor.advance()) {
+                    if (cursor.symbol(.lparen)) {
+                        depth += 1;
+                        continue;
+                    }
+                    if (cursor.symbol(.rparen)) {
+                        if (depth > 0) depth -= 1;
+                        continue;
+                    }
+                    if (depth == 0) {
+                        // The WITH list ends at the statement's own keyword.
+                        if (cursor.is("select") or cursor.is("insert") or cursor.is("update") or cursor.is("delete") or cursor.is("merge") or cursor.is("values")) break;
+                        continue;
+                    }
+                    const is_old = cursor.is("old");
+                    if (!is_old and !cursor.is("new")) continue;
+                    const next = try cursor.peek();
+                    if (next.kind != .symbol or next.symbol != .dot) continue;
+                    if (is_old) old = true else new = true;
+                }
+                if (old) return self.raiseWith(error.UnsupportedStatement).message("cannot refer to OLD within WITH query", .{}).raise();
+                if (new) return self.raiseWith(error.UnsupportedStatement).message("cannot refer to NEW within WITH query", .{}).raise();
+                return error.UnsupportedStatement;
+            }
+        }
+
         fn validateRuleAction(self: *Self, action: []const u8, event: u8) Error!void {
             var statements: R.Statements = .{ .source = action };
             while (try statements.next()) |span| {
