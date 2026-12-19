@@ -4347,8 +4347,10 @@ pub fn Database(comptime config: Config) type {
         cascade_count: usize = 0,
         cascade_used: usize = 0,
         /// A multi-object DROP (dropList) collects its items' lines into
-        /// the one NOTICE of the statement (reportDependentObjects).
-        cascade_hold: bool = false,
+        /// the one NOTICE of the statement (reportDependentObjects): its
+        /// items keep the lines (.hold), the last one sends them before
+        /// its sql_drop / ddl_command_end triggers fire (.last).
+        cascade_hold: enum(u8) { none, hold, last } = .none,
         cascade_bytes: [config.message_bytes]u8 = undefined,
         /// Temporary schemas (pg_temp_N, B11 wave 5, F531): one per session
         /// holding temporary relations (Config.temp_sessions).
@@ -7396,6 +7398,9 @@ pub fn Database(comptime config: Config) type {
             var context = self.bindContext(source, mode, snap);
             context.stored_source_start = original.len;
             context.family_target = member;
+            // The member's column reads decide its SELECT policies
+            // (secureNewRows).
+            if (!self.privilegedRole(snap)) context.column_reads = &self.workspace.column_reads;
             try B.bindInto(&context, &statement_copy, bound);
             switch (bound.*) {
                 .update, .delete, .merge => {},
@@ -9127,9 +9132,9 @@ pub fn Database(comptime config: Config) type {
             // when the whole list has been dropped.
             self.cascade_count = 0;
             self.cascade_used = 0;
-            self.cascade_hold = true;
+            self.cascade_hold = .hold;
             defer {
-                self.cascade_hold = false;
+                self.cascade_hold = .none;
                 self.cascade_count = 0;
                 self.cascade_used = 0;
             }
@@ -9178,6 +9183,7 @@ pub fn Database(comptime config: Config) type {
                         started = true;
                         const cascade_count = self.cascade_count;
                         const cascade_used = self.cascade_used;
+                        self.cascade_hold = if (remaining == 1) .last else .hold;
                         self.statement(slot, self.drop_item_text[0..length], result, item_options) catch |err| {
                             // A failed item's lines are not the statement's.
                             self.cascade_count = cascade_count;
@@ -9255,7 +9261,7 @@ pub fn Database(comptime config: Config) type {
                 }
                 return failure orelse error.DependentObjects;
             }
-            self.cascade_hold = false;
+            self.cascade_hold = .none;
             self.flushCascade();
         }
 
@@ -19306,6 +19312,13 @@ pub fn Database(comptime config: Config) type {
                 const o = &self.catalog_objects.items[index];
                 if (o.kind != .policy or !O.visible(o, s) or o.xmax.epoch != 0) continue;
                 if (std.mem.indexOfScalar(u32, o.roleList(), role) == null) continue;
+                // Only the table's owner changes its policies: anyone else
+                // leaves the policy as it is (01006).
+                if (!self.catalog_objects.ownsTable(self.session.role, o.target, s)) {
+                    const table_name = if (self.visibleTableSlot(o.target, s)) |table_slot| self.tables[table_slot].name.slice() else "";
+                    self.notice(.warning).state("01006").message("role \"{s}\" could not be removed from policy \"{s}\" for table \"{s}\"", .{ self.catalog_objects.roleName(role, s) orelse "", o.name.slice(), table_name }).send();
+                    continue;
+                }
                 if (self.catalog_objects.pendingConflict(o, s)) |other| return self.objectPark(slot, other);
                 var next = o.*;
                 next.role_count = 0;
@@ -22343,11 +22356,14 @@ pub fn Database(comptime config: Config) type {
             self.workspace.security_part_count = 0;
             const role = self.session.role;
             if (self.privilegedRole(snap)) return;
-            // A new row the statement also reads (RETURNING; an UPDATE's
-            // WHERE) must pass the SELECT policies too (ddl-dml, wave 4).
+            // A new row the statement also reads (RETURNING; an UPDATE
+            // reading the target's columns: its perminfo asks ACL_SELECT)
+            // must pass the SELECT policies too (ddl-dml, wave 4). The
+            // bound WHERE also holds the policies' own quals, which read
+            // without SELECT (withSecurity).
             const goal: struct { table: usize, command: CO.Command, reads: bool } = switch (bound.*) {
                 .insert => |*insert| .{ .table = insert.table, .command = .insert, .reads = insert.returning.count != 0 or insert.conflict.action == .update },
-                .update => |*update| .{ .table = update.table, .command = .update, .reads = update.where != ast.none or update.returning.count != 0 },
+                .update => |*update| .{ .table = update.table, .command = .update, .reads = update.returning.count != 0 or self.workspace.column_reads.columns[update.table].count() != 0 },
                 .merge => |*merge| return self.secureMerge(merge, source, snap),
                 .query => return self.secureQueryRows(snap),
                 else => return,
@@ -33257,7 +33273,7 @@ pub fn Database(comptime config: Config) type {
         /// reportDependentObjects' NOTICE: the one object, or the count
         /// with every line in DETAIL.
         fn flushCascade(self: *Self) void {
-            if (self.cascade_hold) return;
+            if (self.cascade_hold == .hold) return;
             defer {
                 self.cascade_count = 0;
                 self.cascade_used = 0;
@@ -35235,7 +35251,7 @@ pub fn Database(comptime config: Config) type {
             self.messageStorage();
             self.session.report = &self.messages;
             self.pending_notices.clear();
-            if (!self.cascade_hold) {
+            if (self.cascade_hold == .none) {
                 self.cascade_count = 0;
                 self.cascade_used = 0;
             }
@@ -43581,6 +43597,9 @@ pub fn Database(comptime config: Config) type {
             if (tag) |name| if (options.event_start and !options.@"resume") try self.fireEventTriggers(slot, .ddl_command_start, name, snap, &state);
             if (routine) try self.routineBody(slot, source, snap, result) else try self.body(slot, source, parsed, snap, result, body_options);
             if (tag) |name| if (options.event_end) {
+                // reportDependentObjects' NOTICE goes out as the objects are
+                // deleted, before the command's sql_drop triggers fire.
+                self.flushCascade();
                 state.after = self.routineSnapshot(slot, false);
                 // sql_drop after a command that dropped objects (EventTriggerSQLDrop).
                 if (ET.dropping(name)) try self.fireEventTriggers(slot, .sql_drop, name, state.after, &state);
