@@ -41334,6 +41334,14 @@ pub fn Database(comptime config: Config) type {
             // now, so its arguments need real types (42P13).
             if (definition.sql_body and polymorphic.anyPolymorphic(built.arg_oids[0..built.arg_count]))
                 return self.raiseWith(error.InvalidFunctionDefinition).message("SQL function with unquoted function body cannot have polymorphic arguments", .{}).raise();
+            // ... and a utility statement in it is refused (0A000).
+            if (definition.sql_body) {
+                var statements: R.Statements = .{ .source = built.body.slice() };
+                while (try statements.next()) |span| {
+                    const tag = ET.commandTag(built.body.slice()[span.start..span.end]) orelse continue;
+                    return self.raiseWith(error.UnsupportedStatement).message("{s} is not yet supported in unquoted SQL function body", .{tag}).raise();
+                }
+            }
             const args = built.args();
             const name = definition.name.slice();
             if (self.objects.routineWriter(namespace, name, args, snap)) |other| return self.waitObject(slot, other);
@@ -42496,7 +42504,9 @@ pub fn Database(comptime config: Config) type {
             typmod: i32 = -1,
             nominal: u32 = 0 };
 
-        noinline fn evaluateArgument(self: *Self, source: []const u8, span: R.Span) Error!Argument {
+        /// A CALL argument, typed; `evaluate` false leaves its value NULL
+        /// (an output argument is never evaluated: ExecuteCallStmt).
+        noinline fn evaluateArgument(self: *Self, source: []const u8, span: R.Span, evaluate: bool) Error!Argument {
             const pool = self.workspace.pool();
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
@@ -42513,7 +42523,7 @@ pub fn Database(comptime config: Config) type {
             const bound = try B.bindRoutineExpression(&context, id, null);
             var ctx = self.evalContext(source);
             ctx.frame = frame.evalFrame();
-            const cell = try E.eval(&ctx, bound);
+            const cell: V.Cell = if (evaluate) try E.eval(&ctx, bound) else .null_value;
             return .{ .cell = cell, .ty = pool.nodes[bound].ty, .unknown = unknown, .typmod = pool.nodes[bound].typmod, .nominal = pool.nodes[bound].nominal };
         }
 
@@ -42567,7 +42577,7 @@ pub fn Database(comptime config: Config) type {
             var args: [config.routine_args]Argument = undefined;
             var supplied: [config.routine_args]RC.Supplied = undefined;
             for (call.args[0..call.arg_count], 0..) |span, position| {
-                args[position] = try self.evaluateArgument(source, span);
+                args[position] = try self.evaluateArgument(source, span, false);
                 supplied[position] = .{ .name = call.names[position], .ty = args[position].ty, .unknown = args[position].unknown, .typmod = args[position].typmod, .nominal = args[position].nominal };
                 for (call.names[0..position]) |earlier| {
                     if (earlier.len != 0 and types.same(earlier.slice(), call.names[position].slice())) return error.Syntax;
@@ -42616,6 +42626,16 @@ pub fn Database(comptime config: Config) type {
             if (!self.canExecuteRoutine(routine, snap)) return self.routineDenied(routine);
             const param_count = RC.callParams(routine, true, &params);
             RC.resolveParams(params[0..param_count], &self.catalog_objects.items);
+            // The arguments' values, except those of OUT parameters (only
+            // typed: "you can write an expression, but it's not evaluated").
+            var output_only: [config.routine_args]bool = @splat(false);
+            for (params[0..param_count], 0..) |param, position| {
+                const slot_arg = best_match.slots[position];
+                if (param.input == RC.default_slot and slot_arg != RC.default_slot and slot_arg != RC.expanded_slot) output_only[slot_arg] = true;
+            }
+            for (call.args[0..call.arg_count], 0..) |span, position| {
+                if (!output_only[position]) args[position] = try self.evaluateArgument(source, span, true);
+            }
             // Output arguments of a CALL inside a routine must be
             // variables: they receive the results (make_callstmt_target:
             // 42601 otherwise; a CONSTANT one 22005).
