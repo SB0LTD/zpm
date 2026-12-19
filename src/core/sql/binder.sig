@@ -782,6 +782,9 @@ pub fn Binder(comptime config: types.Config) type {
                 .cast => return x.typmod == y.typmod and x.cast_type == y.cast_type and samePredicate(context, a_source, x.a, b_source, y.a, depth + 1),
                 .unary, .not_op => return samePredicate(context, a_source, x.a, b_source, y.a, depth + 1),
                 .binary, .and_op, .or_op => return samePredicate(context, a_source, x.a, b_source, y.a, depth + 1) and samePredicate(context, a_source, x.b, b_source, y.b, depth + 1),
+                // LIKE / ILIKE / SIMILAR TO: value, pattern and ESCAPE.
+                .like => return x.insensitive == y.insensitive and samePredicate(context, a_source, x.a, b_source, y.a, depth + 1) and
+                    samePredicate(context, a_source, x.b, b_source, y.b, depth + 1) and samePredicate(context, a_source, x.c, b_source, y.c, depth + 1),
                 .function, .coalesce => {
                     if (x.func != y.func or x.integer != y.integer or x.typmod != y.typmod) return false;
                     if (x.kind == .function and !ast.immutableBuiltin(x.func)) return false;
@@ -810,7 +813,10 @@ pub fn Binder(comptime config: types.Config) type {
                 keyElements(context, table, index, &elements);
                 var plain: usize = 0;
                 var exact = true;
-                var matched: [config.columns]bool = @splat(false);
+                // The elements compare as sets (an expression written
+                // twice, or indexed twice, matches once): every index
+                // expression is an element, and every element an index
+                // expression (list_member / list_difference).
                 for (elements[0..index.key_count]) |element| {
                     if (element.column != S.expression_key) {
                         plain += 1;
@@ -822,8 +828,15 @@ pub fn Binder(comptime config: types.Config) type {
                         continue;
                     }
                     var found = false;
-                    for (expressions, 0..) |id, position| if (!matched[position] and sameIndexExpr(context, id, element.expr, 0)) {
-                        matched[position] = true;
+                    for (expressions) |id| if (sameIndexExpr(context, id, element.expr, 0)) {
+                        found = true;
+                        break;
+                    };
+                    exact = exact and found;
+                }
+                for (expressions) |id| {
+                    var found = false;
+                    for (elements[0..index.key_count]) |element| if (element.column == S.expression_key and element.expr != none and sameIndexExpr(context, id, element.expr, 0)) {
                         found = true;
                         break;
                     };
@@ -831,7 +844,7 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 var used_count: usize = 0;
                 for (used) |flag| used_count += @intFromBool(flag);
-                if (!exact or plain != used_count or plain + expressions.len != index.key_count) continue;
+                if (!exact or plain != used_count) continue;
                 return .{ .index = which };
             }
             return error.InvalidColumnReference;
@@ -5655,7 +5668,8 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 .regr_count => .int8,
                 .corr, .covar_pop, .covar_samp, .regr_sxx, .regr_syy, .regr_sxy, .regr_avgx, .regr_avgy, .regr_slope, .regr_intercept, .regr_r2 => .float8,
-                .bit_and, .bit_or, .bit_xor => if (value.integral(arg_ty)) arg_ty else return error.UndefinedFunction,
+                // bit_and(bit) / bit_or(varbit) ...: bitand over bit strings.
+                .bit_and, .bit_or, .bit_xor => if (value.integral(arg_ty) or arg_ty == .bit or arg_ty == .varbit) arg_ty else return error.UndefinedFunction,
                 // Collection / ordered-set aggregates type elsewhere; as
                 // window functions they are not provided (0A000).
                 .array_agg, .string_agg, .json_agg, .jsonb_agg, .json_object_agg, .jsonb_object_agg,
@@ -9494,9 +9508,14 @@ pub fn Binder(comptime config: types.Config) type {
                             break :blk .any;
                         };
                 } else {
-                    // The inference WHERE (B11 wave 7): bound over the table.
+                    // The inference WHERE (B11 wave 7): bound over the table
+                    // under its alias.
                     if (conflict.index_where != none) {
-                        const scope = tableScope(context, index);
+                        var scope = tableScope(context, index);
+                        if (table_alias) |name| {
+                            scope.rels[0].name = toName(context, name);
+                            scope.rels[0].aliased = true;
+                        }
                         try typeExpr(context, &scope, conflict.index_where);
                         try booleanArgument(context, conflict.index_where);
                     }
@@ -9522,6 +9541,12 @@ pub fn Binder(comptime config: types.Config) type {
             }
             // EXCLUDED is an ordinary relation name: an unqualified column
             // present in both is ambiguous (42702), as in PostgreSQL.
+            // A target itself named excluded (no alias) makes the name
+            // `excluded` ambiguous (scanNameSpaceForRefname, 42P09).
+            if (table_alias == null and types.same(entry.name.slice(), "excluded")) {
+                for (context.pool.assignmentsOf(conflict.assignments)) |*item| try excludedReference(context, item.value);
+                try excludedReference(context, conflict.where);
+            }
             scope.rels[1] = .{ .table = index, .name = literalName("excluded"), .privilege_exempt = true };
             scope.rel_count = 2;
             var update: Update = .{ .table = index, .values = @splat(none), .where = none, .key = none };
@@ -9531,6 +9556,21 @@ pub fn Binder(comptime config: types.Config) type {
             try bindDefaults(context, index, entry, &needed, &update.defaults, &update.generated);
             try bindChecks(context, index, entry, &update.checks);
             out.update = update;
+        }
+
+        /// The first column reference qualified `excluded` in (unbound)
+        /// expression `id`: 42P09 at the qualifier.
+        fn excludedReference(context: *const Context, id: u16) Error!void {
+            if (id == none) return;
+            const n = context.node(id);
+            if (n.kind == .column and n.qualifier.len != 0 and types.same(toName(context, n.qualifier).slice(), "excluded"))
+                return failAt(context, error.AmbiguousAlias, identStart(n.qualifier)).message("table reference \"excluded\" is ambiguous", .{}).raise();
+            try excludedReference(context, n.a);
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = context.node(item).next) try excludedReference(context, item);
+            } else try excludedReference(context, n.b);
+            try excludedReference(context, n.c);
         }
 
         fn integerColumn(data_type: types.DataType) bool {
@@ -18447,8 +18487,67 @@ pub fn Binder(comptime config: types.Config) type {
             var set_calls: u8 = 0;
             inner.set_calls = &set_calls;
             try valueExpr(context, &inner, key);
-            try sortableType(context.node(key).ty);
+            // A key with only a hash operator class (xid, cid, aclitem)
+            // groups by hashing (checkGroupImplementable).
+            if (!hashOnlyType(context.node(key).ty)) try sortableType(context.node(key).ty);
             return key;
+        }
+
+        /// Types with a hash but no btree operator class (pg_opclass).
+        fn hashOnlyType(ty: ast.Type) bool {
+            return ty == .xid or ty == .aclitem;
+        }
+
+        /// Types with a btree but no hash operator class (pg_opclass).
+        fn sortOnlyType(ty: ast.Type) bool {
+            return ty == .bit or ty == .varbit or ty == .money or ty == .tsvector or ty == .tsquery;
+        }
+
+        /// Whether expression `id` (unbound) calls an aggregate with ORDER
+        /// BY or DISTINCT inputs, which a hashed grouping cannot run.
+        fn orderedAggregateCall(context: *const Context, id: u16) bool {
+            if (id == none) return false;
+            const n = context.node(id);
+            if (n.kind == .function and n.window == none and !n.within_group and (n.order != none or n.distinct)) return true;
+            if (n.kind == .scalar_subquery or n.kind == .exists_subquery or n.kind == .in_subquery) return false;
+            if (orderedAggregateCall(context, n.a) or orderedAggregateCall(context, n.c)) return true;
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = context.node(item).next) if (orderedAggregateCall(context, item)) return true;
+            } else if (orderedAggregateCall(context, n.b)) return true;
+            return false;
+        }
+
+        /// preprocess_grouping_sets / create_grouping_paths: a grouping set
+        /// with a key that cannot be sorted must be hashed, which needs
+        /// every key of the set hashable and no ordered aggregate; else
+        /// "could not implement GROUP BY" (0A000).
+        fn checkGroupImplementable(context: *const Context, q: *const Ast.Select, p: *const Plan) Error!void {
+            if (p.key_count == 0 or p.key_count > 64) return;
+            var unsortable: u64 = 0;
+            var unhashable: u64 = 0;
+            for (p.keys[0..p.key_count], 0..) |key, index| {
+                const ty = context.node(key).ty;
+                if (hashOnlyType(ty)) unsortable |= @as(u64, 1) << @intCast(index);
+                if (sortOnlyType(ty)) unhashable |= @as(u64, 1) << @intCast(index);
+            }
+            if (unsortable == 0) return;
+            var ordered = orderedAggregateCall(context, q.having);
+            for (q.targets[0..q.count]) |*target| ordered = ordered or orderedAggregateCall(context, target.expr);
+            const all: u64 = if (p.key_count == 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(p.key_count)) - 1;
+            var failed = false;
+            if (p.grouping_sets != none) {
+                var set = p.grouping_sets;
+                while (set != none) : (set = context.node(set).next) {
+                    const mask: u64 = @bitCast(context.node(set).integer);
+                    if (mask & unsortable != 0 and (mask & unhashable != 0 or ordered)) failed = true;
+                }
+            } else {
+                // A plain list or ROLLUP: its largest set is every key.
+                failed = all & unhashable != 0 or ordered;
+            }
+            if (failed) return fail(context, error.UnsupportedStatement).message("could not implement GROUP BY", .{})
+                .detail("Some of the datatypes only support hashing, while others only support sorting.", .{}).raise();
         }
 
         /// Structural equality of bound expressions (GROUP BY matching,
@@ -20199,7 +20298,7 @@ pub fn Binder(comptime config: types.Config) type {
                     // A domain or enum result too (its typmod and type;
                     // domain-routines lane).
                     const scalar_user = if (routineValueType(context, routine.return_oid, routine.return_typmod)) |typed| typed.scalarUser() else false;
-                    if (routine.retset or routine.out_count != 0 or call.c != none or compositeOid(context, routine.return_oid) or scalar_user) return bindRoutineFrom(context, id, item, routine, name);
+                    if (routine.retset or routine.out_count != 0 or call.c != none or compositeOid(context, routine.return_oid) or scalar_user or routine.return_oid == routine_catalog.record_oid) return bindRoutineFrom(context, id, item, routine, name);
                 }
             }
             const p = &plans.items[id];
@@ -20433,7 +20532,10 @@ pub fn Binder(comptime config: types.Config) type {
                 // The column definition list is the result row (an
                 // inlined body converted to it; bindInlineBody).
                 if (item.column_aliases == none or !context.node(item.column_aliases).boolean) return coldefsRequired(context, context.node(item.function).name);
-                if (context.node(item.function).c == none) return error.UnsupportedStatement;
+                // Not inlined (a volatile or polymorphic body): the routine
+                // hook gives one anonymous record per row, taken apart into
+                // the listed columns.
+                if (context.node(item.function).c == none) p.split_record = true;
                 var alias = item.column_aliases;
                 var column: usize = 0;
                 while (alias != none) : ({
@@ -21390,6 +21492,7 @@ pub fn Binder(comptime config: types.Config) type {
                 p.key_count += 1;
             }
             if (q.grouping_sets != none) try bindGroupingSets(context, q, p);
+            try checkGroupImplementable(context, q, p);
             var saw = false;
             scope.aggregates = true;
             scope.windows = true;
