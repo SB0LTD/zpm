@@ -5726,6 +5726,7 @@ pub fn Database(comptime config: Config) type {
                 tx.mysql_first_generated = 0;
                 tx.mysql_explicit_insert_id = 0;
                 tx.statement_checks = false;
+                tx.fk_replica = self.replicationReplica();
                 self.modifying[slot] = .{};                snap = .{ .csn = self.csn, .slot = slot, .epoch = tx.epoch, .cid = tx.cid };
                 // The first statement that needs a snapshot fixes the
                 // transaction snapshot (REPEATABLE READ / SERIALIZABLE use it).
@@ -24051,6 +24052,16 @@ pub fn Database(comptime config: Config) type {
             return if (waiting) |slot| .{ .wait = slot } else .missing;
         }
 
+        /// session_replication_role = replica in the current session: the
+        /// executor neither checks nor acts on foreign keys (PostgreSQL's
+        /// RI triggers are ordinary triggers, which fire only under origin
+        /// and local). PK, UNIQUE, CHECK, NOT NULL and EXCLUDE stay.
+        fn replicationReplica(self: *const Self) bool {
+            const state = self.session_state orelse &self.default_session_state;
+            const index = state.values.findCustom(&state.custom_text, "session_replication_role") orelse return false;
+            return Sess.sameInsensitive(state.customValue(&state.values.custom[index]), "replica");
+        }
+
         /// FOREIGN KEY checks of a new or updated referencing row (MATCH
         /// SIMPLE: a NULL member skips the check; MATCH FULL: only an
         /// all-NULL key does, a mix is 23503): the referenced row must be
@@ -24058,6 +24069,8 @@ pub fn Database(comptime config: Config) type {
         /// for this transaction. A row may reference itself. Deferred
         /// constraints are checked at COMMIT instead.
         fn checkReferences(self: *Self, slot: u16, table_index: usize, cells: *const E.Row, old: ?*const E.Row, snap: Snapshot) Error!void {
+            // session_replication_role = replica: no RI trigger fires.
+            if (self.txs[slot].fk_replica) return;
             const table = &self.tables[table_index];
             for (table.constraints[0..table.constraint_count]) |*constraint| {
                 if (constraint.kind != .foreign or constraint.not_enforced) continue;
@@ -24123,6 +24136,8 @@ pub fn Database(comptime config: Config) type {
         /// live writers are waited for; nothing is written before every wait
         /// of this row has passed (a resumed statement re-runs it).
         fn referencedChange(self: *Self, slot: u16, table_index: usize, old: *const E.Row, new: ?*const E.Row, snap: Snapshot) Error!void {
+            // session_replication_role = replica: no check, no action.
+            if (self.txs[slot].fk_replica) return;
             const parent = &self.tables[table_index];
             var relations: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.visibleRelations(snap, &relations);
@@ -24380,18 +24395,22 @@ pub fn Database(comptime config: Config) type {
                 if (!table.live or table.pending_drop) continue;
                 if (entry.kind != .delete) {
                     const version = &table.versions[entry.new];
-                    if (version.rowLink() != 0 and !version.hasDeletion()) try self.deferredRow(slot, table, S.borrowVersionRow(table, entry.new, &row_scratch), version.rowSlot(), immediate_only, statement_end, snap);
+                    if (version.rowLink() != 0 and !version.hasDeletion()) try self.deferredRow(slot, table, S.borrowVersionRow(table, entry.new, &row_scratch), version.rowSlot(), immediate_only, statement_end, entry.fk_replica, snap);
                 }
-                if (entry.kind != .insert) {
+                // A row written under session_replication_role = replica
+                // queued no RI event: its foreign keys stay unchecked even
+                // when the role is origin again by COMMIT; rows written
+                // under origin are checked whatever the role is then.
+                if (entry.kind != .insert and !entry.fk_replica) {
                     const new: ?*const E.Row = if (entry.kind == .update) S.borrowVersionRow(table, entry.new, &new_scratch) else null;
                     try self.deferredParent(slot, table, S.borrowVersionRow(table, entry.old, &row_scratch), new, immediate_only, statement_end, snap);
                 }
             }
         }
 
-        fn deferredRow(self: *Self, slot: u16, table: *const S.Table, cells: *const E.Row, row: u32, immediate_only: bool, statement_end: bool, snap: Snapshot) Error!void {
+        fn deferredRow(self: *Self, slot: u16, table: *const S.Table, cells: *const E.Row, row: u32, immediate_only: bool, statement_end: bool, fk_replica: bool, snap: Snapshot) Error!void {
             for (table.constraints[0..table.constraint_count], 0..) |*constraint, position| {
-                if (constraint.not_enforced) continue;
+                if (constraint.not_enforced or (fk_replica and constraint.kind == .foreign)) continue;
                 if (constraint.deferrable) {
                     if (immediate_only and self.deferredNow(slot, table, position)) continue;
                 } else if (constraint.kind != .foreign or !statement_end) continue;
@@ -25021,6 +25040,7 @@ pub fn Database(comptime config: Config) type {
                 _ = try copyOptions(&copy);
                 if (tx.sub_len >= M.sub_capacity) return error.SavepointCapacity;
                 tx.cid +%= 1;
+                tx.fk_replica = self.replicationReplica();
                 snap = .{ .csn = self.csn, .slot = slot, .epoch = tx.epoch, .cid = tx.cid };
                 if (tx.read_only) return error.ReadOnlyTransaction;
                 if (tx.snapshot_csn == null) {
@@ -29470,6 +29490,10 @@ pub fn Database(comptime config: Config) type {
                 try self.routineBody(slot, text, snap, self.routine_result orelse return error.UnsupportedStatement);
                 return 0;
             }
+            // A SET inside the routine reaches its later statements, as
+            // PostgreSQL reads session_replication_role when an RI trigger
+            // would fire.
+            tx.fk_replica = self.replicationReplica();
             var parsed = try P.parse(text, self.workspace.pool(), .standard);
             // Transaction control inside a routine statement (0A000).
             if (parsed == .control) return error.UnsupportedStatement;

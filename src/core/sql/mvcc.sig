@@ -96,7 +96,11 @@ pub fn Mvcc(comptime config: types.Config) type {
 
         /// `table` is the table slot (catalog relation, sequence slot);
         /// `old`/`new` are version indices.
-        pub const Write = struct { kind: WriteKind, table: types.TableSlot(config), old: u32 = 0, new: u32 = 0 };
+        /// : an insert, update or delete written while
+        /// session_replication_role was replica, whose foreign keys are
+        /// never checked nor acted on (PostgreSQL queues no RI trigger
+        /// event for it); a row written under origin keeps its checks.
+        pub const Write = struct { kind: WriteKind, table: types.TableSlot(config), fk_replica: bool = false, old: u32 = 0, new: u32 = 0 };
 
         pub const Sub = struct {
             name: V.Name = .{},
@@ -179,6 +183,10 @@ pub fn Mvcc(comptime config: types.Config) type {
             /// end re-checks its rows, as PostgreSQL's AFTER-trigger RI
             /// checks do (ddl-dml, wave 4).
             statement_checks: bool = false,
+            /// session_replication_role = replica when the running statement
+            /// began: foreign keys are neither checked nor acted on (the RI
+            /// triggers of PostgreSQL fire only under origin and local).
+            fk_replica: bool = false,
             /// SET CONSTRAINTS ALL mode (null: each constraint's INITIALLY).
             constraints_all: ?bool = null,
             /// Per trigger slot (B11 wave 5): the write-set index below which
@@ -225,6 +233,7 @@ pub fn Mvcc(comptime config: types.Config) type {
                     try pool.grow(self, 1);
                 }
                 self.writes[self.write_len] = entry;
+                if (self.fk_replica) self.writes[self.write_len].fk_replica = true;
                 self.write_len += 1;
                 switch (entry.kind) {
                     .insert, .update, .delete => {},

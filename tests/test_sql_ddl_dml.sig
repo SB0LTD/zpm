@@ -790,6 +790,91 @@ fn foreignKeyTiming() !void {
     try sameState(&.{ "SELECT id, v FROM p ORDER BY id", "SELECT pid FROM c", "SELECT pid FROM cr", "SELECT id, ref FROM s" });
 }
 
+// ---- session_replication_role -------------------------------------------------
+
+/// COMMIT of `slot` fails with `wanted`; the transaction is then aborted.
+fn commitFails(slot: u16, wanted: anyerror) !void {
+    if (db.prepareCommit(slot, &record)) |_| {
+        std.debug.print("commit accepted after assertion {d}\n", .{assertions});
+        return error.InvalidStatementAccepted;
+    } else |err| {
+        if (err != wanted) std.debug.print("commit: {s} (wanted {s})\n", .{ @errorName(err), @errorName(wanted) });
+        try check(err == wanted);
+    }
+    db.abort(slot);
+}
+
+/// SET session_replication_role = replica: foreign keys are neither checked
+/// nor acted on (PostgreSQL's RI triggers fire only under origin / local);
+/// PRIMARY KEY, UNIQUE and CHECK still hold. SET LOCAL, RESET and ROLLBACK
+/// behave as for any parameter. A deferred check queued under origin still
+/// fires at COMMIT; a row written under replica is never checked.
+fn replicationRole() !void {
+    reset();
+    try run("CREATE TABLE rp (id INT PRIMARY KEY)");
+    try run("CREATE TABLE rc (id INT PRIMARY KEY, pid INT REFERENCES rp ON DELETE CASCADE, CHECK (id > 0))");
+    try run("CREATE TABLE rn (pid INT REFERENCES rp ON DELETE SET NULL)");
+    try run("CREATE TABLE rd (pid INT REFERENCES rp DEFERRABLE INITIALLY DEFERRED)");
+    try run("INSERT INTO rp VALUES (1), (2), (3)");
+    try run("INSERT INTO rc VALUES (1, 1), (2, 2), (3, 3)");
+    try run("INSERT INTO rn VALUES (1), (3)");
+    const children = "SELECT id, pid FROM rc ORDER BY id";
+    try expect("SHOW session_replication_role", "origin");
+    try rejects("INSERT INTO rc VALUES (4, 9)", error.ForeignKeyViolation, children, "1|1;2|2;3|3");
+    // replica: no violation, no ON DELETE action.
+    try run("SET session_replication_role = replica");
+    try expect("SHOW session_replication_role", "replica");
+    try affects("INSERT INTO rc VALUES (4, 9)", 1, "");
+    try affects("DELETE FROM rp WHERE id = 1", 1, "");
+    try affects("UPDATE rc SET pid = 7 WHERE id = 2", 1, "");
+    try expect(children, "1|1;2|7;3|3;4|9");
+    try expect("SELECT pid FROM rn ORDER BY pid", "1;3");
+    // Other constraints are unaffected.
+    try rejects("INSERT INTO rc VALUES (4, 3)", error.PrimaryKeyViolation, children, "1|1;2|7;3|3;4|9");
+    try rejects("INSERT INTO rc VALUES (-1, 3)", error.CheckViolation, children, "1|1;2|7;3|3;4|9");
+    // origin again: new statements are enforced and cascade.
+    try run("RESET session_replication_role");
+    try expect("SHOW session_replication_role", "origin");
+    try rejects("INSERT INTO rc VALUES (5, 9)", error.ForeignKeyViolation, children, "1|1;2|7;3|3;4|9");
+    try affects("DELETE FROM rp WHERE id = 3", 1, "");
+    try expect(children, "1|1;2|7;4|9");
+    try expect("SELECT pid FROM rn ORDER BY pid", "1;NULL");
+    try run("SET session_replication_role = local");
+    try rejects("INSERT INTO rc VALUES (5, 9)", error.ForeignKeyViolation, children, "1|1;2|7;4|9");
+    try run("SET session_replication_role = origin");
+    // SET LOCAL ends with its transaction.
+    const local = try db.begin();
+    try statement(local, "SET LOCAL session_replication_role = replica");
+    try statement(local, "INSERT INTO rc VALUES (5, 9)");
+    try commit(local);
+    try expect("SHOW session_replication_role", "origin");
+    try rejects("INSERT INTO rc VALUES (6, 9)", error.ForeignKeyViolation, children, "1|1;2|7;4|9;5|9");
+    // A rolled-back SET is undone.
+    const undone = try db.begin();
+    try statement(undone, "SET session_replication_role = replica");
+    try statement(undone, "INSERT INTO rc VALUES (6, 9)");
+    db.abort(undone);
+    try expect("SHOW session_replication_role", "origin");
+    try rejects("INSERT INTO rc VALUES (6, 9)", error.ForeignKeyViolation, children, "1|1;2|7;4|9;5|9");
+    // Deferred: a check queued under origin fires at COMMIT under replica.
+    const queued = try db.begin();
+    try statement(queued, "INSERT INTO rd VALUES (9)");
+    try statement(queued, "SET LOCAL session_replication_role = replica");
+    try statement(queued, "INSERT INTO rd VALUES (8)");
+    try commitFails(queued, error.ForeignKeyViolation);
+    try expect("SELECT COUNT(*) FROM rd", "0");
+    // A row written under replica stays unchecked at an origin COMMIT.
+    const skipped = try db.begin();
+    try statement(skipped, "SET LOCAL session_replication_role = replica");
+    try statement(skipped, "INSERT INTO rd VALUES (9)");
+    try statement(skipped, "SET LOCAL session_replication_role = origin");
+    try statement(skipped, "INSERT INTO rd VALUES (2)");
+    try commit(skipped);
+    try expect("SELECT pid FROM rd ORDER BY pid", "2;9");
+    try expect("SHOW session_replication_role", "origin");
+    try sameState(&.{ children, "SELECT pid FROM rn ORDER BY pid", "SELECT pid FROM rd ORDER BY pid", "SELECT id FROM rp ORDER BY id" });
+}
+
 // ---- NOT VALID / VALIDATE, RENAME CONSTRAINT, INDEX CONCURRENTLY ---------
 
 fn constraintCommands() !void {
@@ -991,6 +1076,7 @@ pub fn main() !void {
     try attachDetach();
     try partitionKeys();
     try foreignKeyTiming();
+    try replicationRole();
     try constraintCommands();
     try rowLockStrength();
     try rowSecurity();
