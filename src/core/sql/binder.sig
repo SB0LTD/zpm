@@ -14091,7 +14091,15 @@ pub fn Binder(comptime config: types.Config) type {
                         item = assigned;
                         found = true;
                         // transformAssignmentIndirection's 42804 for a field.
-                        const from = context.node(assigned).ty;
+                        // The value is bound later: a constant's type is
+                        // known already (transformExpr types it first).
+                        const value_node = context.node(assigned);
+                        const from: ast.Type = switch (value_node.kind) {
+                            .int_literal => if (value_node.integer >= -2147483648 and value_node.integer <= 2147483647) .int4 else .int8,
+                            .bool_literal => .boolean,
+                            .decimal_literal => .numeric,
+                            else => value_node.ty,
+                        };
                         const target: struct { ty: ast.Type, typmod: i32 } = if (types.oidType(field.oid, field.typmod)) |typed| .{ .ty = typed.ty, .typmod = typed.typmod } else .{ .ty = .record, .typmod = @intCast(field.oid) };
                         if (from != .unknown and from != .record and (target.ty == .record or !value.castable(from, target.ty, .assignment))) {
                             const leaf = context.node(base);
@@ -23634,10 +23642,26 @@ pub fn Binder(comptime config: types.Config) type {
                     var with_env: CteEnv = .{};
                     scope.ctes = try bindDmlWith(context, update.with, &with_env);
                     if (update.from != none) try bindSources(context, update.from, &scope, &out.from, &out.offsets);
-                    for (context.pool.assignmentsOf(update.assignments)) |*item| {
+                    const items = context.pool.assignmentsOf(update.assignments);
+                    var folded: std.StaticBitSet(config.columns) = .empty;
+                    for (items, 0..) |*item, position| {
+                        if (position < config.columns and folded.isSet(position)) continue;
                         const column = try assignedColumn(context, &scope, entry, item);
                         if (out.values[column] != none) return multipleAssignments(context, entry, column);
-                        const assigned = try assignedValue(context, entry, column, item);
+                        var assigned = try assignedValue(context, entry, column, item);
+                        // process_matched_tle: later field / element
+                        // assignments to the same column apply to this one's
+                        // result (SET c.f = x, c.g = y; values read the old row).
+                        if (item.indirection != none and context.node(assigned).kind != .default_value) {
+                            for (items[position + 1 ..], position + 1..) |*later, at| {
+                                if (later.indirection == none or at >= config.columns) continue;
+                                if (context.node(later.value).kind == .default_value) continue;
+                                const other = columnIndex(context, entry, later.column) catch continue;
+                                if (other != column) continue;
+                                assigned = try indirectAssign(context, later.indirection, assigned, later.value, &entry.columns[column]);
+                                folded.set(at);
+                            }
+                        }
                         if (context.node(assigned).kind == .default_value) {
                             out.values[column] = assigned;
                             continue;
