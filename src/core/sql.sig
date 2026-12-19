@@ -15828,6 +15828,12 @@ pub fn Database(comptime config: Config) type {
         /// TO and SET SCHEMA. Only the owner alters a domain (42501).
         noinline fn alterDomain(self: *Self, slot: u16, source: []const u8, change: *const CO.AlterDomain, snap: Snapshot) Error!void {
             if (self.dialect != .postgres or self.routine_frame != null) return error.UnsupportedStatement;
+            // gram.y's processCASbits (no is_enforced slot for a domain's
+            // CHECK): 0A000 at the attribute, before any lookup.
+            if (change.action == .add_constraint and change.action.add_constraint.enforced_at != 0) {
+                const add = change.action.add_constraint;
+                return self.raiseWith(error.UnsupportedStatement).message("CHECK constraints cannot be marked {s}", .{if (add.not_enforced) "NOT ENFORCED" else "ENFORCED"}).position(add.enforced_at).raise();
+            }
             const namespace = try self.typeNamespace(source, change.name, snap);
             const wanted = objectName(source, change.name.name);
             if (self.catalog_objects.pendingUserTypeName(namespace, wanted.slice(), snap)) |other| return self.objectPark(slot, other);

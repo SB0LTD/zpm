@@ -1216,7 +1216,9 @@ pub const AlterDomain = struct {
         set_not_null,
         drop_not_null,
         /// ADD [CONSTRAINT name] CHECK (expression) | NOT NULL [NOT VALID].
-        add_constraint: struct { name: ?Ident = null, check: ?Span = null, not_valid: bool = false },
+        /// `enforced_at`: where a CHECK's [NOT] ENFORCED attribute starts
+        /// (0: none); processCASbits refuses it for domains (0A000).
+        add_constraint: struct { name: ?Ident = null, check: ?Span = null, not_valid: bool = false, enforced_at: u32 = 0, not_enforced: bool = false },
         drop_constraint: struct { name: Ident, if_exists: bool = false, cascade: bool = false },
         validate_constraint: Ident,
         rename_constraint: struct { from: Ident, to: Ident },
@@ -1946,7 +1948,16 @@ const Parser = struct {
             if (try self.take("check")) {
                 const check = try self.parenthesized();
                 var not_valid = false;
+                const attribute_at: u32 = @intCast(self.current.start);
+                if (self.word("enforced")) {
+                    out.action = .{ .add_constraint = .{ .name = name, .check = check, .enforced_at = attribute_at } };
+                    return out;
+                }
                 if (try self.take("not")) {
+                    if (self.word("enforced")) {
+                        out.action = .{ .add_constraint = .{ .name = name, .check = check, .enforced_at = attribute_at, .not_enforced = true } };
+                        return out;
+                    }
                     try self.expect("valid");
                     not_valid = true;
                 } else if (self.word("no")) return error.InvalidObjectDefinition;
