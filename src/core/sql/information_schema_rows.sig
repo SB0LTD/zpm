@@ -117,6 +117,25 @@ pub fn Rows(comptime config: types.Config) type {
             return context.run(view);
         }
 
+        /// pg_relation_is_updatable / pg_column_is_updatable: the event
+        /// bits of relation `oid` (`column` an attnum, 0 for all).
+        pub fn relationUpdatable(db: anytype, session: *const value.Session, snap: Snapshot, pool: *A.Pool, oid: u32, triggers: bool, column: usize) u8 {
+            var relations: [K.relation_rows]K.Found = undefined;
+            const count = db.catalog.visibleRelations(snap, &relations);
+            var context: Context(@TypeOf(db)) = .{
+                .db = db,
+                .session = session,
+                .snap = snap,
+                .pool = pool,
+                .scope = db.catalogScope(session, snap, pool),
+                .sink = undefined,
+                .role = session.role,
+                .database = session.database,
+                .relations = relations[0..count],
+            };
+            return context.relationUpdatable(oid, triggers, column);
+        }
+
         fn int(number: i64) Cell {
             return .{ .integer = number };
         }
@@ -865,6 +884,53 @@ pub fn Rows(comptime config: types.Config) type {
                     return events;
                 }
 
+                /// relation_is_updatable (rewriteHandler.c) of relation `oid`:
+                /// unconditional DO INSTEAD rules, INSTEAD OF triggers when
+                /// `triggers`, and an automatically updatable view's base
+                /// events (INSERT and UPDATE need an updatable column among
+                /// those looked at: `column`, an attnum, 0 for all), folded
+                /// down the chain of base views; 0 for no relation.
+                fn relationUpdatable(self: *Self, oid: u32, triggers: bool, column: usize) u8 {
+                    var current = self.visibleTable(oid) orelse return 0;
+                    const Columns = std.StaticBitSet(config.columns);
+                    var include: Columns = .initEmpty();
+                    var limited = column != 0;
+                    if (limited) {
+                        if (column > config.columns) return 0;
+                        include.set(column - 1);
+                    }
+                    var events: u8 = 0;
+                    var mask: u8 = all_events;
+                    for (0..config.tables) |_| {
+                        if (current.relkind == 'r' or current.relkind == 'p') return events | mask;
+                        var own = self.ruleEvents(current);
+                        if (own != all_events and triggers) {
+                            if (self.insteadTrigger(current, trigger_insert)) own |= event_insert;
+                            if (self.insteadTrigger(current, trigger_update)) own |= event_update;
+                            if (self.insteadTrigger(current, trigger_delete)) own |= event_delete;
+                        }
+                        events |= mask & own;
+                        if (own == all_events or current.relkind != 'v') return events;
+                        const shape = self.autoUpdatable(current) orelse return events;
+                        var updatable: Columns = .initEmpty();
+                        for (0..@min(current.column_count, config.columns)) |index| {
+                            if (shape.plain[index] and (!limited or include.isSet(index))) updatable.set(index);
+                        }
+                        mask &= if (updatable.count() == 0) event_delete else all_events;
+                        const base = self.visibleTable(shape.base) orelse return events;
+                        // adjust_view_column_set: the base columns of the
+                        // updatable ones.
+                        include = .initEmpty();
+                        var iterator = updatable.iterator(.{});
+                        while (iterator.next()) |index| {
+                            if (shape.source[index] != no_source) include.set(shape.source[index]);
+                        }
+                        limited = true;
+                        current = base;
+                    }
+                    return events;
+                }
+
                 /// Events covered by an unconditional DO INSTEAD rule.
                 fn ruleEvents(self: *const Self, table: *const S.Table) u8 {
                     var events: u8 = 0;
@@ -881,7 +947,10 @@ pub fn Rows(comptime config: types.Config) type {
                     return events;
                 }
 
-                const AutoShape = struct { base: u32, columns: bool, plain: [config.columns]bool };
+                /// `source`: the base column a plain view column reads
+                /// (adjust_view_column_set), no_source otherwise.
+                const AutoShape = struct { base: u32, columns: bool, plain: [config.columns]bool, source: [config.columns]u16 = @splat(no_source) };
+                const no_source: u16 = 0xffff;
 
                 /// view_query_is_auto_updatable over the stored definition,
                 /// parsed into the statement pool above its live nodes.
@@ -919,15 +988,27 @@ pub fn Rows(comptime config: types.Config) type {
                     var count: usize = 0;
                     for (q.targets[0..q.count]) |target| {
                         if (target.star) {
-                            for (0..base.column_count) |_| {
-                                if (count < config.columns) shape.plain[count] = true;
+                            for (0..base.column_count) |position| {
+                                if (count < config.columns) {
+                                    shape.plain[count] = true;
+                                    shape.source[count] = @intCast(position);
+                                }
                                 count += 1;
                             }
                             continue;
                         }
                         const node = &pool.nodes[target.expr];
                         const plain = node.kind == .column and !node.star;
-                        if (count < config.columns) shape.plain[count] = plain;
+                        if (count < config.columns) {
+                            shape.plain[count] = plain;
+                            if (plain) {
+                                var column_buffer: [256]u8 = undefined;
+                                const wanted = identifier(source, node.name, &column_buffer);
+                                for (base.columns[0..base.column_count], 0..) |*column, position| {
+                                    if (types.same(column.name.slice(), wanted)) shape.source[count] = @intCast(position);
+                                }
+                            }
+                        }
                         count += 1;
                     }
                     for (shape.plain[0..@min(count, config.columns)]) |plain| shape.columns = shape.columns or plain;

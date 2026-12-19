@@ -23516,6 +23516,13 @@ pub fn Database(comptime config: Config) type {
                 .event_object => return self.eventObject(classoid, object, out),
                 .event_rewrite => return self.eventRewrite(classoid, out),
                 .object_acl => return self.objectAclBytes(classoid, object, sub, snap, out),
+                .relation_updatable => {
+                    if (out.len < 4) return error.TextCapacity;
+                    const column: usize = if (sub > 0) @intCast(sub) else 0;
+                    const events = information_schema_rows.Rows(config).relationUpdatable(@as(*const Self, self), &self.session, snap, self.workspace.pool(), object, classoid != 0, column);
+                    std.mem.writeInt(i32, out[0..4], events, .little);
+                    return 4;
+                },
             };
             if (text.len > out.len) return error.TextCapacity;
             @memcpy(out[0..text.len], text);
