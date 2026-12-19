@@ -14890,10 +14890,12 @@ pub fn Database(comptime config: Config) type {
         /// `drop cascades to ...` NOTICE lines, or RESTRICT's 2BP01 DETAIL.
         const DependentLines = enum { cascade, restrict };
 
-        /// findDependentObjects' order below type `oid` (domains lane):
-        /// dependents in creation order (OIDs), its array type's (created
-        /// with it) first; a domain's own dependents come before the domain,
-        /// a table's columns in attnum order.
+        /// reportDependentObjects' order below type `oid` (domains lane):
+        /// findDependentObjects visits dependents by OID descending (a
+        /// table's columns by attnum ascending) and records each after its
+        /// own dependents; the report walks that list backwards. So: by OID
+        /// (creation order), its array type's (created with it) first; a
+        /// domain before its own dependents; a table's columns last first.
         noinline fn typeDependents(self: *Self, oid: u32, array: bool, depth: usize, mode: DependentLines, lines: *usize, snap: Snapshot) void {
             if (depth > domain_chain) return;
             var buffer: [type_text_bytes]u8 = undefined;
@@ -14955,7 +14957,6 @@ pub fn Database(comptime config: Config) type {
                     .array_type => self.typeDependents(oid +% 1, true, depth + 1, mode, lines, snap),
                     .domain => {
                         const object = &self.catalog_objects.items[at];
-                        self.typeDependents(object.oid, false, depth + 1, mode, lines, snap);
                         const name = self.typeText(object.oid, object.name.slice(), &buffer);
                         switch (mode) {
                             .cascade => self.noteCascade("type {s}", .{name}),
@@ -14965,6 +14966,7 @@ pub fn Database(comptime config: Config) type {
                             },
                         }
                         lines.* += 1;
+                        self.typeDependents(object.oid, false, depth + 1, mode, lines, snap);
                     },
                     .routine => {
                         var signature: [2 * type_text_bytes]u8 = undefined;
@@ -15008,7 +15010,10 @@ pub fn Database(comptime config: Config) type {
                     },
                     .table => {
                         const table = &self.tables[at];
-                        for (table.columns[0..table.column_count]) |*column| {
+                        var position = table.column_count;
+                        while (position > 0) {
+                            position -= 1;
+                            const column = &table.columns[position];
                             if (columnTypeOid(column) != oid) continue;
                             switch (mode) {
                                 .cascade => self.noteCascade("column {s} of {f}", .{ column.name.slice(), self.relationLabel(table) }),
