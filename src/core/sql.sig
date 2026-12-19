@@ -28437,6 +28437,10 @@ pub fn Database(comptime config: Config) type {
                         while (entries.next()) |entry| try self.indexesRow(&scope, sink, table, &entry, schema_name);
                         for (table.constraints[0..table.constraint_count]) |*constraint| {
                             if (constraint.kind != .exclusion) continue;
+                            // IndexEntries already gave the gist index of a
+                            // constraint with an OID; only one logged before
+                            // constraint OIDs has no index row there.
+                            if (index_catalog.uniqueIndexOid(constraint.oid) != 0) continue;
                             var definition: CatalogTextWriter = .{ .out = &text, .quote_all = quote_all };
                             definition.add("CREATE INDEX ");
                             definition.ident(constraint.name.slice());
