@@ -23516,6 +23516,13 @@ pub fn Database(comptime config: Config) type {
                 .event_object => return self.eventObject(classoid, object, out),
                 .event_rewrite => return self.eventRewrite(classoid, out),
                 .object_acl => return self.objectAclBytes(classoid, object, sub, snap, out),
+                .relation_updatable => {
+                    if (out.len < 4) return error.TextCapacity;
+                    const column: usize = if (sub > 0) @intCast(sub) else 0;
+                    const events = information_schema_rows.Rows(config).relationUpdatable(@as(*const Self, self), &self.session, snap, self.workspace.pool(), object, classoid != 0, column);
+                    std.mem.writeInt(i32, out[0..4], events, .little);
+                    return 4;
+                },
             };
             if (text.len > out.len) return error.TextCapacity;
             @memcpy(out[0..text.len], text);
@@ -47411,8 +47418,8 @@ pub fn Database(comptime config: Config) type {
                     // ON CONFLICT DO UPDATE acts on an existing row, which
                     // must be visible through the view.
                     const upsert = rewritten.* == .insert and rewritten.insert.conflict != null and rewritten.insert.conflict.?.action == .update;
-                    if (upsert and shape.where != ast.none) try self.addViewCheck(view, shape.where, true);
-                    if ((option != 0 or cascade) and shape.where != ast.none) try self.addViewCheck(view, shape.where, false);
+                    if (upsert and shape.where != ast.none) try self.addViewCheck(view, try self.viewCheckWhere(view, &shape, &text, writes), true);
+                    if ((option != 0 or cascade) and shape.where != ast.none) try self.addViewCheck(view, try self.viewCheckWhere(view, &shape, &text, writes), false);
                     if (option == 2) cascade = true;
                     self.workspace.view_check_alias = shape.item.alias;
                 }
@@ -47489,10 +47496,25 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
+        /// The view's WHERE for a WITH CHECK OPTION condition: the
+        /// shape's (addViewCheck copies it), or, when it has a subquery
+        /// (which copyTree does not copy), the definition's WHERE parsed
+        /// again: a tree of its own, with its own subquery blocks.
+        fn viewCheckWhere(self: *Self, view: usize, shape: *const ViewShape, text: *RewriteText, writes: bool) Error!u16 {
+            if (!whereHasSubquery(self.workspace.pool(), shape.where)) return shape.where;
+            const again = try self.viewShape(view, text, writes);
+            return again.where;
+        }
+
+        fn whereHasSubquery(pool: *const A.Pool, id: u16) bool {
+            return containsKind(pool, id, .scalar_subquery) or containsKind(pool, id, .exists_subquery) or containsKind(pool, id, .in_subquery);
+        }
+
         fn addViewCheck(self: *Self, view: usize, where: u16, conflict: bool) Error!void {
             const work = &self.workspace;
             if (work.view_check_count == config.tables) return error.StackDepthExceeded;
-            work.view_checks[work.view_check_count] = try copyTree(work.pool(), where);
+            // A WHERE with a subquery is already a fresh parse (viewCheckWhere).
+            work.view_checks[work.view_check_count] = if (whereHasSubquery(work.pool(), where)) where else try copyTree(work.pool(), where);
             work.view_check_views[work.view_check_count] = view;
             work.view_check_conflict[work.view_check_count] = conflict;
             work.view_check_count += 1;

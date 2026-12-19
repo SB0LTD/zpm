@@ -526,7 +526,13 @@ pub const CatalogText = enum { description, shared_description, role_name, funct
     // pg_event_trigger_table_rewrite_oid (classid 0) / _reason (1).
     event_rewrite,
     // pg_get_acl: the object's aclitem[] value bytes; null for no ACL.
-    object_acl };
+    object_acl,
+    // pg_relation_is_updatable / pg_column_is_updatable
+    // (rewriteHandler.c relation_is_updatable): relation `object`, its
+    // INSTEAD OF triggers counted when classid is 1, only column `sub`
+    // (an attnum) when it is not 0; the event bits as 4 little-endian
+    // bytes.
+    relation_updatable };
 
 /// Access privilege inquiry (privileges lane, B11 wave 5).
 pub const PrivilegeInquiry = enum(u8) { table, column, any_column, schema, sequence, type_usage, role,

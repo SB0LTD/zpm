@@ -122,6 +122,9 @@ pub const Fn = enum(u8) {
     pg_event_trigger_table_rewrite_oid, pg_event_trigger_table_rewrite_reason,
     // WAL file names (xlogfuncs.c): records.
     pg_split_walfile_name, pg_walfile_name_offset,
+    // pg_relation_is_updatable(regclass, boolean) -> int4 and
+    // pg_column_is_updatable(regclass, int2, boolean) -> boolean (misc.c).
+    pg_relation_is_updatable, pg_column_is_updatable,
     // Types lane (functions_types.sig): bit strings, bytea bits and bytes,
     // float specials, bool and money support, parse_ident and the hash
     // functions (type_hash: the family in `integer` bits 16-24). Keep
@@ -217,6 +220,8 @@ const entries = [_]Entry{
     .{ .name = "pg_event_trigger_table_rewrite_reason", .f = .pg_event_trigger_table_rewrite_reason },
     .{ .name = "pg_split_walfile_name", .f = .pg_split_walfile_name },
     .{ .name = "pg_walfile_name_offset", .f = .pg_walfile_name_offset },
+    .{ .name = "pg_relation_is_updatable", .f = .pg_relation_is_updatable },
+    .{ .name = "pg_column_is_updatable", .f = .pg_column_is_updatable },
 };
 
 /// The built-in of an (unqualified or pg_catalog-qualified) call name.
@@ -265,6 +270,7 @@ pub fn volatility(f: Fn) u8 {
         .pg_current_snapshot, .txid_current_snapshot => 's',
         .pg_xact_status, .txid_status => 'v',
         .pg_walfile_name_offset => 'v',
+        .pg_relation_is_updatable, .pg_column_is_updatable => 's',
         .pg_settings_get_flags, .pg_describe_object, .pg_get_acl, .pg_identify_object, .pg_identify_object_as_address, .pg_get_object_address, .pg_event_trigger_table_rewrite_oid, .pg_event_trigger_table_rewrite_reason => 's',
         else => 'i',
     };
@@ -1229,6 +1235,28 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             }
         }
 
+        /// pg_relation_is_updatable(reloid, include_triggers): the events
+        /// (1 << CMD_UPDATE | INSERT | DELETE) the relation supports, 0
+        /// for no relation; pg_column_is_updatable(reloid, attnum,
+        /// include_triggers): UPDATE and DELETE both, never for a system
+        /// column (misc.c). Strict.
+        fn relationUpdatable(ctx: *const E.Context, n: *const ast.Node, f: Fn) Error!V.Cell {
+            var cells: [3]V.Cell = undefined;
+            const evaluated = try arguments(ctx, n, &cells);
+            if (evaluated.any_null) return .null_value;
+            const column: i64 = if (f == .pg_column_is_updatable) cells[1].integer else 0;
+            const triggers = (if (f == .pg_column_is_updatable) cells[2] else cells[1]).boolean;
+            if (f == .pg_column_is_updatable and column <= 0) return .{ .boolean = false };
+            const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+            const text_fn = hook.catalog_text orelse return error.UnsupportedStatement;
+            var buffer: [4]u8 = undefined;
+            const len = (try text_fn(hook.ptr, .relation_updatable, @intCast(cells[0].integer & 0xffff_ffff), @intFromBool(triggers), @intCast(column), &buffer)) orelse 0;
+            const events: i32 = if (len == 4) std.mem.readInt(i32, &buffer, .little) else 0;
+            if (f == .pg_relation_is_updatable) return .{ .integer = events };
+            // REQ_EVENTS: (1 << CMD_UPDATE) | (1 << CMD_DELETE).
+            return .{ .boolean = events & 20 == 20 };
+        }
+
         /// pg_basetype(regtype): the domain chain's base type; NULL for an
         /// OID that is no type.
         fn baseType(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
@@ -1344,6 +1372,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .pg_get_object_address => return objectAddress(ctx, n),
                 .pg_split_walfile_name => return splitWalfileName(ctx, n),
                 .pg_walfile_name_offset => return walfileNameOffset(ctx, n),
+                .pg_relation_is_updatable, .pg_column_is_updatable => return relationUpdatable(ctx, n, f),
                 .pg_event_trigger_table_rewrite_oid, .pg_event_trigger_table_rewrite_reason => {
                     const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
                     const text_fn = hook.catalog_text orelse return error.UnsupportedStatement;

@@ -6444,6 +6444,9 @@ pub fn Parser(comptime config: types.Config) type {
                 }
                 if (!self.isSymbol(.lparen)) return error.Syntax;
                 item.function = try self.functionCall(item.name);
+                if (item.schema) |schema| if (self.tokens.dialect == .postgres and self.pool.nodes[item.function].kind == .function and self.pool.nodes[item.function].qualifier.len == 0) {
+                    self.pool.nodes[item.function].qualifier = schema;
+                };
                 // `f() AS (name type, ...)`: the function's column
                 // definition list; one function takes it as the item's.
                 if (self.isWord("AS")) {
@@ -6491,7 +6494,14 @@ pub fn Parser(comptime config: types.Config) type {
                 if (self.mode == .standard and !item.only and self.isSymbol(.lparen)) {
                     item.function = if (item.schema == null and !item.name.quoted and types.keyword(item.name.span.slice(self.source), "json_table")) try self.jsonTable(item.name) else if (item.schema == null and !item.name.quoted and types.keyword(item.name.span.slice(self.source), "xmltable")) try self.xmlTable(item.name) else blk: {
                         self.from_call = true;
-                        break :blk try self.functionCall(item.name);
+                        const call = try self.functionCall(item.name);
+                        // `schema.f(...)`: the call names its schema, as
+                        // in an expression (a stored view's qualified call,
+                        // pg_temp.f()).
+                        if (item.schema) |schema| if (self.tokens.dialect == .postgres and self.pool.nodes[call].kind == .function and self.pool.nodes[call].qualifier.len == 0) {
+                            self.pool.nodes[call].qualifier = schema;
+                        };
+                        break :blk call;
                     };
                     self.pool.complex = true;
                     if (self.isWord("WITH") and wordIs(self.source, try self.peek(), "ordinality")) {
