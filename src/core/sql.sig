@@ -6719,8 +6719,8 @@ pub fn Database(comptime config: Config) type {
             // (under their stronger lock) and, as PostgreSQL, never run
             // inside a transaction block (25001).
             switch (parsed.*) {
-                .create_index => |*create| if (create.concurrently and !self.statement_outside_block) return error.ActiveSqlTransaction,
-                .drop_index => |*drop| if (drop.concurrently and !self.statement_outside_block) return error.ActiveSqlTransaction,
+                .create_index => |*create| if (create.concurrently and !self.statement_outside_block) return self.raiseWith(error.ActiveSqlTransaction).message("CREATE INDEX CONCURRENTLY cannot run inside a transaction block", .{}).raise(),
+                .drop_index => |*drop| if (drop.concurrently and !self.statement_outside_block) return self.raiseWith(error.ActiveSqlTransaction).message("DROP INDEX CONCURRENTLY cannot run inside a transaction block", .{}).raise(),
                 else => {},
             }
             var statement_copy: A.Statement = undefined;
@@ -12572,7 +12572,10 @@ pub fn Database(comptime config: Config) type {
             const index = self.catalog_objects.byName(.composite_type, namespace, wanted.slice(), snap) orelse {
                 if (self.catalog_objects.userTypeNameTaken(namespace, wanted.slice(), snap)) return error.UnsupportedStatement;
                 if (self.tableRowTypeSlot(namespace, wanted.slice(), snap) != null) return error.WrongObjectType;
-                return if (change.form == .attributes) error.TableNotFound else error.UndefinedObject;
+                // The attribute forms go through ALTER TABLE's relation
+                // lookup (42P01, relation_openrv).
+                if (change.form == .attributes) return self.raiseWith(error.TableNotFound).message("relation \"{s}\" does not exist", .{wanted.slice()}).raise();
+                return error.UndefinedObject;
             };
             var latest = snap;
             latest.csn = self.csn;
@@ -12669,6 +12672,13 @@ pub fn Database(comptime config: Config) type {
                 @memcpy(entries[count].name.bytes[0..field.name.len], field.name);
                 entries[count].name.len = field.name.len;
             }
+            // find_typed_table_dependencies (ATPrepCmd, before any pass):
+            // without CASCADE a typed table of the type refuses (2BP01).
+            for (change.actions[0..change.count]) |*action| {
+                if (action.cascade or !self.typedTableUses(object.oid)) continue;
+                return self.raiseWith(error.DependentObjects).message("cannot alter type \"{s}\" because it is the type of a typed table", .{object.name.slice()})
+                    .hint("Use ALTER ... CASCADE to alter the typed tables too.", .{}).raise();
+            }
             var reshaped = false;
             const pool = self.workspace.pool();
             const mark = poolMark(pool);
@@ -12684,7 +12694,7 @@ pub fn Database(comptime config: Config) type {
                 }
                 switch (action.kind) {
                     .add => {
-                        if (found != null) return error.DuplicateColumn;
+                        if (found != null) return self.raiseWith(error.DuplicateColumn).message("column \"{s}\" of relation \"{s}\" already exists", .{ name.slice(), object.name.slice() }).raise();
                         if (count == entries.len) return error.ColumnCapacity;
                         const end = action.type_span.start + action.type_span.len;
                         const field = (try P.parseCompositeFieldAt(source[0..end], action.type_span.start, pool)) orelse return error.Syntax;
@@ -12696,15 +12706,22 @@ pub fn Database(comptime config: Config) type {
                     },
                     .drop => {
                         const position = found orelse {
-                            if (action.if_exists) continue;
-                            return error.ColumnNotFound;
+                            if (action.if_exists) {
+                                self.notice(.notice).message("column \"{s}\" of relation \"{s}\" does not exist, skipping", .{ name.slice(), object.name.slice() }).send();
+                                continue;
+                            }
+                            return self.raiseWith(error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ name.slice(), object.name.slice() }).raise();
                         };
                         for (position..count - 1) |at| entries[at] = entries[at + 1];
                         count -= 1;
                         reshaped = true;
                     },
                     .alter => {
-                        const position = found orelse return error.ColumnNotFound;
+                        const position = found orelse return self.raiseWith(error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ name.slice(), object.name.slice() }).raise();
+                        // find_composite_type_dependencies: a stored value
+                        // of the type (0A000, naming the storing column).
+                        if (self.compositeStoredColumn(object.oid, snap)) |user|
+                            return self.raiseWith(error.UnsupportedStatement).message("cannot alter type \"{s}\" because column \"{s}.{s}\" uses it", .{ object.name.slice(), user.table.name.slice(), user.table.columns[user.column].name.slice() }).raise();
                         const end = action.type_span.start + action.type_span.len;
                         const field = try P.parseFieldTypeAt(source[0..end], action.type_span.start, pool);
                         const typed = try self.compositeFieldType(source[0..end], &field, snap);
@@ -12714,9 +12731,11 @@ pub fn Database(comptime config: Config) type {
                         reshaped = true;
                     },
                     .rename => {
-                        const position = found orelse return error.ColumnNotFound;
+                        // renameatt_internal (42703, 42701).
+                        const position = found orelse return self.raiseWith(error.ColumnNotFound).message("column \"{s}\" does not exist", .{name.slice()}).raise();
                         const new_name = objectName(source, action.new_name);
-                        for (entries[0..count]) |*entry| if (types.same(entry.name.slice(), new_name.slice())) return error.DuplicateColumn;
+                        for (entries[0..count]) |*entry| if (types.same(entry.name.slice(), new_name.slice()))
+                            return self.raiseWith(error.DuplicateColumn).message("column \"{s}\" of relation \"{s}\" already exists", .{ new_name.slice(), object.name.slice() }).raise();
                         entries[position].name = new_name;
                     },
                 }
@@ -12729,6 +12748,16 @@ pub fn Database(comptime config: Config) type {
             object.composite_field_count = @intCast(count);
         }
 
+        /// Whether a live table is a typed table of composite type `oid`
+        /// (CREATE TABLE ... OF; its reloftype).
+        fn typedTableUses(self: *const Self, oid: u32) bool {
+            for (self.tables[0..]) |*table| {
+                if (!table.live or table.dead_csn != 0) continue;
+                if (self.typedTableType(table.oid) == oid) return true;
+            }
+            return false;
+        }
+
         /// A composite field may not contain the type it is added to (42P16).
         fn noSelfContainment(self: *const Self, field: CO.CompositeField, oid: u32, snap: Snapshot) Error!void {
             const nested: u32 = if (field.oid == types.record_array_oid) @intCast(@max(field.typmod, 0)) else if (types.typeFromOid(field.oid) == null) field.oid else return;
@@ -12739,15 +12768,23 @@ pub fn Database(comptime config: Config) type {
         /// Whether a table column stores composite type `oid`, directly, in
         /// an array or nested in another composite or row type.
         fn compositeStored(self: *const Self, oid: u32, snap: Snapshot) bool {
+            return self.compositeStoredColumn(oid, snap) != null;
+        }
+
+        const StoredColumn = struct { table: *const S.Table, column: usize };
+
+        /// The first table column storing composite type `oid` (as
+        /// compositeStored).
+        fn compositeStoredColumn(self: *const Self, oid: u32, snap: Snapshot) ?StoredColumn {
             for (self.tables[0..]) |*table| {
                 if (!table.live or table.dead_csn != 0) continue;
-                for (table.columns[0..table.column_count]) |*column| {
+                for (table.columns[0..table.column_count], 0..) |*column, position| {
                     if (column.data_type != .record and types.elementData(column.data_type) != .record) continue;
                     if (column.typmod <= 0) continue;
-                    if (self.rowTypeReaches(@intCast(column.typmod), oid, snap) catch true) return true;
+                    if (self.rowTypeReaches(@intCast(column.typmod), oid, snap) catch true) return .{ .table = table, .column = position };
                 }
             }
-            return false;
+            return null;
         }
 
         // ---- user casts (B11 wave 5, composite lane) --------------------------
@@ -21850,6 +21887,18 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
+        /// ALTER INDEX ... RENAME TO (RangeVarCallbackForAlterRelation):
+        /// "must be owner of index" names the index the statement renames.
+        fn needRenamedIndexOwner(self: *const Self, alter: anytype, snap: Snapshot) Error!void {
+            const table = &self.tables[alter.table];
+            if (alter.extras.index_count != table.index_count) return;
+            if (self.catalog_objects.ownsTable(self.session.role, table.oid, snap)) return;
+            for (table.indexes[0..table.index_count], alter.extras.indexes[0..alter.extras.index_count]) |*index, *other| {
+                if (index.oid != 0 and index.oid == other.oid and !std.mem.eql(u8, index.name.slice(), other.name.slice()))
+                    return self.denied("must be owner of index {s}", .{index.name.slice()});
+            }
+        }
+
         fn needOwner(self: *const Self, table_slot: usize, snap: Snapshot) Error!void {
             if (!self.catalog_objects.ownsTable(self.session.role, self.tables[table_slot].oid, snap)) {
                 const table = &self.tables[table_slot];
@@ -22037,6 +22086,7 @@ pub fn Database(comptime config: Config) type {
                 .drop_relation => |*drop| try self.needOwner(drop.slot, snap),
                 .alter_table => |alter| {
                     if (alter.command == .drop_index) try self.needIndexOwner(alter, snap);
+                    if (alter.command == .alter_table) try self.needRenamedIndexOwner(alter, snap);
                     try self.needOwner(alter.table, snap);
                     const table = &self.tables[alter.table];
                     // A new composite column, or one changing type, needs

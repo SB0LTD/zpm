@@ -2278,7 +2278,9 @@ pub fn Ast(comptime config: types.Config) type {
         };
 
         /// SET STORAGE / SET COMPRESSION / SET STATISTICS (ddl-alter).
-        pub const ColumnOption = enum(u8) { statistics, storage_plain, storage_external, storage_extended, storage_main, storage_default, compression_pglz, compression_lz4, compression_default };
+        /// index_statistics: ALTER INDEX ... ALTER [COLUMN] n SET STATISTICS
+        /// (the column Ident spans the number).
+        pub const ColumnOption = enum(u8) { statistics, storage_plain, storage_external, storage_extended, storage_main, storage_default, compression_pglz, compression_lz4, compression_default, index_statistics };
 
         /// View options of ALTER VIEW SET / RESET: bits 1 check_option, 2
         /// security_barrier, 4 security_invoker; SET gives their values.

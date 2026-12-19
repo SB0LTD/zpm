@@ -2693,6 +2693,26 @@ pub fn Binder(comptime config: types.Config) type {
             return builder.message("relation \"{s}\" does not exist", .{relation.slice()}).raise();
         }
 
+        /// As relationMissing, without a position (table_openrv: ATTACH /
+        /// DETACH PARTITION's and ALTER INDEX ATTACH's partition).
+        noinline fn relationMissingPlain(context: *const Context, schema: ?ast.Ident, name: ast.Ident) Error {
+            const relation = toName(context, name);
+            const builder = fail(context, error.TableNotFound);
+            if (schema) |qualifier| {
+                const schema_name = toName(context, qualifier);
+                return builder.message("relation \"{s}.{s}\" does not exist", .{ schema_name.slice(), relation.slice() }).raise();
+            }
+            return builder.message("relation \"{s}\" does not exist", .{relation.slice()}).raise();
+        }
+
+        /// A partition ATTACH / DETACH names (table_openrv: no position).
+        fn partitionNamed(context: *const Context, reference: Ast.TableRef) Error!usize {
+            return resolveQualified(context, reference.schema, reference.name) catch |err| {
+                if (err == error.TableNotFound) return relationMissingPlain(context, reference.schema, reference.name);
+                return err;
+            };
+        }
+
         /// isFutureCTE: a plain WITH list entry of this or an enclosing
         /// level that is not visible yet names `name`.
         fn futureCte(context: *const Context, env: ?*const CteEnv, name: ast.Ident) bool {
@@ -8801,7 +8821,7 @@ pub fn Binder(comptime config: types.Config) type {
             }
             // A column DEFAULT at CREATE / ALTER (transformExpr with
             // EXPR_KIND_COLUMN_DEFAULT), positioned in the statement.
-            if (row_table == null and source_owner == -1) try defaultExpressionWalk(context, &sub, id, std.mem.indexOf(u8, context.source, sub.source));
+            if (row_table == null and source_owner == -1) try defaultExpressionWalk(context, &sub, id, std.mem.indexOf(u8, context.source, sub.source), id);
             const scope: Scope = if (row_table) |table| tableScope(&sub, table) else .{};
             typeExpr(&sub, &scope, id) catch |err| return shiftedPosition(context, err, base);
             const assigned = assignment(&sub, id, column) catch |err| return shiftedPosition(context, err, base);
@@ -8823,7 +8843,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// aggregate, window or set-returning call after its arguments.
         /// `sub` parsed the expression text, which starts at `base` in the
         /// statement when it is found there.
-        fn defaultExpressionWalk(context: *const Context, sub: *const Context, id: u16, base: ?usize) Error!void {
+        fn defaultExpressionWalk(context: *const Context, sub: *const Context, id: u16, base: ?usize, root: u16) Error!void {
             if (id == none) return;
             const n = sub.node(id);
             const Raise = struct {
@@ -8832,16 +8852,17 @@ pub fn Binder(comptime config: types.Config) type {
                 }
             };
             switch (n.kind) {
-                .scalar_subquery, .exists_subquery, .in_subquery => return fail(context, error.UnsupportedStatement).message("cannot use subquery in DEFAULT expression", .{}).raise(),
+                // A sublink's location is its own start (`(SELECT ...)`, EXISTS).
+                .scalar_subquery, .exists_subquery, .in_subquery => return Raise.at(context, if (id == root and n.kind != .in_subquery) base else null, error.UnsupportedStatement, 0, "cannot use subquery in DEFAULT expression"),
                 .column => return Raise.at(context, base, error.InvalidColumnReference, identStart(if (n.qualifier.len != 0) n.qualifier else n.name), "cannot use column reference in DEFAULT expression"),
                 else => {},
             }
-            try defaultExpressionWalk(context, sub, n.a, base);
+            try defaultExpressionWalk(context, sub, n.a, base, root);
             if (listOwner(n.kind)) {
                 var item = n.b;
-                while (item != none) : (item = sub.node(item).next) try defaultExpressionWalk(context, sub, item, base);
-            } else try defaultExpressionWalk(context, sub, n.b, base);
-            try defaultExpressionWalk(context, sub, n.c, base);
+                while (item != none) : (item = sub.node(item).next) try defaultExpressionWalk(context, sub, item, base, root);
+            } else try defaultExpressionWalk(context, sub, n.b, base, root);
+            try defaultExpressionWalk(context, sub, n.c, base, root);
             const call = n.kind == .aggregate or n.kind == .function;
             if (!call or n.name.len == 0) return;
             const name = toName(sub, n.name);
@@ -9519,6 +9540,11 @@ pub fn Binder(comptime config: types.Config) type {
         /// SET STATISTICS / STORAGE / COMPRESSION (ddl-alter): PostgreSQL's
         /// checks; nothing is stored.
         fn checkColumnOption(context: *const Context, table: []const u8, columns: []const V.Column, option: anytype) Error!void {
+            // A column by number is an index's (ATExecSetStatistics, 0A000).
+            if (option.option == .index_statistics) {
+                _ = try indexColumnNumber(context, option.column);
+                return fail(context, error.UnsupportedStatement).message("cannot refer to non-index column by number", .{}).raise();
+            }
             const wanted = toName(context, option.column);
             for (columns) |*column| {
                 if (!types.same(column.name.slice(), wanted.slice())) continue;
@@ -9528,7 +9554,7 @@ pub fn Binder(comptime config: types.Config) type {
                     .statistics => if (option.value < -1) return error.InvalidParameterValue,
                     // Fixed-length types "can only have storage PLAIN" (42804).
                     .storage_external, .storage_extended, .storage_main => if (!varlenaColumn(column.data_type)) return error.TypeMismatch,
-                    .storage_plain, .storage_default, .compression_pglz, .compression_lz4, .compression_default => {},
+                    .storage_plain, .storage_default, .compression_pglz, .compression_lz4, .compression_default, .index_statistics => {},
                 }
                 return;
             }
@@ -12688,7 +12714,7 @@ pub fn Binder(comptime config: types.Config) type {
             };
             if (!temporary) return namespace;
             if (context.temp_namespace == 0) return error.UnsupportedStatement;
-            if (schema != null and namespace != context.temp_namespace) return fail(context, error.InvalidTableDefinition).message("cannot create temporary relation in non-temporary schema", .{}).raise();
+            if (schema != null and namespace != context.temp_namespace) return failAt(context, error.InvalidTableDefinition, identStart(schema.?)).message("cannot create temporary relation in non-temporary schema", .{}).raise();
             return context.temp_namespace;
         }
 
@@ -22845,8 +22871,10 @@ pub fn Binder(comptime config: types.Config) type {
                     const table_name = toName(context, create.name);
                     const postgres_acl = context.dialect == .postgres and context.namespace_create != null;
                     const namespace = try creationNamespace(context, create.schema, create.temporary, !postgres_acl);
-                    // System namespaces are not writable here.
-                    if (namespace == catalog.catalog_namespace or namespace == catalog.information_namespace or namespace == catalog.toast_namespace) return error.UnsupportedStatement;
+                    // System namespaces are not writable here (heap_create's
+                    // 42501 for pg_catalog and pg_toast).
+                    if (namespace == catalog.catalog_namespace or namespace == catalog.toast_namespace) return systemCatalogCreate(context, namespace, table_name.slice());
+                    if (namespace == catalog.information_namespace) return error.UnsupportedStatement;
                     // ON COMMIT belongs to temporary tables (42P16, F531).
                     if (create.on_commit != null and (context.temp_namespace == 0 or namespace != context.temp_namespace)) return fail(context, error.InvalidTableDefinition).message("ON COMMIT can only be used on temporary tables", .{}).raise();
                     const plain = plainTableDefinition(context.pool, create);
@@ -22894,7 +22922,7 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     if (create.unlogged) {
                         if (create.partition_by != .none) return fail(context, error.UnsupportedStatement).message("partitioned tables cannot be unlogged", .{}).raise();
-                        if (namespace == context.temp_namespace and context.temp_namespace != 0) return fail(context, error.InvalidTableDefinition).message("only temporary relations may be created in temporary schemas", .{}).raise();
+                        if (namespace == context.temp_namespace and context.temp_namespace != 0) return failAt(context, error.InvalidTableDefinition, identStart(create.schema orelse create.name)).message("only temporary relations may be created in temporary schemas", .{}).raise();
                         const item = RS.persistence_key ++ "=u";
                         if (reloptions.len + item.len + 1 > reloptions.bytes.len) return error.ProgramLimitExceeded;
                         @memcpy(reloptions.bytes[reloptions.len..][0..item.len], item);
@@ -23962,19 +23990,32 @@ pub fn Binder(comptime config: types.Config) type {
         /// again over the rewritten rows; views using it are 0A000 (engine).
         fn bindAlterType(context: *const Context, entry: *const S.Table, index: usize, out: *AlterTable, change: anytype, alter: *const Ast.AlterTable) Error!void {
             if (context.dialect != .postgres) return error.UnsupportedStatement;
-            const position = alterColumn(out, toName(context, change.column).slice()) orelse return error.ColumnNotFound;
+            const wanted = toName(context, change.column);
+            // ATPrepAlterColumnType: a system column is 0A000 (at the
+            // column), any other missing one 42703.
+            const position = alterColumn(out, wanted.slice()) orelse {
+                if (systemColumnName(wanted.slice())) return failAt(context, error.UnsupportedStatement, identStart(change.column)).message("cannot alter system column \"{s}\"", .{wanted.slice()}).raise();
+                return fail(context, error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ wanted.slice(), out.name.slice() }).raise();
+            };
             const origin = out.sources[position];
             // A column added by this statement: PostgreSQL resolves ALTER
             // TYPE before ADD COLUMN runs, so it does not exist yet (42703).
-            if (origin == S.added_column) return error.ColumnNotFound;
+            if (origin == S.added_column) return fail(context, error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ wanted.slice(), out.name.slice() }).raise();
             // "cannot alter type of column twice" (0A000).
             if (out.rewrites[position] != none) return error.UnsupportedStatement;
             // Inheritance (wave 6 planner): "cannot alter inherited column"
             // (42P16) outside the parent's recursion; "cannot alter column
             // because it is part of the partition key" (42P16).
             const column_name = out.columns[position].name.slice();
+            // ATPrepAlterColumnType's order, each at the column (def->location):
+            // USING on a generated column (42611), then inherited, then
+            // partition key columns (42P16).
+            const column_at = identStart(change.column);
+            if (out.columns[position].default_kind == .generated and change.using.len != 0)
+                return failAt(context, error.InvalidColumnDefinition, column_at).message("cannot specify USING when altering type of generated column", .{})
+                    .detail("Column \"{s}\" is a generated column.", .{column_name}).raise();
             if (context.family_target == null and entry.parent != 0 and inheritedColumn(context, entry, origin))
-                return fail(context, error.InvalidTableDefinition).message("cannot alter inherited column \"{s}\"", .{column_name}).raise();
+                return failAt(context, error.InvalidTableDefinition, column_at).message("cannot alter inherited column \"{s}\"", .{column_name}).raise();
             // A member that also inherits the column from outside the
             // altered family (ATPrepAlterColumnType's attinhcount check).
             if (context.family_target != null) {
@@ -23983,13 +24024,9 @@ pub fn Binder(comptime config: types.Config) type {
                     return fail(context, error.InvalidTableDefinition).message("cannot alter inherited column \"{s}\" of relation \"{s}\"", .{ column_name, entry.name.slice() }).raise();
             }
             if (entry.relkind == 'p' and partitionKeyUses(context, entry, origin))
-                return fail(context, error.InvalidTableDefinition).message("cannot alter column \"{s}\" because it is part of the partition key of relation \"{s}\"", .{ column_name, entry.name.slice() }).raise();
+                return failAt(context, error.InvalidTableDefinition, column_at).message("cannot alter column \"{s}\" because it is part of the partition key of relation \"{s}\"", .{ column_name, entry.name.slice() }).raise();
             const column = &out.columns[position];
             if (column.data_type == .mysql_bigint_unsigned) return error.UnsupportedStatement;
-            // "cannot specify USING when altering type of generated column" (42611).
-            if (column.default_kind == .generated and change.using.len != 0)
-                return fail(context, error.InvalidColumnDefinition).message("cannot specify USING when altering type of generated column", .{})
-                    .detail("Column \"{s}\" is a generated column.", .{column_name}).raise();
             // "cannot alter type of a column used by a generated column" (0A000).
             for (out.columns[0..out.count], 0..) |*other, at| {
                 if (at == position or other.default_kind != .generated) continue;
@@ -24049,7 +24086,7 @@ pub fn Binder(comptime config: types.Config) type {
             // statement for each); ONLY is "type of inherited column must be
             // changed in child tables too" (42P16).
             if (context.family_target == null and hasChildren(context, entry.oid)) {
-                if (alter.only) return error.InvalidTableDefinition;
+                if (alter.only) return fail(context, error.InvalidTableDefinition).message("type of inherited column \"{s}\" must be changed in child tables too", .{column_name}).raise();
                 for (context.pool.actionsOf(alter.actions)) |*action| if (action.* != .alter_type and action.* != .add_column and action.* != .rename_column) return error.UnsupportedStatement;
                 out.family_type = true;
             }
@@ -24077,7 +24114,8 @@ pub fn Binder(comptime config: types.Config) type {
                     // "foreign key constraint cannot be implemented" (42804).
                     const parent_index = if (constraint.ref_oid == entry.oid) index else (visibleOid(context, constraint.ref_oid) orelse continue);
                     const parent_column = if (constraint.ref_oid == entry.oid) out.columns[referenced] else context.tables[parent_index].columns[referenced];
-                    if (V.cellTag(parent_column.data_type) != V.cellTag(target.data_type)) return error.TypeMismatch;
+                    if (V.cellTag(parent_column.data_type) != V.cellTag(target.data_type))
+                        return foreignKeyTypes(context, constraint.name.slice(), target.name.slice(), parent_column.name.slice(), target.data_type, parent_column.data_type);
                 };
                 if (uses and !constraint.not_enforced and !constraint.not_valid) out.check_constraint[at] = true;
             }
@@ -24090,10 +24128,19 @@ pub fn Binder(comptime config: types.Config) type {
                 for (other.constraints[0..other.constraint_count]) |*constraint| {
                     if (constraint.kind != .foreign or constraint.ref_oid != entry.oid) continue;
                     for (constraint.keyColumns(), constraint.refColumns()) |key, referenced| {
-                        if (referenced == origin and V.cellTag(other.columns[key].data_type) != V.cellTag(target.data_type)) return error.TypeMismatch;
+                        if (referenced == origin and V.cellTag(other.columns[key].data_type) != V.cellTag(target.data_type))
+                            return foreignKeyTypes(context, constraint.name.slice(), other.columns[key].name.slice(), target.name.slice(), other.columns[key].data_type, target.data_type);
                     }
                 }
             }
+        }
+
+        /// ATAddForeignKeyConstraint: key columns without an equality
+        /// operator between their types (42804).
+        fn foreignKeyTypes(context: *const Context, name: []const u8, referencing: []const u8, referenced: []const u8, referencing_type: types.DataType, referenced_type: types.DataType) Error {
+            return fail(context, error.TypeMismatch).message("foreign key constraint \"{s}\" cannot be implemented", .{name})
+                .detail("Key columns \"{s}\" of the referencing table and \"{s}\" of the referenced table are of incompatible types: {s} and {s}.", .{
+                referencing, referenced, typeDisplayName(types.typeOfData(referencing_type)), typeDisplayName(types.typeOfData(referenced_type)) }).raise();
         }
 
         /// Whether column `column` of child table `entry` comes from its
@@ -24295,6 +24342,15 @@ pub fn Binder(comptime config: types.Config) type {
                     if (options.reset & 1 != 0) out.extras.check_option = 0;
                     out.extras.view_flags = viewFlags(out.extras.view_flags, &options);
                 },
+                // ALTER TABLE on a view takes its SET / RESET as the view's
+                // (ATExecSetRelOptions: view_reloptions).
+                .table_options => |list| {
+                    const options = try relViewOptions(context, alter.options[list.first..][0..list.count], list.reset);
+                    try viewOptionsValid(context, &options);
+                    if (options.set & 1 != 0) out.extras.check_option = options.check_option;
+                    if (options.reset & 1 != 0) out.extras.check_option = 0;
+                    out.extras.view_flags = viewFlags(out.extras.view_flags, &options);
+                },
                 // ATSimplePermissions (alter_table_type_to_string).
                 .set_not_null, .drop_not_null, .drop_column => {
                     const what: []const u8 = switch (action.*) {
@@ -24332,6 +24388,62 @@ pub fn Binder(comptime config: types.Config) type {
             return flags;
         }
 
+        /// A storage parameter list (ALTER TABLE ... SET / RESET) as a
+        /// view's options: check_option, security_barrier and
+        /// security_invoker; RESET names nothing it validates.
+        fn relViewOptions(context: *const Context, list: []const Ast.RelOption, reset: bool) Error!Ast.ViewOptions {
+            var out: Ast.ViewOptions = .{};
+            for (list) |*option| {
+                const name = toName(context, option.name);
+                const which: u8 = if (option.space != null) 0 else if (types.same(name.slice(), "check_option")) 1 else if (types.same(name.slice(), "security_barrier")) 2 else if (types.same(name.slice(), "security_invoker")) 4 else 0;
+                if (reset) {
+                    out.reset |= which;
+                    continue;
+                }
+                if (which == 0) {
+                    if (out.bad == 0) {
+                        out.bad = 1;
+                        out.bad_name = option.name.span;
+                    }
+                    continue;
+                }
+                if (which == 4 and out.set & 2 == 0) out.invoker_first = true;
+                out.set |= which;
+                var text = option.value.slice(context.source);
+                if (option.string and text.len >= 2) text = text[1 .. text.len - 1];
+                if (which == 1) {
+                    if (!option.has_value) return error.InvalidParameterValue;
+                    out.check_option = if (types.keyword(text, "local")) 1 else if (types.keyword(text, "cascaded")) 2 else blk: {
+                        if (out.bad == 0) {
+                            out.bad = 3;
+                            out.bad_option = which;
+                            out.bad_value = option.value;
+                        }
+                        break :blk 0;
+                    };
+                    continue;
+                }
+                var enabled = true;
+                if (option.has_value) {
+                    var known = false;
+                    inline for (.{ "true", "on", "yes", "1", "t", "y" }) |word| if (types.keyword(text, word)) {
+                        known = true;
+                    };
+                    inline for (.{ "false", "off", "no", "0", "f", "n" }) |word| if (types.keyword(text, word)) {
+                        known = true;
+                        enabled = false;
+                    };
+                    if (!known and out.bad == 0) {
+                        out.bad = 2;
+                        out.bad_option = which;
+                        out.bad_value = option.value;
+                    }
+                }
+                if (which == 2) out.barrier = enabled else out.invoker = enabled;
+            }
+            return out;
+        }
+
         /// A view option the parser refused, with reloptions.c's 22023.
         fn viewOptionsValid(context: *const Context, options: *const Ast.ViewOptions) Error!void {
             switch (options.bad) {
@@ -24362,6 +24474,39 @@ pub fn Binder(comptime config: types.Config) type {
             return null;
         }
 
+        /// ALTER INDEX ... ALTER [COLUMN] n SET STATISTICS (gram.y's
+        /// range check, then ATExecSetStatistics): only an expression
+        /// column takes a target, which this engine does not store.
+        fn bindIndexStatistics(context: *const Context, namespace: u32, name: []const u8, option: anytype, bound: *Bound) Error!bool {
+            const number = try indexColumnNumber(context, option.column);
+            const at = secondaryIndexNamed(context, namespace, name) orelse return false;
+            if (option.value < -1) return fail(context, error.InvalidParameterValue).message("statistics target {d} is too low", .{option.value}).raise();
+            const entry = &context.tables[at.slot];
+            const index = &entry.indexes[at.position];
+            const position: usize = @intCast(number - 1);
+            if (position >= @as(usize, index.key_count) + index.include_count)
+                return fail(context, error.ColumnNotFound).message("column number {d} of relation \"{s}\" does not exist", .{ number, name }).raise();
+            if (position >= index.key_count) {
+                const column = index.includes[position - index.key_count];
+                return fail(context, error.UnsupportedStatement).message("cannot alter statistics on included column \"{s}\" of index \"{s}\"", .{ entry.columns[column].name.slice(), name }).raise();
+            }
+            const key = index.keys[position];
+            if (key != S.expression_key)
+                return fail(context, error.UnsupportedStatement).message("cannot alter statistics on non-expression column \"{s}\" of index \"{s}\"", .{ entry.columns[key].name.slice(), name })
+                    .hint("Alter statistics on table column instead.", .{}).raise();
+            bound.* = .{ .noop = .alter_table };
+            return true;
+        }
+
+        /// gram.y's ALTER [COLUMN] Iconst: 1 to 32767 (22023, at the number).
+        fn indexColumnNumber(context: *const Context, ident: ast.Ident) Error!i64 {
+            const text = ident.span.slice(context.source);
+            const number = std.fmt.parseInt(i64, text, 10) catch std.math.maxInt(i64);
+            if (number <= 0 or number > 32767)
+                return failAt(context, error.InvalidParameterValue, ident.span.start).message("column number must be in range from 1 to {d}", .{@as(i64, 32767)}).raise();
+            return number;
+        }
+
         /// ALTER INDEX parent ATTACH PARTITION child (round 7, ddl lane;
         /// ATExecAttachPartitionIdx): both indexes are resolved here, the
         /// engine checks and records the attachment. An ALTER TABLE naming
@@ -24384,7 +24529,7 @@ pub fn Binder(comptime config: types.Config) type {
                 // RangeVarCallbackForAttachIndex: "is not an index" (42809).
                 if (context.catalog.findIn(child_namespace, child_name.slice(), context.snapshot) != null)
                     return fail(context, error.WrongObjectType).message("\"{s}\" is not an index", .{child_name.slice()}).raise();
-                return relationMissing(context, child_ref.schema, child_ref.name);
+                return relationMissingPlain(context, child_ref.schema, child_ref.name);
             };
             const out = (try ddlSlot(context)).alter();
             bound.* = .{ .alter_table = out };
@@ -24452,6 +24597,9 @@ pub fn Binder(comptime config: types.Config) type {
                 if (alter.actions.len == 1 and context.family_target == null) switch (context.pool.actionsOf(alter.actions)[0]) {
                     .rename_table => |ident| if (try bindIndexRename(context, namespace, wanted.slice(), toName(context, ident), bound)) return,
                     .attach_partition => |attach| if (try bindIndexAttach(context, alter, namespace, wanted.slice(), attach.table, bound)) return,
+                    .column_option => |*option| if (option.option == .index_statistics) {
+                        if (try bindIndexStatistics(context, namespace, wanted.slice(), option, bound)) return;
+                    },
                     .detach_partition => if (secondaryIndexNamed(context, namespace, wanted.slice())) |at| {
                         return fail(context, error.WrongObjectType).message("ALTER action DETACH PARTITION cannot be performed on relation \"{s}\"", .{wanted.slice()})
                             .detail("This operation is not supported for {s}.", .{if (context.tables[at.slot].relkind == 'p') "partitioned indexes" else "indexes"}).raise();
@@ -24610,12 +24758,23 @@ pub fn Binder(comptime config: types.Config) type {
                         return fail(context, error.InvalidTableDefinition).message("cannot drop column \"{s}\" because it is part of the partition key of relation \"{s}\"", .{ name.slice(), entry.name.slice() }).raise();
                     if (entry.parent != 0 and inheritedColumn(context, entry, position)) return fail(context, error.InvalidTableDefinition).message("cannot drop inherited column \"{s}\"", .{name.slice()}).raise();
                     if (!hasChildren(context, entry.oid)) continue;
-                    if (alter.only) return error.UnsupportedStatement;
+                    // ATExecDropColumn: ONLY on a partitioned table with
+                    // partitions (42P16); on an inheritance parent the
+                    // children keep the column as their own.
+                    if (alter.only and entry.relkind == 'p')
+                        return fail(context, error.InvalidTableDefinition).message("cannot drop column from only the partitioned table when partitions exist", .{})
+                            .hint("Do not specify the ONLY keyword.", .{}).raise();
                     out.family_type = true;
                 },
                 .add_column, .rename_column => {
                     // PostgreSQL: "cannot add column to a partition" (42809),
                     // "cannot rename inherited column" (42P16).
+                    // renameatt_internal: ONLY on a table with children
+                    // comes before the inherited check (42P16).
+                    if (action.* == .rename_column and alter.only and hasChildren(context, entry.oid)) {
+                        const from = toName(context, action.rename_column.from);
+                        return fail(context, error.InvalidTableDefinition).message("inherited column \"{s}\" must be renamed in child tables too", .{from.slice()}).raise();
+                    }
                     if (entry.parent != 0) {
                         const partition = entry.partition.bound != .none;
                         if (action.* == .add_column and partition) return fail(context, error.WrongObjectType).message("cannot add column to a partition", .{}).raise();
@@ -24832,6 +24991,15 @@ pub fn Binder(comptime config: types.Config) type {
                     const name = toName(context, drop.name);
                     if (context.family_target != null) {
                         const at = alterColumn(out, name.slice()) orelse continue;
+                        // ONLY: a direct child keeps the column as locally
+                        // defined (attislocal); deeper members are untouched.
+                        if (alter.only) {
+                            var only_parents: [1 + S.more_parent_capacity]u32 = undefined;
+                            for (S.parentsOf(entry, &only_parents)) |parent_oid| {
+                                if (parent_oid == context.tables[found.slot].oid) out.columns[at].inherited = false;
+                            }
+                            continue;
+                        }
                         // Kept when local or also given by a parent outside
                         // the family the column leaves.
                         if (!out.columns[at].inherited or outsideParentHasColumn(context, entry, context.tables[found.slot].oid, name.slice())) continue;
@@ -26129,7 +26297,7 @@ pub fn Binder(comptime config: types.Config) type {
             const parent = &context.tables[parent_index];
             if (parent.relkind != 'p') return fail(context, error.WrongObjectType).message("ALTER action ATTACH PARTITION cannot be performed on relation \"{s}\"", .{parent.name.slice()})
                 .detail("This operation is not supported for tables.", .{}).raise();
-            const index = try resolveQualified(context, reference.schema, reference.name);
+            const index = try partitionNamed(context, reference);
             const entry = &context.tables[index];
             if (entry.relkind != 'r' and entry.relkind != 'p') return error.WrongObjectType;
             // Already a partition, an inheritance child or parent (42809).
@@ -26228,13 +26396,13 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 if (present) continue;
                 if (out.constraint_count == config.table_constraints) return over(context, .table_constraints, error.ColumnCapacity);
-                if (constraint.kind == .primary) for (out.constraints[0..out.constraint_count]) |*own| if (own.kind == .primary) return error.InvalidTableDefinition;
+                if (constraint.kind == .primary) for (out.constraints[0..out.constraint_count]) |*own| if (own.kind == .primary) return multiplePrimaryKeys(context, out.name.slice());
                 var copy = constraint.*;
                 copy.oid = 0;
                 if (constraint.kind == .primary) {
                     copy.name = objectName(out.name.slice(), "", "pkey");
                     if (copy.column_count == 1) {
-                        for (out.columns[0..out.count]) |*column| if (column.primary_key) return error.InvalidTableDefinition;
+                        for (out.columns[0..out.count]) |*column| if (column.primary_key) return multiplePrimaryKeys(context, out.name.slice());
                         out.columns[copy.columns[0]].primary_key = true;
                     }
                 } else {
@@ -26619,7 +26787,7 @@ pub fn Binder(comptime config: types.Config) type {
                 return fail(context, error.WrongObjectType).message("ALTER action {s} cannot be performed on relation \"{s}\"", .{ action, parent.name.slice() })
                     .detail("This operation is not supported for tables.", .{}).raise();
             }
-            const index = try resolveQualified(context, reference.schema, reference.name);
+            const index = try partitionNamed(context, reference);
             const entry = &context.tables[index];
             if (entry.parent != parent.oid or entry.partition.bound == .none) return fail(context, error.TableNotFound).message("relation \"{s}\" is not a partition of relation \"{s}\"", .{ entry.name.slice(), parent.name.slice() }).raise();
             if (detach.finalize) return fail(context, error.ObjectNotInPrerequisiteState).message("cannot complete detaching partition \"{s}\"", .{entry.name.slice()})
@@ -26948,6 +27116,18 @@ pub fn Binder(comptime config: types.Config) type {
             out.extras.index_count -= 1;
         }
 
+        /// heap_create without allow_system_table_mods (42501).
+        fn systemCatalogCreate(context: *const Context, namespace: u32, name: []const u8) Error {
+            const schema: []const u8 = if (namespace == catalog.toast_namespace) "pg_toast" else "pg_catalog";
+            return fail(context, error.InsufficientPrivilege).message("permission denied to create \"{s}.{s}\"", .{ schema, name })
+                .detail("System catalog modifications are currently disallowed.", .{}).raise();
+        }
+
+        /// transformIndexConstraint / index_check_primary_key (42P16).
+        fn multiplePrimaryKeys(context: *const Context, table: []const u8) Error {
+            return fail(context, error.InvalidTableDefinition).message("multiple primary keys for table \"{s}\" are not allowed", .{table}).raise();
+        }
+
         fn bindTableConstraints(context: *const Context, definitions: []const Ast.ConstraintDef, out: *const TableDraft, retain_single_primary: bool) Error!void {
             const columns = out.columns;
             for (definitions) |*definition| if (definition.usingIndex(context.pool) != null)
@@ -27051,14 +27231,14 @@ pub fn Binder(comptime config: types.Config) type {
                             // A DEFERRABLE key stays a scanned constraint
                             // (storage scannedUnique), checked at statement
                             // end or COMMIT; the key index cannot defer.
-                            for (columns) |*column| if (column.primary_key) return error.InvalidTableDefinition;
+                            for (columns) |*column| if (column.primary_key) return multiplePrimaryKeys(context, out.name.slice());
                         } else if (entry.period != 0) {
-                            for (columns) |*column| if (column.primary_key) return error.InvalidTableDefinition;
+                            for (columns) |*column| if (column.primary_key) return multiplePrimaryKeys(context, out.name.slice());
                         } else if (entry.column_count == 1) {
-                            for (columns, 0..) |*column, index| if (column.primary_key and index != entry.columns[0]) return error.InvalidTableDefinition;
+                            for (columns, 0..) |*column, index| if (column.primary_key and index != entry.columns[0]) return multiplePrimaryKeys(context, out.name.slice());
                             out.columns[entry.columns[0]].primary_key = true;
                             if (definition.name == null and !retain_single_primary and entry.expression.len == 0) continue;
-                        } else for (columns) |*column| if (column.primary_key) return error.InvalidTableDefinition;
+                        } else for (columns) |*column| if (column.primary_key) return multiplePrimaryKeys(context, out.name.slice());
                     },
                 }
                 if (definition.name) |ident| {
@@ -27453,7 +27633,8 @@ pub fn Binder(comptime config: types.Config) type {
         fn bindCreateView(context: *const Context, create: *const Ast.CreateView, bound: *Bound) Error!void {
             const name = toName(context, create.name.name);
             const namespace = try creationNamespace(context, create.name.schema, create.temporary, true);
-            if (namespace == catalog.catalog_namespace or namespace == catalog.information_namespace or namespace == catalog.toast_namespace) return error.UnsupportedStatement;
+            if (namespace == catalog.catalog_namespace or namespace == catalog.toast_namespace) return systemCatalogCreate(context, namespace, name.slice());
+            if (namespace == catalog.information_namespace) return error.UnsupportedStatement;
             const tag: types.CommandTag = if (create.materialized) .create_materialized_view else .create_view;
             const existing_view = context.catalog.findIn(namespace, name.slice(), context.snapshot);
             if (relationNameTaken(context, namespace, name.slice())) {
@@ -27506,7 +27687,8 @@ pub fn Binder(comptime config: types.Config) type {
                 // "could not determine which collation to use for view
                 // column" (42P22, B11 wave 6).
                 column.collation = try outputColumnCollation(context, plan, index);
-                for (out.columns[0..index]) |*previous| if (types.same(previous.name.slice(), column.name.slice())) return error.DuplicateColumn;
+                for (out.columns[0..index]) |*previous| if (types.same(previous.name.slice(), column.name.slice()))
+                    return fail(context, error.DuplicateColumn).message("column \"{s}\" specified more than once", .{column.name.slice()}).raise();
                 out.columns[index] = column;
             }
             const text = create.text.slice(context.source);
@@ -27693,7 +27875,8 @@ pub fn Binder(comptime config: types.Config) type {
                 if (index < create.as_columns.len) column.name = toName(context, context.pool.namesOf(create.as_columns)[index]);
                 // "no collation was derived for column" (42P22, B11 wave 6).
                 column.collation = try outputColumnCollation(context, plan, index);
-                for (out.columns[0..index]) |*previous| if (types.same(previous.name.slice(), column.name.slice())) return error.DuplicateColumn;
+                for (out.columns[0..index]) |*previous| if (types.same(previous.name.slice(), column.name.slice()))
+                    return fail(context, error.DuplicateColumn).message("column \"{s}\" specified more than once", .{column.name.slice()}).raise();
                 out.columns[index] = column;
             }
             if (create.with_data) out.plan = root;
@@ -27763,7 +27946,7 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 for (out.columns[0..out.count + shift], 0..) |*other, other_index| {
                     if (other_index >= at and other_index < at + shift) continue;
-                    if (types.same(other.name.slice(), copy.name.slice())) return error.DuplicateColumn;
+                    if (types.same(other.name.slice(), copy.name.slice())) return fail(context, error.DuplicateColumn).message("column \"{s}\" specified more than once", .{copy.name.slice()}).raise();
                 }
                 out.columns[at + index] = copy;
             }

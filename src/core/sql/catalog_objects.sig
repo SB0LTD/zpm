@@ -1289,6 +1289,8 @@ pub const AttributeAction = struct {
     new_name: Ident = .{},
     type_span: Span = .{},
     if_exists: bool = false,
+    /// CASCADE: typed tables of the type are altered too (else 2BP01).
+    cascade: bool = false,
 };
 /// ALTER TYPE name { action [, ...] | RENAME TO | OWNER TO | SET SCHEMA }
 /// (records lane), and an enum's ADD VALUE [IF NOT EXISTS] 'v' [BEFORE |
@@ -2460,7 +2462,7 @@ const Parser = struct {
             try self.expect("to");
             out.actions[0].new_name = try self.ident();
             out.count = 1;
-            try self.behavior();
+            out.actions[0].cascade = try self.behavior();
             try self.finish();
             return out;
         }
@@ -2525,7 +2527,7 @@ const Parser = struct {
                 try self.expect("type");
                 action.type_span = try self.attributeType(self.current.start);
             } else return error.Syntax;
-            try self.behavior();
+            action.cascade = try self.behavior();
             out.actions[out.count] = action;
             out.count += 1;
             if (!try self.takeSymbol(.comma)) break;
@@ -2555,9 +2557,11 @@ const Parser = struct {
         return .{ .start = start, .len = end - start };
     }
 
-    /// CASCADE / RESTRICT after an attribute action.
-    fn behavior(self: *Parser) Error!void {
-        if (!try self.take("cascade")) _ = try self.take("restrict");
+    /// CASCADE / RESTRICT after an attribute action: whether CASCADE.
+    fn behavior(self: *Parser) Error!bool {
+        if (try self.take("cascade")) return true;
+        _ = try self.take("restrict");
+        return false;
     }
 
     fn compositeBody(self: *Parser) Error!Span {

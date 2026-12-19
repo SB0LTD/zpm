@@ -1923,8 +1923,9 @@ pub fn Parser(comptime config: types.Config) type {
                     break :blk 0;
                 };
                 if (which == 0) {
-                    // "unrecognized parameter" (the binder words it).
-                    if (out.bad == 0) {
+                    // "unrecognized parameter" (the binder words it); RESET
+                    // validates only what remains (view_reloptions).
+                    if (out.bad == 0 and !reset) {
                         out.bad = 1;
                         out.bad_name = .{ .start = name_token.start, .len = name_token.end - name_token.start };
                     }
@@ -2188,6 +2189,19 @@ pub fn Parser(comptime config: types.Config) type {
                     if (!try self.takeRaw("cascade")) _ = try self.takeRaw("restrict");
                 } else if (try self.takeRaw("alter")) {
                     _ = try self.takeRaw("column");
+                    // ALTER [COLUMN] Iconst SET STATISTICS n (an index's
+                    // column by number; gram.y): the number's text is the
+                    // action's column, bound (and range-checked) later.
+                    if (self.mode == .standard and self.tokens.dialect == .postgres and self.current.kind == .integer) {
+                        const number: ast.Ident = .{ .span = .{ .start = self.current.start, .len = self.current.len }, .len = self.current.len };
+                        try self.advance();
+                        try self.expectWord("SET");
+                        if (!try self.takeRaw("statistics")) return error.Syntax;
+                        const value: i64 = if (try self.takeWord("DEFAULT")) -1 else try self.signedInteger();
+                        try self.pushAction(&out, .{ .column_option = .{ .column = number, .option = .index_statistics, .value = value } });
+                        if (!try self.takeSymbol(.comma)) break;
+                        continue;
+                    }
                     const name = try self.identifier();
                     if (self.mode == .standard and self.tokens.dialect == .postgres and try self.takeRaw("type")) {
                         try self.pushAction(&out, try self.alterColumnType(name));
