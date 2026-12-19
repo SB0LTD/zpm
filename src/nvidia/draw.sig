@@ -131,8 +131,8 @@ pub const Blend = enum(u8) {
 };
 
 /// What a rectangle's pixels are.
-pub const Kind = enum(u8) { solid, image, mask, rrect, ring, image_rr, mask_grad, glow, shadow, box, glass };
-pub const KINDS = 11;
+pub const Kind = enum(u8) { solid, image, mask, rrect, ring, image_rr, mask_grad, glow, shadow, box, glass, glass_plain };
+pub const KINDS = 12;
 
 /// A rectangle's corners: x0, y0, x1, y1 (pixels; x1 and y1 past the end).
 pub const Rect = [4]f32;
@@ -926,7 +926,8 @@ const FS_BOX = VARYINGS ++
 /// shape's top, 1 / its height, the rim at the top; the rim's change to
 /// the bottom, the tint's change (r, g, b); its alpha's, the edge (r, g,
 /// b); the edge's alpha, the opacity, bx0, by0.
-const FS_GLASS = VARYINGS ++
+/// (the part before the backdrop's texel)
+const GLASS_HEAD = VARYINGS ++
     \\MOV R24, R4
     \\MOV R25, R5
     \\LDC R12, c[0x0][0x30]
@@ -958,12 +959,11 @@ const FS_GLASS = VARYINGS ++
     \\FFMA R22, R13, R21, R12
     \\LDC R12, c[0x0][0x78]
     \\LDC R13, c[0x0][0x7c]
-    \\FADD R4, R24, -R12
-    \\FMUL R4, R4, 0.5
-    \\FADD R5, R25, -R13
-    \\FMUL R5, R5, 0.5
     \\
-++ SAMPLE ++
+;
+
+/// (the part after the backdrop's sample)
+const GLASS_TAIL =
     \\FADD R23, RZ, -R11
     \\FADD R23, R23, 1
     \\FMUL R0, R0, R23
@@ -1009,10 +1009,27 @@ const FS_GLASS = VARYINGS ++
     \\FADD R3, R3, 1
     \\EXIT
 ;
+const FS_GLASS = GLASS_HEAD ++
+    \\FADD R4, R24, -R12
+    \\FMUL R4, R4, 0.5
+    \\FADD R5, R25, -R13
+    \\FMUL R5, R5, 0.5
+    \\
+++ SAMPLE ++ GLASS_TAIL;
+
+/// Glass with no blur (gfx's glassShapePx when the blur is under 2): as
+/// FS_GLASS, the backdrop read at full size, texel for pixel (the target
+/// itself, its texel (0, 0) at (bx0, by0)), so the tint lies over what
+/// is there, as gfx's.
+const FS_GLASS_PLAIN = GLASS_HEAD ++
+    \\FADD R4, R24, -R12
+    \\FADD R5, R25, -R13
+    \\
+++ SAMPLE ++ GLASS_TAIL;
 
 /// The programs: the two vertex programs, then a pixel program a kind.
 const PROGRAMS = 2 + KINDS;
-const SOURCES = [PROGRAMS][]const u8{ VS_FLAT, VS_VARY, FS_SOLID, FS_IMAGE, FS_MASK, FS_RRECT, FS_RING, FS_IMAGE_RR, FS_MASK_GRAD, FS_GLOW, FS_SHADOW, FS_BOX, FS_GLASS };
+const SOURCES = [PROGRAMS][]const u8{ VS_FLAT, VS_VARY, FS_SOLID, FS_IMAGE, FS_MASK, FS_RRECT, FS_RING, FS_IMAGE_RR, FS_MASK_GRAD, FS_GLOW, FS_SHADOW, FS_BOX, FS_GLASS, FS_GLASS_PLAIN };
 
 /// What sm_75 has in place of the sm_120 forms the texts use (NAK's forms
 /// for Turing): I2F (I2FP is sm_89's), SEL (every FSEL here picks between
@@ -1727,6 +1744,26 @@ pub const Renderer = struct {
         r.emit(rc, rc, look.tint_top, &params, r.bind(t));
     }
 
+    /// Glass with no blur (gfx's, its blur under 2) in the rounded rectangle
+    /// `s` (top `top`, height `h`) over `rc`: `backdrop` the target's own
+    /// pixels, full size, its texel (0, 0) at the target's (0, 0) (a texture
+    /// on the target's memory; a retarget before cleans the texture caches).
+    /// The tint over what is there, its rim and edge (FS_GLASS_PLAIN).
+    pub fn glassPlain(r: *Renderer, rc: Rect, backdrop: Texture, s: Shape, top: f32, h: f32, look: GlassLook) void {
+        if (!r.drawn(rc) or !(h > 0)) return;
+        r.use(.glass_plain, .over);
+        var t = backdrop;
+        t.filter = .nearest;
+        const params = [20]f32{
+            -s.cx,                                    -s.cy,                                    -s.kx,                                    -s.ky,
+            -s.rad,                                   top,                                      1 / h,                                    look.rim_top,
+            look.rim_bottom - look.rim_top,           look.tint_bottom[0] - look.tint_top[0],   look.tint_bottom[1] - look.tint_top[1],   look.tint_bottom[2] - look.tint_top[2],
+            look.tint_bottom[3] - look.tint_top[3],   look.edge[0],                             look.edge[1],                             look.edge[2],
+            look.edge[3],                             look.opacity,                             0,                                        0,
+        };
+        r.emit(rc, rc, look.tint_top, &params, r.bind(t));
+    }
+
     /// The soft shadow of the rounded rectangle `s`: `color` (straight,
     /// its alpha last) at gpu/draw.sig's shadowAlpha, the blended color
     /// DROP lower, as a glow's. `rc` is the shape's bounds and three sigmas
@@ -2257,6 +2294,45 @@ fn refGlass(under: u32, blur: u32, x: u32, y: u32, s: Shape, top: f32, h: f32, l
         out |= @as(u32, @intFromFloat(@round(std.math.clamp(res, 0, 1) * 255))) << sh;
     }
     return out;
+}
+
+test "glass with no blur on the emulated RTX: the tint over the target's own pixels, its rim and edge, as gfx's arithmetic" {
+    try T.both(caseGlassPlain);
+}
+
+fn caseGlassPlain() !void {
+    const t = try T.start();
+    defer T.r.deinit();
+    const look = Renderer.GlassLook{
+        .tint_top = .{ 1, 1, 1, 240.0 / 255.0 },
+        .tint_bottom = .{ 252.0 / 255.0, 251.0 / 255.0, 1, 232.0 / 255.0 },
+        .rim_top = 1,
+        .rim_bottom = 60.0 / 255.0,
+        .edge = .{ 58.0 / 255.0, 51.0 / 255.0, 85.0 / 255.0, 22.0 / 255.0 },
+        .opacity = 0.9,
+    };
+    const s = Shape.of(6.25, 4.5, 40, 20, 7);
+    T.r.begin(t);
+    // a busy picture under it: two colors, split down the middle (each
+    // pixel's own backdrop matters, not a neighbour's)
+    T.r.fill(.{ 0, 0, 64, 32 }, .{ 0.1, 0.5, 0.3, 1 }, .replace);
+    T.r.fill(.{ 26, 0, 64, 32 }, .{ 0.8, 0.2, 0.6, 1 }, .replace);
+    T.r.retarget(t);
+    const self_tex = Texture{ .va = t.va, .width = t.width, .height = t.height, .pitch = t.pitch, .format = .bgra8, .filter = .nearest };
+    T.r.glassPlain(.{ 5, 3, 48, 26 }, self_tex, s, 4.5, 20, look);
+    try T.finish();
+    var worst: i32 = 0;
+    for (3..26) |y| for (5..48) |x| {
+        const under: u32 = if (x < 26) 0xff1a_804d else 0xffcc_3399;
+        const want = refGlass(under, under, @intCast(x), @intCast(y), s, 4.5, 20, look);
+        const got = T.at(@intCast(x), @intCast(y));
+        for (0..4) |c| {
+            const a: i32 = @intCast((want >> @intCast(8 * c)) & 0xff);
+            const b: i32 = @intCast((got >> @intCast(8 * c)) & 0xff);
+            worst = @max(worst, @as(i32, @intCast(@abs(a - b))));
+        }
+    };
+    try testing.expect(worst <= 1);
 }
 
 test "frosted glass on the emulated RTX: the backdrop blurred, tinted, its rim and edge, as gfx's arithmetic" {
