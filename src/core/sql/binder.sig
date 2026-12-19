@@ -1037,7 +1037,11 @@ pub fn Binder(comptime config: types.Config) type {
         pub const CreateSchema = struct { name: V.Name, owner: ?V.Name = null, owner_special: u8 = 0, elements: []const u8 = "" };
 
         /// TRUNCATE targets: distinct table slots in statement order.
-        pub const Truncate = struct { tables: [config.tables]types.TableSlot(config) = undefined, count: usize = 0, restart_identity: bool = false };
+        pub const Truncate = struct { tables: [config.tables]types.TableSlot(config) = undefined, count: usize = 0, restart_identity: bool = false,
+            /// tables[0..named] are the listed ones, tables[cascaded..count]
+            /// CASCADE's: inherited children between them are checked
+            /// through their parent only (ExecuteTruncate).
+            named: usize = 0, cascaded: usize = 0 };
 
         pub const NamespaceUsage = struct {
             ptr: *const anyopaque,
@@ -9526,6 +9530,13 @@ pub fn Binder(comptime config: types.Config) type {
                     // resolves ON CONSTRAINT through pg_constraint only (42704).
                     return error.UndefinedObject;
                 };
+                // transformOnConflictArbiter: the constrained columns need
+                // SELECT, as an inference list naming them would.
+                if (context.column_reads) |reads| switch (out.arbiter) {
+                    .primary => if (entry.primary_column) |column| reads.note(index, column),
+                    .constraint => |position| for (entry.constraints[position].keyColumns()) |column| reads.note(index, column),
+                    else => {},
+                };
             } else if (conflict.columns.len + conflict.expressions.len != 0) {
                 var used: [config.columns]bool = @splat(false);
                 for (context.pool.namesOf(conflict.columns)) |ident| {
@@ -9536,6 +9547,8 @@ pub fn Binder(comptime config: types.Config) type {
                         return fail(context, err).message("column \"{s}\" does not exist", .{toName(context, ident).slice()}).position(identStart(ident)).raise();
                     };
                     used[column] = true;
+                    // An inference element reads its column (SELECT).
+                    if (context.column_reads) |reads| reads.note(index, column);
                 }
                 if (conflict.expressions.len != 0) {
                     // Expression elements infer a unique expression index
@@ -29305,6 +29318,7 @@ pub fn Binder(comptime config: types.Config) type {
                     out.count += 1;
                 }
             }
+            out.named = out.count;
             var slots: [K.relation_rows]usize = undefined;
             const count = visibleTables(context, &slots);
             var position: usize = 0;
@@ -29332,6 +29346,7 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                 }
             }
+            out.cascaded = out.count;
             // CASCADE (ExecuteTruncate): rounds of the tables with a
             // foreign key to a listed one, each round in OID order, each
             // named in a NOTICE; a partitioned one brings its partitions.

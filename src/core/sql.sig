@@ -22198,8 +22198,11 @@ pub fn Database(comptime config: Config) type {
                         .delete => |*delete| try self.deletePrivileges(delete, snap),
                     };
                 },
+                // Inherited children are checked through their parent only
+                // (ExecuteTruncate skips truncate_check_perms for them).
                 .truncate => |*truncate| {
-                    for (truncate.tables[0..truncate.count]) |table_slot| try self.needTable(table_slot, CO.priv_truncate, snap);
+                    for (truncate.tables[0..truncate.named]) |table_slot| try self.needTable(table_slot, CO.priv_truncate, snap);
+                    for (truncate.tables[truncate.cascaded..truncate.count]) |table_slot| try self.needTable(table_slot, CO.priv_truncate, snap);
                 },
                 // ExecCheckPermissions over MERGE's target: UPDATE on the
                 // assigned columns, INSERT on the inserted ones, DELETE on
