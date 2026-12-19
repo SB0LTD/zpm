@@ -23583,6 +23583,22 @@ pub fn Database(comptime config: Config) type {
                     writer.add("type ");
                     writer.add(name_buffer[0..len]);
                 },
+                2605 => {
+                    // getObjectDescription: "cast from %s to %s".
+                    const ends: [2]u32 = for (self.objects.casts[0..self.objects.casts_end]) |*cast| {
+                        if (cast.live and cast.oid == oid and cast.stamp.visible(snap)) break .{ cast.source, cast.target };
+                    } else for (catalog_module.binary_casts) |cast| {
+                        if (cast.oid == oid) break .{ types.typeOid(cast.source), types.typeOid(cast.target) };
+                    } else return null;
+                    var from: [type_text_bytes]u8 = undefined;
+                    var to: [type_text_bytes]u8 = undefined;
+                    const from_len = self.castTypeText(ends[0], &from);
+                    const to_len = self.castTypeText(ends[1], &to);
+                    writer.add("cast from ");
+                    writer.add(from[0..from_len]);
+                    writer.add(" to ");
+                    writer.add(to[0..to_len]);
+                },
                 CO.class_namespace => {
                     const name: []const u8 = if (oid == catalog_module.public_namespace) "public" else if (oid == catalog_module.catalog_namespace) "pg_catalog" else blk: {
                         for (&self.schemas) |*schema| {
@@ -27790,6 +27806,30 @@ pub fn Database(comptime config: Config) type {
                 for (functions, 0..) |function, at| {
                     if (function < first_unpinned_oid or std.mem.indexOfScalar(u32, functions[0..at], function) != null) continue;
                     try dependencyRow(sink, operator_class, object.oid, CO.class_proc, function, 0, 'n');
+                }
+            }
+            // CastCreate: the source and target types, the function and the
+            // binary casts its argument and result need
+            // (IsBinaryCoercibleWithCast), except pinned objects.
+            const cast_class = catalog_module.bootstrapRelationOid(.pg_cast).?;
+            for (self.objects.casts[0..self.objects.casts_end]) |*cast| {
+                if (!cast.live or !cast.stamp.visible(snapshot)) continue;
+                for ([_]u32{ cast.source, cast.target }, 0..) |type_oid, at| {
+                    if (type_oid < first_unpinned_oid or (at == 1 and type_oid == cast.source)) continue;
+                    try dependencyRow(sink, cast_class, cast.oid, CO.class_type, type_oid, 0, 'n');
+                }
+                if (cast.function == 0) continue;
+                if (cast.function >= first_unpinned_oid) try dependencyRow(sink, cast_class, cast.oid, CO.class_proc, cast.function, 0, 'n');
+                const index = self.objects.routineByOid(cast.function, snapshot) orelse continue;
+                const routine = &self.objects.routines[index];
+                const pairs = [_][2]u32{ .{ cast.source, if (routine.arg_count != 0) routine.arg_oids[0] else cast.source }, .{ routine.return_oid, cast.target } };
+                for (pairs) |pair| {
+                    if (pair[0] == pair[1]) continue;
+                    for (self.objects.casts[0..self.objects.casts_end]) |*other| {
+                        if (!other.live or !other.stamp.visible(snapshot) or other.method != 'b' or other.source != pair[0] or other.target != pair[1]) continue;
+                        try dependencyRow(sink, cast_class, cast.oid, cast_class, other.oid, 0, 'n');
+                        break;
+                    }
                 }
             }
         }
@@ -42421,6 +42461,11 @@ pub fn Database(comptime config: Config) type {
             for (self.objects.casts[0..self.objects.casts_end], 0..) |*cast, position| {
                 if (!cast.live or cast.function != routine.oid or !cast.stamp.visible(snap)) continue;
                 if (!drop.cascade) return error.DependentObjects;
+                var from: [type_text_bytes]u8 = undefined;
+                var to: [type_text_bytes]u8 = undefined;
+                const from_len = self.castTypeText(cast.source, &from);
+                const to_len = self.castTypeText(cast.target, &to);
+                self.noteCascade("cast from {s} to {s}", .{ from[0..from_len], to[0..to_len] });
                 try self.dropObject(slot, .cast, position, snap);
             }
             try self.dropObjectGone(slot, .routine, index, snap);
