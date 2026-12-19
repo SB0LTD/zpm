@@ -17,9 +17,18 @@
 const std = @import("std");
 const types = @import("types.sig");
 const temporal = @import("temporal.sig");
+const messages = @import("messages.sig");
 const Error = types.Error;
 
 pub const Control = ?*types.ExecutionControl;
+/// Where standard-mode parsing describes its failures (formatting.c's
+/// messages); null reports nothing.
+pub const Report = ?*messages.Report;
+
+fn fail(report: Report, err: Error) messages.Builder {
+    if (report) |r| return r.begin(err);
+    return .{ .report = null, .err = err };
+}
 
 fn tick(control: Control) Error!void {
     if (control) |active| try active.checkpoint();
@@ -244,26 +253,37 @@ fn nextIsSeparator(template: []const u8, node: Node, after: usize) bool {
 }
 
 /// from_char_parse_int_len: returns the parsed value and advances `at`.
-fn parseInt(input: []const u8, at: *usize, len: usize, slurp: bool) Error!i64 {
+/// from_char_parse_int_len; `name` is the field's keyword (messages).
+fn parseInt(input: []const u8, at: *usize, len: usize, slurp: bool, report: Report, name: []const u8) Error!i64 {
     const init = at.*;
     var p = at.*;
     while (p < input.len and space(input[p])) p += 1;
+    const copy = input[p..][0..@min(len, input.len - p)];
     if (slurp) {
         const parsed = strtol(input, init, input.len);
-        if (parsed.end == init) return error.InvalidDatetimeFormat;
-        if (parsed.overflow or parsed.value < -2147483648 or parsed.value > 2147483647) return error.DatetimeFieldOverflow;
+        if (parsed.end == init) return fail(report, error.InvalidDatetimeFormat).message("invalid value \"{s}\" for \"{s}\"", .{ copy, name }).detail("Value must be an integer.", .{}).raise();
+        if (parsed.overflow or parsed.value < -2147483648 or parsed.value > 2147483647) return outOfRange(report, name);
         at.* = parsed.end;
         return parsed.value;
     }
     const available = input.len - p;
-    if (available < len) return error.InvalidDatetimeFormat;
+    if (available < len) return fail(report, error.InvalidDatetimeFormat).message("source string too short for \"{s}\" formatting field", .{name})
+        .detail("Field requires {d} characters, but only {d} remain.", .{ len, available })
+        .hint("If your source string is not fixed-width, try using the \"FM\" modifier.", .{}).raise();
     const parsed = strtol(input, p, p + len);
     const used = parsed.end - p;
-    if (parsed.end == p) return error.InvalidDatetimeFormat;
-    if (used < len) return error.InvalidDatetimeFormat;
-    if (parsed.overflow or parsed.value < -2147483648 or parsed.value > 2147483647) return error.DatetimeFieldOverflow;
+    if (parsed.end == p) return fail(report, error.InvalidDatetimeFormat).message("invalid value \"{s}\" for \"{s}\"", .{ copy, name }).detail("Value must be an integer.", .{}).raise();
+    if (used < len) return fail(report, error.InvalidDatetimeFormat).message("invalid value \"{s}\" for \"{s}\"", .{ copy, name })
+        .detail("Field requires {d} characters, but only {d} could be parsed.", .{ len, used })
+        .hint("If your source string is not fixed-width, try using the \"FM\" modifier.", .{}).raise();
+    if (parsed.overflow or parsed.value < -2147483648 or parsed.value > 2147483647) return outOfRange(report, name);
     at.* = parsed.end;
     return parsed.value;
+}
+
+fn outOfRange(report: Report, name: []const u8) Error {
+    return fail(report, error.DatetimeFieldOverflow).message("value for \"{s}\" in source string is out of range", .{name})
+        .detail("Value must be in the range {d} to {d}.", .{ @as(i64, -2147483648), @as(i64, 2147483647) }).raise();
 }
 
 /// from_char_seq_search: case-insensitive prefix match of a word list.
@@ -370,7 +390,7 @@ fn fromChar(input: []const u8, template: []const u8, out: *Fields, control: Cont
             },
             else => {
                 const start = s;
-                const value = try parseInt(input, &s, len, slurp);
+                const value = try parseInt(input, &s, len, slurp, null, "");
                 const used = s - start;
                 switch (node.keyword.key) {
                     .yyyy => {
@@ -455,6 +475,8 @@ const StdTemplate = struct {
     text: []const u8,
     at: usize = 0,
     quoted: bool = false,
+    /// The separator parse_format refused (its message).
+    bad: []const u8 = "",
 
     fn next(self: *StdTemplate) Error!StdNode {
         const text = self.text;
@@ -511,7 +533,10 @@ const StdTemplate = struct {
                         continue;
                     }
                     // Standard mode allows only these separators.
-                    if (std.mem.indexOfScalar(u8, "-./,':; ", byte) == null) return error.InvalidDatetimeFormat;
+                    if (std.mem.indexOfScalar(u8, "-./,':; ", byte) == null) {
+                        self.bad = text[self.at..][0..utf8Width(text, self.at)];
+                        return error.InvalidDatetimeFormat;
+                    }
                     const node: StdNode = .{ .kind = if (byte == ' ') .space else .separator, .char = text[self.at..][0..1] };
                     self.at += 1;
                     return node;
@@ -536,24 +561,39 @@ fn stdNextIsSeparator(node: StdNode, after: StdTemplate) Error!bool {
 
 /// from_char_parse_int_len in standard mode: spaces, then an integer of
 /// exactly `len` characters, or all digits when slurping.
-fn stdInt(input: []const u8, at: *usize, len: usize, slurp: bool) Error!i64 {
+fn stdInt(input: []const u8, at: *usize, len: usize, slurp: bool, report: Report, name: []const u8) Error!i64 {
     while (at.* < input.len and input[at.*] == ' ') at.* += 1;
-    return parseInt(input, at, len, slurp);
+    return parseInt(input, at, len, slurp, report, name);
 }
 
 /// DCH_from_char in standard mode (FX on, separators and literals must
 /// match, nothing may remain on either side).
-fn fromCharStd(input: []const u8, template: []const u8, out: *Fields, flags: *u8, control: Control) Error!void {
+fn fromCharStd(input: []const u8, template: []const u8, out: *Fields, flags: *u8, control: Control, report: Report) Error!void {
+    // parse_format reads the whole template first: its separator errors
+    // come before any about the input.
+    var check: StdTemplate = .{ .text = template };
+    while (true) {
+        try tick(control);
+        const node = check.next() catch |err| {
+            if (err == error.InvalidDatetimeFormat and check.bad.len != 0)
+                return fail(report, err).message("invalid datetime format separator: \"{s}\"", .{check.bad}).raise();
+            return err;
+        };
+        if (node.kind == .end) break;
+    }
     var t: StdTemplate = .{ .text = template };
     var s: usize = 0;
     while (true) {
         try tick(control);
         const node = try t.next();
         if (node.kind == .end) break;
-        if (s >= input.len) return error.InvalidDatetimeFormat;
+        if (s >= input.len) return fail(report, error.InvalidDatetimeFormat).message("input string is too short for datetime format", .{}).raise();
         switch (node.kind) {
             .space, .separator, .char => {
-                if (input.len - s < node.char.len or !types.same(input[s..][0..node.char.len], node.char)) return error.InvalidDatetimeFormat;
+                if (input.len - s < node.char.len or !types.same(input[s..][0..node.char.len], node.char)) {
+                    if (node.kind == .char) return fail(report, error.InvalidDatetimeFormat).message("unmatched format character \"{s}\"", .{node.char}).raise();
+                    return fail(report, error.InvalidDatetimeFormat).message("unmatched format separator \"{s}\"", .{node.char}).raise();
+                }
                 s += node.char.len;
                 continue;
             },
@@ -585,21 +625,21 @@ fn fromCharStd(input: []const u8, template: []const u8, out: *Fields, flags: *u8
                     out.tzsign = if (input[s] == '-') -1 else 1;
                     s += 1;
                 } else out.tzsign = 1;
-                out.tzh = try stdInt(input, &s, 2, slurp);
+                out.tzh = try stdInt(input, &s, 2, slurp, report, node.keyword.name);
                 if (node.std != .tzh and s < input.len and input[s] == ':') {
                     s += 1;
-                    out.tzm = try stdInt(input, &s, 2, true);
+                    out.tzm = try stdInt(input, &s, 2, true, report, node.keyword.name);
                 }
                 flags.* |= 4;
             },
             .tzm => {
                 if (out.tzsign == 0) out.tzsign = 1;
-                out.tzm = try stdInt(input, &s, 2, slurp);
+                out.tzm = try stdInt(input, &s, 2, slurp, report, node.keyword.name);
                 flags.* |= 4;
             },
             .ff => {
                 const start = s;
-                const value = try stdInt(input, &s, node.ff, slurp);
+                const value = try stdInt(input, &s, node.ff, slurp, report, node.keyword.name);
                 const used = s - start;
                 const scales = [_]i64{ 1, 100000, 10000, 1000, 100, 10, 1 };
                 try setField(&out.us, value * scales[@min(used, 6)]);
@@ -643,7 +683,7 @@ fn fromCharStd(input: []const u8, template: []const u8, out: *Fields, flags: *u8
                     },
                     else => {
                         const start = s;
-                        const value = try stdInt(input, &s, len, slurp);
+                        const value = try stdInt(input, &s, len, slurp, report, node.keyword.name);
                         const used = s - start;
                         switch (node.keyword.key) {
                             .yyyy => {
@@ -693,7 +733,7 @@ fn fromCharStd(input: []const u8, template: []const u8, out: *Fields, flags: *u8
         }
     }
     while (s < input.len and space(input[s])) s += 1;
-    if (s < input.len) return error.InvalidDatetimeFormat;
+    if (s < input.len) return fail(report, error.InvalidDatetimeFormat).message("trailing characters remain in input string after datetime format", .{}).raise();
 }
 
 /// datetime_format_has_tz: whether a datetime template has a time zone
@@ -717,9 +757,15 @@ pub fn templateHasZone(template: []const u8) bool {
 /// parse_datetime(text, template, strict): the value in the best fitting
 /// type for the template's fields (dated / timed / zoned).
 pub fn parseDatetime(input: []const u8, template: []const u8, control: Control) Error!Datetime {
+    return parseDatetimeReported(input, template, control, null);
+}
+
+/// parseDatetime describing a template or input mismatch in `report`
+/// (an explicit .datetime(template)).
+pub fn parseDatetimeReported(input: []const u8, template: []const u8, control: Control, report: Report) Error!Datetime {
     var f: Fields = .{};
     var flags: u8 = 0;
-    try fromCharStd(input, template, &f, &flags, control);
+    try fromCharStd(input, template, &f, &flags, control, report);
     const tm = try assemble(&f);
     const typmod: i32 = if (f.ff != 0) @intCast(f.ff) else -1;
     // gmtoffset, seconds west of UTC.
