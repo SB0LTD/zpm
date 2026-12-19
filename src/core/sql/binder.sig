@@ -2832,6 +2832,16 @@ pub fn Binder(comptime config: types.Config) type {
             };
         }
 
+        /// A CREATE INDEX key or INCLUDE column (ComputeIndexAttrs: no
+        /// relation name and no position, a historical spelling).
+        fn indexColumn(context: *const Context, entry: *const S.Table, ident: ast.Ident) Error!usize {
+            const wanted = toName(context, ident);
+            return namedColumn(entry, wanted.slice()) catch |err| {
+                if (err == error.ColumnNotFound) return fail(context, err).message("column \"{s}\" does not exist", .{wanted.slice()}).raise();
+                return err;
+            };
+        }
+
         fn namedColumn(entry: *const S.Table, wanted: []const u8) Error!usize {
             for (entry.columns[0..entry.column_count], 0..) |*column, index|
                 if (types.same(column.name.slice(), wanted)) return index;
@@ -13202,7 +13212,7 @@ pub fn Binder(comptime config: types.Config) type {
                 var column: S.ColumnNumber = S.expression_key;
                 var key_type: ast.Type = .unknown;
                 if (element.column) |ident| {
-                    column = @intCast(try columnIndex(context, entry, ident));
+                    column = @intCast(try indexColumn(context, entry, ident));
                     key_type = types.typeOfData(entry.columns[column].data_type);
                     if (entry.columns[column].data_type == .json and create.method == 0 and element.opclass == null) return error.UndefinedFunction;
                     // PostgreSQL 18: no index over a virtual generated column.
@@ -13227,7 +13237,7 @@ pub fn Binder(comptime config: types.Config) type {
             }
             definition.expressions = expressions;
             for (context.pool.namesOf(create.includes)) |ident| {
-                const column: S.ColumnNumber = @intCast(try columnIndex(context, entry, ident));
+                const column: S.ColumnNumber = @intCast(try indexColumn(context, entry, ident));
                 for (definition.includes[0..definition.include_count]) |previous| if (previous == column) return error.DuplicateColumn;
                 if (definition.include_count == S.key_capacity) return error.ColumnCapacity;
                 definition.includes[definition.include_count] = column;
