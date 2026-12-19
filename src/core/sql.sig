@@ -14305,6 +14305,7 @@ pub fn Database(comptime config: Config) type {
                 var type_name: [type_text_bytes]u8 = undefined;
                 return self.raiseWith(error.InvalidFunctionDefinition).message("aggregate transition data type cannot be {s}", .{self.aggregateTypeName(transtype, &type_name)}).raise();
             }
+            if (definition.serialfunc.named() and transtype != R.internal_oid) return self.aggregateDefinitionError("serialization functions may be specified only when the aggregate transition data type is internal");
             if (definition.parallel == 'x') return self.raiseWith(error.InvalidParameterValue).message("parameter \"parallel\" must be SAFE, RESTRICTED, or UNSAFE", .{}).raise();
             if (polymorphic.signatureDetail(transtype, args)) |detail|
                 return self.raiseWith(error.InvalidFunctionDefinition).message("cannot determine transition data type", .{}).detail("{s}", .{detail}).raise();
@@ -14355,6 +14356,26 @@ pub fn Database(comptime config: Config) type {
                 finaltype = finalfn.result;
                 def.finalfn = finalfn.oid;
             }
+            if (definition.combinefunc.named()) {
+                const pair = [2]u32{ transtype, transtype };
+                const combinefn = try self.aggregateSupport(&definition.combinefunc, &pair, snap);
+                if (combinefn.result != transtype) return self.aggregateReturnMismatch("combine", &definition.combinefunc, transtype);
+                if (transtype == R.internal_oid and combinefn.strict) {
+                    var type_name: [type_text_bytes]u8 = undefined;
+                    return self.raiseWith(error.InvalidFunctionDefinition).message("combine function with transition type {s} must not be declared STRICT", .{self.aggregateTypeName(transtype, &type_name)}).raise();
+                }
+                def.combinefn = combinefn.oid;
+            }
+            if (definition.serialfunc.named()) {
+                const one = [1]u32{R.internal_oid};
+                const serialfn = try self.aggregateSupport(&definition.serialfunc, &one, snap);
+                if (serialfn.result != types.typeOid(.bytea)) return self.aggregateReturnMismatch("serialization", &definition.serialfunc, types.typeOid(.bytea));
+                def.serialfn = serialfn.oid;
+                const two = [2]u32{ types.typeOid(.bytea), R.internal_oid };
+                const deserialfn = try self.aggregateSupport(&definition.deserialfunc, &two, snap);
+                if (deserialfn.result != R.internal_oid) return self.aggregateReturnMismatch("deserialization", &definition.deserialfunc, R.internal_oid);
+                def.deserialfn = deserialfn.oid;
+            }
             if (polymorphic.signatureDetail(finaltype, args)) |detail|
                 return self.raiseWith(error.InvalidFunctionDefinition).message("cannot determine result data type", .{}).detail("{s}", .{detail}).raise();
             if (finaltype == R.internal_oid and std.mem.indexOfScalar(u32, args, R.internal_oid) == null)
@@ -14374,27 +14395,6 @@ pub fn Database(comptime config: Config) type {
                     var plain_name: [type_text_bytes]u8 = undefined;
                     return self.raiseWith(error.TypeMismatch).message("moving-aggregate implementation returns type {s}, but plain implementation returns type {s}", .{ self.aggregateTypeName(mfinaltype, &moving_name), self.aggregateTypeName(finaltype, &plain_name) }).raise();
                 }
-            }
-            if (definition.combinefunc.named()) {
-                const pair = [2]u32{ transtype, transtype };
-                const combinefn = try self.aggregateSupport(&definition.combinefunc, &pair, snap);
-                if (combinefn.result != transtype) return self.aggregateReturnMismatch("combine", &definition.combinefunc, transtype);
-                if (transtype == R.internal_oid and combinefn.strict) {
-                    var type_name: [type_text_bytes]u8 = undefined;
-                    return self.raiseWith(error.InvalidFunctionDefinition).message("combine function with transition type {s} must not be declared STRICT", .{self.aggregateTypeName(transtype, &type_name)}).raise();
-                }
-                def.combinefn = combinefn.oid;
-            }
-            if (definition.serialfunc.named()) {
-                if (transtype != R.internal_oid) return self.aggregateDefinitionError("serialization functions may be specified only when the aggregate transition data type is internal");
-                const one = [1]u32{R.internal_oid};
-                const serialfn = try self.aggregateSupport(&definition.serialfunc, &one, snap);
-                if (serialfn.result != types.typeOid(.bytea)) return self.aggregateReturnMismatch("serialization", &definition.serialfunc, types.typeOid(.bytea));
-                def.serialfn = serialfn.oid;
-                const two = [2]u32{ types.typeOid(.bytea), R.internal_oid };
-                const deserialfn = try self.aggregateSupport(&definition.deserialfunc, &two, snap);
-                if (deserialfn.result != R.internal_oid) return self.aggregateReturnMismatch("deserialization", &definition.deserialfunc, R.internal_oid);
-                def.deserialfn = deserialfn.oid;
             }
             if (definition.sortop_len != 0 and args.len != 1) return self.aggregateDefinitionError("sort operator can only be specified for single-argument aggregates");
             def.final_modify = if (definition.final_modify != 0) definition.final_modify else if (kind == 'n') 'r' else 'w';
@@ -42467,6 +42467,24 @@ pub fn Database(comptime config: Config) type {
                 const to_len = self.castTypeText(cast.target, &to);
                 self.noteCascade("cast from {s} to {s}", .{ from[0..from_len], to[0..to_len] });
                 try self.dropObject(slot, .cast, position, snap);
+            }
+            // Aggregates using it as a support function (AggregateCreate's
+            // 'n' dependencies).
+            for (self.objects.routines[0..self.objects.routines_end], 0..) |*aggregate, position| {
+                if (position == index or !aggregate.live or aggregate.kind != 'a' or !aggregate.stamp.visible(snap) or ownDropped(&aggregate.stamp, snap)) continue;
+                const def = aggregate_def.decode(aggregate.body.slice()) catch continue;
+                const support = [_]u32{ def.transfn, def.finalfn, def.combinefn, def.serialfn, def.deserialfn, def.mtransfn, def.minvtransfn, def.mfinalfn };
+                if (std.mem.indexOfScalar(u32, &support, routine.oid) == null) continue;
+                var signature: [2 * type_text_bytes]u8 = undefined;
+                var writer: ContextWriter = .{ .out = &signature };
+                self.writeRoutineSignature(&writer, position);
+                if (!drop.cascade) {
+                    var text: [2 * type_text_bytes]u8 = undefined;
+                    return self.raiseWith(error.DependentObjects).message("cannot drop function {s} because other objects depend on it", .{self.procedureText(routine, &text)})
+                        .detail("function {s} depends on function {s}", .{ signature[0..writer.len], self.procedureText(routine, &text) }).hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
+                }
+                self.noteCascade("function {s}", .{signature[0..writer.len]});
+                try self.dropObjectGone(slot, .routine, position, snap);
             }
             try self.dropObjectGone(slot, .routine, index, snap);
         }
