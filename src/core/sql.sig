@@ -6782,6 +6782,9 @@ pub fn Database(comptime config: Config) type {
                 view_owner = base_role orelse self.session.role;
             }
             // UPDATE / DELETE through an inheritance parent or a partitioned table (ddl-dml, wave 4).
+            // EXPLAIN ANALYZE runs one bound statement: a family's members
+            // are not expanded under it.
+            if (explain != null and explain.?.analyze and view_owner == null and (try self.familyRoot(&statement_copy, original, mode, snap)) != null) return error.UnsupportedStatement;
             if (explain == null and view_owner == null) if (try self.familyRoot(&statement_copy, original, mode, snap)) |root| {
                 if (statement_copy == .merge) return self.familyMerge(slot, original, root, snap, result, mode, null);
                 return self.familyMutation(slot, original, root, snap, result, mode, null);
