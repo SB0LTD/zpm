@@ -438,8 +438,8 @@ pub fn Parser(comptime config: types.Config) type {
                     dest.explain = explain;
                     return;
                 },
-                .create_table => |*create| {
-                    if (explain.json or (create.as_query == none and create.as_execute == null)) return error.UnsupportedStatement;
+                .create_table => |*table| {
+                    if (explain.json or (table.as_query == none and table.as_execute == null)) return error.UnsupportedStatement;
                     dest.explain = explain;
                     return;
                 },
