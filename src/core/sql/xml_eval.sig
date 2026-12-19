@@ -113,10 +113,10 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
         /// formed document whose namespaces resolve, else 2200M.
         /// Its failure is xml_ereport's "could not parse XML document".
         fn document(ctx: *const E.Context, s: Scratch, text: []const u8) Error!tree.Tree {
-            if (!xml.validDocument(text)) return raise(ctx, error.InvalidXmlDocument, "could not parse XML document", .{});
+            if (!xml.validDocument(text)) return documentFailure(ctx, text);
             var parsed: tree.Tree = .{ .source = text, .nodes = try s.take(tree.Node, nodeCapacity(text)), .text = try s.take(u8, text.len + 64), .control = ctx.session.control };
             try tree.parse(&parsed, .{});
-            if (parsed.namespace_error) return raise(ctx, error.InvalidXmlDocument, "could not parse XML document", .{});
+            if (parsed.namespace_error) return documentFailure(ctx, text);
             return parsed;
         }
 
@@ -214,6 +214,18 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
                 count += 1;
             }
             for (args[0..count]) |*cell| if (cell.* == .null_value) return .null_value;
+            // xpath(text, xml) and xpath_exists(text, xml) are pg_proc's SQL
+            // functions calling the three-argument forms: their errors
+            // carry that function's context.
+            if (count == 2 and which != .xmlexists) return pathResult(ctx, which, &args, count) catch |err| {
+                if (ctx.session.report) |report| if (report.describes(err))
+                    report.appendPrint(.context, "SQL function \"{s}\" statement 1", .{if (which == .xpath) "xpath" else "xpath_exists"});
+                return err;
+            };
+            return pathResult(ctx, which, &args, count);
+        }
+
+        fn pathResult(ctx: *const E.Context, which: ast.XmlFn, args: *[3]V.Cell, count: usize) Error!V.Cell {
             if (count == 3) try checkNamespaces(&args[2]);
             const path_text = textArgument(&args[0]);
             if (path_text.len == 0) return raise(ctx, error.InvalidArgumentForXquery, "empty XPath expression", .{});
@@ -503,8 +515,8 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
             if (text.len > config.text_bytes and (ty == .text or ty == .xml)) {
                 if (ty == .xml) {
                     if (ctx.session.xml_document) {
-                        if (!xml.validDocument(text)) return error.InvalidXmlDocument;
-                    } else if (!xml.validContent(text)) return error.InvalidXmlContent;
+                        if (!xml.validDocument(text)) return parseFailure(ctx, error.InvalidXmlDocument, text);
+                    } else if (!xml.validContent(text)) return parseFailure(ctx, error.InvalidXmlContent, text);
                     return wideCell(ctx, .xml, text);
                 }
                 return wideCell(ctx, .text, text);
@@ -668,6 +680,28 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
         }
 
         /// An error with its PostgreSQL message.
+        /// xml_parse's 2200M / 2200N ("invalid XML document" / "content")
+        /// with xml_errorHandler's DETAIL of libxml2's errors.
+        pub noinline fn parseFailure(ctx: *const E.Context, err: Error, text: []const u8) Error {
+            const report = ctx.session.report orelse return err;
+            var detail: [1024]u8 = undefined;
+            const described = xml.describeFailure(text, err == error.InvalidXmlDocument, false, &detail);
+            const builder = report.begin(err).message("invalid XML {s}", .{if (err == error.InvalidXmlDocument) "document" else "content"});
+            if (described.len != 0) _ = builder.detail("{s}", .{described});
+            return err;
+        }
+
+        /// xpath_internal's 2200M "could not parse XML document", with the
+        /// DETAIL of libxml2's errors (undeclared prefixes count).
+        noinline fn documentFailure(ctx: *const E.Context, text: []const u8) Error {
+            const report = ctx.session.report orelse return error.InvalidXmlDocument;
+            var detail: [1024]u8 = undefined;
+            const described = xml.describeFailure(text, true, true, &detail);
+            const builder = report.begin(error.InvalidXmlDocument).message("could not parse XML document", .{});
+            if (described.len != 0) _ = builder.detail("{s}", .{described});
+            return error.InvalidXmlDocument;
+        }
+
         noinline fn raise(ctx: *const E.Context, err: Error, comptime format: []const u8, args: anytype) Error {
             if (ctx.session.report) |report| _ = report.begin(err).message(format, args);
             return err;

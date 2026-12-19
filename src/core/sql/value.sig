@@ -2456,7 +2456,11 @@ pub fn Io(comptime config: types.Config) type {
                     }
                 }
             }
-            _ = report.begin(err).message("invalid XML {s}", .{what});
+            // xml_errorHandler's DETAIL: libxml2's errors with their context.
+            var detail: [1024]u8 = undefined;
+            const described = xml.describeFailure(input, err == error.InvalidXmlDocument, false, &detail);
+            const builder = report.begin(err).message("invalid XML {s}", .{what});
+            if (described.len != 0) _ = builder.detail("{s}", .{described});
             return err;
         }
 

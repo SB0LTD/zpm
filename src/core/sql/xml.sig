@@ -404,3 +404,304 @@ pub fn output(text: []const u8, buffer: []u8) types.Error![]const u8 {
     @memcpy(buffer[at..][0 .. text.len - skip], text[skip..]);
     return buffer[0 .. at + text.len - skip];
 }
+
+// ---- libxml2's diagnostics ----------------------------------------------------
+
+/// The libxml2 errors PostgreSQL's xml_errorHandler appends to the DETAIL
+/// of a refused value (xml_in, XMLPARSE, the XPath document).
+pub const Problem = enum { start_tag_expected, invalid_element_name, entity_no_name, entity_undefined, tag_mismatch, extra_content, namespace_prefix };
+
+pub const Diagnostic = struct {
+    problem: Problem,
+    /// The parser's position when it reported (the caret).
+    at: usize,
+    /// The entity, the open element or the prefix.
+    name_start: usize = 0,
+    name_len: usize = 0,
+    /// The closing tag, or the element's local name.
+    other_start: usize = 0,
+    other_len: usize = 0,
+    open_line: usize = 0,
+};
+
+/// A walk over text the checks above refused, recording libxml2's errors
+/// in its order: non-fatal ones (an entity without a name or undeclared,
+/// a mismatched end tag, which closes the element, an undeclared
+/// namespace prefix) and the fatal one that stops it. Errors it does not
+/// model end the walk without a record. Runs only on the failure path.
+const Diagnoser = struct {
+    p: Parser,
+    /// Where the parsed input starts (after a content's XML declaration).
+    base: usize,
+    namespaces: bool,
+    found: [2]Diagnostic = undefined,
+    count: usize = 0,
+    /// Start-tag offsets of the open elements (namespace declarations).
+    open: [max_depth]usize = undefined,
+    depth: usize = 0,
+
+    fn add(self: *Diagnoser, item: Diagnostic) void {
+        if (self.count == self.found.len) return;
+        self.found[self.count] = item;
+        self.count += 1;
+    }
+
+    fn lineOf(self: *const Diagnoser, offset: usize) usize {
+        var line: usize = 1;
+        for (self.p.text[self.base..@min(offset, self.p.text.len)]) |c| {
+            if (c == '\n') line += 1;
+        }
+        return line;
+    }
+
+    /// `&...`: a character reference, a known entity, or a recorded error.
+    fn reference(self: *Diagnoser) bool {
+        const p = &self.p;
+        p.at += 1;
+        if (!p.end() and p.text[p.at] == '#') {
+            p.at -= 1;
+            return p.reference();
+        }
+        if (p.end() or !Parser.nameStart(p.text[p.at])) {
+            self.add(.{ .problem = .entity_no_name, .at = p.at });
+            return true;
+        }
+        const start = p.at;
+        const entity = p.name().?;
+        if (p.end() or p.text[p.at] != ';') return false;
+        p.at += 1;
+        for ([_][]const u8{ "lt", "gt", "amp", "apos", "quot" }) |known| if (types.same(entity, known)) return true;
+        if (!p.external_dtd and !p.declaredEntity(entity))
+            self.add(.{ .problem = .entity_undefined, .at = p.at, .name_start = start, .name_len = entity.len });
+        return true;
+    }
+
+    /// Whether an open element (the innermost first) declares `prefix`.
+    fn prefixDeclared(self: *const Diagnoser, prefix: []const u8) bool {
+        if (types.same(prefix, "xml")) return true;
+        var index = self.depth;
+        while (index > 0) {
+            index -= 1;
+            var probe: Parser = .{ .text = self.p.text, .at = self.open[index] + 1 };
+            _ = probe.name() orelse continue;
+            while (true) {
+                _ = probe.skipSpace();
+                const attribute = probe.name() orelse break;
+                _ = probe.skipSpace();
+                if (probe.end() or probe.text[probe.at] != '=') break;
+                probe.at += 1;
+                _ = probe.skipSpace();
+                if (probe.end()) break;
+                const quote = probe.text[probe.at];
+                if (quote != '"' and quote != '\'') break;
+                probe.at += 1;
+                while (!probe.end() and probe.text[probe.at] != quote) probe.at += 1;
+                if (probe.end()) break;
+                probe.at += 1;
+                if (attribute.len == 6 + prefix.len and std.mem.startsWith(u8, attribute, "xmlns:") and std.mem.eql(u8, attribute[6..], prefix)) return true;
+            }
+        }
+        return false;
+    }
+
+    /// An element at `<`; false when the walk stops.
+    fn element(self: *Diagnoser) bool {
+        const p = &self.p;
+        const open_at = p.at;
+        p.at += 1;
+        if (p.end() or !Parser.nameStart(p.text[p.at])) {
+            self.add(.{ .problem = .invalid_element_name, .at = p.at });
+            return false;
+        }
+        const name_start = p.at;
+        const name = p.name().?;
+        // The attributes, unchecked (the walk models the errors above).
+        while (true) {
+            _ = p.skipSpace();
+            if (p.end()) return false;
+            if (p.startsWith("/>") or p.text[p.at] == '>') break;
+            _ = p.name() orelse return false;
+            _ = p.skipSpace();
+            if (p.end() or p.text[p.at] != '=') return false;
+            p.at += 1;
+            _ = p.skipSpace();
+            if (p.end()) return false;
+            const quote = p.text[p.at];
+            if (quote != '"' and quote != '\'') return false;
+            p.at += 1;
+            while (!p.end() and p.text[p.at] != quote) p.at += 1;
+            if (p.end()) return false;
+            p.at += 1;
+        }
+        if (self.depth == max_depth) return false;
+        self.open[self.depth] = open_at;
+        self.depth += 1;
+        if (self.namespaces) if (std.mem.indexOfScalar(u8, name, ':')) |colon| {
+            if (!self.prefixDeclared(name[0..colon]))
+                self.add(.{ .problem = .namespace_prefix, .at = p.at, .name_start = name_start, .name_len = colon, .other_start = name_start + colon + 1, .other_len = name.len - colon - 1 });
+        };
+        if (p.startsWith("/>")) {
+            p.at += 2;
+            self.depth -= 1;
+            return true;
+        }
+        p.at += 1;
+        while (true) {
+            if (p.end()) return false;
+            const c = p.text[p.at];
+            if (c == '&') {
+                if (!self.reference()) return false;
+                continue;
+            }
+            if (c != '<') {
+                p.at += 1;
+                continue;
+            }
+            if (p.startsWith("</")) {
+                p.at += 2;
+                const close_start = p.at;
+                const closing = p.name() orelse return false;
+                _ = p.skipSpace();
+                if (p.end() or p.text[p.at] != '>') return false;
+                p.at += 1;
+                self.depth -= 1;
+                if (!std.mem.eql(u8, closing, name))
+                    self.add(.{ .problem = .tag_mismatch, .at = p.at, .name_start = name_start, .name_len = name.len, .other_start = close_start, .other_len = closing.len, .open_line = self.lineOf(open_at) });
+                return true;
+            }
+            if (!self.markup()) return false;
+        }
+    }
+
+    /// A comment, CDATA section, PI or element at `<`.
+    fn markup(self: *Diagnoser) bool {
+        const p = &self.p;
+        if (p.startsWith("<!--")) return p.comment();
+        if (p.startsWith("<![CDATA[")) return p.cdata();
+        if (p.startsWith("<?")) return p.instruction();
+        return self.element();
+    }
+
+    /// Comments, PIs and white space (Misc).
+    fn misc(self: *Diagnoser) bool {
+        const p = &self.p;
+        while (true) {
+            _ = p.skipSpace();
+            if (p.startsWith("<!--")) {
+                if (!p.comment()) return false;
+            } else if (p.startsWith("<?")) {
+                if (!p.instruction()) return false;
+            } else return true;
+        }
+    }
+
+    fn document(self: *Diagnoser) void {
+        const p = &self.p;
+        if (!self.misc()) return;
+        if (p.startsWith("<!DOCTYPE")) {
+            if (!p.doctype()) return;
+            if (!self.misc()) return;
+        }
+        if (p.end() or p.text[p.at] != '<') return self.add(.{ .problem = .start_tag_expected, .at = p.at });
+        if (!self.element()) return;
+        if (!self.misc()) return;
+        if (!p.end()) self.add(.{ .problem = .extra_content, .at = p.at });
+    }
+
+    fn content(self: *Diagnoser) void {
+        const p = &self.p;
+        while (!p.end()) {
+            const c = p.text[p.at];
+            if (c == '&') {
+                if (!self.reference()) return;
+            } else if (c == '<') {
+                if (p.startsWith("</")) return;
+                if (!self.markup()) return;
+            } else p.at += 1;
+        }
+    }
+};
+
+/// The libxml2 errors behind a refused value as xml_errorHandler lists
+/// them in the DETAIL: `line N: message`, the line and a caret under the
+/// position (xmlParserPrintFileContext: at most 80 bytes), one block per
+/// error. Empty when the walk records none. `document`: parsed as a
+/// document (content with a leading DOCTYPE is one too); `namespaces`:
+/// undeclared prefixes count (the XPath document).
+pub fn describeFailure(text: []const u8, document: bool, namespaces: bool, out: []u8) []const u8 {
+    const decl = declaration(text) orelse return "";
+    var walk: Diagnoser = .{ .p = .{ .text = text, .at = decl.len }, .base = if (document) 0 else decl.len, .namespaces = namespaces };
+    var as_document = document;
+    if (!document) {
+        var probe = walk.p;
+        while (true) {
+            _ = probe.skipSpace();
+            if (probe.startsWith("<!--")) {
+                if (!probe.comment()) break;
+                continue;
+            }
+            if (probe.startsWith("<?") and !probe.startsWith("<?xml")) {
+                if (!probe.instruction()) break;
+                continue;
+            }
+            break;
+        }
+        if (probe.startsWith("<!DOCTYPE")) {
+            as_document = true;
+            walk.base = 0;
+        }
+    }
+    if (as_document) walk.document() else walk.content();
+    var writer: std.Io.Writer = .fixed(out);
+    for (walk.found[0..walk.count], 0..) |item, index| {
+        if (index != 0) writer.writeAll("\n") catch return "";
+        writer.print("line {d}: ", .{walk.lineOf(item.at)}) catch return "";
+        const name = text[item.name_start..][0..item.name_len];
+        const other = text[item.other_start..][0..item.other_len];
+        const written = switch (item.problem) {
+            .start_tag_expected => writer.writeAll("Start tag expected, '<' not found"),
+            .invalid_element_name => writer.writeAll("StartTag: invalid element name"),
+            .entity_no_name => writer.writeAll("xmlParseEntityRef: no name"),
+            .entity_undefined => writer.print("Entity '{s}' not defined", .{name}),
+            .tag_mismatch => writer.print("Opening and ending tag mismatch: {s} line {d} and {s}", .{ name, item.open_line, other }),
+            .extra_content => writer.writeAll("Extra content at the end of the document"),
+            .namespace_prefix => writer.print("Namespace prefix {s} on {s} is not defined", .{ name, other }),
+        };
+        written catch return "";
+        fileContext(&writer, text, walk.base, item.at) catch return "";
+    }
+    return out[0..writer.end];
+}
+
+/// xmlParserPrintFileContextInternal: the line around `at` (at most 80
+/// bytes) and a line of blanks (tabs kept) with `^` under `at`.
+fn fileContext(writer: *std.Io.Writer, text: []const u8, base: usize, at_given: usize) !void {
+    const size: usize = 80;
+    const at = @min(at_given, text.len);
+    const newline = struct {
+        fn is(t: []const u8, i: usize) bool {
+            return i < t.len and (t[i] == '\n' or t[i] == '\r');
+        }
+    }.is;
+    var cur = at;
+    while (cur > base and newline(text, cur)) cur -= 1;
+    var n: usize = 0;
+    while (n < size and cur > base and !newline(text, cur)) {
+        cur -= 1;
+        n += 1;
+    }
+    if (n > 0 and newline(text, cur)) {
+        cur += 1;
+    } else {
+        while (cur < at and text[cur] & 0xC0 == 0x80) cur += 1;
+    }
+    const col = at - cur;
+    const start = cur;
+    n = 0;
+    while (start + n < text.len and !newline(text, start + n) and n < size) n += 1;
+    const line = text[start..][0..n];
+    try writer.print("\n{s}\n", .{line});
+    var k: usize = 0;
+    while (k < col and k < size - 1 and k < line.len) : (k += 1) try writer.writeByte(if (line[k] == '\t') '\t' else ' ');
+    try writer.writeByte('^');
+}

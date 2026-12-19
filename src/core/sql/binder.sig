@@ -7736,40 +7736,40 @@ pub fn Binder(comptime config: types.Config) type {
             }
         }
 
-        /// ARRAY[...] under a cast to an array type: each element is
-        /// coerced (explicitly) to the target's element type, as
-        /// transformArrayExpr does with the cast's type. False (nothing
-        /// typed) for nested constructors; an element of array, composite
-        /// or vector type keeps the ordinary typing.
-        fn castArrayConstructor(context: *const Context, scope: *const Scope, n: *ast.Node, target: ast.Type) Error!bool {
+        /// An array type whose elements ARRAY[...]::type[] coerces one by
+        /// one: a built-in scalar element (not a composite, enum, user
+        /// range or user base type, whose typmods name their types).
+        fn castArrayTarget(target: ast.Type) bool {
             const element = types.elementType(target) orelse return false;
-            if (element == .record or element == .unknown or types.enumType(element) or types.isArray(element)) return false;
-            var item = n.b;
+            if (element == .record or element == .unknown or types.enumType(element)) return false;
+            if (types.userRangeType(element) or types.userBaseType(element)) return false;
+            return true;
+        }
+
+        /// ARRAY[...]::type[] (transformTypeCast passes the cast's array
+        /// type to transformArrayExpr): every element is coerced explicitly
+        /// to the element type (to the array type when the array is
+        /// multi-dimensional), instead of to the elements' common type;
+        /// written sub-arrays take the same array type.
+        fn typeArrayUnderCast(context: *const Context, scope: *const Scope, id: u16, target: ast.Type, typmod: i32) Error!void {
+            const element = types.elementType(target).?;
+            var nested = false;
+            var item = context.node(id).b;
             while (item != none) : (item = context.node(item).next) {
-                const node = context.node(item);
-                if (node.kind == .function and node.func == .array_constructor) return false;
+                const child = context.node(item);
+                if (child.kind == .function and child.func == .array_constructor) {
+                    try typeArrayUnderCast(context, scope, item, target, typmod);
+                    nested = true;
+                } else {
+                    try typeExpr(context, scope, item);
+                    if (types.isArray(context.node(item).ty)) nested = true;
+                }
             }
-            var count: usize = 0;
-            item = n.b;
-            while (item != none) : (item = context.node(item).next) {
-                try typeExpr(context, scope, item);
-                count += 1;
-            }
-            var plain = vectorElements(context, n.b) == null;
-            item = n.b;
-            while (item != none) : (item = context.node(item).next) {
-                const ty = context.node(item).ty;
-                if (types.isArray(ty) or ty == .record) plain = false;
-            }
-            if (!plain) {
-                try typeArrayFunction(context, n, count);
-                return true;
-            }
-            n.b = try convertListMode(context, n.b, element, -1, .explicit);
+            const n = context.node(id);
+            n.b = try convertListMode(context, n.b, if (nested) target else element, typmod, .explicit);
             n.ty = target;
             n.typmod = -1;
             n.constant = listConstant(context, n.b);
-            return true;
         }
 
         fn typeArrayFunction(context: *const Context, n: *ast.Node, count: usize) Error!void {
@@ -7777,9 +7777,10 @@ pub fn Binder(comptime config: types.Config) type {
                 .array_constructor => {
                     // ARRAY[...]: the common type of the elements (untyped
                     // ones are text), or of the sub-arrays (multi-dimensional).
+                    // transformArrayExpr's 42P18, at the ARRAY keyword.
                     if (count == 0) {
-                        const builder = fail(context, error.IndeterminateDatatype).message("cannot determine type of empty array", .{}).hint("Explicitly cast to the desired type, for example ARRAY[]::integer[].", .{});
-                        return (if (n.name.len != 0) builder.position(identStart(n.name)) else builder).raise();
+                        const builder = if (n.name.len != 0) failAt(context, error.IndeterminateDatatype, identStart(n.name)) else fail(context, error.IndeterminateDatatype);
+                        return builder.message("cannot determine type of empty array", .{}).hint("Explicitly cast to the desired type, for example ARRAY[]::integer[].", .{}).raise();
                     }
                     // int2vector / oidvector elements are scalars: an
                     // int2vector[] / oidvector[] (their text forms).
@@ -7847,10 +7848,11 @@ pub fn Binder(comptime config: types.Config) type {
                         // Fixed-length geometric "arrays" (B11 wave 4).
                         .point, .line => .float8,
                         .box, .lseg => .point,
+                        // transformContainerSubscripts: at the base (exprLocation).
                         else => types.elementType(base_ty) orelse {
-                            // transformContainerSubscripts: at the base's exprLocation.
-                            const builder = fail(context, error.TypeMismatch).message("cannot subscript type {s} because it does not support subscripting", .{typeDisplayName(base_ty)});
-                            return (if (expressionStart(context, n.b)) |offset| builder.position(offset) else builder).raise();
+                            const at = expressionStart(context, n.b);
+                            const builder = if (at) |offset| failAt(context, error.TypeMismatch, offset) else fail(context, error.TypeMismatch);
+                            return builder.message("cannot subscript type {s} because it does not support subscripting", .{typeDisplayName(base_ty)}).raise();
                         },
                     };
                     if ((value.geometryType(base_ty) or base_ty == .name) and array_module.Subscripts.decode(n.integer).slice()) return fail(context, error.UnsupportedStatement).message("slices of fixed-length arrays not implemented", .{}).raise();
@@ -11652,11 +11654,8 @@ pub fn Binder(comptime config: types.Config) type {
                         // ARRAY[]::type[]: the cast supplies the element type.
                         inner.ty = target;
                         inner.constant = true;
-                    } else if (inner.kind == .function and inner.func == .array_constructor and inner.b != none and types.isArray(target) and n.typmod == -1 and n.nominal == 0 and
-                        try castArrayConstructor(context, scope, inner, target))
-                    {
-                        // ARRAY[...]::type[] (transformArrayExpr with the
-                        // cast's array type): the elements take its element type.
+                    } else if (inner.kind == .function and inner.func == .array_constructor and castArrayTarget(target)) {
+                        try typeArrayUnderCast(context, scope, n.a, target, n.typmod);
                     } else if (inner.kind == .decimal_literal and (target == .float4 or target == .float8) and lexer.plainDecimal(inner.name.span.slice(context.source))) {
                         // numeric -> float8 is float8in of the numeric's text,
                         // so a float-cast literal is parsed as a float directly
@@ -14161,7 +14160,15 @@ pub fn Binder(comptime config: types.Config) type {
                         item = assigned;
                         found = true;
                         // transformAssignmentIndirection's 42804 for a field.
-                        const from = context.node(assigned).ty;
+                        // The value is bound later: a constant's type is
+                        // known already (transformExpr types it first).
+                        const value_node = context.node(assigned);
+                        const from: ast.Type = switch (value_node.kind) {
+                            .int_literal => if (value_node.integer >= -2147483648 and value_node.integer <= 2147483647) .int4 else .int8,
+                            .bool_literal => .boolean,
+                            .decimal_literal => .numeric,
+                            else => value_node.ty,
+                        };
                         const target: struct { ty: ast.Type, typmod: i32 } = if (types.oidType(field.oid, field.typmod)) |typed| .{ .ty = typed.ty, .typmod = typed.typmod } else .{ .ty = .record, .typmod = @intCast(field.oid) };
                         if (from != .unknown and from != .record and (target.ty == .record or !value.castable(from, target.ty, .assignment))) {
                             const leaf = context.node(base);
@@ -14548,8 +14555,10 @@ pub fn Binder(comptime config: types.Config) type {
                 if (!(pending.kind == .column and pending.name.len == 0 and !pending.star)) try typeExpr(context, scope, item);
                 const field = context.node(item);
                 // A record field nests (records lane; depth checked when
-                // the value is built).
-                if (field.ty == .record and field.kind == .row_constructor) try anonymousFields(context, item);
+                // the value is built). Its untyped fields stay untyped until
+                // the row meets its type (coerce_record_to_complex reads
+                // ROW(NULL, 4.4) as a complex), or read as text in an
+                // anonymous record (anonymousFields).
                 if (field.ty == .void) return error.UndefinedFunction;
                 constant = constant and isConstant(context, item);
                 count += 1;
@@ -14675,11 +14684,14 @@ pub fn Binder(comptime config: types.Config) type {
             n.collation_state = .none;
         }
 
-        /// An anonymous record's untyped fields read as text.
+        /// An anonymous record's untyped fields read as text, those of the
+        /// anonymous rows nested in it too.
         fn anonymousFields(context: *const Context, id: u16) Error!void {
             var item = context.node(id).b;
             while (item != none) : (item = context.node(item).next) {
-                if (context.node(item).ty == .unknown) try coerce(context, item, .text);
+                const field = context.node(item);
+                if (field.ty == .unknown) try coerce(context, item, .text);
+                if (field.ty == .record and field.kind == .row_constructor and field.typmod <= 0) try anonymousFields(context, item);
             }
         }
 
@@ -15919,6 +15931,13 @@ pub fn Binder(comptime config: types.Config) type {
         /// correlated as written, or decorrelated and read by key.
         fn rowBound(p: *const Plan) bool {
             return p.correlated or p.decor.count != 0;
+        }
+
+        /// The composite type under domain `oid` (0: no domain over one).
+        fn domainComposite(context: *const Context, oid: u32) u32 {
+            const typed = routineValueType(context, oid, -1) orelse return 0;
+            if (typed.domain == 0 or typed.ty != .record or typed.typmod <= 0) return 0;
+            return @intCast(typed.typmod);
         }
 
         /// The domain of a routine's result column in FROM (domain-routines
@@ -20874,9 +20893,11 @@ pub fn Binder(comptime config: types.Config) type {
                 p.count = column;
             } else
             // A composite result (no OUT parameters) is one column per field
-            // (B11 wave 6, records lane).
-            if (routine.out_count == 0 and compositeOid(context, routine.return_oid)) {
-                var fields = rowFields(context, routine.return_oid) orelse return error.UndefinedObject;
+            // (B11 wave 6, records lane); a domain over a composite type too
+            // (get_expr_result_type looks through the domain).
+            if (routine.out_count == 0 and (compositeOid(context, routine.return_oid) or domainComposite(context, routine.return_oid) != 0)) {
+                const composite = if (compositeOid(context, routine.return_oid)) routine.return_oid else domainComposite(context, routine.return_oid);
+                var fields = rowFields(context, composite) orelse return error.UndefinedObject;
                 var column: usize = 0;
                 while (fields.next()) |field| : (column += 1) {
                     try roomColumns(context, p, column + @intFromBool(item.ordinality) + 1);
@@ -23731,10 +23752,26 @@ pub fn Binder(comptime config: types.Config) type {
                     var with_env: CteEnv = .{};
                     scope.ctes = try bindDmlWith(context, update.with, &with_env);
                     if (update.from != none) try bindSources(context, update.from, &scope, &out.from, &out.offsets);
-                    for (context.pool.assignmentsOf(update.assignments)) |*item| {
+                    const items = context.pool.assignmentsOf(update.assignments);
+                    var folded: std.StaticBitSet(config.columns) = .empty;
+                    for (items, 0..) |*item, position| {
+                        if (position < config.columns and folded.isSet(position)) continue;
                         const column = try assignedColumn(context, &scope, entry, item);
                         if (out.values[column] != none) return multipleAssignments(context, entry, column);
-                        const assigned = try assignedValue(context, entry, column, item);
+                        var assigned = try assignedValue(context, entry, column, item);
+                        // process_matched_tle: later field / element
+                        // assignments to the same column apply to this one's
+                        // result (SET c.f = x, c.g = y; values read the old row).
+                        if (item.indirection != none and context.node(assigned).kind != .default_value) {
+                            for (items[position + 1 ..], position + 1..) |*later, at| {
+                                if (later.indirection == none or at >= config.columns) continue;
+                                if (context.node(later.value).kind == .default_value) continue;
+                                const other = columnIndex(context, entry, later.column) catch continue;
+                                if (other != column) continue;
+                                assigned = try indirectAssign(context, later.indirection, assigned, later.value, &entry.columns[column]);
+                                folded.set(at);
+                            }
+                        }
                         if (context.node(assigned).kind == .default_value) {
                             out.values[column] = assigned;
                             continue;

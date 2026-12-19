@@ -14989,10 +14989,12 @@ pub fn Database(comptime config: Config) type {
         /// `drop cascades to ...` NOTICE lines, or RESTRICT's 2BP01 DETAIL.
         const DependentLines = enum { cascade, restrict };
 
-        /// findDependentObjects' order below type `oid` (domains lane):
-        /// dependents in creation order (OIDs), its array type's (created
-        /// with it) first; a domain's own dependents come before the domain,
-        /// a table's columns in attnum order.
+        /// reportDependentObjects' order below type `oid` (domains lane):
+        /// findDependentObjects visits dependents by OID descending (a
+        /// table's columns by attnum ascending) and records each after its
+        /// own dependents; the report walks that list backwards. So: by OID
+        /// (creation order), its array type's (created with it) first; a
+        /// domain before its own dependents; a table's columns last first.
         noinline fn typeDependents(self: *Self, oid: u32, array: bool, depth: usize, mode: DependentLines, lines: *usize, snap: Snapshot) void {
             if (depth > domain_chain) return;
             var buffer: [type_text_bytes]u8 = undefined;
@@ -15054,7 +15056,6 @@ pub fn Database(comptime config: Config) type {
                     .array_type => self.typeDependents(oid +% 1, true, depth + 1, mode, lines, snap),
                     .domain => {
                         const object = &self.catalog_objects.items[at];
-                        self.typeDependents(object.oid, false, depth + 1, mode, lines, snap);
                         const name = self.typeText(object.oid, object.name.slice(), &buffer);
                         switch (mode) {
                             .cascade => self.noteCascade("type {s}", .{name}),
@@ -15064,6 +15065,7 @@ pub fn Database(comptime config: Config) type {
                             },
                         }
                         lines.* += 1;
+                        self.typeDependents(object.oid, false, depth + 1, mode, lines, snap);
                     },
                     .routine => {
                         var signature: [2 * type_text_bytes]u8 = undefined;
@@ -15107,7 +15109,10 @@ pub fn Database(comptime config: Config) type {
                     },
                     .table => {
                         const table = &self.tables[at];
-                        for (table.columns[0..table.column_count]) |*column| {
+                        var position = table.column_count;
+                        while (position > 0) {
+                            position -= 1;
+                            const column = &table.columns[position];
                             if (columnTypeOid(column) != oid) continue;
                             switch (mode) {
                                 .cascade => self.noteCascade("column {s} of {f}", .{ column.name.slice(), self.relationLabel(table) }),
@@ -15927,6 +15932,12 @@ pub fn Database(comptime config: Config) type {
         /// TO and SET SCHEMA. Only the owner alters a domain (42501).
         noinline fn alterDomain(self: *Self, slot: u16, source: []const u8, change: *const CO.AlterDomain, snap: Snapshot) Error!void {
             if (self.dialect != .postgres or self.routine_frame != null) return error.UnsupportedStatement;
+            // gram.y's processCASbits (no is_enforced slot for a domain's
+            // CHECK): 0A000 at the attribute, before any lookup.
+            if (change.action == .add_constraint and change.action.add_constraint.enforced_at != 0) {
+                const add = change.action.add_constraint;
+                return self.raiseWith(error.UnsupportedStatement).message("CHECK constraints cannot be marked {s}", .{if (add.not_enforced) "NOT ENFORCED" else "ENFORCED"}).position(add.enforced_at).raise();
+            }
             const namespace = try self.typeNamespace(source, change.name, snap);
             const wanted = objectName(source, change.name.name);
             if (self.catalog_objects.pendingUserTypeName(namespace, wanted.slice(), snap)) |other| return self.objectPark(slot, other);
@@ -40273,6 +40284,36 @@ pub fn Database(comptime config: Config) type {
                 if (plpgsql != null) self.routineContextCapture(err);
                 return err;
             };
+        }
+
+        /// PL/pgSQL `variable[...] := value` (exec_assign_expr over a
+        /// subscripted target): array_set over the variable, the value
+        /// converted to its element type and typmod by assignment (a slice
+        /// as an array), as UPDATE SET a[...] = v. The caller stores the
+        /// result through the variable's domain.
+        pub fn routineAssignSubscript(self: *Self, frame: *R.Frame, source: []const u8, place: R.Span, value: R.Span) Error!V.Cell {
+            const pool = self.workspace.pool();
+            const mark = poolMark(pool);
+            defer poolRestore(pool, mark);
+            const tree = try P.parseExpressionAt(source, place.start, place.end, pool);
+            const assigned = try P.parseExpressionAt(source, value.start, value.end, pool);
+            for (pool.nodes[mark.len..pool.len]) |*n| {
+                const reads = switch (n.kind) {
+                    .scalar_subquery, .exists_subquery, .in_subquery => true,
+                    .function => n.func == .array_subquery,
+                    else => false,
+                };
+                if (reads) return error.UnsupportedStatement;
+            }
+            const subscript = &pool.nodes[tree];
+            if (subscript.kind != .function or subscript.func != .array_subscript) return error.UnsupportedStatement;
+            const base = subscript.b;
+            if (pool.nodes[base].kind != .column) return error.UnsupportedStatement;
+            subscript.func = .array_set;
+            pool.nodes[assigned].next = pool.nodes[base].next;
+            pool.nodes[base].next = assigned;
+            try pool.raise(tree, assigned);
+            return self.routineValue(frame, source, tree, mark.len, null, null);
         }
 
         /// `(left) = (right)` (simple CASE statement arms).

@@ -2947,6 +2947,9 @@ pub fn Routines(comptime config: types.Config) type {
             typmod: i32 = -1,
             /// A field of a composite or `record` variable (composite lane).
             field: ?usize = null,
+            /// `variable[...]`: the target's text, assigned through
+            /// array_set (exec_assign_expr over a subscripted target).
+            subscript: ?Span = null,
         };
 
         /// Exception condition names (PostgreSQL's plerrcodes.h) and the
@@ -3927,9 +3930,17 @@ pub fn Routines(comptime config: types.Config) type {
                     return c.takeSymbol(.eq);
                 }
 
-                /// `name`, `record.field` (NEW / OLD in a trigger).
+                /// `name`, `record.field` (NEW / OLD in a trigger); a
+                /// subscripted variable only as an assignment's target.
                 fn target(self: *Self, mode: Mode) Error!Target {
+                    const place = try self.assignTarget(mode);
+                    if (place.subscript != null) return error.UnsupportedStatement;
+                    return place;
+                }
+
+                fn assignTarget(self: *Self, mode: Mode) Error!Target {
                     const c = &self.cursor;
+                    const begin = c.start();
                     const first = try c.identifier();
                     if (try c.takeSymbol(.dot)) {
                         const field = try c.identifier();
@@ -3944,11 +3955,28 @@ pub fn Routines(comptime config: types.Config) type {
                         }
                         return error.ColumnNotFound;
                     }
-                    if (c.symbol(.lbracket)) return error.UnsupportedStatement;
                     // An unknown target is a compile error in PostgreSQL (42601).
                     const index = self.frame.variables.find(first.slice()) orelse return error.Syntax;
                     const item = &self.frame.variables.items[index];
                     if (self.frame.constant[index]) return error.ErrorInAssignment;
+                    if (c.symbol(.lbracket)) {
+                        // `variable[...] := value`: the subscripts' text runs
+                        // with the value through array_set (one or more
+                        // bracketed subscripts; a field after them is 0A000).
+                        if (item.alias != 0 or item.row_alias != 0) return error.UnsupportedStatement;
+                        var depth: usize = 0;
+                        var end = begin;
+                        while (true) {
+                            if (c.atEnd() or c.symbol(.semicolon)) return error.Syntax;
+                            if (c.symbol(.lbracket)) depth += 1;
+                            if (c.symbol(.rbracket)) depth -= 1;
+                            end = c.current.end;
+                            try c.advance();
+                            if (depth == 0 and !c.symbol(.lbracket)) break;
+                        }
+                        if (c.symbol(.dot)) return error.UnsupportedStatement;
+                        return .{ .index = index, .ty = item.ty, .typmod = item.typmod, .subscript = .{ .start = begin, .end = end } };
+                    }
                     return .{ .index = index, .ty = item.ty, .typmod = item.typmod };
                 }
 
@@ -4221,7 +4249,7 @@ pub fn Routines(comptime config: types.Config) type {
                 }
 
                 fn assignment(self: *Self, mode: Mode) Error!Signal {
-                    const place = try self.target(mode);
+                    const place = try self.assignTarget(mode);
                     if (!try self.assignOperator()) return error.Syntax;
                     const span = try self.expression(.{});
                     try self.cursor.expectSymbol(.semicolon);
@@ -4231,6 +4259,15 @@ pub fn Routines(comptime config: types.Config) type {
                     }
                     var from: types.Type = .unknown;
                     self.noteExpression(span, true);
+                    if (place.subscript) |subscripted| {
+                        // The array with the element (or slice) replaced, in
+                        // the variable's type; then the variable's domain.
+                        const value = try self.host.routineAssignSubscript(self.frame, self.source, subscripted, span);
+                        var whole = place;
+                        whole.subscript = null;
+                        try self.store(whole, value, false);
+                        return .normal;
+                    }
                     const value = try self.host.routineEvaluateTyped(self.frame, self.source, span.start, span.end, null, &from);
                     try self.storeCast(place, value, from);
                     return .normal;
