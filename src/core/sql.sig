@@ -144,6 +144,9 @@ const operator_catalog = @import("sql/operator_catalog.sig");
 const index_operator_catalog = @import("sql/index_operator_catalog.sig");
 const array_module = @import("sql/array.sig");
 const text_search_module = @import("sql/text_search.sig");
+/// Full-text index (positional inverted index, Porter stemmer) for
+/// callers that keep text search outside SQL (Galaxy libsqlite3's FTS4).
+pub const fulltext = @import("sql/fulltext.sig");
 /// Client messages (B11 wave 6, messages lane).
 pub const messages = @import("sql/messages.sig");
 
