@@ -1292,7 +1292,7 @@ fn tableddlMessages() !void {
     try rejectsSaying("CREATE DOMAIN d_fail AS anyelement", error.TypeMismatch, "\"anyelement\" is not a valid base type for a domain", null, labels, "7");
     try rejectsSaying("CREATE DOMAIN d_fail int4 COLLATE \"C\"", error.TypeMismatch, "collations are not supported by type integer", null, labels, "7");
     try rejectsSaying("CREATE DOMAIN d_fail AS int CONSTRAINT cc REFERENCES t(i)", error.Syntax, "foreign key constraints not possible for domains", null, labels, "7");
-    try rejectsSaying("CREATE DOMAIN d_fail AS int4 NOT NULL NO INHERIT", error.Syntax, "not-null constraints for domains cannot be marked NO INHERIT", null, labels, "7");
+    try rejectsSaying("CREATE DOMAIN d_fail AS int4 NOT NULL NO INHERIT", error.InvalidObjectDefinition, "not-null constraints for domains cannot be marked NO INHERIT", null, labels, "7");
     try rejectsSaying("CREATE DOMAIN d_fail AS int4 NOT NULL NULL", error.Syntax, "conflicting NULL/NOT NULL constraints", null, labels, "7");
     try rejectsSaying("CREATE DOMAIN d_fail AS int4 NOT NULL DEFAULT 3 DEFAULT 3", error.Syntax, "multiple default expressions", null, labels, "7");
     try rejectsSaying("CREATE DOMAIN d_fail AS int4 UNIQUE", error.Syntax, "unique constraints not possible for domains", null, labels, "7");
