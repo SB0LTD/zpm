@@ -26670,12 +26670,15 @@ pub fn Binder(comptime config: types.Config) type {
                 .detail("This operation is not supported for tables.", .{}).raise();
             const index = try partitionNamed(context, reference);
             const entry = &context.tables[index];
+            // transformPartitionCmd: the bound is transformed at parse
+            // analysis, before ATExecAttachPartition's checks.
+            const bound = try partitionBoundOf(context, parent, spec, entry.name.slice());
             if (entry.relkind != 'r' and entry.relkind != 'p') return error.WrongObjectType;
             // Already a partition, an inheritance child or parent (42809).
-            if (entry.parent != 0) {
-                if (entry.partition.bound != .none) return fail(context, error.WrongObjectType).message("\"{s}\" is already a partition", .{entry.name.slice()}).raise();
-                return fail(context, error.WrongObjectType).message("cannot attach inheritance child as partition", .{}).raise();
-            }
+            if (entry.parent != 0 and entry.partition.bound != .none) return fail(context, error.WrongObjectType).message("\"{s}\" is already a partition", .{entry.name.slice()}).raise();
+            if (context.rel_options) |pool| if (RS.find(pool.find(entry.oid), RS.of_type_key) != null)
+                return fail(context, error.WrongObjectType).message("cannot attach a typed table as partition", .{}).raise();
+            if (entry.parent != 0) return fail(context, error.WrongObjectType).message("cannot attach inheritance child as partition", .{}).raise();
             if (entry.relkind == 'r' and hasChildren(context, entry.oid)) return fail(context, error.WrongObjectType).message("cannot attach inheritance parent as partition", .{}).raise();
             // A table cannot be its own (or its ancestor's) partition.
             var ancestor: u32 = parent.oid;
@@ -26703,6 +26706,11 @@ pub fn Binder(comptime config: types.Config) type {
                 const at = findColumnIndex(entry, column.name.slice()) orelse return fail(context, error.TypeMismatch).message("child table is missing column \"{s}\"", .{column.name.slice()}).raise();
                 const own = &entry.columns[at];
                 if (own.data_type != column.data_type or own.typmod != column.typmod) return fail(context, error.TypeMismatch).message("child table \"{s}\" has different type for column \"{s}\"", .{ entry.name.slice(), column.name.slice() }).raise();
+                if (collation.collatable(types.typeOfData(column.data_type))) {
+                    const wanted = if (column.collation != 0) column.collation else collation.typeCollation(types.typeOfData(column.data_type));
+                    const have = if (own.collation != 0) own.collation else collation.typeCollation(types.typeOfData(own.data_type));
+                    if (wanted != have) return fail(context, error.CollationMismatch).message("child table \"{s}\" has different collation for column \"{s}\"", .{ entry.name.slice(), column.name.slice() }).raise();
+                }
                 if (column.not_null and !own.not_null) return fail(context, error.TypeMismatch).message("column \"{s}\" in child table \"{s}\" must be marked NOT NULL", .{ column.name.slice(), entry.name.slice() }).raise();
                 // MergeAttributesIntoExisting: generated if and only if the
                 // parent column is, of the same kind.
@@ -26717,14 +26725,18 @@ pub fn Binder(comptime config: types.Config) type {
             }
             for (parent.constraints[0..parent.constraint_count]) |*constraint| {
                 if (constraint.kind != .check) continue;
+                // MergeConstraintsIntoExisting: the child's constraint of
+                // that name must have the same definition.
+                var named = false;
                 var matched = false;
                 for (entry.constraints[0..entry.constraint_count]) |*own| {
-                    if (own.kind == .check and types.same(own.name.slice(), constraint.name.slice()) and
-                        std_eql(u8, own.expression.slice(), constraint.expression.slice())) matched = true;
+                    if (own.kind != .check or !types.same(own.name.slice(), constraint.name.slice())) continue;
+                    named = true;
+                    if (std_eql(u8, own.expression.slice(), constraint.expression.slice())) matched = true;
                 }
+                if (named and !matched) return fail(context, error.TypeMismatch).message("child table \"{s}\" has different definition for check constraint \"{s}\"", .{ entry.name.slice(), constraint.name.slice() }).raise();
                 if (!matched) return fail(context, error.TypeMismatch).message("child table is missing constraint \"{s}\"", .{constraint.name.slice()}).raise();
             }
-            const bound = try partitionBoundOf(context, parent, spec, entry.name.slice());
             try checkPartitionOverlap(context, parent, &bound, spec, entry.name.slice(), entry.oid);
             var default_sibling: ?usize = null;
             var slots: [K.relation_rows]usize = undefined;
