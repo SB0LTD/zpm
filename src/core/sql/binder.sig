@@ -14275,6 +14275,27 @@ pub fn Binder(comptime config: types.Config) type {
             return user_types.items[index].compositeFields().bytes;
         }
 
+        /// CheckAttributeType: a column of a table's own row type, or of a
+        /// row type (or array of one) containing it, is 42P16.
+        fn selfMemberCheck(context: *const Context, entry: *const S.Table, column: *const V.Column) Error!void {
+            if (column.data_type != .record and types.elementData(column.data_type) != .record) return;
+            if (column.typmod <= 0 or !rowTypeContains(context, @intCast(column.typmod), entry.oid, 0)) return;
+            return fail(context, error.InvalidTableDefinition).message("composite type {s} cannot be made a member of itself", .{entry.name.slice()}).raise();
+        }
+
+        fn rowTypeContains(context: *const Context, oid: u32, relation: u32, depth: usize) bool {
+            if (depth > 16) return false;
+            const owner = row_types.relationOfRowType(oid) orelse return false;
+            if (owner == relation) return true;
+            const slot = findTableOid(context, owner) orelse return false;
+            const table = &context.tables[slot];
+            for (table.columns[0..table.column_count]) |*field| {
+                if (field.data_type != .record and types.elementData(field.data_type) != .record) continue;
+                if (field.typmod > 0 and rowTypeContains(context, @intCast(field.typmod), relation, depth + 1)) return true;
+            }
+            return false;
+        }
+
         /// The fields of a composite type or a table's row type (B11 wave
         /// 6, records lane).
         const RowFields = row_types.Fields(V.Column);
@@ -24375,6 +24396,7 @@ pub fn Binder(comptime config: types.Config) type {
             // COLLATE, else the new type's (or domain's) collation.
             target.collation = 0;
             if (target.data_type == .record or types.elementData(target.data_type) == .record) try userColumnType(context, &definition, &target);
+            try selfMemberCheck(context, entry, &target);
             if (change.collation.state != .none) {
                 if (!collation.collatable(types.typeOfData(target.data_type))) return notCollatable(context, types.typeOfData(target.data_type), identEnd(change.column));
                 const oid = try clauseCollation(context, change.collation);
@@ -25227,6 +25249,7 @@ pub fn Binder(comptime config: types.Config) type {
                     var column: V.Column = .{ .name = name, .not_null = definition.not_null, .typmod = definition.typmod, .default_kind = definition.default_kind };
                     column.data_type = columnType(context, definition);
                     if (column.data_type == .record or types.elementData(column.data_type) == .record) try userColumnType(context, definition, &column);
+                    try selfMemberCheck(context, entry, &column);
                     try columnAttributes(context, out.name, definition, &column);
                     // AddRelationNewConstraints: a named NOT NULL takes a
                     // constraint name of its own (42710; round 6 ddl).
