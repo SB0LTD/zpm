@@ -422,10 +422,32 @@ pub fn Parser(comptime config: types.Config) type {
                 dest.explain = explain;
                 return;
             }
-            if (!self.queryWord() and !(self.isSymbol(.lparen) and try self.parenthesizedQuery(false))) return error.UnsupportedStatement;
+            // EXPLAIN CREATE TABLE ... AS / CREATE MATERIALIZED VIEW / SELECT
+            // ... INTO (ExplainOneUtility's CreateTableAsStmt): the query's
+            // plan; with ANALYZE the relation is created and filled.
+            // EXPLAIN INSERT / UPDATE / DELETE / MERGE (text format): the
+            // statement's ModifyTable node; ANALYZE runs it.
+            const creates = self.rawWord("create");
+            const modifies = self.rawWord("insert") or self.rawWord("update") or self.rawWord("delete") or self.rawWord("merge");
+            if (!creates and !modifies and !self.queryWord() and !(self.isSymbol(.lparen) and try self.parenthesizedQuery(false))) return error.UnsupportedStatement;
             try self.statementInto(&dest.command);
             const root = switch (dest.command) {
                 .select, .query => |index| index,
+                .insert, .update, .delete, .merge => {
+                    if (explain.json) return error.UnsupportedStatement;
+                    dest.explain = explain;
+                    return;
+                },
+                .create_table => |*table| {
+                    if (explain.json or (table.as_query == none and table.as_execute == null)) return error.UnsupportedStatement;
+                    dest.explain = explain;
+                    return;
+                },
+                .create_view => |*view| {
+                    if (explain.json or !view.materialized) return error.UnsupportedStatement;
+                    dest.explain = explain;
+                    return;
+                },
                 else => return error.UnsupportedStatement,
             };
             // FORMAT JSON describes one simple plan node.

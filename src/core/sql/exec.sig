@@ -1091,19 +1091,23 @@ pub fn Exec(comptime config: types.Config) type {
                 const range = self.series_range;
                 self.series_range = null;
                 if (range) |r| r.ended = true;
-                var args: [3]V.Cell = undefined;
+                var args: [4]V.Cell = undefined;
                 var count: usize = 0;
                 var arg = self.pool.nodes[p.function].b;
                 while (arg != none) : (arg = self.pool.nodes[arg].next) {
-                    if (count == 3) return error.UndefinedFunction;
+                    if (count == 4) return error.UndefinedFunction;
                     args[count] = try E.eval(&ctx, arg);
                     count += 1;
                 }
                 for (args[0..count]) |cell| if (cell == .null_value) return self.finish(p, out);
+                // generate_series(..., zone): steps added in that zone
+                // (timestamptz_pl_interval_at_zone).
+                var named_zone: temporal.Zone = .{};
+                if (count == 4) try Io.resolveZoneName(args[3].text.slice(), self.session, &named_zone);
                 const ty = p.tys[0];
                 var one: numeric_module.Numeric = .{};
                 one.setCoef(1);
-                const step: V.Cell = if (count == 3) args[2] else if (p.series == .numeric) .{ .numeric = one } else .{ .integer = 1 };
+                const step: V.Cell = if (count >= 3) args[2] else if (p.series == .numeric) .{ .numeric = one } else .{ .integer = 1 };
                 var direction: i8 = 0;
                 switch (p.series) {
                     .integer => direction = if (step.integer > 0) 1 else if (step.integer < 0) -1 else 0,
@@ -1151,7 +1155,7 @@ pub fn Exec(comptime config: types.Config) type {
                                 if (ty == .int4 and (next[0] > 2147483647 or next[0] < -2147483648)) break;
                                 current = .{ .integer = next[0] };
                             },
-                            else => current = try Io.arithmetic(.add, &current, &step, ty, self.session),
+                            else => current = if (count == 4) .{ .timestamptz = try temporal.timestamptzPlus(current.timestamptz, step.interval, &named_zone) } else try Io.arithmetic(.add, &current, &step, ty, self.session),
                         }
                         continue;
                     }
@@ -1167,7 +1171,7 @@ pub fn Exec(comptime config: types.Config) type {
                             if (ty == .int4 and (next[0] > 2147483647 or next[0] < -2147483648)) break;
                             current = .{ .integer = next[0] };
                         },
-                        else => current = try Io.arithmetic(.add, &current, &step, ty, self.session),
+                        else => current = if (count == 4) .{ .timestamptz = try temporal.timestamptzPlus(current.timestamptz, step.interval, &named_zone) } else try Io.arithmetic(.add, &current, &step, ty, self.session),
                     }
                 }
                 return self.finish(p, out);
@@ -1824,19 +1828,21 @@ pub fn Exec(comptime config: types.Config) type {
             /// yields no value, a zero step is 22023, an integer series stops
             /// at its type's range, numeric NaN / infinity is 22023).
             fn seriesSetRows(ctx: *const E.Context, call: *const ast.Node, sink: regex_eval.RegexEval(config, E).Sink) Error!void {
-                var args: [3]V.Cell = undefined;
+                var args: [4]V.Cell = undefined;
                 var count: usize = 0;
                 var arg = call.b;
                 while (arg != none) : (arg = ctx.pool.nodes[arg].next) {
-                    if (count == 3) return error.UndefinedFunction;
+                    if (count == 4) return error.UndefinedFunction;
                     args[count] = try E.eval(ctx, arg);
                     count += 1;
                 }
                 for (args[0..count]) |cell| if (cell == .null_value) return;
+                var named_zone: temporal.Zone = .{};
+                if (count == 4) try Io.resolveZoneName(args[3].text.slice(), ctx.session, &named_zone);
                 const series: B.Series = @enumFromInt(call.integer);
                 var one: numeric_module.Numeric = .{};
                 one.setCoef(1);
-                const step: V.Cell = if (count == 3) args[2] else if (series == .numeric) .{ .numeric = one } else .{ .integer = 1 };
+                const step: V.Cell = if (count >= 3) args[2] else if (series == .numeric) .{ .numeric = one } else .{ .integer = 1 };
                 var direction: i8 = 0;
                 switch (series) {
                     .integer => direction = if (step.integer > 0) 1 else if (step.integer < 0) -1 else 0,
@@ -1866,7 +1872,7 @@ pub fn Exec(comptime config: types.Config) type {
                             if (call.ty == .int4 and (next[0] > 2147483647 or next[0] < -2147483648)) break;
                             current = .{ .integer = next[0] };
                         },
-                        else => current = try Io.arithmetic(.add, &current, &step, call.ty, ctx.session),
+                        else => current = if (count == 4) .{ .timestamptz = try temporal.timestamptzPlus(current.timestamptz, step.interval, &named_zone) } else try Io.arithmetic(.add, &current, &step, call.ty, ctx.session),
                     }
                 }
             }

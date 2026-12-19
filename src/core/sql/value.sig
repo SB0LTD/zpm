@@ -2798,7 +2798,8 @@ pub fn Io(comptime config: types.Config) type {
                 },
                 .json => switch (cell) {
                     .text => |*value| blk: {
-                        if (from != .json) try J.validateJsonControlled(value.slice(), session.control);
+                        // json_in's 22P02 with its DETAIL and CONTEXT.
+                        if (from != .json) J.validateJsonControlled(value.slice(), session.control) catch |err| return jsonInputFailure(session, err, value.slice(), false);
                         break :blk cell;
                     },
                     .jsonb => blk: {
