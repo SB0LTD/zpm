@@ -6696,7 +6696,7 @@ pub fn Database(comptime config: Config) type {
                 else => reader_exclusion.require(),
             }
             try self.serializableSnapshot(slot);
-            if (parsed.* == .create_table and parsed.create_table.as_execute != null) return self.createAsExecute(slot, original, &parsed.create_table, snap, result, mode);
+            if (parsed.* == .create_table and parsed.create_table.as_execute != null) return self.createAsExecute(slot, original, &parsed.create_table, snap, result, mode, explain);
             // CREATE TEMP / pg_temp: the session's temporary schema (F531).
             if (self.createsTemporary(original, parsed, snap)) {
                 if (parsed.* == .create_table and parsed.create_table.global_temp)
@@ -6845,7 +6845,16 @@ pub fn Database(comptime config: Config) type {
             // replacement can publish while an earlier reader still uses it.
             for (self.workspace.expanded[0..self.workspace.expanded_count]) |oid|
                 try self.lockTable(slot, self.visibleTableSlot(oid, snap) orelse return error.TableNotFound, .access_share);
-            if (explain) |options| return self.runExplain(slot, source, &bound, snap, result, options);
+            if (explain) |options| {
+                // EXPLAIN CREATE TABLE AS / MATERIALIZED VIEW: its query's
+                // block (its plan, bound WITH NO DATA too).
+                const create_block: u16 = switch (statement_copy) {
+                    .create_table => |*create| create.as_query,
+                    .create_view => |*view| view.query,
+                    else => ast.none,
+                };
+                return self.runExplain(slot, source, &bound, snap, result, options, create_block);
+            }
             switch (bound) {
                 .control => return error.UnsupportedStatement,
                 .select => |*select| {
@@ -7972,8 +7981,8 @@ pub fn Database(comptime config: Config) type {
             result.column_typmods[0] = -1;
         }
 
-        fn runExplain(self: *Self, slot: u16, source: []const u8, bound: *const B.Bound, snap: Snapshot, result: *Result, options: P.Explain) Error!void {
-            if (!options.json) return self.explainText(slot, source, bound, snap, result, options);
+        fn runExplain(self: *Self, slot: u16, source: []const u8, bound: *const B.Bound, snap: Snapshot, result: *Result, options: P.Explain, create_block: u16) Error!void {
+            if (!options.json) return self.explainText(slot, source, bound, snap, result, options, create_block);
             try self.validateExplain(bound);
             const prefix = "[{\"Plan\":{\"Node Type\":\"";
             const actual_rows = ",\"Actual Rows\":";
@@ -8072,11 +8081,37 @@ pub fn Database(comptime config: Config) type {
         /// has no cost model: costs read 0.00 with the table's row count as
         /// the estimate. ANALYZE runs the statement and reports the rows it
         /// returned on the top node, then Planning / Execution Time.
-        noinline fn explainText(self: *Self, slot: u16, source: []const u8, bound: *const B.Bound, snap: Snapshot, result: *Result, options: P.Explain) Error!void {
+        noinline fn explainText(self: *Self, slot: u16, source: []const u8, bound: *const B.Bound, snap: Snapshot, result: *Result, options: P.Explain, create_block: u16) Error!void {
             if (self.dialect != .postgres) return error.UnsupportedStatement;
             if (result.cells.len == 0) return error.RowCapacity;
             const started = if (self.session.clock) |clock| clock() else null;
             var observation: X.SelectObservation = .{ .operation = .select_plan };
+            // CREATE TABLE AS / MATERIALIZED VIEW: the plan of its query (a
+            // WITH NO DATA definition binds it but keeps no root).
+            var create_root: u16 = ast.none;
+            switch (bound.*) {
+                // IF NOT EXISTS of an existing relation: its NOTICE, no plan
+                // (ExplainOneUtility's ExplainDummyGroup).
+                .noop => |tag| if (tag != .create_table_as and tag != .create_materialized_view) return error.UnsupportedStatement,
+                .create_table => |create| {
+                    if (create.command != .create_table_as and create.command != .create_materialized_view) return error.UnsupportedStatement;
+                    create_root = create.plan;
+                    if (create_root == ast.none) {
+                        const plans = &self.workspace.plans;
+                        for (plans.items[0..plans.len], 0..) |*item, index| if (item.block == create_block) {
+                            create_root = @intCast(index);
+                            break;
+                        };
+                    }
+                    if (create_root == ast.none) return error.UnsupportedStatement;
+                    // ANALYZE creates (and, WITH DATA, fills) the relation.
+                    if (options.analyze) {
+                        try self.runBoundMutation(slot, source, @constCast(bound), snap, result);
+                        observation.rows = if (create.plan == ast.none) 0 else self.outcome.affected;
+                    } else try self.lockSources(slot);
+                },
+                else => {},
+            }
             switch (bound.*) {
                 .select => |*select| {
                     try self.lockSelect(slot, select);
@@ -8098,6 +8133,7 @@ pub fn Database(comptime config: Config) type {
                         observation.rows = self.outcome.affected;
                     } else try self.lockTable(slot, dmlExplainTable(bound), .row_exclusive);
                 },
+                .create_table, .noop => {},
                 else => return error.UnsupportedStatement,
             }
             const finished = if (self.session.clock) |clock| clock() else null;
@@ -8113,7 +8149,8 @@ pub fn Database(comptime config: Config) type {
             switch (bound.*) {
                 .select => |*select| try self.explainSelect(select, &lines),
                 .insert, .update, .delete, .merge => try self.explainModify(bound, &lines),
-                .query => |root| {
+                .query, .create_table => {
+                    const root = if (bound.* == .query) bound.query else create_root;
                     // PostgreSQL's plan choice (explain_plan.sig); a statement
                     // beyond its capacity keeps the syntactic plan.
                     self.explainPlanned(slot, source, root, snap, &lines, options) catch |err| switch (err) {
@@ -8123,6 +8160,11 @@ pub fn Database(comptime config: Config) type {
                             try self.explainPlan(root, 0, false, &lines);
                         },
                     };
+                },
+                // Nothing to plan: an empty QUERY PLAN.
+                .noop => {
+                    self.outcome = .{ .command = .explain, .noop = true };
+                    return;
                 },
                 else => unreachable,
             }
@@ -39591,7 +39633,7 @@ pub fn Database(comptime config: Config) type {
         /// an EXECUTE): the prepared SELECT becomes the statement's query,
         /// its parameters the arguments' values. The statement text is
         /// written in the query workspace's free cells.
-        fn createAsExecute(self: *Self, slot: u16, original: []const u8, create: *const A.CreateTable, snap: Snapshot, result: *Result, mode: ParseMode) Error!void {
+        fn createAsExecute(self: *Self, slot: u16, original: []const u8, create: *const A.CreateTable, snap: Snapshot, result: *Result, mode: ParseMode, explain: ?P.Explain) Error!void {
             const state = self.sessionState();
             var params: B.Parameters = .{};
             const prepared = try self.preparedArguments(original, create.as_execute.?, create.as_execute_args, create.as_execute_count, snap, mode, &params);
@@ -39615,15 +39657,20 @@ pub fn Database(comptime config: Config) type {
             _ = try text.add(query);
             if (!create.with_data) _ = try text.add(" WITH NO DATA");
             const composed = text.bytes[0..text.len];
-            var inner: A.Statement = undefined;
-            try P.parseInto(composed, self.workspace.pool(), .{ .mode = mode, .dialect = self.dialect }, &inner);
+            // EXPLAIN CREATE TABLE ... AS EXECUTE: the composed text keeps
+            // the EXPLAIN prefix (the statement's text up to EXECUTE).
+            var top: P.Parsed = undefined;
+            if (explain != null) {
+                try P.parseTopInto(composed, self.workspace.pool(), .{ .mode = mode, .dialect = self.dialect }, &top);
+            } else try P.parseInto(composed, self.workspace.pool(), .{ .mode = mode, .dialect = self.dialect }, &top.command);
+            if (top.command != .create_table) return error.UnsupportedStatement;
             self.active_params = &params;
             self.session.params = @ptrCast(&self.param_values);
             defer {
                 self.active_params = null;
                 self.session.params = null;
             }
-            try self.body(slot, composed, &inner, snap, result, .{ .mode = mode });
+            try self.body(slot, composed, &top.command, snap, result, .{ .mode = mode, .explain = explain });
         }
 
         /// current_setting / set_config / advisory locks / pg_backend_pid
