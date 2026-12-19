@@ -7706,6 +7706,42 @@ pub fn Binder(comptime config: types.Config) type {
             }
         }
 
+        /// An array type whose elements ARRAY[...]::type[] coerces one by
+        /// one: a built-in scalar element (not a composite, enum, user
+        /// range or user base type, whose typmods name their types).
+        fn castArrayTarget(target: ast.Type) bool {
+            const element = types.elementType(target) orelse return false;
+            if (element == .record or element == .unknown or types.enumType(element)) return false;
+            if (types.userRangeType(element) or types.userBaseType(element)) return false;
+            return true;
+        }
+
+        /// ARRAY[...]::type[] (transformTypeCast passes the cast's array
+        /// type to transformArrayExpr): every element is coerced explicitly
+        /// to the element type (to the array type when the array is
+        /// multi-dimensional), instead of to the elements' common type;
+        /// written sub-arrays take the same array type.
+        fn typeArrayUnderCast(context: *const Context, scope: *const Scope, id: u16, target: ast.Type, typmod: i32) Error!void {
+            const element = types.elementType(target).?;
+            var nested = false;
+            var item = context.node(id).b;
+            while (item != none) : (item = context.node(item).next) {
+                const child = context.node(item);
+                if (child.kind == .function and child.func == .array_constructor) {
+                    try typeArrayUnderCast(context, scope, item, target, typmod);
+                    nested = true;
+                } else {
+                    try typeExpr(context, scope, item);
+                    if (types.isArray(context.node(item).ty)) nested = true;
+                }
+            }
+            const n = context.node(id);
+            n.b = try convertListMode(context, n.b, if (nested) target else element, typmod, .explicit);
+            n.ty = target;
+            n.typmod = -1;
+            n.constant = listConstant(context, n.b);
+        }
+
         fn typeArrayFunction(context: *const Context, n: *ast.Node, count: usize) Error!void {
             switch (n.func) {
                 .array_constructor => {
@@ -11540,6 +11576,8 @@ pub fn Binder(comptime config: types.Config) type {
                         // ARRAY[]::type[]: the cast supplies the element type.
                         inner.ty = target;
                         inner.constant = true;
+                    } else if (inner.kind == .function and inner.func == .array_constructor and castArrayTarget(target)) {
+                        try typeArrayUnderCast(context, scope, n.a, target, n.typmod);
                     } else if (inner.kind == .decimal_literal and (target == .float4 or target == .float8) and lexer.plainDecimal(inner.name.span.slice(context.source))) {
                         // numeric -> float8 is float8in of the numeric's text,
                         // so a float-cast literal is parsed as a float directly
