@@ -25334,7 +25334,7 @@ pub fn Binder(comptime config: types.Config) type {
                         }
                         // Kept when local or also given by a parent outside
                         // the family the column leaves.
-                        if (!out.columns[at].inherited or outsideParentHasColumn(context, entry, context.tables[found.slot].oid, name.slice())) continue;
+                        if (!out.columns[at].inherited or parentKeepsColumn(context, entry, context.tables[found.slot].oid, name.slice(), 0)) continue;
                     }
                     // ATExecDropColumn: a system column's attnum is <= 0
                     // (0A000, IF EXISTS or not).
@@ -27093,6 +27093,26 @@ pub fn Binder(comptime config: types.Config) type {
                 for (parent.columns[0..parent.column_count]) |*column| {
                     if (types.same(column.name.slice(), name)) return true;
                 }
+            }
+            return false;
+        }
+
+        /// DROP COLUMN recursion (ATExecDropColumn goes one level at a
+        /// time): a member keeps the column when a parent keeps it, one
+        /// outside the family, or a member whose own column is local or
+        /// kept by its parents in turn.
+        fn parentKeepsColumn(context: *const Context, entry: *const S.Table, root_oid: u32, name: []const u8, depth: usize) bool {
+            if (depth > 16) return false;
+            var oids: [1 + S.more_parent_capacity]u32 = undefined;
+            for (S.parentsOf(entry, &oids)) |oid| {
+                if (oid == root_oid) continue;
+                const slot = visibleOid(context, oid) orelse continue;
+                const parent = &context.tables[slot];
+                const column = for (parent.columns[0..parent.column_count]) |*candidate| {
+                    if (types.same(candidate.name.slice(), name)) break candidate;
+                } else continue;
+                if (!ancestorOf(context, parent, root_oid, 0)) return true;
+                if (!column.inherited or parentKeepsColumn(context, parent, root_oid, name, depth + 1)) return true;
             }
             return false;
         }
