@@ -1187,8 +1187,19 @@ fn inheritance() !void {
     try same(try rows(parent_tx, inherit_probes[0]), "1|1|0;1|1|5");
     db.abort(parent_tx);
     // ADD COLUMN on a parent recurses into its children (B12 wave 7,
-    // contract-sql-ddl-compat); DROP COLUMN stays outside the subset.
-    try rejects("ALTER TABLE a DROP COLUMN v", error.UnsupportedStatement, inherit_probes[0], "1|1|5;1|1|10;2|1|21;3|2|30;9|1|7");
+    // contract-sql-ddl-compat). DROP COLUMN does too, as PostgreSQL's
+    // ATExecDropColumn: the child's v is inherited only, so it goes with
+    // the parent's; under ONLY the child keeps it as its own column.
+    const drop_tx = try db.begin();
+    try statement(drop_tx, "ALTER TABLE a DROP COLUMN v");
+    try same(try rows(drop_tx, "SELECT attname FROM pg_attribute WHERE attrelid = 'child'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum"), "id;g;extra");
+    try same(try rows(drop_tx, "SELECT id, g FROM a ORDER BY id"), "1|1;1|1;2|1;3|2;9|1");
+    db.abort(drop_tx);
+    const only_tx = try db.begin();
+    try statement(only_tx, "ALTER TABLE ONLY a DROP COLUMN v");
+    try same(try rows(only_tx, "SELECT attname, attislocal, attinhcount FROM pg_attribute WHERE attrelid = 'child'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum"), "id|f|1;g|f|1;v|t|0;extra|t|0");
+    db.abort(only_tx);
+    try expect(inherit_probes[0], "1|1|5;1|1|10;2|1|21;3|2|30;9|1|7");
     try rejects("CREATE TABLE bad (v TEXT) INHERITS (a)", error.TypeMismatch, "SELECT COUNT(*) FROM pg_class WHERE relname = 'bad'", "0");
     try rejects("CREATE TABLE bad (x INT) INHERITS (missing)", error.TableNotFound, "SELECT COUNT(*) FROM pg_class WHERE relname = 'bad'", "0");
     try rejects("DROP TABLE a", error.DependentObjects, inherit_probes[0], "1|1|5;1|1|10;2|1|21;3|2|30;9|1|7");
