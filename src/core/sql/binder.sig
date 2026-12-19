@@ -27236,6 +27236,10 @@ pub fn Binder(comptime config: types.Config) type {
         fn attachForeignKeys(context: *const Context, parent: *const S.Table, entry: *const S.Table, out: *AlterTable) Error!void {
             for (parent.constraints[0..parent.constraint_count]) |*constraint| {
                 if (constraint.kind != .foreign) continue;
+                // CloneFkReferencing: the partitioned table may not already
+                // reference the table being attached (0A000).
+                if (constraint.ref_oid == entry.oid)
+                    return fail(context, error.UnsupportedStatement).message("cannot attach table \"{s}\" as a partition because it is referenced by foreign key \"{s}\"", .{ entry.name.slice(), constraint.name.slice() }).raise();
                 const attached = for (out.constraints[0..out.constraint_count], 0..) |*own, at| {
                     if (own.inherited or !S.sameForeignKey(parent.columns[0..parent.column_count], constraint, out.columns[0..out.count], own)) continue;
                     if (own.not_enforced != constraint.not_enforced)
