@@ -14359,6 +14359,7 @@ pub fn Database(comptime config: Config) type {
                 var type_name: [type_text_bytes]u8 = undefined;
                 return self.raiseWith(error.InvalidFunctionDefinition).message("aggregate transition data type cannot be {s}", .{self.aggregateTypeName(transtype, &type_name)}).raise();
             }
+            if (definition.serialfunc.named() and transtype != R.internal_oid) return self.aggregateDefinitionError("serialization functions may be specified only when the aggregate transition data type is internal");
             if (definition.parallel == 'x') return self.raiseWith(error.InvalidParameterValue).message("parameter \"parallel\" must be SAFE, RESTRICTED, or UNSAFE", .{}).raise();
             if (polymorphic.signatureDetail(transtype, args)) |detail|
                 return self.raiseWith(error.InvalidFunctionDefinition).message("cannot determine transition data type", .{}).detail("{s}", .{detail}).raise();
@@ -14409,6 +14410,26 @@ pub fn Database(comptime config: Config) type {
                 finaltype = finalfn.result;
                 def.finalfn = finalfn.oid;
             }
+            if (definition.combinefunc.named()) {
+                const pair = [2]u32{ transtype, transtype };
+                const combinefn = try self.aggregateSupport(&definition.combinefunc, &pair, snap);
+                if (combinefn.result != transtype) return self.aggregateReturnMismatch("combine", &definition.combinefunc, transtype);
+                if (transtype == R.internal_oid and combinefn.strict) {
+                    var type_name: [type_text_bytes]u8 = undefined;
+                    return self.raiseWith(error.InvalidFunctionDefinition).message("combine function with transition type {s} must not be declared STRICT", .{self.aggregateTypeName(transtype, &type_name)}).raise();
+                }
+                def.combinefn = combinefn.oid;
+            }
+            if (definition.serialfunc.named()) {
+                const one = [1]u32{R.internal_oid};
+                const serialfn = try self.aggregateSupport(&definition.serialfunc, &one, snap);
+                if (serialfn.result != types.typeOid(.bytea)) return self.aggregateReturnMismatch("serialization", &definition.serialfunc, types.typeOid(.bytea));
+                def.serialfn = serialfn.oid;
+                const two = [2]u32{ types.typeOid(.bytea), R.internal_oid };
+                const deserialfn = try self.aggregateSupport(&definition.deserialfunc, &two, snap);
+                if (deserialfn.result != R.internal_oid) return self.aggregateReturnMismatch("deserialization", &definition.deserialfunc, R.internal_oid);
+                def.deserialfn = deserialfn.oid;
+            }
             if (polymorphic.signatureDetail(finaltype, args)) |detail|
                 return self.raiseWith(error.InvalidFunctionDefinition).message("cannot determine result data type", .{}).detail("{s}", .{detail}).raise();
             if (finaltype == R.internal_oid and std.mem.indexOfScalar(u32, args, R.internal_oid) == null)
@@ -14428,27 +14449,6 @@ pub fn Database(comptime config: Config) type {
                     var plain_name: [type_text_bytes]u8 = undefined;
                     return self.raiseWith(error.TypeMismatch).message("moving-aggregate implementation returns type {s}, but plain implementation returns type {s}", .{ self.aggregateTypeName(mfinaltype, &moving_name), self.aggregateTypeName(finaltype, &plain_name) }).raise();
                 }
-            }
-            if (definition.combinefunc.named()) {
-                const pair = [2]u32{ transtype, transtype };
-                const combinefn = try self.aggregateSupport(&definition.combinefunc, &pair, snap);
-                if (combinefn.result != transtype) return self.aggregateReturnMismatch("combine", &definition.combinefunc, transtype);
-                if (transtype == R.internal_oid and combinefn.strict) {
-                    var type_name: [type_text_bytes]u8 = undefined;
-                    return self.raiseWith(error.InvalidFunctionDefinition).message("combine function with transition type {s} must not be declared STRICT", .{self.aggregateTypeName(transtype, &type_name)}).raise();
-                }
-                def.combinefn = combinefn.oid;
-            }
-            if (definition.serialfunc.named()) {
-                if (transtype != R.internal_oid) return self.aggregateDefinitionError("serialization functions may be specified only when the aggregate transition data type is internal");
-                const one = [1]u32{R.internal_oid};
-                const serialfn = try self.aggregateSupport(&definition.serialfunc, &one, snap);
-                if (serialfn.result != types.typeOid(.bytea)) return self.aggregateReturnMismatch("serialization", &definition.serialfunc, types.typeOid(.bytea));
-                def.serialfn = serialfn.oid;
-                const two = [2]u32{ types.typeOid(.bytea), R.internal_oid };
-                const deserialfn = try self.aggregateSupport(&definition.deserialfunc, &two, snap);
-                if (deserialfn.result != R.internal_oid) return self.aggregateReturnMismatch("deserialization", &definition.deserialfunc, R.internal_oid);
-                def.deserialfn = deserialfn.oid;
             }
             if (definition.sortop_len != 0 and args.len != 1) return self.aggregateDefinitionError("sort operator can only be specified for single-argument aggregates");
             def.final_modify = if (definition.final_modify != 0) definition.final_modify else if (kind == 'n') 'r' else 'w';
@@ -23669,6 +23669,22 @@ pub fn Database(comptime config: Config) type {
                     writer.add("type ");
                     writer.add(name_buffer[0..len]);
                 },
+                2605 => {
+                    // getObjectDescription: "cast from %s to %s".
+                    const ends: [2]u32 = for (self.objects.casts[0..self.objects.casts_end]) |*cast| {
+                        if (cast.live and cast.oid == oid and cast.stamp.visible(snap)) break .{ cast.source, cast.target };
+                    } else for (catalog_module.binary_casts) |cast| {
+                        if (cast.oid == oid) break .{ types.typeOid(cast.source), types.typeOid(cast.target) };
+                    } else return null;
+                    var from: [type_text_bytes]u8 = undefined;
+                    var to: [type_text_bytes]u8 = undefined;
+                    const from_len = self.castTypeText(ends[0], &from);
+                    const to_len = self.castTypeText(ends[1], &to);
+                    writer.add("cast from ");
+                    writer.add(from[0..from_len]);
+                    writer.add(" to ");
+                    writer.add(to[0..to_len]);
+                },
                 CO.class_namespace => {
                     const name: []const u8 = if (oid == catalog_module.public_namespace) "public" else if (oid == catalog_module.catalog_namespace) "pg_catalog" else blk: {
                         for (&self.schemas) |*schema| {
@@ -27930,6 +27946,30 @@ pub fn Database(comptime config: Config) type {
                 for (functions, 0..) |function, at| {
                     if (function < first_unpinned_oid or std.mem.indexOfScalar(u32, functions[0..at], function) != null) continue;
                     try dependencyRow(sink, operator_class, object.oid, CO.class_proc, function, 0, 'n');
+                }
+            }
+            // CastCreate: the source and target types, the function and the
+            // binary casts its argument and result need
+            // (IsBinaryCoercibleWithCast), except pinned objects.
+            const cast_class = catalog_module.bootstrapRelationOid(.pg_cast).?;
+            for (self.objects.casts[0..self.objects.casts_end]) |*cast| {
+                if (!cast.live or !cast.stamp.visible(snapshot)) continue;
+                for ([_]u32{ cast.source, cast.target }, 0..) |type_oid, at| {
+                    if (type_oid < first_unpinned_oid or (at == 1 and type_oid == cast.source)) continue;
+                    try dependencyRow(sink, cast_class, cast.oid, CO.class_type, type_oid, 0, 'n');
+                }
+                if (cast.function == 0) continue;
+                if (cast.function >= first_unpinned_oid) try dependencyRow(sink, cast_class, cast.oid, CO.class_proc, cast.function, 0, 'n');
+                const index = self.objects.routineByOid(cast.function, snapshot) orelse continue;
+                const routine = &self.objects.routines[index];
+                const pairs = [_][2]u32{ .{ cast.source, if (routine.arg_count != 0) routine.arg_oids[0] else cast.source }, .{ routine.return_oid, cast.target } };
+                for (pairs) |pair| {
+                    if (pair[0] == pair[1]) continue;
+                    for (self.objects.casts[0..self.objects.casts_end]) |*other| {
+                        if (!other.live or !other.stamp.visible(snapshot) or other.method != 'b' or other.source != pair[0] or other.target != pair[1]) continue;
+                        try dependencyRow(sink, cast_class, cast.oid, cast_class, other.oid, 0, 'n');
+                        break;
+                    }
                 }
             }
             // CreatePolicy: the policy goes with its table ('a'); the
@@ -41477,6 +41517,14 @@ pub fn Database(comptime config: Config) type {
             // now, so its arguments need real types (42P13).
             if (definition.sql_body and polymorphic.anyPolymorphic(built.arg_oids[0..built.arg_count]))
                 return self.raiseWith(error.InvalidFunctionDefinition).message("SQL function with unquoted function body cannot have polymorphic arguments", .{}).raise();
+            // ... and a utility statement in it is refused (0A000).
+            if (definition.sql_body) {
+                var statements: R.Statements = .{ .source = built.body.slice() };
+                while (try statements.next()) |span| {
+                    const tag = ET.commandTag(built.body.slice()[span.start..span.end]) orelse continue;
+                    return self.raiseWith(error.UnsupportedStatement).message("{s} is not yet supported in unquoted SQL function body", .{tag}).raise();
+                }
+            }
             const args = built.args();
             const name = definition.name.slice();
             if (self.objects.routineWriter(namespace, name, args, snap)) |other| return self.waitObject(slot, other);
@@ -42604,7 +42652,30 @@ pub fn Database(comptime config: Config) type {
             for (self.objects.casts[0..self.objects.casts_end], 0..) |*cast, position| {
                 if (!cast.live or cast.function != routine.oid or !cast.stamp.visible(snap)) continue;
                 if (!drop.cascade) return error.DependentObjects;
+                var from: [type_text_bytes]u8 = undefined;
+                var to: [type_text_bytes]u8 = undefined;
+                const from_len = self.castTypeText(cast.source, &from);
+                const to_len = self.castTypeText(cast.target, &to);
+                self.noteCascade("cast from {s} to {s}", .{ from[0..from_len], to[0..to_len] });
                 try self.dropObject(slot, .cast, position, snap);
+            }
+            // Aggregates using it as a support function (AggregateCreate's
+            // 'n' dependencies).
+            for (self.objects.routines[0..self.objects.routines_end], 0..) |*aggregate, position| {
+                if (position == index or !aggregate.live or aggregate.kind != 'a' or !aggregate.stamp.visible(snap) or ownDropped(&aggregate.stamp, snap)) continue;
+                const def = aggregate_def.decode(aggregate.body.slice()) catch continue;
+                const support = [_]u32{ def.transfn, def.finalfn, def.combinefn, def.serialfn, def.deserialfn, def.mtransfn, def.minvtransfn, def.mfinalfn };
+                if (std.mem.indexOfScalar(u32, &support, routine.oid) == null) continue;
+                var signature: [2 * type_text_bytes]u8 = undefined;
+                var writer: ContextWriter = .{ .out = &signature };
+                self.writeRoutineSignature(&writer, position);
+                if (!drop.cascade) {
+                    var text: [2 * type_text_bytes]u8 = undefined;
+                    return self.raiseWith(error.DependentObjects).message("cannot drop function {s} because other objects depend on it", .{self.procedureText(routine, &text)})
+                        .detail("function {s} depends on function {s}", .{ signature[0..writer.len], self.procedureText(routine, &text) }).hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
+                }
+                self.noteCascade("function {s}", .{signature[0..writer.len]});
+                try self.dropObjectGone(slot, .routine, position, snap);
             }
             try self.dropObjectGone(slot, .routine, index, snap);
         }
@@ -42616,7 +42687,9 @@ pub fn Database(comptime config: Config) type {
             typmod: i32 = -1,
             nominal: u32 = 0 };
 
-        noinline fn evaluateArgument(self: *Self, source: []const u8, span: R.Span) Error!Argument {
+        /// A CALL argument, typed; `evaluate` false leaves its value NULL
+        /// (an output argument is never evaluated: ExecuteCallStmt).
+        noinline fn evaluateArgument(self: *Self, source: []const u8, span: R.Span, evaluate: bool) Error!Argument {
             const pool = self.workspace.pool();
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
@@ -42633,7 +42706,7 @@ pub fn Database(comptime config: Config) type {
             const bound = try B.bindRoutineExpression(&context, id, null);
             var ctx = self.evalContext(source);
             ctx.frame = frame.evalFrame();
-            const cell = try E.eval(&ctx, bound);
+            const cell: V.Cell = if (evaluate) try E.eval(&ctx, bound) else .null_value;
             return .{ .cell = cell, .ty = pool.nodes[bound].ty, .unknown = unknown, .typmod = pool.nodes[bound].typmod, .nominal = pool.nodes[bound].nominal };
         }
 
@@ -42687,7 +42760,7 @@ pub fn Database(comptime config: Config) type {
             var args: [config.routine_args]Argument = undefined;
             var supplied: [config.routine_args]RC.Supplied = undefined;
             for (call.args[0..call.arg_count], 0..) |span, position| {
-                args[position] = try self.evaluateArgument(source, span);
+                args[position] = try self.evaluateArgument(source, span, false);
                 supplied[position] = .{ .name = call.names[position], .ty = args[position].ty, .unknown = args[position].unknown, .typmod = args[position].typmod, .nominal = args[position].nominal };
                 for (call.names[0..position]) |earlier| {
                     if (earlier.len != 0 and types.same(earlier.slice(), call.names[position].slice())) return error.Syntax;
@@ -42736,6 +42809,16 @@ pub fn Database(comptime config: Config) type {
             if (!self.canExecuteRoutine(routine, snap)) return self.routineDenied(routine);
             const param_count = RC.callParams(routine, true, &params);
             RC.resolveParams(params[0..param_count], &self.catalog_objects.items);
+            // The arguments' values, except those of OUT parameters (only
+            // typed: "you can write an expression, but it's not evaluated").
+            var output_only: [config.routine_args]bool = @splat(false);
+            for (params[0..param_count], 0..) |param, position| {
+                const slot_arg = best_match.slots[position];
+                if (param.input == RC.default_slot and slot_arg != RC.default_slot and slot_arg != RC.expanded_slot) output_only[slot_arg] = true;
+            }
+            for (call.args[0..call.arg_count], 0..) |span, position| {
+                if (!output_only[position]) args[position] = try self.evaluateArgument(source, span, true);
+            }
             // Output arguments of a CALL inside a routine must be
             // variables: they receive the results (make_callstmt_target:
             // 42601 otherwise; a CONSTANT one 22005).

@@ -2311,7 +2311,7 @@ pub fn Engine(comptime config: types.Config) type {
             var precision: i32 = -1;
             var parsed: formats.Datetime = undefined;
             if (node.method == .datetime and node.a != none) {
-                parsed = try formats.parseDatetime(text, ctx.path.bytes(&ctx.path.nodes[node.a]), ctx.control);
+                parsed = try formats.parseDatetimeReported(text, ctx.path.bytes(&ctx.path.nodes[node.a]), ctx.control, ctx.session.report);
             } else {
                 if (node.method != .datetime and node.method != .date and node.a != none) {
                     const value = N.parse(ctx.path.bytes(&ctx.path.nodes[node.a])) catch return error.InvalidArgumentForSqlJsonDatetimeFunction;

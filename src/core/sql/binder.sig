@@ -7727,12 +7727,51 @@ pub fn Binder(comptime config: types.Config) type {
             }
         }
 
+        /// ARRAY[...] under a cast to an array type: each element is
+        /// coerced (explicitly) to the target's element type, as
+        /// transformArrayExpr does with the cast's type. False (nothing
+        /// typed) for nested constructors; an element of array, composite
+        /// or vector type keeps the ordinary typing.
+        fn castArrayConstructor(context: *const Context, scope: *const Scope, n: *ast.Node, target: ast.Type) Error!bool {
+            const element = types.elementType(target) orelse return false;
+            if (element == .record or element == .unknown or types.enumType(element) or types.isArray(element)) return false;
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) {
+                const node = context.node(item);
+                if (node.kind == .function and node.func == .array_constructor) return false;
+            }
+            var count: usize = 0;
+            item = n.b;
+            while (item != none) : (item = context.node(item).next) {
+                try typeExpr(context, scope, item);
+                count += 1;
+            }
+            var plain = vectorElements(context, n.b) == null;
+            item = n.b;
+            while (item != none) : (item = context.node(item).next) {
+                const ty = context.node(item).ty;
+                if (types.isArray(ty) or ty == .record) plain = false;
+            }
+            if (!plain) {
+                try typeArrayFunction(context, n, count);
+                return true;
+            }
+            n.b = try convertListMode(context, n.b, element, -1, .explicit);
+            n.ty = target;
+            n.typmod = -1;
+            n.constant = listConstant(context, n.b);
+            return true;
+        }
+
         fn typeArrayFunction(context: *const Context, n: *ast.Node, count: usize) Error!void {
             switch (n.func) {
                 .array_constructor => {
                     // ARRAY[...]: the common type of the elements (untyped
                     // ones are text), or of the sub-arrays (multi-dimensional).
-                    if (count == 0) return fail(context, error.IndeterminateDatatype).message("cannot determine type of empty array", .{}).hint("Explicitly cast to the desired type, for example ARRAY[]::integer[].", .{}).raise();
+                    if (count == 0) {
+                        const builder = fail(context, error.IndeterminateDatatype).message("cannot determine type of empty array", .{}).hint("Explicitly cast to the desired type, for example ARRAY[]::integer[].", .{});
+                        return (if (n.name.len != 0) builder.position(identStart(n.name)) else builder).raise();
+                    }
                     // int2vector / oidvector elements are scalars: an
                     // int2vector[] / oidvector[] (their text forms).
                     if (vectorElements(context, n.b)) |vector| {
@@ -7799,7 +7838,11 @@ pub fn Binder(comptime config: types.Config) type {
                         // Fixed-length geometric "arrays" (B11 wave 4).
                         .point, .line => .float8,
                         .box, .lseg => .point,
-                        else => types.elementType(base_ty) orelse return fail(context, error.TypeMismatch).message("cannot subscript type {s} because it does not support subscripting", .{typeDisplayName(base_ty)}).raise(),
+                        else => types.elementType(base_ty) orelse {
+                            // transformContainerSubscripts: at the base's exprLocation.
+                            const builder = fail(context, error.TypeMismatch).message("cannot subscript type {s} because it does not support subscripting", .{typeDisplayName(base_ty)});
+                            return (if (expressionStart(context, n.b)) |offset| builder.position(offset) else builder).raise();
+                        },
                     };
                     if ((value.geometryType(base_ty) or base_ty == .name) and array_module.Subscripts.decode(n.integer).slice()) return fail(context, error.UnsupportedStatement).message("slices of fixed-length arrays not implemented", .{}).raise();
                     // Subscripts are int4 by assignment (array subscript
@@ -11340,6 +11383,8 @@ pub fn Binder(comptime config: types.Config) type {
                     while (item != none) : (item = context.node(item).next) {
                         try typeExpr(context, scope, item);
                         try regLiteral(context, item, context.node(n.a).reg);
+                        // `proargtypes IN ('26 23', ...)`: oidvectorin.
+                        if (context.node(item).ty == .unknown) vectorLiteral(context, item, n.a);
                         unsigned = unsigned or context.node(item).ty == .mysql_bigint_unsigned;
                         base_operand = base_operand or types.userBaseType(context.node(item).ty);
                     }
@@ -11598,6 +11643,11 @@ pub fn Binder(comptime config: types.Config) type {
                         // ARRAY[]::type[]: the cast supplies the element type.
                         inner.ty = target;
                         inner.constant = true;
+                    } else if (inner.kind == .function and inner.func == .array_constructor and inner.b != none and types.isArray(target) and n.typmod == -1 and n.nominal == 0 and
+                        try castArrayConstructor(context, scope, inner, target))
+                    {
+                        // ARRAY[...]::type[] (transformArrayExpr with the
+                        // cast's array type): the elements take its element type.
                     } else if (inner.kind == .decimal_literal and (target == .float4 or target == .float8) and lexer.plainDecimal(inner.name.span.slice(context.source))) {
                         // numeric -> float8 is float8in of the numeric's text,
                         // so a float-cast literal is parsed as a float directly
