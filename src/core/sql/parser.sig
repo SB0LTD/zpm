@@ -1331,7 +1331,9 @@ pub fn Parser(comptime config: types.Config) type {
                     out.all = true;
                 } else while (true) {
                     if (out.count == out.names.len) return self.overList("constraint names in one SET CONSTRAINTS", out.names.len, error.TableCapacity);
-                    out.names[out.count] = (try self.qualifiedName()).name;
+                    const named = try self.qualifiedName();
+                    out.names[out.count] = named.name;
+                    out.schemas[out.count] = named.schema;
                     out.count += 1;
                     if (!try self.takeSymbol(.comma)) break;
                 }

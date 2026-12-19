@@ -28543,32 +28543,50 @@ pub fn Binder(comptime config: types.Config) type {
             const out = &bound.set_constraints;
             var slots: [K.relation_rows]usize = undefined;
             const count = visibleTables(context, &slots);
-            for (set.names[0..set.count]) |ident| {
+            for (set.names[0..set.count], set.schemas[0..set.count]) |ident, schema| {
                 const name = toName(context, ident);
+                // AfterTriggerSetState: a qualified name searches its schema;
+                // an unqualified one the search path, stopping at the first
+                // schema that has a constraint of that name.
+                const qualified = schema != null or !context.routine_path_known;
+                const single = [1]u32{if (qualified) try qualifierNamespace(context, schema) else 0};
+                const path: []const u32 = if (qualified) &single else context.relation_path orelse context.routine_path;
                 var found = false;
-                for (slots[0..count]) |slot| {
-                    const entry = &context.tables[slot];
-                    for (entry.constraints[0..entry.constraint_count]) |*constraint| {
-                        if (!types.same(constraint.name.slice(), name.slice())) continue;
-                        if (!constraint.deferrable) return error.WrongObjectType;
+                for (path) |namespace| {
+                    for (slots[0..count]) |slot| {
+                        const entry = &context.tables[slot];
+                        if (entry.namespace != namespace) continue;
+                        for (entry.constraints[0..entry.constraint_count]) |*constraint| {
+                            if (!types.same(constraint.name.slice(), name.slice())) continue;
+                            if (!constraint.deferrable) return notDeferrable(context, name.slice());
+                            if (out.count == out.names.len) return overList(context, "constraints named by one SET CONSTRAINTS", out.names.len, error.TableCapacity);
+                            out.names[out.count] = .{ .oid = entry.oid, .name = name };
+                            out.count += 1;
+                            found = true;
+                        }
+                    }
+                    // Constraint triggers are constraints too (B11 wave 5).
+                    if (context.routines) |objects| for (objects.triggers[0..objects.triggers_end]) |*trigger| {
+                        if (!trigger.live or !trigger.constraint or !trigger.stamp.visible(context.snapshot) or !types.same(trigger.name.slice(), name.slice())) continue;
+                        const owner = for (slots[0..count]) |slot| {
+                            if (context.tables[slot].oid == trigger.table_oid) break &context.tables[slot];
+                        } else null;
+                        if (owner == null or owner.?.namespace != namespace) continue;
+                        if (!trigger.deferrable) return notDeferrable(context, name.slice());
                         if (out.count == out.names.len) return overList(context, "constraints named by one SET CONSTRAINTS", out.names.len, error.TableCapacity);
-                        out.names[out.count] = .{ .oid = entry.oid, .name = name };
+                        out.names[out.count] = .{ .oid = trigger.table_oid, .name = name };
                         out.count += 1;
                         found = true;
-                    }
+                    };
+                    if (found) break;
                 }
-                // Constraint triggers are constraints too (B11 wave 5).
-                if (context.routines) |objects| for (objects.triggers[0..objects.triggers_end]) |*trigger| {
-                    if (!trigger.live or !trigger.constraint or !trigger.stamp.visible(context.snapshot) or !types.same(trigger.name.slice(), name.slice())) continue;
-                    if (!trigger.deferrable) return error.WrongObjectType;
-                    if (out.count == out.names.len) return overList(context, "constraints named by one SET CONSTRAINTS", out.names.len, error.TableCapacity);
-                    out.names[out.count] = .{ .oid = trigger.table_oid, .name = name };
-                    out.count += 1;
-                    found = true;
-                };
-                if (!found) return error.UndefinedObject;
+                if (!found) return fail(context, error.UndefinedObject).message("constraint \"{s}\" does not exist", .{name.slice()}).raise();
             }
             return;
+        }
+
+        noinline fn notDeferrable(context: *const Context, name: []const u8) Error {
+            return fail(context, error.WrongObjectType).message("constraint \"{s}\" is not deferrable", .{name}).raise();
         }
 
         /// CREATE TABLE name PARTITION OF parent FOR VALUES ...: the parent's

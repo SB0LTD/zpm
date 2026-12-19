@@ -1806,6 +1806,8 @@ pub fn Ast(comptime config: types.Config) type {
         pub const SetConstraints = struct {
             all: bool = false,
             names: [8]Ident = undefined,
+            /// A name's schema qualifier, when it has one.
+            schemas: [8]?Ident = undefined,
             count: usize = 0,
             deferred: bool = false,
         };
