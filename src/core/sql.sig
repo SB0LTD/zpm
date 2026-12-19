@@ -47501,12 +47501,12 @@ pub fn Database(comptime config: Config) type {
         /// (which copyTree does not copy), the definition's WHERE parsed
         /// again: a tree of its own, with its own subquery blocks.
         fn viewCheckWhere(self: *Self, view: usize, shape: *const ViewShape, text: *RewriteText, writes: bool) Error!u16 {
-            if (!containsSubquery(self.workspace.pool(), shape.where)) return shape.where;
+            if (!whereHasSubquery(self.workspace.pool(), shape.where)) return shape.where;
             const again = try self.viewShape(view, text, writes);
             return again.where;
         }
 
-        fn containsSubquery(pool: *const A.Pool, id: u16) bool {
+        fn whereHasSubquery(pool: *const A.Pool, id: u16) bool {
             return containsKind(pool, id, .scalar_subquery) or containsKind(pool, id, .exists_subquery) or containsKind(pool, id, .in_subquery);
         }
 
@@ -47514,7 +47514,7 @@ pub fn Database(comptime config: Config) type {
             const work = &self.workspace;
             if (work.view_check_count == config.tables) return error.StackDepthExceeded;
             // A WHERE with a subquery is already a fresh parse (viewCheckWhere).
-            work.view_checks[work.view_check_count] = if (containsSubquery(work.pool(), where)) where else try copyTree(work.pool(), where);
+            work.view_checks[work.view_check_count] = if (whereHasSubquery(work.pool(), where)) where else try copyTree(work.pool(), where);
             work.view_check_views[work.view_check_count] = view;
             work.view_check_conflict[work.view_check_count] = conflict;
             work.view_check_count += 1;

@@ -890,7 +890,7 @@ pub fn Rows(comptime config: types.Config) type {
                 /// events (INSERT and UPDATE need an updatable column among
                 /// those looked at: `column`, an attnum, 0 for all), folded
                 /// down the chain of base views; 0 for no relation.
-                fn relationUpdatable(self: *Self, oid: u32, triggers: bool, column: usize) u8 {
+                fn relationUpdatable(self: *Self, oid: u32, with_triggers: bool, column: usize) u8 {
                     var current = self.visibleTable(oid) orelse return 0;
                     const Columns = std.StaticBitSet(config.columns);
                     var include: Columns = .empty;
@@ -904,7 +904,7 @@ pub fn Rows(comptime config: types.Config) type {
                     for (0..config.tables) |_| {
                         if (current.relkind == 'r' or current.relkind == 'p') return events | mask;
                         var own = self.ruleEvents(current);
-                        if (own != all_events and triggers) {
+                        if (own != all_events and with_triggers) {
                             if (self.insteadTrigger(current, trigger_insert)) own |= event_insert;
                             if (self.insteadTrigger(current, trigger_update)) own |= event_update;
                             if (self.insteadTrigger(current, trigger_delete)) own |= event_delete;
