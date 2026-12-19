@@ -15833,6 +15833,13 @@ pub fn Binder(comptime config: types.Config) type {
             return p.correlated or p.decor.count != 0;
         }
 
+        /// The composite type under domain `oid` (0: no domain over one).
+        fn domainComposite(context: *const Context, oid: u32) u32 {
+            const typed = routineValueType(context, oid, -1) orelse return 0;
+            if (typed.domain == 0 or typed.ty != .record or typed.typmod <= 0) return 0;
+            return @intCast(typed.typmod);
+        }
+
         /// The domain of a routine's result column in FROM (domain-routines
         /// lane): its OUT parameter's or result type's; 0 for others.
         fn functionColumnDomain(context: *const Context, rel: *const Relation, column: usize) u32 {
@@ -20786,9 +20793,11 @@ pub fn Binder(comptime config: types.Config) type {
                 p.count = column;
             } else
             // A composite result (no OUT parameters) is one column per field
-            // (B11 wave 6, records lane).
-            if (routine.out_count == 0 and compositeOid(context, routine.return_oid)) {
-                var fields = rowFields(context, routine.return_oid) orelse return error.UndefinedObject;
+            // (B11 wave 6, records lane); a domain over a composite type too
+            // (get_expr_result_type looks through the domain).
+            if (routine.out_count == 0 and (compositeOid(context, routine.return_oid) or domainComposite(context, routine.return_oid) != 0)) {
+                const composite = if (compositeOid(context, routine.return_oid)) routine.return_oid else domainComposite(context, routine.return_oid);
+                var fields = rowFields(context, composite) orelse return error.UndefinedObject;
                 var column: usize = 0;
                 while (fields.next()) |field| : (column += 1) {
                     try roomColumns(context, p, column + @intFromBool(item.ordinality) + 1);
