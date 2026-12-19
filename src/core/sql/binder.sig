@@ -3749,11 +3749,13 @@ pub fn Binder(comptime config: types.Config) type {
         /// numeric or timestamp series, converted to the series type.
         fn bindSeriesArguments(context: *const Context, scope: *const Scope, call: *ast.Node) Error!SeriesKind {
             if (call.star or call.distinct or call.c != none) return error.UndefinedFunction;
-            var args: [3]u16 = undefined;
+            // generate_series(timestamptz, timestamptz, interval, text): the
+            // steps are added in the named time zone.
+            var args: [4]u16 = undefined;
             var count: usize = 0;
             var arg = call.b;
             while (arg != none) : (arg = context.node(arg).next) {
-                if (count == 3) return error.UndefinedFunction;
+                if (count == 4) return error.UndefinedFunction;
                 try typeExpr(context, scope, arg);
                 args[count] = arg;
                 count += 1;
@@ -3763,25 +3765,32 @@ pub fn Binder(comptime config: types.Config) type {
             for (args[0..2]) |a| try unifyInto(&target, context.node(a).ty);
             // A numeric step selects the numeric series (all three
             // arguments share one type); a timestamp series steps by interval.
-            const step_ty: ast.Type = if (count == 3) context.node(args[2]).ty else .unknown;
-            if (count == 3 and target != .date and target != .timestamp and target != .timestamptz and step_ty != .interval) try unifyInto(&target, step_ty);
+            const step_ty: ast.Type = if (count >= 3) context.node(args[2]).ty else .unknown;
+            if (count >= 3 and target != .date and target != .timestamp and target != .timestamptz and step_ty != .interval) try unifyInto(&target, step_ty);
+            // The zone form exists for timestamptz only (a date or an
+            // untyped literal resolves to it).
+            if (count == 4) switch (target) {
+                .date, .timestamptz, .unknown => target = .timestamptz,
+                else => return error.UndefinedFunction,
+            };
             switch (target) {
                 .unknown => return error.AmbiguousFunction,
                 .int2, .int4 => target = .int4,
                 .int8, .numeric => {},
                 .date, .timestamp, .timestamptz => {
                     if (target == .date) target = .timestamptz;
-                    if (count != 3) return error.UndefinedFunction;
+                    if (count < 3) return error.UndefinedFunction;
                 },
                 else => return error.UndefinedFunction,
             }
+            if (count == 4 and target != .timestamptz) return error.UndefinedFunction;
             const series: Series = switch (target) {
                 .int4, .int8 => .integer,
                 .numeric => .numeric,
                 else => .timestamp,
             };
             for (args[0..count], 0..) |a, position| {
-                const want: ast.Type = if (series == .timestamp and position == 2) .interval else target;
+                const want: ast.Type = if (position == 3) .text else if (series == .timestamp and position == 2) .interval else target;
                 const arg_ty = context.node(a).ty;
                 if (arg_ty == .unknown) {
                     try coerce(context, a, want);
