@@ -440,8 +440,9 @@ fn namespacesAndExtensions() !void {
     try reset();
     try expect("SELECT oid, nspname FROM pg_namespace ORDER BY oid", "11|pg_catalog;99|pg_toast;2200|public;13000|information_schema");
     try expect("SELECT schema_name FROM information_schema.schemata ORDER BY schema_name", "information_schema;pg_catalog;pg_toast;public");
-    // pg_toast is not writable and never dropped.
-    try rejects("CREATE TABLE pg_toast.t (id INT)", error.UnsupportedStatement, "SELECT COUNT(*) FROM pg_class WHERE relnamespace = 99", "0");
+    // pg_toast is not writable (42501, heap_create: "permission denied to
+    // create", as pg_catalog) and never dropped.
+    try rejects("CREATE TABLE pg_toast.t (id INT)", error.InsufficientPrivilege, "SELECT COUNT(*) FROM pg_class WHERE relnamespace = 99", "0");
     try rejects("DROP SCHEMA pg_toast", error.UnsupportedStatement, "SELECT COUNT(*) FROM pg_namespace", "4");
     // pg_ names are reserved (42939; native PostgreSQL 18.7).
     try rejects("CREATE SCHEMA pg_toast", error.ReservedName, "SELECT COUNT(*) FROM pg_namespace", "4");
