@@ -2431,12 +2431,35 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 const remaining = w.bytes.len - w.at;
                 if (remaining < 64) return error.BufferTooSmall;
                 const available = remaining - 32;
-                const buffer = if (binary) w.bytes[w.at..][0..available] else w.bytes[w.at + 2 ..][0..(available - 2) / 2];
+                // bytea_output = escape: raw bytes in the last quarter,
+                // expanded forward (at most four characters a byte).
+                const escape = blk: {
+                    if (comptime !@hasDecl(DB, "byteaEscape")) break :blk false;
+                    break :blk !binary and db.byteaEscape();
+                };
+                const quarter = available / 4;
+                const buffer = if (binary) w.bytes[w.at..][0..available] else if (escape) w.bytes[w.at + 3 * quarter ..][0..quarter] else w.bytes[w.at + 2 ..][0..(available - 2) / 2];
                 const response = try db.largeObject(operation, buffer, extended);
                 const start = w.at;
                 switch (response) {
                     .bytes => |count| if (binary) {
                         w.at += count;
+                    } else if (escape) {
+                        // byteaout's escape format.
+                        var out = start;
+                        for (buffer[0..count]) |value| {
+                            if (value == '\\') {
+                                w.bytes[out..][0..2].* = .{ '\\', '\\' };
+                                out += 2;
+                            } else if (value < 0x20 or value > 0x7e) {
+                                w.bytes[out..][0..4].* = .{ '\\', '0' + (value >> 6), '0' + ((value >> 3) & 7), '0' + (value & 7) };
+                                out += 4;
+                            } else {
+                                w.bytes[out] = value;
+                                out += 1;
+                            }
+                        }
+                        w.at = out;
                     } else {
                         const hex = "0123456789abcdef";
                         var cursor = count;

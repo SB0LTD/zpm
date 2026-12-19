@@ -574,7 +574,10 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
             var members = jsonb.Members.init(bytes, object);
             while (members.next()) |member| {
                 const index = columnIndex(columns, member.key) orelse continue;
-                row[index] = try convertBinary(ctx, bytes, member.value, columns.tys[index], columns.typmods[index], member.key);
+                // populate_record_field: a composite field starts from the
+                // base record's value of it (populate_composite's defaultval).
+                const prior = row[index];
+                row[index] = try convertBinary(ctx, bytes, member.value, columns.tys[index], columns.typmods[index], member.key, &prior);
             }
         }
 
@@ -582,7 +585,8 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
             var items = items_in;
             while (try items.next()) |item| {
                 const index = columnIndex(columns, item.key) orelse continue;
-                row[index] = try convertRaw(ctx, text, item.start, item.end, columns.tys[index], columns.typmods[index], item.key);
+                const prior = row[index];
+                row[index] = try convertRaw(ctx, text, item.start, item.end, columns.tys[index], columns.typmods[index], item.key, &prior);
             }
         }
 
@@ -617,17 +621,17 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
             if (tag == .null_value) return .null_value;
             if (types.isArray(ty) and tag != .array) return expectedArray(ctx, "");
             if (ty == .record and typmod > 0 and tag == .string) return describe(ctx, error.InvalidParameterValue, "cannot call populate_composite on {s}", .{"a scalar"});
-            return convertBinary(ctx, bytes, at, ty, typmod, "");
+            return convertBinary(ctx, bytes, at, ty, typmod, "", null);
         }
 
         /// populate_record_field over a JSONB value.
-        fn convertBinary(ctx: *const E.Context, bytes: []const u8, at: usize, ty: ast.Type, typmod: i32, key: []const u8) Error!V.Cell {
+        fn convertBinary(ctx: *const E.Context, bytes: []const u8, at: usize, ty: ast.Type, typmod: i32, key: []const u8, base: ?*const V.Cell) Error!V.Cell {
             const tag: jsonb.Tag = @enumFromInt(bytes[at]);
             if (tag == .null_value) return .null_value;
             if (ty == .jsonb) return jsonbCell(ctx, bytes, at);
             var text: V.Text = .{};
             var out: J.Text = .{ .bytes = &text.bytes };
-            if (ty == .record and typmod > 0) return compositeField(ctx, bytes, at, @intCast(typmod));
+            if (ty == .record and typmod > 0) return compositeField(ctx, bytes, at, @intCast(typmod), base);
             if (types.isArray(ty) and tag != .string) {
                 if (tag != .array) return expectedArray(ctx, key);
                 var dims: ArrayDims = .{};
@@ -648,7 +652,7 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
         }
 
         /// populate_record_field over a raw JSON-text value.
-        fn convertRaw(ctx: *const E.Context, text: []const u8, start: usize, end: usize, ty: ast.Type, typmod: i32, key: []const u8) Error!V.Cell {
+        fn convertRaw(ctx: *const E.Context, text: []const u8, start: usize, end: usize, ty: ast.Type, typmod: i32, key: []const u8, base: ?*const V.Cell) Error!V.Cell {
             const first = text[start];
             if (first == 'n') return .null_value;
             if (ty == .json) return textValue(ctx, text[start..end]);
@@ -670,7 +674,7 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
                 }
                 var buffer: J.Buffer = .{};
                 try J.rawToJsonb(text, start, end, &buffer, ctx.session.control);
-                return compositeField(ctx, buffer.bytes[0..buffer.len], 0, @intCast(typmod));
+                return compositeField(ctx, buffer.bytes[0..buffer.len], 0, @intCast(typmod), base);
             }
             if (types.isArray(ty) and first != '"') {
                 if (first != '[') return expectedArray(ctx, key);
@@ -763,7 +767,7 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
 
         /// populate_composite of a field: a JSONB object's fields as a
         /// value of composite type `oid`, a string through record_in.
-        fn compositeField(ctx: *const E.Context, bytes: []const u8, at: usize, oid: u32) Error!V.Cell {
+        fn compositeField(ctx: *const E.Context, bytes: []const u8, at: usize, oid: u32, base: ?*const V.Cell) Error!V.Cell {
             const tag: jsonb.Tag = @enumFromInt(bytes[at]);
             switch (tag) {
                 .object => {},
@@ -788,7 +792,7 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
             }
             const columns: Columns = .{ .tys = tys[0..width], .typmods = typmods[0..width], .names = &.{}, .keys = keys[0..width], .domains = domains[0..width] };
             var row: [config.columns]V.Cell = undefined;
-            for (row[0..width]) |*cell| cell.* = .null_value;
+            if (base) |prior| try baseValues(ctx, prior, row[0..width], columns) else for (row[0..width]) |*cell| cell.* = .null_value;
             try fillBinary(ctx, bytes, at, row[0..width], columns);
             try checkDomains(ctx, row[0..width], columns);
             var out: V.Text = .{};
@@ -825,7 +829,7 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
                 } else if (tag == .array and depth < ndims) {
                     try binaryArrayLiteral(ctx, bytes, member.value, out, element, typmod, ndims, depth + 1);
                 } else if (element == .record and typmod > 0 and tag != .string) {
-                    const record = try compositeField(ctx, bytes, member.value, @intCast(typmod));
+                    const record = try compositeField(ctx, bytes, member.value, @intCast(typmod), null);
                     const shown = try E.cast(record, .record, .text, -1, ctx.session);
                     try quoted(out, shown.text.slice());
                 } else {

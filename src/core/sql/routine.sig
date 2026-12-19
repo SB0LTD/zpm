@@ -3165,7 +3165,7 @@ pub fn Routines(comptime config: types.Config) type {
             .{ .name = "idle_session_timeout", .state = "57P05", .err = error.RaisedCondition },
             .{ .name = "system_error", .state = "58000", .err = error.RaisedCondition },
             .{ .name = "io_error", .state = "58030", .err = error.RaisedCondition },
-            .{ .name = "undefined_file", .state = "58P01", .err = error.RaisedCondition },
+            .{ .name = "undefined_file", .state = "58P01", .err = error.UndefinedFile },
             .{ .name = "duplicate_file", .state = "58P02", .err = error.RaisedCondition },
             .{ .name = "file_name_too_long", .state = "58P03", .err = error.RaisedCondition },
             .{ .name = "config_file_error", .state = "F0000", .err = error.RaisedCondition },

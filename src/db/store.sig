@@ -1809,7 +1809,7 @@ pub fn Store(comptime Raw: type) type {
 
             /// bytea_output = escape in this session (an engine custom
             /// setting): output of both lanes formats bytea with it.
-            fn byteaEscape(self: *const Connection) bool {
+            pub fn byteaEscape(self: *const Connection) bool {
                 if (comptime !has_engine_session) return false;
                 const state = &self.engine_session;
                 const index = state.values.findCustom(&state.custom_text, "bytea_output") orelse return false;
