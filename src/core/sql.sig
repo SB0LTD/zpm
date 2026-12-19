@@ -2219,6 +2219,11 @@ pub fn Database(comptime config: Config) type {
             // Blocks a FOR UPDATE / SHARE reaches through a view
             // (markQueryForLocking): their relations need UPDATE too.
             var locked_blocks: std.StaticBitSet(types.queryBlocks(config)) = .empty;
+            // The first relation the role may not read: the executor's
+            // privilege check (ExecCheckPermissions) comes after the
+            // rewriter has expanded every view and policy, so a policy
+            // recursion (42P17) is found first.
+            var denied_slot: ?usize = null;
             var length: usize = 0;
             // REFRESH MATERIALIZED VIEW reads the stored query the same way.
             if (bound_statement.* == .refresh_view) {
@@ -2329,7 +2334,7 @@ pub fn Database(comptime config: Config) type {
                             }
                         }
                         const first_secured = pool.query_len;
-                        const secured = try secureItem(db, workspace, &length, source, item_role, session.row_security, found, item.only, own, snap);
+                        const secured = try secureItem(db, workspace, &length, source, item_role, session.row_security, found, item.only, own, &denied_slot, snap);
                         if (secured != ast.none) {
                             const oid = tables[found.slot].oid;
                             var ancestor: u16 = @intCast(block);
@@ -2439,6 +2444,7 @@ pub fn Database(comptime config: Config) type {
                     }
                 }
             }
+            if (denied_slot) |slot| return db.relationDenied(slot);
             workspace.expansion_used = length;
             // A user aggregate call (round 2) needs the general engine.
             if (length == 0 and pool.complex and bound_statement.* == .select) {
@@ -4340,6 +4346,9 @@ pub fn Database(comptime config: Config) type {
         /// NOTICE when it succeeds).
         cascade_count: usize = 0,
         cascade_used: usize = 0,
+        /// A multi-object DROP (dropList) collects its items' lines into
+        /// the one NOTICE of the statement (reportDependentObjects).
+        cascade_hold: bool = false,
         cascade_bytes: [config.message_bytes]u8 = undefined,
         /// Temporary schemas (pg_temp_N, B11 wave 5, F531): one per session
         /// holding temporary relations (Config.temp_sessions).
@@ -9114,6 +9123,16 @@ pub fn Database(comptime config: Config) type {
             // a last forward run reports the first missing name.
             var reversed = false;
             var last_run = false;
+            // The items' `drop cascades to` lines make one NOTICE, sent
+            // when the whole list has been dropped.
+            self.cascade_count = 0;
+            self.cascade_used = 0;
+            self.cascade_hold = true;
+            defer {
+                self.cascade_hold = false;
+                self.cascade_count = 0;
+                self.cascade_used = 0;
+            }
             restart: while (true) {
                 done = @splat(false);
                 remaining = list.count;
@@ -9157,7 +9176,12 @@ pub fn Database(comptime config: Config) type {
                         item_options.event_start = options.event_start and !started;
                         item_options.event_end = options.event_end and remaining == 1;
                         started = true;
+                        const cascade_count = self.cascade_count;
+                        const cascade_used = self.cascade_used;
                         self.statement(slot, self.drop_item_text[0..length], result, item_options) catch |err| {
+                            // A failed item's lines are not the statement's.
+                            self.cascade_count = cascade_count;
+                            self.cascade_used = cascade_used;
                             if (err == error.WouldBlock) {
                                 self.abortStatement(slot);
                                 tx.pin = null;
@@ -9183,6 +9207,8 @@ pub fn Database(comptime config: Config) type {
                             if (err == error.TableNotFound and (dropped_any or reversed) and !cascade_list and !last_run) {
                                 M.abortSlice(self, slot, write_start, lock_start);
                                 self.clearMessages();
+                                self.cascade_count = 0;
+                                self.cascade_used = 0;
                                 if (reversed) last_run = true;
                                 reversed = !reversed;
                                 started = false;
@@ -9229,6 +9255,8 @@ pub fn Database(comptime config: Config) type {
                 }
                 return failure orelse error.DependentObjects;
             }
+            self.cascade_hold = false;
+            self.flushCascade();
         }
 
         /// CREATE SCHEMA's elements (ddl-alter, wave 5), ordered as
@@ -21963,6 +21991,17 @@ pub fn Database(comptime config: Config) type {
             if (!self.catalog_objects.tablePrivileges(self.session.role, self.tables[table_slot].oid, wanted, snap)) return self.relationDenied(table_slot);
         }
 
+        /// DoCopy's ExecCheckPermissions: `wanted` on the table, or on
+        /// every column the COPY reads or fills.
+        fn needCopyColumns(self: *const Self, bound: *const B.Copy, wanted: u32, snap: Snapshot) Error!void {
+            const oid = self.tables[bound.table].oid;
+            if (self.catalog_objects.tablePrivileges(self.session.role, oid, wanted, snap)) return;
+            if (bound.count == 0) return self.relationDenied(bound.table);
+            for (bound.mapping[0..bound.count]) |column| {
+                if (self.catalog_objects.columnPrivilegeMask(self.session.role, oid, column, snap) & wanted != wanted) return self.relationDenied(bound.table);
+            }
+        }
+
         /// DROP INDEX: "must be owner of index" names the index the
         /// statement drops (the one the bound extras no longer hold).
         fn needIndexOwner(self: *const Self, alter: anytype, snap: Snapshot) Error!void {
@@ -22526,7 +22565,7 @@ pub fn Database(comptime config: Config) type {
         /// names (not one a view or an expansion introduced: those run with
         /// the view owner's rights, the bootstrap superuser). Returns the
         /// derived query replacing it under row security, or none.
-        fn secureItem(db: *const Self, workspace: *Workspace, length: *usize, source: []const u8, role: u32, row_security: bool, found: K.Found, only: bool, columns: bool, snap: Snapshot) Error!u16 {
+        fn secureItem(db: *const Self, workspace: *Workspace, length: *usize, source: []const u8, role: u32, row_security: bool, found: K.Found, only: bool, columns: bool, denied_slot: *?usize, snap: Snapshot) Error!u16 {
             if (found.kind == 'S') {
                 // SELECT on the sequence (privileges lane).
                 if (db.sequencePrivileges(found.slot, role, snap) & CO.priv_select == 0) return db.denied("permission denied for sequence {s}", .{db.seqs[found.slot].name.slice()});
@@ -22540,8 +22579,9 @@ pub fn Database(comptime config: Config) type {
             if (!db.catalog_objects.tablePrivileges(role, table.oid, CO.priv_select, snap)) {
                 // SELECT on some column admits the item; the columns it
                 // reads are checked after binding (privileges lane).
-                if (!db.catalog_objects.anyColumnGrant(role, table.oid, table.column_count, CO.priv_select, snap)) return db.relationDenied(found.slot);
-                if (columns) workspace.column_reads.checked.set(found.slot);
+                if (!db.catalog_objects.anyColumnGrant(role, table.oid, table.column_count, CO.priv_select, snap)) {
+                    if (denied_slot.* == null) denied_slot.* = found.slot;
+                } else if (columns) workspace.column_reads.checked.set(found.slot);
             }
             if (!secured) return ast.none;
             if (length.* == 0) {
@@ -33217,6 +33257,7 @@ pub fn Database(comptime config: Config) type {
         /// reportDependentObjects' NOTICE: the one object, or the count
         /// with every line in DETAIL.
         fn flushCascade(self: *Self) void {
+            if (self.cascade_hold) return;
             defer {
                 self.cascade_count = 0;
                 self.cascade_used = 0;
@@ -34903,6 +34944,9 @@ pub fn Database(comptime config: Config) type {
                 info.typmods[field] = table.columns[column].typmod;
             }
             if (copy.direction == .to) {
+                // DoCopy checks the role's privileges before row security
+                // (check_enable_rls): 42501 for the table comes first.
+                if (!self.privilegedRole(snap)) try self.needCopyColumns(&bound, CO.priv_select, snap);
                 var used: usize = 0;
                 try appendText(select, &used, "SELECT ");
                 for (bound.mapping[0..bound.count], 0..) |column, field| {
@@ -35125,7 +35169,7 @@ pub fn Database(comptime config: Config) type {
             const bound = try B.bindCopy(&context, &copy, false);
             try self.lockTable(slot, bound.table, .row_exclusive);
             if (!self.privilegedRole(snap)) {
-                try self.needTable(bound.table, CO.priv_insert, snap);
+                try self.needCopyColumns(&bound, CO.priv_insert, snap);
                 // COPY FROM is not supported with row-level security (0A000).
                 if (try self.checkRowSecurity(self.session.role, self.tables[bound.table].oid, self.session.row_security, snap))
                     return self.raiseWith(error.UnsupportedStatement).message("COPY FROM not supported with row-level security", .{})
@@ -35191,8 +35235,10 @@ pub fn Database(comptime config: Config) type {
             self.messageStorage();
             self.session.report = &self.messages;
             self.pending_notices.clear();
-            self.cascade_count = 0;
-            self.cascade_used = 0;
+            if (!self.cascade_hold) {
+                self.cascade_count = 0;
+                self.cascade_used = 0;
+            }
             // A statement starts with the whole XML scratch region free.
             self.xml_region = .{ .bytes = &self.xml_backing };
             self.session.xml_scratch = &self.xml_region;

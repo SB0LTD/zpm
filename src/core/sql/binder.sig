@@ -9346,11 +9346,39 @@ pub fn Binder(comptime config: types.Config) type {
             sub.source = text;
             sub.policy_views = true;
             const id = try P.parseExpression(text, context.pool);
+            try policyCalls(&sub, id);
             const scope = tableScope(&sub, table);
             try typeExpr(&sub, &scope, id);
             try booleanArgument(&sub, id);
             markStoredSources(&sub, id, -1);
             return id;
+        }
+
+        /// EXPR_KIND_POLICY's placement errors (parse_agg.c, parse_func.c):
+        /// aggregate, window and set-returning calls of the expression's
+        /// own level (a subquery has its own). CreatePolicy's parse state
+        /// has no source text, so the error carries no position.
+        fn policyCalls(context: *const Context, id: u16) Error!void {
+            if (id == none) return;
+            const n = context.node(id);
+            switch (n.kind) {
+                .scalar_subquery, .exists_subquery, .in_subquery => return,
+                else => {},
+            }
+            try policyCalls(context, n.a);
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = context.node(item).next) try policyCalls(context, item);
+            } else try policyCalls(context, n.b);
+            try policyCalls(context, n.c);
+            const call = n.kind == .aggregate or n.kind == .function;
+            if (!call or n.name.len == 0) return;
+            const name = toName(context, n.name);
+            if (n.window != none) return fail(context, error.WindowingError).message("window functions are not allowed in policy expressions", .{}).raise();
+            if (n.kind == .aggregate or P.builtinAggregateName(name.slice()))
+                return fail(context, error.GroupingError).message("aggregate functions are not allowed in policy expressions", .{}).raise();
+            if (setReturningName(name.slice()))
+                return fail(context, error.UnsupportedStatement).message("set-returning functions are not allowed in policy expressions", .{}).raise();
         }
 
         /// Whether expression `id` holds a subquery (policy texts deparse
