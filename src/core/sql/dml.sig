@@ -201,6 +201,33 @@ pub fn Dml(comptime config: types.Config) type {
             return E.eval(&sub, id);
         }
 
+        /// Whether a used column default is a constant expression_planner
+        /// folds (BeginCopyFrom): constantDefaults then stores it.
+        pub fn hasConstantDefault(ctx: *const E.Context, table: *const S.Table, derived: Derived, used: *const [config.columns]bool) bool {
+            for (table.columns[0..table.column_count], 0..) |*column, index| {
+                if (!used[index] or column.default_kind == .generated or column.domain != 0) continue;
+                const id = derived.defaults[index];
+                if (id != none and literalValue(ctx, id)) return true;
+            }
+            return false;
+        }
+
+        /// BeginCopyFrom runs the defaults COPY FROM may use through the
+        /// planner: a constant one is coerced to its column then, so one
+        /// the column cannot store fails before any row is read. CoerceToDomain
+        /// is not folded (a domain column's check waits for its row).
+        pub fn constantDefaults(ctx: *const E.Context, table: *const S.Table, derived: Derived, used: *const [config.columns]bool) Error!void {
+            for (table.columns[0..table.column_count], 0..) |*column, index| {
+                if (!used[index] or column.default_kind == .generated or column.domain != 0) continue;
+                const id = derived.defaults[index];
+                if (id == none or !literalValue(ctx, id)) continue;
+                var sub = ctx.*;
+                sub.source = column.expression.slice();
+                sub.row = null;
+                _ = try storeNullable(column, try E.eval(&sub, id), ctx.session);
+            }
+        }
+
         fn isDefault(ctx: *const E.Context, id: u16) bool {
             return id == none or ctx.pool.nodes[id].kind == .default_value;
         }

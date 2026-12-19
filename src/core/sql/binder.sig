@@ -12533,7 +12533,13 @@ pub fn Binder(comptime config: types.Config) type {
                         // operator's text: unnamed like any operator.
                         .routine => if (n.name.len == 0) break :blk if (n.text.len != 0) .{ .name = "?column?", .strength = 0 } else figure(context, n.b, buffer),
                         // An operator bound as its function (json #> text[]).
-                        .builtin_immutable, .builtin_stable, .builtin_volatile => if (n.name.len == 0) break :blk .{ .name = "?column?", .strength = 0 },
+                        .builtin_immutable, .builtin_stable, .builtin_volatile => {
+                            if (n.name.len == 0) break :blk .{ .name = "?column?", .strength = 0 };
+                            // TRIM(... FROM bytea) calls byteatrim's btrim/ltrim/rtrim.
+                            if (n.integer == @intFromEnum(FB.Fn.bytea_btrim)) break :blk .{ .name = "btrim", .strength = 2 };
+                            if (n.integer == @intFromEnum(FB.Fn.bytea_ltrim)) break :blk .{ .name = "ltrim", .strength = 2 };
+                            if (n.integer == @intFromEnum(FB.Fn.bytea_rtrim)) break :blk .{ .name = "rtrim", .strength = 2 };
+                        },
                         else => {},
                     }
                     // A function without a name is an operator's (a user
@@ -13355,6 +13361,17 @@ pub fn Binder(comptime config: types.Config) type {
             }
             const builder = fail(context, error.TypeMismatch).message("jsonb subscript does not support slices", .{});
             return (if (at) |offset| builder.position(offset) else builder).raise();
+        }
+
+        /// exprLocation through casts and operators (an OpExpr is located
+        /// at its leftmost argument when that comes first).
+        fn operandStart(context: *const Context, id: u16) ?usize {
+            if (id == none) return null;
+            const n = context.node(id);
+            return switch (n.kind) {
+                .cast, .binary => operandStart(context, n.a),
+                else => leftmostStart(context, id),
+            };
         }
 
         fn leftmostStart(context: *const Context, id: u16) ?usize {
@@ -14509,6 +14526,10 @@ pub fn Binder(comptime config: types.Config) type {
                     // child table's row type to an ancestor's (PostgreSQL
                     // ConvertRowtypeExpr); an anonymous record is checked
                     // field by field at run time.
+                    // A typed table's row is its OF type's in any context
+                    // (typeIsOfTypedTable; the layouts are the same).
+                    if (n.typmod > 0 and typedTableType(context, @intCast(n.typmod)) == @as(u32, @intCast(typmod)))
+                        return recordCastNode(context, id, .record, typmod);
                     if (n.typmod > 0 and !(mode == .explicit and rowTypeInherits(context, @intCast(n.typmod), @intCast(typmod))))
                         return if (mode == .explicit) error.CannotCoerce else error.TypeMismatch;
                     if (mode != .explicit) return error.TypeMismatch;
@@ -14522,6 +14543,15 @@ pub fn Binder(comptime config: types.Config) type {
                     return recordCastNode(context, id, .record, typmod);
                 },
             }
+        }
+
+        /// The composite type a typed table (CREATE TABLE ... OF type) is
+        /// of, by the table's row type; 0 for any other row type.
+        fn typedTableType(context: *const Context, row_type: u32) u32 {
+            const relation = row_types.relationOfRowType(row_type) orelse return 0;
+            const pool = context.rel_options orelse return 0;
+            const text = RS.find(pool.find(relation), RS.of_type_key) orelse return 0;
+            return std.fmt.parseInt(u32, text, 10) catch 0;
         }
 
         /// Whether row type `from` is a table's whose ancestors include the
@@ -15906,6 +15936,15 @@ pub fn Binder(comptime config: types.Config) type {
                         supplied[position].implicit_to[found] = cast.target;
                         found += 1;
                     }
+                }
+                // A typed table's row converts to the type it is OF
+                // (can_coerce_type: typeIsOfTypedTable).
+                if (value_node.ty == .record and value_node.typmod > 0) {
+                    const of_type = typedTableType(context, @intCast(value_node.typmod));
+                    if (of_type != 0) for (&supplied[position].implicit_to) |*target| if (target.* == 0) {
+                        target.* = of_type;
+                        break;
+                    };
                 }
             }
             var best: ?usize = null;
@@ -19905,7 +19944,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (path_ty != .jsonpath and !value.stringType(path_ty)) {
                 // transformJsonValueExpr's 42804 at the path.
                 const builder = fail(context, error.TypeMismatch).message("JSON path expression must be of type jsonpath, not of type {s}", .{valueTypeName(context, path_ty, context.node(column.a).typmod)});
-                return (if (expressionStart(context, column.a)) |at| builder.position(at) else builder).raise();
+                return (if (expressionStart(context, column.a) orelse operandStart(context, column.a)) |at| builder.position(at) else builder).raise();
             }
             const spec = ast.JsonTableColumn.decode(column.integer);
             const B = ast.JsonTableColumn.Behavior;
@@ -20729,7 +20768,8 @@ pub fn Binder(comptime config: types.Config) type {
             }
             // transformRangeTableSample: a plain table or materialized view
             // (a family is sampled member by member).
-            if (rel.table == null) return failAt(context, error.WrongObjectType, identStart(item.name)).message("TABLESAMPLE clause can only be applied to tables and materialized views", .{}).raise();
+            const family = rel.table == null and source.family and source.plan != none;
+            if (rel.table == null and !family) return failAt(context, error.WrongObjectType, identStart(item.name)).message("TABLESAMPLE clause can only be applied to tables and materialized views", .{}).raise();
             const percent = call.b;
             if (percent == none or context.node(percent).next != none) return error.InvalidTablesampleArgument;
             var scope: Scope = .{ .parent = parent, .ctes = env };
@@ -20747,6 +20787,16 @@ pub fn Binder(comptime config: types.Config) type {
             }
             const typed_percent = if (context.node(percent).ty == .float4) percent else try convert(context, percent, .float4, -1, .implicit);
             const typed_seed = if (item.sample_seed == none or context.node(item.sample_seed).ty == .float8) item.sample_seed else try convert(context, item.sample_seed, .float8, -1, .implicit);
+            if (family) {
+                // A partitioned or inheritance family (the Sample Scans of
+                // its appendrel): every member table's scan applies the
+                // sample. Arguments reaching an enclosing query are not
+                // re-run per member yet.
+                for ([_]u16{ typed_percent, typed_seed }) |arg| if (arg != none and (correlatedSublink(context, arg) or referencesLevel(context, arg, 1) or referencesLevel(context, arg, 2)))
+                    return error.UnsupportedStatement;
+                sampleFamily(context, source.plan, item.sample_method, typed_percent, typed_seed);
+                return;
+            }
             const wrapper = try wrapRelation(context, rel, source.*);
             const p = &plansOf(context).items[wrapper];
             p.sources[0].sample_method = item.sample_method;
@@ -20760,6 +20810,29 @@ pub fn Binder(comptime config: types.Config) type {
             };
             rel.* = .{ .name = rel.name, .plan = wrapper };
             source.* = .{ .join = source.join, .plan = wrapper, .group_end = source.group_end };
+        }
+
+        /// The member scans of a family's UNION ALL (appendFamily: one
+        /// `SELECT ... FROM ONLY member` block per member) take the sample;
+        /// their bind-time access paths give way to the sampled scan.
+        fn sampleFamily(context: *const Context, id: u16, method: u8, percent: u16, seed: u16) void {
+            const plans = plansOf(context);
+            if (id == none or id >= plans.len) return;
+            const p = &plans.items[id];
+            if (p.set_op != .none) {
+                sampleFamily(context, p.left, method, percent, seed);
+                sampleFamily(context, p.right, method, percent, seed);
+                return;
+            }
+            if (p.source_count != 1 or p.sources[0].table == null) return;
+            const s = &p.sources[0];
+            s.sample_method = method;
+            s.sample_percent = percent;
+            s.sample_seed = seed;
+            s.index = .{};
+            s.key = none;
+            s.reverse = none;
+            s.fold = none;
         }
 
         /// `SELECT *` over one relation as a plan of its own.
@@ -24732,7 +24805,8 @@ pub fn Binder(comptime config: types.Config) type {
                         .inherit, .no_inherit => "cannot change inheritance of typed table",
                         else => null,
                     };
-                    if (refused) |text| return fail(context, error.WrongObjectType).message("{s}", .{text}).raise();
+                    // ATPrepAlterColumnType points at the column (def->location).
+                    if (refused) |text| return (if (action.* == .alter_type) failAt(context, error.WrongObjectType, identStart(action.alter_type.column)) else fail(context, error.WrongObjectType)).message("{s}", .{text}).raise();
                 }
             };
             if (alter.actions.len == 1 and context.family_target == null) switch (context.pool.actionsOf(alter.actions)[0]) {

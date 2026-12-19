@@ -529,7 +529,9 @@ pub fn Ruleutils(comptime config: types.Config) type {
         /// list or aliased join group).
         fn itemRte(self: *const Self, block: *const Ast.Select, scope: *Scope, index: usize) Error!u8 {
             const item = &block.items[index];
-            if (item.function != none or (item.lateral and !item.join_alias) or item.sample_method != 0) return error.UnsupportedStatement;
+            if (item.function != none or (item.lateral and !item.join_alias)) return error.UnsupportedStatement;
+            // TABLESAMPLE: BERNOULLI or SYSTEM over a relation.
+            if (item.sample_method != 0 and (item.sample_method > 2 or item.query != none)) return error.UnsupportedStatement;
             var rte: Rte = .{ .item = index, .aliases = item.column_aliases };
             if (item.query != none) {
                 const sub = &self.pool.queries[item.query];
@@ -1636,6 +1638,19 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 if (item.on == none) continue;
                 try self.expr(&scope, item.on);
                 try self.coerceBool(@constCast(&item.on));
+            }
+            // transformRangeTableSample: the percentage to real, the
+            // REPEATABLE seed to double precision (implicit casts).
+            for (block.items[0..block.item_count]) |*item| {
+                if (item.sample_method == 0 or item.sample_percent == none) continue;
+                const call = self.node(item.sample_percent);
+                if (call.b == none or self.node(call.b).next != none) return error.UnsupportedStatement;
+                try self.expr(&scope, call.b);
+                try self.coerce(&call.b, R.FLOAT4, -1);
+                if (item.sample_seed != none) {
+                    try self.expr(&scope, item.sample_seed);
+                    try self.coerce(@constCast(&item.sample_seed), R.FLOAT8, -1);
+                }
             }
             for (block.targets[0..block.count]) |*target| {
                 try self.expr(&scope, target.expr);
@@ -2879,6 +2894,17 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     try printer.quote(name.slice());
                 }
                 try printer.out.byte(')');
+            }
+            // get_tablesample_def: after any alias.
+            if (item.sample_method != 0 and item.sample_percent != none) {
+                try printer.add(if (item.sample_method == 1) " TABLESAMPLE bernoulli (" else " TABLESAMPLE system (");
+                try printer.expr(self.node(item.sample_percent).b, false);
+                try printer.out.byte(')');
+                if (item.sample_seed != none) {
+                    try printer.add(" REPEATABLE (");
+                    try printer.expr(item.sample_seed, false);
+                    try printer.out.byte(')');
+                }
             }
         }
 

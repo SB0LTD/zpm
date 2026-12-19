@@ -1026,7 +1026,13 @@ pub fn Catalog(comptime config: types.Config) type {
                     if (arg.ty != .record) return false;
                     if (arg.typmod == @as(i64, param.oid)) {
                         out.exact += 2;
-                    } else if (arg.typmod > 0) return false;
+                    } else if (arg.typmod > 0) {
+                        // A typed table's row to its OF type (the binder
+                        // lists it among the implicit targets).
+                        for (arg.implicit_to) |target| {
+                            if (target != 0 and target == param.oid) break;
+                        } else return false;
+                    }
                     continue;
                 }
                 const data = types.typeFromOid(param.oid) orelse return false;

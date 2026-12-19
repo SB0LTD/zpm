@@ -27098,8 +27098,12 @@ pub fn Database(comptime config: Config) type {
             if (kind == .lastval) {
                 if (session.last == 0 or !(LiveOids{ .db = self }).has(session.last))
                     return self.raiseWith(error.SequenceNotReady).message("lastval is not yet defined in this session", .{}).raise();
-                // SELECT or USAGE on the sequence (privileges lane).
-                const last = try self.sequenceByOid(session.last);
+                // SELECT or USAGE on the sequence (privileges lane). One
+                // dropped since the last nextval is not defined either.
+                const last = self.sequenceByOid(session.last) catch |err| {
+                    if (err == error.TableNotFound) return self.raiseWith(error.SequenceNotReady).message("lastval is not yet defined in this session", .{}).raise();
+                    return err;
+                };
                 if (self.sequencePrivileges(last, self.session.role, self.seq_snap) & (CO.priv_select | CO.priv_usage) == 0) return self.denied("permission denied for sequence {s}", .{self.seqs[last].name.slice()});
                 return session.currval(session.last) orelse
                     self.raiseWith(error.SequenceNotReady).message("lastval is not yet defined in this session", .{}).raise();
@@ -27108,7 +27112,11 @@ pub fn Database(comptime config: Config) type {
                 if (err == error.TableNotFound and called) return self.regclassMissing(name);
                 return err;
             };
-            const index = if (kind == .identity) try self.identitySequence(oid, @intCast(amount)) else if (oid != 0) try self.sequenceByOid(oid) else try self.sequenceByName(name);
+            // A name no relation has: regclassin's 42P01 naming it.
+            const index = if (kind == .identity) try self.identitySequence(oid, @intCast(amount)) else if (oid != 0) try self.sequenceByOid(oid) else try self.sequenceByOid(@intCast(self.regclassOid(name, true) catch |err| {
+                if (err == error.TableNotFound) return self.regclassMissing(name);
+                return err;
+            }));
             const seq = &self.seqs[index];
             // nextval: USAGE or UPDATE; currval: SELECT or USAGE; setval:
             // UPDATE. Identity columns need none (privileges lane).
@@ -30149,6 +30157,44 @@ pub fn Database(comptime config: Config) type {
             return null;
         }
 
+        /// check_rel_can_be_partition for an index: a partitioned table's
+        /// index (partitioned index) or one attached to another.
+        fn indexInPartitionTree(self: *const Self, oid: u32, snap: Snapshot) ?bool {
+            const owner = self.indexOwner(oid, snap) orelse return null;
+            const table = &self.tables[owner.slot];
+            if (table.relkind == 'p') return true;
+            return self.indexParent(oid, snap) != null;
+        }
+
+        /// pg_partition_tree over a partitioned index: the indexes attached
+        /// below it (index_inherits), breadth first in OID order; a leaf is
+        /// an index of a table that is not partitioned.
+        fn indexPartitionTree(self: *const Self, oid: u32, out: []value_module.PartitionTreeRow) Error!usize {
+            const snapshot = self.seq_snap;
+            const member = self.indexInPartitionTree(oid, snapshot) orelse return 0;
+            if (!member) return 0;
+            if (out.len == 0) return error.TableCapacity;
+            const owner = self.indexOwner(oid, snapshot).?;
+            out[0] = .{ .relid = oid, .parent = self.indexParent(oid, snapshot) orelse 0, .leaf = self.tables[owner.slot].relkind != 'p', .level = 0 };
+            var count: usize = 1;
+            var at: usize = 0;
+            while (at < count) : (at += 1) {
+                const parent = out[at];
+                if (parent.leaf) continue;
+                const start = count;
+                for (&self.catalog_objects.items) |*o| {
+                    if (o.kind != .index_inherits or o.grantee != parent.relid or !O.visible(o, snapshot)) continue;
+                    const child = self.indexOwner(o.target, snapshot) orelse continue;
+                    if (count == out.len) return error.TableCapacity;
+                    var place = count;
+                    while (place > start and out[place - 1].relid > o.target) : (place -= 1) out[place] = out[place - 1];
+                    out[place] = .{ .relid = o.target, .parent = parent.relid, .leaf = self.tables[child.slot].relkind != 'p', .level = parent.level + 1 };
+                    count += 1;
+                }
+            }
+            return count;
+        }
+
         /// pg_partition_tree (partfuncs.c): the relation and every
         /// partition below it, breadth first with each parent's partitions
         /// in OID order; none for a relation that is neither partitioned
@@ -30156,7 +30202,7 @@ pub fn Database(comptime config: Config) type {
         fn postgresPartitionTree(ptr: *anyopaque, oid: u32, out: []value_module.PartitionTreeRow) Error!usize {
             const self: *const Self = @ptrCast(@alignCast(ptr));
             const snapshot = self.seq_snap;
-            const root = self.visibleTableSlot(oid, snapshot) orelse return 0;
+            const root = self.visibleTableSlot(oid, snapshot) orelse return self.indexPartitionTree(oid, out);
             const first = &self.tables[root];
             if (first.relkind != 'p' and first.partition.bound == .none) return 0;
             if (out.len == 0) return error.TableCapacity;
@@ -30584,7 +30630,19 @@ pub fn Database(comptime config: Config) type {
         fn postgresPartitionAncestors(ptr: *anyopaque, oid: u32, out: []u32) Error!usize {
             const self: *const Self = @ptrCast(@alignCast(ptr));
             const snapshot = self.seq_snap;
-            var slot = self.visibleTableSlot(oid, snapshot) orelse return 0;
+            var slot = self.visibleTableSlot(oid, snapshot) orelse {
+                // An index: itself, then the indexes it is attached to.
+                const member = self.indexInPartitionTree(oid, snapshot) orelse return 0;
+                if (!member) return 0;
+                var depth: usize = 0;
+                var current: u32 = oid;
+                while (true) {
+                    if (depth == out.len) return error.InvalidChangeRecord;
+                    out[depth] = current;
+                    depth += 1;
+                    current = self.indexParent(current, snapshot) orelse return depth;
+                }
+            };
             const first = &self.tables[slot];
             if (first.relkind != 'p' and first.partition.bound == .none) return 0;
             var count: usize = 0;
@@ -31577,29 +31635,24 @@ pub fn Database(comptime config: Config) type {
         /// Acquire AccessExclusive on every target before writing. One
         /// truncate entry per table covers all latest rows. Commit stamps
         /// those marks, and abort or ROLLBACK TO clears them.
-        /// heap_truncate_check_FKs: a table outside the list with a foreign
-        /// key to a listed one (the lowest OID first, then the first listed
-        /// table it references) is 0A000 with PostgreSQL's DETAIL and HINT.
+        /// heap_truncate_check_FKs: the listed tables in order, each with
+        /// the tables referencing it (heap_truncate_find_FKs, lowest OID
+        /// first); the first one outside the list is 0A000 with
+        /// PostgreSQL's DETAIL and HINT.
         fn truncateForeignKeys(self: *Self, truncate: *const B.Truncate, relations: []const K.Found) Error!void {
-            var culprit: ?usize = null;
-            for (relations) |found| {
-                if (found.kind == 'S') continue;
-                const other = &self.tables[found.slot];
-                if (culprit) |known| if (self.tables[known].oid < other.oid) continue;
-                var listed = false;
-                for (truncate.tables[0..truncate.count]) |index| listed = listed or index == found.slot;
-                if (listed) continue;
-                for (truncate.tables[0..truncate.count]) |index| {
-                    if (self.truncateReferences(other, index, relations)) {
-                        culprit = found.slot;
-                        break;
-                    }
-                }
-            }
-            const referencing = culprit orelse return;
-            const other = &self.tables[referencing];
             for (truncate.tables[0..truncate.count]) |index| {
-                if (!self.truncateReferences(other, index, relations)) continue;
+                var culprit: ?usize = null;
+                for (relations) |found| {
+                    if (found.kind == 'S') continue;
+                    const other = &self.tables[found.slot];
+                    if (culprit) |known| if (self.tables[known].oid < other.oid) continue;
+                    var listed = false;
+                    for (truncate.tables[0..truncate.count]) |member| listed = listed or member == found.slot;
+                    if (listed) continue;
+                    if (self.truncateReferences(other, index, relations)) culprit = found.slot;
+                }
+                const referencing = culprit orelse continue;
+                const other = &self.tables[referencing];
                 return self.raiseWith(error.UnsupportedStatement).message("cannot truncate a table referenced in a foreign key constraint", .{})
                     .detail("Table \"{s}\" references \"{s}\".", .{ other.name.slice(), self.tables[index].name.slice() })
                     .hint("Truncate table \"{s}\" at the same time, or use TRUNCATE ... CASCADE.", .{other.name.slice()}).raise();
@@ -35053,6 +35106,7 @@ pub fn Database(comptime config: Config) type {
                         .hint("Use INSERT statements instead.", .{}).raise();
             }
             info.options = try self.copyOptions(&copy);
+            try self.copyConstantDefaults(slot, source, &copy, snap);
             info.count = bound.count;
             const table = &self.tables[bound.table];
             info.table = table.name;
@@ -35071,6 +35125,26 @@ pub fn Database(comptime config: Config) type {
             tx.copy_freeze = info.options.freeze;
             tx.copy_silent = info.options.verbosity == .silent;
             return info;
+        }
+
+        /// BeginCopyFrom's defaults: the columns outside the list (all of
+        /// them with the DEFAULT option) whose default is a constant are
+        /// coerced to the column before the copy stream opens (22001 for
+        /// an overlong one, as expression_planner folds it).
+        fn copyConstantDefaults(self: *Self, slot: u16, source: []const u8, copy: *const A.Copy, snap: Snapshot) Error!void {
+            const context = self.bindContext(source, .standard, snap);
+            const bound = try B.bindCopy(&context, copy, true);
+            const table = &self.tables[bound.table];
+            var used: [config.columns]bool = @splat(true);
+            if (!copy.options.default_string.set) for (bound.mapping[0..bound.count]) |column| {
+                used[column] = false;
+            };
+            var ctx = self.evalContext(source);
+            const derived: D.Derived = .{ .defaults = &bound.defaults, .generated = &bound.generated, .checks = &bound.checks };
+            if (!D.hasConstantDefault(&ctx, table, derived, &used)) return;
+            self.statementHooks(slot, snap);
+            ctx = self.evalContext(source);
+            try D.constantDefaults(&ctx, table, derived, &used);
         }
 
         /// Catalog names for output formatted after the statement (regproc

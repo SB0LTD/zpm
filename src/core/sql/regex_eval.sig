@@ -189,7 +189,12 @@ pub fn RegexEval(comptime config: types.Config, comptime E: type) type {
                 },
                 .substring_regex, .substring_similar => {
                     var converted: [3 * config.text_bytes + 23]u8 = undefined;
-                    const expression = if (n.func == .substring_similar) try regex.similarToRegexReported(pattern, args.cells[2].text.slice(), &converted, ctx.session.report) else pattern;
+                    // SUBSTRING ... SIMILAR is the SQL function substring(text,
+                    // text, text): similar_to_escape's errors run inside it.
+                    const expression = if (n.func == .substring_similar) regex.similarToRegexReported(pattern, args.cells[2].text.slice(), &converted, ctx.session.report) catch |err| {
+                        if (ctx.session.report) |report| if (report.describes(err)) report.appendPrint(.context, "SQL function \"substring\" statement 1", .{});
+                        return err;
+                    } else pattern;
                     try compile(ctx, &m, expression, args.base);
                     if (!try m.match(subject, 0, m.groups() > 0, control)) return .null_value;
                     const capture = m.caps[if (m.groups() > 0) 1 else 0];
