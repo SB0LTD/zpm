@@ -39502,7 +39502,8 @@ pub fn Database(comptime config: Config) type {
             const parameter_count = highest;
             var parameter_types: [config.statement_parameters]Type = undefined;
             for (0..parameter_count) |position| {
-                parameter_types[position] = if (position < prepare.count) prepare.types[position] else inferred[position];
+                // A declared `unknown` takes the type it was inferred as.
+                parameter_types[position] = if (position < prepare.count and prepare.types[position] != .unknown) prepare.types[position] else inferred[position];
                 if (parameter_types[position] == .unknown) return self.raiseWith(error.IndeterminateDatatype).message("could not determine data type of parameter ${d}", .{position + 1}).raise();
             }
             // pg_prepared_statements: the client's statement and the
