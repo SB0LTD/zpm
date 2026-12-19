@@ -7747,7 +7747,11 @@ pub fn Binder(comptime config: types.Config) type {
                 .array_constructor => {
                     // ARRAY[...]: the common type of the elements (untyped
                     // ones are text), or of the sub-arrays (multi-dimensional).
-                    if (count == 0) return fail(context, error.IndeterminateDatatype).message("cannot determine type of empty array", .{}).hint("Explicitly cast to the desired type, for example ARRAY[]::integer[].", .{}).raise();
+                    // transformArrayExpr's 42P18, at the ARRAY keyword.
+                    if (count == 0) {
+                        const builder = if (n.name.len != 0) failAt(context, error.IndeterminateDatatype, identStart(n.name)) else fail(context, error.IndeterminateDatatype);
+                        return builder.message("cannot determine type of empty array", .{}).hint("Explicitly cast to the desired type, for example ARRAY[]::integer[].", .{}).raise();
+                    }
                     // int2vector / oidvector elements are scalars: an
                     // int2vector[] / oidvector[] (their text forms).
                     if (vectorElements(context, n.b)) |vector| {
@@ -7814,7 +7818,12 @@ pub fn Binder(comptime config: types.Config) type {
                         // Fixed-length geometric "arrays" (B11 wave 4).
                         .point, .line => .float8,
                         .box, .lseg => .point,
-                        else => types.elementType(base_ty) orelse return fail(context, error.TypeMismatch).message("cannot subscript type {s} because it does not support subscripting", .{typeDisplayName(base_ty)}).raise(),
+                        // transformContainerSubscripts: at the base (exprLocation).
+                        else => types.elementType(base_ty) orelse {
+                            const at = expressionStart(context, n.b);
+                            const builder = if (at) |offset| failAt(context, error.TypeMismatch, offset) else fail(context, error.TypeMismatch);
+                            return builder.message("cannot subscript type {s} because it does not support subscripting", .{typeDisplayName(base_ty)}).raise();
+                        },
                     };
                     if ((value.geometryType(base_ty) or base_ty == .name) and array_module.Subscripts.decode(n.integer).slice()) return fail(context, error.UnsupportedStatement).message("slices of fixed-length arrays not implemented", .{}).raise();
                     // Subscripts are int4 by assignment (array subscript
