@@ -1943,6 +1943,26 @@ pub fn Routines(comptime config: types.Config) type {
         fn aggregateFunc(cursor: *Cursor) Error!AggregateFunc {
             var out: AggregateFunc = .{};
             out.name = try qualifiedName(cursor, &out.has_schema, &out.schema);
+            // def_arg's func_type: `name(expr, ...)` parses as a type name
+            // with modifiers, whose list defGetQualifiedName ignores
+            // (`SFUNC = int4_sum(int8, int4)`).
+            if (cursor.symbol(.lparen)) {
+                try cursor.advance();
+                if (cursor.symbol(.rparen)) return error.Syntax;
+                var depth: usize = 1;
+                while (!cursor.atEnd()) {
+                    if (cursor.symbol(.lparen)) depth += 1;
+                    if (cursor.symbol(.rparen)) {
+                        depth -= 1;
+                        if (depth == 0) {
+                            try cursor.advance();
+                            return out;
+                        }
+                    }
+                    try cursor.advance();
+                }
+                return error.Syntax;
+            }
             return out;
         }
 
