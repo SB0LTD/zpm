@@ -39988,6 +39988,36 @@ pub fn Database(comptime config: Config) type {
             };
         }
 
+        /// PL/pgSQL `variable[...] := value` (exec_assign_expr over a
+        /// subscripted target): array_set over the variable, the value
+        /// converted to its element type and typmod by assignment (a slice
+        /// as an array), as UPDATE SET a[...] = v. The caller stores the
+        /// result through the variable's domain.
+        pub fn routineAssignSubscript(self: *Self, frame: *R.Frame, source: []const u8, target: R.Span, value: R.Span) Error!V.Cell {
+            const pool = self.workspace.pool();
+            const mark = poolMark(pool);
+            defer poolRestore(pool, mark);
+            const tree = try P.parseExpressionAt(source, target.start, target.end, pool);
+            const assigned = try P.parseExpressionAt(source, value.start, value.end, pool);
+            for (pool.nodes[mark.len..pool.len]) |*n| {
+                const reads = switch (n.kind) {
+                    .scalar_subquery, .exists_subquery, .in_subquery => true,
+                    .function => n.func == .array_subquery,
+                    else => false,
+                };
+                if (reads) return error.UnsupportedStatement;
+            }
+            const subscript = &pool.nodes[tree];
+            if (subscript.kind != .function or subscript.func != .array_subscript) return error.UnsupportedStatement;
+            const base = subscript.b;
+            if (pool.nodes[base].kind != .column) return error.UnsupportedStatement;
+            subscript.func = .array_set;
+            pool.nodes[assigned].next = pool.nodes[base].next;
+            pool.nodes[base].next = assigned;
+            try pool.raise(tree, assigned);
+            return self.routineValue(frame, source, tree, mark.len, null, null);
+        }
+
         /// `(left) = (right)` (simple CASE statement arms).
         pub fn routineCompare(self: *Self, frame: *R.Frame, source: []const u8, left: R.Span, right: R.Span) Error!bool {
             const pool = self.workspace.pool();
