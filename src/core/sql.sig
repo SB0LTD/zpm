@@ -24975,6 +24975,7 @@ pub fn Database(comptime config: Config) type {
                 .pg_extension => try self.objectRowsPgExtension(snapshot, view, sink),
                 .pg_tables => try self.objectRowsPgTables(snapshot, view, sink),
                 .pg_sequences => try self.objectRowsPgSequences(snapshot, sink),
+                .pg_shdepend => try self.objectRowsPgShdepend(snapshot, sink),
                 else => {},
             }
         }
@@ -25335,6 +25336,66 @@ pub fn Database(comptime config: Config) type {
         /// pg_sequences (system_views.sql): every sequence but other
         /// sessions' temporary ones; last_value is pg_sequence_last_value
         /// (NULL before the first nextval or without SELECT / USAGE).
+        /// pg_shdepend: an object's dependencies on roles. Owners ('o'),
+        /// default privileges' grantees ('a') and policy roles ('r');
+        /// pinned roles (the bootstrap superuser, predefined roles) have
+        /// no rows (IsPinnedObject).
+        noinline fn objectRowsPgShdepend(self: *const Self, snapshot: Snapshot, sink: *X.RowSink) Error!void {
+            const database = self.currentDatabaseOid();
+            const Row = struct {
+                fn add(out: *X.RowSink, dbid: u32, class: u32, object: u32, role: u32, kind: u8) Error!void {
+                    if (role < first_unpinned_oid) return;
+                    try out.add(&.{ intCell(dbid), intCell(class), intCell(object), intCell(0), intCell(CO.class_authid), intCell(role), .{ .pg_internal_char = kind } });
+                }
+            };
+            for (&self.schemas) |*schema| {
+                if (schema.live and schema.dead_csn == 0) try Row.add(sink, database, CO.class_namespace, schema.oid, self.schemaOwner(schema, snapshot), 'o');
+            }
+            for (&self.seqs, 0..) |*seq, index| {
+                if (!seq.live or seq.dead_csn != 0 or self.catalog.findIn(seq.namespace, seq.name.slice(), snapshot) == null) continue;
+                try Row.add(sink, database, CO.class_relation, seq.oid, self.sequenceOwner(index, snapshot), 'o');
+            }
+            for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
+                if (routine.live and routine.stamp.visible(snapshot)) try Row.add(sink, database, CO.class_proc, routine.oid, routine.owner, 'o');
+            }
+            const default_acl_class = catalog_module.bootstrapRelationOid(.pg_default_acl).?;
+            for (&self.catalog_objects.items) |*o| {
+                if (!o.used or !O.visible(o, snapshot) or o.xmax.epoch != 0) continue;
+                switch (o.kind) {
+                    .relation => if (self.visibleTableSlot(o.target, snapshot) != null) try Row.add(sink, database, CO.class_relation, o.target, o.owner, 'o'),
+                    .domain, .enum_type, .composite_type, .range_type, .base_type => try Row.add(sink, database, CO.class_type, o.oid, o.owner, 'o'),
+                    .policy => for (o.roleList(), 0..) |role, at| {
+                        if (std.mem.indexOfScalar(u32, o.roleList()[0..at], role) == null) try Row.add(sink, database, CO.class_policy, o.oid, role, 'r');
+                    },
+                    // updateAclDependencies: the grantees of a default ACL
+                    // other than its owner (the grantor).
+                    .default_acl => if (o.oid < change_log.first_oid and o.grantee != o.target) {
+                        for (&self.catalog_objects.items) |*parent| {
+                            if (parent.kind != .default_acl or parent.oid < change_log.first_oid or parent.text_len == 0 or parent.text[0] != o.oid or
+                                parent.target != o.target or parent.sub != o.sub or !O.visible(parent, snapshot)) continue;
+                            try Row.add(sink, database, default_acl_class, parent.oid, o.grantee, 'a');
+                            break;
+                        }
+                    },
+                    .routine_default_acl => if (o.oid == 0 and o.grantee != o.target) {
+                        for (&self.catalog_objects.items) |*parent| {
+                            if (parent.kind != .routine_default_acl or parent.oid == 0 or parent.owner != o.target or parent.sub != o.sub or !O.visible(parent, snapshot)) continue;
+                            try Row.add(sink, database, default_acl_class, parent.oid, o.grantee, 'a');
+                            break;
+                        }
+                    },
+                    .large_object_default_acl => if (o.oid == 0) {
+                        for (&self.catalog_objects.items) |*parent| {
+                            if (parent.kind != .large_object_default_acl or parent.oid == 0 or parent.target != o.target or !O.visible(parent, snapshot)) continue;
+                            if (o.grantee != parent.owner) try Row.add(sink, database, default_acl_class, parent.oid, o.grantee, 'a');
+                            break;
+                        }
+                    },
+                    else => {},
+                }
+            }
+        }
+
         noinline fn objectRowsPgSequences(self: *const Self, snapshot: Snapshot, sink: *X.RowSink) Error!void {
             var relations: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.visibleRelations(snapshot, &relations);
@@ -27848,6 +27909,42 @@ pub fn Database(comptime config: Config) type {
                     try dependencyRow(sink, operator_class, object.oid, CO.class_proc, function, 0, 'n');
                 }
             }
+            // CreatePolicy: the policy goes with its table ('a'); the
+            // relations its expressions read are normal dependencies
+            // (recordDependencyOnExpr, one row per relation).
+            for (&self.catalog_objects.items) |*object| {
+                if (!object.used or object.kind != .policy or !O.visible(object, snapshot) or object.xmax.epoch != 0) continue;
+                try dependencyRow(sink, CO.class_policy, object.oid, relation, object.target, 0, 'a');
+                var read: [config.relations]u32 = undefined;
+                for (self.policyReadRelations(object, pool, snapshot, &read)) |oid| try dependencyRow(sink, CO.class_policy, object.oid, relation, oid, 0, 'n');
+            }
+        }
+
+        /// The relations a stored policy's expressions name in a FROM
+        /// clause, each once (their stored text qualifies relations
+        /// outside public).
+        fn policyReadRelations(self: *const Self, policy: *const O.Object, pool: *A.Pool, snap: Snapshot, out: *[config.relations]u32) []const u32 {
+            var count: usize = 0;
+            for ([_][]const u8{ policy.usingText(), policy.checkText() }) |text| {
+                if (text.len == 0 or std.mem.indexOf(u8, text, "SELECT") == null) continue;
+                const mark = markPool(pool);
+                defer resetPool(pool, mark);
+                _ = P.parseExpression(text, pool) catch continue;
+                for (pool.queries[mark.query_len..pool.query_len]) |*query| {
+                    for (query.items[0..query.item_count]) |*item| {
+                        if (item.query != ast.none or item.name.len == 0) continue;
+                        const schema_name: ?Name = if (item.schema) |schema| identName(text, schema) else null;
+                        const namespace = namespaceFor(&self.catalog, if (schema_name) |*name| name.slice() else null, snap) orelse continue;
+                        const name = identName(text, item.name);
+                        const found = self.catalog.findIn(namespace, name.slice(), snap) orelse continue;
+                        const oid = if (found.kind == 'S') self.seqs[found.slot].oid else self.tables[found.slot].oid;
+                        if (std.mem.indexOfScalar(u32, out[0..count], oid) != null or count == out.len) continue;
+                        out[count] = oid;
+                        count += 1;
+                    }
+                }
+            }
+            return out[0..count];
         }
 
         /// FirstUnpinnedObjectId: objects below it are pinned (no pg_depend rows).
@@ -27880,7 +27977,7 @@ pub fn Database(comptime config: Config) type {
                 .pg_default_acl, .pg_largeobject_metadata, .pg_roles, .pg_authid, .pg_auth_members, .pg_user, .pg_shadow, .pg_group,
                 .pg_db_role_setting, .pg_description, .pg_shdescription,
                 .pg_foreign_data_wrapper, .pg_foreign_server, .pg_publication, .pg_publication_rel,
-                .pg_publication_namespace, .pg_statistic_ext, .pg_extension, .pg_tables, .pg_user_mapping, .pg_sequences,
+                .pg_publication_namespace, .pg_statistic_ext, .pg_extension, .pg_tables, .pg_user_mapping, .pg_sequences, .pg_shdepend,
                 => self.catalogObjectRows(session_values, snapshot, view, sink),
                 .pg_available_extensions => self.objectRowsAvailableExtensions(snapshot, sink),
                 else => self.fillSchemaViewRows(session_values, snapshot, pool, view, sink),
