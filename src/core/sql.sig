@@ -41085,10 +41085,10 @@ pub fn Database(comptime config: Config) type {
                 }
                 if (self.tableRowTypeSlot(namespace, name, snap) != null) break;
             }
-            // Arrays of composite types stay open here.
+            // An array of a composite or row type: its array type.
             if (user.array) {
-                _ = (try self.compositeOidFor(user, snap, depended)) orelse return null;
-                return error.UnsupportedStatement;
+                const element = (try self.compositeOidFor(user, snap, depended)) orelse return null;
+                return row_types.recordArrayTypeOid(@intCast(element));
             }
             return self.compositeOidFor(user, snap, depended);
         }
@@ -41112,6 +41112,7 @@ pub fn Database(comptime config: Config) type {
         /// element type (domain-routines lane).
         fn usageTypeOid(self: *const Self, oid: u32) u32 {
             const typed = self.signatureType(oid, -1) orelse return oid;
+            if (typed.kind == .composite_array) return @intCast(typed.typmod);
             return if (typed.kind == .domain_array or typed.kind == .enum_array) oid - 1 else oid;
         }
 
@@ -42892,13 +42893,16 @@ pub fn Database(comptime config: Config) type {
 
         /// The concrete type of aggregate signature type `oid` for one call
         /// (polymorphic: resolved from the inputs).
-        fn aggregateCallType(oid: u32, resolver: *const polymorphic.Resolver) ?polymorphic.Arg {
+        fn aggregateCallType(self: *const Self, oid: u32, resolver: *const polymorphic.Resolver) ?polymorphic.Arg {
             if (polymorphic.isPolymorphic(oid)) {
                 var failure: polymorphic.Failure = .none;
                 return resolver.resolve(oid, &failure);
             }
-            const data = types.typeFromOid(oid) orelse return null;
-            return polymorphic.known(types.typeOfData(data), -1);
+            if (types.typeFromOid(oid)) |data| return polymorphic.known(types.typeOfData(data), -1);
+            // A user state type (a composite, domain or enum type, e.g.
+            // aggregates.sql's avg_state): its value type and typmod.
+            const typed = self.signatureType(oid, -1) orelse return null;
+            return polymorphic.known(typed.ty, typed.typmod);
         }
 
         /// One step of a user aggregate (Session.routines.aggregate; round
@@ -42919,12 +42923,12 @@ pub fn Database(comptime config: Config) type {
             const def = aggregate_def.decode(routine.body.slice()) catch return error.InvalidChangeRecord;
             const inputs = @min(type_count, routine.arg_count);
             const resolver = polymorphic.fromInputs(routine.arg_oids[0..inputs], input_types[0..inputs]);
-            const state_type = aggregateCallType(def.transtype, &resolver) orelse return error.UnsupportedStatement;
+            const state_type = self.aggregateCallType(def.transtype, &resolver) orelse return error.UnsupportedStatement;
             // The support function's argument types: the state, then the inputs.
             var call_types: [config.routine_args + 1]polymorphic.Arg = undefined;
             call_types[0] = state_type;
             // Window steps 4, 6, 7 and 8 run on the moving state (mstype).
-            if (step == 4 or step >= 6) call_types[0] = aggregateCallType(def.mtranstype, &resolver) orelse return error.UnsupportedStatement;
+            if (step == 4 or step >= 6) call_types[0] = self.aggregateCallType(def.mtranstype, &resolver) orelse return error.UnsupportedStatement;
             for (0..@min(type_count, config.routine_args)) |position| call_types[1 + position] = input_types[position];
             switch (step) {
                 // Window aggregates (round 2, routines lane): step 3 is
@@ -43055,12 +43059,12 @@ pub fn Database(comptime config: Config) type {
             const resolver = polymorphic.fromInputs(params, arg_types);
             for (params, 0..) |param, position| {
                 // "any" and polymorphic parameters take the argument's type.
-                const concrete = if (param == R.any_oid) arg_types[position] else aggregateCallType(param, &resolver) orelse return error.UnsupportedStatement;
+                const concrete = if (param == R.any_oid) arg_types[position] else self.aggregateCallType(param, &resolver) orelse return error.UnsupportedStatement;
                 local.arg_oids[position] = polymorphic.typeOidOf(concrete);
                 local.arg_typmods[position] = concrete.typmod;
             }
             local.arg_count = params.len;
-            const returned = aggregateCallType(result, &resolver) orelse return error.UnsupportedStatement;
+            const returned = self.aggregateCallType(result, &resolver) orelse return error.UnsupportedStatement;
             local.return_oid = polymorphic.typeOidOf(returned);
             local.return_typmod = returned.typmod;
             try local.body.set(symbol);

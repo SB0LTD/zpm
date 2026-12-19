@@ -1546,7 +1546,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 /// row type, a domain or enum type or an array type of one
                 /// (B11 wave 6, domain-routines lane).
                 pub fn userTypeLive(self: @This(), oid: u32) bool {
-                    return rowTypeLive(self.scratch, oid) or scalarTypeLive(self.scratch, oid);
+                    return rowTypeLive(self.scratch, oid) or scalarTypeLive(self.scratch, oid) or compositeArrayLive(self.scratch, oid);
                 }
 
                 /// A live domain or enum array type (VARIADIC).
@@ -1601,6 +1601,12 @@ pub fn ChangeLog(comptime config: types.Config) type {
             const relation = @import("row_types.sig").relationOfRowType(oid) orelse return false;
             for (&scratch.tables) |*vt| if (vt.live and vt.oid == relation) return @import("row_types.sig").hasRowType(vt.relkind);
             return false;
+        }
+
+        /// An array type of a live composite type or row type.
+        fn compositeArrayLive(scratch: *const Scratch, oid: u32) bool {
+            if (@import("row_types.sig").relationOfArrayType(oid) != null) return rowTypeLive(scratch, @import("row_types.sig").elementOfArrayType(oid));
+            return oid > first_oid and scratch.object_overlay.compositeLive(oid - 1);
         }
 
         /// Whether a live table has a column of composite type `oid`.

@@ -5380,9 +5380,14 @@ pub fn Binder(comptime config: types.Config) type {
                 const resolved = best_resolver.resolve(routine.return_oid, &failure) orelse return error.TypeMismatch;
                 result = resolved.ty;
                 result_typmod = resolved.typmod;
-            } else {
-                const data = types.typeFromOid(routine.return_oid) orelse return error.UnsupportedStatement;
+            } else if (types.typeFromOid(routine.return_oid)) |data| {
                 result = types.typeOfData(data);
+            } else {
+                // A user result type (a composite, domain or enum type, or an
+                // array of a composite type: aggregates.sql's aggfns).
+                const typed = routineValueType(context, routine.return_oid, routine.return_typmod) orelse return error.UnsupportedStatement;
+                result = typed.ty;
+                result_typmod = if (typed.kind == .builtin) -1 else typed.typmod;
             }
             if (windowed) {
                 // A window aggregate: the arguments stay in n.b, evaluated
