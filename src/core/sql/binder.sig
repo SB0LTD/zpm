@@ -26478,9 +26478,12 @@ pub fn Binder(comptime config: types.Config) type {
                     if (sources[at].parent == parent_at and sources[at].column == column_at) continue;
                     skipNotice(context, "00000", "merging multiple inherited definitions of column \"{s}\"", .{column.name.slice()});
                     const target = &out.columns[at];
-                    if (target.data_type != column.data_type or target.typmod != column.typmod)
+                    if (target.data_type != column.data_type or target.typmod != column.typmod) {
+                        var left: [64]u8 = undefined;
+                        var right: [64]u8 = undefined;
                         return fail(context, error.TypeMismatch).message("inherited column \"{s}\" has a type conflict", .{column.name.slice()})
-                            .detail("{s} versus {s}", .{ types.sqlTypeName(target.data_type), types.sqlTypeName(column.data_type) }).raise();
+                            .detail("{s} versus {s}", .{ typeModText(types.typeOfData(target.data_type), target.typmod, &left), typeModText(types.typeOfData(column.data_type), column.typmod, &right) }).raise();
+                    }
                     if (!target.not_null and column.not_null and !column.not_null_no_inherit) {
                         target.not_null = true;
                         target.not_null_inherited_only = true;
@@ -26510,9 +26513,12 @@ pub fn Binder(comptime config: types.Config) type {
                 if (own.local_position == at) {
                     skipNotice(context, "00000", "merging column \"{s}\" with inherited definition", .{column.name.slice()});
                 } else skipNoticeDetail(context, "00000", "moving and merging column \"{s}\" with inherited definition", .{column.name.slice()}, "User-specified column moved to the position of the inherited column.");
-                if (column.data_type != own.data_type or column.typmod != own.typmod)
+                if (column.data_type != own.data_type or column.typmod != own.typmod) {
+                    var left: [64]u8 = undefined;
+                    var right: [64]u8 = undefined;
                     return fail(context, error.TypeMismatch).message("column \"{s}\" has a type conflict", .{column.name.slice()})
-                        .detail("{s} versus {s}", .{ types.sqlTypeName(column.data_type), types.sqlTypeName(own.data_type) }).raise();
+                        .detail("{s} versus {s}", .{ typeModText(types.typeOfData(column.data_type), column.typmod, &left), typeModText(types.typeOfData(own.data_type), own.typmod, &right) }).raise();
+                }
                 column.inherited = false;
                 if (own.not_null) {
                     if (own.not_null_no_inherit and column.not_null)
@@ -26522,6 +26528,16 @@ pub fn Binder(comptime config: types.Config) type {
                     column.not_null_name = own.not_null_name;
                     column.not_null_inherited_only = false;
                     column.not_null_no_inherit = own.not_null_no_inherit;
+                }
+                // MergeChildAttribute: the same collation (42P21).
+                if (collation.collatable(types.typeOfData(column.data_type))) {
+                    const inherited = if (column.collation != 0) column.collation else collation.typeCollation(types.typeOfData(column.data_type));
+                    const local = if (own.collation != 0) own.collation else collation.typeCollation(types.typeOfData(own.data_type));
+                    const inherited_name = collation.nameOfOid(inherited);
+                    const local_name = collation.nameOfOid(local);
+                    if (inherited != local and inherited_name.len != 0 and local_name.len != 0)
+                        return fail(context, error.CollationMismatch).message("column \"{s}\" has a collation conflict", .{column.name.slice()})
+                            .detail("\"{s}\" versus \"{s}\"", .{ inherited_name, local_name }).raise();
                 }
                 column.not_null = column.not_null or own.not_null;
                 column.primary_key = own.primary_key;
