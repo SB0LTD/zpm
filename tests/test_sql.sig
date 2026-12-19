@@ -342,6 +342,28 @@ fn capacityAndReuse() !void {
     cases += 1;
 }
 
+/// ADD PRIMARY KEY (a, b) validates the key in the copy slot's key bank:
+/// a slot reused from a dropped table with a scalar key still holds that
+/// table's entries, which are stale, not a full index (was 54000).
+fn compositeKeyOnReusedSlot() !void {
+    var db: DB = .{};
+    var result: DB.Result = .{};
+    try execute(&db, &result, "CREATE TABLE keyed (id INT PRIMARY KEY)");
+    try execute(&db, &result, "INSERT INTO keyed VALUES (1)");
+    try execute(&db, &result, "INSERT INTO keyed VALUES (2)");
+    try execute(&db, &result, "INSERT INTO keyed VALUES (3)");
+    try execute(&db, &result, "DROP TABLE keyed");
+    try execute(&db, &result, "CREATE TABLE pair (a INT, b INT)");
+    try execute(&db, &result, "INSERT INTO pair VALUES (1, 1)");
+    try execute(&db, &result, "INSERT INTO pair VALUES (1, 2)");
+    try execute(&db, &result, "ALTER TABLE pair ADD PRIMARY KEY (a, b)");
+    try rejects(&db, &result, "INSERT INTO pair VALUES (1, 2)", null);
+    try execute(&db, &result, "INSERT INTO pair VALUES (2, 2)");
+    try execute(&db, &result, "SELECT a FROM pair");
+    try check(result.row_count == 3);
+    cases += 1;
+}
+
 fn lexerAndOwnership() !void {
     var db: DB = .{};
     var result: DB.Result = .{};
@@ -971,6 +993,7 @@ pub fn main(init: std.process.Init) !void {
     try malformedDoesNotMutate();
     try namesAndTypeErrors();
     try capacityAndReuse();
+    try compositeKeyOnReusedSlot();
     try lexerAndOwnership();
     try integerBounds();
     try parserAndSortEdges();

@@ -2832,6 +2832,16 @@ pub fn Binder(comptime config: types.Config) type {
             };
         }
 
+        /// A CREATE INDEX key or INCLUDE column (ComputeIndexAttrs: no
+        /// relation name and no position, a historical spelling).
+        fn indexColumn(context: *const Context, entry: *const S.Table, ident: ast.Ident) Error!usize {
+            const wanted = toName(context, ident);
+            return namedColumn(entry, wanted.slice()) catch |err| {
+                if (err == error.ColumnNotFound) return fail(context, err).message("column \"{s}\" does not exist", .{wanted.slice()}).raise();
+                return err;
+            };
+        }
+
         fn namedColumn(entry: *const S.Table, wanted: []const u8) Error!usize {
             for (entry.columns[0..entry.column_count], 0..) |*column, index|
                 if (types.same(column.name.slice(), wanted)) return index;
@@ -13202,7 +13212,7 @@ pub fn Binder(comptime config: types.Config) type {
                 var column: S.ColumnNumber = S.expression_key;
                 var key_type: ast.Type = .unknown;
                 if (element.column) |ident| {
-                    column = @intCast(try columnIndex(context, entry, ident));
+                    column = @intCast(try indexColumn(context, entry, ident));
                     key_type = types.typeOfData(entry.columns[column].data_type);
                     if (entry.columns[column].data_type == .json and create.method == 0 and element.opclass == null) return error.UndefinedFunction;
                     // PostgreSQL 18: no index over a virtual generated column.
@@ -13227,7 +13237,7 @@ pub fn Binder(comptime config: types.Config) type {
             }
             definition.expressions = expressions;
             for (context.pool.namesOf(create.includes)) |ident| {
-                const column: S.ColumnNumber = @intCast(try columnIndex(context, entry, ident));
+                const column: S.ColumnNumber = @intCast(try indexColumn(context, entry, ident));
                 for (definition.includes[0..definition.include_count]) |previous| if (previous == column) return error.DuplicateColumn;
                 if (definition.include_count == S.key_capacity) return error.ColumnCapacity;
                 definition.includes[definition.include_count] = column;
@@ -14265,6 +14275,27 @@ pub fn Binder(comptime config: types.Config) type {
             return user_types.items[index].compositeFields().bytes;
         }
 
+        /// CheckAttributeType: a column of a table's own row type, or of a
+        /// row type (or array of one) containing it, is 42P16.
+        fn selfMemberCheck(context: *const Context, entry: *const S.Table, column: *const V.Column) Error!void {
+            if (column.data_type != .record and types.elementData(column.data_type) != .record) return;
+            if (column.typmod <= 0 or !rowTypeContains(context, @intCast(column.typmod), entry.oid, 0)) return;
+            return fail(context, error.InvalidTableDefinition).message("composite type {s} cannot be made a member of itself", .{entry.name.slice()}).raise();
+        }
+
+        fn rowTypeContains(context: *const Context, oid: u32, relation: u32, depth: usize) bool {
+            if (depth > 16) return false;
+            const owner = row_types.relationOfRowType(oid) orelse return false;
+            if (owner == relation) return true;
+            const slot = findTableOid(context, owner) orelse return false;
+            const table = &context.tables[slot];
+            for (table.columns[0..table.column_count]) |*field| {
+                if (field.data_type != .record and types.elementData(field.data_type) != .record) continue;
+                if (field.typmod > 0 and rowTypeContains(context, @intCast(field.typmod), relation, depth + 1)) return true;
+            }
+            return false;
+        }
+
         /// The fields of a composite type or a table's row type (B11 wave
         /// 6, records lane).
         const RowFields = row_types.Fields(V.Column);
@@ -15109,6 +15140,16 @@ pub fn Binder(comptime config: types.Config) type {
                 return fail(context, error.UndefinedObject).message("type \"{s}.{s}{s}\" does not exist", .{ schema.slice(), name.slice(), if (definition.user_array) "[]" else "" }).position(identStart(definition.user_type_schema)).raise();
             }
             return fail(context, error.UndefinedObject).message("type \"{s}{s}\" does not exist", .{ name.slice(), if (definition.user_array) "[]" else "" }).position(identStart(definition.user_type)).raise();
+        }
+
+        /// AddRelationNewConstraints: a partitioned table takes no NO
+        /// INHERIT CHECK constraint (42P16).
+        fn noInheritOnPartitioned(context: *const Context, create: anytype, table: []const u8) Error!void {
+            if (create.partition_by == .none) return;
+            for (create.constraints[0..create.constraint_count]) |*definition| {
+                if (definition.kind == .check and definition.no_inherit)
+                    return fail(context, error.InvalidTableDefinition).message("cannot add NO INHERIT constraint to partitioned table \"{s}\"", .{table}).raise();
+            }
         }
 
         /// The pg_catalog pseudo-types (typtype 'p') a column cannot have.
@@ -23347,6 +23388,7 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     if (create.inherits != null) try bindInherits(context, create, out);
                     try bindNotNullElements(context, create, out);
+                    try noInheritOnPartitioned(context, create, table_name.slice());
                     try bindTableConstraints(context, create.constraints[0..create.constraint_count], &createDraft(out), false);
                     for (out.sequences[0..out.sequence_count]) |seq| {
                         const key = &out.columns[seq.column];
@@ -24354,6 +24396,7 @@ pub fn Binder(comptime config: types.Config) type {
             // COLLATE, else the new type's (or domain's) collation.
             target.collation = 0;
             if (target.data_type == .record or types.elementData(target.data_type) == .record) try userColumnType(context, &definition, &target);
+            try selfMemberCheck(context, entry, &target);
             if (change.collation.state != .none) {
                 if (!collation.collatable(types.typeOfData(target.data_type))) return notCollatable(context, types.typeOfData(target.data_type), identEnd(change.column));
                 const oid = try clauseCollation(context, change.collation);
@@ -25206,6 +25249,7 @@ pub fn Binder(comptime config: types.Config) type {
                     var column: V.Column = .{ .name = name, .not_null = definition.not_null, .typmod = definition.typmod, .default_kind = definition.default_kind };
                     column.data_type = columnType(context, definition);
                     if (column.data_type == .record or types.elementData(column.data_type) == .record) try userColumnType(context, definition, &column);
+                    try selfMemberCheck(context, entry, &column);
                     try columnAttributes(context, out.name, definition, &column);
                     // AddRelationNewConstraints: a named NOT NULL takes a
                     // constraint name of its own (42710; round 6 ddl).
@@ -25313,7 +25357,7 @@ pub fn Binder(comptime config: types.Config) type {
                         }
                         // Kept when local or also given by a parent outside
                         // the family the column leaves.
-                        if (!out.columns[at].inherited or outsideParentHasColumn(context, entry, context.tables[found.slot].oid, name.slice())) continue;
+                        if (!out.columns[at].inherited or parentKeepsColumn(context, entry, context.tables[found.slot].oid, name.slice(), 0)) continue;
                     }
                     // ATExecDropColumn: a system column's attnum is <= 0
                     // (0A000, IF EXISTS or not).
@@ -26457,9 +26501,12 @@ pub fn Binder(comptime config: types.Config) type {
                     if (sources[at].parent == parent_at and sources[at].column == column_at) continue;
                     skipNotice(context, "00000", "merging multiple inherited definitions of column \"{s}\"", .{column.name.slice()});
                     const target = &out.columns[at];
-                    if (target.data_type != column.data_type or target.typmod != column.typmod)
+                    if (target.data_type != column.data_type or target.typmod != column.typmod) {
+                        var left: [64]u8 = undefined;
+                        var right: [64]u8 = undefined;
                         return fail(context, error.TypeMismatch).message("inherited column \"{s}\" has a type conflict", .{column.name.slice()})
-                            .detail("{s} versus {s}", .{ types.sqlTypeName(target.data_type), types.sqlTypeName(column.data_type) }).raise();
+                            .detail("{s} versus {s}", .{ typeModText(types.typeOfData(target.data_type), target.typmod, &left), typeModText(types.typeOfData(column.data_type), column.typmod, &right) }).raise();
+                    }
                     if (!target.not_null and column.not_null and !column.not_null_no_inherit) {
                         target.not_null = true;
                         target.not_null_inherited_only = true;
@@ -26489,9 +26536,12 @@ pub fn Binder(comptime config: types.Config) type {
                 if (own.local_position == at) {
                     skipNotice(context, "00000", "merging column \"{s}\" with inherited definition", .{column.name.slice()});
                 } else skipNoticeDetail(context, "00000", "moving and merging column \"{s}\" with inherited definition", .{column.name.slice()}, "User-specified column moved to the position of the inherited column.");
-                if (column.data_type != own.data_type or column.typmod != own.typmod)
+                if (column.data_type != own.data_type or column.typmod != own.typmod) {
+                    var left: [64]u8 = undefined;
+                    var right: [64]u8 = undefined;
                     return fail(context, error.TypeMismatch).message("column \"{s}\" has a type conflict", .{column.name.slice()})
-                        .detail("{s} versus {s}", .{ types.sqlTypeName(column.data_type), types.sqlTypeName(own.data_type) }).raise();
+                        .detail("{s} versus {s}", .{ typeModText(types.typeOfData(column.data_type), column.typmod, &left), typeModText(types.typeOfData(own.data_type), own.typmod, &right) }).raise();
+                }
                 column.inherited = false;
                 if (own.not_null) {
                     if (own.not_null_no_inherit and column.not_null)
@@ -26501,6 +26551,16 @@ pub fn Binder(comptime config: types.Config) type {
                     column.not_null_name = own.not_null_name;
                     column.not_null_inherited_only = false;
                     column.not_null_no_inherit = own.not_null_no_inherit;
+                }
+                // MergeChildAttribute: the same collation (42P21).
+                if (collation.collatable(types.typeOfData(column.data_type))) {
+                    const inherited = if (column.collation != 0) column.collation else collation.typeCollation(types.typeOfData(column.data_type));
+                    const local = if (own.collation != 0) own.collation else collation.typeCollation(types.typeOfData(own.data_type));
+                    const inherited_name = collation.nameOfOid(inherited);
+                    const local_name = collation.nameOfOid(local);
+                    if (inherited != local and inherited_name.len != 0 and local_name.len != 0)
+                        return fail(context, error.CollationMismatch).message("column \"{s}\" has a collation conflict", .{column.name.slice()})
+                            .detail("\"{s}\" versus \"{s}\"", .{ inherited_name, local_name }).raise();
                 }
                 column.not_null = column.not_null or own.not_null;
                 column.primary_key = own.primary_key;
@@ -26610,12 +26670,15 @@ pub fn Binder(comptime config: types.Config) type {
                 .detail("This operation is not supported for tables.", .{}).raise();
             const index = try partitionNamed(context, reference);
             const entry = &context.tables[index];
+            // transformPartitionCmd: the bound is transformed at parse
+            // analysis, before ATExecAttachPartition's checks.
+            const bound = try partitionBoundOf(context, parent, spec, entry.name.slice());
             if (entry.relkind != 'r' and entry.relkind != 'p') return error.WrongObjectType;
             // Already a partition, an inheritance child or parent (42809).
-            if (entry.parent != 0) {
-                if (entry.partition.bound != .none) return fail(context, error.WrongObjectType).message("\"{s}\" is already a partition", .{entry.name.slice()}).raise();
-                return fail(context, error.WrongObjectType).message("cannot attach inheritance child as partition", .{}).raise();
-            }
+            if (entry.parent != 0 and entry.partition.bound != .none) return fail(context, error.WrongObjectType).message("\"{s}\" is already a partition", .{entry.name.slice()}).raise();
+            if (context.rel_options) |pool| if (RS.find(pool.find(entry.oid), RS.of_type_key) != null)
+                return fail(context, error.WrongObjectType).message("cannot attach a typed table as partition", .{}).raise();
+            if (entry.parent != 0) return fail(context, error.WrongObjectType).message("cannot attach inheritance child as partition", .{}).raise();
             if (entry.relkind == 'r' and hasChildren(context, entry.oid)) return fail(context, error.WrongObjectType).message("cannot attach inheritance parent as partition", .{}).raise();
             // A table cannot be its own (or its ancestor's) partition.
             var ancestor: u32 = parent.oid;
@@ -26643,6 +26706,11 @@ pub fn Binder(comptime config: types.Config) type {
                 const at = findColumnIndex(entry, column.name.slice()) orelse return fail(context, error.TypeMismatch).message("child table is missing column \"{s}\"", .{column.name.slice()}).raise();
                 const own = &entry.columns[at];
                 if (own.data_type != column.data_type or own.typmod != column.typmod) return fail(context, error.TypeMismatch).message("child table \"{s}\" has different type for column \"{s}\"", .{ entry.name.slice(), column.name.slice() }).raise();
+                if (collation.collatable(types.typeOfData(column.data_type))) {
+                    const wanted = if (column.collation != 0) column.collation else collation.typeCollation(types.typeOfData(column.data_type));
+                    const have = if (own.collation != 0) own.collation else collation.typeCollation(types.typeOfData(own.data_type));
+                    if (wanted != have) return fail(context, error.CollationMismatch).message("child table \"{s}\" has different collation for column \"{s}\"", .{ entry.name.slice(), column.name.slice() }).raise();
+                }
                 if (column.not_null and !own.not_null) return fail(context, error.TypeMismatch).message("column \"{s}\" in child table \"{s}\" must be marked NOT NULL", .{ column.name.slice(), entry.name.slice() }).raise();
                 // MergeAttributesIntoExisting: generated if and only if the
                 // parent column is, of the same kind.
@@ -26657,14 +26725,18 @@ pub fn Binder(comptime config: types.Config) type {
             }
             for (parent.constraints[0..parent.constraint_count]) |*constraint| {
                 if (constraint.kind != .check) continue;
+                // MergeConstraintsIntoExisting: the child's constraint of
+                // that name must have the same definition.
+                var named = false;
                 var matched = false;
                 for (entry.constraints[0..entry.constraint_count]) |*own| {
-                    if (own.kind == .check and types.same(own.name.slice(), constraint.name.slice()) and
-                        std_eql(u8, own.expression.slice(), constraint.expression.slice())) matched = true;
+                    if (own.kind != .check or !types.same(own.name.slice(), constraint.name.slice())) continue;
+                    named = true;
+                    if (std_eql(u8, own.expression.slice(), constraint.expression.slice())) matched = true;
                 }
+                if (named and !matched) return fail(context, error.TypeMismatch).message("child table \"{s}\" has different definition for check constraint \"{s}\"", .{ entry.name.slice(), constraint.name.slice() }).raise();
                 if (!matched) return fail(context, error.TypeMismatch).message("child table is missing constraint \"{s}\"", .{constraint.name.slice()}).raise();
             }
-            const bound = try partitionBoundOf(context, parent, spec, entry.name.slice());
             try checkPartitionOverlap(context, parent, &bound, spec, entry.name.slice(), entry.oid);
             var default_sibling: ?usize = null;
             var slots: [K.relation_rows]usize = undefined;
@@ -26751,6 +26823,14 @@ pub fn Binder(comptime config: types.Config) type {
             out.extras.parent = parent.oid;
             out.extras.partition.setBound(&bound);
             for (out.columns[0..out.count]) |*column| column.inherited = true;
+            // MergeConstraintsIntoExisting: a partition's merged CHECK is
+            // no longer local (conislocal false).
+            for (out.constraints[0..out.constraint_count]) |*own| {
+                if (own.kind != .check) continue;
+                for (parent.constraints[0..parent.constraint_count]) |*constraint| {
+                    if (constraint.kind == .check and !constraint.no_inherit and types.same(own.name.slice(), constraint.name.slice())) own.inherited = true;
+                }
+            }
             out.partition_parent = parent_index;
             out.attach = true;
             out.partition_default = default_sibling;
@@ -27060,6 +27140,26 @@ pub fn Binder(comptime config: types.Config) type {
             return false;
         }
 
+        /// DROP COLUMN recursion (ATExecDropColumn goes one level at a
+        /// time): a member keeps the column when a parent keeps it, one
+        /// outside the family, or a member whose own column is local or
+        /// kept by its parents in turn.
+        fn parentKeepsColumn(context: *const Context, entry: *const S.Table, root_oid: u32, name: []const u8, depth: usize) bool {
+            if (depth > 16) return false;
+            var oids: [1 + S.more_parent_capacity]u32 = undefined;
+            for (S.parentsOf(entry, &oids)) |oid| {
+                if (oid == root_oid) continue;
+                const slot = visibleOid(context, oid) orelse continue;
+                const parent = &context.tables[slot];
+                const column = for (parent.columns[0..parent.column_count]) |*candidate| {
+                    if (types.same(candidate.name.slice(), name)) break candidate;
+                } else continue;
+                if (!ancestorOf(context, parent, root_oid, 0)) return true;
+                if (!column.inherited or parentKeepsColumn(context, parent, root_oid, name, depth + 1)) return true;
+            }
+            return false;
+        }
+
         fn outsideParentHasCheck(context: *const Context, entry: *const S.Table, root_oid: u32, name: []const u8) bool {
             var oids: [1 + S.more_parent_capacity]u32 = undefined;
             for (S.parentsOf(entry, &oids)) |oid| {
@@ -27120,8 +27220,9 @@ pub fn Binder(comptime config: types.Config) type {
             for (out.columns[0..out.count]) |*column| column.inherited = false;
             // DetachPartitionFinalize: the clones of the parent's foreign
             // keys stay, as the table's own.
+            // RemoveInheritance: inherited CHECKs become local again.
             for (out.constraints[0..out.constraint_count]) |*constraint| {
-                if (constraint.kind == .foreign) constraint.inherited = false;
+                if (constraint.kind == .foreign or constraint.kind == .check) constraint.inherited = false;
             }
             out.partition_parent = parent_index;
             return;
@@ -27135,6 +27236,10 @@ pub fn Binder(comptime config: types.Config) type {
         fn attachForeignKeys(context: *const Context, parent: *const S.Table, entry: *const S.Table, out: *AlterTable) Error!void {
             for (parent.constraints[0..parent.constraint_count]) |*constraint| {
                 if (constraint.kind != .foreign) continue;
+                // CloneFkReferencing: the partitioned table may not already
+                // reference the table being attached (0A000).
+                if (constraint.ref_oid == entry.oid)
+                    return fail(context, error.UnsupportedStatement).message("cannot attach table \"{s}\" as a partition because it is referenced by foreign key \"{s}\"", .{ entry.name.slice(), constraint.name.slice() }).raise();
                 const attached = for (out.constraints[0..out.constraint_count], 0..) |*own, at| {
                     if (own.inherited or !S.sameForeignKey(parent.columns[0..parent.column_count], constraint, out.columns[0..out.count], own)) continue;
                     if (own.not_enforced != constraint.not_enforced)
@@ -28532,32 +28637,50 @@ pub fn Binder(comptime config: types.Config) type {
             const out = &bound.set_constraints;
             var slots: [K.relation_rows]usize = undefined;
             const count = visibleTables(context, &slots);
-            for (set.names[0..set.count]) |ident| {
+            for (set.names[0..set.count], set.schemas[0..set.count]) |ident, schema| {
                 const name = toName(context, ident);
+                // AfterTriggerSetState: a qualified name searches its schema;
+                // an unqualified one the search path, stopping at the first
+                // schema that has a constraint of that name.
+                const qualified = schema != null or !context.routine_path_known;
+                const single = [1]u32{if (qualified) try qualifierNamespace(context, schema) else 0};
+                const path: []const u32 = if (qualified) &single else context.relation_path orelse context.routine_path;
                 var found = false;
-                for (slots[0..count]) |slot| {
-                    const entry = &context.tables[slot];
-                    for (entry.constraints[0..entry.constraint_count]) |*constraint| {
-                        if (!types.same(constraint.name.slice(), name.slice())) continue;
-                        if (!constraint.deferrable) return error.WrongObjectType;
+                for (path) |namespace| {
+                    for (slots[0..count]) |slot| {
+                        const entry = &context.tables[slot];
+                        if (entry.namespace != namespace) continue;
+                        for (entry.constraints[0..entry.constraint_count]) |*constraint| {
+                            if (!types.same(constraint.name.slice(), name.slice())) continue;
+                            if (!constraint.deferrable) return notDeferrable(context, name.slice());
+                            if (out.count == out.names.len) return overList(context, "constraints named by one SET CONSTRAINTS", out.names.len, error.TableCapacity);
+                            out.names[out.count] = .{ .oid = entry.oid, .name = name };
+                            out.count += 1;
+                            found = true;
+                        }
+                    }
+                    // Constraint triggers are constraints too (B11 wave 5).
+                    if (context.routines) |objects| for (objects.triggers[0..objects.triggers_end]) |*trigger| {
+                        if (!trigger.live or !trigger.constraint or !trigger.stamp.visible(context.snapshot) or !types.same(trigger.name.slice(), name.slice())) continue;
+                        const owner = for (slots[0..count]) |slot| {
+                            if (context.tables[slot].oid == trigger.table_oid) break &context.tables[slot];
+                        } else null;
+                        if (owner == null or owner.?.namespace != namespace) continue;
+                        if (!trigger.deferrable) return notDeferrable(context, name.slice());
                         if (out.count == out.names.len) return overList(context, "constraints named by one SET CONSTRAINTS", out.names.len, error.TableCapacity);
-                        out.names[out.count] = .{ .oid = entry.oid, .name = name };
+                        out.names[out.count] = .{ .oid = trigger.table_oid, .name = name };
                         out.count += 1;
                         found = true;
-                    }
+                    };
+                    if (found) break;
                 }
-                // Constraint triggers are constraints too (B11 wave 5).
-                if (context.routines) |objects| for (objects.triggers[0..objects.triggers_end]) |*trigger| {
-                    if (!trigger.live or !trigger.constraint or !trigger.stamp.visible(context.snapshot) or !types.same(trigger.name.slice(), name.slice())) continue;
-                    if (!trigger.deferrable) return error.WrongObjectType;
-                    if (out.count == out.names.len) return overList(context, "constraints named by one SET CONSTRAINTS", out.names.len, error.TableCapacity);
-                    out.names[out.count] = .{ .oid = trigger.table_oid, .name = name };
-                    out.count += 1;
-                    found = true;
-                };
-                if (!found) return error.UndefinedObject;
+                if (!found) return fail(context, error.UndefinedObject).message("constraint \"{s}\" does not exist", .{name.slice()}).raise();
             }
             return;
+        }
+
+        noinline fn notDeferrable(context: *const Context, name: []const u8) Error {
+            return fail(context, error.WrongObjectType).message("constraint \"{s}\" is not deferrable", .{name}).raise();
         }
 
         /// CREATE TABLE name PARTITION OF parent FOR VALUES ...: the parent's
@@ -28597,6 +28720,7 @@ pub fn Binder(comptime config: types.Config) type {
             try clonePartitionForeignKeys(context, entry, out);
             try partitionColumnOptions(context, create, out);
             try bindNotNullElements(context, create, out);
+            try noInheritOnPartitioned(context, create, name.slice());
             try bindTableConstraints(context, create.constraints[0..create.constraint_count], &createDraft(out), false);
             out.extras.parent = entry.oid;
             out.extras.partition = try partitionBoundOf(context, entry, &create.bound, name.slice());
@@ -28756,7 +28880,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (partitionWholeRow(context, element.node, toName(context, create.name).slice(), columns)) @memset(seen[0..columns.len], true);
                     for (seen, 0..) |hit, at| if (hit and at < columns.len and columns[at].default_kind == .generated)
                         return failAt(context, error.InvalidObjectDefinition, element.start).message("cannot use generated column in partition key", .{}).detail("Column \"{s}\" is a generated column.", .{columns[at].name.slice()}).raise();
-                    try partitionExpressionShape(context, element.node, element.start);
+                    try partitionExpressionShape(context, element.node, element.start, position);
                     const text = element.expression.slice(context.source);
                     const needed = texts.len + @intFromBool(texts.len != 0) + text.len;
                     if (needed > texts.bytes.len) return error.TextCapacity;
@@ -28817,7 +28941,14 @@ pub fn Binder(comptime config: types.Config) type {
         /// Partition key expressions: no aggregates, window functions,
         /// subqueries or set-returning functions (parse analysis), no
         /// system columns; a constant is no key.
-        fn partitionExpressionShape(context: *const Context, id: u16, start: u32) Error!void {
+        fn partitionExpressionShape(context: *const Context, id: u16, start: u32, position: usize) Error!void {
+            // CheckAttributeType (CHKATYPE_IS_PARTKEY) comes first: an
+            // anonymous ROW(...) is record, an untyped literal unknown.
+            switch (context.node(id).kind) {
+                .row_constructor => return partitionKeyPseudoType(context, position, "record"),
+                .text_literal => return partitionKeyPseudoType(context, position, "unknown"),
+                else => {},
+            }
             if (try partitionExpressionWalk(context, id, start)) return;
             // ComputePartitionAttrs: mutable functions first, then a key
             // that folds to a constant.
@@ -28826,6 +28957,10 @@ pub fn Binder(comptime config: types.Config) type {
             if (!immutableExpression(context, id, false)) return fail(context, error.InvalidObjectDefinition)
                 .message("functions in partition key expression must be marked IMMUTABLE", .{}).raise();
             return fail(context, error.InvalidObjectDefinition).message("cannot use constant expression as partition key", .{}).raise();
+        }
+
+        noinline fn partitionKeyPseudoType(context: *const Context, position: usize, pseudo: []const u8) Error {
+            return fail(context, error.InvalidTableDefinition).message("partition key column {d} has pseudo-type {s}", .{ position + 1, pseudo }).raise();
         }
 
         /// True when the tree reads a column.
@@ -29128,10 +29263,13 @@ pub fn Binder(comptime config: types.Config) type {
                     for (slots[0..count]) |slot| {
                         const sibling = &context.tables[slot];
                         if (sibling.parent != parent.oid or sibling.partition.bound != .hash or skip == sibling.oid) continue;
-                        const m = sibling.partition.modulus;
-                        if (m <= bound.modulus) {
-                            if (smaller == null or m > context.tables[smaller.?].partition.modulus) smaller = slot;
-                        } else if (larger == null or m < context.tables[larger.?].partition.modulus) larger = slot;
+                        // partition_hash_bsearch: the greatest (modulus,
+                        // remainder) pair at or below the new one, and the
+                        // next pair above it.
+                        const key = hashBoundKey(sibling.partition.modulus, sibling.partition.remainder);
+                        if (key <= hashBoundKey(bound.modulus, bound.remainder)) {
+                            if (smaller == null or key > hashBoundKey(context.tables[smaller.?].partition.modulus, context.tables[smaller.?].partition.remainder)) smaller = slot;
+                        } else if (larger == null or key < hashBoundKey(context.tables[larger.?].partition.modulus, context.tables[larger.?].partition.remainder)) larger = slot;
                     }
                     if (smaller) |slot| {
                         const m = context.tables[slot].partition.modulus;
@@ -29153,6 +29291,11 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 .none => {},
             }
+        }
+
+        /// A hash bound's (modulus, remainder) order as one number.
+        fn hashBoundKey(modulus: anytype, remainder: anytype) u64 {
+            return (@as(u64, @intCast(modulus)) << 32) | @as(u64, @intCast(remainder));
         }
 
         /// Whether column `column` of a partitioned table is in its

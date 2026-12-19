@@ -27682,7 +27682,7 @@ pub fn Database(comptime config: Config) type {
             for (partition.keyColumns(), 0..) |column, position| {
                 const data_type = partition.key_types[position];
                 attrs[position] = if (column == S.expression_key) 0 else @as(i64, column) + 1;
-                classes[position] = if (partition.opclasses[position] != 0) partition.opclasses[position] else if (partition.strategy == .hash) index_catalog.hashClass(data_type) else index_operator_catalog.lookupDefaultBtreeOid(data_type) orelse 0;
+                classes[position] = if (partition.opclasses[position] != 0) partition.opclasses[position] else if (partition.strategy == .hash) index_catalog.hashClass(data_type) else index_catalog.btreeClass(data_type);
                 collations[position] = if (partition.collations[position] != 0) partition.collations[position] else collation.typeCollation(types.typeOfData(data_type));
             }
             var default_oid: u32 = 0;
@@ -29433,7 +29433,7 @@ pub fn Database(comptime config: Config) type {
                 }
                 const class = partition.opclasses[position];
                 if (class != 0) {
-                    const default_class: u32 = if (partition.strategy == .hash) index_catalog.hashClass(data_type) else index_operator_catalog.lookupDefaultBtreeOid(data_type) orelse 0;
+                    const default_class: u32 = if (partition.strategy == .hash) index_catalog.hashClass(data_type) else index_catalog.btreeClass(data_type);
                     if (class != default_class) if (opclassNameOf(class)) |name| {
                         text.add(" ");
                         text.add(name);

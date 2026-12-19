@@ -1331,7 +1331,9 @@ pub fn Parser(comptime config: types.Config) type {
                     out.all = true;
                 } else while (true) {
                     if (out.count == out.names.len) return self.overList("constraint names in one SET CONSTRAINTS", out.names.len, error.TableCapacity);
-                    out.names[out.count] = (try self.qualifiedName()).name;
+                    const named = try self.qualifiedName();
+                    out.names[out.count] = named.name;
+                    out.schemas[out.count] = named.schema;
                     out.count += 1;
                     if (!try self.takeSymbol(.comma)) break;
                 }
@@ -1362,6 +1364,22 @@ pub fn Parser(comptime config: types.Config) type {
                         if (!try self.takeRaw("partition")) return error.Syntax;
                         const child = try self.qualifiedName();
                         try self.pushAction(&out, .{ .attach_partition = .{ .table = child } });
+                        try self.finish();
+                        dest.* = .{ .alter_table = out };
+                        return;
+                    }
+                    // ALTER INDEX name ALTER [COLUMN] Iconst SET STATISTICS n
+                    // (gram.y); the binder checks the number and the column.
+                    if (self.tokens.dialect == .postgres and self.rawWord("alter")) {
+                        try self.advance();
+                        _ = try self.takeRaw("column");
+                        if (self.current.kind != .integer) return error.UnsupportedStatement;
+                        const number: ast.Ident = .{ .span = .{ .start = self.current.start, .len = self.current.len }, .len = self.current.len };
+                        try self.advance();
+                        try self.expectWord("SET");
+                        if (!try self.takeRaw("statistics")) return error.Syntax;
+                        const value: i64 = if (try self.takeWord("DEFAULT")) -1 else try self.signedInteger();
+                        try self.pushAction(&out, .{ .column_option = .{ .column = number, .option = .index_statistics, .value = value } });
                         try self.finish();
                         dest.* = .{ .alter_table = out };
                         return;
