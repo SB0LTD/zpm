@@ -29140,10 +29140,13 @@ pub fn Binder(comptime config: types.Config) type {
                     for (slots[0..count]) |slot| {
                         const sibling = &context.tables[slot];
                         if (sibling.parent != parent.oid or sibling.partition.bound != .hash or skip == sibling.oid) continue;
-                        const m = sibling.partition.modulus;
-                        if (m <= bound.modulus) {
-                            if (smaller == null or m > context.tables[smaller.?].partition.modulus) smaller = slot;
-                        } else if (larger == null or m < context.tables[larger.?].partition.modulus) larger = slot;
+                        // partition_hash_bsearch: the greatest (modulus,
+                        // remainder) pair at or below the new one, and the
+                        // next pair above it.
+                        const key = hashBoundKey(sibling.partition.modulus, sibling.partition.remainder);
+                        if (key <= hashBoundKey(bound.modulus, bound.remainder)) {
+                            if (smaller == null or key > hashBoundKey(context.tables[smaller.?].partition.modulus, context.tables[smaller.?].partition.remainder)) smaller = slot;
+                        } else if (larger == null or key < hashBoundKey(context.tables[larger.?].partition.modulus, context.tables[larger.?].partition.remainder)) larger = slot;
                     }
                     if (smaller) |slot| {
                         const m = context.tables[slot].partition.modulus;
@@ -29165,6 +29168,11 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 .none => {},
             }
+        }
+
+        /// A hash bound's (modulus, remainder) order as one number.
+        fn hashBoundKey(modulus: anytype, remainder: anytype) u64 {
+            return (@as(u64, @intCast(modulus)) << 32) | @as(u64, @intCast(remainder));
         }
 
         /// Whether column `column` of a partitioned table is in its
