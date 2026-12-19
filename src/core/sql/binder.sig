@@ -15111,6 +15111,16 @@ pub fn Binder(comptime config: types.Config) type {
             return fail(context, error.UndefinedObject).message("type \"{s}{s}\" does not exist", .{ name.slice(), if (definition.user_array) "[]" else "" }).position(identStart(definition.user_type)).raise();
         }
 
+        /// AddRelationNewConstraints: a partitioned table takes no NO
+        /// INHERIT CHECK constraint (42P16).
+        fn noInheritOnPartitioned(context: *const Context, create: anytype, table: []const u8) Error!void {
+            if (create.partition_by == .none) return;
+            for (create.constraints[0..create.constraint_count]) |*definition| {
+                if (definition.kind == .check and definition.no_inherit)
+                    return fail(context, error.InvalidTableDefinition).message("cannot add NO INHERIT constraint to partitioned table \"{s}\"", .{table}).raise();
+            }
+        }
+
         /// The pg_catalog pseudo-types (typtype 'p') a column cannot have.
         fn pseudoTypeName(name: []const u8) ?[]const u8 {
             const pseudo = [_][]const u8{ "record", "unknown", "any", "anyelement", "anyarray", "anynonarray", "anyenum", "anyrange", "anymultirange",
@@ -23347,6 +23357,7 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     if (create.inherits != null) try bindInherits(context, create, out);
                     try bindNotNullElements(context, create, out);
+                    try noInheritOnPartitioned(context, create, table_name.slice());
                     try bindTableConstraints(context, create.constraints[0..create.constraint_count], &createDraft(out), false);
                     for (out.sequences[0..out.sequence_count]) |seq| {
                         const key = &out.columns[seq.column];
@@ -28597,6 +28608,7 @@ pub fn Binder(comptime config: types.Config) type {
             try clonePartitionForeignKeys(context, entry, out);
             try partitionColumnOptions(context, create, out);
             try bindNotNullElements(context, create, out);
+            try noInheritOnPartitioned(context, create, name.slice());
             try bindTableConstraints(context, create.constraints[0..create.constraint_count], &createDraft(out), false);
             out.extras.parent = entry.oid;
             out.extras.partition = try partitionBoundOf(context, entry, &create.bound, name.slice());
