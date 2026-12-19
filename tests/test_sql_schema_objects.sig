@@ -1560,8 +1560,12 @@ fn publicationMembership() !void {
     try rejects("CREATE PUBLICATION dv FOR TABLE av", error.InvalidParameterValue, table_members, populated);
     try rejects("CREATE PUBLICATION invalid FOR TABLES IN SCHEMA pg_catalog", error.InvalidParameterValue, schema_members, "mixed|archive");
     try rejects("CREATE PUBLICATION missing FOR TABLES IN SCHEMA missing", error.UndefinedSchema, schema_members, "mixed|archive");
-    try rejects("CREATE PUBLICATION attributes FOR TABLE a(id)", error.UnsupportedStatement, table_members, populated);
+    // A column list (PostgreSQL 15, bc43e839) reaches the inheritance
+    // child too (OpenTableList copies it).
     const slot = try db.begin();
+    try statement(slot, "CREATE PUBLICATION attributes FOR TABLE a(id)");
+    try same(try rows(slot, "SELECT prrelid::regclass::text FROM pg_publication_rel r JOIN pg_publication p ON p.oid = r.prpubid WHERE pubname = 'attributes' ORDER BY 1"), "a;b");
+    try statement(slot, "DROP PUBLICATION attributes");
     try statement(slot, "DROP PUBLICATION mixed");
     db.abort(slot);
     try expect(table_members, populated);
