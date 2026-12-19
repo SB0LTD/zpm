@@ -26823,6 +26823,14 @@ pub fn Binder(comptime config: types.Config) type {
             out.extras.parent = parent.oid;
             out.extras.partition.setBound(&bound);
             for (out.columns[0..out.count]) |*column| column.inherited = true;
+            // MergeConstraintsIntoExisting: a partition's merged CHECK is
+            // no longer local (conislocal false).
+            for (out.constraints[0..out.constraint_count]) |*own| {
+                if (own.kind != .check) continue;
+                for (parent.constraints[0..parent.constraint_count]) |*constraint| {
+                    if (constraint.kind == .check and !constraint.no_inherit and types.same(own.name.slice(), constraint.name.slice())) own.inherited = true;
+                }
+            }
             out.partition_parent = parent_index;
             out.attach = true;
             out.partition_default = default_sibling;
@@ -27212,8 +27220,9 @@ pub fn Binder(comptime config: types.Config) type {
             for (out.columns[0..out.count]) |*column| column.inherited = false;
             // DetachPartitionFinalize: the clones of the parent's foreign
             // keys stay, as the table's own.
+            // RemoveInheritance: inherited CHECKs become local again.
             for (out.constraints[0..out.constraint_count]) |*constraint| {
-                if (constraint.kind == .foreign) constraint.inherited = false;
+                if (constraint.kind == .foreign or constraint.kind == .check) constraint.inherited = false;
             }
             out.partition_parent = parent_index;
             return;
