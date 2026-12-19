@@ -7511,7 +7511,7 @@ pub fn Database(comptime config: Config) type {
             const ddl_mark = self.ddl.len;
             defer self.ddl.len = ddl_mark;
             var bound: B.Bound = undefined;
-            _ = try self.bindFamily(original, mode, root, snap, &bound, through);
+            const root_source = try self.bindFamily(original, mode, root, snap, &bound, through);
             const is_update = bound == .update;
             const returning = if (is_update) bound.update.returning.count else bound.delete.returning.count;
             // UPDATE OF triggers read the SET list as the root numbers it.
@@ -7528,6 +7528,13 @@ pub fn Database(comptime config: Config) type {
             const event: u8 = if (is_update) routine_catalog.tg_update else routine_catalog.tg_delete;
             const command: CommandTag = if (is_update) .update else .delete;
             try self.lockTable(slot, root, .row_exclusive);
+            // WITH (INSERT / UPDATE / DELETE ... RETURNING) UPDATE / DELETE
+            // of a family: the WITH entries run once, first, as for a plain
+            // table; each member's binding reads their captured rows.
+            if (self.workspace.plans.dml_len != 0) {
+                try self.lockSources(slot);
+                try self.modifyingCtes(slot, root_source, snap);
+            }
             if (try self.insteadNothing(root, if (is_update) '2' else '4', returning != 0, snap)) {
                 self.outcome = .{ .affected = 0, .command = command };
                 return;
