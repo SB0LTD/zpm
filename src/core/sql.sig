@@ -2219,6 +2219,11 @@ pub fn Database(comptime config: Config) type {
             // Blocks a FOR UPDATE / SHARE reaches through a view
             // (markQueryForLocking): their relations need UPDATE too.
             var locked_blocks: std.StaticBitSet(types.queryBlocks(config)) = .empty;
+            // The first relation the role may not read: the executor's
+            // privilege check (ExecCheckPermissions) comes after the
+            // rewriter has expanded every view and policy, so a policy
+            // recursion (42P17) is found first.
+            var denied_slot: ?usize = null;
             var length: usize = 0;
             // REFRESH MATERIALIZED VIEW reads the stored query the same way.
             if (bound_statement.* == .refresh_view) {
@@ -2329,7 +2334,7 @@ pub fn Database(comptime config: Config) type {
                             }
                         }
                         const first_secured = pool.query_len;
-                        const secured = try secureItem(db, workspace, &length, source, item_role, session.row_security, found, item.only, own, snap);
+                        const secured = try secureItem(db, workspace, &length, source, item_role, session.row_security, found, item.only, own, &denied_slot, snap);
                         if (secured != ast.none) {
                             const oid = tables[found.slot].oid;
                             var ancestor: u16 = @intCast(block);
@@ -2439,6 +2444,7 @@ pub fn Database(comptime config: Config) type {
                     }
                 }
             }
+            if (denied_slot) |slot| return db.relationDenied(slot);
             workspace.expansion_used = length;
             // A user aggregate call (round 2) needs the general engine.
             if (length == 0 and pool.complex and bound_statement.* == .select) {
@@ -4340,6 +4346,11 @@ pub fn Database(comptime config: Config) type {
         /// NOTICE when it succeeds).
         cascade_count: usize = 0,
         cascade_used: usize = 0,
+        /// A multi-object DROP (dropList) collects its items' lines into
+        /// the one NOTICE of the statement (reportDependentObjects): its
+        /// items keep the lines (.hold), the last one sends them before
+        /// its sql_drop / ddl_command_end triggers fire (.last).
+        cascade_hold: enum(u8) { none, hold, last } = .none,
         cascade_bytes: [config.message_bytes]u8 = undefined,
         /// Temporary schemas (pg_temp_N, B11 wave 5, F531): one per session
         /// holding temporary relations (Config.temp_sessions).
@@ -7394,6 +7405,9 @@ pub fn Database(comptime config: Config) type {
             var context = self.bindContext(source, mode, snap);
             context.stored_source_start = original.len;
             context.family_target = member;
+            // The member's column reads decide its SELECT policies
+            // (secureNewRows).
+            if (!self.privilegedRole(snap)) context.column_reads = &self.workspace.column_reads;
             try B.bindInto(&context, &statement_copy, bound);
             switch (bound.*) {
                 .update, .delete, .merge => {},
@@ -9134,6 +9148,16 @@ pub fn Database(comptime config: Config) type {
             // a last forward run reports the first missing name.
             var reversed = false;
             var last_run = false;
+            // The items' `drop cascades to` lines make one NOTICE, sent
+            // when the whole list has been dropped.
+            self.cascade_count = 0;
+            self.cascade_used = 0;
+            self.cascade_hold = .hold;
+            defer {
+                self.cascade_hold = .none;
+                self.cascade_count = 0;
+                self.cascade_used = 0;
+            }
             restart: while (true) {
                 done = @splat(false);
                 remaining = list.count;
@@ -9177,7 +9201,13 @@ pub fn Database(comptime config: Config) type {
                         item_options.event_start = options.event_start and !started;
                         item_options.event_end = options.event_end and remaining == 1;
                         started = true;
+                        const cascade_count = self.cascade_count;
+                        const cascade_used = self.cascade_used;
+                        self.cascade_hold = if (remaining == 1) .last else .hold;
                         self.statement(slot, self.drop_item_text[0..length], result, item_options) catch |err| {
+                            // A failed item's lines are not the statement's.
+                            self.cascade_count = cascade_count;
+                            self.cascade_used = cascade_used;
                             if (err == error.WouldBlock) {
                                 self.abortStatement(slot);
                                 tx.pin = null;
@@ -9203,6 +9233,8 @@ pub fn Database(comptime config: Config) type {
                             if (err == error.TableNotFound and (dropped_any or reversed) and !cascade_list and !last_run) {
                                 M.abortSlice(self, slot, write_start, lock_start);
                                 self.clearMessages();
+                                self.cascade_count = 0;
+                                self.cascade_used = 0;
                                 if (reversed) last_run = true;
                                 reversed = !reversed;
                                 started = false;
@@ -9249,6 +9281,8 @@ pub fn Database(comptime config: Config) type {
                 }
                 return failure orelse error.DependentObjects;
             }
+            self.cascade_hold = .none;
+            self.flushCascade();
         }
 
         /// CREATE SCHEMA's elements (ddl-alter, wave 5), ordered as
@@ -19298,6 +19332,13 @@ pub fn Database(comptime config: Config) type {
                 const o = &self.catalog_objects.items[index];
                 if (o.kind != .policy or !O.visible(o, s) or o.xmax.epoch != 0) continue;
                 if (std.mem.indexOfScalar(u32, o.roleList(), role) == null) continue;
+                // Only the table's owner changes its policies: anyone else
+                // leaves the policy as it is (01006).
+                if (!self.catalog_objects.ownsTable(self.session.role, o.target, s)) {
+                    const table_name = if (self.visibleTableSlot(o.target, s)) |table_slot| self.tables[table_slot].name.slice() else "";
+                    self.notice(.warning).state("01006").message("role \"{s}\" could not be removed from policy \"{s}\" for table \"{s}\"", .{ self.catalog_objects.roleName(role, s) orelse "", o.name.slice(), table_name }).send();
+                    continue;
+                }
                 if (self.catalog_objects.pendingConflict(o, s)) |other| return self.objectPark(slot, other);
                 var next = o.*;
                 next.role_count = 0;
@@ -21983,6 +22024,17 @@ pub fn Database(comptime config: Config) type {
             if (!self.catalog_objects.tablePrivileges(self.session.role, self.tables[table_slot].oid, wanted, snap)) return self.relationDenied(table_slot);
         }
 
+        /// DoCopy's ExecCheckPermissions: `wanted` on the table, or on
+        /// every column the COPY reads or fills.
+        fn needCopyColumns(self: *const Self, bound: *const B.Copy, wanted: u32, snap: Snapshot) Error!void {
+            const oid = self.tables[bound.table].oid;
+            if (self.catalog_objects.tablePrivileges(self.session.role, oid, wanted, snap)) return;
+            if (bound.count == 0) return self.relationDenied(bound.table);
+            for (bound.mapping[0..bound.count]) |column| {
+                if (self.catalog_objects.columnPrivilegeMask(self.session.role, oid, column, snap) & wanted != wanted) return self.relationDenied(bound.table);
+            }
+        }
+
         /// DROP INDEX: "must be owner of index" names the index the
         /// statement drops (the one the bound extras no longer hold).
         fn needIndexOwner(self: *const Self, alter: anytype, snap: Snapshot) Error!void {
@@ -22166,8 +22218,11 @@ pub fn Database(comptime config: Config) type {
                         .delete => |*delete| try self.deletePrivileges(delete, snap),
                     };
                 },
+                // Inherited children are checked through their parent only
+                // (ExecuteTruncate skips truncate_check_perms for them).
                 .truncate => |*truncate| {
-                    for (truncate.tables[0..truncate.count]) |table_slot| try self.needTable(table_slot, CO.priv_truncate, snap);
+                    for (truncate.tables[0..truncate.named]) |table_slot| try self.needTable(table_slot, CO.priv_truncate, snap);
+                    for (truncate.tables[truncate.cascaded..truncate.count]) |table_slot| try self.needTable(table_slot, CO.priv_truncate, snap);
                 },
                 // ExecCheckPermissions over MERGE's target: UPDATE on the
                 // assigned columns, INSERT on the inserted ones, DELETE on
@@ -22324,11 +22379,14 @@ pub fn Database(comptime config: Config) type {
             self.workspace.security_part_count = 0;
             const role = self.session.role;
             if (self.privilegedRole(snap)) return;
-            // A new row the statement also reads (RETURNING; an UPDATE's
-            // WHERE) must pass the SELECT policies too (ddl-dml, wave 4).
+            // A new row the statement also reads (RETURNING; an UPDATE
+            // reading the target's columns: its perminfo asks ACL_SELECT)
+            // must pass the SELECT policies too (ddl-dml, wave 4). The
+            // bound WHERE also holds the policies' own quals, which read
+            // without SELECT (withSecurity).
             const goal: struct { table: usize, command: CO.Command, reads: bool } = switch (bound.*) {
                 .insert => |*insert| .{ .table = insert.table, .command = .insert, .reads = insert.returning.count != 0 or insert.conflict.action == .update },
-                .update => |*update| .{ .table = update.table, .command = .update, .reads = update.where != ast.none or update.returning.count != 0 },
+                .update => |*update| .{ .table = update.table, .command = .update, .reads = update.returning.count != 0 or self.workspace.column_reads.columns[update.table].count() != 0 },
                 .merge => |*merge| return self.secureMerge(merge, source, snap),
                 .query => return self.secureQueryRows(snap),
                 else => return,
@@ -22546,7 +22604,7 @@ pub fn Database(comptime config: Config) type {
         /// names (not one a view or an expansion introduced: those run with
         /// the view owner's rights, the bootstrap superuser). Returns the
         /// derived query replacing it under row security, or none.
-        fn secureItem(db: *const Self, workspace: *Workspace, length: *usize, source: []const u8, role: u32, row_security: bool, found: K.Found, only: bool, columns: bool, snap: Snapshot) Error!u16 {
+        fn secureItem(db: *const Self, workspace: *Workspace, length: *usize, source: []const u8, role: u32, row_security: bool, found: K.Found, only: bool, columns: bool, denied_slot: *?usize, snap: Snapshot) Error!u16 {
             if (found.kind == 'S') {
                 // SELECT on the sequence (privileges lane).
                 if (db.sequencePrivileges(found.slot, role, snap) & CO.priv_select == 0) return db.denied("permission denied for sequence {s}", .{db.seqs[found.slot].name.slice()});
@@ -22560,8 +22618,9 @@ pub fn Database(comptime config: Config) type {
             if (!db.catalog_objects.tablePrivileges(role, table.oid, CO.priv_select, snap)) {
                 // SELECT on some column admits the item; the columns it
                 // reads are checked after binding (privileges lane).
-                if (!db.catalog_objects.anyColumnGrant(role, table.oid, table.column_count, CO.priv_select, snap)) return db.relationDenied(found.slot);
-                if (columns) workspace.column_reads.checked.set(found.slot);
+                if (!db.catalog_objects.anyColumnGrant(role, table.oid, table.column_count, CO.priv_select, snap)) {
+                    if (denied_slot.* == null) denied_slot.* = found.slot;
+                } else if (columns) workspace.column_reads.checked.set(found.slot);
             }
             if (!secured) return ast.none;
             if (length.* == 0) {
@@ -24946,6 +25005,7 @@ pub fn Database(comptime config: Config) type {
                 .pg_extension => try self.objectRowsPgExtension(snapshot, view, sink),
                 .pg_tables => try self.objectRowsPgTables(snapshot, view, sink),
                 .pg_sequences => try self.objectRowsPgSequences(snapshot, sink),
+                .pg_shdepend => try self.objectRowsPgShdepend(snapshot, sink),
                 else => {},
             }
         }
@@ -25302,6 +25362,59 @@ pub fn Database(comptime config: Config) type {
                         }
         }
 
+
+        /// pg_shdepend: an object's dependencies on roles. Owners ('o'),
+        /// default privileges' grantees ('a') and policy roles ('r');
+        /// pinned roles (the bootstrap superuser, predefined roles) have
+        /// no rows (IsPinnedObject).
+        noinline fn objectRowsPgShdepend(self: *const Self, snapshot: Snapshot, sink: *X.RowSink) Error!void {
+            const database = self.currentDatabaseOid();
+            const ShdependRow = struct {
+                fn add(out: *X.RowSink, dbid: u32, class: u32, object: u32, role: u32, kind: u8) Error!void {
+                    if (role < first_unpinned_oid) return;
+                    try out.add(&.{ intCell(dbid), intCell(class), intCell(object), intCell(0), intCell(CO.class_authid), intCell(role), .{ .pg_internal_char = kind } });
+                }
+            };
+            for (&self.schemas) |*schema| {
+                if (schema.live and schema.dead_csn == 0) try ShdependRow.add(sink, database, CO.class_namespace, schema.oid, self.schemaOwner(schema, snapshot), 'o');
+            }
+            for (&self.seqs, 0..) |*seq, index| {
+                if (!seq.live or seq.dead_csn != 0 or self.catalog.findIn(seq.namespace, seq.name.slice(), snapshot) == null) continue;
+                try ShdependRow.add(sink, database, CO.class_relation, seq.oid, self.sequenceOwner(index, snapshot), 'o');
+            }
+            for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
+                if (routine.live and routine.stamp.visible(snapshot)) try ShdependRow.add(sink, database, CO.class_proc, routine.oid, routine.owner, 'o');
+            }
+            const default_acl_class = catalog_module.bootstrapRelationOid(.pg_default_acl).?;
+            for (&self.catalog_objects.items) |*o| {
+                if (!O.visible(o, snapshot)) continue;
+                switch (o.kind) {
+                    .relation => if (self.visibleTableSlot(o.target, snapshot) != null) try ShdependRow.add(sink, database, CO.class_relation, o.target, o.owner, 'o'),
+                    .domain, .enum_type, .composite_type, .range_type, .base_type => try ShdependRow.add(sink, database, CO.class_type, o.oid, o.owner, 'o'),
+                    .policy => for (o.roleList(), 0..) |role, at| {
+                        if (std.mem.indexOfScalar(u32, o.roleList()[0..at], role) == null) try ShdependRow.add(sink, database, CO.class_policy, o.oid, role, 'r');
+                    },
+                    // updateAclDependencies: the grantees of a default ACL
+                    // other than its owner (the grantor).
+                    .default_acl => if (o.oid < change_log.first_oid and o.grantee != o.target) {
+                        for (&self.catalog_objects.items) |*parent| {
+                            if (parent.kind != .default_acl or parent.oid < change_log.first_oid or parent.text_len == 0 or parent.text[0] != o.oid or
+                                parent.target != o.target or parent.sub != o.sub or !O.visible(parent, snapshot)) continue;
+                            try ShdependRow.add(sink, database, default_acl_class, parent.oid, o.grantee, 'a');
+                            break;
+                        }
+                    },
+                    .routine_default_acl, .large_object_default_acl => if (o.oid == 0 and o.grantee != o.target) {
+                        for (&self.catalog_objects.items) |*parent| {
+                            if (parent.kind != o.kind or parent.oid == 0 or parent.target != o.target or parent.sub != o.sub or !O.visible(parent, snapshot)) continue;
+                            try ShdependRow.add(sink, database, default_acl_class, parent.oid, o.grantee, 'a');
+                            break;
+                        }
+                    },
+                    else => {},
+                }
+            }
+        }
 
         /// pg_sequences (system_views.sql): every sequence but other
         /// sessions' temporary ones; last_value is pg_sequence_last_value
@@ -27819,6 +27932,42 @@ pub fn Database(comptime config: Config) type {
                     try dependencyRow(sink, operator_class, object.oid, CO.class_proc, function, 0, 'n');
                 }
             }
+            // CreatePolicy: the policy goes with its table ('a'); the
+            // relations its expressions read are normal dependencies
+            // (recordDependencyOnExpr, one row per relation).
+            for (&self.catalog_objects.items) |*object| {
+                if (!object.used or object.kind != .policy or !O.visible(object, snapshot) or object.xmax.epoch != 0) continue;
+                try dependencyRow(sink, CO.class_policy, object.oid, relation, object.target, 0, 'a');
+                var read: [config.relations]u32 = undefined;
+                for (self.policyReadRelations(object, pool, snapshot, &read)) |oid| try dependencyRow(sink, CO.class_policy, object.oid, relation, oid, 0, 'n');
+            }
+        }
+
+        /// The relations a stored policy's expressions name in a FROM
+        /// clause, each once (their stored text qualifies relations
+        /// outside public).
+        fn policyReadRelations(self: *const Self, policy: *const O.Object, pool: *A.Pool, snap: Snapshot, out: *[config.relations]u32) []const u32 {
+            var count: usize = 0;
+            for ([_][]const u8{ policy.usingText(), policy.checkText() }) |text| {
+                if (text.len == 0 or std.mem.indexOf(u8, text, "SELECT") == null) continue;
+                const mark = markPool(pool);
+                defer resetPool(pool, mark);
+                _ = P.parseExpression(text, pool) catch continue;
+                for (pool.queries[mark.query_len..pool.query_len]) |*query| {
+                    for (query.items[0..query.item_count]) |*item| {
+                        if (item.query != ast.none or item.name.len == 0) continue;
+                        const schema_name: ?Name = if (item.schema) |schema| identName(text, schema) else null;
+                        const namespace = namespaceFor(&self.catalog, if (schema_name) |*name| name.slice() else null, snap) orelse continue;
+                        const name = identName(text, item.name);
+                        const found = self.catalog.findIn(namespace, name.slice(), snap) orelse continue;
+                        const oid = if (found.kind == 'S') self.seqs[found.slot].oid else self.tables[found.slot].oid;
+                        if (std.mem.indexOfScalar(u32, out[0..count], oid) != null or count == out.len) continue;
+                        out[count] = oid;
+                        count += 1;
+                    }
+                }
+            }
+            return out[0..count];
         }
 
         /// FirstUnpinnedObjectId: objects below it are pinned (no pg_depend rows).
@@ -27851,7 +28000,7 @@ pub fn Database(comptime config: Config) type {
                 .pg_default_acl, .pg_largeobject_metadata, .pg_roles, .pg_authid, .pg_auth_members, .pg_user, .pg_shadow, .pg_group,
                 .pg_db_role_setting, .pg_description, .pg_shdescription,
                 .pg_foreign_data_wrapper, .pg_foreign_server, .pg_publication, .pg_publication_rel,
-                .pg_publication_namespace, .pg_statistic_ext, .pg_extension, .pg_tables, .pg_user_mapping, .pg_sequences,
+                .pg_publication_namespace, .pg_statistic_ext, .pg_extension, .pg_tables, .pg_user_mapping, .pg_sequences, .pg_shdepend,
                 => self.catalogObjectRows(session_values, snapshot, view, sink),
                 .pg_available_extensions => self.objectRowsAvailableExtensions(snapshot, sink),
                 else => self.fillSchemaViewRows(session_values, snapshot, pool, view, sink),
@@ -33244,6 +33393,7 @@ pub fn Database(comptime config: Config) type {
         /// reportDependentObjects' NOTICE: the one object, or the count
         /// with every line in DETAIL.
         fn flushCascade(self: *Self) void {
+            if (self.cascade_hold == .hold) return;
             defer {
                 self.cascade_count = 0;
                 self.cascade_used = 0;
@@ -34930,6 +35080,9 @@ pub fn Database(comptime config: Config) type {
                 info.typmods[field] = table.columns[column].typmod;
             }
             if (copy.direction == .to) {
+                // DoCopy checks the role's privileges before row security
+                // (check_enable_rls): 42501 for the table comes first.
+                if (!self.privilegedRole(snap)) try self.needCopyColumns(&bound, CO.priv_select, snap);
                 var used: usize = 0;
                 try appendText(select, &used, "SELECT ");
                 for (bound.mapping[0..bound.count], 0..) |column, field| {
@@ -35152,7 +35305,7 @@ pub fn Database(comptime config: Config) type {
             const bound = try B.bindCopy(&context, &copy, false);
             try self.lockTable(slot, bound.table, .row_exclusive);
             if (!self.privilegedRole(snap)) {
-                try self.needTable(bound.table, CO.priv_insert, snap);
+                try self.needCopyColumns(&bound, CO.priv_insert, snap);
                 // COPY FROM is not supported with row-level security (0A000).
                 if (try self.checkRowSecurity(self.session.role, self.tables[bound.table].oid, self.session.row_security, snap))
                     return self.raiseWith(error.UnsupportedStatement).message("COPY FROM not supported with row-level security", .{})
@@ -35218,8 +35371,10 @@ pub fn Database(comptime config: Config) type {
             self.messageStorage();
             self.session.report = &self.messages;
             self.pending_notices.clear();
-            self.cascade_count = 0;
-            self.cascade_used = 0;
+            if (self.cascade_hold == .none) {
+                self.cascade_count = 0;
+                self.cascade_used = 0;
+            }
             // A statement starts with the whole XML scratch region free.
             self.xml_region = .{ .bytes = &self.xml_backing };
             self.session.xml_scratch = &self.xml_region;
@@ -43566,6 +43721,9 @@ pub fn Database(comptime config: Config) type {
             if (tag) |name| if (options.event_start and !options.@"resume") try self.fireEventTriggers(slot, .ddl_command_start, name, snap, &state);
             if (routine) try self.routineBody(slot, source, snap, result) else try self.body(slot, source, parsed, snap, result, body_options);
             if (tag) |name| if (options.event_end) {
+                // reportDependentObjects' NOTICE goes out as the objects are
+                // deleted, before the command's sql_drop triggers fire.
+                self.flushCascade();
                 state.after = self.routineSnapshot(slot, false);
                 // sql_drop after a command that dropped objects (EventTriggerSQLDrop).
                 if (ET.dropping(name)) try self.fireEventTriggers(slot, .sql_drop, name, state.after, &state);

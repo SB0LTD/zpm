@@ -95,7 +95,10 @@ pub const View = enum(u8) { pg_type, pg_namespace, pg_class, pg_attribute, pg_in
     // User mappings (round 6, catalog lane).
     pg_user_mapping,
     // system_views.sql's pg_sequences (round 7).
-    pg_sequences };
+    pg_sequences,
+    // Dependencies on roles (shared objects): owners, ACL grantees and
+    // policy roles (round 9).
+    pg_shdepend };
 
 /// The server_version the PostgreSQL wire reports (src/db/store.sig) and
 /// version()'s text: PostgreSQL's format with this build's target.
@@ -1344,6 +1347,10 @@ const pg_depend_columns = [_]ViewColumn{
     col("classid", .oid), col("objid", .oid), col("objsubid", .int4),
     col("refclassid", .oid), col("refobjid", .oid), col("refobjsubid", .int4), col("deptype", .pg_internal_char),
 };
+const pg_shdepend_columns = [_]ViewColumn{
+    col("dbid", .oid), col("classid", .oid), col("objid", .oid), col("objsubid", .int4),
+    col("refclassid", .oid), col("refobjid", .oid), col("deptype", .pg_internal_char),
+};
 const pg_statistic_ext_columns = [_]ViewColumn{
     col("oid", .oid), col("stxrelid", .oid), col("stxname", .name), col("stxnamespace", .oid),
     col("stxowner", .oid), col("stxstattarget", .int2), col("stxkeys", .text), col("stxkind", text_array), col("stxexprs", .text),
@@ -1591,6 +1598,7 @@ pub fn viewColumns(view: View) []const ViewColumn {
         .pg_index => &pg_index_columns,
         .pg_constraint => &pg_constraint_columns,
         .pg_depend => &pg_depend_columns,
+        .pg_shdepend => &pg_shdepend_columns,
         .pg_statistic_ext => &pg_statistic_ext_columns,
         .pg_attrdef => &pg_attrdef_columns,
         .pg_sequence => &pg_sequence_columns,
@@ -1671,7 +1679,7 @@ pub fn findView(schema: ?[]const u8, name: []const u8) ?View {
         .pg_init_privs, .pg_cast, .pg_transform, .pg_language, .pg_operator, .pg_opclass, .pg_opfamily, .pg_ts_parser, .pg_ts_template, .pg_ts_dict, .pg_ts_config, .pg_default_acl, .pg_conversion, .pg_range, .pg_event_trigger, .pg_partitioned_table, .pg_subscription,
         .pg_seclabel, .pg_shseclabel, .pg_seclabels, .pg_db_role_setting, .pg_amop, .pg_amproc, .pg_largeobject, .pg_largeobject_metadata, .pg_parameter_acl,
         .pg_user, .pg_shadow, .pg_group, .pg_aggregate,
-        .pg_cursors, .pg_prepared_statements, .pg_ts_config_map, .pg_user_mapping, .pg_sequences,
+        .pg_cursors, .pg_prepared_statements, .pg_ts_config_map, .pg_user_mapping, .pg_sequences, .pg_shdepend,
         .pg_stat_activity, .pg_locks, .pg_stat_all_tables, .pg_stat_user_tables, .pg_statio_all_tables, .pg_statio_user_tables,
         .pg_stat_database, .pg_stat_all_indexes, .pg_stat_user_indexes, .pg_statio_all_indexes, .pg_statio_user_indexes,
         .pg_available_extensions };
@@ -1734,6 +1742,7 @@ pub const bootstrap_relations = [_]struct { view: View, oid: u32 }{
     .{ .view = .pg_ts_config_map, .oid = 3603 },
     .{ .view = .pg_tablespace, .oid = 1213 }, .{ .view = .pg_foreign_table, .oid = 3118 },
     .{ .view = .pg_authid, .oid = 1260 }, .{ .view = .pg_auth_members, .oid = 1261 },
+    .{ .view = .pg_shdepend, .oid = 1214 },
     .{ .view = .pg_database, .oid = 1262 }, .{ .view = .pg_foreign_server, .oid = 1417 },
     .{ .view = .pg_user_mapping, .oid = 1418 },
     .{ .view = .pg_sequence, .oid = 2224 }, .{ .view = .pg_foreign_data_wrapper, .oid = 2328 },

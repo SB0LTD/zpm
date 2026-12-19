@@ -1037,7 +1037,11 @@ pub fn Binder(comptime config: types.Config) type {
         pub const CreateSchema = struct { name: V.Name, owner: ?V.Name = null, owner_special: u8 = 0, elements: []const u8 = "" };
 
         /// TRUNCATE targets: distinct table slots in statement order.
-        pub const Truncate = struct { tables: [config.tables]types.TableSlot(config) = undefined, count: usize = 0, restart_identity: bool = false };
+        pub const Truncate = struct { tables: [config.tables]types.TableSlot(config) = undefined, count: usize = 0, restart_identity: bool = false,
+            /// tables[0..named] are the listed ones, tables[cascaded..count]
+            /// CASCADE's: inherited children between them are checked
+            /// through their parent only (ExecuteTruncate).
+            named: usize = 0, cascaded: usize = 0 };
 
         pub const NamespaceUsage = struct {
             ptr: *const anyopaque,
@@ -9363,11 +9367,39 @@ pub fn Binder(comptime config: types.Config) type {
             sub.source = text;
             sub.policy_views = true;
             const id = try P.parseExpression(text, context.pool);
+            try policyCalls(&sub, id);
             const scope = tableScope(&sub, table);
             try typeExpr(&sub, &scope, id);
             try booleanArgument(&sub, id);
             markStoredSources(&sub, id, -1);
             return id;
+        }
+
+        /// EXPR_KIND_POLICY's placement errors (parse_agg.c, parse_func.c):
+        /// aggregate, window and set-returning calls of the expression's
+        /// own level (a subquery has its own). CreatePolicy's parse state
+        /// has no source text, so the error carries no position.
+        fn policyCalls(context: *const Context, id: u16) Error!void {
+            if (id == none) return;
+            const n = context.node(id);
+            switch (n.kind) {
+                .scalar_subquery, .exists_subquery, .in_subquery => return,
+                else => {},
+            }
+            try policyCalls(context, n.a);
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = context.node(item).next) try policyCalls(context, item);
+            } else try policyCalls(context, n.b);
+            try policyCalls(context, n.c);
+            const call = n.kind == .aggregate or n.kind == .function;
+            if (!call or n.name.len == 0) return;
+            const name = toName(context, n.name);
+            if (n.window != none) return fail(context, error.WindowingError).message("window functions are not allowed in policy expressions", .{}).raise();
+            if (n.kind == .aggregate or P.builtinAggregateName(name.slice()))
+                return fail(context, error.GroupingError).message("aggregate functions are not allowed in policy expressions", .{}).raise();
+            if (setReturningName(name.slice()))
+                return fail(context, error.UnsupportedStatement).message("set-returning functions are not allowed in policy expressions", .{}).raise();
         }
 
         /// Whether expression `id` holds a subquery (policy texts deparse
@@ -9515,6 +9547,13 @@ pub fn Binder(comptime config: types.Config) type {
                     // resolves ON CONSTRAINT through pg_constraint only (42704).
                     return error.UndefinedObject;
                 };
+                // transformOnConflictArbiter: the constrained columns need
+                // SELECT, as an inference list naming them would.
+                if (context.column_reads) |reads| switch (out.arbiter) {
+                    .primary => if (entry.primary_column) |column| reads.note(index, column),
+                    .constraint => |position| for (entry.constraints[position].keyColumns()) |column| reads.note(index, column),
+                    else => {},
+                };
             } else if (conflict.columns.len + conflict.expressions.len != 0) {
                 var used: [config.columns]bool = @splat(false);
                 for (context.pool.namesOf(conflict.columns)) |ident| {
@@ -9525,6 +9564,8 @@ pub fn Binder(comptime config: types.Config) type {
                         return fail(context, err).message("column \"{s}\" does not exist", .{toName(context, ident).slice()}).position(identStart(ident)).raise();
                     };
                     used[column] = true;
+                    // An inference element reads its column (SELECT).
+                    if (context.column_reads) |reads| reads.note(index, column);
                 }
                 if (conflict.expressions.len != 0) {
                     // Expression elements infer a unique expression index
@@ -29435,6 +29476,7 @@ pub fn Binder(comptime config: types.Config) type {
                     out.count += 1;
                 }
             }
+            out.named = out.count;
             var slots: [K.relation_rows]usize = undefined;
             const count = visibleTables(context, &slots);
             var position: usize = 0;
@@ -29462,6 +29504,7 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                 }
             }
+            out.cascaded = out.count;
             // CASCADE (ExecuteTruncate): rounds of the tables with a
             // foreign key to a listed one, each round in OID order, each
             // named in a NOTICE; a partitioned one brings its partitions.
