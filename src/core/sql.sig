@@ -36734,6 +36734,19 @@ pub fn Database(comptime config: Config) type {
                 try sink.add(&.{ try objectTextCell(cursor.name.slice()), try definitionCell(declared, sink), boolCell(cursor.hold), boolCell(cursor.binary),
                     boolCell(cursor.scroll), if (cursor.created_us) |us| Cell{ .timestamptz = us } else .null_value });
             }
+            // A routine's OPEN being set up: PostgreSQL's portal exists
+            // (PORTAL_DEFINED) while its query plans and starts.
+            if (self.portal_staging) |staging| if (!staging.done) {
+                try sink.add(&.{ try objectTextCell(staging.name), try definitionCell(staging.text, sink), boolCell(false), boolCell(false),
+                    boolCell(staging.scroll orelse false), .null_value });
+            };
+        }
+
+        /// PortalDrop of a portal being set up (24000).
+        fn stagingPortalDrop(self: *Self, name: []const u8) Error!void {
+            const staging = self.portal_staging orelse return;
+            if (staging.done or !std.mem.eql(u8, staging.name, name)) return;
+            return self.raiseWith(error.InvalidCursorState).message("cannot drop portal \"{s}\" while it is being set up", .{name}).raise();
         }
 
         /// pg_prepared_statements: this session's PREPAREd statements and
@@ -38691,6 +38704,7 @@ pub fn Database(comptime config: Config) type {
                     } else {
                         var name: ControlText = .{};
                         try decodeIdent(source, close.name, &name);
+                        try self.stagingPortalDrop(name.slice());
                         const index = self.cursors.find(state.id, name.slice()) orelse return self.cursorMissing(name.slice());
                         self.closeCursor(index);
                     }
@@ -47974,6 +47988,7 @@ pub fn Database(comptime config: Config) type {
 
         /// CLOSE (34000 when the portal is not open).
         pub fn routineCursorClose(self: *Self, name: []const u8) Error!void {
+            try self.stagingPortalDrop(name);
             const state = self.sessionState();
             const index = self.cursors.find(state.id, name) orelse return error.PortalNotFound;
             self.closeCursor(index);
