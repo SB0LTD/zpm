@@ -321,6 +321,10 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
                     var zero = false;
                     for (cells[0..count]) |*cell| zero = zero or argumentSign(cell) == 0;
                     _ = report.begin(err).message("cannot take logarithm of {s}", .{if (zero) "zero" else "a negative number"});
+                    // log(numeric) and log10(numeric) are the SQL function
+                    // `select pg_catalog.log(10, $1)` (pg_proc.dat).
+                    if ((n.func == .log or n.func == .log10) and count == 1 and cells[0] == .numeric)
+                        report.appendPrint(.context, "SQL function \"{s}\" statement 1", .{if (n.func == .log) "log" else "log10"});
                 },
                 error.InvalidArgumentForPowerFunction => if (n.func == .power and count == 2) {
                     if (argumentSign(&cells[0]) == 0) {
