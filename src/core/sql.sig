@@ -25996,8 +25996,10 @@ pub fn Database(comptime config: Config) type {
                 op_name.has_schema = true;
                 op_name.schema = schema;
             }
-            const found = self.operatorLookup(&op_name, args[0], args[1], self.seq_snap) catch |err| {
-                if (!strict and err == error.UndefinedSchema) return null;
+            // LookupExplicitNamespace(missing_ok): a missing schema finds
+            // no operator ("operator does not exist", not 3F000).
+            const found = self.operatorLookup(&op_name, args[0], args[1], self.seq_snap) catch |err| blk: {
+                if (err == error.UndefinedSchema) break :blk null;
                 return err;
             };
             if (found) |operator| return operator.oid;
