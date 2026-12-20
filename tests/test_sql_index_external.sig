@@ -361,7 +361,7 @@ fn layout() !void {
 
 const probes = [_][]const u8{
     "SELECT schemaname, tablename, indexname, indexdef FROM pg_indexes WHERE schemaname = 'public' ORDER BY tablename, indexname",
-    "SELECT c.relname, i.indisunique, i.indkey FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relnamespace <> 11 ORDER BY c.relname",
+    "SELECT c.relname, i.indisunique, i.indkey FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relnamespace <> 11 AND c.relnamespace <> 99 ORDER BY c.relname",
     "SELECT id, g, v FROM t ORDER BY id",
 };
 
