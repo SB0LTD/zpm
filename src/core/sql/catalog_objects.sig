@@ -1378,6 +1378,9 @@ pub const Statement = union(enum) {
     drop_user_mapping: UserMapping,
     create_server: Server,
     drop_server: Drop,
+    /// DROP FOREIGN TABLE (round 11, deps lane): no foreign table can be
+    /// created, so each name is missing or another kind of relation.
+    drop_foreign_table: DropTypes,
     create_publication: Publication,
     drop_publication: Drop,
     create_statistics: Statistics,
@@ -1683,7 +1686,11 @@ fn parseStatement(p: *Parser, source: []const u8, dialect: types.Dialect) Error!
                 try p.expect("wrapper");
                 return .{ .drop_fdw = try p.dropList() };
             }
-            if (p.word("table")) return error.UnsupportedStatement;
+            if (p.word("table")) {
+                if (dialect != .postgres) return error.UnsupportedStatement;
+                try p.advance();
+                return .{ .drop_foreign_table = try p.dropQualifiedList() };
+            }
             return error.Syntax;
         }
         if (try p.take("server")) return .{ .drop_server = try p.dropList() };
