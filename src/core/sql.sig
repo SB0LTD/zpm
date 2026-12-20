@@ -38797,7 +38797,20 @@ pub fn Database(comptime config: Config) type {
                         .index, .table => {
                             const context = self.bindContext(source, .standard, snap);
                             const item = &spec.targets[0];
-                            const found = (try self.reindexTarget(&context, source, item, snap)) orelse return self.raiseWith(error.TableNotFound).message("relation \"{s}\" does not exist", .{identName(source, item.name).slice()}).raise();
+                            const found = (try self.reindexTarget(&context, source, item, snap)) orelse {
+                                // A system catalog (or its OID index): no
+                                // concurrent rebuild (ReindexRelationConcurrently,
+                                // 0A000); the engine's catalogs have nothing
+                                // to rebuild otherwise.
+                                if (reindexCatalog(source, item, spec.reindex == .index)) |name| {
+                                    if (spec.concurrently) return self.raiseWith(error.UnsupportedStatement).message("cannot reindex system catalogs concurrently", .{}).raise();
+                                    if (!self.catalog_objects.superuser(role, snap) and !self.catalog_objects.memberOf(role, CO.database_owner, true, snap))
+                                        return self.raiseWith(error.InsufficientPrivilege).message("permission denied for {s} {s}", .{ if (spec.reindex == .index) "index" else "table", name.slice() }).raise();
+                                    self.outcome = .{ .command = tag, .noop = true };
+                                    return;
+                                }
+                                return self.raiseWith(error.TableNotFound).message("relation \"{s}\" does not exist", .{identName(source, item.name).slice()}).raise();
+                            };
                             const table = &self.tables[found.table];
                             if (spec.reindex == .index and found.index == null) return self.raiseWith(error.WrongObjectType).message("\"{s}\" is not an index", .{identName(source, item.name).slice()}).raise();
                             if (spec.reindex == .table and found.index != null) return self.raiseWith(error.WrongObjectType).message("\"{s}\" is not a table or materialized view", .{identName(source, item.name).slice()}).raise();
@@ -38809,13 +38822,19 @@ pub fn Database(comptime config: Config) type {
                             const namespace = namespaceFor(&self.catalog, name.slice(), snap) orelse return self.raiseWith(error.UndefinedSchema).message("schema \"{s}\" does not exist", .{name.slice()}).raise();
                             if (!spec.concurrently and !self.statement_outside_block) return self.raiseWith(error.ActiveSqlTransaction).message("REINDEX SCHEMA cannot run inside a transaction block", .{}).raise();
                             if (!self.ownsNamespace(namespace, snap)) return self.raiseWith(error.InsufficientPrivilege).message("must be owner of schema {s}", .{name.slice()}).raise();
+                            // ReindexMultipleTables skips the catalogs of a
+                            // concurrent run with one warning.
+                            if (spec.concurrently and namespace == catalog_module.catalog_namespace)
+                                self.privilegeWarning("0A000", "cannot reindex system catalogs concurrently, skipping all", .{});
                         },
                         .database, .system => {
+                            // ReindexMultipleTables: SYSTEM CONCURRENTLY is
+                            // refused before the database name is checked.
+                            if (spec.reindex == .system and spec.concurrently) return self.raiseWith(error.UnsupportedStatement).message("cannot reindex system catalogs concurrently", .{}).raise();
                             if (spec.database) |ident| {
                                 const name = identName(source, ident);
                                 if (!std.mem.eql(u8, name.slice(), self.session.database)) return self.raiseWith(error.UnsupportedStatement).message("can only reindex the currently open database", .{}).raise();
                             }
-                            if (spec.reindex == .system and spec.concurrently) return self.raiseWith(error.UnsupportedStatement).message("cannot reindex system catalogs concurrently", .{}).raise();
                             if (!spec.concurrently and !self.statement_outside_block) return self.raiseWith(error.ActiveSqlTransaction).message("{s} cannot run inside a transaction block", .{if (spec.reindex == .system) "REINDEX SYSTEM" else "REINDEX DATABASE"}).raise();
                             if (!self.catalog_objects.superuser(role, snap) and !self.catalog_objects.memberOf(role, CO.database_owner, true, snap))
                                 return self.raiseWith(error.InsufficientPrivilege).message("must be owner of database {s}", .{self.session.database}).raise();
@@ -38857,6 +38876,19 @@ pub fn Database(comptime config: Config) type {
                 if (namesIndex(table, name.slice())) return .{ .table = slot, .index = 0 };
             }
             return null;
+        }
+
+        /// The system catalog (or, for REINDEX INDEX, its <catalog>_oid_index)
+        /// a REINDEX target names, unqualified or in pg_catalog.
+        fn reindexCatalog(source: []const u8, item: *const ast.MaintenanceTarget, index: bool) ?Name {
+            if (item.schema) |schema| if (!types.same(identName(source, schema).slice(), "pg_catalog")) return null;
+            const name = identName(source, item.name);
+            const suffix = "_oid_index";
+            const relation = if (!index) name.slice() else if (std.mem.endsWith(u8, name.slice(), suffix)) name.slice()[0 .. name.len - suffix.len] else return null;
+            const view = catalog_module.findView("pg_catalog", relation) orelse return null;
+            if (catalog_module.bootstrapRelationOid(view) == null) return null;
+            if (index and !types.same(catalog_module.viewColumns(view)[0].name, "oid")) return null;
+            return name;
         }
 
         /// Whether `name` is one of the table's indexes: CREATE INDEX ones,
