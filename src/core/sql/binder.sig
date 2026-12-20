@@ -11005,6 +11005,23 @@ pub fn Binder(comptime config: types.Config) type {
                         }
                     };
                 },
+                // An Aggref merges its arguments' collations, not its ORDER BY
+                // keys' (assign_collations_walker).
+                .aggregate => {
+                    try Collations.add(context, n.a, &merged);
+                    var item = n.b;
+                    var values: usize = std.math.maxInt(usize);
+                    if (item != none and context.node(item).kind == .function and context.node(item).func == .aggregate_input) {
+                        values = @intCast(context.node(item).integer & 31);
+                        item = context.node(item).b;
+                    }
+                    var index: usize = 0;
+                    while (item != none and index < values) : (index += 1) {
+                        try Collations.add(context, item, &merged);
+                        item = context.node(item).next;
+                    }
+                    try Collations.add(context, n.c, &merged);
+                },
                 .scalar_subquery, .exists_subquery, .column, .row_compare, .row_in => try Collations.add(context, n.a, &merged),
                 else => {
                     try Collations.add(context, n.a, &merged);
