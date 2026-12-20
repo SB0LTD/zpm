@@ -453,6 +453,20 @@ fn deparseRound11() !void {
     try run("CREATE VIEW r11_tzv AS SELECT f1 AS dat, timezone(f1) AS dat_func, f1 AT LOCAL AS dat_at_local, f1 AT TIME ZONE current_setting('TimeZone') AS dat_at_tz FROM r11_tz ORDER BY f1");
     try expect("SELECT pg_get_viewdef('r11_tzv'::regclass, true)", " SELECT f1 AS dat,\n    timezone(f1) AS dat_func,\n    (f1 AT LOCAL) AS dat_at_local,\n    (f1 AT TIME ZONE current_setting('TimeZone'::text)) AS dat_at_tz\n   FROM r11_tz\n  ORDER BY f1;");
     try run("DROP TABLE r11_tz CASCADE");
+    // Rule actions: multi-row VALUES with OLD.* / NEW.* and DEFAULT
+    // (get_values_def), UPDATE (get_update_query_def), NOTIFY.
+    try run("CREATE TABLE r11_src (f1 int, f2 int DEFAULT 0)");
+    try run("CREATE TABLE r11_log (f1 int, f2 int, tag text, id serial)");
+    try run("CREATE RULE r11_r1 AS ON UPDATE TO r11_src DO ALSO INSERT INTO r11_log VALUES (old.*, 'old', default), (new.*, 'new', default)");
+    try run("CREATE RULE r11_r3 AS ON INSERT TO r11_src DO ALSO INSERT INTO r11_log VALUES (null, null, '-', default), (new.*, 'new', default)");
+    try run("CREATE RULE r11_r4 AS ON DELETE TO r11_src DO NOTIFY r11_src_deletion");
+    try run("CREATE RULE r11_r6 AS ON UPDATE TO r11_src DO INSTEAD UPDATE r11_log AS trgt SET tag = 'updated' WHERE trgt.f1 = new.f1");
+    try expect("SELECT pg_get_ruledef(oid, true) FROM pg_rewrite WHERE rulename = 'r11_r1'", "CREATE RULE r11_r1 AS\n    ON UPDATE TO r11_src DO  INSERT INTO r11_log (f1, f2, tag, id) VALUES (old.f1,old.f2,'old'::text,DEFAULT), (new.f1,new.f2,'new'::text,DEFAULT);");
+    try expect("SELECT pg_get_ruledef(oid, true) FROM pg_rewrite WHERE rulename = 'r11_r3'", "CREATE RULE r11_r3 AS\n    ON INSERT TO r11_src DO  INSERT INTO r11_log (f1, f2, tag, id) VALUES (NULL::integer,NULL::integer,'-'::text,DEFAULT), (new.f1,new.f2,'new'::text,DEFAULT);");
+    try expect("SELECT pg_get_ruledef(oid, true) FROM pg_rewrite WHERE rulename = 'r11_r4'", "CREATE RULE r11_r4 AS\n    ON DELETE TO r11_src DO\n NOTIFY r11_src_deletion;");
+    try expect("SELECT pg_get_ruledef(oid, true) FROM pg_rewrite WHERE rulename = 'r11_r6'", "CREATE RULE r11_r6 AS\n    ON UPDATE TO r11_src DO INSTEAD  UPDATE r11_log AS trgt SET tag = 'updated'::text\n  WHERE trgt.f1 = new.f1;");
+    try run("DROP TABLE r11_src CASCADE");
+    try run("DROP TABLE r11_log CASCADE");
 }
 
 pub fn main() !void {

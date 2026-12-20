@@ -30198,13 +30198,16 @@ pub fn Database(comptime config: Config) type {
             closed[source.len] = ')';
             const text_source = closed[0 .. source.len + 1];
             const parsed = P.parseNested(text_source, 0, pool) catch return null;
-            const insert = switch (parsed) {
-                .insert => |*value| value,
-                else => return null,
-            };
             const env = deparseEnv(scope);
             var text: ruleutils_module.Out = .{ .buf = out };
-            RU.ruleInsert(&env, pool, text_source, insert, .{ .relation = self.deparseRelationOf(scope, table), .old_new = true }, ruleutils_module.Flags.of(pretty), &text) catch |err| {
+            const owner: RU.Owner = .{ .relation = self.deparseRelationOf(scope, table), .old_new = true };
+            const flags = ruleutils_module.Flags.of(pretty);
+            const result = switch (parsed) {
+                .insert => |*insert| RU.ruleInsert(&env, pool, text_source, insert, owner, flags, &text),
+                .update => |*update| RU.ruleUpdate(&env, pool, text_source, update, owner, flags, &text),
+                else => return null,
+            };
+            result catch |err| {
                 if (err == error.TextCapacity) return err;
                 return null;
             };
@@ -30440,12 +30443,78 @@ pub fn Database(comptime config: Config) type {
                 } else {
                     // A utility action (NOTIFY) starts on a new line.
                     text.add(if (utility) "\n " else " ");
-                    text.add(rule.action.slice());
+                    if (!utility or !notifyActionText(&text, rule.action.slice())) text.add(rule.action.slice());
                     text.add(";");
                 }
             }
             if (text.shortened) return error.TextCapacity;
             return text.len;
+        }
+
+        /// get_utility_query_def's NOTIFY: `NOTIFY channel[, 'payload']`,
+        /// the channel as quote_identifier gives it. False (nothing
+        /// written) for a text this reading does not cover.
+        fn notifyActionText(text: *CatalogTextWriter, action: []const u8) bool {
+            var at: usize = 0;
+            while (at < action.len and lexer.isSpace(action[at])) at += 1;
+            if (action.len - at < 6 or !types.keyword(action[at..][0..6], "notify")) return false;
+            at += 6;
+            if (at >= action.len or !lexer.isSpace(action[at])) return false;
+            while (at < action.len and lexer.isSpace(action[at])) at += 1;
+            var channel: [config.name_bytes]u8 = undefined;
+            var length: usize = 0;
+            if (at < action.len and action[at] == '"') {
+                at += 1;
+                while (true) {
+                    if (at >= action.len) return false;
+                    if (action[at] == '"') {
+                        if (at + 1 < action.len and action[at + 1] == '"') at += 1 else break;
+                    }
+                    if (length == channel.len) return false;
+                    channel[length] = action[at];
+                    length += 1;
+                    at += 1;
+                }
+                at += 1;
+            } else {
+                while (at < action.len and (types.letter(action[at]) or types.digit(action[at]) or action[at] == '_' or action[at] == '$')) : (at += 1) {
+                    if (length == channel.len) return false;
+                    channel[length] = types.lower(action[at]);
+                    length += 1;
+                }
+            }
+            if (length == 0) return false;
+            while (at < action.len and lexer.isSpace(action[at])) at += 1;
+            var payload: [config.text_bytes]u8 = undefined;
+            var payload_len: ?usize = null;
+            if (at < action.len and action[at] == ',') {
+                at += 1;
+                while (at < action.len and lexer.isSpace(action[at])) at += 1;
+                if (at >= action.len or action[at] != '\'') return false;
+                at += 1;
+                var count: usize = 0;
+                while (true) {
+                    if (at >= action.len) return false;
+                    if (action[at] == '\'') {
+                        if (at + 1 < action.len and action[at + 1] == '\'') at += 1 else break;
+                    }
+                    if (count == payload.len) return false;
+                    payload[count] = action[at];
+                    count += 1;
+                    at += 1;
+                }
+                at += 1;
+                payload_len = count;
+                while (at < action.len and lexer.isSpace(action[at])) at += 1;
+            }
+            if (at != action.len) return false;
+            text.add("NOTIFY ");
+            text.ident(channel[0..length]);
+            if (payload_len) |count| {
+                text.add(", ");
+                text.literal(payload[0..count]);
+            }
+            return true;
         }
 
         fn postgresRuleDefinition(ptr: *anyopaque, oid: u32, pretty: bool, out: []u8) Error!?usize {

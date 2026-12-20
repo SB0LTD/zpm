@@ -2124,6 +2124,8 @@ pub fn Ruleutils(comptime config: types.Config) type {
                         }
                     },
                     .scalar_subquery, .exists_subquery, .in_subquery => try self.sublink(id),
+                    // SetToDefault (an INSERT VALUES item).
+                    .default_value => try self.add("DEFAULT"),
                     else => return error.UnsupportedStatement,
                 }
             }
@@ -3006,24 +3008,71 @@ pub fn Ruleutils(comptime config: types.Config) type {
             try printer.expr(root, false);
         }
 
-        /// A rule action `INSERT INTO t [(columns)] VALUES (...)` over the
-        /// rule's OLD / NEW (get_insert_query_def): every target column
-        /// listed, each value coerced to its column.
-        pub fn ruleInsert(env: *const Env, pool: *Ast.Pool, source: []const u8, insert: *const Ast.Insert, owner: Owner, flags: Flags, out: *Out) Error!void {
-            var self: Self = .{ .env = env, .pool = pool, .source = source };
-            if (insert.source != .values or insert.row_count != 1 or insert.conflict != null or insert.returning.targets.len != 0 or insert.overriding != .none) return error.UnsupportedStatement;
-            var target: Relation = .{};
-            const schema = if (insert.schema) |qualifier| self.ident(qualifier) else Name{};
-            if (!env.relation(env.ptr, if (insert.schema != null) schema.slice() else null, self.ident(insert.table).slice(), &target)) return error.UnsupportedStatement;
-            var scope: Scope = .{};
-            var old: Rte = .{ .kind = .old, .relation = owner.relation, .width = owner.relation.width };
+        /// The OLD / NEW entries of a rule action's range table: reached
+        /// by their names only (transformRuleStmt adds them to the
+        /// relation namespace, not the column namespace).
+        fn ruleScope(scope: *Scope, owner: Owner) Error!void {
+            var old: Rte = .{ .kind = .old, .relation = owner.relation, .width = owner.relation.width, .cols_visible = false };
             old.refname.len = 3;
             @memcpy(old.refname.bytes[0..3], "old");
             var new: Rte = old;
             new.kind = .new;
             @memcpy(new.refname.bytes[0..3], "new");
-            try addRte(&scope, old);
-            try addRte(&scope, new);
+            try addRte(scope, old);
+            try addRte(scope, new);
+        }
+
+        /// A VALUES row's `old.*` / `new.*` items become one bound column
+        /// per column of the entry (transformExpressionList's star
+        /// expansion).
+        fn expandRowStars(self: *Self, scope: *const Scope, head: *u16) Error!void {
+            var slot: *u16 = head;
+            while (slot.* != none) {
+                const n = self.node(slot.*);
+                if (n.kind != .column or !n.star) {
+                    slot = &n.next;
+                    continue;
+                }
+                if (n.qualifier.len == 0) return error.UnsupportedStatement;
+                const qualifier = self.ident(n.qualifier);
+                var at: ?usize = null;
+                for (scope.rtes[0..scope.count], 0..) |*rte, index| {
+                    if (types.same(rte.refname.slice(), qualifier.slice())) at = index;
+                }
+                const found = at orelse return error.UnsupportedStatement;
+                const rte = &scope.rtes[found];
+                if (rte.width == 0) return error.UnsupportedStatement;
+                const rest = n.next;
+                var scratch: Name = .{};
+                for (0..rte.width) |column| {
+                    const info = self.rteColumn(rte, column, &scratch);
+                    const id = try self.pool.add(.{ .kind = .column, .relation = @intCast(found), .column = @intCast(column), .integer = -1 });
+                    try setType(self.node(id), info.oid, info.typmod);
+                    slot.* = id;
+                    slot = &self.node(id).next;
+                }
+                slot.* = rest;
+            }
+        }
+
+        /// A rule action `INSERT INTO t [(columns)] VALUES (...)[, ...]`
+        /// over the rule's OLD / NEW (get_insert_query_def): every target
+        /// column listed, each value coerced to its column; several rows
+        /// print as get_values_def does.
+        pub fn ruleInsert(env: *const Env, pool: *Ast.Pool, source: []const u8, insert: *const Ast.Insert, owner: Owner, flags: Flags, out: *Out) Error!void {
+            var self: Self = .{ .env = env, .pool = pool, .source = source };
+            if (insert.source != .values or insert.rows == none or insert.conflict != null or insert.returning.targets.len != 0 or insert.overriding != .none or insert.indirection != none or insert.with != none) return error.UnsupportedStatement;
+            var target: Relation = .{};
+            const schema = if (insert.schema) |qualifier| self.ident(qualifier) else Name{};
+            if (!env.relation(env.ptr, if (insert.schema != null) schema.slice() else null, self.ident(insert.table).slice(), &target)) return error.UnsupportedStatement;
+            var scope: Scope = .{};
+            try ruleScope(&scope, owner);
+            var row = insert.rows;
+            var rows: usize = 0;
+            while (row != none) : (row = self.node(row).next) {
+                try self.expandRowStars(&scope, &self.node(row).b);
+                rows += 1;
+            }
             // The target columns, by name or position.
             var columns: [config.columns]usize = undefined;
             var count: usize = 0;
@@ -3046,13 +3095,20 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 }
                 count += 1;
             }
-            var slot: *u16 = &self.node(insert.rows).b;
-            var position: usize = 0;
-            while (slot.* != none) : (position += 1) {
-                try self.expr(&scope, slot.*);
-                const column = env.column(env.ptr, &target, columns[position]);
-                try self.coerceAs(slot, column.oid, column.typmod, true);
-                slot = &self.node(slot.*).next;
+            row = insert.rows;
+            while (row != none) : (row = self.node(row).next) {
+                var slot: *u16 = &self.node(row).b;
+                var position: usize = 0;
+                while (slot.* != none) : (position += 1) {
+                    if (position == count) return error.UnsupportedStatement;
+                    if (self.node(slot.*).kind != .default_value) {
+                        try self.expr(&scope, slot.*);
+                        const column = env.column(env.ptr, &target, columns[position]);
+                        try self.coerceAs(slot, column.oid, column.typmod, true);
+                    }
+                    slot = &self.node(slot.*).next;
+                }
+                if (position != count) return error.UnsupportedStatement;
             }
             var printer: Printer = .{ .rules = &self, .out = out, .flags = flags, .scope = &scope, .varprefix = true };
             if (flags.indent) {
@@ -3065,12 +3121,36 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 try out.byte('.');
             }
             try printer.quote(target.name);
+            if (insert.alias) |alias| {
+                try out.add(" AS ");
+                try printer.quote(self.ident(alias).slice());
+            }
             try out.add(" (");
             for (columns[0..count], 0..) |column, index| {
                 if (index != 0) try out.add(", ");
                 try printer.quote(env.column(env.ptr, &target, column).name);
             }
-            try out.byte(')');
+            try out.add(") ");
+            if (rows > 1) {
+                // get_values_def: rows ", ", items "," apart.
+                try out.add("VALUES ");
+                row = insert.rows;
+                var first_row = true;
+                while (row != none) : (row = self.node(row).next) {
+                    if (!first_row) try out.add(", ");
+                    first_row = false;
+                    try out.byte('(');
+                    item = self.node(row).b;
+                    var first = true;
+                    while (item != none) : (item = self.node(item).next) {
+                        if (!first) try out.byte(',');
+                        first = false;
+                        try printer.expr(item, false);
+                    }
+                    try out.byte(')');
+                }
+                return;
+            }
             try printer.keyword("VALUES (", -indent_std, indent_std, 2);
             item = self.node(insert.rows).b;
             var first = true;
@@ -3080,6 +3160,75 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 try printer.expr(item, false);
             }
             try out.byte(')');
+        }
+
+        /// A rule action `UPDATE t [AS alias] SET c = v, ... [WHERE ...]`
+        /// over the rule's OLD / NEW (get_update_query_def).
+        pub fn ruleUpdate(env: *const Env, pool: *Ast.Pool, source: []const u8, update: *const Ast.Update, owner: Owner, flags: Flags, out: *Out) Error!void {
+            var self: Self = .{ .env = env, .pool = pool, .source = source };
+            if (update.returning.targets.len != 0 or update.from != none or update.current_of != null or update.with != none or update.security != none or update.assignments.len == 0) return error.UnsupportedStatement;
+            var scope: Scope = .{};
+            try ruleScope(&scope, owner);
+            var target: Rte = .{};
+            const schema = if (update.schema) |qualifier| self.ident(qualifier) else Name{};
+            if (!env.relation(env.ptr, if (update.schema != null) schema.slice() else null, self.ident(update.table).slice(), &target.relation)) return error.UnsupportedStatement;
+            target.width = target.relation.width;
+            target.refname = if (update.alias) |alias| self.ident(alias) else blk: {
+                var name: Name = .{};
+                name.len = @min(target.relation.name.len, name.bytes.len);
+                @memcpy(name.bytes[0..name.len], target.relation.name[0..name.len]);
+                break :blk name;
+            };
+            try addRte(&scope, target);
+            const target_rte = &scope.rtes[scope.count - 1];
+            const assignments = self.pool.assignmentsOf(update.assignments);
+            var columns: [config.columns]usize = undefined;
+            if (assignments.len > columns.len) return error.UnsupportedStatement;
+            for (assignments, 0..) |*assignment, index| {
+                if (assignment.indirection != none or self.node(assignment.value).kind == .default_value) return error.UnsupportedStatement;
+                const wanted = self.ident(assignment.column);
+                var scratch: Name = .{};
+                var found: ?usize = null;
+                for (0..target_rte.width) |position| {
+                    if (types.same(self.rteColumn(target_rte, position, &scratch).name, wanted.slice())) found = position;
+                }
+                columns[index] = found orelse return error.UnsupportedStatement;
+                const value: *u16 = @constCast(&assignment.value);
+                try self.expr(&scope, value.*);
+                const column = env.column(env.ptr, &target_rte.relation, columns[index]);
+                try self.coerceAs(value, column.oid, column.typmod, true);
+            }
+            if (update.where != none) {
+                try self.expr(&scope, update.where);
+                try self.coerceBool(@constCast(&update.where));
+            }
+            var printer: Printer = .{ .rules = &self, .out = out, .flags = flags, .scope = &scope, .varprefix = true };
+            if (flags.indent) {
+                printer.indent += indent_std;
+                try out.byte(' ');
+            }
+            try out.add("UPDATE ");
+            if (update.only) try out.add("ONLY ");
+            if (!target_rte.relation.visible) {
+                try printer.quote(target_rte.relation.schema);
+                try out.byte('.');
+            }
+            try printer.quote(target_rte.relation.name);
+            if (update.alias) |alias| {
+                try out.add(" AS ");
+                try printer.quote(self.ident(alias).slice());
+            }
+            try out.add(" SET ");
+            for (assignments, 0..) |*assignment, index| {
+                if (index != 0) try out.add(", ");
+                try printer.quote(env.column(env.ptr, &target_rte.relation, columns[index]).name);
+                try out.add(" = ");
+                try printer.expr(assignment.value, false);
+            }
+            if (update.where != none) {
+                try printer.keyword(" WHERE ", -indent_std, indent_std, 1);
+                try printer.expr(update.where, false);
+            }
         }
 
         /// The result type of expression `source` over `owner` (an index
