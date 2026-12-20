@@ -349,12 +349,149 @@ pub fn textSearchCatalog(session: *const Session) ?text_search_dict.Catalog {
 pub const SequenceState = struct { last_value: i64, is_called: bool };
 
 /// The fields of composite type `oid` through the session's catalog hook.
-/// regtypein's hard failures (parseTypeString): a name of more
+const TypeToken = struct { at: usize, len: usize, kind: enum { word, quoted, number, symbol, end } };
+
+fn typeToken(text: []const u8, from: usize) TypeToken {
+    var at = from;
+    while (at < text.len and (text[at] == ' ' or text[at] == '\t' or text[at] == '\r' or text[at] == '\n')) at += 1;
+    if (at == text.len) return .{ .at = at, .len = 0, .kind = .end };
+    const lead = text[at];
+    var end = at + 1;
+    if (std.ascii.isAlphabetic(lead) or lead == '_' or lead >= 0x80) {
+        while (end < text.len and (std.ascii.isAlphanumeric(text[end]) or text[end] == '_' or text[end] == '$' or text[end] >= 0x80)) end += 1;
+        return .{ .at = at, .len = end - at, .kind = .word };
+    }
+    if (lead == '"') {
+        while (end < text.len) : (end += 1) {
+            if (text[end] != '"') continue;
+            if (end + 1 < text.len and text[end + 1] == '"') {
+                end += 1;
+                continue;
+            }
+            end += 1;
+            break;
+        }
+        return .{ .at = at, .len = end - at, .kind = .quoted };
+    }
+    if (std.ascii.isDigit(lead)) {
+        while (end < text.len and std.ascii.isDigit(text[end])) end += 1;
+        return .{ .at = at, .len = end - at, .kind = .number };
+    }
+    return .{ .at = at, .len = 1, .kind = .symbol };
+}
+
+/// gram.y's Typename over a type string (typeStringToTypeName): the token
+/// where the grammar stops (len 0: the end of the input), or null when the
+/// whole text is one type name. Multi-word SQL type names, attributes,
+/// modifiers and array bounds; the names' meaning is checked later.
+fn typeNameSyntax(text: []const u8) ?TypeToken {
+    const Is = struct {
+        fn word(source: []const u8, token: TypeToken, wanted: []const u8) bool {
+            return token.kind == .word and types.same(source[token.at..][0..token.len], wanted);
+        }
+        fn symbol(source: []const u8, token: TypeToken, wanted: u8) bool {
+            return token.kind == .symbol and source[token.at] == wanted;
+        }
+    };
+    // regtypein reads digits as an OID and "-" as InvalidOid first.
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (std.mem.eql(u8, trimmed, "-")) return null;
+    for (trimmed) |byte| {
+        if (!std.ascii.isDigit(byte)) break;
+    } else return null;
+    var token = typeToken(text, 0);
+    if (token.kind == .end) return null;
+    if (Is.word(text, token, "setof")) token = typeToken(text, token.at + token.len);
+    var time_type = false;
+    if (Is.word(text, token, "double")) {
+        token = typeToken(text, token.at + token.len);
+        if (!Is.word(text, token, "precision")) return token;
+        token = typeToken(text, token.at + token.len);
+    } else if (Is.word(text, token, "national")) {
+        token = typeToken(text, token.at + token.len);
+        if (!Is.word(text, token, "character") and !Is.word(text, token, "char")) return token;
+        token = typeToken(text, token.at + token.len);
+        if (Is.word(text, token, "varying")) token = typeToken(text, token.at + token.len);
+    } else if (Is.word(text, token, "character") or Is.word(text, token, "char") or Is.word(text, token, "nchar") or Is.word(text, token, "bit")) {
+        token = typeToken(text, token.at + token.len);
+        if (Is.word(text, token, "varying")) token = typeToken(text, token.at + token.len);
+    } else if (Is.word(text, token, "time") or Is.word(text, token, "timestamp")) {
+        time_type = true;
+        token = typeToken(text, token.at + token.len);
+    } else if (Is.word(text, token, "interval")) {
+        token = typeToken(text, token.at + token.len);
+        for ([_][]const u8{ "year", "month", "day", "hour", "minute", "second", "to" }) |_| {
+            var field = false;
+            for ([_][]const u8{ "year", "month", "day", "hour", "minute", "second", "to" }) |name| field = field or Is.word(text, token, name);
+            if (!field) break;
+            token = typeToken(text, token.at + token.len);
+        }
+    } else {
+        // GenericType: type_function_name attrs.
+        if (token.kind != .word and token.kind != .quoted) return token;
+        token = typeToken(text, token.at + token.len);
+        while (Is.symbol(text, token, '.')) {
+            token = typeToken(text, token.at + 1);
+            if (token.kind != .word and token.kind != .quoted) return token;
+            token = typeToken(text, token.at + token.len);
+        }
+    }
+    if (Is.symbol(text, token, '(')) {
+        var depth: usize = 0;
+        while (true) {
+            if (token.kind == .end) return token;
+            if (Is.symbol(text, token, '(')) depth += 1;
+            if (Is.symbol(text, token, ')')) {
+                depth -= 1;
+                if (depth == 0) break;
+            }
+            token = typeToken(text, token.at + @max(token.len, 1));
+        }
+        token = typeToken(text, token.at + 1);
+    }
+    if (time_type and (Is.word(text, token, "with") or Is.word(text, token, "without"))) {
+        token = typeToken(text, token.at + token.len);
+        if (!Is.word(text, token, "time")) return token;
+        token = typeToken(text, token.at + token.len);
+        if (!Is.word(text, token, "zone")) return token;
+        token = typeToken(text, token.at + token.len);
+    }
+    if (Is.word(text, token, "array")) {
+        token = typeToken(text, token.at + token.len);
+        if (Is.symbol(text, token, '[')) {
+            token = typeToken(text, token.at + 1);
+            if (token.kind != .number) return token;
+            token = typeToken(text, token.at + token.len);
+            if (!Is.symbol(text, token, ']')) return token;
+            token = typeToken(text, token.at + 1);
+        }
+    } else while (Is.symbol(text, token, '[')) {
+        token = typeToken(text, token.at + 1);
+        if (token.kind == .number) token = typeToken(text, token.at + token.len);
+        if (!Is.symbol(text, token, ']')) return token;
+        token = typeToken(text, token.at + 1);
+    }
+    return if (token.kind == .end) null else token;
+}
+
+/// regtypein's hard failures (parseTypeString): a type-name syntax
+/// error, a name of more
 /// than three dotted parts, a three-part name in another database,
 /// and numeric's type modifier count. PostgreSQL raises them even
 /// in a soft input check, so they carry their SQLSTATE on errors
 /// the check does not treat as soft.
 pub fn regtypeNameCheck(session: *const Session, text: []const u8) Error!void {
+    if (typeNameSyntax(text)) |bad| {
+        // raw_parser(RAW_PARSE_TYPE_NAME)'s error, located in the type
+        // string (as PostgreSQL reports it), with pts_error_callback's
+        // CONTEXT.
+        if (session.report) |r| {
+            const builder = if (bad.len == 0) r.begin(error.Syntax).message("syntax error at end of input", .{}) else r.begin(error.Syntax).message("syntax error at or near \"{s}\"", .{text[bad.at..][0..bad.len]});
+            var context: [160]u8 = undefined;
+            _ = builder.position(bad.at).field(.context, std.fmt.bufPrint(&context, "invalid type name \"{s}\"", .{text[0..@min(text.len, 120)]}) catch "invalid type name");
+        }
+        return error.Syntax;
+    }
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
     const open = std.mem.indexOfScalar(u8, trimmed, '(') orelse trimmed.len;
     const name = std.mem.trim(u8, trimmed[0..open], " \t\r\n");
