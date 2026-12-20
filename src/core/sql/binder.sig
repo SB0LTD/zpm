@@ -25428,7 +25428,7 @@ pub fn Binder(comptime config: types.Config) type {
             // its partitions); other changes keep their relkind check.
             var type_only = alter.actions.len != 0;
             for (context.pool.actionsOf(alter.actions)) |*action| type_only = type_only and switch (action.*) {
-                .alter_type, .add_column, .rename_column, .drop_column, .set_expression, .rename_constraint => true,
+                .alter_type, .add_column, .rename_column, .drop_column, .set_expression, .drop_expression, .rename_constraint => true,
                 // NOT NULL constraints recurse like CHECK; a rename is the
                 // relation's own (RenameRelation).
                 .set_not_null, .drop_not_null, .add_not_null, .alter_inherit, .rename_table => true,
@@ -25594,7 +25594,7 @@ pub fn Binder(comptime config: types.Config) type {
                         if (out.columns[position].not_null and !out.columns[position].not_null_no_inherit) out.family_type = true;
                     }
                 },
-                .alter_inherit, .set_expression => if (!alter.only and hasChildren(context, entry.oid)) {
+                .alter_inherit, .set_expression, .drop_expression => if (!alter.only and hasChildren(context, entry.oid)) {
                     out.family_type = true;
                 },
                 .drop_constraint => |*drop| {
@@ -26224,13 +26224,15 @@ pub fn Binder(comptime config: types.Config) type {
                         }
                         return fail(context, error.ObjectNotInPrerequisiteState).message("column \"{s}\" of relation \"{s}\" is not a generated column", .{ column.name.slice(), out.name.slice() }).raise();
                     }
-                    // PostgreSQL's ATPrepDropExpression, then the virtual
-                    // check of ATExecDropExpression.
-                    if (alter.only and hasChildren(context, entry.oid)) return fail(context, error.InvalidTableDefinition).message("ALTER TABLE / DROP EXPRESSION must be applied to child tables too", .{}).raise();
-                    if (entry.parent != 0 and inheritedColumn(context, entry, position)) return fail(context, error.InvalidTableDefinition).message("cannot drop generation expression from inherited column", .{}).raise();
+                    // PostgreSQL's ATPrepDropExpression (the statement's
+                    // own table; its members are reached by recursion),
+                    // then the virtual check of ATExecDropExpression.
+                    if (context.family_target == null) {
+                        if (alter.only and hasChildren(context, entry.oid)) return fail(context, error.InvalidTableDefinition).message("ALTER TABLE / DROP EXPRESSION must be applied to child tables too", .{}).raise();
+                        if (entry.parent != 0 and inheritedColumn(context, entry, position)) return fail(context, error.InvalidTableDefinition).message("cannot drop generation expression from inherited column", .{}).raise();
+                    }
                     // A virtual column has no stored values to keep.
                     if (column.virtual) return fail(context, error.UnsupportedStatement).message("ALTER TABLE / DROP EXPRESSION is not supported for virtual generated columns", .{}).detail("Column \"{s}\" of relation \"{s}\" is a virtual generated column.", .{ column.name.slice(), out.name.slice() }).raise();
-                    if (entry.parent != 0 or hasChildren(context, entry.oid)) return error.UnsupportedStatement;
                     column.default_kind = .none;
                     column.expression = .{};
                 },
@@ -27055,6 +27057,8 @@ pub fn Binder(comptime config: types.Config) type {
                             return fail(context, error.DuplicateObject).message("check constraint name \"{s}\" appears multiple times but with different expressions", .{constraint.name.slice()}).raise();
                         // An enforced parent makes the merged one enforced.
                         if (!constraint.not_enforced) existing.not_enforced = false;
+                        // A LIKE copy is local: MergeWithExistingConstraint.
+                        if (!existing.inherited and !known) skipNotice(context, "00000", "merging constraint \"{s}\" with inherited definition", .{existing.name.slice()});
                         known = true;
                     }
                     if (known) continue;
@@ -28842,6 +28846,9 @@ pub fn Binder(comptime config: types.Config) type {
                 if (!wanted) continue;
                 if (out.constraint_count == config.table_constraints) return over(context, .table_constraints, error.ColumnCapacity);
                 var copy = constraint.*;
+                // expandTableLikeClause: a copied CHECK is not NOT VALID
+                // (initially_valid = ccenforced; NOT ENFORCED shows alone).
+                if (constraint.kind == .check) copy.not_valid = false;
                 for (copy.columns[0..copy.column_count]) |*column| column.* += offset;
                 mapIncludes(&copy, &.{}, &.{}, offset);
                 // CHECK texts name columns, not positions: they keep theirs.
