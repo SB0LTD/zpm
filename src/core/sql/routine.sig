@@ -3967,11 +3967,32 @@ pub fn Routines(comptime config: types.Config) type {
                 fn assignTarget(self: *Self, mode: Mode) Error!Target {
                     const c = &self.cursor;
                     const begin = c.start();
+                    if (c.current.kind == .parameter) {
+                        // `$n := value`: parameter n (OUT ones included), as
+                        // an expression's $n reads it.
+                        const lexeme = c.lexeme();
+                        const number = std.fmt.parseInt(usize, lexeme[1..], 10) catch return error.Syntax;
+                        if (number == 0 or number > self.frame.variables.parameters) return error.Syntax;
+                        try c.advance();
+                        const index = number - 1;
+                        const item = &self.frame.variables.items[index];
+                        if (self.frame.constant[index]) return error.ErrorInAssignment;
+                        return .{ .index = index, .ty = item.ty, .typmod = item.typmod };
+                    }
                     const first = try c.identifier();
                     if (try c.takeSymbol(.dot)) {
                         const field = try c.identifier();
                         const record = self.frame.variables.rowRecord(first.slice());
-                        if (record == 0) return self.fieldTarget(first, field, mode);
+                        if (record == 0) {
+                            var target = try self.fieldTarget(first, field, mode);
+                            // `record.field[...] := value`: array_set over the
+                            // field's value, stored back into the field.
+                            if (c.symbol(.lbracket)) {
+                                target.subscript = .{ .start = begin, .end = try self.subscriptEnd(begin) };
+                                if (c.symbol(.dot)) return error.UnsupportedStatement;
+                            }
+                            return target;
+                        }
                         const table = self.frame.variables.record_table orelse {
                             if (mode == .check) return .{ .record = record };
                             return error.TableNotFound;
@@ -3990,20 +4011,28 @@ pub fn Routines(comptime config: types.Config) type {
                         // with the value through array_set (one or more
                         // bracketed subscripts; a field after them is 0A000).
                         if (item.alias != 0 or item.row_alias != 0) return error.UnsupportedStatement;
-                        var depth: usize = 0;
-                        var end = begin;
-                        while (true) {
-                            if (c.atEnd() or c.symbol(.semicolon)) return error.Syntax;
-                            if (c.symbol(.lbracket)) depth += 1;
-                            if (c.symbol(.rbracket)) depth -= 1;
-                            end = c.current.end;
-                            try c.advance();
-                            if (depth == 0 and !c.symbol(.lbracket)) break;
-                        }
+                        const end = try self.subscriptEnd(begin);
                         if (c.symbol(.dot)) return error.UnsupportedStatement;
                         return .{ .index = index, .ty = item.ty, .typmod = item.typmod, .subscript = .{ .start = begin, .end = end } };
                     }
                     return .{ .index = index, .ty = item.ty, .typmod = item.typmod };
+                }
+
+                /// The end of an assignment target's bracketed subscripts
+                /// (one or more) at the cursor.
+                fn subscriptEnd(self: *Self, begin: usize) Error!usize {
+                    const c = &self.cursor;
+                    var depth: usize = 0;
+                    var end = begin;
+                    while (true) {
+                        if (c.atEnd() or c.symbol(.semicolon)) return error.Syntax;
+                        if (c.symbol(.lbracket)) depth += 1;
+                        if (c.symbol(.rbracket)) depth -= 1;
+                        end = c.current.end;
+                        try c.advance();
+                        if (depth == 0 and !c.symbol(.lbracket)) break;
+                    }
+                    return end;
                 }
 
                 /// `variable.field` of a composite or `record` variable.
@@ -4036,7 +4065,18 @@ pub fn Routines(comptime config: types.Config) type {
                 fn shapeOf(self: *Self, index: usize) Error!B.ShapeWriter {
                     const variables = &self.frame.variables;
                     if (variables.items[index].shape == 0) {
-                        if (variables.record_shape_count == variables.record_shapes.len) return error.ColumnCapacity;
+                        if (variables.record_shape_count == variables.record_shapes.len) {
+                            // A shape no live variable holds (a FOR loop's
+                            // record variable after its loop) is reused.
+                            const free = search: for (0..variables.record_shape_count) |shape| {
+                                for (variables.items[0..variables.count]) |*item| {
+                                    if (item.shape == shape + 1) continue :search;
+                                }
+                                break :search shape;
+                            } else return error.ColumnCapacity;
+                            variables.items[index].shape = @intCast(free + 1);
+                            return variables.restartShape(free);
+                        }
                         variables.record_shapes[variables.record_shape_count] = .{ .start = variables.record_bytes_len };
                         variables.record_shape_count += 1;
                         variables.items[index].shape = @intCast(variables.record_shape_count);
@@ -4393,6 +4433,7 @@ pub fn Routines(comptime config: types.Config) type {
                 }
 
                 fn assignment(self: *Self, mode: Mode) Error!Signal {
+                    try self.unknownStatement();
                     const place = try self.assignTarget(mode);
                     if (!try self.assignOperator()) return error.Syntax;
                     const span = try self.expression(.{});
@@ -4415,6 +4456,21 @@ pub fn Routines(comptime config: types.Config) type {
                     const value = try self.host.routineEvaluateTyped(self.frame, self.source, span.start, span.end, null, &from);
                     try self.storeCast(place, value, from);
                     return .normal;
+                }
+
+                /// A statement that starts with a word that names no variable
+                /// and is no assignment is SQL to PostgreSQL
+                /// (make_execsql_stmt), whose parser stops at that word.
+                noinline fn unknownStatement(self: *Self) Error!void {
+                    const c = &self.cursor;
+                    if (c.current.kind != .word) return;
+                    var probe = c.*;
+                    const word = probe.identifier() catch return;
+                    if (self.frame.variables.find(word.slice()) != null) return;
+                    if (probe.symbol(.colon) or probe.symbol(.eq) or probe.symbol(.lbracket) or probe.symbol(.dot)) return;
+                    var buffer: [config.name_bytes + 32]u8 = undefined;
+                    const message = std.fmt.bufPrint(&buffer, "syntax error at or near \"{s}\"", .{c.lexeme()}) catch "syntax error";
+                    return self.syntaxFailureAt(message, c.start());
                 }
 
                 fn ifStatement(self: *Self, mode: Mode) Error!Signal {
@@ -4667,7 +4723,7 @@ pub fn Routines(comptime config: types.Config) type {
                     try c.expect("loop");
                     const body = c.*;
                     var signal: Signal = .normal;
-                    if (mode == .check and !dynamic) try self.host.routineCheckStatement(self.source[query.start..query.end]);
+                    if (mode == .check and !dynamic) try self.checkStatement(self.source[query.start..query.end]);
                     if (mode == .run) {
                         var portal: V.Text = .{};
                         const handle = if (dynamic)
@@ -4871,7 +4927,7 @@ pub fn Routines(comptime config: types.Config) type {
                         // decl_cursor_arg's decl_varname: shadowed_variables.
                         for (spec.args[0..spec.arg_count]) |arg| try self.shadowCheck(arg.name.slice(), arg.at);
                         for (spec.args[0..spec.arg_count]) |arg| _ = try self.frame.declare(arg.name.slice(), arg.ty, arg.typmod);
-                        try self.host.routineCheckStatement(self.source[spec.query.start..spec.query.end]);
+                        try self.checkStatement(self.source[spec.query.start..spec.query.end]);
                     }
                     const index = try self.frame.declare(name.slice(), .refcursor, -1);
                     self.frame.cursor_decl[index] = @intCast(at + 1);
@@ -5051,7 +5107,7 @@ pub fn Routines(comptime config: types.Config) type {
                     if (end == begin) return error.Syntax;
                     try c.expectSymbol(.semicolon);
                     switch (mode) {
-                        .check => try self.host.routineCheckStatement(self.source[begin..end]),
+                        .check => try self.checkStatement(self.source[begin..end]),
                         .run => {
                             var given_text: V.Text = .{};
                             const given = try self.givenPortal(variable, &given_text);
@@ -5181,7 +5237,16 @@ pub fn Routines(comptime config: types.Config) type {
                     const c = &self.cursor;
                     try c.expect("foreach");
                     const place = try self.target(mode);
-                    if (c.symbol(.comma)) return error.UnsupportedStatement;
+                    // `FOREACH a, b IN ARRAY`: a row of variables, each
+                    // element's fields moved into them (exec_move_row).
+                    var row: [config.routine_args]Target = undefined;
+                    row[0] = place;
+                    var row_count: usize = 1;
+                    while (try c.takeSymbol(.comma)) {
+                        if (row_count == row.len) return error.ColumnCapacity;
+                        row[row_count] = try self.target(mode);
+                        row_count += 1;
+                    }
                     var slice: usize = 0;
                     if (try c.take("slice")) {
                         if (c.current.kind != .integer) return error.Syntax;
@@ -5202,19 +5267,26 @@ pub fn Routines(comptime config: types.Config) type {
                         const value = try self.host.routineEvaluateTyped(self.frame, self.source, span.start, span.end, null, &ty);
                         if (value == .null_value) return self.runFailure(error.NullValueNotAllowed, "22004", "FOREACH expression must not be null", .{});
                         const element = types.elementType(ty) orelse return error.TypeMismatch;
-                        if (value != .array or value.array.indirect()) return error.TextCapacity;
-                        const target_array = types.elementType(place.ty) != null;
-                        const layout = V.Arrays.shape(value.array.slice());
+                        if (value != .array) return error.TypeMismatch;
+                        // A long array's bytes stay the routine's while the
+                        // body's statements run.
+                        const owned = try self.ownLong(value);
+                        const target_array = row_count == 1 and types.elementType(place.ty) != null;
+                        const layout = V.Arrays.shape(owned.array.slice());
                         // exec_stmt_foreach_a's order: the slice, then the
                         // loop variable.
                         if (slice > layout.ndim) return self.runFailure(error.ArraySubscriptError, "2202E", "slice dimension ({d}) is out of the valid range 0..{d}", .{ slice, layout.ndim });
                         if (slice > 0 and !target_array) return self.runFailure(error.TypeMismatch, "42804", "FOREACH ... SLICE loop variable must be of an array type", .{});
                         if (slice == 0 and target_array) return self.runFailure(error.TypeMismatch, "42804", "FOREACH loop variable must not be of an array type", .{});
-                        var reader = V.Arrays.Reader.init(value.array.slice());
+                        var reader = V.Arrays.Reader.init(owned.array.slice());
                         var iterated = false;
                         while (reader.index < reader.total) {
                             try self.host.routineCheckpoint();
-                            try self.foreachAssign(place, &reader, &layout, slice, element, ty);
+                            if (row_count > 1) {
+                                var cell: V.Cell = .null_value;
+                                _ = reader.next(&cell);
+                                try self.moveFields(row[0..row_count], cell);
+                            } else try self.foreachAssign(place, &reader, &layout, slice, element, ty);
                             iterated = true;
                             self.cursor = body;
                             if (loopOutcome(try self.statementList(.run), name)) |stop| {
@@ -5231,6 +5303,25 @@ pub fn Routines(comptime config: types.Config) type {
                     try self.endLabel(name);
                     try c.expectSymbol(.semicolon);
                     return signal;
+                }
+
+                /// A composite value into a row of variables by position
+                /// (exec_move_row_from_datum): missing fields give NULL,
+                /// extra ones are ignored; NULL gives NULLs.
+                noinline fn moveFields(self: *Self, places: []const Target, cell: V.Cell) Error!void {
+                    if (cell != .null_value and cell != .record)
+                        return self.runFailure(error.TypeMismatch, "42804", "cannot assign non-composite value to a row variable", .{});
+                    if (cell == .null_value) {
+                        for (places) |place| try self.store(place, .null_value, false);
+                        return;
+                    }
+                    var reader = V.Records.Reader.init(cell.record.slice());
+                    var field: V.Records.Field = .{};
+                    for (places) |place| {
+                        if (reader.next(&field)) {
+                            try self.storeCast(place, field.cell, types.typeOfData(field.data_type));
+                        } else try self.store(place, .null_value, false);
+                    }
                 }
 
                 /// The next element (or slice: the last `slice` dimensions'
@@ -5443,6 +5534,16 @@ pub fn Routines(comptime config: types.Config) type {
 
                 /// A compile error (42601) at body offset `at` (pl_gram.y's
                 /// parser_errposition).
+                /// A SQL statement's syntax (CREATE FUNCTION / DO); a text
+                /// inside the body being created keeps its errors' positions
+                /// in the CREATE statement.
+                fn checkStatement(self: *Self, text: []const u8) Error!void {
+                    const base = @intFromPtr(self.source.ptr);
+                    const at = @intFromPtr(text.ptr);
+                    const inside = self.body_at != 0 and at >= base and at + text.len <= base + self.source.len;
+                    return self.host.routineCheckStatementAt(text, if (inside) self.body_at - 1 + (at - base) else null);
+                }
+
                 noinline fn syntaxFailureAt(self: *Self, message: []const u8, at: usize) Error {
                     var diag: Diagnostics = .{ .active = true, .err = error.Syntax, .state = "42601".* };
                     setText(&diag.message, message);
@@ -5538,7 +5639,7 @@ pub fn Routines(comptime config: types.Config) type {
                     const end = c.start();
                     try c.expectSymbol(.semicolon);
                     switch (mode) {
-                        .check => try self.host.routineCheckStatement(self.source[begin..end]),
+                        .check => try self.checkStatement(self.source[begin..end]),
                         .run => {
                             // The query runs as a nested statement (B11
                             // wave 4); its rows become rows of the function.
@@ -5816,7 +5917,7 @@ pub fn Routines(comptime config: types.Config) type {
                     if (findWord(self.source, span, "from") != null or findWord(self.source, span, "where") != null or qualifiedStar(self.source, span)) {
                         if (mode == .skip) return .normal;
                         if (mode == .check) {
-                            try self.host.routineCheckStatement(buffer[0 .. 7 + text.len]);
+                            try self.checkStatement(buffer[0 .. 7 + text.len]);
                             return .normal;
                         }
                         return self.performQuery(buffer[0 .. 7 + text.len]);
@@ -6179,7 +6280,7 @@ pub fn Routines(comptime config: types.Config) type {
                     switch (mode) {
                         .skip => return .normal,
                         .check => {
-                            try self.host.routineCheckStatement(text);
+                            try self.checkStatement(text);
                             return .normal;
                         },
                         .run => {},

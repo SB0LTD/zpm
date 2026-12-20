@@ -40324,6 +40324,26 @@ pub fn Database(comptime config: Config) type {
         /// Only CREATE FUNCTION and DO check bodies; a DO inside a running
         /// statement is itself a nested statement with its own workspace.
         pub fn routineCheckStatement(self: *Self, text: []const u8) Error!void {
+            return self.routineCheckStatementAt(text, null);
+        }
+
+        /// routineCheckStatement for a statement of a body being created:
+        /// a syntax error keeps its position in the CREATE statement
+        /// (`shift`: the text's offset there; function_parse_error_transpose).
+        pub fn routineCheckStatementAt(self: *Self, text: []const u8, shift: ?usize) Error!void {
+            self.routineCheckText(text) catch |err| {
+                if (shift) |offset| {
+                    const pool = self.workspace.pool();
+                    if (pool.syntax_kind != .none) {
+                        pool.syntax_start += offset;
+                        pool.syntax_end += offset;
+                    }
+                }
+                return err;
+            };
+        }
+
+        fn routineCheckText(self: *Self, text: []const u8) Error!void {
             if (R.classify(text) != null) {
                 var routine: R.Statement = undefined;
                 return R.parse(text, self.workspace.pool(), &routine);
