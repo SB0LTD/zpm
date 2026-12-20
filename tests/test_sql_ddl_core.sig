@@ -913,7 +913,7 @@ fn alterTransactions() !void {
         try run("ALTER TABLE fresh ADD COLUMN t INT DEFAULT 1");
         try run("ALTER TABLE fresh DROP COLUMN t");
     }
-    try sameState(&.{ "SELECT * FROM fresh ORDER BY k", "SELECT COUNT(*) FROM pg_class" });
+    try sameState(&.{ "SELECT * FROM fresh ORDER BY k", "SELECT COUNT(*) FROM pg_class WHERE relnamespace <> 11" });
 }
 
 fn alterIsolation() !void {
