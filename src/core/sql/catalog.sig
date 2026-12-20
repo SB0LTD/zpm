@@ -125,6 +125,9 @@ pub const DatabaseCatalogRow = struct {
     name: []const u8,
     is_template: bool = false,
     allow_connections: bool = true,
+    /// With use_session_database_name and session_rows: this row is the
+    /// store's own database, listed under the session's database name.
+    session: bool = false,
 };
 pub const DatabaseCatalogProvider = struct {
     context: ?*const anyopaque = null,
@@ -132,7 +135,28 @@ pub const DatabaseCatalogProvider = struct {
     row: *const fn (?*const anyopaque, usize) ?DatabaseCatalogRow,
     /// A single-store listener may admit aliases for its only database.
     use_session_database_name: bool = false,
+    /// With use_session_database_name: only rows marked `session` take the
+    /// session's database name; the others (postgres, template1,
+    /// template0, ...) keep their own, and one named like the session's
+    /// database is hidden behind it. Without it every row is the session's
+    /// database (the provider's single-row form).
+    session_rows: bool = false,
 };
+
+/// A pg_database entry as the session sees it: its name and whether it is
+/// the session's (current) database.
+pub const DatabaseEntry = struct { row: DatabaseCatalogRow, name: []const u8, current: bool };
+
+/// Entry `index` of `provider` for a session connected to
+/// `session_database`, or null (no row, or hidden behind the session's).
+pub fn databaseEntry(provider: DatabaseCatalogProvider, index: usize, session_database: []const u8) ?DatabaseEntry {
+    const row = provider.row(provider.context, index) orelse return null;
+    if (!provider.use_session_database_name)
+        return .{ .row = row, .name = row.name, .current = types.same(row.name, session_database) };
+    if (row.session or !provider.session_rows) return .{ .row = row, .name = session_database, .current = true };
+    if (types.same(row.name, session_database)) return null;
+    return .{ .row = row, .name = row.name, .current = false };
+}
 
 /// A system view column. information_schema columns carry their domain
 /// (sql_identifier, cardinal_number, character_data, yes_or_no,

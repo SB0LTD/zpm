@@ -6432,9 +6432,9 @@ pub fn Database(comptime config: Config) type {
                     const name = drop.name.slice();
                     if (types.same(name, self.session.database))
                         return self.raiseWith(error.ObjectInUse).message("cannot drop the currently open database", .{}).raise();
-                    if (self.catalog.databases) |provider| if (!provider.use_session_database_name) for (0..provider.capacity) |index| {
-                        const entry = provider.row(provider.context, index) orelse continue;
-                        if (types.same(entry.name, name)) return error.UnsupportedStatement;
+                    if (self.catalog.databases) |provider| for (0..provider.capacity) |index| {
+                        const entry = catalog_module.databaseEntry(provider, index, self.session.database) orelse continue;
+                        if (!entry.current and types.same(entry.name, name)) return error.UnsupportedStatement;
                     };
                     if (!drop.if_exists) return self.raiseWith(error.DatabaseNotFound).message("database \"{s}\" does not exist", .{name}).raise();
                     self.notice(.notice).message("database \"{s}\" does not exist, skipping", .{name}).send();
@@ -18513,9 +18513,8 @@ pub fn Database(comptime config: Config) type {
             if (types.same(name.slice(), self.session.database)) return self.currentDatabaseOid();
             if (self.catalog.databases) |provider| {
                 for (0..provider.capacity) |index| {
-                    const entry = provider.row(provider.context, index) orelse continue;
-                    if (provider.use_session_database_name) continue;
-                    if (types.same(entry.name, name.slice())) return entry.oid;
+                    const entry = catalog_module.databaseEntry(provider, index, self.session.database) orelse continue;
+                    if (!entry.current and types.same(entry.name, name.slice())) return entry.row.oid;
                 }
             }
             return self.raiseWith(error.DatabaseNotFound).message("database \"{s}\" does not exist", .{name.slice()}).raise();
@@ -20369,8 +20368,8 @@ pub fn Database(comptime config: Config) type {
             if (types.same(wanted.slice(), self.session.database)) return;
             if (self.catalog.databases) |provider| {
                 for (0..provider.capacity) |index| {
-                    const entry = provider.row(provider.context, index) orelse continue;
-                    if (!provider.use_session_database_name and types.same(entry.name, wanted.slice())) return error.UnsupportedStatement;
+                    const entry = catalog_module.databaseEntry(provider, index, self.session.database) orelse continue;
+                    if (!entry.current and types.same(entry.name, wanted.slice())) return error.UnsupportedStatement;
                 }
             }
             return error.DatabaseNotFound;
@@ -22993,20 +22992,18 @@ pub fn Database(comptime config: Config) type {
                 .name => |name| {
                     if (types.same(name, current_name)) return .{ .current = true, .owner = CO.database_owner };
                     const provider = self.catalog.databases orelse return error.DatabaseNotFound;
-                    if (provider.use_session_database_name) return error.DatabaseNotFound;
                     for (0..provider.capacity) |index| {
-                        const entry = provider.row(provider.context, index) orelse continue;
-                        if (types.same(entry.name, name)) return .{ .current = false, .owner = entry.owner };
+                        const entry = catalog_module.databaseEntry(provider, index, current_name) orelse continue;
+                        if (!entry.current and types.same(entry.name, name)) return .{ .current = false, .owner = entry.row.owner };
                     }
                     return error.DatabaseNotFound;
                 },
                 .oid => |value| {
                     const provider = self.catalog.databases orelse return null;
                     for (0..provider.capacity) |index| {
-                        const entry = provider.row(provider.context, index) orelse continue;
-                        if (entry.oid != value) continue;
-                        const current = provider.use_session_database_name or types.same(entry.name, current_name);
-                        return .{ .current = current, .owner = if (current) CO.database_owner else entry.owner };
+                        const entry = catalog_module.databaseEntry(provider, index, current_name) orelse continue;
+                        if (entry.row.oid != value) continue;
+                        return .{ .current = entry.current, .owner = if (entry.current) CO.database_owner else entry.row.owner };
                     }
                     return null;
                 },
@@ -28543,12 +28540,10 @@ pub fn Database(comptime config: Config) type {
             if (view == .pg_database) {
                 const provider = self.catalog.databases orelse return error.TableNotFound;
                 for (0..provider.capacity) |index| {
-                    const entry = provider.row(provider.context, index) orelse continue;
-                    const name = if (provider.use_session_database_name) session_values.database else entry.name;
                     // The current database's ACL lives in this store
                     // (privileges lane); another store's is not visible here.
-                    const current = provider.use_session_database_name or types.same(entry.name, session_values.database);
-                    try self.databaseRow(entry, name, current, snapshot, sink);
+                    const entry = catalog_module.databaseEntry(provider, index, session_values.database) orelse continue;
+                    try self.databaseRow(entry.row, entry.name, entry.current, snapshot, sink);
                 }
                 return true;
             }
@@ -48787,8 +48782,8 @@ pub fn Database(comptime config: Config) type {
         fn currentDatabaseOid(self: *const Self) u32 {
             const provider = self.catalog.databases orelse return 5;
             for (0..provider.capacity) |index| {
-                const entry = provider.row(provider.context, index) orelse continue;
-                if (provider.use_session_database_name or types.same(entry.name, self.session.database)) return entry.oid;
+                const entry = catalog_module.databaseEntry(provider, index, self.session.database) orelse continue;
+                if (entry.current) return entry.row.oid;
             }
             return 5;
         }
