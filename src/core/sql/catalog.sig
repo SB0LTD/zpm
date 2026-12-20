@@ -251,7 +251,6 @@ pub const builtin_pseudo_types = [_]struct { oid: u32, name: []const u8, bytes: 
 /// wave 6, catalog lane).
 pub const catalog_types = [_]struct { oid: u32, name: []const u8, len: i16, category: u8, array: u32, element: u32 = 0, input: []const u8, storage: u8 = 'p', array_name: []const u8 = "" }{
     .{ .oid = 22, .name = "int2vector", .len = -1, .category = 'A', .array = 1006, .element = 21, .input = "int2vectorin", .array_name = "_int2vector" },
-    .{ .oid = 27, .name = "tid", .len = 6, .category = 'U', .array = 1010, .input = "tidin", .array_name = "_tid" },
     .{ .oid = 29, .name = "cid", .len = 4, .category = 'U', .array = 1012, .input = "cidin", .array_name = "_cid" },
     .{ .oid = 30, .name = "oidvector", .len = -1, .category = 'A', .array = 1013, .element = 26, .input = "oidvectorin", .array_name = "_oidvector" },
     .{ .oid = 194, .name = "pg_node_tree", .len = -1, .category = 'Z', .array = 0, .input = "pg_node_tree_in", .storage = 'x' },

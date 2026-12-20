@@ -440,6 +440,9 @@ pub fn Binder(comptime config: types.Config) type {
             output: bool = false,
             deleted_columns: std.StaticBitSet(config.columns) = .empty,
             non_null_columns: std.StaticBitSet(types.projectionColumns(config)) = .empty,
+            /// A target names a system column of the written row (OLD /
+            /// NEW): its images carry them after the table's columns.
+            system_columns: bool = false,
         };
 
         /// VALUES: `rows` is the first values_row node; item p of every row
@@ -1591,6 +1594,11 @@ pub fn Binder(comptime config: types.Config) type {
             hidden_lateral_end: usize = 0,
             /// hidden_from is an UPDATE / DELETE target (p_target_nsitem).
             hidden_target: bool = false,
+            /// RETURNING: the target's images (relations 0 .. 2) carry the
+            /// system columns after the table's own (Returning.system_columns).
+            system_rows: bool = false,
+            /// A MERGE WHEN condition: no system column (0A000).
+            merge_when: bool = false,
         };
 
         /// The ParseExprKinds whose aggregate / window errors name them.
@@ -1807,7 +1815,12 @@ pub fn Binder(comptime config: types.Config) type {
             // ROWS FROM (f1(...), f2(...), ...) (round 2, routines lane):
             // `function` heads integer nodes naming each function's plan;
             // their rows are zipped, the shorter NULL-padded.
-            rows_from };
+            rows_from,
+            // A table or catalog relation read with its system columns
+            // (ctid, xmin, cmin, xmax, cmax) after its own: `function` is
+            // an integer node, the table index, or -1 - the catalog view.
+            // Only a block that names a system column reads it.
+            heap_rows };
 
 
         /// A bound query block of the general engine (design §4.9). Its
@@ -13318,6 +13331,7 @@ pub fn Binder(comptime config: types.Config) type {
                 var column: S.ColumnNumber = S.expression_key;
                 var key_type: ast.Type = .unknown;
                 if (element.column) |ident| {
+                    if (findColumnIndex(entry, toName(context, ident).slice()) == null and systemColumnOf(toName(context, ident).slice()) != null) return systemIndexColumn(context);
                     column = @intCast(try indexColumn(context, entry, ident));
                     key_type = types.typeOfData(entry.columns[column].data_type);
                     if (entry.columns[column].data_type == .json and create.method == 0 and element.opclass == null) return error.UndefinedFunction;
@@ -13333,6 +13347,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (text.len > config.text_bytes - expressions.len) return error.TextCapacity;
                     @memcpy(expressions.bytes[expressions.len..][0..text.len], text);
                     expressions.len += text.len;
+                    try indexSystemColumns(context, text, entry);
                     key_type = context.node(try bindIndexText(context, text, index, false)).ty;
                 }
                 if (definition.key_count == S.key_capacity) return error.ColumnCapacity;
@@ -13352,6 +13367,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (create.predicate.len != 0) {
                 const text = create.predicate.slice(context.source);
                 if (text.len > config.text_bytes) return error.TextCapacity;
+                try indexSystemColumns(context, text, entry);
                 _ = try bindIndexText(context, text, index, true);
                 definition.predicate.len = text.len;
                 @memcpy(definition.predicate.bytes[0..text.len], text);
@@ -13394,6 +13410,17 @@ pub fn Binder(comptime config: types.Config) type {
             out.extras.index_count += 1;
             if (entry.relkind == 'p' and !family_member and !create.only and hasChildren(context, entry.oid)) out.family_type = true;
             return;
+        }
+
+        /// DefineIndex: no index over a system column (0A000).
+        fn systemIndexColumn(context: *const Context) Error {
+            return fail(context, error.UnsupportedStatement).message("index creation on system columns is not supported", .{}).raise();
+        }
+
+        /// DefineIndex: nor in an index expression or predicate.
+        fn indexSystemColumns(context: *const Context, text: []const u8, entry: *const S.Table) Error!void {
+            const id = P.parseExpression(text, context.pool) catch return;
+            if (systemColumnsReferenced(context, id, entry.columns[0..entry.column_count]) & ((1 << system_column_count) - 1) != 0) return systemIndexColumn(context);
         }
 
         /// A unique index of a partitioned table must include every column
@@ -13800,6 +13827,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (list.targets.len == 0) return out;
             var scope = tableScope(context, index);
             scope.srf_clause = .returning;
+            scope.system_rows = !list.output;
             if (table_alias) |name| {
                 scope.rels[0].name = toName(context, name);
                 scope.rels[0].aliased = true;
@@ -13897,7 +13925,27 @@ pub fn Binder(comptime config: types.Config) type {
                     out.non_null_columns.set(out.count);
                 out.count += 1;
             }
+            const base = entry.column_count;
+            for (out.targets[0..out.count]) |id| if (imageSystemColumn(context, id, base)) {
+                out.system_columns = true;
+                break;
+            };
             return out;
+        }
+
+        /// Expression `id` reads a system column of a RETURNING image
+        /// (relations 0 .. 2, at `base` past the table's columns).
+        fn imageSystemColumn(context: *const Context, id: u16, base: usize) bool {
+            if (id == none) return false;
+            const n = context.node(id);
+            if (n.kind == .column and n.level == 0 and n.relation < returning_sources and n.column >= base and n.column < base + system_column_count) return true;
+            if (imageSystemColumn(context, n.a, base) or imageSystemColumn(context, n.c, base)) return true;
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = context.node(item).next) if (imageSystemColumn(context, item, base)) return true;
+                return false;
+            }
+            return imageSystemColumn(context, n.b, base);
         }
 
         /// The first relation of RETURNING's FROM / USING items (after the
@@ -15680,6 +15728,29 @@ pub fn Binder(comptime config: types.Config) type {
             };
         }
 
+        /// A single-table SELECT names a system column of its table other
+        /// than tableoid (that no column of the table shadows).
+        fn selectNamesSystemColumn(context: *const Context, q: *const Ast.Select) bool {
+            const reference = q.from orelse return false;
+            // The names first (no catalog lookup for the usual statement).
+            if (selectSystemColumns(context, q, &.{}) == 0) return false;
+            const found = lookupRelation(context, reference.schema, reference.name) catch return false;
+            if (found.kind == 'S') return false;
+            const entry = &context.tables[found.slot];
+            return selectSystemColumns(context, q, entry.columns[0..entry.column_count]) != 0;
+        }
+
+        fn selectSystemColumns(context: *const Context, q: *const Ast.Select, columns: []const V.Column) u8 {
+            const wanted: u8 = (1 << system_column_count) - 1;
+            var bits: u8 = 0;
+            for (q.targets) |*target| if (!target.star) {
+                bits |= systemColumnsReferenced(context, target.expr, columns);
+            };
+            bits |= systemColumnsReferenced(context, q.where, columns);
+            for (q.order[0..q.order_count]) |*key| bits |= systemColumnsReferenced(context, key.expr, columns);
+            return bits & wanted;
+        }
+
         fn bindSelect(context: *const Context, select: *const Ast.Select) Error!Select {
             var scope = try scopeFor(context, select.from);
             // FOR ... OF names a FROM item (42P01 otherwise; single-table locking).
@@ -15808,6 +15879,7 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         fn relationColumnName(context: *const Context, rel: *const Relation, column: usize) []const u8 {
+            if (systemWhich(context, rel, column)) |which| return system_column_names[which];
             if (rel.view) |view| return catalog.viewColumns(view)[column].name;
             if (rel.table) |index| return context.tables[index].columns[column].name.slice();
             return plansOf(context).items[rel.plan].names[column].slice();
@@ -15818,6 +15890,7 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         fn relationColumnType(context: *const Context, rel: *const Relation, column: usize) ast.Type {
+            if (systemWhich(context, rel, column)) |which| return systemColumnType(which);
             if (rel.view) |view| return catalog.viewColumns(view)[column].ty;
             if (rel.table) |index| return types.typeOfData(projectedDataType(context, context.tables[index].columns[column].data_type));
             return plansOf(context).items[rel.plan].tys[column];
@@ -15828,6 +15901,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// name), a derived column's plan collation.
         fn relationColumnCollation(context: *const Context, rel: *const Relation, column: usize, ty: ast.Type) u32 {
             if (!collation.collatable(ty)) return collation.none_oid;
+            if (systemWhich(context, rel, column) != null) return collation.none_oid;
             if (rel.table) |index| {
                 const stored = context.tables[index].columns[column].collation;
                 if (stored != 0) return stored;
@@ -15838,6 +15912,7 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         fn relationColumnTypmod(context: *const Context, rel: *const Relation, column: usize) i32 {
+            if (systemWhich(context, rel, column) != null) return -1;
             if (rel.view) |view| return catalog.viewColumns(view)[column].typmod;
             if (rel.table) |index| return context.tables[index].columns[column].typmod;
             return plansOf(context).items[rel.plan].typmods[column];
@@ -15863,9 +15938,51 @@ pub fn Binder(comptime config: types.Config) type {
         // SQL-visible by name, but excluded from * and NATURAL / USING.
         const table_oid_column: u16 = 65535;
 
+        /// The system columns other than tableoid, in the order a relation
+        /// read with them (Series.heap_rows) carries them after its own
+        /// columns: ctid (tid), xmin, cmin, xmax, cmax.
+        pub const system_column_names = [_][]const u8{ "ctid", "xmin", "cmin", "xmax", "cmax" };
+        pub const system_column_count = system_column_names.len;
+
+        fn systemColumnOf(wanted: []const u8) ?usize {
+            for (system_column_names, 0..) |name, which| if (types.same(wanted, name)) return which;
+            return null;
+        }
+
+        /// ctid is a tid; xmin / xmax are xids; cmin / cmax (cid) read as
+        /// their integer through xid's type.
+        pub fn systemColumnType(which: usize) ast.Type {
+            return if (which == 0) .tid else .xid;
+        }
+
+        /// Where a relation's system columns start: a table's or a system
+        /// catalog's (bootstrap relation) width; null for other relations
+        /// and when they would not fit a row.
+        fn systemBase(context: *const Context, rel: *const Relation) ?usize {
+            if (rel.plan != none or rel.cte != no_cte) return null;
+            if (rel.table) |index| {
+                const count = context.tables[index].column_count;
+                return if (count + system_column_count <= config.columns) count else null;
+            }
+            if (rel.view) |view| if (rel.catalog_oid != 0) {
+                const count = catalog.viewColumns(view).len;
+                return if (count + system_column_count <= Plans.plan_columns) count else null;
+            };
+            return null;
+        }
+
+        /// Which system column `column` of `rel` is (null: none).
+        fn systemWhich(context: *const Context, rel: *const Relation, column: usize) ?usize {
+            if (column == table_oid_column) return null;
+            const base = systemBase(context, rel) orelse return null;
+            if (column < base or column >= base + system_column_count) return null;
+            return column - base;
+        }
+
         fn selectableColumn(context: *const Context, rel: *const Relation, wanted: []const u8, qualified: bool) ?usize {
             if (findColumn(context, rel, wanted)) |column| return column;
             if (rel.family_tableoid and types.same(wanted, "tableoid")) return plansOf(context).items[rel.plan].count - 1;
+            if (systemColumnOf(wanted)) |which| if (systemBase(context, rel)) |base| return base + which;
             return if (rel.catalog_oid != 0 and (qualified or !rel.catalog_qualified_only) and types.same(wanted, "tableoid")) table_oid_column else null;
         }
 
@@ -15959,6 +16076,25 @@ pub fn Binder(comptime config: types.Config) type {
 
         fn bindColumn(context: *const Context, scope: *const Scope, n: *ast.Node, owner: *const Scope, level: u8, relation: usize, column: usize) void {
             const rel = &owner.rels[relation];
+            if (systemWhich(context, rel, column)) |which| {
+                // A system column: a cell after the relation's own
+                // (systemColumnUse made the relation carry them).
+                n.relation = @intCast(relation);
+                n.column = @intCast(column);
+                n.level = level;
+                n.constant = false;
+                n.kind = .column;
+                n.ty = systemColumnType(which);
+                n.typmod = -1;
+                n.nominal = 0;
+                n.nominal_array = false;
+                if (!n.collate_clause) {
+                    n.collation = collation.none_oid;
+                    n.collation_state = .none;
+                }
+                markCorrelated(context, scope, level, relation, column);
+                return;
+            }
             if (context.column_usage) |usage| if (rel.table) |table| {
                 if (table == usage.table and column < config.columns) usage.used[column] = true;
             };
@@ -16923,6 +17059,8 @@ pub fn Binder(comptime config: types.Config) type {
             };
             var current: ?*const Scope = scope;
             var level: u8 = 0;
+            var joined_system: usize = 0;
+            var joined_name: V.Name = .{};
             while (current) |s| {
                 defer {
                     current = s.parent;
@@ -16933,6 +17071,7 @@ pub fn Binder(comptime config: types.Config) type {
                         if (!types.same(rel.name.slice(), qualifier.?.slice()) or !relationInSchema(context, rel, named)) continue;
                         const column = selectableColumn(context, rel, wanted.slice(), true) orelse return error.ColumnNotFound;
                         try opaqueColumn(context, scope, rel, column);
+                        if (!try systemColumnUse(context, s, index, column, n)) return error.ColumnNotFound;
                         return bindColumn(context, scope, n, s, level, index, column);
                     }
                     continue;
@@ -16952,6 +17091,7 @@ pub fn Binder(comptime config: types.Config) type {
                         const column = selectableColumn(context, rel, wanted.slice(), true) orelse return missingColumn(context, scope, n);
                         if (repeatedColumn(context, rel, wanted.slice(), column)) return failAt(context, error.AmbiguousColumn, identStart(n.name)).message("column reference \"{s}\" is ambiguous", .{wanted.slice()}).raise();
                         try opaqueColumn(context, scope, rel, column);
+                        if (!try systemColumnUse(context, s, index, column, n)) return missingColumn(context, scope, n);
                         return bindColumn(context, scope, n, s, level, index, column);
                     }
                     continue;
@@ -16967,17 +17107,46 @@ pub fn Binder(comptime config: types.Config) type {
                 for (s.rels[s.rel_first..s.rel_count], s.rel_first..) |*rel, index| {
                     if (rel.qualified_only) continue;
                     const column = selectableColumn(context, rel, wanted.slice(), false) orelse continue;
+                    // A JOIN's own namespace has no system columns: its
+                    // tables' are reached by qualified names only.
+                    if (systemWhich(context, rel, column) != null and joinedItem(context, s, index)) {
+                        joined_system += 1;
+                        joined_name = rel.name;
+                        continue;
+                    }
                     if (found != null or repeatedColumn(context, rel, wanted.slice(), column)) return failAt(context, error.AmbiguousColumn, identStart(n.name)).message("column reference \"{s}\" is ambiguous", .{wanted.slice()}).raise();
                     found = .{ index, column };
                 }
                 if (found) |hit| {
                     try opaqueColumn(context, scope, &s.rels[hit[0]], hit[1]);
+                    if (!try systemColumnUse(context, s, hit[0], hit[1], n)) return missingColumn(context, scope, n);
                     return bindColumn(context, scope, n, s, level, hit[0], hit[1]);
                 }
             }
             if (qualifier == null) if (try wholeRowReference(context, scope, n, wanted.slice())) return;
             if (qualifier) |q| return missingRelationEntry(context, scope, q.slice(), identStart(n.qualifier));
+            if (joined_system != 0) {
+                // errorMissingColumn: the joined tables' system columns.
+                const builder = failAt(context, error.ColumnNotFound, identStart(n.name)).message("column \"{s}\" does not exist", .{wanted.slice()});
+                if (joined_system == 1) return builder.detail("There is a column named \"{s}\" in table \"{s}\", but it cannot be referenced from this part of the query.", .{ wanted.slice(), joined_name.slice() }).raise();
+                return builder.detail("There are columns named \"{s}\", but they are in tables that cannot be referenced from this part of the query.", .{wanted.slice()})
+                    .hint("Try using a table-qualified name.", .{}).raise();
+            }
             return missingColumn(context, scope, n);
+        }
+
+        /// FROM item `index` of scope `s` is an operand of an explicit JOIN
+        /// (PostgreSQL hides its columns behind the join's namespace).
+        fn joinedItem(context: *const Context, s: *const Scope, index: usize) bool {
+            if (s.plan == none) return false;
+            const sources = &plansOf(context).items[s.plan].sources;
+            const explicit = struct {
+                fn of(kind: ast.JoinKind) bool {
+                    return kind == .inner or kind == .left or kind == .right or kind == .full;
+                }
+            };
+            if (explicit.of(sources[index].join)) return true;
+            return index + 1 < s.rel_count and explicit.of(sources[index + 1].join);
         }
 
         /// `lateral`: LATERAL would reach it (the hint); `target_lateral`:
@@ -17228,6 +17397,63 @@ pub fn Binder(comptime config: types.Config) type {
         /// stay hidden. PostgreSQL binds the recursive term with the SEARCH
         /// / CYCLE columns already added, so a reference there to a WITH
         /// column named like one of them is ambiguous (42702).
+        /// A reference to system column `column` of relation `relation` of
+        /// scope `s` (no other column: true): the general engine reads the
+        /// relation with its system columns from then on (bindHeapRows), a
+        /// RETURNING list from the written row's images. Elsewhere it is
+        /// not available (false: the caller's missing-column error).
+        fn systemColumnUse(context: *const Context, s: *const Scope, relation: usize, column: usize, n: *const ast.Node) Error!bool {
+            const rel = &s.rels[relation];
+            const which = systemWhich(context, rel, column) orelse return true;
+            // scanNSItemForColumn (EXPR_KIND_MERGE_WHEN), at the reference.
+            if (s.merge_when) return failAt(context, error.UnsupportedStatement, identStart(if (n.qualifier.len != 0) n.qualifier else n.name))
+                .message("cannot use system column \"{s}\" in MERGE WHEN condition", .{system_column_names[which]}).raise();
+            if (s.system_rows) return relation < returning_sources;
+            if (s.plan == none) return false;
+            const plans = plansOf(context);
+            const current = &plans.items[s.plan].sources[relation];
+            if (current.plan != none and current.table == null and current.view == null) return plans.items[current.plan].series == .heap_rows;
+            if (current.sample_method != 0 or current.sequence != null or (current.table == null and current.view == null)) return false;
+            const heap = try bindHeapRows(context, rel);
+            const source = &plans.items[s.plan].sources[relation];
+            source.table = null;
+            source.view = null;
+            source.plan = heap;
+            // The table's access paths do not read a derived relation.
+            source.key = none;
+            source.probe = none;
+            source.reverse = none;
+            source.fold = none;
+            source.index_probe = none;
+            source.probe_index = no_index;
+            source.index = .{};
+            return true;
+        }
+
+        /// The block reading relation `rel` (a table or system catalog)
+        /// with its system columns after its own (Series.heap_rows).
+        fn bindHeapRows(context: *const Context, rel: *const Relation) Error!u16 {
+            const base = systemBase(context, rel) orelse return error.ColumnNotFound;
+            const count = base + system_column_count;
+            const plans = plansOf(context);
+            const id = try newPlan(context);
+            const p = &plans.items[id];
+            try roomColumns(context, p, count);
+            p.series = .heap_rows;
+            const code: i64 = if (rel.table) |index| @intCast(index) else -1 - @as(i64, @intFromEnum(rel.view.?));
+            p.function = try context.pool.add(.{ .kind = .int_literal, .integer = code, .ty = .int8, .constant = true });
+            for (0..count) |column| {
+                const ty = relationColumnType(context, rel, column);
+                p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = ty, .constant = true });
+                p.tys[column] = ty;
+                p.typmods[column] = relationColumnTypmod(context, rel, column);
+                p.names[column] = literalName(relationColumnName(context, rel, column));
+            }
+            p.count = count;
+            p.width = count;
+            return id;
+        }
+
         fn opaqueColumn(context: *const Context, scope: *const Scope, rel: *const Relation, column: usize) Error!void {
             _ = scope;
             if (rel.cte == no_cte) return;
@@ -23701,6 +23927,15 @@ pub fn Binder(comptime config: types.Config) type {
                         try resolveUnknown(context, root);
                         return setBound(bound, .query, root);
                     }
+                    // A system column (ctid, xmin, ...) is read by the
+                    // general engine (Series.heap_rows).
+                    if (context.plans != null and selectNamesSystemColumn(context, q)) {
+                        const plans = context.plans.?;
+                        plans.reset();
+                        const root = try bindPlan(context, index, null, null, false);
+                        try resolveUnknown(context, root);
+                        return setBound(bound, .query, root);
+                    }
                     const selected = bindSelect(context, q) catch |err| {
                         // Wider than a stored row (`*` and more, up to
                         // projection_columns): the general engine's plans
@@ -28632,7 +28867,11 @@ pub fn Binder(comptime config: types.Config) type {
             for (merge.whens[0..merge.when_count]) |*when| {
                 var bound: MergeWhen = .{ .matched = when.matched, .by_source = when.by_source, .action = when.action };
                 const when_scope = if (!when.matched) &unmatched_scope else if (when.by_source) &by_source_scope else &scope;
-                if (when.condition != none) bound.condition = try bindWhere(context, when_scope, when.condition);
+                if (when.condition != none) {
+                    var condition_scope = when_scope.*;
+                    condition_scope.merge_when = true;
+                    bound.condition = try bindWhere(context, &condition_scope, when.condition);
+                }
                 switch (when.action) {
                     .update => {
                         try bindAssignments(context, when_scope, entry, context.pool.assignmentsOf(when.assignments), &bound.values);

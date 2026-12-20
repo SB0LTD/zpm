@@ -724,7 +724,7 @@ fn extendedCast(from: Type, to: Type, context: Context) ?bool {
     }
     // xid(xid8): the explicit cast keeps the low 32 bits (pg_cast).
     if (from == .xid8 and to == .xid) return context == .explicit;
-    if (from == .pg_lsn or to == .pg_lsn or from == .xid8 or to == .xid8) {
+    if (from == .pg_lsn or to == .pg_lsn or from == .xid8 or to == .xid8 or from == .tid or to == .tid) {
         // pg_lsn and xid8 have no pg_cast entries for the supported types
         // (xid8 -> xid is outside them): strings by I/O conversion only.
         if (stringType(to)) return context != .implicit;
@@ -1007,6 +1007,7 @@ pub fn Io(comptime config: types.Config) type {
                 .money => |value| money.format(value, buffer),
                 .pg_lsn => |value| catalog_ids.formatLsn(value, buffer),
                 .xid8 => |value| catalog_ids.formatXid8(value, buffer),
+                .tid => |value| catalog_ids.formatTid(value, buffer),
                 .array => |*value| try ArrayText.format(value.slice(), session, buffer),
                 .range => |*value| try RangeText.format(value.slice(), session, buffer),
                 // inet hides a full-length netmask except in its text cast.
@@ -2065,6 +2066,7 @@ pub fn Io(comptime config: types.Config) type {
                 .money => .{ .money = try money.parse(input) },
                 .pg_lsn => .{ .pg_lsn = try catalog_ids.parseLsn(input) },
                 .xid8 => .{ .xid8 = try catalog_ids.parseXid8(input) },
+                .tid => .{ .tid = try catalog_ids.parseTid(input) },
                 .int4range, .int8range, .numrange, .daterange, .tsrange, .tstzrange, .ur_int2, .ur_int4, .ur_int8, .ur_numeric, .ur_float4, .ur_float8, .ur_text, .ur_varchar, .ur_bpchar, .ur_name, .ur_oid, .ur_date, .ur_timestamp, .ur_timestamptz, .ur_time, .ur_timetz, .ur_interval, .ur_uuid, .ur_inet, .ur_bit, .ur_varbit, .ur_bytea, .ur_money, .ur_macaddr => try RangeText.parse(ty, input, session),
                 .inet, .cidr => .{ .inet = try network.parse(input, ty == .cidr) },
                 .macaddr => .{ .macaddr = try network.parseMac(input) },
@@ -2898,8 +2900,8 @@ pub fn Io(comptime config: types.Config) type {
                     .text => |*value| try parse(.money, -1, value.slice(), session),
                     else => return error.CannotCoerce,
                 },
-                .pg_lsn, .xid8 => switch (cell) {
-                    .pg_lsn, .xid8 => cell,
+                .pg_lsn, .xid8, .tid => switch (cell) {
+                    .pg_lsn, .xid8, .tid => cell,
                     .text => |*value| try parse(to, -1, value.slice(), session),
                     else => return error.CannotCoerce,
                 },
