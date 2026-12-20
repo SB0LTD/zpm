@@ -2194,7 +2194,7 @@ pub fn Io(comptime config: types.Config) type {
                     try character.validateText(input);
                     // An out-of-line input owns its bytes first (value-heap lane).
                     const owned = if (input.len > config.text_bytes) (try textIn(input, session)).slice() else input;
-                    return characterCell(owned, ty, typmod, .implicit);
+                    return characterCell(owned, ty, typmod, .implicit, spillRegion(session));
                 },
                 .uuid => .{ .uuid = try uuid.parse(input) },
                 .bytea => try byteaIn(input, session),
@@ -2401,7 +2401,7 @@ pub fn Io(comptime config: types.Config) type {
             if (types.enumType(ty)) return parse(ty, typmod, input, session);
             if (ty == .varchar or ty == .bpchar) {
                 try character.validateText(input);
-                return characterCell(input, ty, typmod, .explicit);
+                return characterCell(input, ty, typmod, .explicit, spillRegion(session));
             }
             // interval_in reads a bare number in the typmod's last field.
             return applyTypmodExplicitIn(try parse(ty, if (ty == .interval) typmod else -1, input, session), ty, typmod, spillRegion(session));
@@ -2429,14 +2429,26 @@ pub fn Io(comptime config: types.Config) type {
         }
 
         /// A CHAR(n)/VARCHAR(n) value of `bytes` coerced to `typmod`.
-        fn characterCell(bytes: []const u8, ty: Type, typmod: i32, mode: character.Mode) Error!V.Cell {
+        fn characterCell(bytes: []const u8, ty: Type, typmod: i32, mode: character.Mode, region: numeric.Region) Error!V.Cell {
             const shape = if (ty == .bpchar) try character.bpchar(bytes, typmod, mode) else try character.varchar(bytes, typmod, mode);
             // An out-of-line value that fits as it is stays out of line (value-heap lane).
             if (bytes.len > config.text_bytes and shape.pad == 0 and shape.keep == bytes.len) {
                 const text = V.Text.fromValueBytes(bytes);
                 return if (ty == .bpchar) .{ .bpchar = text } else .{ .text = text };
             }
-            if (shape.pad > config.text_bytes or shape.keep > config.text_bytes - shape.pad) return error.TextCapacity;
+            if (shape.pad > config.text_bytes or shape.keep > config.text_bytes - shape.pad) {
+                // A padded value longer than a cell (char(4096)) is built
+                // out of line in the statement's value region.
+                const values = region orelse return error.TextCapacity;
+                const total = shape.keep + shape.pad;
+                const area = values.available();
+                if (total > area.len) return error.TextCapacity;
+                @memcpy(area[0..shape.keep], bytes[0..shape.keep]);
+                @memset(area[shape.keep..total], ' ');
+                values.used += total;
+                const long = V.Text.fromValueBytes(area[0..total]);
+                return if (ty == .bpchar) .{ .bpchar = long } else .{ .text = long };
+            }
             var text: V.Text = .{ .len = shape.keep + shape.pad };
             @memcpy(text.bytes[0..shape.keep], bytes[0..shape.keep]);
             @memset(text.bytes[shape.keep..text.len], ' ');
@@ -2454,11 +2466,11 @@ pub fn Io(comptime config: types.Config) type {
             if (cell == .array) return ArrayText.applyTypmod(cell.array.slice(), types.elementType(ty) orelse return cell, typmod, true);
             return switch (ty) {
                 .varchar => switch (cell) {
-                    .text => |*value| characterCell(value.slice(), .varchar, typmod, .explicit),
+                    .text => |*value| characterCell(value.slice(), .varchar, typmod, .explicit, region),
                     else => cell,
                 },
                 .bpchar => switch (cell) {
-                    .bpchar => |*value| characterCell(value.slice(), .bpchar, typmod, .explicit),
+                    .bpchar => |*value| characterCell(value.slice(), .bpchar, typmod, .explicit, region),
                     else => cell,
                 },
                 .bit, .varbit => switch (cell) {
@@ -2489,11 +2501,11 @@ pub fn Io(comptime config: types.Config) type {
                     else => cell,
                 },
                 .varchar => switch (cell) {
-                    .text => |*value| try characterCell(value.slice(), .varchar, typmod, .implicit),
+                    .text => |*value| try characterCell(value.slice(), .varchar, typmod, .implicit, region),
                     else => cell,
                 },
                 .bpchar => switch (cell) {
-                    .bpchar => |*value| try characterCell(value.slice(), .bpchar, typmod, .implicit),
+                    .bpchar => |*value| try characterCell(value.slice(), .bpchar, typmod, .implicit, region),
                     else => cell,
                 },
                 .time => switch (cell) {
@@ -2769,7 +2781,7 @@ pub fn Io(comptime config: types.Config) type {
             if (types.userBaseType(from) or types.userBaseType(to)) return castBase(cell, from, to, session);
             if (cell == .pg_internal_char) {
                 if (to == .int4) return .{ .integer = @as(i8, @bitCast(cell.pg_internal_char)) };
-                if (to == .bpchar) return characterCell(&.{cell.pg_internal_char}, .bpchar, typmod, .explicit);
+                if (to == .bpchar) return characterCell(&.{cell.pg_internal_char}, .bpchar, typmod, .explicit, null);
                 if (!characterType(to)) return error.CannotCoerce;
                 var buffer: [4]u8 = undefined;
                 return cast(try textCell(try format(&cell, true, session, &buffer)), .text, to, typmod, session);
