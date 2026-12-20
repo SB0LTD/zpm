@@ -6404,6 +6404,9 @@ pub fn Database(comptime config: Config) type {
         /// DROP ACCESS METHOD: the built-in methods are pinned (2BP01);
         /// no other exists (42704, a NOTICE with IF EXISTS).
         noinline fn dropAccessMethod(self: *Self, drop: P.DropAccessMethod, result: *Result) Error!void {
+            // Runs before statementHooks: the session's current role, not
+            // the previous statement's (SET SESSION AUTHORIZATION).
+            self.installRole();
             const name = drop.name.slice();
             for (catalog_module.access_methods) |am| if (types.same(am.name, name))
                 return self.raiseWith(error.DependentObjects).message("cannot drop access method {s} because it is required by the database system", .{am.name}).raise();
@@ -6414,6 +6417,10 @@ pub fn Database(comptime config: Config) type {
         }
 
         noinline fn databaseCommand(self: *Self, command: P.DatabaseCommand, result: *Result) Error!void {
+            // Runs before statementHooks: check the session's current role,
+            // not the previous statement's (create_role: CREATE DATABASE
+            // right after SET SESSION AUTHORIZATION).
+            self.installRole();
             const snap: Snapshot = .{ .csn = self.csn };
             switch (command) {
                 .create => {
