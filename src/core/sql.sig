@@ -9702,6 +9702,13 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// Schema name of a namespace OID for the system views.
+        /// get_namespace_name_or_temp: this session's temporary schema is
+        /// pg_temp.
+        fn namespaceNameOrTemp(self: *const Self, oid: u32) []const u8 {
+            if (oid != 0 and oid == self.ownTempNamespace()) return "pg_temp";
+            return self.namespaceName(oid);
+        }
+
         fn namespaceName(self: *const Self, oid: u32) []const u8 {
             for (catalog_module.namespaces) |namespace| if (namespace.oid == oid) return namespace.name;
             if (self.tempSpaceOf(oid)) |index| return self.temp_spaces[index].slice();
@@ -23921,12 +23928,17 @@ pub fn Database(comptime config: Config) type {
         /// arguments (an empty schema or name is NULL); null for an object
         /// this catalog does not know.
         noinline fn identifyObject(self: *Self, classoid: u32, oid: u32, sub: i32, snap: Snapshot, out: []u8) Error!?usize {
-            return self.identifyObjectAs(classoid, oid, sub, snap, out, false);
+            return self.identifyObjectAs(classoid, oid, sub, snap, out, false, false);
         }
 
         /// identifyObject; `raw_name` writes the name field unquoted
         /// (pg_event_trigger_dropped_objects' object_name).
-        noinline fn identifyObjectAs(self: *Self, classoid: u32, oid: u32, sub: i32, snap: Snapshot, out: []u8, raw_name: bool) Error!?usize {
+        /// `event`: an event trigger's row (pg_event_trigger_dropped_objects
+        /// with `raw_name`, pg_event_trigger_ddl_commands): the schema column
+        /// names this session's temporary schema pg_temp, as the identity
+        /// does (get_namespace_name_or_temp), and a dropped trigger, rule or
+        /// policy has its table's schema.
+        noinline fn identifyObjectAs(self: *Self, classoid: u32, oid: u32, sub: i32, snap: Snapshot, out: []u8, raw_name: bool, event: bool) Error!?usize {
             var w: CatalogTextWriter = .{ .out = out, .quote_all = self.session.quote_all_identifiers };
             switch (classoid) {
                 CO.class_relation => {
@@ -23946,7 +23958,7 @@ pub fn Database(comptime config: Config) type {
                         if (self.catalog_objects.byName(.composite_type, identity.namespace, identity.name, snap) != null) relkind = 'c';
                         if (sub != 0) return null;
                     }
-                    const schema = self.namespaceName(identity.namespace);
+                    const schema = self.namespaceNameOrTemp(identity.namespace);
                     w.add(switch (relkind) {
                         'r', 'p' => "table",
                         'i', 'I' => "index",
@@ -23960,7 +23972,7 @@ pub fn Database(comptime config: Config) type {
                     });
                     if (column.len != 0) w.add(" column");
                     identityEnd(&w);
-                    w.add(schema);
+                    w.add(if (event) schema else self.namespaceName(identity.namespace));
                     identityEnd(&w);
                     if (raw_name) w.add(identity.name) else w.ident(identity.name);
                     identityEnd(&w);
@@ -24051,11 +24063,11 @@ pub fn Database(comptime config: Config) type {
                     if (!found) if (row_relation) |relation| {
                         var primary: Name = undefined;
                         const identity = self.relationIdentity(relation, &primary) orelse return null;
-                        const schema_name = self.namespaceName(identity.namespace);
+                        const schema_name = self.namespaceNameOrTemp(identity.namespace);
                         const array = row_types.relationOfArrayType(oid) != null;
                         w.add("type");
                         identityEnd(&w);
-                        w.add(schema_name);
+                        w.add(if (event) schema_name else self.namespaceName(identity.namespace));
                         identityEnd(&w);
                         var type_name: [config.name_bytes + 1]u8 = undefined;
                         var type_len: usize = 0;
@@ -24164,9 +24176,12 @@ pub fn Database(comptime config: Config) type {
                     if (table_oid == 0) return null;
                     var primary: Name = undefined;
                     const identity = self.relationIdentity(table_oid, &primary) orelse return null;
-                    const schema = self.namespaceName(identity.namespace);
+                    const schema = self.namespaceNameOrTemp(identity.namespace);
                     w.add(if (classoid == CO.class_rewrite) "rule" else if (classoid == 2620) "trigger" else "policy");
                     identityEnd(&w);
+                    // EventTriggerSQLDropAddObject: a trigger's or policy's
+                    // table's schema (a rule has none).
+                    if (event and raw_name and classoid != CO.class_rewrite) w.add(schema);
                     identityEnd(&w);
                     identityEnd(&w);
                     w.ident(found_name);
@@ -44285,7 +44300,7 @@ pub fn Database(comptime config: Config) type {
             self.seq_snap = snap;
             defer self.seq_snap = saved;
             var length: usize = 13;
-            if (try self.identifyObjectAs(hit.classid, hit.objid, hit.sub, snap, out[13..], which == 0)) |written| {
+            if (try self.identifyObjectAs(hit.classid, hit.objid, hit.sub, snap, out[13..], which == 0, true)) |written| {
                 length += written;
             } else {
                 // Unknown now: type only, the rest NULL.
