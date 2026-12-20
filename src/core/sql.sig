@@ -27913,19 +27913,6 @@ pub fn Database(comptime config: Config) type {
             });
         }
 
-        /// pg_attribute rows of a derived TOAST table (chunk_id, chunk_seq,
-        /// chunk_data and its system columns) and of its index.
-        noinline fn toastAttributeRows(sink: *X.RowSink, relation: u32) Error!void {
-            const table: i64 = toast.toastOf(relation);
-            const index: i64 = toast.toastIndexOf(relation);
-            try attributeRow(sink, table, "chunk_id", .oid, -1, 1, .{});
-            try attributeRow(sink, table, "chunk_seq", .integer32, -1, 2, .{});
-            try attributeRow(sink, table, "chunk_data", .bytea, -1, 3, .{});
-            try systemAttributeRows(sink, table);
-            try attributeRow(sink, index, "chunk_id", .oid, -1, 1, .{ .no_collation = true });
-            try attributeRow(sink, index, "chunk_seq", .integer32, -1, 2, .{ .no_collation = true });
-        }
-
         /// The pg_index row of a TOAST table's index: unique on (chunk_id
         /// oid_ops, chunk_seq int4_ops), as create_toast_table makes it
         /// (INDEX_CREATE_IS_PRIMARY: indisprimary, no constraint).
@@ -28865,7 +28852,6 @@ pub fn Database(comptime config: Config) type {
                         if (index == 0 and view == .pg_attribute) {
                             try self.indexAttributeRows(&scope, sink, table);
                             if (table.relkind == 'r' or table.relkind == 'p' or table.relkind == 'm') try systemAttributeRows(sink, oid);
-                            if (toast.needsToast(table.relkind, table.columns[0..table.column_count])) try toastAttributeRows(sink, table.oid);
                         }
                         const attnum: i64 = @intCast(index + 1);
                         const kind = column.default_kind;
