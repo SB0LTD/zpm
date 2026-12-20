@@ -18996,6 +18996,44 @@ pub fn Binder(comptime config: types.Config) type {
             return key;
         }
 
+        /// A GROUP BY item whose column does not resolve. transformSelectStmt
+        /// transforms the sort clause before the group clause, so an ORDER
+        /// BY expression (not a position or an output name) with its own
+        /// unresolvable column is the error PostgreSQL reports. Only on the
+        /// failure path: the trial binds clones; any other trial error
+        /// rebinds the GROUP BY item to restore its description.
+        noinline fn groupKeyFailure(context: *const Context, scope: *const Scope, q: *const Ast.Select, id: u16, err: Error) Error {
+            if (err != error.AmbiguousColumn and err != error.ColumnNotFound) return err;
+            var star = false;
+            for (q.targets[0..q.count]) |*target| star = star or target.star;
+            for (q.order[0..q.order_count]) |*key| {
+                const n = context.node(key.expr);
+                if (n.kind == .int_literal) continue;
+                if (n.kind == .column and n.qualifier.len == 0 and !n.star) {
+                    if (star) continue;
+                    const wanted = toName(context, n.name);
+                    var output = false;
+                    for (q.targets[0..q.count]) |*target| {
+                        const name = if (target.alias) |alias| toName(context, alias) else targetName(context, target.expr);
+                        output = output or types.same(name.slice(), wanted.slice());
+                    }
+                    if (output) continue;
+                }
+                const copy = cloneTree(context, key.expr) catch return err;
+                var saw = false;
+                var inner = scope.*;
+                inner.aggregates = true;
+                inner.windows = true;
+                inner.saw_aggregate = &saw;
+                valueExpr(context, &inner, copy) catch |order_err| {
+                    if (order_err == error.AmbiguousColumn or order_err == error.ColumnNotFound) return order_err;
+                    _ = groupKey(context, scope, q, id) catch |again| return again;
+                    return err;
+                };
+            }
+            return err;
+        }
+
         /// Types with a hash but no btree operator class (pg_opclass).
         fn hashOnlyType(ty: ast.Type) bool {
             return ty == .xid or ty == .aclitem;
@@ -22099,7 +22137,7 @@ pub fn Binder(comptime config: types.Config) type {
             p.source_count = q.item_count;
             try resolveWindows(context,q.window_defs);
             for (q.group[0..q.group_count]) |expr_id| {
-                p.keys[p.key_count] = try groupKey(context, &scope, q, expr_id);
+                p.keys[p.key_count] = groupKey(context, &scope, q, expr_id) catch |err| return groupKeyFailure(context, &scope, q, expr_id, err);
                 try keyCollation(context, p.keys[p.key_count], false);
                 p.key_count += 1;
             }
