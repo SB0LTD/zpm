@@ -55,6 +55,8 @@ pub fn Routines(comptime config: types.Config) type {
         /// CreateRoutine.language of LANGUAGE internal (B11 wave 6): the body
         /// names a built-in C function; pg_proc reports language 12.
         pub const internal_language: u8 = routine_catalog.internal_language;
+        /// A regression-test library function (Config.regress_helpers only).
+        pub const regress_language: u8 = routine_catalog.regress_language;
 
         pub const internalBody = routine_catalog.internalBody;
 
@@ -1375,6 +1377,8 @@ pub fn Routines(comptime config: types.Config) type {
             var strictness = false;
             var body = false;
             var c_symbol = false;
+            var link_symbol: [RC.arg_bytes]u8 = undefined;
+            var link_len: usize = 0;
             // compute_function_attributes: the first attribute a procedure
             // cannot have (42P13 at it); 0 none, else offset + 1.
             var procedure_attribute: usize = 0;
@@ -1516,8 +1520,7 @@ pub fn Routines(comptime config: types.Config) type {
                     out.body.len = try cursor.string(&out.body.bytes);
                     // AS 'obj_file', 'link_symbol' (C functions).
                     if (try cursor.takeSymbol(.comma)) {
-                        var symbol: [RC.arg_bytes]u8 = undefined;
-                        _ = try cursor.string(&symbol);
+                        link_len = try cursor.string(&link_symbol);
                         c_symbol = true;
                     }
                 } else if (cursor.is("return") or cursor.is("begin")) {
@@ -1552,7 +1555,28 @@ pub fn Routines(comptime config: types.Config) type {
             if (!body) return error.InvalidFunctionDefinition;
             // LANGUAGE C: the object file cannot be accessed (58P01, as
             // PostgreSQL for a missing library); a link symbol needs C.
-            if (language and out.language == c_language) return error.UndefinedFile;
+            if (language and out.language == c_language) {
+                // TEST BUILDS ONLY: the regression library's functions
+                // (regress_helpers.sig); the symbol defaults to the name.
+                if (comptime config.regress_helpers) regress: {
+                    const helpers = @import("regress_helpers.sig");
+                    if (!helpers.library(out.body.slice())) break :regress;
+                    var symbol_text: [RC.arg_bytes]u8 = undefined;
+                    const given = if (c_symbol) link_symbol[0..link_len] else out.name.slice();
+                    if (given.len > symbol_text.len) break :regress;
+                    @memcpy(symbol_text[0..given.len], given);
+                    const helper = helpers.find(symbol_text[0..given.len]) orelse break :regress;
+                    out.language = switch (helper.form) {
+                        .native => regress_language,
+                        .sql => 0,
+                        .plpgsql => 1,
+                    };
+                    try out.body.set(if (helper.form == .native) symbol_text[0..given.len] else helper.body);
+                    out.body_at = 0;
+                    c_symbol = false;
+                }
+                if (out.language == c_language) return error.UndefinedFile;
+            }
             if (c_symbol) return error.InvalidFunctionDefinition;
             if (out.sql_body and language and out.language != 0) return error.InvalidFunctionDefinition;
             // LANGUAGE internal (B11 wave 6): the symbol must name a built-in

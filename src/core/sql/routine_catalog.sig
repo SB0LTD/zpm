@@ -191,6 +191,11 @@ pub const Reader = struct {
 /// Routine.language of LANGUAGE internal (B11 wave 6; 0 sql, 1 plpgsql).
 pub const internal_language: u8 = 3;
 
+/// Routine.language of a regression-test library C function (TEST BUILDS
+/// ONLY, Config.regress_helpers; regress_helpers.sig): the body is the link
+/// symbol of a native helper. Product builds never store it.
+pub const regress_language: u8 = 5;
+
 /// Round 2 (routines lane): user aggregates are routines of kind 'a'
 /// with this language; their body is the aggregate_def encoding.
 pub const aggregate_language: u8 = 4;
@@ -1421,7 +1426,7 @@ pub fn Catalog(comptime config: types.Config) type {
             out.volatility = try reader.int(u8);
             const strict = try reader.int(u8);
             const count = try reader.int(u8);
-            if ((out.kind != 'f' and out.kind != 'p' and out.kind != 'a') or (out.language > 1 and out.language != internal_language and out.language != aggregate_language) or strict > 15 or count > config.routine_args) return error.InvalidChangeRecord;
+            if ((out.kind != 'f' and out.kind != 'p' and out.kind != 'a') or (out.language > 1 and out.language != internal_language and out.language != aggregate_language and !(config.regress_helpers and out.language == regress_language)) or strict > 15 or count > config.routine_args) return error.InvalidChangeRecord;
             // A user aggregate (round 2): kind 'a' with the aggregate body.
             if ((out.kind == 'a') != (out.language == aggregate_language)) return error.InvalidChangeRecord;
             if (out.volatility != 'i' and out.volatility != 's' and out.volatility != 'v') return error.InvalidChangeRecord;
@@ -1447,6 +1452,7 @@ pub fn Catalog(comptime config: types.Config) type {
             out.body.len = try readText(&reader, &out.body.bytes);
             // LANGUAGE internal (B11 wave 6): a known built-in symbol.
             if (out.language == internal_language and internalBody(out.body.slice()) == null) return error.InvalidChangeRecord;
+            if (comptime config.regress_helpers) if (out.language == regress_language and !@import("regress_helpers.sig").native(out.body.slice())) return error.InvalidChangeRecord;
             if (out.kind == 'a') _ = aggregate_def.decode(out.body.slice()) catch return error.InvalidChangeRecord;
             if (!reader.finished()) {
                 out.owner = try reader.int(u32);
