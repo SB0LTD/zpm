@@ -284,6 +284,27 @@ fn defaultAclDiscovery() !void {
         "{=Tc/ramsql,ramsql=CTc/ramsql}|{ramsql=sA/ramsql}|{}|t|t");
 }
 
+/// CREATE / DROP TABLESPACE (near lane, round 11): in-place tablespaces
+/// only (allow_in_place_tablespaces), PostgreSQL's checks and messages.
+fn tablespaceObjects() !void {
+    try failsAt("CREATE TABLESPACE regress_ts LOCATION ''", error.InvalidObjectDefinition, "tablespace location must be an absolute path", 0);
+    try run("SET allow_in_place_tablespaces = true");
+    try failsAt("CREATE TABLESPACE pg_regress_ts LOCATION ''", error.ReservedName, "unacceptable tablespace name \"pg_regress_ts\"", 0);
+    try failsAt("CREATE TABLESPACE regress_ts LOCATION 'a''b'", error.InvalidName, "tablespace location cannot contain single quotes", 0);
+    try failsAt("CREATE TABLESPACE regress_ts LOCATION '' WITH (some_nonexistent_parameter = true)", error.InvalidParameterValue, "unrecognized parameter \"some_nonexistent_parameter\"", 0);
+    try run("CREATE TABLESPACE regress_ts LOCATION '' WITH (random_page_cost = 3.0)");
+    try failsAt("CREATE TABLESPACE regress_ts LOCATION ''", error.DuplicateObject, "tablespace \"regress_ts\" already exists", 0);
+    try expect("SELECT spcname,pg_get_userbyid(spcowner),array_to_string(spcoptions,', ') FROM pg_tablespace WHERE spcname='regress_ts'",
+        "regress_ts|ramsql|random_page_cost=3.0");
+    try run("DROP TABLESPACE regress_ts");
+    try run("DROP TABLESPACE IF EXISTS regress_ts");
+    try rejects("DROP TABLESPACE regress_ts", error.UndefinedObject);
+    try run("RESET allow_in_place_tablespaces");
+    // A whitespace-only search_path keeps its text (namespace).
+    try expect("SELECT pg_catalog.set_config('search_path', ' ', false)", " ");
+    try run("RESET search_path");
+}
+
 fn conversionDiscovery() !void {
     try expect("SELECT tableoid,oid,conname,connamespace,conowner FROM pg_conversion", "");
     try expect("SELECT 'pg_catalog.pg_conversion'::regclass::oid, count(*) FROM pg_catalog.pg_conversion", "2607|0");
@@ -571,6 +592,7 @@ pub fn main(init: std.process.Init) !void {
     try textConfigurationDiscovery();
     try foreignWrapperDiscovery();
     try defaultAclDiscovery();
+    try tablespaceObjects();
     try conversionDiscovery();
     try rangeDiscovery();
     try eventTriggerDiscovery();

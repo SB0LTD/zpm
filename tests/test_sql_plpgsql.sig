@@ -812,6 +812,25 @@ fn section_view_temp_schema() !void {
 
 // GENERATED-END
 
+/// Near lane (round 11, portals_inflight): the portal an OPEN sets up is
+/// visible to the statements its query runs (pg_cursors) and cannot be
+/// closed by them (PortalDrop, 24000).
+fn section_portal_setup() !void {
+    try reset();
+    try steps(0, &.{
+        .{ "CREATE TABLE cl_p (a int)", "C:CREATE TABLE" },
+        .{ "INSERT INTO cl_p SELECT generate_series(0, 19)", "C:INSERT 0 20" },
+        .{ "CREATE FUNCTION cl_run(stmt text, late bool) RETURNS int LANGUAGE plpgsql VOLATILE AS $$ BEGIN\n  IF NOT late OR EXISTS (SELECT 1 FROM pg_cursors WHERE name IN ('c', '')) THEN\n    EXECUTE stmt;\n  END IF;\n  RETURN 1;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "CREATE FUNCTION cl_stab(stmt text, late bool) RETURNS int LANGUAGE sql STABLE AS $$ SELECT cl_run(stmt, late) $$", "C:CREATE FUNCTION" },
+        .{ "BEGIN", "C:BEGIN" },
+        .{ "DO $$\nDECLARE r refcursor := 'c';\nBEGIN\n  OPEN r FOR SELECT * FROM cl_p WHERE a < cl_stab('CLOSE c', true) + 5;\nEND $$", "E:24000" },
+        .{ "ROLLBACK", "C:ROLLBACK" },
+        .{ "BEGIN", "C:BEGIN" },
+        .{ "DO $$\nDECLARE r refcursor := 'c';\nBEGIN\n  OPEN r FOR SELECT * FROM cl_p WHERE a < cl_stab('CLOSE c', false) + 5;\nEND $$", "E:24000" },
+        .{ "ROLLBACK", "C:ROLLBACK" },
+    });
+}
+
 pub fn main() !void {
     try section_cursors();
     try section_refcursor();
@@ -827,6 +846,7 @@ pub fn main() !void {
     try section_rules();
     try section_var_star();
     try section_view_temp_schema();
+    try section_portal_setup();
     try check(replayed != 0);
     std.debug.print("plpgsql contract: {d} assertions, {d} records replayed\n", .{ assertions, replayed });
 }

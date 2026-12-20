@@ -4058,7 +4058,7 @@ pub fn Objects(comptime config: types.Config) type {
         pub fn sameKey(a: *const Object, b: *const Object) bool {
             if (a.kind != b.kind) return false;
             return switch (a.kind) {
-                .role, .policy, .fdw, .server, .publication, .statistics, .user_mapping => a.oid == b.oid,
+                .role, .policy, .fdw, .server, .publication, .statistics, .user_mapping, .tablespace => a.oid == b.oid,
                 .publication_table, .publication_schema => a.oid == b.oid and a.target == b.target and a.grantee == b.grantee,
                 .index_inherits => a.target == b.target,
                 .domain, .enum_type, .composite_type, .collation, .domain_constraint, .range_type, .multirange_type, .base_type => a.oid == b.oid and a.target == b.target,
