@@ -17454,6 +17454,16 @@ pub fn Binder(comptime config: types.Config) type {
             return id;
         }
 
+        /// The table a heap-rows block reads (a source that names system
+        /// columns reads its table through one, so `source.table` is null).
+        fn heapRowsTable(context: *const Context, plan: u16) ?usize {
+            if (plan == none) return null;
+            const p = &plansOf(context).items[plan];
+            if (p.series != .heap_rows) return null;
+            const code = context.pool.nodes[p.function].integer;
+            return if (code >= 0) @intCast(code) else null;
+        }
+
         fn opaqueColumn(context: *const Context, scope: *const Scope, rel: *const Relation, column: usize) Error!void {
             _ = scope;
             if (rel.cte == no_cte) return;
@@ -28510,7 +28520,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (source.sequence) |sequence_slot| if (context.temp_namespace != 0) {
                     if (context.catalog.sequenceNamespace(sequence_slot, context.snapshot) == context.temp_namespace) out.reads_temporary = true;
                 };
-                const table = source.table orelse continue;
+                const table = source.table orelse heapRowsTable(context, source.plan) orelse continue;
                 const oid = context.tables[table].oid;
                 var known = false;
                 for (out.extras.depends[0..out.extras.depend_count]) |existing| known = known or existing == oid;

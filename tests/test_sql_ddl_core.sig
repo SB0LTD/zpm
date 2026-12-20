@@ -1491,6 +1491,20 @@ fn catalogDependencies() !void {
     try sameState(&.{ self_foreign });
 }
 
+// A view that names a system column reads its table through a heap-rows
+// block; it still depends on the table (DROP needs CASCADE and removes it).
+fn systemColumnViews() !void {
+    reset();
+    try run("CREATE TABLE sysdep (a INT, b TEXT)");
+    try run("INSERT INTO sysdep VALUES (1, 'x')");
+    try run("CREATE VIEW sysdep_v AS SELECT ctid, a, b FROM sysdep");
+    try expect("SELECT a, b FROM sysdep_v", "1|x");
+    const views = "SELECT COUNT(*) FROM pg_class WHERE relname = 'sysdep_v'";
+    try rejects("DROP TABLE sysdep", error.DependentObjects, views, "1");
+    try run("DROP TABLE sysdep CASCADE");
+    try expect(views, "0");
+}
+
 fn attributeLayout() !void {
     reset();
     try run("CREATE TABLE layout (b bool, s smallint, n name, t text, u uuid, m macaddr, a bigint[], r int8range)");
@@ -1573,6 +1587,7 @@ pub fn main(init: std.process.Init) !void {
     try walFormats();
     try newTypes();
     try catalogDependencies();
+    try systemColumnViews();
     try attributeLayout();
     try internalChar();
     var buffer: [200]u8 = undefined;
