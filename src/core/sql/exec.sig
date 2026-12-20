@@ -8289,7 +8289,7 @@ pub fn Exec(comptime config: types.Config) type {
                 if (self.nestedLiteral(id)) |value| return value;
                 if (!allow_scalar) return null;
                 const node = &self.pool.nodes[id];
-                if (node.kind != .scalar_subquery or node.func == .array_subquery) return null;
+                if (node.kind != .scalar_subquery or node.func == .array_subquery or node.func == .json_array_subquery) return null;
                 const plan = &self.plans.items[@intCast(node.integer)];
                 if (plan.correlated or plan.decor.count != 0 or plan.count != 1) return null;
                 const evaluation_context = self.context(null);
@@ -8320,7 +8320,7 @@ pub fn Exec(comptime config: types.Config) type {
                 }
                 switch (op) { .lt, .le, .gt, .ge => {}, else => return null }
                 const sublink = &self.pool.nodes[operand];
-                if (sublink.kind != .scalar_subquery or sublink.ty != .numeric or sublink.func == .array_subquery) return null;
+                if (sublink.kind != .scalar_subquery or sublink.ty != .numeric or sublink.func == .array_subquery or sublink.func == .json_array_subquery) return null;
                 const avg = &self.plans.items[@intCast(sublink.integer)];
                 if (!nestedProducerShape(avg) or avg.decor.count != 0 or avg.where != none or avg.key_count != 0 or
                     avg.count != 1 or avg.agg_count != 1) return null;
@@ -16442,6 +16442,8 @@ pub fn Exec(comptime config: types.Config) type {
                 const saved=self.mark();defer self.release(saved);
                 const width:usize=if(win.second_arg!=none) 2 else 1;
                 var rows:List=.{.start=@intCast(self.work.ref_low)};
+                // Rows that reached the transition (after FILTER).
+                var passed:usize=0;
                 var ctx=self.context(outer);
                 if(a<b) for(row_handles[a..b],a..) |at,index| {
                     try self.session.checkpoint();
@@ -16451,15 +16453,41 @@ pub fn Exec(comptime config: types.Config) type {
                     const slot=try self.cells(width);
                     self.work.cells[slot]=try E.eval(&ctx,win.deferred_arg);
                     if(width==2) self.work.cells[slot+1]=try E.eval(&ctx,win.second_arg);
-                    // string_agg skips NULL values; array_agg keeps them.
-                    if(win.aggregate.kind==.string_agg and self.work.cells[slot]==.null_value) continue;
+                    passed+=1;
+                    const first_cell=&self.work.cells[slot];
+                    const kind=win.aggregate.kind;
+                    // JSON object keys must not be NULL (as the grouped path).
+                    if((kind==.json_object_agg or kind==.jsonb_object_agg) and first_cell.*==.null_value) {
+                        if(self.session.report) |report| _=report.begin(error.NullValueNotAllowed).message("{s}",.{if(kind==.jsonb_object_agg) "field name must not be null" else "null value not allowed for object key"});
+                        return error.NullValueNotAllowed;
+                    }
+                    // string_agg skips NULL values; array_agg keeps them; the
+                    // strict JSON variants (ABSENT ON NULL) skip them too.
+                    const skip=switch(kind) {
+                        .string_agg=>first_cell.*==.null_value,
+                        .json_agg,.jsonb_agg=>win.aggregate.variant&1!=0 and first_cell.*==.null_value,
+                        .json_object_agg,.jsonb_object_agg=>win.aggregate.variant&1!=0 and win.aggregate.variant&2==0 and self.work.cells[slot+1]==.null_value,
+                        else=>false,
+                    };
+                    if(skip) continue;
                     try self.push(&rows,slot);
                 };
                 const C=collect_module.Collect(config);
                 const sorted:C.Rows=.{.cells=self.work.cells[0..],.handles=self.handles(rows)};
-                return switch(win.aggregate.kind) {
-                    .array_agg=>C.arrayAgg(sorted,win.aggregate.arg_ty,self.session),
-                    .string_agg=>C.stringAgg(sorted,win.aggregate.ty==.bytea,self.session),
+                const agg=&win.aggregate;
+                return switch(agg.kind) {
+                    .array_agg=>C.arrayAgg(sorted,agg.arg_ty,self.session),
+                    .string_agg=>C.stringAgg(sorted,agg.ty==.bytea,self.session),
+                    .json_agg,.jsonb_agg=>{
+                        if(passed==0) return .null_value;
+                        if(rows.count==0) return self.jsonReturning(try Io.parse(if(agg.kind==.jsonb_agg) .jsonb else .json,-1,"[]",self.session),agg);
+                        return self.jsonReturning(try C.jsonAgg(sorted,agg.arg_ty,agg.kind==.jsonb_agg,self.session),agg);
+                    },
+                    .json_object_agg,.jsonb_object_agg=>{
+                        if(passed==0) return .null_value;
+                        if(rows.count==0) return self.jsonReturning(try Io.parse(if(agg.kind==.jsonb_object_agg) .jsonb else .json,-1,if(agg.kind==.jsonb_object_agg) "{}" else "{  }",self.session),agg);
+                        return self.jsonReturning(try C.objectAgg(sorted,agg.arg_ty,self.pool.nodes[win.second_arg].ty,agg.kind==.jsonb_object_agg,agg.variant&2!=0,agg.variant&1!=0,self.session),agg);
+                    },
                     else=>error.UnsupportedStatement,
                 };
             }
@@ -18086,6 +18114,25 @@ pub fn Exec(comptime config: types.Config) type {
 
             // ---- subqueries --------------------------------------------
 
+            /// JSON_ARRAY(query): JSON_ARRAYAGG over the rows' one column,
+            /// NULLs absent, json / jsonb / RETURNING type (round 11 json).
+            fn jsonArrayFromSubquery(self: *Query, list: List, column_type: types.Type, n: *const ast.Node) Error!V.Cell {
+                const at = self.mark();
+                defer self.release(at);
+                var rows: List = .{ .start = @intCast(self.work.ref_low) };
+                for (self.handles(list)) |offset| {
+                    try self.session.checkpoint();
+                    if (self.work.cells[offset] != .null_value) try self.push(&rows, offset);
+                }
+                if (list.count == 0) return .null_value;
+                const jsonb = n.ty == .jsonb;
+                const agg: B.Agg = .{ .kind = if (jsonb) .jsonb_agg else .json_agg, .arg = none, .filter = none, .distinct = false, .arg_ty = column_type, .ty = n.ty, .variant = 1, .typmod = n.typmod };
+                if (rows.count == 0) return self.jsonReturning(try Io.parse(if (jsonb) .jsonb else .json, -1, "[]", self.session), &agg);
+                const C = collect_module.Collect(config);
+                const sorted: C.Rows = .{ .cells = self.work.cells[0..], .handles = self.handles(rows) };
+                return self.jsonReturning(try C.jsonAgg(sorted, column_type, jsonb, self.session), &agg);
+            }
+
             fn arrayFromSubquery(self: *Query, list: List, element_type: types.Type) Error!V.Cell {
                 const nested = types.elementType(element_type);
                 const offsets = self.handles(list);
@@ -18185,6 +18232,7 @@ pub fn Exec(comptime config: types.Config) type {
                 switch (n.kind) {
                     .scalar_subquery => {
                         if (n.func == .array_subquery) return self.arrayFromSubquery(list, p.tys[0]);
+                        if (n.func == .json_array_subquery) return self.jsonArrayFromSubquery(list, p.tys[0], n);
                         if (list.count > 1) return error.CardinalityViolation;
                         if (list.count == 0) return .null_value;
                         // A row comparison's field reads its own column (F641).

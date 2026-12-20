@@ -870,6 +870,19 @@ fn decodeTimezoneAbbrev(token: []const u8, ctx: *const Context) AbbrevResult {
 /// one its `zone`, whose meaning the caller resolves at the parsed time.
 pub const AbbrevPrefix = struct { len: usize = 0, offset: i32 = 0, dynamic: bool = false, zone: Zone = .{} };
 
+/// The longest fixed-offset abbreviation of the default set that `text`
+/// starts with (seconds east of UTC); len 0 when none. No session zone:
+/// SQL/JSON .datetime() reads its input this way (round 11 json).
+pub fn fixedAbbrevPrefix(text: []const u8) AbbrevPrefix {
+    var low: [10]u8 = undefined;
+    var len: usize = 0;
+    while (len < low.len and len < text.len and isAlpha(text[len])) : (len += 1) low[len] = toLower(text[len]);
+    while (len > 0) : (len -= 1) {
+        if (searchAbbrevs(low[0..len])) |entry| if (entry.zone.len == 0) return .{ .len = len, .offset = entry.offset };
+    }
+    return .{};
+}
+
 pub fn timezoneAbbrevPrefix(text: []const u8, ctx: *const Context) AbbrevPrefix {
     var low: [10]u8 = undefined;
     var len: usize = 0;

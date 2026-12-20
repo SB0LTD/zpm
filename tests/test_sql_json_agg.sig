@@ -510,7 +510,8 @@ fn jsonTable() !void {
     try rejects("SELECT * FROM JSON_TABLE('[1]', '$[*]' COLUMNS (v INT NULL ON ERROR NULL ON EMPTY)) AS t", error.Syntax);
     // A context item of another type cannot be coerced (42846, native 18.7).
     try rejects("SELECT * FROM JSON_TABLE(1, '$' COLUMNS (a INT)) AS t", error.CannotCoerce);
-    try rejects("SELECT * FROM JSON_TABLE('[]', '$' || '' COLUMNS (a INT)) AS t", error.Syntax);
+    // A row path that is not a string constant is 0A000 (gram.y, native 18.7).
+    try rejects("SELECT * FROM JSON_TABLE('[]', '$' || '' COLUMNS (a INT)) AS t", error.UnsupportedStatement);
     try rejects("SELECT * FROM JSON_TABLE('[]', '$.' COLUMNS (a INT)) AS t", error.Syntax);
     try rejects("SELECT * FROM JSON_TABLE('[]', '$' COLUMNS (a INT PATH '@')) AS t", error.Syntax);
     try rejects("SELECT * FROM JSON_TABLE('[]', '$' COLUMNS ()) AS t", error.Syntax);

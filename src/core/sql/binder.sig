@@ -6050,11 +6050,23 @@ pub fn Binder(comptime config: types.Config) type {
             } else {
                 var kind=aggregateKind(context,n);
                 if(kind==.none) return error.UndefinedFunction;
-                if(kind==.array_agg or kind==.string_agg) {
+                if(kind==.array_agg or kind==.string_agg or jsonAggregate(kind)) {
                     // B11 wave 4: collecting window aggregates (no ORDER BY
-                    // inside, as PostgreSQL: 0A000).
+                    // inside, as PostgreSQL: 0A000). JSON_ARRAYAGG /
+                    // JSON_OBJECTAGG / json_agg ... OVER (round 11 json):
+                    // the variant bits and RETURNING as in typeAggregate.
                     if(n.order!=none) return error.UnsupportedStatement;
+                    var returning_ty:ast.Type=.unknown;var returning_typmod:i32=-1;
+                    if(jsonAggregate(kind) and n.integer&8!=0 and isJsonConstructorName(context,n)) {
+                        returning_ty=n.cast_type;returning_typmod=n.typmod;
+                        switch(returning_ty){.text,.varchar,.bpchar,.bytea=>{},else=>return error.CannotCoerce}
+                    }
+                    const variant:i64=if(jsonAggregate(kind)) jsonAggregateVariant(context,n) else 0;
                     n.ty=try typeCollectAggregate(context,&inner,n,kind);n.agg=kind;
+                    if(jsonAggregate(kind)) {
+                        n.integer=variant;n.typmod=returning_typmod;
+                        if(returning_ty!=.unknown) n.ty=returning_ty;
+                    }
                     if(n.c!=none) {
                         var filter_scope=inner;filter_scope.aggregates=false;
                         try typeExpr(context,&filter_scope,n.c);try booleanArgument(context,n.c);
@@ -6337,6 +6349,7 @@ pub fn Binder(comptime config: types.Config) type {
                 // IS JSON over a string or JSON value (42804 otherwise).
                 try typeExpr(context, scope, n.b);
                 if (context.node(n.b).ty == .unknown) try coerce(context, n.b, .text);
+                n.b = try jsonStringArgument(context, n.b);
                 switch (context.node(n.b).ty) {
                     // bytea: its UTF8 text (transformJsonParseArg).
                     .text, .varchar, .bpchar, .name, .json, .jsonb, .bytea => {},
@@ -6747,7 +6760,7 @@ pub fn Binder(comptime config: types.Config) type {
                     n.constant = false;
                 },
                 .identity_next, .regclass_in, .regtype_in, .regclass_out, .regtype_out, .regnamespace_in, .regnamespace_out, .regprocedure_in, .regprocedure_out, .regrole_in, .regrole_out, .regx_in, .regx_out => unreachable,
-                .pg_partition_ancestors, .array_subquery => return error.UnsupportedStatement,
+                .pg_partition_ancestors, .array_subquery, .json_array_subquery => return error.UnsupportedStatement,
                 .lower, .upper, .initcap, .casefold, .char_length, .octet_length, .bit_length, .substring, .btrim, .ltrim, .rtrim, .strpos, .replace,
                 .left, .right, .repeat, .reverse, .lpad, .rpad, .split_part, .starts_with, .ascii, .chr, .translate, .concat, .concat_ws, .quote_ident, .quote_literal,
                 .overlay, .to_hex => try typeStringFunction(context, n, count),
@@ -12740,6 +12753,7 @@ pub fn Binder(comptime config: types.Config) type {
                 // PostgreSQL names a scalar subquery after its only column.
                 .scalar_subquery => blk: {
                     if (n.func == .array_subquery) break :blk .{ .name = "array", .strength = 2 };
+                    if (n.func == .json_array_subquery) break :blk .{ .name = "json_array", .strength = 2 };
                     buffer.* = context.plans.?.items[@intCast(n.integer)].names[0];
                     break :blk .{ .name = buffer.slice(), .strength = 2 };
                 },
@@ -14368,6 +14382,20 @@ pub fn Binder(comptime config: types.Config) type {
                 return false;
             }
             return setReturningIn(context, n.b);
+        }
+
+        /// A set-returning user routine called in expression `id`.
+        fn routineSetIn(context: *const Context, id: u16) bool {
+            if (id == none) return false;
+            const n = context.node(id);
+            if (n.kind == .function and n.func == .routine and n.boolean) return true;
+            if (routineSetIn(context, n.a) or routineSetIn(context, n.c)) return true;
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = context.node(item).next) if (routineSetIn(context, item)) return true;
+                return false;
+            }
+            return routineSetIn(context, n.b);
         }
 
         /// INSERT ... SELECT: untyped output literals take the target column
@@ -17616,7 +17644,7 @@ pub fn Binder(comptime config: types.Config) type {
             // A scalar, EXISTS or IN / ANY / ALL sublink over one output
             // column may bind decorrelated (planner lane).
             plans.sublink = switch (n.kind) {
-                .scalar_subquery => if (n.func == .array_subquery or n.boolean) .none else .scalar,
+                .scalar_subquery => if (n.func == .array_subquery or n.func == .json_array_subquery or n.boolean) .none else .scalar,
                 .exists_subquery => .exists,
                 else => .in,
             };
@@ -17629,7 +17657,7 @@ pub fn Binder(comptime config: types.Config) type {
             // An uncorrelated scalar or EXISTS subquery identical to one
             // bound earlier in the statement reads that block: both are
             // the same rows under the statement's snapshot, computed once.
-            if (n.kind != .in_subquery and !(n.kind == .scalar_subquery and (n.func == .array_subquery or n.boolean)) and
+            if (n.kind != .in_subquery and !(n.kind == .scalar_subquery and (n.func == .array_subquery or n.func == .json_array_subquery or n.boolean)) and
                 plan_id == first_plan and plans.len == first_plan + 1 and shareable(context, &plans.items[plan_id]))
             {
                 const twin_of: ?u16 = for (plans.shared[0..plans.shared_count]) |earlier| {
@@ -17649,10 +17677,24 @@ pub fn Binder(comptime config: types.Config) type {
             // `(a, b) = (SELECT ...)`: field n.column of an n.relation-wide row.
             const row_field = n.kind == .scalar_subquery and n.boolean;
             if (row_field and plan.count != n.relation) return fail(context, error.Syntax).message("number of columns does not match number of values", .{}).raise();
+            // transformJsonArrayQueryConstructor: at the JSON_ARRAY.
+            if (n.kind == .scalar_subquery and n.func == .json_array_subquery and plan.count != 1)
+                return failAt(context, error.Syntax, n.text.start -| 1).message("subquery must return only one column", .{}).raise();
             if (n.kind != .exists_subquery and plan.count != 1 and !row_field) return error.Syntax;
             switch (n.kind) {
                 .scalar_subquery => {
-                    if (n.func == .array_subquery) {
+                    if (n.func == .json_array_subquery) {
+                        // JSON_ARRAYAGG(q.a RETURNING ...): json unless
+                        // RETURNING jsonb; a string type or bytea is the
+                        // json text coerced (typeAggregate's rule).
+                        if (plan.tys[0] == .unknown) try castColumn(context, plan_id, 0, .text);
+                        switch (n.cast_type) {
+                            .json, .jsonb, .text, .varchar, .bpchar, .bytea => {},
+                            else => return error.CannotCoerce,
+                        }
+                        n.ty = n.cast_type;
+                        if (n.ty == .json or n.ty == .jsonb) n.typmod = -1;
+                    } else if (n.func == .array_subquery) {
                         if (plan.tys[0] == .unknown) try castColumn(context, plan_id, 0, .text);
                         // ARRAY(SELECT int2vector ...): an int2vector[]
                         // (vectors are scalars here, as in PostgreSQL).
@@ -20133,6 +20175,11 @@ pub fn Binder(comptime config: types.Config) type {
             const id = try newPlan(context);
             var inner: Scope = .{ .parent = scope, .plan = id, .ctes = env };
             const table = context.node(item.function);
+            // gram.y's json_table: the row path must be a string constant.
+            if (context.node(table.c).kind != .text_literal) {
+                const builder = fail(context, error.UnsupportedStatement).message("only string constants are supported in JSON_TABLE path specification", .{});
+                return (if (operandStart(context, table.c)) |at| builder.position(at) else builder).raise();
+            }
             if (table.integer & 4 != 0) return fail(context, error.Syntax).message("invalid ON ERROR behavior", .{}).detail("Only EMPTY [ ARRAY ] or ERROR is allowed in the top-level ON ERROR clause.", .{}).position(@intCast(@max(table.typmod, 0))).raise();
             try typeExpr(context, &inner, table.a);
             switch (context.node(table.a).ty) {
@@ -20197,9 +20244,15 @@ pub fn Binder(comptime config: types.Config) type {
         fn bindJsonTableMembers(context: *const Context, inner: *Scope, p: *Plan, first: u16, count: *usize, path_names: []V.Name, path_name_count: *usize, depth: usize) Error!void {
             // One FOR ORDINALITY column per column list (transformJsonTableColumns).
             var ordinality_found = false;
+            // A level's own columns come first, then its NESTED levels in
+            // order, each depth first (PostgreSQL's TableFunc column order;
+            // round 11 json): pass 0 binds the level's own members, pass 1
+            // the NESTED ones. json_eval.levelRow lays rows out the same way.
+            for (0..2) |pass| {
             var entry = first;
             while (entry != none) : (entry = context.node(entry).next) {
                 const n = context.node(entry);
+                if ((n.func == .json_table_nested) != (pass == 1)) continue;
                 if (n.func == .json_table_passing) {
                     try typeExpr(context, inner, n.b);
                     if (context.node(n.b).ty == .unknown) try coerce(context, n.b, .text);
@@ -20243,8 +20296,10 @@ pub fn Binder(comptime config: types.Config) type {
                         }
                     },
                     .regular => {
+                        // isCompositeType: json, jsonb, a composite or an
+                        // array reads as JSON_QUERY (parse_jsontable.c).
                         const formatted = spec.format_json or spec.wrapper != .unspecified or spec.quotes != .unspecified or n.cast_type == .json or n.cast_type == .jsonb or
-                            (n.cast_type == .record and n.typmod > 0);
+                            (n.cast_type == .record and n.typmod > 0) or types.isArray(n.cast_type);
                         for ([_]B{ spec.on_empty, spec.on_error }, 0..) |behavior, at| switch (behavior) {
                             .unspecified, .null_value, .error_value, .default_value => {},
                             .empty_array, .empty_object => if (!formatted) return invalidJsonBehavior(context, at == 1, n.name, .scalar, "", if (at == 1) spec.on_error_at else spec.on_empty_at),
@@ -20268,6 +20323,7 @@ pub fn Binder(comptime config: types.Config) type {
                 p.typmods[count.*] = typmod;
                 p.targets[count.*] = try context.pool.add(.{ .kind = .null_literal, .ty = ty, .constant = true });
                 count.* += 1;
+            }
             }
         }
 
@@ -20464,6 +20520,13 @@ pub fn Binder(comptime config: types.Config) type {
             // makeJsonEncoding).
             const flags_word: u64 = @bitCast(n.integer);
             const returning_given = n.integer & 512 != 0;
+            // RETURNING a domain: its base type, the domain checked on the
+            // result (round 11 json).
+            if (n.star) {
+                try bindJsonReturningUserType(context, n, false);
+                n.star = false;
+                n.qualifier = .{};
+            }
             // JSON_SERIALIZE() RETURNING a non-string type (42804).
             if (returning_given and n.integer & 3 == 3 and n.integer & 16 == 0) switch (n.cast_type) {
                 .text, .varchar, .bpchar, .name, .bytea => {},
@@ -20485,6 +20548,7 @@ pub fn Binder(comptime config: types.Config) type {
                 return fail(context, error.InvalidParameterValue).message("unrecognized JSON encoding: {s}", .{name_buffer[0..length]}).position(at).raise();
             }
             var have_jsonb = false;
+            var position: usize = 0;
             var item = n.b;
             while (item != none) : (item = context.node(item).next) {
                 const entry = context.node(item);
@@ -20515,6 +20579,12 @@ pub fn Binder(comptime config: types.Config) type {
                 try typeExpr(context, scope, item);
                 if (context.node(item).ty == .unknown) try coerce(context, item, .text);
                 if (context.node(item).ty == .jsonb) have_jsonb = true;
+                // JSON_OBJECT keys: a type with a cast to json is
+                // JSONTYPE_CAST, refused as a key (json_categorize_type).
+                if (n.integer & 0x13 == 0 and position % 2 == 0) {
+                    if (userJsonCast(context, item)) return fail(context, error.InvalidParameterValue).message("key value must be scalar, not array, composite, or json", .{}).raise();
+                }
+                position += 1;
             }
             // transformJsonConstructorOutput: without RETURNING, JSON_OBJECT /
             // JSON_ARRAY return jsonb when an argument is jsonb.
@@ -20529,6 +20599,8 @@ pub fn Binder(comptime config: types.Config) type {
             }
             if (n.integer & 16 != 0) {
                 // JSON(): text / bytea (FORMAT JSON) / json / jsonb input.
+                // WITH UNIQUE KEYS reads it through transformJsonParseArg.
+                if (n.integer & 8 != 0) n.b = try jsonStringArgument(context, n.b);
                 const ty = context.node(n.b).ty;
                 // The ENCODING error points at FORMAT, WITH UNIQUE KEYS's at
                 // JSON(, a failed cast at the argument (transformJsonParseExpr).
@@ -20540,7 +20612,7 @@ pub fn Binder(comptime config: types.Config) type {
                     .bytea => if (n.integer & 32 == 0) return error.CannotCoerce,
                     else => {
                         const builder = fail(context, error.CannotCoerce).message("cannot cast type {s} to json", .{types.sqlTypeName(types.dataTypeOf(ty))});
-                        return if (expressionStart(context, n.b)) |at| builder.position(at).raise() else builder.raise();
+                        return if (expressionStart(context, n.b) orelse frameStart(context, n.b)) |at| builder.position(at).raise() else builder.raise();
                     },
                 }
             } else if (n.integer & 3 == 3) switch (context.node(n.b).ty) {
@@ -20550,6 +20622,39 @@ pub fn Binder(comptime config: types.Config) type {
             n.ty = n.cast_type;
             n.typmod = n.typmod;
             n.constant = false;
+        }
+
+        /// A user cast (CREATE CAST) from the value's type to json.
+        fn userJsonCast(context: *const Context, id: u16) bool {
+            const set = context.routines orelse return false;
+            const n = context.node(id);
+            const typmod = outputTypmod(context, id);
+            // An enum value's typmod is its enum type's OID.
+            const source: u32 = if (types.enumType(n.ty)) (if (typmod > 0) @intCast(typmod) else return false) else valueTypeOid(n.ty, typmod) orelse return false;
+            const json_oid = valueTypeOid(.json, -1) orelse return false;
+            return set.findCast(source, json_oid, context.snapshot) != null;
+        }
+
+        /// transformJsonParseArg (round 11 json): a user base type of the
+        /// string category reads as text through an implicit cast; without
+        /// one, 42846 at the value.
+        fn jsonStringArgument(context: *const Context, id: u16) Error!u16 {
+            const n = context.node(id);
+            if (!types.userBaseType(n.ty)) return id;
+            const typmod = outputTypmod(context, id);
+            if (typmod <= 0) return id;
+            const user_types = compositeCatalog(context) orelse return id;
+            const index = user_types.byOid(.base_type, @intCast(typmod), context.snapshot) orelse return id;
+            const info = user_types.items[index].baseInfo() orelse return id;
+            if (info.category != 'S') return id;
+            const converted = userCastConversion(context, id, .text, -1, .implicit) catch |err| switch (err) {
+                error.UndefinedFunction, error.TypeMismatch => null,
+                else => return err,
+            };
+            if (converted) |node| return node;
+            var buffer: [64]u8 = undefined;
+            const builder = if (frameStart(context, id)) |at| failAt(context, error.CannotCoerce, at) else fail(context, error.CannotCoerce);
+            return builder.message("cannot cast type {s} to text", .{castTypeName(context, n.ty, typmod, &buffer)}).raise();
         }
 
         /// JSON_EXISTS / JSON_VALUE / JSON_QUERY (wave 4 text-json): the
@@ -20579,7 +20684,10 @@ pub fn Binder(comptime config: types.Config) type {
             if (path_ty != .jsonpath and !value.stringType(path_ty)) {
                 // transformJsonValueExpr's 42804 at the path.
                 const builder = fail(context, error.TypeMismatch).message("JSON path expression must be of type jsonpath, not of type {s}", .{valueTypeName(context, path_ty, context.node(column.a).typmod)});
-                return (if (expressionStart(context, column.a) orelse operandStart(context, column.a)) |at| builder.position(at) else builder).raise();
+                // A whole-row Var is located at its name (round 11 json).
+                const path_node = context.node(column.a);
+                const whole_row: ?usize = if (path_node.kind == .row_constructor and path_node.star and path_node.name.len != 0) identStart(path_node.name) else null;
+                return (if (expressionStart(context, column.a) orelse operandStart(context, column.a) orelse whole_row) |at| builder.position(at) else builder).raise();
             }
             const spec = ast.JsonTableColumn.decode(column.integer);
             const B = ast.JsonTableColumn.Behavior;
@@ -20633,6 +20741,11 @@ pub fn Binder(comptime config: types.Config) type {
             }
             if (referencesColumn(context, id, 0)) {
                 const builder = fail(context, error.TypeMismatch).message("DEFAULT expression must not contain column references", .{});
+                return (if (placed) builder.position(start) else builder).raise();
+            }
+            // expression_returns_set (round 11 json).
+            if (setReturningIn(context, id) or routineSetIn(context, id)) {
+                const builder = fail(context, error.TypeMismatch).message("DEFAULT expression must not return a set", .{});
                 return (if (placed) builder.position(start) else builder).raise();
             }
             const from = context.node(id).ty;
@@ -22757,13 +22870,16 @@ pub fn Binder(comptime config: types.Config) type {
                         .default=>{if(spec.order_count==0){win.frame=.rows;win.end=.{.kind=.unbounded_following};}else win.frame=.range;},
                         else=>{},
                     }
-                } else if(win.kind==.aggregate and (n.agg==.array_agg or n.agg==.string_agg)) {
+                } else if(win.kind==.aggregate and (n.agg==.array_agg or n.agg==.string_agg or jsonAggregate(n.agg))) {
                     // B11 wave 4: array_agg / string_agg over the frame rows,
                     // evaluated lazily; every frame uses the bounded resolver.
+                    // JSON aggregates the same way (round 11 json).
+                    const paired=n.agg==.string_agg or n.agg==.json_object_agg or n.agg==.jsonb_object_agg;
                     win.offset_repeatable=repeatableWindowInput(context,n.b) and repeatableWindowInput(context,context.node(n.b).next) and repeatableWindowInput(context,n.c) and repeatableFrameInput(context,spec.start.offset) and repeatableFrameInput(context,spec.end.offset);
                     win.deferred_arg=try cloneTree(context,n.b);try lowerWindowTree(context,p,input,win.deferred_arg);
-                    if(n.agg==.string_agg) {win.second_arg=try cloneTree(context,context.node(n.b).next);try lowerWindowTree(context,p,input,win.second_arg);}
-                    win.aggregate=.{.kind=n.agg,.arg=none,.filter=none,.distinct=false,.arg_ty=context.node(n.b).ty,.ty=n.ty};
+                    if(paired) {win.second_arg=try cloneTree(context,context.node(n.b).next);try lowerWindowTree(context,p,input,win.second_arg);}
+                    win.aggregate=.{.kind=n.agg,.arg=none,.filter=none,.distinct=false,.arg_ty=context.node(n.b).ty,.ty=n.ty,
+                        .variant=if(jsonAggregate(n.agg)) @intCast(n.integer&3) else 0,.typmod=if(jsonAggregate(n.agg)) n.typmod else -1};
                     if(n.c!=none) {win.deferred_filter=try cloneTree(context,n.c);try lowerWindowTree(context,p,input,win.deferred_filter);}
                     switch(win.frame) {
                         .full=>{win.frame=.rows;win.start=.{.kind=.unbounded_preceding};win.end=.{.kind=.unbounded_following};},
