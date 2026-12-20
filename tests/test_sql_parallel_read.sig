@@ -509,7 +509,7 @@ pub fn main(init:std.process.Init) !void {
     try result.bindMemory(&output[0],32);
     try context.execute(db,"SELECT COUNT(*) FROM points",snapshot,result);
     try check(result.row(0)[0].integer==128);
-    try context.execute(db,"SELECT COUNT(*) FROM pg_class",snapshot,result);
+    try context.execute(db,"SELECT COUNT(*) FROM pg_class WHERE relnamespace <> 11 AND relnamespace <> 99",snapshot,result);
     try check(result.row(0)[0].integer==4);
     for ([_][]const u8{
         "SELECT to_regclass('points')",
