@@ -30088,7 +30088,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn deparseEnv(scope: *const CatalogScope) RU.Env {
-            return .{ .ptr = scope, .relation = &deparseRelation, .column = &deparseColumn, .session = scope.session, .quote_all = scope.session.quote_all_identifiers };
+            return .{ .ptr = scope, .relation = &deparseRelation, .column = &deparseColumn, .session = scope.session, .quote_all = scope.session.quote_all_identifiers, .stored_form = scope.stored_form };
         }
 
         fn deparseRelationOf(self: *const Self, scope: *const CatalogScope, table: *const S.Table) RU.Relation {

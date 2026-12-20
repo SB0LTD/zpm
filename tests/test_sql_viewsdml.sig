@@ -479,6 +479,17 @@ fn deparseRound11() !void {
     try expect("SELECT pg_get_viewdef('r11_v1'::regclass, true)", " SELECT r11_a.b,\n    r11_b.c,\n    r11_a.a,\n    r11_b.ax\n   FROM r11_a\n     JOIN r11_b r11_b(ax, b, c, c_1) USING (b, c);");
     try expect("SELECT count(*) FROM r11_v1", "0");
     try run("DROP TABLE r11_a, r11_b CASCADE");
+    // An alias set_rtable_names made up while a name was taken goes
+    // away once it is free again (PostgreSQL never stored it).
+    try run("CREATE TABLE r11_t1 (f1 int, f2 int)");
+    try run("CREATE TABLE r11_x1 (x1 int, x2 int)");
+    try run("CREATE VIEW r11_av2 AS SELECT * FROM r11_t1 a1 WHERE EXISTS (SELECT 1 FROM r11_x1 WHERE a1.f1 = r11_x1.x1)");
+    try run("ALTER TABLE r11_x1 RENAME TO a1");
+    try expect("SELECT pg_get_viewdef('r11_av2'::regclass, true)", " SELECT f1,\n    f2\n   FROM r11_t1 a1\n  WHERE (EXISTS ( SELECT 1\n           FROM a1 a1_1\n          WHERE a1.f1 = a1_1.x1));");
+    try expect("SELECT count(*) FROM r11_av2", "0");
+    try run("ALTER TABLE a1 RENAME TO r11_x1");
+    try expect("SELECT pg_get_viewdef('r11_av2'::regclass, true)", " SELECT f1,\n    f2\n   FROM r11_t1 a1\n  WHERE (EXISTS ( SELECT 1\n           FROM r11_x1\n          WHERE a1.f1 = r11_x1.x1));");
+    try run("DROP TABLE r11_t1, r11_x1 CASCADE");
 }
 
 pub fn main() !void {

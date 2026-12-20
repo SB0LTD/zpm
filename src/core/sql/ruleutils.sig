@@ -245,7 +245,15 @@ pub fn Ruleutils(comptime config: types.Config) type {
             column: *const fn (ptr: *const anyopaque, rel: *const Relation, index: usize) Column,
             session: *const value_module.Session,
             quote_all: bool = false,
+            /// The text is a stored definition (not shown): an alias
+            /// set_rtable_names made up is marked (generated_alias).
+            stored_form: bool = false,
         };
+
+        /// After a made-up alias in a stored text: the alias the entry
+        /// had before (empty: none), so a later deparse names the entry
+        /// as PostgreSQL does (`/*rtname a2*/`).
+        pub const generated_alias = "/*rtname";
 
         const RteKind = enum { relation, query, values, cte, old, new, join };
 
@@ -284,6 +292,10 @@ pub fn Ruleutils(comptime config: types.Config) type {
             using_count: u16 = 0,
             /// `JOIN ... USING (...) AS alias`.
             using_alias: Name = .{},
+            /// The written alias is one a stored text made up
+            /// (generated_alias); `user_alias` is the entry's own, if any.
+            generated: bool = false,
+            user_alias: Name = .{},
         };
 
         const Scope = struct {
@@ -567,7 +579,11 @@ pub fn Ruleutils(comptime config: types.Config) type {
             // written with (a rewrite after RENAME prints the new one;
             // `refname` keeps resolving the text's own qualifiers).
             var printed = rte.refname;
-            if (item.alias == null and rte.kind == .relation and rte.relation.name.len != 0 and rte.relation.name.len <= printed.bytes.len) {
+            if (item.alias != null and rte.kind == .relation) if (self.generatedBase(item.alias.?, &rte.user_alias)) {
+                rte.generated = true;
+                printed = rte.user_alias;
+            };
+            if ((item.alias == null or (rte.generated and rte.user_alias.len == 0)) and rte.kind == .relation and rte.relation.name.len != 0 and rte.relation.name.len <= printed.bytes.len) {
                 @memcpy(printed.bytes[0..rte.relation.name.len], rte.relation.name);
                 printed.len = rte.relation.name.len;
             }
@@ -579,6 +595,22 @@ pub fn Ruleutils(comptime config: types.Config) type {
             scope.item_rte[index] = at;
             scope.rtable += 1;
             return at;
+        }
+
+        /// The alias a stored text's made-up alias stands for (empty:
+        /// none); false when `alias` is written by the user.
+        fn generatedBase(self: *const Self, alias: ast.Ident, out: *Name) bool {
+            var at = alias.span.start + alias.span.len + @intFromBool(alias.quoted);
+            while (at < self.source.len and lexer.isSpace(self.source[at])) at += 1;
+            if (!std.mem.startsWith(u8, self.source[at..], generated_alias)) return false;
+            at += generated_alias.len;
+            while (at < self.source.len and self.source[at] == ' ') at += 1;
+            const end = std.mem.indexOfPos(u8, self.source, at, "*/") orelse return false;
+            const base = self.source[at..end];
+            if (base.len > out.bytes.len) return false;
+            out.* = .{ .len = base.len };
+            @memcpy(out.bytes[0..base.len], base);
+            return true;
         }
 
         // ---- join columns (expandRTE over a JOIN, buildMergedJoinVar) ----
@@ -2886,7 +2918,8 @@ pub fn Ruleutils(comptime config: types.Config) type {
         fn fromItem(self: *const Self, printer: *Printer, block: *const Ast.Select, scope: *const Scope, at: u8) Error!void {
             const rte = &scope.rtes[at];
             const item = &block.items[rte.item];
-            var print_alias = item.alias != null;
+            // get_rte_alias: a user's alias always prints.
+            var print_alias = item.alias != null and (!rte.generated or rte.user_alias.len != 0);
             const renamed = try self.columnsRenamed(scope, at);
             switch (rte.kind) {
                 .relation, .old, .new => {
@@ -2931,6 +2964,21 @@ pub fn Ruleutils(comptime config: types.Config) type {
             if (print_alias) {
                 try printer.out.byte(' ');
                 try printer.quote(displayName(rte));
+                // A stored text marks an alias set_rtable_names made up.
+                if (self.env.stored_form and rte.kind == .relation) {
+                    const own = if (item.alias != null and !rte.generated) self.ident(item.alias.?) else rte.user_alias;
+                    const base = if (item.alias == null or (rte.generated and rte.user_alias.len == 0)) rte.relation.name else own.slice();
+                    if (!std.mem.eql(u8, displayName(rte), base)) {
+                        const user = if (item.alias == null or (rte.generated and rte.user_alias.len == 0)) "" else own.slice();
+                        if (std.mem.indexOf(u8, user, "*/") != null) return error.UnsupportedStatement;
+                        try printer.add(" " ++ generated_alias);
+                        if (user.len != 0) {
+                            try printer.out.byte(' ');
+                            try printer.add(user);
+                        }
+                        try printer.add("*/");
+                    }
+                }
             }
             // set_relation_column_names' printaliases: written column
             // aliases, or names that had to change.
