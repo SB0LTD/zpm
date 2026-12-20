@@ -37907,13 +37907,12 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// Read-only preset options (internal context) that client drivers
-        /// read from pg_settings, with PostgreSQL 18.7's values.
+        /// read from pg_settings, with PostgreSQL 18.7's values. Presets
+        /// guc_catalog lists (block_size, max_function_args,
+        /// max_identifier_length, max_index_keys) are its rows
+        /// (knownSettingRows), not repeated here.
         const preset_settings = [_]struct { name: []const u8, value: []const u8, vartype: []const u8, description: []const u8, range: bool }{
-            .{ .name = "block_size", .value = "8192", .vartype = "integer", .description = "Shows the size of a disk block.", .range = true },
             .{ .name = "integer_datetimes", .value = "on", .vartype = "bool", .description = "Shows whether datetimes are integer based.", .range = false },
-            .{ .name = "max_function_args", .value = "100", .vartype = "integer", .description = "Shows the maximum number of function arguments.", .range = true },
-            .{ .name = "max_identifier_length", .value = "63", .vartype = "integer", .description = "Shows the maximum identifier length.", .range = true },
-            .{ .name = "max_index_keys", .value = "32", .vartype = "integer", .description = "Shows the maximum number of index keys.", .range = true },
         };
 
         fn settingRows(state: *const Sess.State, sink: *X.RowSink) Error!void {
