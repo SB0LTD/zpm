@@ -31861,7 +31861,7 @@ pub fn Database(comptime config: Config) type {
             // table's (PostgreSQL creates them first: pg_shdepend and
             // OID-ordered listings show them ahead of it).
             const sequence_oid_base = change_log.first_oid + self.oid_counter;
-            self.oid_counter += create.sequence_count;
+            self.oid_counter += @intCast(create.sequence_count);
             S.planCreate(table, &create.extras);
             try S.prepareTypedRows(table, columns, create.extras.query.len);
             S.reset(table, change_log.first_oid + self.oid_counter, create.name, columns);
@@ -32228,7 +32228,8 @@ pub fn Database(comptime config: Config) type {
             const listed = view.depends[0..view.depend_count];
             if (std.mem.indexOfScalar(u32, listed, oid) == null) return false;
             for (listed) |other| {
-                if (other == oid) continue;
+                // A view replaced over its own earlier expansion lists itself.
+                if (other == oid or other == view.oid) continue;
                 const slot = self.visibleTableSlot(other, snap) orelse continue;
                 const through = &self.tables[slot];
                 if (through.relkind != 'v' and through.relkind != 'm') continue;
