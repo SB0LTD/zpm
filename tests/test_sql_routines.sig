@@ -13,7 +13,9 @@
 const std = @import("std");
 const sql = @import("sql");
 
-const DB = sql.Database(.{ .tables = 8, .columns = 12, .rows_per_table = 32, .name_bytes = 32, .text_bytes = 128, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .sequences = 4, .expr_nodes = 1024, .routines = 16, .triggers = 8, .rules = 4 });
+// work_rows 192: pg_class lists the system catalogs and pg_toast relations
+// (round 10), more than rows_per_table's 32 rows per catalog scan.
+const DB = sql.Database(.{ .tables = 8, .columns = 12, .rows_per_table = 32, .work_rows = 192, .name_bytes = 32, .text_bytes = 128, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .sequences = 4, .expr_nodes = 1024, .routines = 16, .triggers = 8, .rules = 4 });
 /// Two routine slots and a shallow routine depth.
 const Small = sql.Database(.{ .tables = 2, .columns = 4, .rows_per_table = 8, .name_bytes = 32, .text_bytes = 64, .nulls_first_ascending = false, .integer_bits = 32, .routines = 2, .triggers = 1, .rules = 1, .routine_depth = 3, .routine_bytes = 256 });
 
