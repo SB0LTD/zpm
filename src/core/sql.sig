@@ -16765,7 +16765,7 @@ pub fn Database(comptime config: Config) type {
             // The option loop: an unknown attribute or a repeated one (42601).
             switch (create.bad_option) {
                 .none => {},
-                .unknown => return self.raiseWith(error.Syntax).message("collation attribute \"{s}\" not recognized", .{objectName(source, create.bad_name).slice()}).position(create.bad_name.span.start).raise(),
+                .unknown => return self.raiseWith(error.Syntax).message("collation attribute \"{s}\" not recognized", .{objectName(source, create.bad_name).slice()}).position(create.bad_name.span.start - @intFromBool(create.bad_name.quoted and create.bad_name.span.start != 0)).raise(),
                 .repeat => return self.raiseWith(error.Syntax).message("conflicting or redundant options", .{}).position(create.bad_name.span.start).raise(),
             }
             // LOCALE with LC_COLLATE / LC_CTYPE, FROM with other options (42601).
