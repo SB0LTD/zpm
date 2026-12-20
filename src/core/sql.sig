@@ -3129,7 +3129,7 @@ pub fn Database(comptime config: Config) type {
                     // database hooks (ACLs, routines, transition tables) or
                     // its XML scratch region.
                     switch (block.series) {
-                        .acl_explode, .routine, .transition, .xml_table => return error.UnsupportedStatement,
+                        .acl_explode, .routine, .transition, .xml_table, .heap_rows => return error.UnsupportedStatement,
                         else => {},
                     }
                     // A user aggregate (CREATE AGGREGATE), plain or as a

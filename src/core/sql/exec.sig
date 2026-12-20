@@ -1038,10 +1038,10 @@ pub fn Exec(comptime config: types.Config) type {
                         for (range.start..range.end) |slot| {
                             const version = S.visibleAt(table, slot, self.snap) orelse continue;
                             const at = try self.cells(p.width);
-                            const row = self.work.cells[at..][0..p.width];
-                            const cells = S.borrowRow(table, version, row[0..base]);
-                            if (@intFromPtr(cells) != @intFromPtr(row.ptr)) @memcpy(row[0..base], cells[0..base]);
-                            S.systemValues(table, version, row[base..]);
+                            const dest = self.work.cells[at..][0..p.width];
+                            const stored = S.borrowRow(table, version, dest[0..base]);
+                            if (@intFromPtr(stored) != @intFromPtr(dest.ptr)) @memcpy(dest[0..base], stored[0..base]);
+                            S.systemValues(table, version, dest[base..]);
                             try self.push(&out, at);
                         }
                     }
@@ -1058,7 +1058,7 @@ pub fn Exec(comptime config: types.Config) type {
                     const at = try self.cells(p.width);
                     for (0..base) |column| self.work.cells[at + column] = self.work.cells[from + column];
                     const extra = self.work.cells[at + base ..][0..B.system_column_count];
-                    extra[0] = .{ .tid = position + 1 };
+                    extra[0] = .{ .tid = @as(u64, @intCast(position)) + 1 };
                     extra[1] = .{ .integer = 1 };
                     extra[2] = .{ .integer = 0 };
                     extra[3] = .{ .integer = 0 };
@@ -1169,7 +1169,7 @@ pub fn Exec(comptime config: types.Config) type {
                         const zero: V.Cell = .{ .interval = .{} };
                         direction = V.compare(&step, &zero);
                     },
-                    .none, .json_table, .partition_ancestors, .partition_tree, .options_to_table, .text_search, .acl_explode, .unnest, .routine, .subscripts, .set_function, .xml_table, .transition, .json_set, .event_objects, .rows_from => unreachable,
+                    .none, .json_table, .partition_ancestors, .partition_tree, .options_to_table, .text_search, .acl_explode, .unnest, .routine, .subscripts, .set_function, .xml_table, .transition, .json_set, .event_objects, .rows_from, .heap_rows => unreachable,
                 }
                 if (direction == 0) return seriesFailure(ctx.session, "step size cannot equal zero");
                 var current = args[0];
