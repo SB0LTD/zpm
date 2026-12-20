@@ -270,6 +270,9 @@ pub fn volatility(f: Fn) u8 {
         .pg_current_snapshot, .txid_current_snapshot => 's',
         .pg_xact_status, .txid_status => 'v',
         .pg_walfile_name_offset => 'v',
+        // pg_proc.dat: provolatile 's'; recordFields' FROM expansion and
+        // field selection read stable or volatile calls.
+        .pg_split_walfile_name => 's',
         .pg_relation_is_updatable, .pg_column_is_updatable => 's',
         .pg_settings_get_flags, .pg_describe_object, .pg_get_acl, .pg_identify_object, .pg_identify_object_as_address, .pg_get_object_address, .pg_event_trigger_table_rewrite_oid, .pg_event_trigger_table_rewrite_reason => 's',
         else => 'i',
