@@ -59,8 +59,10 @@ const narrow_workload = [_][]const u8{
 /// Wyhash of every narrow record (each statement's, then the catalog
 /// counters) as commit 0b1e6150 wrote them, with the partition layout of
 /// round 2 (multi-column keys, kinds, hash bounds; flagged 0x80 so the
-/// older single-key layout still decodes).
-const narrow_hash: u64 = 0xd9ee8adcab555d70;
+/// older single-key layout still decodes). Round 11: SERIAL / identity
+/// sequences take their OIDs before their table's (PostgreSQL's order), so
+/// s1.ser's records carry other OID values in the same bytes.
+const narrow_hash: u64 = 0x8cf61d30a5e6b6e5;
 const narrow_bytes: usize = 2884;
 
 var narrow_primary: Narrow = .{};
