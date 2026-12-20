@@ -1758,6 +1758,38 @@ pub fn Database(comptime config: Config) type {
             return P.parseQueryAt(workspace.expansion[0..length.*], start, length.*, workspace.pool());
         }
 
+        /// A view's stored columns as a query returning no rows (a view
+        /// a definition reaches again through its own query): `SELECT
+        /// CAST(NULL AS type) AS "name", ... WHERE false`. Columns of user
+        /// types or with type modifiers keep the recursion error (42P17).
+        noinline fn appendViewColumns(workspace: *Workspace, length: *usize, source: []const u8, view: *const S.Table) Error!u16 {
+            if (view.column_count == 0) return error.InvalidObjectDefinition;
+            if (length.* == 0) {
+                if (source.len > workspace.expansion.len) return error.TextCapacity;
+                @memcpy(workspace.expansion[0..source.len], source);
+                length.* = source.len;
+            }
+            if (length.* + 1 >= workspace.expansion.len) return error.TextCapacity;
+            workspace.expansion[length.*] = ' ';
+            const start = length.* + 1;
+            var writer: std.Io.Writer = .fixed(workspace.expansion[start..]);
+            writer.writeAll("SELECT ") catch return error.TextCapacity;
+            for (view.columns[0..view.column_count], 0..) |*column, position| {
+                if (column.domain != 0 or column.typmod > 0) return error.InvalidObjectDefinition;
+                const type_name = types.regtypeName(types.typeOid(column.data_type)) orelse return error.InvalidObjectDefinition;
+                if (position != 0) writer.writeAll(", ") catch return error.TextCapacity;
+                writer.print("CAST(NULL AS {s}) AS \"", .{type_name}) catch return error.TextCapacity;
+                for (column.name.slice()) |byte| {
+                    if (byte == '"') writer.writeByte('"') catch return error.TextCapacity;
+                    writer.writeByte(byte) catch return error.TextCapacity;
+                }
+                writer.writeByte('"') catch return error.TextCapacity;
+            }
+            writer.writeAll(" WHERE false") catch return error.TextCapacity;
+            length.* = start + writer.end;
+            return P.parseQueryAt(workspace.expansion[0..length.*], start, length.*, workspace.pool());
+        }
+
         /// Views are stored definitions expanded at bind time: every FROM
         /// item naming a view (not a CTE or system view) becomes a derived
         /// table over the view's text, appended to the statement text in
@@ -2400,13 +2432,25 @@ pub fn Database(comptime config: Config) type {
                         view_parents[untracked] = ast.none;
                     }
                     var ancestor: u16 = @intCast(block);
-                    while (ancestor != ast.none) {
-                        if (view_origins[ancestor] == view.oid) return error.InvalidObjectDefinition;
+                    const cyclic = while (ancestor != ast.none) {
+                        if (view_origins[ancestor] == view.oid) break true;
                         ancestor = view_parents[ancestor];
+                    } else false;
+                    // A plain view's definition is not rewritten (DefineView
+                    // analyses the query only): a view reached again through
+                    // its own definition reads its stored columns there. A
+                    // query that runs is the rewriter's 42P17.
+                    const defines_view = switch (bound_statement.*) {
+                        .create_view => |definition| !definition.materialized,
+                        else => false,
+                    };
+                    if (cyclic and !defines_view) {
+                        if (session.report) |report| _ = report.begin(error.InvalidObjectDefinition).message("infinite recursion detected in rules for relation \"{s}\"", .{view.name.slice()});
+                        return error.InvalidObjectDefinition;
                     }
                     const first = pool.query_len;
                     const text_start = @max(length, source.len);
-                    item.query = try appendQuery(workspace, &length, source, view.query.slice());
+                    item.query = if (cyclic) try appendViewColumns(workspace, &length, source, view) else try appendQuery(workspace, &length, source, view.query.slice());
                     if (locked and item.query < locked_blocks.capacity()) locked_blocks.set(item.query);
                     if (temp_namespace != 0 and view.namespace == temp_namespace) {
                         if (workspace.temp_view_count == workspace.temp_view_text.len) return error.WorkspaceCapacity;
@@ -6960,7 +7004,7 @@ pub fn Database(comptime config: Config) type {
                         if (self.dialect == .postgres and self.catalog_objects.owner(create.ownership.table, latest) != self.session.role)
                             return self.raiseWith(error.InvalidParameterValue).message("sequence must have same owner as table it is linked to", .{}).raise();
                     }
-                    try self.createSequence(slot, create.namespace, create.name, create.spec, create.ownership.table, @intCast(create.ownership.column), false, snap);
+                    try self.createSequence(slot, create.namespace, create.name, create.spec, create.ownership.table, @intCast(create.ownership.column), false, null, snap);
                     break :blk 0;
                 },
                 .drop_sequence => |drop| blk: {
@@ -9198,6 +9242,24 @@ pub fn Database(comptime config: Config) type {
             return types.keyword(word, "table") or types.keyword(word, "view") or types.keyword(word, "materialized") or types.keyword(word, "foreign");
         }
 
+        /// DROP SCHEMA a, b ... CASCADE: findDependentObjects adds each
+        /// listed schema's members ahead of it, and reportDependentObjects
+        /// reads that list back to front, so the last listed schema's
+        /// lines come first.
+        fn dropListSchemaCascade(head: []const u8, tail: []const u8) bool {
+            var after: lexer.Tokenizer = .{ .source = tail, .text_limit = config.text_bytes, .dialect = .postgres };
+            const option = after.next() catch return false;
+            if (option.kind != .word or !types.keyword(option.raw(tail), "cascade")) return false;
+            var tokens: lexer.Tokenizer = .{ .source = head, .text_limit = config.text_bytes, .dialect = .postgres };
+            _ = tokens.next() catch return false;
+            const kind = tokens.next() catch return false;
+            return kind.kind == .word and types.keyword(kind.raw(head), "schema");
+        }
+
+        /// Marks the start of one listed object's `drop cascades to`
+        /// lines (flushCascade sends the blocks last first).
+        const cascade_block_mark: u8 = 0;
+
         /// A DROP naming several objects (PostgreSQL drops them together,
         /// in one statement): each runs as its own command of the
         /// transaction, in statement order; one that other listed objects
@@ -9218,6 +9280,7 @@ pub fn Database(comptime config: Config) type {
             var started = false;
             var failure: ?Error = null;
             const cascade_list = dropListCascades(head, tail);
+            const schema_cascade = dropListSchemaCascade(head, tail);
             // A listed relation an earlier item took with it (a partition
             // listed after its partitioned table: PostgreSQL deletes the
             // listed objects together) is gone when its turn comes. The list
@@ -9278,6 +9341,10 @@ pub fn Database(comptime config: Config) type {
                         item_options.event_start = options.event_start and !started;
                         item_options.event_end = options.event_end and remaining == 1;
                         started = true;
+                        if (schema_cascade and self.cascade_used != 0 and self.cascade_used < self.cascade_bytes.len) {
+                            self.cascade_bytes[self.cascade_used] = cascade_block_mark;
+                            self.cascade_used += 1;
+                        }
                         const cascade_count = self.cascade_count;
                         const cascade_used = self.cascade_used;
                         self.cascade_hold = if (remaining == 1) .last else .hold;
@@ -9545,9 +9612,9 @@ pub fn Database(comptime config: Config) type {
             }
             var type_count: usize = 0;
             for (&self.catalog_objects.items) |*o| {
-                if ((!CO.userType(o.kind) and o.kind != .statistics and o.kind != .collation and !schemaDdlObject(o.kind)) or o.target != drop.oid or !O.visible(o, current)) continue;
+                if ((!CO.userType(o.kind) and o.kind != .statistics and o.kind != .collation and o.kind != .operator and !schemaDdlObject(o.kind)) or o.target != drop.oid or !O.visible(o, current)) continue;
                 if (!drop.cascade) return error.DependentObjects;
-                type_count += 1;
+                if (o.kind != .operator) type_count += 1;
             }
             // Routines of the schema (B11 wave 4): RESTRICT keeps them
             // (2BP01); CASCADE drops them below, before the schema.
@@ -9681,6 +9748,12 @@ pub fn Database(comptime config: Config) type {
             // Operator families and classes, text search objects and
             // conversions of the schema (DDL-objects lane): noted above.
             if (drop.cascade) self.dropRepeatedCascade(noted_used, members_used);
+            // Its operators (RemoveOperatorById: the links of another
+            // schema's commutator or negator are cleared).
+            for (&self.catalog_objects.items, 0..) |*o, index| {
+                if (o.kind != .operator or o.target != drop.oid or !O.visible(o, current) or o.xmax.epoch != 0) continue;
+                try self.removeOperator(slot, index, &.{}, drop.oid, current);
+            }
             for (&self.catalog_objects.items, 0..) |*o, index| {
                 if ((CO.userType(o.kind) or o.kind == .collation or schemaDdlObject(o.kind)) and o.target == drop.oid and O.visible(o, current)) self.objectDelete(slot, index, current);
             }
@@ -11838,6 +11911,10 @@ pub fn Database(comptime config: Config) type {
                 .drop_server => |*drop| blk: {
                     try self.dropForeign(slot, source, .server, drop, snap);
                     break :blk .drop_server;
+                },
+                .drop_foreign_table => |*drop| blk: {
+                    try self.dropForeignTables(source, drop, snap);
+                    break :blk .drop_foreign_table;
                 },
                 .drop_publication => |*drop| blk: {
                     try self.dropNamed(slot, source, .publication, drop, snap);
@@ -14206,14 +14283,14 @@ pub fn Database(comptime config: Config) type {
                 const index = entry orelse continue;
                 // The same operator named twice is dropped once.
                 if (std.mem.indexOfScalar(?usize, found[0..at], index) != null) continue;
-                try self.removeOperator(slot, index, found[0..drop.count], snap);
+                try self.removeOperator(slot, index, found[0..drop.count], 0, snap);
             }
         }
 
         /// RemoveOperatorById: clears the links of its commutator and
-        /// negator (those not dropped too, `dropped`), then deletes the
-        /// operator and its comment.
-        fn removeOperator(self: *Self, slot: u16, index: usize, dropped: []const ?usize, snap: Snapshot) Error!void {
+        /// negator (those not dropped too, `dropped`, nor in the schema
+        /// `doomed` being dropped), then deletes the operator and its comment.
+        fn removeOperator(self: *Self, slot: u16, index: usize, dropped: []const ?usize, doomed: u32, snap: Snapshot) Error!void {
             var latest = snap;
             latest.csn = self.csn;
             const info = operatorInfo(&self.catalog_objects.items[index]);
@@ -14224,6 +14301,7 @@ pub fn Database(comptime config: Config) type {
                 if (which == 1 and link == info.commutator) continue;
                 const other = self.catalog_objects.byOid(.operator, link, latest) orelse continue;
                 if (std.mem.indexOfScalar(?usize, dropped, other) != null) continue;
+                if (doomed != 0 and self.catalog_objects.items[other].target == doomed) continue;
                 var links = self.userOperatorTarget(other);
                 if (link == info.commutator) links.commutator = 0;
                 if (link == info.negator) links.negator = 0;
@@ -14262,7 +14340,7 @@ pub fn Database(comptime config: Config) type {
                 if (!cascade) return self.raiseWith(error.DependentObjects).message("cannot drop function {s} because other objects depend on it", .{self.procedureText(routine, &text)})
                     .detail("{s} depends on function {s}", .{ description, self.procedureText(routine, &text) }).hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
                 self.notice(.notice).message("drop cascades to {s}", .{description}).send();
-                try self.removeOperator(slot, index, &.{}, snap);
+                try self.removeOperator(slot, index, &.{}, 0, snap);
             }
         }
 
@@ -17931,7 +18009,13 @@ pub fn Database(comptime config: Config) type {
         /// views and sequences (not one a column owns), routines, types,
         /// collations, operator families, text search objects and
         /// conversions, in OID order (pg_depend's order on the namespace).
-        fn noteSchemaMembers(self: *Self, namespace: u32, relations: []const K.Found, snap: Snapshot) void {
+        /// A relation member's lines come from the schema's cascade plan:
+        /// it, then the dependents findDependentObjects reached through it
+        /// (views and tables of other schemas among them).
+        noinline fn noteSchemaMembers(self: *Self, namespace: u32, relations: []const K.Found, snap: Snapshot) void {
+            var plan: CascadePlan = .{};
+            const planned = self.planCascade(&plan, cascade_namespace_root, namespace, relations, snap);
+            var emitted: std.StaticBitSet(config.tables) = .empty;
             const ddl_kinds = [_]CO.Kind{ .conversion, .opfamily, .ts_dict, .ts_config, .ts_template, .ts_parser };
             const type_kinds = [_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .base_type };
             const Next = union(enum) { none, relation: K.Found, routine: usize, object: usize };
@@ -17947,6 +18031,15 @@ pub fn Database(comptime config: Config) type {
                     } else blk: {
                         const table = &self.tables[found.slot];
                         if (table.namespace != namespace or table.pending_drop) continue;
+                        // A partition is also reached through its
+                        // partitioned table (DEPENDENCY_AUTO): with that
+                        // table dropped too, reportDependentObjects leaves
+                        // it out.
+                        if (!planned and table.parent != 0 and table.partition.bound != .none) {
+                            if (self.visibleTableSlot(table.parent, snap)) |parent| {
+                                if (self.tables[parent].namespace == namespace) continue;
+                            }
+                        }
                         break :blk table.oid;
                     };
                     if (oid > last and oid < next_oid) {
@@ -17963,7 +18056,7 @@ pub fn Database(comptime config: Config) type {
                 }
                 for (&self.catalog_objects.items, 0..) |*o, index| {
                     if (o.target != namespace or !O.visible(o, snap) or o.oid <= last or o.oid >= next_oid) continue;
-                    const listed = std.mem.indexOfScalar(CO.Kind, &ddl_kinds, o.kind) != null or std.mem.indexOfScalar(CO.Kind, &type_kinds, o.kind) != null or o.kind == .collation;
+                    const listed = std.mem.indexOfScalar(CO.Kind, &ddl_kinds, o.kind) != null or std.mem.indexOfScalar(CO.Kind, &type_kinds, o.kind) != null or o.kind == .collation or o.kind == .operator;
                     if (!listed) continue;
                     next = .{ .object = index };
                     next_oid = o.oid;
@@ -17973,6 +18066,8 @@ pub fn Database(comptime config: Config) type {
                     .relation => |found| if (found.kind == 'S') {
                         const seq = &self.seqs[found.slot];
                         self.noteCascade("sequence {s}.{s}", .{ self.namespaceName(namespace), seq.name.slice() });
+                    } else if (planned) {
+                        self.noteSchemaSegment(&plan, &emitted, found.slot, snap);
                     } else self.noteCascade("{f}", .{self.relationLabel(&self.tables[found.slot])}),
                     .routine => |index| {
                         var signature: [2 * type_text_bytes]u8 = undefined;
@@ -17983,7 +18078,10 @@ pub fn Database(comptime config: Config) type {
                     },
                     .object => |index| {
                         const o = &self.catalog_objects.items[index];
-                        if (std.mem.indexOfScalar(CO.Kind, &ddl_kinds, o.kind) != null) {
+                        if (o.kind == .operator) {
+                            var buffer: [3 * config.name_bytes + 2 * type_text_bytes]u8 = undefined;
+                            self.noteCascade("{s}", .{self.operatorDescription(o, &buffer)});
+                        } else if (std.mem.indexOfScalar(CO.Kind, &ddl_kinds, o.kind) != null) {
                             var buffer: [3 * config.name_bytes + 64]u8 = undefined;
                             self.noteCascade("{s}", .{self.ddlDescription(o, &buffer)});
                         } else {
@@ -17993,6 +18091,30 @@ pub fn Database(comptime config: Config) type {
                     },
                 }
                 last = next_oid;
+            }
+        }
+
+        /// The schema plan's lines from relation `slot` (back to front) up
+        /// to the next relation of the schema reached from the schema
+        /// itself; each line once.
+        fn noteSchemaSegment(self: *Self, plan: *const CascadePlan, emitted: *std.StaticBitSet(config.tables), slot: usize, snap: Snapshot) void {
+            var position: usize = plan.len;
+            while (position > 0) {
+                position -= 1;
+                if (plan.order[position].ref == 0 and plan.order[position].slot == slot) break;
+            } else return;
+            if (plan.order[position].ref != 0 or plan.order[position].slot != slot) return;
+            var first = true;
+            while (true) {
+                const entry = plan.order[position];
+                if (!first and entry.top) return;
+                first = false;
+                if (!emitted.isSet(position)) {
+                    emitted.set(position);
+                    self.noteCascadeEntry(plan, entry, snap);
+                }
+                if (position == 0) return;
+                position -= 1;
             }
         }
 
@@ -21154,6 +21276,46 @@ pub fn Database(comptime config: Config) type {
             const count = self.routinePath(snap, &path);
             for (path[0..count]) |namespace| if (self.userTypeIn(namespace, type_name.slice(), snap)) |index| return index;
             return null;
+        }
+
+        /// DROP FOREIGN TABLE (RemoveRelations with relkind 'f'): a named
+        /// schema that does not exist, a missing relation (`, skipping`
+        /// NOTICEs with IF EXISTS) or DropErrorMsgWrongType for a relation
+        /// of another kind. No foreign table exists to drop.
+        fn dropForeignTables(self: *Self, source: []const u8, drop: *const CO.DropTypes, snap: Snapshot) Error!void {
+            if (self.dialect != .postgres) return error.UnsupportedStatement;
+            for (drop.names[0..drop.count]) |name| {
+                const wanted = objectName(source, name.name);
+                const namespace = if (name.has_schema) blk: {
+                    const schema_name = objectName(source, name.schema);
+                    break :blk namespaceFor(&self.catalog, schema_name.slice(), snap) orelse {
+                        if (drop.if_exists) {
+                            self.notice(.notice).message("schema \"{s}\" does not exist, skipping", .{schema_name.slice()}).send();
+                            continue;
+                        }
+                        return self.missingSchema(schema_name.slice());
+                    };
+                } else try self.pathRelation(self.session.role, wanted.slice(), snap);
+                const found = if (namespace) |oid| self.catalog.findIn(oid, wanted.slice(), snap) else null;
+                const relation = found orelse {
+                    if (drop.if_exists) {
+                        self.notice(.notice).message("foreign table \"{s}\" does not exist, skipping", .{wanted.slice()}).send();
+                        continue;
+                    }
+                    return self.raiseWith(error.UndefinedObject).message("foreign table \"{s}\" does not exist", .{wanted.slice()}).raise();
+                };
+                const builder = self.raiseWith(error.WrongObjectType).message("\"{s}\" is not a foreign table", .{wanted.slice()});
+                _ = switch (relation.kind) {
+                    'v' => builder.hint("Use DROP VIEW to remove a view.", .{}),
+                    'm' => builder.hint("Use DROP MATERIALIZED VIEW to remove a materialized view.", .{}),
+                    'S' => builder.hint("Use DROP SEQUENCE to remove a sequence.", .{}),
+                    'r', 'p' => builder.hint("Use DROP TABLE to remove a table.", .{}),
+                    'i', 'I' => builder.hint("Use DROP INDEX to remove an index.", .{}),
+                    'c' => builder.hint("Use DROP TYPE to remove a type.", .{}),
+                    else => builder,
+                };
+                return builder.raise();
+            }
         }
 
         fn commentMissingRelation(self: *Self, source: []const u8, name: CO.Qualified) Error {
@@ -25673,7 +25835,10 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
-        fn createSequence(self: *Self, slot: u16, namespace: u32, name: Name, spec: sequence_module.Spec, owner: u32, owner_column: S.ColumnNumber, serial: bool, snap: Snapshot) Error!void {
+        /// `reserved`: an OID taken before its table's (CREATE TABLE's
+        /// SERIAL and identity sequences, created ahead of the table as
+        /// transformCreateStmt's before-list does); null takes the next one.
+        fn createSequence(self: *Self, slot: u16, namespace: u32, name: Name, spec: sequence_module.Spec, owner: u32, owner_column: S.ColumnNumber, serial: bool, reserved: ?u32, snap: Snapshot) Error!void {
             try self.checkNamespaceForCreate(slot, namespace);
             try self.checkTemporaryCapacity(namespace, snap);
             const tx = &self.txs[slot];
@@ -25700,13 +25865,13 @@ pub fn Database(comptime config: Config) type {
                 self.reclaimTables(self.horizon());
             }
             const index = destination orelse return self.sequencesFull();
-            if (self.oid_counter >= row_types.table_type_base - change_log.first_oid) return self.oidsSpent();
+            if (reserved == null and self.oid_counter >= row_types.table_type_base - change_log.first_oid) return self.oidsSpent();
             const seq = &self.seqs[index];
-            Q.init(seq, change_log.first_oid + self.oid_counter, name, spec, owner, owner_column);
+            Q.init(seq, reserved orelse change_log.first_oid + self.oid_counter, name, spec, owner, owner_column);
             seq.namespace = namespace;
             seq.pending_create = true;
             seq.creator = slot;
-            self.oid_counter += 1;
+            if (reserved == null) self.oid_counter += 1;
             tx.push(.{ .kind = .create_sequence, .table = @intCast(index), .new = @intFromBool(serial) }) catch unreachable;
             var changes: [K.max_changes]K.Change = undefined;
             const count = self.catalog.createSequence(index, seq, tx.ref(slot), snap.cid, 0, self.horizon(), &changes) catch |err| return self.sequenceCatalogFull(err);
@@ -31689,9 +31854,14 @@ pub fn Database(comptime config: Config) type {
                 self.reclaimTables(self.horizon());
             }
             const index = destination orelse return error.TableCapacity;
-            if (self.oid_counter >= row_types.table_type_base - change_log.first_oid) return self.oidsSpent();
+            if (self.oid_counter + create.sequence_count >= row_types.table_type_base - change_log.first_oid) return self.oidsSpent();
             const table = &self.tables[index];
             if (!S.indexFits(table, create.extras.index_count, 0)) return error.IndexCapacity;
+            // SERIAL and identity sequences take their OIDs before the
+            // table's (PostgreSQL creates them first: pg_shdepend and
+            // OID-ordered listings show them ahead of it).
+            const sequence_oid_base = change_log.first_oid + self.oid_counter;
+            self.oid_counter += @intCast(create.sequence_count);
             S.planCreate(table, &create.extras);
             try S.prepareTypedRows(table, columns, create.extras.query.len);
             S.reset(table, change_log.first_oid + self.oid_counter, create.name, columns);
@@ -31723,10 +31893,13 @@ pub fn Database(comptime config: Config) type {
             // ALTER DEFAULT PRIVILEGES ... ON TABLES (privileges lane).
             try self.applyDefaultAcl(slot, 'r', .acl, table.oid, if (write_owner) creator else CO.bootstrap_role, table.namespace, snap);
             // Keep identity sequences ahead of SERIAL in the OID order.
+            var sequence_oid = sequence_oid_base;
             for ([_]bool{ false, true }) |serial| {
                 for (create.sequences[0..create.sequence_count]) |seq| {
-                    if ((table.columns[seq.column].default_kind == .default) == serial)
-                        try self.createSequence(slot, table.namespace, seq.name, seq.spec, table.oid, seq.column, serial, snap);
+                    if ((table.columns[seq.column].default_kind == .default) == serial) {
+                        try self.createSequence(slot, table.namespace, seq.name, seq.spec, table.oid, seq.column, serial, sequence_oid, snap);
+                        sequence_oid += 1;
+                    }
                 }
             }
             // Generation expressions are positioned in the statement
@@ -31956,7 +32129,190 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// The tables a cascading drop is inside of, innermost first.
-        const DropChain = struct { index: usize, outer: ?*const DropChain };
+        /// `planned`: the outermost drop wrote the `drop cascades to` lines
+        /// of the relations and foreign keys below it (noteTableCascade).
+        const DropChain = struct { index: usize, outer: ?*const DropChain, planned: bool = false };
+
+        /// One object of a cascade plan's deletion order: a relation (`ref`
+        /// 0) or the foreign keys of relation `slot` that reference
+        /// relation `ref - 1`. `top`: a dependent of the plan's root;
+        /// `from`: the relation it was reached from (its dependee).
+        const CascadeEntry = struct { slot: u32, ref: u32 = 0, top: bool = false, from: u32 = 0 };
+
+        /// findDependentObjects' deletion order over relations: each
+        /// object's dependents by OID descending, an object after its
+        /// dependents. The dependents are dropTableIn's: partitions,
+        /// children, views that read the relation and other tables'
+        /// foreign keys. reportDependentObjects reads it back to front.
+        const CascadePlan = struct {
+            order: [config.tables]CascadeEntry = undefined,
+            len: usize = 0,
+            done: std.StaticBitSet(config.tables) = .empty,
+        };
+
+        const cascade_namespace_root: u32 = std.math.maxInt(u32);
+
+        /// Plans the deletion order below table `root`, or below schema
+        /// `namespace` (root cascade_namespace_root: its relations are its
+        /// dependents). False when it does not fit.
+        fn planCascade(self: *const Self, plan: *CascadePlan, root: u32, namespace: u32, relations: []const K.Found, snap: Snapshot) bool {
+            const Frame = struct { slot: u32, last: u64, from: u32 = 0 };
+            var stack: [config.tables + 1]Frame = undefined;
+            var on_stack: std.StaticBitSet(config.tables) = .empty;
+            stack[0] = .{ .slot = root, .last = std.math.maxInt(u64) };
+            if (root != cascade_namespace_root) on_stack.set(root);
+            var depth: usize = 1;
+            while (depth != 0) {
+                const top = &stack[depth - 1];
+                const parent_oid = if (top.slot == cascade_namespace_root) 0 else self.tables[top.slot].oid;
+                // The next dependent: the largest key below the last one.
+                var best_key: u64 = 0;
+                var best_slot: usize = 0;
+                var best_reference = false;
+                for (relations) |found| {
+                    if (found.kind == 'S' or found.slot == top.slot) continue;
+                    const other = &self.tables[found.slot];
+                    if (other.pending_drop) continue;
+                    var key: u64 = 0;
+                    var reference = false;
+                    if (top.slot == cascade_namespace_root) {
+                        if (other.namespace == namespace) key = @as(u64, other.oid) << 1;
+                    } else {
+                        const depends = (other.parent == parent_oid and other.partition.bound != .none) or S.inheritsFrom(other, parent_oid) or
+                            self.readsDirectly(other, parent_oid, snap);
+                        if (depends) {
+                            key = @as(u64, other.oid) << 1;
+                        } else for (other.constraints[0..other.constraint_count]) |*constraint| {
+                            if (constraint.kind != .foreign or constraint.ref_oid != parent_oid) continue;
+                            key = (@as(u64, if (constraint.oid != 0) constraint.oid else other.oid) << 1) | 1;
+                            reference = true;
+                            break;
+                        }
+                    }
+                    if (key == 0 or key >= top.last or key <= best_key) continue;
+                    best_key = key;
+                    best_slot = found.slot;
+                    best_reference = reference;
+                }
+                if (best_key == 0) {
+                    // Every dependent visited: the object itself follows.
+                    depth -= 1;
+                    if (top.slot == cascade_namespace_root) continue;
+                    if (plan.len == plan.order.len) return false;
+                    plan.order[plan.len] = .{ .slot = top.slot, .top = depth == 1 and stack[0].slot == cascade_namespace_root, .from = top.from };
+                    plan.len += 1;
+                    on_stack.unset(top.slot);
+                    plan.done.set(top.slot);
+                    continue;
+                }
+                top.last = best_key;
+                if (best_reference) {
+                    if (plan.len == plan.order.len) return false;
+                    plan.order[plan.len] = .{ .slot = @intCast(best_slot), .ref = top.slot + 1, .from = top.slot };
+                    plan.len += 1;
+                    continue;
+                }
+                if (plan.done.isSet(best_slot) or on_stack.isSet(best_slot)) continue;
+                if (depth == stack.len) return false;
+                stack[depth] = .{ .slot = @intCast(best_slot), .last = std.math.maxInt(u64), .from = top.slot };
+                on_stack.set(best_slot);
+                depth += 1;
+            }
+            return true;
+        }
+
+        /// A view's recorded dependency on `oid` that pg_depend holds: not
+        /// one it has only through another view or materialized view it
+        /// reads (`depends` lists every relation the expansion read).
+        fn readsDirectly(self: *const Self, view: *const S.Table, oid: u32, snap: Snapshot) bool {
+            const listed = view.depends[0..view.depend_count];
+            if (std.mem.indexOfScalar(u32, listed, oid) == null) return false;
+            for (listed) |other| {
+                // A view replaced over its own earlier expansion lists itself.
+                if (other == oid or other == view.oid) continue;
+                const slot = self.visibleTableSlot(other, snap) orelse continue;
+                const through = &self.tables[slot];
+                if (through.relkind != 'v' and through.relkind != 'm') continue;
+                if (std.mem.indexOfScalar(u32, through.depends[0..through.depend_count], oid) != null) return false;
+            }
+            return true;
+        }
+
+        /// The `drop cascades to` line(s) of one planned object: none for a
+        /// partition whose partitioned table goes too (DEPENDENCY_AUTO) or
+        /// for a foreign key whose own table goes too.
+        fn noteCascadeEntry(self: *Self, plan: *const CascadePlan, entry: CascadeEntry, snap: Snapshot) void {
+            const table = &self.tables[entry.slot];
+            if (entry.ref == 0) {
+                if (table.parent != 0 and table.partition.bound != .none) {
+                    if (self.visibleTableSlot(table.parent, snap)) |parent| {
+                        if (plan.done.isSet(parent)) return;
+                    }
+                }
+                self.noteCascade("{f}", .{self.relationLabel(table)});
+                return;
+            }
+            if (plan.done.isSet(entry.slot)) return;
+            const referenced = self.tables[entry.ref - 1].oid;
+            for (table.constraints[0..table.constraint_count]) |*constraint| {
+                if (constraint.kind == .foreign and constraint.ref_oid == referenced) self.noteCascade("constraint {s} on {f}", .{ constraint.name.slice(), self.relationLabel(table) });
+            }
+        }
+
+        /// DROP TABLE / VIEW ... CASCADE's `drop cascades to` lines in
+        /// reportDependentObjects' order (the plan back to front, without
+        /// the dropped relation itself). False when the plan does not fit
+        /// (dropTableIn then notes the lines as it drops).
+        noinline fn noteTableCascade(self: *Self, root: usize, snap: Snapshot) bool {
+            var relations: [K.relation_rows]K.Found = undefined;
+            const relation_count = self.catalog.visibleRelations(snap, &relations);
+            var plan: CascadePlan = .{};
+            if (!self.planCascade(&plan, @intCast(root), 0, relations[0..relation_count], snap)) return false;
+            var position = plan.len;
+            while (position > 0) {
+                position -= 1;
+                const entry = plan.order[position];
+                if (entry.ref == 0 and entry.slot == root) continue;
+                self.noteCascadeEntry(&plan, entry, snap);
+            }
+            return true;
+        }
+
+        /// DROP TABLE (RESTRICT) of a partition whose partitioned
+        /// ancestor a foreign key references: the key's clone on the
+        /// partition depends on it, reported as the parent constraint
+        /// (findDependentObjects' partition dependencies), 2BP01.
+        fn partitionReferenced(self: *Self, index: usize, chain: ?*const DropChain, snap: Snapshot) Error!void {
+            const table = &self.tables[index];
+            var relations: [K.relation_rows]K.Found = undefined;
+            const relation_count = self.catalog.visibleRelations(snap, &relations);
+            var lines: usize = 0;
+            var current = table;
+            var depth: usize = 0;
+            while (current.parent != 0 and current.partition.bound != .none and depth < config.tables) : (depth += 1) {
+                const parent_slot = self.visibleTableSlot(current.parent, snap) orelse break;
+                if (dropping(chain, parent_slot)) break;
+                const ancestor = self.tables[parent_slot].oid;
+                for (relations[0..relation_count]) |found| {
+                    if (found.kind == 'S' or found.slot == index) continue;
+                    const other = &self.tables[found.slot];
+                    if (other.pending_drop or dropping(chain, found.slot)) continue;
+                    // A partition of the referencing table holds the
+                    // parent's key too: its parent reports it.
+                    if (other.parent != 0 and other.partition.bound != .none) continue;
+                    for (other.constraints[0..other.constraint_count]) |*constraint| {
+                        if (constraint.kind != .foreign or constraint.ref_oid != ancestor) continue;
+                        if (lines == 0) _ = self.raiseWith(error.DependentObjects).message("cannot drop {f} because other objects depend on it", .{self.relationLabel(table)})
+                            .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{});
+                        if (lines != 0) self.messages.append(.detail, "\n");
+                        self.messages.appendPrint(.detail, "constraint {s} on {f} depends on {f}", .{ constraint.name.slice(), self.relationLabel(other), self.relationLabel(table) });
+                        lines += 1;
+                    }
+                }
+                current = &self.tables[parent_slot];
+            }
+            if (lines != 0) return error.DependentObjects;
+        }
 
         fn dropping(chain: ?*const DropChain, index: usize) bool {
             var at = chain;
@@ -31969,7 +32325,7 @@ pub fn Database(comptime config: Config) type {
         /// after CREATE OR REPLACE VIEW) is not dropped again, as
         /// findDependentObjects visits each object once.
         fn dropTableIn(self: *Self, slot: u16, index: usize, cascade: bool, snap: Snapshot, chain: ?*const DropChain) Error!usize {
-            const link: DropChain = .{ .index = index, .outer = chain };
+            var link: DropChain = .{ .index = index, .outer = chain, .planned = if (chain) |outer| outer.planned else false };
             try self.checkNotInUse(index, "DROP TABLE");
             try checkPendingLatePrimary(&self.tables[index]);
             try self.fenceBankPlacement(slot, false);
@@ -31979,12 +32335,14 @@ pub fn Database(comptime config: Config) type {
             if (table.pending_drop) return 0;
             // Grants, policies or comments another transaction is writing.
             if (self.catalog_objects.pendingReference(table.oid, snap)) |other| return self.objectPark(slot, other);
+            if (!cascade) try self.partitionReferenced(index, chain, snap);
             // Its triggers and rules go with it (B11 wave 3).
             try self.dropTableObjects(slot, table.oid, snap);
             // Dependents (pg_depend): other tables' foreign keys, views that
             // read it and inheritance children / partitions. RESTRICT is
             // 2BP01; CASCADE drops the views and children and removes the
             // foreign keys from the referencing tables.
+            if (cascade and chain == null) link.planned = self.noteTableCascade(index, snap);
             var relations: [K.relation_rows]K.Found = undefined;
             const relation_count = self.catalog.visibleRelations(snap, &relations);
             for (relations[0..relation_count]) |found| {
@@ -32000,14 +32358,14 @@ pub fn Database(comptime config: Config) type {
                 for (other.depends[0..other.depend_count]) |oid| depends = depends or oid == table.oid;
                 var references = false;
                 for (other.constraints[0..other.constraint_count]) |*constraint| references = references or (constraint.kind == .foreign and constraint.ref_oid == table.oid);
-                if ((depends or references) and !cascade) return self.dropRestricted(index, relations[0..relation_count]);
+                if ((depends or references) and !cascade) return self.dropRestricted(index, relations[0..relation_count], snap);
                 if (depends) {
-                    self.noteCascade("{f}", .{self.relationLabel(other)});
+                    if (!link.planned) self.noteCascade("{f}", .{self.relationLabel(other)});
                     _ = try self.dropTableIn(slot, found.slot, true, snap, &link);
                 } else if (references) {
-                    for (other.constraints[0..other.constraint_count]) |*constraint| {
+                    if (!link.planned) for (other.constraints[0..other.constraint_count]) |*constraint| {
                         if (constraint.kind == .foreign and constraint.ref_oid == table.oid) self.noteCascade("constraint {s} on {f}", .{ constraint.name.slice(), self.relationLabel(other) });
-                    }
+                    };
                     const context = self.bindContext("", .standard, snap);
                     var alter = B.identityAlter(&context, found.slot);
                     var kept: usize = 0;
@@ -32397,7 +32755,7 @@ pub fn Database(comptime config: Config) type {
                     if (self.seqs[sequence_index].spec.type_oid != type_oid) try self.alterSequence(slot, sequence_index, .{ .type_oid = type_oid }, null, snap);
                 }
             }
-            if (alter.identity) |identity| try self.createSequence(slot, copy.namespace, identity.name, identity.spec, copy.oid, identity.column, false, snap);
+            if (alter.identity) |identity| try self.createSequence(slot, copy.namespace, identity.name, identity.spec, copy.oid, identity.column, false, null, snap);
             // ADD COLUMN ... AS IDENTITY: the sequence continues after the
             // values the rows took.
             if (alter.identity_fill) |column| if (identity_fill.count != 0) {
@@ -33620,14 +33978,25 @@ pub fn Database(comptime config: Config) type {
             schema: []const u8,
             name: []const u8,
 
+            /// getRelationDescription: quote_qualified_identifier.
             pub fn format(self: RelationLabel, writer: *std.Io.Writer) std.Io.Writer.Error!void {
                 try writer.writeAll(self.kind);
                 try writer.writeByte(' ');
                 if (self.schema.len != 0) {
-                    try writer.writeAll(self.schema);
+                    try quoted(writer, self.schema);
                     try writer.writeByte('.');
                 }
-                try writer.writeAll(self.name);
+                try quoted(writer, self.name);
+            }
+
+            fn quoted(writer: *std.Io.Writer, name: []const u8) std.Io.Writer.Error!void {
+                if (!ruleutils_module.needsQuotes(name, false)) return writer.writeAll(name);
+                try writer.writeByte('"');
+                for (name) |byte| {
+                    if (byte == '"') try writer.writeByte('"');
+                    try writer.writeByte(byte);
+                }
+                try writer.writeByte('"');
             }
         };
 
@@ -33653,6 +34022,31 @@ pub fn Database(comptime config: Config) type {
             self.cascade_count += 1;
         }
 
+        /// The blocks of a DROP SCHEMA list's lines (cascade_block_mark
+        /// apart), last first, the marks removed.
+        fn reverseCascadeBlocks(self: *Self) void {
+            var copy: [config.message_bytes]u8 = undefined;
+            const used = self.cascade_used;
+            @memcpy(copy[0..used], self.cascade_bytes[0..used]);
+            var out: usize = 0;
+            var end = used;
+            while (true) {
+                const start = if (std.mem.lastIndexOfScalar(u8, copy[0..end], cascade_block_mark)) |mark| mark + 1 else 0;
+                const block = std.mem.trimStart(u8, copy[start..end], "\n");
+                if (block.len != 0) {
+                    if (out != 0) {
+                        self.cascade_bytes[out] = '\n';
+                        out += 1;
+                    }
+                    @memcpy(self.cascade_bytes[out..][0..block.len], block);
+                    out += block.len;
+                }
+                if (start == 0) break;
+                end = start - 1;
+            }
+            self.cascade_used = out;
+        }
+
         /// reportDependentObjects' NOTICE: the one object, or the count
         /// with every line in DETAIL.
         fn flushCascade(self: *Self) void {
@@ -33662,6 +34056,7 @@ pub fn Database(comptime config: Config) type {
                 self.cascade_used = 0;
             }
             if (self.cascade_count == 0) return;
+            if (std.mem.indexOfScalar(u8, self.cascade_bytes[0..self.cascade_used], cascade_block_mark) != null) self.reverseCascadeBlocks();
             const lines = self.cascade_bytes[0..self.cascade_used];
             if (self.cascade_count == 1) return self.notice(.notice).message("{s}", .{lines}).send();
             self.notice(.notice).message("drop cascades to {d} other objects", .{self.cascade_count}).detail("{s}", .{lines}).send();
@@ -33716,12 +34111,42 @@ pub fn Database(comptime config: Config) type {
 
         /// reportDependentObjects' 2BP01 for DROP TABLE / VIEW without
         /// CASCADE: every dependent in DETAIL.
-        noinline fn dropRestricted(self: *Self, index: usize, relations: []const K.Found) Error {
+        noinline fn dropRestricted(self: *Self, index: usize, relations: []const K.Found, snap: Snapshot) Error {
             const table = &self.tables[index];
             const label = self.relationLabel(table);
             _ = self.raiseWith(error.DependentObjects).message("cannot drop {f} because other objects depend on it", .{label})
                 .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{});
             var first = true;
+            // reportDependentObjects: every object the drop would remove,
+            // back to front, each with the object it was reached from.
+            var plan: CascadePlan = .{};
+            if (self.planCascade(&plan, @intCast(index), 0, relations, snap)) {
+                var position = plan.len;
+                while (position > 0) {
+                    position -= 1;
+                    const entry = plan.order[position];
+                    const other = &self.tables[entry.slot];
+                    if (entry.ref == 0) {
+                        if (entry.slot == index) continue;
+                        if (other.parent != 0 and other.partition.bound != .none) {
+                            if (self.visibleTableSlot(other.parent, snap)) |parent| if (plan.done.isSet(parent)) continue;
+                        }
+                        if (!first) self.messages.append(.detail, "\n");
+                        first = false;
+                        self.messages.appendPrint(.detail, "{f} depends on {f}", .{ self.relationLabel(other), self.relationLabel(&self.tables[entry.from]) });
+                        continue;
+                    }
+                    if (plan.done.isSet(entry.slot)) continue;
+                    const referenced = &self.tables[entry.ref - 1];
+                    for (other.constraints[0..other.constraint_count]) |*constraint| {
+                        if (constraint.kind != .foreign or constraint.ref_oid != referenced.oid) continue;
+                        if (!first) self.messages.append(.detail, "\n");
+                        first = false;
+                        self.messages.appendPrint(.detail, "constraint {s} on {f} depends on {f}", .{ constraint.name.slice(), self.relationLabel(other), self.relationLabel(referenced) });
+                    }
+                }
+                return error.DependentObjects;
+            }
             for (relations) |found| {
                 if (found.kind == 'S' or found.slot == index) continue;
                 const other = &self.tables[found.slot];
@@ -39285,10 +39710,12 @@ pub fn Database(comptime config: Config) type {
                     while (next < count) : (next += 1) {
                         const member = &self.tables[members[next]];
                         if (member.relkind != 'v') continue;
-                        const view_owner = self.catalog_objects.owner(member.oid, snap);
+                        // A security_invoker view checks as the current
+                        // user, any other as its owner.
+                        const check_role = if (member.view_flags & S.view_invoker_on != 0) self.session.role else self.catalog_objects.owner(member.oid, snap);
                         for (member.depends[0..member.depend_count]) |oid| {
                             const base = self.visibleTableSlot(oid, snap) orelse continue;
-                            if (!self.lockAllowed(base, lock.mode, view_owner, snap)) return self.relationDenied(base);
+                            if (!self.lockAllowed(base, lock.mode, check_role, snap)) return self.relationDenied(base);
                             var known = false;
                             for (members[0..count]) |existing| known = known or existing == base;
                             if (known or count == members.len) continue;
