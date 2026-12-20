@@ -30125,6 +30125,14 @@ pub fn Database(comptime config: Config) type {
                 out.* = self.deparseRelationOf(scope, &self.tables[found.slot]);
                 return true;
             }
+            // A temporary view's text reads the session's temporary
+            // tables (a permanent view never does).
+            if (scope.temp != 0 and !scope.stored_form) {
+                const found = self.catalog.findIn(scope.temp, name, snap) orelse return false;
+                if (found.kind == 'S') return false;
+                out.* = self.deparseRelationOf(scope, &self.tables[found.slot]);
+                return true;
+            }
             return false;
         }
 

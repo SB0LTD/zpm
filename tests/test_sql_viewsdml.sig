@@ -490,6 +490,11 @@ fn deparseRound11() !void {
     try run("ALTER TABLE a1 RENAME TO r11_x1");
     try expect("SELECT pg_get_viewdef('r11_av2'::regclass, true)", " SELECT f1,\n    f2\n   FROM r11_t1 a1\n  WHERE (EXISTS ( SELECT 1\n           FROM r11_x1\n          WHERE a1.f1 = r11_x1.x1));");
     try run("DROP TABLE r11_t1, r11_x1 CASCADE");
+    // A temporary view reads temporary tables (a recursive CTE here).
+    try run("CREATE TEMP TABLE r11_dep (id int, parent int, name text)");
+    try run("CREATE VIEW r11_vsub AS WITH RECURSIVE sub AS (SELECT * FROM r11_dep WHERE name = 'A' UNION ALL SELECT d.* FROM r11_dep AS d, sub AS sd WHERE d.parent = sd.id) SELECT * FROM sub");
+    try expect("SELECT pg_get_viewdef('r11_vsub'::regclass)", " WITH RECURSIVE sub AS (\n         SELECT r11_dep.id,\n            r11_dep.parent,\n            r11_dep.name\n           FROM r11_dep\n          WHERE (r11_dep.name = 'A'::text)\n        UNION ALL\n         SELECT d.id,\n            d.parent,\n            d.name\n           FROM r11_dep d,\n            sub sd\n          WHERE (d.parent = sd.id)\n        )\n SELECT id,\n    parent,\n    name\n   FROM sub;");
+    try run("DROP TABLE r11_dep CASCADE");
 }
 
 pub fn main() !void {
