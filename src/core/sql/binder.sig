@@ -16547,7 +16547,21 @@ pub fn Binder(comptime config: types.Config) type {
                 return coldefsRequired(context, context.node(entry.node).name);
             }
             const scope: Scope = .{};
-            const plan_id = try bindPlan(&inner, entry.query, &scope, null, false);
+            var plan_id = try bindPlan(&inner, entry.query, &scope, null, false);
+            // A set operation's columns convert to the result above it
+            // (the Subquery Scan inline_set_returning_function leaves over
+            // the inlined UNION): a set-operation plan has no targets of
+            // its own to convert.
+            if (plansOf(context).items[plan_id].set_op != .none) {
+                // The operation re-runs per call too (its branches read
+                // the call's parameters).
+                const operation = &plansOf(context).items[plan_id];
+                operation.correlated = true;
+                operation.outer_refs = 0xffff;
+                operation.param_count = param_overflow;
+                const body: Relation = .{ .plan = plan_id };
+                plan_id = try wrapRelation(context, &body, .{ .plan = plan_id });
+            }
             const plans = plansOf(context);
             const plan = &plans.items[plan_id];
             plan.correlated = true;
@@ -21104,6 +21118,17 @@ pub fn Binder(comptime config: types.Config) type {
             p.function = item.function;
             p.series = .routine;
             p.ordinality = item.ordinality;
+            // addRangeTableEntryForFunction: a column definition list for
+            // a function with OUT parameters or a named composite result
+            // (42601, at the list).
+            if (item.column_aliases != none and context.node(item.column_aliases).boolean) {
+                const composite_result = routine.out_count == 0 and (compositeOid(context, routine.return_oid) or domainComposite(context, routine.return_oid) != 0);
+                if (routine.out_count > 1 or composite_result) {
+                    const at = identStart(context.node(item.column_aliases).name);
+                    if (routine.out_count > 1) return failAt(context, error.Syntax, at).message("a column definition list is redundant for a function with OUT parameters", .{}).raise();
+                    return failAt(context, error.Syntax, at).message("a column definition list is redundant for a function returning a named composite type", .{}).raise();
+                }
+            }
             if (routine.out_count == 0 and routine.return_oid == routine_catalog.record_oid) {
                 // The column definition list is the result row (an
                 // inlined body converted to it; bindInlineBody).
@@ -21268,7 +21293,7 @@ pub fn Binder(comptime config: types.Config) type {
             while (alias != none) : (alias = context.node(alias).next) {
                 // A column definition list belongs to functions returning
                 // record only (B11 wave 7: bindTableFunction consumed it).
-                if (context.node(alias).boolean and p.series != .json_set and !(p.series == .routine and anonymousRecordCall(context, p.function))) return fail(context, error.Syntax).message("a column definition list is only allowed for functions returning \"record\"", .{}).raise();
+                if (context.node(alias).boolean and p.series != .json_set and !(p.series == .routine and anonymousRecordCall(context, p.function))) return failAt(context, error.Syntax, identStart(context.node(alias).name)).message("a column definition list is only allowed for functions returning \"record\"", .{}).raise();
                 if (column == p.count) return tooManyColumnAliases(context, item, p.count);
                 p.names[column] = toName(context, context.node(alias).name);
                 column += 1;

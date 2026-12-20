@@ -308,6 +308,17 @@ fn routines() !void {
     try run("CREATE FUNCTION three_out(n INT, OUT a INT, OUT b TEXT) LANGUAGE plpgsql AS $$BEGIN a := n; b := 'p' || n; END$$");
     try expectColumns("SELECT two_out(), (two_out()).b, three_out(7), (three_out(8)).a, pg_typeof(two_out())", "two_out,b,three_out,a,pg_typeof", &.{ 2249, 25, 2249, 23, 2206 }, "", "(1,x)|x|(7,p7)|8|record");
     try expectColumns("SELECT (three_out(9)).*", "a,b", &.{ 23, 25 }, "", "9|p9");
+    // An inlined set-operation body in FROM converts above the UNION to
+    // the composite's fields, typmods included (rangefuncs r11).
+    try run("CREATE TYPE num_pair AS (f1 NUMERIC(35,6), f2 NUMERIC(35,2))");
+    try run("CREATE FUNCTION pair_rows() RETURNS SETOF num_pair LANGUAGE SQL IMMUTABLE AS $$SELECT 1, 2 UNION SELECT 3, 4 ORDER BY 1$$");
+    try expect("SELECT * FROM pair_rows()", "1.000000|2.00;3.000000|4.00");
+    // addRangeTableEntryForFunction: a column definition list for a named
+    // composite result or OUT parameters is 42601.
+    try fails("SELECT * FROM pair_rows() AS t(f1 int8, f2 int8)", error.Syntax);
+    try fails("SELECT * FROM two_out() AS t(a int, b text)", error.Syntax);
+    try run("DROP FUNCTION pair_rows()");
+    try run("DROP TYPE num_pair");
     try sameState(&.{ "SELECT mk(3), (mk(4)).y, mk2(5), swap(ROW(6,'s')::pt)", "SELECT pt_label('(3,c)'), two_out(), three_out(7)" });
     // A composite type a routine uses stays (2BP01); a signature names it.
     try rejects("DROP TYPE doc", error.DependentObjects, "SELECT count(*) FROM shapes", "5");
