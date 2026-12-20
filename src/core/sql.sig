@@ -32547,11 +32547,11 @@ pub fn Database(comptime config: Config) type {
                         const value = try E.eval(&sub, id);
                         // ATRewriteTable: a NOT NULL column whose new value
                         // is NULL (23502, the column and the relation).
-                        const target = &copy.columns[column];
-                        if (value == .null_value and target.not_null and target.domain == 0)
-                            return self.raiseWith(error.NotNullViolation).message("column \"{s}\" of relation \"{s}\" contains null values", .{ target.name.slice(), source.name.slice() })
-                                .schema(self.namespaceName(source.namespace)).table(source.name.slice()).column(target.name.slice()).raise();
-                        S.setVersionCell(copy, version, column, try VS.ownedCell(self, try D.storeValue(target, value, &self.session)));
+                        const stored = &copy.columns[column];
+                        if (value == .null_value and stored.not_null and stored.domain == 0)
+                            return self.raiseWith(error.NotNullViolation).message("column \"{s}\" of relation \"{s}\" contains null values", .{ stored.name.slice(), source.name.slice() })
+                                .schema(self.namespaceName(source.namespace)).table(source.name.slice()).column(stored.name.slice()).raise();
+                        S.setVersionCell(copy, version, column, try VS.ownedCell(self, try D.storeValue(stored, value, &self.session)));
                     }
                 }
                 S.pruneRow(copy, @intCast(row), kept);

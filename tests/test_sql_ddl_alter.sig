@@ -1306,7 +1306,57 @@ fn tableddlMessages() !void {
     try rejectsSaying("ALTER DOMAIN nodomain DROP CONSTRAINT x", error.UndefinedObject, "type \"nodomain\" does not exist", null, labels, "7");
 }
 
+/// Generated columns and partition routing (round 11, ddl lane), as
+/// PostgreSQL 18.7 reports them.
+fn generatedAndRouting() !void {
+    reset();
+    // MergeAttributes: the generation conflict precedes the defaults merge.
+    try run("CREATE TABLE gp0 (a int, b int GENERATED ALWAYS AS (55) STORED)");
+    try run("CREATE TABLE gpy (x int, b int DEFAULT 55)");
+    try rejectsSaying("CREATE TABLE gc0 () INHERITS (gp0, gpy)", error.TypeMismatch, "inherited column \"b\" has a generation conflict", null, "SELECT count(*) FROM pg_class WHERE relname = 'gc0'", "0");
+    // DefineIndex / ATAddForeignKeyConstraint refusals.
+    try rejectsSaying("CREATE TABLE gv1 (a int, b int GENERATED ALWAYS AS (a * 2) VIRTUAL, PRIMARY KEY (a, b))", error.UnsupportedStatement, "primary keys on virtual generated columns are not supported", null, "SELECT count(*) FROM pg_class WHERE relname = 'gv1'", "0");
+    try rejectsSaying("CREATE TABLE gv1 (a int, b int GENERATED ALWAYS AS (a * 2) VIRTUAL, UNIQUE (b))", error.UnsupportedStatement, "unique constraints on virtual generated columns are not supported", null, "SELECT count(*) FROM pg_class WHERE relname = 'gv1'", "0");
+    try run("CREATE TABLE gref (x int PRIMARY KEY)");
+    try rejectsSaying("CREATE TABLE gf1 (a int, b int GENERATED ALWAYS AS (a * 2) STORED, FOREIGN KEY (b) REFERENCES gref (x) ON UPDATE CASCADE)", error.Syntax, "invalid ON UPDATE action for foreign key constraint containing generated column", null, "SELECT count(*) FROM pg_class WHERE relname = 'gf1'", "0");
+    try rejectsSaying("CREATE TABLE gf1 (a int, b int GENERATED ALWAYS AS (a * 2) STORED, FOREIGN KEY (b) REFERENCES gref (x) ON DELETE SET NULL)", error.Syntax, "invalid ON DELETE action for foreign key constraint containing generated column", null, "SELECT count(*) FROM pg_class WHERE relname = 'gf1'", "0");
+    try rejectsSaying("CREATE TABLE gf1 (a int, b int GENERATED ALWAYS AS (a * 2) VIRTUAL, FOREIGN KEY (b) REFERENCES gref (x))", error.UnsupportedStatement, "foreign key constraints on virtual generated columns are not supported", null, "SELECT count(*) FROM pg_class WHERE relname = 'gf1'", "0");
+    // CheckAttributeType (CHKATYPE_IS_VIRTUAL).
+    try run("CREATE DOMAIN gdom AS int CHECK (VALUE < 10)");
+    try rejectsSaying("CREATE TABLE gd1 (a int, b gdom GENERATED ALWAYS AS (a * 2) VIRTUAL)", error.UnsupportedStatement, "virtual generated column \"b\" cannot have a domain type", null, "SELECT count(*) FROM pg_class WHERE relname = 'gd1'", "0");
+    // ADD COLUMN keeps VIRTUAL.
+    try run("CREATE TABLE gadd (a int)");
+    try run("ALTER TABLE gadd ADD COLUMN b int GENERATED ALWAYS AS (a * 3) VIRTUAL");
+    try expect("SELECT attgenerated FROM pg_attribute WHERE attrelid = 'gadd'::regclass AND attname = 'b'", "v");
+    // SET EXPRESSION to NULL in a NOT NULL column (ATRewriteTable).
+    try run("CREATE TABLE gnn (a int, b int GENERATED ALWAYS AS (a) STORED NOT NULL)");
+    try run("INSERT INTO gnn (a) VALUES (1)");
+    try rejectsSaying("ALTER TABLE gnn ALTER COLUMN b SET EXPRESSION AS (NULL::int)", error.NotNullViolation, "column \"b\" of relation \"gnn\" contains null values", null, "SELECT b FROM gnn", "1");
+    // DROP EXPRESSION recurses into the children; ONLY and a child are refused.
+    try run("CREATE TABLE gxp (a int, b int GENERATED ALWAYS AS (a * 2) STORED)");
+    try run("CREATE TABLE gxc () INHERITS (gxp)");
+    try rejectsSaying("ALTER TABLE ONLY gxp ALTER COLUMN b DROP EXPRESSION", error.InvalidTableDefinition, "ALTER TABLE / DROP EXPRESSION must be applied to child tables too", null, "SELECT count(*) FROM gxc", "0");
+    try rejectsSaying("ALTER TABLE gxc ALTER COLUMN b DROP EXPRESSION", error.InvalidTableDefinition, "cannot drop generation expression from inherited column", null, "SELECT count(*) FROM gxc", "0");
+    try run("ALTER TABLE gxp ALTER COLUMN b DROP EXPRESSION");
+    try run("INSERT INTO gxc (a, b) VALUES (1, 5)");
+    try expect("SELECT a, b FROM gxc", "1|5");
+    // expandTableLikeClause: a copied CHECK is valid.
+    try run("CREATE TABLE glk (a int)");
+    try run("ALTER TABLE glk ADD CONSTRAINT glk_cc CHECK (a > 0) NOT VALID");
+    try run("CREATE TABLE glk2 (LIKE glk INCLUDING CONSTRAINTS)");
+    try expect("SELECT convalidated FROM pg_constraint WHERE conname = 'glk_cc' AND conrelid = 'glk2'::regclass", "t");
+    // A row routed to a partition meets the partition's constraints.
+    try run("CREATE TABLE gpt (a int, b int NOT NULL) PARTITION BY LIST (a)");
+    try run("CREATE TABLE gpt1 PARTITION OF gpt FOR VALUES IN (1)");
+    try run("ALTER TABLE gpt1 ADD CONSTRAINT gpt1_b CHECK (b < 5)");
+    try rejectsSaying("INSERT INTO gpt VALUES (1, 10)", error.CheckViolation, "new row for relation \"gpt1\" violates check constraint \"gpt1_b\"", "Failing row contains (1, 10).", "SELECT count(*) FROM gpt", "0");
+    try rejectsSaying("INSERT INTO gpt VALUES (1, NULL)", error.NotNullViolation, "null value in column \"b\" of relation \"gpt1\" violates not-null constraint", "Failing row contains (1, null).", "SELECT count(*) FROM gpt", "0");
+    try run("INSERT INTO gpt VALUES (1, 3)");
+    try expect("SELECT a, b FROM gpt1", "1|3");
+}
+
 pub fn main() !void {
+    try generatedAndRouting();
     try addComputedColumns();
     try deleteSetColumns();
     try foreignKeyForms();
