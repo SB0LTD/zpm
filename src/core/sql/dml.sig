@@ -163,6 +163,12 @@ pub fn Dml(comptime config: types.Config) type {
             report.put(.detail, "Failing row contains (");
             for (cells[0..table.column_count], 0..) |*cell, index| {
                 if (index != 0) report.append(.detail, ", ");
+                // ExecBuildSlotValueDescription: a virtual generated
+                // column shows as "virtual".
+                if (table.columns[index].virtual) {
+                    report.append(.detail, "virtual");
+                    continue;
+                }
                 appendValue(report, session, cell, 64);
             }
             report.append(.detail, ").");

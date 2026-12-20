@@ -32545,7 +32545,13 @@ pub fn Database(comptime config: Config) type {
                         if (span.len != 0) sub.source = span.slice(alter.rewrite_source);
                         sub.row = old_cells;
                         const value = try E.eval(&sub, id);
-                        S.setVersionCell(copy, version, column, try VS.ownedCell(self, try D.storeValue(&copy.columns[column], value, &self.session)));
+                        // ATRewriteTable: a NOT NULL column whose new value
+                        // is NULL (23502, the column and the relation).
+                        const target = &copy.columns[column];
+                        if (value == .null_value and target.not_null and target.domain == 0)
+                            return self.raiseWith(error.NotNullViolation).message("column \"{s}\" of relation \"{s}\" contains null values", .{ target.name.slice(), source.name.slice() })
+                                .schema(self.namespaceName(source.namespace)).table(source.name.slice()).column(target.name.slice()).raise();
+                        S.setVersionCell(copy, version, column, try VS.ownedCell(self, try D.storeValue(target, value, &self.session)));
                     }
                 }
                 S.pruneRow(copy, @intCast(row), kept);
@@ -45348,13 +45354,31 @@ pub fn Database(comptime config: Config) type {
                     return if (base != null and offset != null) base.? + offset.? else null;
                 }
             };
-            // A BEFORE row trigger's NEW has no system columns yet (42P17).
+            // A BEFORE row trigger's NEW has no system columns yet (42P17),
+            // nor generated ones (a whole-row NEW reads them all).
             if (trigger and row and events & tg.tg_before != 0) for (pool.nodes[mark.len..pool.len]) |*n| {
-                if (n.kind != .column or n.qualifier.len == 0 or !types.same(identName(text, n.qualifier).slice(), "new")) continue;
+                if (n.kind != .column and n.kind != .row_constructor) continue;
+                if (n.qualifier.len == 0 or !types.same(identName(text, n.qualifier).slice(), "new")) continue;
+                const offset = if (n.qualifier.quoted and n.qualifier.span.start != 0) n.qualifier.span.start - 1 else n.qualifier.span.start;
+                const record = &self.tables[table_index];
+                const whole_row = n.kind == .row_constructor or n.star;
+                if (whole_row) {
+                    for (record.columns[0..record.column_count]) |*column| if (column.default_kind == .generated) {
+                        const builder = self.raiseWith(error.InvalidObjectDefinition).message("BEFORE trigger's WHEN condition cannot reference NEW generated columns", .{})
+                            .detail("A whole-row reference is used and the table contains generated columns.", .{});
+                        return (if (Place.of(at, offset)) |place| builder.position(place) else builder).raise();
+                    };
+                    continue;
+                }
                 const column_name = identName(text, n.name);
+                for (record.columns[0..record.column_count]) |*column| {
+                    if (column.default_kind != .generated or !types.same(column.name.slice(), column_name.slice())) continue;
+                    const builder = self.raiseWith(error.InvalidObjectDefinition).message("BEFORE trigger's WHEN condition cannot reference NEW generated columns", .{})
+                        .detail("Column \"{s}\" is a generated column.", .{column.name.slice()});
+                    return (if (Place.of(at, offset)) |place| builder.position(place) else builder).raise();
+                }
                 for ([_][]const u8{ "tableoid", "ctid", "xmin", "cmin", "xmax", "cmax" }) |system| {
                     if (types.same(column_name.slice(), system)) {
-                        const offset = if (n.qualifier.quoted and n.qualifier.span.start != 0) n.qualifier.span.start - 1 else n.qualifier.span.start;
                         const builder = self.raiseWith(error.InvalidObjectDefinition).message("BEFORE trigger's WHEN condition cannot reference NEW system columns", .{});
                         return (if (Place.of(at, offset)) |place| builder.position(place) else builder).raise();
                     }
