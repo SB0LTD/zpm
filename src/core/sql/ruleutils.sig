@@ -230,6 +230,11 @@ pub fn Ruleutils(comptime config: types.Config) type {
             /// The unqualified name finds this relation on the search path.
             visible: bool = true,
             width: usize = 0,
+            /// Columns an ALTER TABLE ADD COLUMN is about to append (a view
+            /// text written before the add): a printed column alias list
+            /// names them too, made unique (set_relation_column_names over
+            /// the columns the relation will have).
+            added: []const []const u8 = &.{},
         };
 
         /// The engine side of a deparse: catalog lookups under the
@@ -2937,6 +2942,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     try self.columnName(scope, at, column, &name);
                     try printer.quote(name.slice());
                 }
+                if (rte.kind == .relation) try self.addedAliases(printer, scope, at);
                 try printer.out.byte(')');
             }
             // get_tablesample_def: after any alias.
@@ -2950,6 +2956,46 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     try printer.out.byte(')');
                 }
             }
+        }
+
+        /// The names an alias list gives the columns an ADD COLUMN is
+        /// about to append: their own, made unique against the entry's
+        /// other printed names (make_colname_unique).
+        fn addedAliases(self: *const Self, printer: *Printer, scope: *const Scope, at: u8) Error!void {
+            const rte = &scope.rtes[at];
+            const max_added = 8;
+            if (rte.relation.added.len > max_added) return error.UnsupportedStatement;
+            var given: [max_added]Name = undefined;
+            for (rte.relation.added, 0..) |own, index| {
+                var base: Name = .{};
+                base.len = @min(own.len, base.bytes.len);
+                @memcpy(base.bytes[0..base.len], own[0..base.len]);
+                var candidate = base;
+                var number: usize = 0;
+                while (try self.aliasTaken(scope, at, candidate.slice(), given[0..index])) {
+                    number += 1;
+                    if (number == 10000) return error.UnsupportedStatement;
+                    var digits: [8]u8 = undefined;
+                    const suffix = std.fmt.bufPrint(&digits, "_{d}", .{number}) catch return error.UnsupportedStatement;
+                    candidate = base;
+                    const keep = @min(candidate.len, candidate.bytes.len - suffix.len);
+                    @memcpy(candidate.bytes[keep..][0..suffix.len], suffix);
+                    candidate.len = keep + suffix.len;
+                }
+                given[index] = candidate;
+                try printer.add(", ");
+                try printer.quote(candidate.slice());
+            }
+        }
+
+        fn aliasTaken(self: *const Self, scope: *const Scope, at: u8, name: []const u8, given: []const Name) Error!bool {
+            var printed: Name = .{};
+            for (0..scope.rtes[at].width) |column| {
+                try self.columnName(scope, at, column, &printed);
+                if (std.mem.eql(u8, printed.slice(), name)) return true;
+            }
+            for (given) |*other| if (std.mem.eql(u8, other.slice(), name)) return true;
+            return false;
         }
 
         /// An aliased join group's tree, parenthesized (its alias follows).

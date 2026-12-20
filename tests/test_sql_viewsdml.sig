@@ -467,6 +467,18 @@ fn deparseRound11() !void {
     try expect("SELECT pg_get_ruledef(oid, true) FROM pg_rewrite WHERE rulename = 'r11_r6'", "CREATE RULE r11_r6 AS\n    ON UPDATE TO r11_src DO INSTEAD  UPDATE r11_log AS trgt SET tag = 'updated'::text\n  WHERE trgt.f1 = new.f1;");
     try run("DROP TABLE r11_src CASCADE");
     try run("DROP TABLE r11_log CASCADE");
+    // ADD COLUMN under a view: its star and NATURAL join stay as they
+    // were at CREATE VIEW (PostgreSQL stores them expanded).
+    try run("CREATE TABLE r11_a (a int, b int, c int)");
+    try run("CREATE TABLE r11_b (ax int8, b int2, c numeric)");
+    try run("CREATE VIEW r11_v1 AS SELECT * FROM r11_a NATURAL JOIN r11_b");
+    try run("ALTER TABLE r11_a ADD COLUMN d int");
+    try expect("SELECT pg_get_viewdef('r11_v1'::regclass, true)", " SELECT r11_a.b,\n    r11_b.c,\n    r11_a.a,\n    r11_b.ax\n   FROM r11_a\n     JOIN r11_b USING (b, c);");
+    try run("ALTER TABLE r11_b RENAME c TO d");
+    try run("ALTER TABLE r11_b ADD COLUMN c int");
+    try expect("SELECT pg_get_viewdef('r11_v1'::regclass, true)", " SELECT r11_a.b,\n    r11_b.c,\n    r11_a.a,\n    r11_b.ax\n   FROM r11_a\n     JOIN r11_b r11_b(ax, b, c, c_1) USING (b, c);");
+    try expect("SELECT count(*) FROM r11_v1", "0");
+    try run("DROP TABLE r11_a, r11_b CASCADE");
 }
 
 pub fn main() !void {

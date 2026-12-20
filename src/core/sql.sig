@@ -30045,6 +30045,15 @@ pub fn Database(comptime config: Config) type {
             /// SCHEMA of a relation it reads: the relation prints as it
             /// will be named.
             rename: ?*const DeparseRename = null,
+            /// A view text written before ADD COLUMN of a relation it
+            /// reads: the columns about to be appended.
+            added: ?*const DeparseAdded = null,
+        };
+
+        /// The columns an ADD COLUMN appends to relation `oid`.
+        pub const DeparseAdded = struct {
+            oid: u32,
+            names: []const []const u8,
         };
 
         /// The names a relation takes in the statement renaming it (or
@@ -30089,8 +30098,12 @@ pub fn Database(comptime config: Config) type {
                 name = rename.name;
                 namespace = rename.namespace;
             };
+            var added: []const []const u8 = &.{};
+            if (scope.added) |pending| if (pending.oid == table.oid) {
+                added = pending.names;
+            };
             return .{ .handle = @intFromPtr(table), .oid = table.oid, .name = name, .schema = self.namespaceName(namespace),
-                .visible = self.inScopePath(scope, namespace, name), .width = table.column_count };
+                .visible = self.inScopePath(scope, namespace, name), .width = table.column_count, .added = added };
         }
 
         fn deparseRelation(ptr: *const anyopaque, schema: ?[]const u8, name: []const u8, out: *RU.Relation) bool {
@@ -32267,7 +32280,9 @@ pub fn Database(comptime config: Config) type {
             // other tables referencing a dropped column (ddl-alter, wave 5).
             try self.alterTriggerColumns(slot, alter, snap);
             if (alter.view_check) try self.alterViewCheck(slot, alter, snap);
-            if (renamesRelation(source, alter)) try self.rewriteDependentViews(slot, alter, snap);
+            if (renamesRelation(source, alter)) {
+                try self.rewriteDependentViews(slot, alter, snap);
+            } else if (alter.command == .alter_table and addsColumns(alter)) try self.freezeDependentViews(slot, alter, snap);
             if (alter.drop_cascade) try self.dropReferencingKeys(slot, alter, snap);
             const tx = &self.txs[slot];
             try self.reserveWrites(slot, 3 + 2 * config.columns);
@@ -32746,6 +32761,80 @@ pub fn Database(comptime config: Config) type {
                 if (!types.same(alter.columns[column].name.slice(), source.columns[origin].name.slice())) return true;
             }
             return false;
+        }
+
+        fn addsColumns(alter: *const B.AlterTable) bool {
+            for (alter.sources[0..alter.count]) |origin| if (origin == S.added_column) return true;
+            return false;
+        }
+
+        /// `name` appears in `text` as a word (any case).
+        fn mentionsWord(text: []const u8, name: []const u8) bool {
+            if (name.len == 0 or name.len > text.len) return false;
+            var at: usize = 0;
+            while (at + name.len <= text.len) : (at += 1) {
+                if (!types.keyword(text[at..][0..name.len], name)) continue;
+                const before_ok = at == 0 or !(types.letter(text[at - 1]) or types.digit(text[at - 1]) or text[at - 1] == '$');
+                const end = at + name.len;
+                const after_ok = end == text.len or !(types.letter(text[end]) or types.digit(text[end]) or text[end] == '$');
+                if (before_ok and after_ok) return true;
+            }
+            return false;
+        }
+
+        /// ADD COLUMN of a relation views read: PostgreSQL expands a
+        /// view's `*` (and NATURAL join columns) in CREATE VIEW and names
+        /// columns by number, so the added column is not the view's.
+        /// RamSQL's views keep text: a view whose text has a star, a
+        /// NATURAL join or a word that is the new column's name stores
+        /// ruleutils' text of its query written before the add (a column
+        /// alias list over the relation names the new columns too, made
+        /// unique). A view outside the deparser's subset keeps its text.
+        noinline fn freezeDependentViews(self: *Self, slot: u16, alter: *const B.AlterTable, snap: Snapshot) Error!void {
+            const source = &self.tables[alter.table];
+            var names: [8][]const u8 = undefined;
+            var name_count: usize = 0;
+            for (alter.sources[0..alter.count], 0..) |origin, column| {
+                if (origin != S.added_column) continue;
+                if (name_count == names.len) return;
+                names[name_count] = alter.columns[column].name.slice();
+                name_count += 1;
+            }
+            const added: DeparseAdded = .{ .oid = source.oid, .names = names[0..name_count] };
+            var relations: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(snap, &relations);
+            for (relations[0..count]) |found| {
+                if (found.kind == 'S' or found.slot == alter.table) continue;
+                const view = &self.tables[found.slot];
+                if (view.pending_drop or view.relkind != 'v' or self.temporaryNamespace(view.namespace)) continue;
+                var depends = false;
+                for (view.depends[0..view.depend_count]) |oid| depends = depends or oid == source.oid;
+                if (!depends) continue;
+                const stored = view.query.slice();
+                var wanted = std.mem.indexOfScalar(u8, stored, '*') != null or mentionsWord(stored, "natural");
+                for (names[0..name_count]) |name| wanted = wanted or mentionsWord(stored, name);
+                if (!wanted) continue;
+                if (self.ddl.len == self.ddl.slots.len) return error.StackDepthExceeded;
+                const ddl_mark = self.ddl.len;
+                self.ddl.len += 1;
+                defer self.ddl.len = ddl_mark;
+                const rewrite = self.ddl.slots[ddl_mark].alter();
+                rewrite.* = .{ .table = found.slot, .name = view.name, .columns = undefined, .count = view.column_count, .constraints = undefined, .constraint_count = view.constraint_count, .sources = undefined, .extras = S.extrasOf(view), .command = .create_view };
+                @memcpy(rewrite.columns[0..view.column_count], view.columns[0..view.column_count]);
+                @memset(rewrite.columns[view.column_count..], .{});
+                @memcpy(rewrite.constraints[0..view.constraint_count], view.constraints[0..view.constraint_count]);
+                @memset(rewrite.constraints[view.constraint_count..], .{});
+                for (0..config.columns) |column| rewrite.sources[column] = @intCast(column);
+                const scope: CatalogScope = .{ .db = self, .snap = snap, .pool = @constCast(self.workspace.pool()), .session = &self.session, .temp = self.ownTempNamespace(), .reader = false, .stored_form = true, .added = &added };
+                const buffer = &rewrite.extras.query.bytes;
+                const length = (deparseView(&scope, view, false, buffer) catch continue) orelse continue;
+                // The stored text: the query alone (no `;`, no indent).
+                var text = std.mem.trim(u8, buffer[0..length], " \n");
+                if (text.len != 0 and text[text.len - 1] == ';') text = text[0 .. text.len - 1];
+                std.mem.copyForwards(u8, buffer[0..text.len], text);
+                rewrite.extras.query.len = @intCast(text.len);
+                try self.alterTable(slot, rewrite, snap);
+            }
         }
 
         /// restrict_nonsystem_relation_kind on a DML target view (55000,
