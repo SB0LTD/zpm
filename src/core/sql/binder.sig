@@ -13570,6 +13570,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .cast => leftmostStart(context, n.a),
                 // A constant is located at its token (exprLocation).
                 .int_literal, .decimal_literal, .text_literal => frameStart(context, id),
+                .bool_literal => if (n.text.len != 0) n.text.start else null,
                 else => null,
             };
         }
