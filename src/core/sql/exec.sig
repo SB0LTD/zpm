@@ -1021,6 +1021,53 @@ pub fn Exec(comptime config: types.Config) type {
                 return rows;
             }
 
+            /// A table or system catalog read with its system columns after
+            /// its own (binder Series.heap_rows; only a block that names
+            /// one): each visible row in heap order with S.systemValues; a
+            /// catalog's rows are block 0's, in their scan order, with the
+            /// bootstrap xid (1) and command 0.
+            fn heapRows(self: *Query, p: *const B.Plan) Error!List {
+                const code = self.pool.nodes[p.function].integer;
+                const base = p.width - B.system_column_count;
+                var out: List = .{ .start = @intCast(self.work.ref_low) };
+                if (code >= 0) {
+                    const table = &self.tables[@intCast(code)];
+                    if (base != table.column_count) return error.InternalError;
+                    var scan = S.PhysicalScan.init(table, false);
+                    while (scan.next(table, table.row_high)) |range| {
+                        for (range.start..range.end) |slot| {
+                            const version = S.visibleAt(table, slot, self.snap) orelse continue;
+                            const at = try self.cells(p.width);
+                            const row = self.work.cells[at..][0..p.width];
+                            const cells = S.borrowRow(table, version, row[0..base]);
+                            if (@intFromPtr(cells) != @intFromPtr(row.ptr)) @memcpy(row[0..base], cells[0..base]);
+                            S.systemValues(table, version, row[base..]);
+                            try self.push(&out, at);
+                        }
+                    }
+                    return self.finish(p, out);
+                }
+                const view: catalog.View = @enumFromInt(@as(u8, @intCast(-1 - code)));
+                const hook = self.work.views orelse return error.UnsupportedStatement;
+                var sink: RowSink = .{ .query = self, .list = .{ .start = @intCast(self.work.ref_low) }, .width = catalog.viewColumns(view).len };
+                try hook.rows(hook.ptr, view, &sink);
+                if (sink.width != base) return error.InternalError;
+                out.start = @intCast(self.work.ref_low);
+                for (0..sink.list.count) |position| {
+                    const from = self.handles(sink.list)[position];
+                    const at = try self.cells(p.width);
+                    for (0..base) |column| self.work.cells[at + column] = self.work.cells[from + column];
+                    const extra = self.work.cells[at + base ..][0..B.system_column_count];
+                    extra[0] = .{ .tid = position + 1 };
+                    extra[1] = .{ .integer = 1 };
+                    extra[2] = .{ .integer = 0 };
+                    extra[3] = .{ .integer = 0 };
+                    extra[4] = .{ .integer = 0 };
+                    try self.push(&out, at);
+                }
+                return self.finish(p, out);
+            }
+
             /// ROWS FROM (round 2, routines lane): every function's rows,
             /// zipped by position; a shorter one's columns are NULL past its
             /// end; ORDINALITY numbers the zipped rows.
@@ -1078,6 +1125,7 @@ pub fn Exec(comptime config: types.Config) type {
                 if (p.series == .json_set) return self.jsonSetRows(p, &ctx);
                 if (p.series == .transition) return self.transitionRows(p);
                 if (p.series == .rows_from) return self.rowsFromRows(p, outer);
+                if (p.series == .heap_rows) return self.heapRows(p);
                 if (p.series == .none) {
                     const at = try self.cells(p.width);
                     const columns = p.count - @intFromBool(p.ordinality);

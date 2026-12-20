@@ -122,7 +122,7 @@ pub fn Probes(comptime config: types.Config) type {
 
         pub fn hashableTag(tag: V.CellTag) bool {
             return switch (tag) {
-                .integer, .boolean, .text, .float4, .float8, .numeric, .date, .timestamp, .timestamptz, .bpchar, .uuid, .bytea, .time, .money, .pg_lsn, .xid8, .regtype, .regproc, .pg_internal_char, .enum_value => true,
+                .integer, .boolean, .text, .float4, .float8, .numeric, .date, .timestamp, .timestamptz, .bpchar, .uuid, .bytea, .time, .money, .pg_lsn, .xid8, .tid, .regtype, .regproc, .pg_internal_char, .enum_value => true,
                 else => false,
             };
         }

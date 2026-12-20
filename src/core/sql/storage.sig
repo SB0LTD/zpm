@@ -2472,7 +2472,7 @@ pub fn Storage(comptime config: types.Config) type {
                 .date => |value| signedKey(value),
                 .timestamp, .timestamptz, .time, .money => |value| signedKey(value),
                 .boolean => |value| @intFromBool(value),
-                .pg_lsn, .xid8 => |value| value,
+                .pg_lsn, .xid8, .tid => |value| value,
                 .regtype, .regproc => |value| value,
                 .pg_internal_char => |value| value,
                 .text, .bytea => |*text| bytesKey(text.slice()),
@@ -3960,6 +3960,56 @@ pub fn Storage(comptime config: types.Config) type {
         /// Committed view: the newest stamped version, unless it is dead.
         pub fn visible(table: *const Table, slot: usize) ?u32 {
             return visibleAt(table, slot, committed_view);
+        }
+
+        /// PostgreSQL's heap tuples per 8 kB page for rows of the table:
+        /// MAXALIGNed header and data plus a line pointer each, varlena
+        /// values counted as short ones of 8 bytes, the fillfactor's free
+        /// space kept back, at most MaxHeapTuplesPerPage (291).
+        pub fn heapTuplesPerPage(table: *const Table) u32 {
+            var data: u32 = 0;
+            for (table.columns[0..table.column_count]) |*column| {
+                const info = types.typeInfo(column.data_type);
+                const alignment: u32 = switch (info.alignment) {
+                    'c' => 1,
+                    's' => 2,
+                    'd' => 8,
+                    else => 4,
+                };
+                if (info.len > 0) {
+                    data = (data + alignment - 1) / alignment * alignment + @as(u32, @intCast(info.len));
+                } else data += 8;
+            }
+            const tuple = (24 + data + 7) / 8 * 8 + 4;
+            const fill: u32 = @max(10, @min(100, table.heap_layout & 0x7f));
+            const usable: u32 = 8168 - 8192 * (100 - fill) / 100;
+            return @max(1, @min(291, usable / tuple));
+        }
+
+        /// The xid a transaction's own writes carry: pg_current_xact_id's
+        /// (the transaction's epoch + 2, Database's xact_id).
+        pub fn pendingXid(tx: TxRef) u32 {
+            return @truncate(@as(u64, tx.epoch) + 2);
+        }
+
+        /// The system columns ctid, xmin, cmin, xmax, cmax PostgreSQL shows
+        /// for `version`, computed only for a query that names them: ctid
+        /// is the version's arena position in heap pages of the table's
+        /// rows; xmin / xmax the writing transaction's xid while pending
+        /// (pendingXid), its commit sequence number once committed, 0 with
+        /// no deletion; cmin and cmax both the raw command id (the deleting
+        /// command's once deleted), as heap_getsysattr reads t_cid.
+        pub fn systemValues(table: *const Table, version: u32, out: []V.Cell) void {
+            const per_page = heapTuplesPerPage(table);
+            out[0] = .{ .tid = @as(u64, version / per_page) << 16 | (version % per_page + 1) };
+            const entry = &table.versions[version];
+            const xmin: u32 = if (entry.pendingCreation()) |change| pendingXid(change.tx) else @truncate(entry.creationCsn());
+            const xmax: u32 = if (!entry.hasDeletion()) 0 else if (entry.pendingDeletion()) |change| pendingXid(change.tx) else @truncate(entry.deletionCsn());
+            const cid: u32 = if (entry.hasDeletion()) entry.xmax_cid else entry.xmin_cid;
+            out[1] = .{ .integer = xmin };
+            out[2] = .{ .integer = cid };
+            out[3] = .{ .integer = xmax };
+            out[4] = .{ .integer = cid };
         }
 
         /// The version created right after `version` in its row's chain.

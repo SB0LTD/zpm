@@ -268,3 +268,71 @@ test "pg_snapshot input" {
     const snap = Snapshot.of("12:20:13,15,18");
     try std.testing.expect(snap.visible(11) and !snap.visible(13) and snap.visible(14) and !snap.visible(20));
 }
+
+// ---- tid (tid.c) ----------------------------------------------------------
+
+/// strtoul(text, &end, 10) on a 64-bit unsigned long: leading whitespace,
+/// an optional sign (a negative value wraps), decimal digits. `end` is the
+/// first byte not read, or 0 (the start) when there are no digits.
+fn strtoul10(text: []const u8, end: *usize, overflow: *bool) u64 {
+    var at: usize = 0;
+    while (at < text.len and space(text[at])) at += 1;
+    var negative = false;
+    if (at < text.len and (text[at] == '+' or text[at] == '-')) {
+        negative = text[at] == '-';
+        at += 1;
+    }
+    const start = at;
+    var value: u64 = 0;
+    while (at < text.len and text[at] >= '0' and text[at] <= '9') : (at += 1) {
+        const shifted = @mulWithOverflow(value, 10);
+        const added = @addWithOverflow(shifted[0], text[at] - '0');
+        if (shifted[1] != 0 or added[1] != 0) overflow.* = true;
+        value = added[0];
+    }
+    if (at == start) {
+        end.* = 0;
+        return 0;
+    }
+    end.* = at;
+    if (overflow.*) return std.math.maxInt(u64);
+    return if (negative) 0 -% value else value;
+}
+
+/// tidin: `(block,offset)`; a cell holds block << 16 | offset.
+pub fn parseTid(input: []const u8) Error!u64 {
+    var coord: [2]usize = undefined;
+    var found: usize = 0;
+    var at: usize = 0;
+    while (at < input.len and found < 2 and input[at] != ')') : (at += 1) {
+        if (input[at] == ',' or (input[at] == '(' and found == 0)) {
+            coord[found] = at + 1;
+            found += 1;
+        }
+    }
+    if (found < 2) return error.InvalidTextRepresentation;
+    var overflow = false;
+    var end: usize = 0;
+    const block_text = input[coord[0]..];
+    const block = strtoul10(block_text, &end, &overflow);
+    if (overflow or end >= block_text.len or block_text[end] != ',') return error.InvalidTextRepresentation;
+    const truncated: u32 = @truncate(block);
+    const widened: i32 = @bitCast(truncated);
+    if (block != truncated and block != @as(u64, @bitCast(@as(i64, widened)))) return error.InvalidTextRepresentation;
+    const offset_text = input[coord[1]..];
+    const offset = strtoul10(offset_text, &end, &overflow);
+    if (overflow or end >= offset_text.len or offset_text[end] != ')' or offset > 0xffff) return error.InvalidTextRepresentation;
+    return @as(u64, truncated) << 16 | offset;
+}
+
+/// tidout: `(%u,%u)` (at most 18 bytes).
+pub fn formatTid(value: u64, buffer: []u8) []const u8 {
+    buffer[0] = '(';
+    var at: usize = 1;
+    at += formatXid8(value >> 16, buffer[at..]).len;
+    buffer[at] = ',';
+    at += 1;
+    at += formatXid8(value & 0xffff, buffer[at..]).len;
+    buffer[at] = ')';
+    return buffer[0 .. at + 1];
+}

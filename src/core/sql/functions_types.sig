@@ -955,7 +955,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .float8 => |v| return hash.float8Extended(v, seed),
                 .date => |v| return hash.uint32Extended(@bitCast(v), seed),
                 .time, .timestamp, .timestamptz, .money => |v| return hash.int8Extended(v, seed),
-                .pg_lsn, .xid8 => |v| return hash.int8Extended(@bitCast(v), seed),
+                .pg_lsn, .xid8, .tid => |v| return hash.int8Extended(@bitCast(v), seed),
                 .timetz => |v| return hash.int8Extended(v.us, seed) ^ hash.uint32Extended(@bitCast(v.zone), seed),
                 .interval => |v| {
                     const span: i128 = @as(i128, v.us) + @as(i128, v.days) * 86400000000 + @as(i128, v.months) * 30 * 86400000000;

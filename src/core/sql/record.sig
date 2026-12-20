@@ -807,6 +807,7 @@ pub fn Records(comptime V: type) type {
                 .money => |value| return order64(datum(value), datum(q.cell.money)),
                 .pg_lsn => |value| return order64(value, q.cell.pg_lsn),
                 .xid8 => |value| return order64(value, q.cell.xid8),
+                .tid => |value| return order64(value, q.cell.tid),
                 .regtype => |value| return order64(value, q.cell.regtype),
                 .regproc => |value| return order64(value, q.cell.regproc),
                 .pg_internal_char => |value| return order64(datum(@as(i8, @bitCast(value))), datum(@as(i8, @bitCast(q.cell.pg_internal_char)))),

@@ -156,7 +156,7 @@
 //!   (VARCHAR values use 3) | 13 uuid 16 bytes | 14 bytea len u32 + bytes
 //!   | 15 time i64 | 16 timetz {us i64, zone i32 seconds west}
 //!   | 17 bit/varbit bit length u32 + packed bytes (zero padded)
-//!   | 18 money i64 cents | 19 pg_lsn u64 | 20 xid8 u64
+//!   | 18 money i64 cents | 19 pg_lsn u64 | 20 xid8 u64 | 60 tid u64
 //!   | 21 array {element type OID u32, ndim u8, ndim x (dim u32, lbound
 //!   i32), every element as a value (0 for NULL) in row-major order}.
 //!   | 22 range {subtype OID u32, flags u8 (PostgreSQL's range flags), the
@@ -680,6 +680,10 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 },
                 .xid8 => |value| {
                     try writer.int(u8, 20);
+                    try writer.int(u64, value);
+                },
+                .tid => |value| {
+                    try writer.int(u8, 60);
                     try writer.int(u64, value);
                 },
                 .inet => |*value| {
@@ -2072,6 +2076,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 18 => .{ .money = try reader.int(i64) },
                 19 => .{ .pg_lsn = try reader.int(u64) },
                 20 => .{ .xid8 = try reader.int(u64) },
+                60 => .{ .tid = try reader.int(u64) },
                 21 => try decodeArray(reader, false),
                 22 => try decodeRange(reader),
                 23 => blk: {

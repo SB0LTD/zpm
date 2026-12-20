@@ -1011,7 +1011,9 @@ pub const DataType = enum(u8) { integer, integer32, boolean, text, smallint, num
     // User base types (CREATE TYPE name (INPUT = ..., OUTPUT = ...)): one
     // value type per built-in representation its I/O functions read and
     // write (user_base_reprs); the typmod holds the base type's OID.
-    ub_int4, ub_int8, ub_text, ub_bool, _ };
+    ub_int4, ub_int8, ub_text, ub_bool,
+    // System column ctid (tid.c): a heap block and line pointer.
+    tid, _ };
 
 /// Bound expression type. `unknown` is an untyped string or NULL literal
 /// that has not been resolved by context yet. Unnamed values are array
@@ -1032,7 +1034,9 @@ pub const Type = enum(u8) { unknown, int2, int4, int8, numeric, float4, float8, 
     // User base types (CREATE TYPE name (INPUT = ..., OUTPUT = ...)): one
     // value type per built-in representation its I/O functions read and
     // write (user_base_reprs); the typmod holds the base type's OID.
-    ub_int4, ub_int8, ub_text, ub_bool, _ };
+    ub_int4, ub_int8, ub_text, ub_bool,
+    // System column ctid (tid.c): a heap block and line pointer.
+    tid, _ };
 
 /// Array types set this bit over the element type's ordinal.
 pub const array_bit: u8 = 0x80;
@@ -1358,6 +1362,7 @@ pub fn dataTypeOf(ty: Type) DataType {
         .ub_int8 => .ub_int8,
         .ub_text => .ub_text,
         .ub_bool => .ub_bool,
+        .tid => .tid,
         else => if (elementType(ty)) |element| arrayData(dataTypeOf(element)).? else .text,
     };
 }
@@ -1441,6 +1446,7 @@ pub fn typeOfData(data_type: DataType) Type {
         .ub_int8 => .ub_int8,
         .ub_text => .ub_text,
         .ub_bool => .ub_bool,
+        .tid => .tid,
         else => if (elementData(data_type)) |element| arrayType(typeOfData(element)).? else .text,
     };
 }
@@ -1520,6 +1526,7 @@ fn baseInfo(data_type: DataType) TypeInfo {
         .integer32 => .{ .oid = 23, .name = "int4", .len = 4, .category = 'N', .array = 1007 },
         .text => .{ .oid = 25, .name = "text", .len = -1, .category = 'S', .array = 1009 },
         .xid => .{ .oid = 28, .name = "xid", .len = 4, .category = 'U', .array = 1011 },
+        .tid => .{ .oid = 27, .name = "tid", .len = 6, .category = 'U', .array = 1010, .alignment = 's' },
         .oid => .{ .oid = 26, .name = "oid", .len = 4, .category = 'N', .array = 1028 },
         .json => .{ .oid = 114, .name = "json", .len = -1, .category = 'U', .array = 199 },
         .real => .{ .oid = 700, .name = "float4", .len = 4, .category = 'N', .array = 1021 },
@@ -1640,6 +1647,7 @@ fn baseSqlName(data_type: DataType) []const u8 {
         .name => "name",
         .oid => "oid",
         .xid => "xid",
+        .tid => "tid",
         .date => "date",
         .timestamp => "timestamp without time zone",
         .timestamptz => "timestamp with time zone",
@@ -1712,6 +1720,7 @@ pub fn typeInputName(data_type: DataType) []const u8 {
         .name => "namein",
         .oid => "oidin",
         .xid => "xidin",
+        .tid => "tidin",
         .date => "date_in",
         .timestamp => "timestamp_in",
         .timestamptz => "timestamptz_in",
@@ -2163,7 +2172,9 @@ pub fn Values(comptime config: Config) type {
             // B11 wave 5 (composite lane): record.sig layout.
             record,
             // B11 wave 6 (domains lane): enum values.
-            enum_value };
+            enum_value,
+            // ctid (tid.c): block << 16 | line pointer.
+            tid };
 
         pub const Cell = union(CellTag) {
             null_value: void,
@@ -2222,6 +2233,9 @@ pub fn Values(comptime config: Config) type {
             record: Text,
             /// Enum values: type and label sort key (domains lane).
             enum_value: EnumValue,
+            /// tid: the block number in the high 32 bits, the line pointer
+            /// (OffsetNumber) in the low 16: orders as tid's comparisons.
+            tid: u64,
         };
 
         /// Range values of these cells (range.sig).
@@ -2337,6 +2351,7 @@ pub fn Values(comptime config: Config) type {
                 .ub_int4, .ub_int8 => .integer,
                 .ub_text => .text,
                 .ub_bool => .boolean,
+                .tid => .tid,
                 else => if (userRangeIndex(data_type) != null) (if (userMultirangeData(data_type)) CellTag.multirange else CellTag.range) else .array,
             };
         }
@@ -2371,6 +2386,7 @@ pub fn Values(comptime config: Config) type {
                 .bits => |*value| BitString.compare(value, &right.bits),
                 .money => |value| order(i64, value, right.money),
                 .pg_lsn => |value| order(u64, value, right.pg_lsn),
+                .tid => |value| order(u64, value, right.tid),
                 .xid8 => |value| order(u64, value, right.xid8),
                 .array => |*value| Arrays.compare(value.slice(), right.array.slice()),
                 .range => |*value| Ranges.compare(value.slice(), right.range.slice()),
@@ -2458,7 +2474,7 @@ pub fn Values(comptime config: Config) type {
                 },
                 .date => |days| return wordHash(@bitCast(@as(i64, days)), tag),
                 .timestamp, .timestamptz, .time, .money => |us| return wordHash(@bitCast(us), tag),
-                .pg_lsn, .xid8 => |word| return wordHash(word, tag),
+                .pg_lsn, .xid8, .tid => |word| return wordHash(word, tag),
                 .regtype, .regproc => |oid| return wordHash(oid, tag),
                 .array => |*items| return wordHash(Arrays.hash(items.slice()), tag),
                 .range => |*span| return wordHash(Ranges.hash(span.slice()), tag),

@@ -249,7 +249,7 @@ pub const Builder = struct {
 pub fn scalarInput(ty: types.Type) bool {
     return switch (ty) {
         .int2, .int4, .int8, .oid, .xid, .numeric, .float4, .float8, .boolean, .uuid, .date, .time, .timetz,
-        .timestamp, .timestamptz, .interval, .money, .inet, .cidr, .macaddr, .macaddr8, .bytea, .pg_lsn, .xid8 => true,
+        .timestamp, .timestamptz, .interval, .money, .inet, .cidr, .macaddr, .macaddr8, .bytea, .pg_lsn, .xid8, .tid => true,
         .pg_snapshot, .txid_snapshot => true,
         .point, .lseg, .line, .box, .path, .polygon, .circle => true,
         else => false,

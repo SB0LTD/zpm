@@ -8633,6 +8633,7 @@ pub fn Database(comptime config: Config) type {
             var row_scratch: [3]S.VersionRowScratch = undefined;
             const bound_table = &self.tables[table_index];
             var mapped: [3]E.Row = undefined;
+            var system_rows: [3]E.Row = undefined;
             var row: usize = 0;
             for (writes) |entry| {
                 if (!rowWrite(entry.kind) or self.writeCid(entry) != cid) continue;
@@ -8642,6 +8643,7 @@ pub fn Database(comptime config: Config) type {
                 returningImages(&ctx, table, entry, &row_scratch);
                 if (entry.table != table_index and !sameLayout(table, bound_table)) remapImages(&ctx, table, bound_table, &mapped);
                 ctx.row_tableoid = table.oid;
+                if (list.system_columns) systemImages(&ctx, table, bound_table, entry, &system_rows);
                 const at = work.cell_high + row * width;
                 for (list.targets[0..width], 0..) |id, column| work.cells[at + column] = try E.eval(&ctx, id);
                 work.refs[out.start + row] = @intCast(at);
@@ -8699,6 +8701,7 @@ pub fn Database(comptime config: Config) type {
             // target's numbering, as the list was bound against the target.
             const bound_table = &self.tables[table_index];
             var mapped: [3]E.Row = undefined;
+            var system_rows: [3]E.Row = undefined;
             var layout_table: usize = table_index;
             var layout_same = true;
             var row: usize = 0;
@@ -8722,6 +8725,7 @@ pub fn Database(comptime config: Config) type {
                     returningImages(&ctx, table, entry, &row_scratch);
                     if (!layout_same) remapImages(&ctx, table, bound_table, &mapped);
                     ctx.row_tableoid = table.oid;
+                    if (list.system_columns) systemImages(&ctx, table, bound_table, entry, &system_rows);
                     // A row an UPDATE moved to another partition (moveRow:
                     // the delete right before its insert) keeps its OLD.
                     if (comptime config.relations >= 3) if (entry.kind == .insert and self.family_returning == .update and write_index > 0) {
@@ -8792,6 +8796,26 @@ pub fn Database(comptime config: Config) type {
             if (comptime config.relations < 3) return;
             ctx.tuple[1] = if (entry.kind == .insert) null else S.borrowVersionRow(table, entry.old, &scratch[1]);
             ctx.tuple[2] = if (entry.kind == .delete) null else S.borrowVersionRow(table, entry.new, &scratch[2]);
+        }
+
+        /// RETURNING that names a system column (Returning.system_columns):
+        /// copies of the row's images with the system columns of their
+        /// versions (S.systemValues) after the bound table's columns.
+        fn systemImages(ctx: *E.Context, table: *const S.Table, bound: *const S.Table, entry: anytype, rows: *[3]E.Row) void {
+            const base = bound.column_count;
+            const versions = [3]?u32{
+                if (entry.kind == .delete) entry.old else entry.new,
+                if (entry.kind == .insert) null else entry.old,
+                if (entry.kind == .delete) null else entry.new,
+            };
+            const images: usize = if (comptime config.relations < 3) 1 else 3;
+            for (0..images) |image| {
+                const current = (if (image == 0) ctx.row else ctx.tuple[image]) orelse continue;
+                const version = versions[image] orelse continue;
+                @memcpy(rows[image][0..base], current[0..base]);
+                S.systemValues(table, version, rows[image][base..][0..B.system_column_count]);
+                if (image == 0) ctx.row = &rows[image] else ctx.tuple[image] = &rows[image];
+            }
         }
 
         fn returningQueries(self: *const Self, list: *const B.Returning) bool {
@@ -27177,6 +27201,7 @@ pub fn Database(comptime config: Config) type {
                 .boolean, .pg_internal_char => 1,
                 .smallint => 2,
                 .integer32, .oid, .real, .date, .xid, .regproc, .regtype => 4,
+                .tid => 6,
                 .integer, .double, .timestamp, .timestamptz, .time, .money, .pg_lsn, .xid8, .macaddr8 => 8,
                 .timetz => 12,
                 .uuid, .interval, .point => 16,
@@ -46419,6 +46444,7 @@ pub fn Database(comptime config: Config) type {
             pub const tablesample = "Views containing TABLESAMPLE are not automatically updatable.";
             pub const no_columns = "Views that have no updatable columns are not automatically updatable.";
             pub const column = "View columns that are not columns of their base relation are not updatable.";
+            pub const system_column = "View columns that refer to system columns are not updatable.";
         };
 
         // ---- client messages (B11 wave 6, sql/messages.sig) ---------------
@@ -47171,15 +47197,16 @@ pub fn Database(comptime config: Config) type {
 
         /// A view column an INSERT / UPDATE / MERGE writes that is not a
         /// column of the base relation (55000, rewriteTargetView).
-        fn viewColumnNotUpdatable(self: *Self, view: usize, column: []const u8, action: ViewAction) Error {
+        fn viewColumnNotUpdatable(self: *Self, view: usize, column: []const u8, action: ViewAction, system: bool) Error {
             const verb = switch (action) {
                 .insert => "insert into",
                 .update => "update",
                 else => "merge into",
             };
-            self.error_detail = view_details.column;
+            const detail = if (system) view_details.system_column else view_details.column;
+            self.error_detail = detail;
             return self.raiseWith(error.UnsupportedStatement).message("cannot {s} column \"{s}\" of view \"{s}\"", .{ verb, column, self.tables[view].name.slice() })
-                .detail("{s}", .{view_details.column}).raise();
+                .detail("{s}", .{detail}).raise();
         }
 
         /// Text of a rewritten view statement: the user's statement and the
@@ -47217,6 +47244,9 @@ pub fn Database(comptime config: Config) type {
             item: A.FromItem = .{},
             columns: [config.columns]u16 = @splat(ast.none),
             plain: [config.columns]bool = @splat(false),
+            /// The column is a system column of the base relation (ctid,
+            /// xmin, ...): read through the view, never written.
+            system: [config.columns]bool = @splat(false),
             count: usize = 0,
             where: u16 = ast.none,
         };
@@ -47276,6 +47306,18 @@ pub fn Database(comptime config: Config) type {
                 const n = &pool.nodes[item_target.expr];
                 shape.columns[count] = item_target.expr;
                 shape.plain[count] = n.kind == .column and !n.star and (n.qualifier.len == 0 or sameIdent(text.bytes[0..text.len], n.qualifier, if (item.alias) |alias| alias else item.name));
+                if (shape.plain[count]) {
+                    // view_cols_are_auto_updatable: a system column is not
+                    // updatable (the base relation's own column of that
+                    // name is).
+                    const wanted = identName(text.bytes[0..text.len], n.name);
+                    var own = false;
+                    for (base_table.columns[0..base_table.column_count]) |*column| own = own or types.same(column.name.slice(), wanted.slice());
+                    if (!own) for (B.system_column_names ++ [_][]const u8{"tableoid"}) |system| if (types.same(wanted.slice(), system)) {
+                        shape.plain[count] = false;
+                        shape.system[count] = true;
+                    };
+                }
                 count += 1;
             }
             if (star and count == 0) return self.viewError(view_details.single);
@@ -47592,7 +47634,7 @@ pub fn Database(comptime config: Config) type {
             const table = &self.tables[view];
             for (table.columns[0..table.column_count], 0..) |*column, index| {
                 if (!types.same(column.name.slice(), wanted.slice())) continue;
-                if (!shape.plain[index]) return self.viewColumnNotUpdatable(view, column.name.slice(), action);
+                if (!shape.plain[index]) return self.viewColumnNotUpdatable(view, column.name.slice(), action, shape.system[index]);
                 return self.workspace.pool().nodes[shape.columns[index]].name;
             }
             return error.ColumnNotFound;
@@ -47728,7 +47770,7 @@ pub fn Database(comptime config: Config) type {
                                 if (first >= 1 and first < @as(i64, @intCast(count))) count = @intCast(first);
                             } else if (insert.source == .default_values) count = 0;
                             for (0..count) |column| {
-                                if (!shape.plain[column]) return self.viewColumnNotUpdatable(view, self.tables[view].columns[column].name.slice(), .insert);
+                                if (!shape.plain[column]) return self.viewColumnNotUpdatable(view, self.tables[view].columns[column].name.slice(), .insert, shape.system[column]);
                                 try name_pool.pushName(&columns, name_pool.nodes[shape.columns[column]].name, 0);
                             }
                         }
@@ -47844,7 +47886,7 @@ pub fn Database(comptime config: Config) type {
                             const listed = pool.nodes[when.values].integer;
                             if (listed >= 0 and listed < @as(i64, @intCast(count))) count = @intCast(listed);
                             for (0..count) |column| {
-                                if (!shape.plain[column]) return self.viewColumnNotUpdatable(view, self.tables[view].columns[column].name.slice(), .merge_insert);
+                                if (!shape.plain[column]) return self.viewColumnNotUpdatable(view, self.tables[view].columns[column].name.slice(), .merge_insert, shape.system[column]);
                                 try pool.pushName(&columns, pool.nodes[shape.columns[column]].name, 0);
                             }
                         }

@@ -447,7 +447,7 @@ pub fn Arrays(comptime V: type) type {
                     try putInt(out, u32, @intCast(value.len));
                     try put(out, value.slice());
                 },
-                .pg_lsn, .xid8 => |value| try putInt(out, u64, value),
+                .pg_lsn, .xid8, .tid => |value| try putInt(out, u64, value),
                 .inet => |*value| {
                     try put(out, &.{ value.family, value.bits, @intFromBool(value.cidr) });
                     try put(out, &value.address);
@@ -550,6 +550,7 @@ pub fn Arrays(comptime V: type) type {
                 },
                 .pg_lsn => .{ .pg_lsn = getInt(u64, bytes, at) },
                 .xid8 => .{ .xid8 = getInt(u64, bytes, at) },
+                .tid => .{ .tid = getInt(u64, bytes, at) },
                 .inet => blk: {
                     var value: V.Cell = .{ .inet = .{ .family = bytes[at.*], .bits = bytes[at.* + 1], .cidr = bytes[at.* + 2] != 0 } };
                     @memcpy(&value.inet.address, bytes[at.* + 3 ..][0..16]);
