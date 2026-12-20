@@ -2270,7 +2270,7 @@ pub fn Database(comptime config: Config) type {
                     }
                     const schema_name = if (item.schema) |qualifier| identName(text, qualifier) else Name{};
                     if (catalog.findSystemView(if (item.schema != null) schema_name.slice() else null, name.slice())) |view| {
-                        if ((view == .pg_authid or view == .pg_shadow) and !privileged) {
+                        if ((view == .pg_authid or view == .pg_shadow or view == .pg_statistic) and !privileged) {
                             if (session.report) |report| _ = report.begin(error.InsufficientPrivilege).message("permission denied for {s} {s}", .{ if (view == .pg_shadow) "view" else "table", name.slice() });
                             return error.InsufficientPrivilege;
                         }
@@ -28292,6 +28292,8 @@ pub fn Database(comptime config: Config) type {
             // Parameter grants have no persisted objects. Stock tools still
             // discover the typed catalog before exporting global roles.
             if (view == .pg_parameter_acl) return true;
+            // No planner statistics are kept (ANALYZE gathers none).
+            if (view == .pg_statistic or view == .pg_stats) return true;
             // UTF-8 is the only client and server encoding. Identity
             // transfer does not invoke a catalog conversion procedure.
             if (view == .pg_conversion) {

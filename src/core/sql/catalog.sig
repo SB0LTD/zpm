@@ -98,7 +98,10 @@ pub const View = enum(u8) { pg_type, pg_namespace, pg_class, pg_attribute, pg_in
     pg_sequences,
     // Dependencies on roles (shared objects): owners, ACL grantees and
     // policy roles (round 9).
-    pg_shdepend };
+    pg_shdepend,
+    // Planner statistics (round 10, catalog lane): the engine keeps none,
+    // so both have their columns and no rows.
+    pg_statistic, pg_stats };
 
 /// The server_version the PostgreSQL wire reports (src/db/store.sig) and
 /// version()'s text: PostgreSQL's format with this build's target.
@@ -1506,6 +1509,28 @@ const pg_publication_rel_columns = [_]ViewColumn{
 };
 const pg_publication_namespace_columns = [_]ViewColumn{ col("oid", .oid), col("pnpubid", .oid), col("pnnspid", .oid) };
 const pg_extension_columns = [_]ViewColumn{ col("oid", .oid), col("extname", .name), col("extowner", .oid), col("extnamespace", .oid), col("extrelocatable", .boolean), col("extversion", .text), col("extconfig", oid_array), col("extcondition", text_array) };
+/// pg_statistic (PostgreSQL 18.7, STATISTIC_NUM_SLOTS 5).
+const pg_statistic_columns = [_]ViewColumn{
+    col("starelid", .oid), col("staattnum", .int2), col("stainherit", .boolean), col("stanullfrac", .float4),
+    col("stawidth", .int4), col("stadistinct", .float4),
+    col("stakind1", .int2), col("stakind2", .int2), col("stakind3", .int2), col("stakind4", .int2), col("stakind5", .int2),
+    col("staop1", .oid), col("staop2", .oid), col("staop3", .oid), col("staop4", .oid), col("staop5", .oid),
+    col("stacoll1", .oid), col("stacoll2", .oid), col("stacoll3", .oid), col("stacoll4", .oid), col("stacoll5", .oid),
+    col("stanumbers1", types.arrayType(.float4).?), col("stanumbers2", types.arrayType(.float4).?), col("stanumbers3", types.arrayType(.float4).?),
+    col("stanumbers4", types.arrayType(.float4).?), col("stanumbers5", types.arrayType(.float4).?),
+    col("stavalues1", types.catalog_anyarray), col("stavalues2", types.catalog_anyarray), col("stavalues3", types.catalog_anyarray),
+    col("stavalues4", types.catalog_anyarray), col("stavalues5", types.catalog_anyarray),
+};
+/// system_views.sql's pg_stats.
+const pg_stats_columns = [_]ViewColumn{
+    col("schemaname", .name), col("tablename", .name), col("attname", .name), col("inherited", .boolean),
+    col("null_frac", .float4), col("avg_width", .int4), col("n_distinct", .float4),
+    col("most_common_vals", types.catalog_anyarray), col("most_common_freqs", types.arrayType(.float4).?),
+    col("histogram_bounds", types.catalog_anyarray), col("correlation", .float4),
+    col("most_common_elems", types.catalog_anyarray), col("most_common_elem_freqs", types.arrayType(.float4).?),
+    col("elem_count_histogram", types.arrayType(.float4).?), col("range_length_histogram", types.catalog_anyarray),
+    col("range_empty_frac", .float4), col("range_bounds_histogram", types.catalog_anyarray),
+};
 const pg_available_extensions_columns = [_]ViewColumn{ col("name", .name), col("default_version", .text), col("installed_version", .text), col("comment", .text) };
 const pg_sequences_columns = [_]ViewColumn{ col("schemaname", .name), col("sequencename", .name), col("sequenceowner", .name), col("data_type", .regtype), col("start_value", .int8), col("min_value", .int8), col("max_value", .int8), col("increment_by", .int8), col("cycle", .boolean), col("cache_size", .int8), col("last_value", .int8) };
 const pg_tables_columns = [_]ViewColumn{ col("schemaname", .name), col("tablename", .name), col("tableowner", .name), col("tablespace", .name), col("hasindexes", .boolean), col("hasrules", .boolean), col("hastriggers", .boolean), col("rowsecurity", .boolean) };
@@ -1665,6 +1690,8 @@ pub fn viewColumns(view: View) []const ViewColumn {
         .pg_stat_all_indexes, .pg_stat_user_indexes => &pg_stat_indexes_columns,
         .pg_statio_all_indexes, .pg_statio_user_indexes => &pg_statio_indexes_columns,
         .pg_available_extensions => &pg_available_extensions_columns,
+        .pg_statistic => &pg_statistic_columns,
+        .pg_stats => &pg_stats_columns,
         .ramsql_stat_server => &ramsql_stat_server_columns,
         .ramsql_stat_memory => &ramsql_stat_memory_columns,
         else => information_schema.columnsOf(view),
@@ -1682,7 +1709,7 @@ pub fn findView(schema: ?[]const u8, name: []const u8) ?View {
         .pg_cursors, .pg_prepared_statements, .pg_ts_config_map, .pg_user_mapping, .pg_sequences, .pg_shdepend,
         .pg_stat_activity, .pg_locks, .pg_stat_all_tables, .pg_stat_user_tables, .pg_statio_all_tables, .pg_statio_user_tables,
         .pg_stat_database, .pg_stat_all_indexes, .pg_stat_user_indexes, .pg_statio_all_indexes, .pg_statio_user_indexes,
-        .pg_available_extensions };
+        .pg_available_extensions, .pg_statistic, .pg_stats };
     comptime {
         for (catalog_views) |view| {
             const tag = @tagName(view);
@@ -1743,6 +1770,7 @@ pub const bootstrap_relations = [_]struct { view: View, oid: u32 }{
     .{ .view = .pg_tablespace, .oid = 1213 }, .{ .view = .pg_foreign_table, .oid = 3118 },
     .{ .view = .pg_authid, .oid = 1260 }, .{ .view = .pg_auth_members, .oid = 1261 },
     .{ .view = .pg_shdepend, .oid = 1214 },
+    .{ .view = .pg_statistic, .oid = 2619 },
     .{ .view = .pg_database, .oid = 1262 }, .{ .view = .pg_foreign_server, .oid = 1417 },
     .{ .view = .pg_user_mapping, .oid = 1418 },
     .{ .view = .pg_sequence, .oid = 2224 }, .{ .view = .pg_foreign_data_wrapper, .oid = 2328 },
