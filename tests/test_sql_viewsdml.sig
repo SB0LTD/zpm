@@ -446,7 +446,59 @@ fn ruleReturning() !void {
     try run("DROP TABLE rr_hats, rr_data");
 }
 
+fn deparseRound11() !void {
+    // AT TIME ZONE / AT LOCAL are timezone() calls printed in SQL syntax
+    // (get_func_sql_syntax), always parenthesized.
+    try run("CREATE TABLE r11_tz (f1 timetz)");
+    try run("CREATE VIEW r11_tzv AS SELECT f1 AS dat, timezone(f1) AS dat_func, f1 AT LOCAL AS dat_at_local, f1 AT TIME ZONE current_setting('TimeZone') AS dat_at_tz FROM r11_tz ORDER BY f1");
+    try expect("SELECT pg_get_viewdef('r11_tzv'::regclass, true)", " SELECT f1 AS dat,\n    timezone(f1) AS dat_func,\n    (f1 AT LOCAL) AS dat_at_local,\n    (f1 AT TIME ZONE current_setting('TimeZone'::text)) AS dat_at_tz\n   FROM r11_tz\n  ORDER BY f1;");
+    try run("DROP TABLE r11_tz CASCADE");
+    // Rule actions: multi-row VALUES with OLD.* / NEW.* and DEFAULT
+    // (get_values_def), UPDATE (get_update_query_def), NOTIFY.
+    try run("CREATE TABLE r11_src (f1 int, f2 int DEFAULT 0)");
+    try run("CREATE TABLE r11_log (f1 int, f2 int, tag text, id serial)");
+    try run("CREATE RULE r11_r1 AS ON UPDATE TO r11_src DO ALSO INSERT INTO r11_log VALUES (old.*, 'old', default), (new.*, 'new', default)");
+    try run("CREATE RULE r11_r3 AS ON INSERT TO r11_src DO ALSO INSERT INTO r11_log VALUES (null, null, '-', default), (new.*, 'new', default)");
+    try run("CREATE RULE r11_r4 AS ON DELETE TO r11_src DO NOTIFY r11_src_deletion");
+    try run("CREATE RULE r11_r6 AS ON UPDATE TO r11_src DO INSTEAD UPDATE r11_log AS trgt SET tag = 'updated' WHERE trgt.f1 = new.f1");
+    try expect("SELECT pg_get_ruledef(oid, true) FROM pg_rewrite WHERE rulename = 'r11_r1'", "CREATE RULE r11_r1 AS\n    ON UPDATE TO r11_src DO  INSERT INTO r11_log (f1, f2, tag, id) VALUES (old.f1,old.f2,'old'::text,DEFAULT), (new.f1,new.f2,'new'::text,DEFAULT);");
+    try expect("SELECT pg_get_ruledef(oid, true) FROM pg_rewrite WHERE rulename = 'r11_r3'", "CREATE RULE r11_r3 AS\n    ON INSERT TO r11_src DO  INSERT INTO r11_log (f1, f2, tag, id) VALUES (NULL::integer,NULL::integer,'-'::text,DEFAULT), (new.f1,new.f2,'new'::text,DEFAULT);");
+    try expect("SELECT pg_get_ruledef(oid, true) FROM pg_rewrite WHERE rulename = 'r11_r4'", "CREATE RULE r11_r4 AS\n    ON DELETE TO r11_src DO\n NOTIFY r11_src_deletion;");
+    try expect("SELECT pg_get_ruledef(oid, true) FROM pg_rewrite WHERE rulename = 'r11_r6'", "CREATE RULE r11_r6 AS\n    ON UPDATE TO r11_src DO INSTEAD  UPDATE r11_log AS trgt SET tag = 'updated'::text\n  WHERE trgt.f1 = new.f1;");
+    try run("DROP TABLE r11_src CASCADE");
+    try run("DROP TABLE r11_log CASCADE");
+    // ADD COLUMN under a view: its star and NATURAL join stay as they
+    // were at CREATE VIEW (PostgreSQL stores them expanded).
+    try run("CREATE TABLE r11_a (a int, b int, c int)");
+    try run("CREATE TABLE r11_b (ax int8, b int2, c numeric)");
+    try run("CREATE VIEW r11_v1 AS SELECT * FROM r11_a NATURAL JOIN r11_b");
+    try run("ALTER TABLE r11_a ADD COLUMN d int");
+    try expect("SELECT pg_get_viewdef('r11_v1'::regclass, true)", " SELECT r11_a.b,\n    r11_b.c,\n    r11_a.a,\n    r11_b.ax\n   FROM r11_a\n     JOIN r11_b USING (b, c);");
+    try run("ALTER TABLE r11_b RENAME c TO d");
+    try run("ALTER TABLE r11_b ADD COLUMN c int");
+    try expect("SELECT pg_get_viewdef('r11_v1'::regclass, true)", " SELECT r11_a.b,\n    r11_b.c,\n    r11_a.a,\n    r11_b.ax\n   FROM r11_a\n     JOIN r11_b r11_b(ax, b, c, c_1) USING (b, c);");
+    try expect("SELECT count(*) FROM r11_v1", "0");
+    try run("DROP TABLE r11_a, r11_b CASCADE");
+    // An alias set_rtable_names made up while a name was taken goes
+    // away once it is free again (PostgreSQL never stored it).
+    try run("CREATE TABLE r11_t1 (f1 int, f2 int)");
+    try run("CREATE TABLE r11_x1 (x1 int, x2 int)");
+    try run("CREATE VIEW r11_av2 AS SELECT * FROM r11_t1 a1 WHERE EXISTS (SELECT 1 FROM r11_x1 WHERE a1.f1 = r11_x1.x1)");
+    try run("ALTER TABLE r11_x1 RENAME TO a1");
+    try expect("SELECT pg_get_viewdef('r11_av2'::regclass, true)", " SELECT f1,\n    f2\n   FROM r11_t1 a1\n  WHERE (EXISTS ( SELECT 1\n           FROM a1 a1_1\n          WHERE a1.f1 = a1_1.x1));");
+    try expect("SELECT count(*) FROM r11_av2", "0");
+    try run("ALTER TABLE a1 RENAME TO r11_x1");
+    try expect("SELECT pg_get_viewdef('r11_av2'::regclass, true)", " SELECT f1,\n    f2\n   FROM r11_t1 a1\n  WHERE (EXISTS ( SELECT 1\n           FROM r11_x1\n          WHERE a1.f1 = r11_x1.x1));");
+    try run("DROP TABLE r11_t1, r11_x1 CASCADE");
+    // A temporary view reads temporary tables (a recursive CTE here).
+    try run("CREATE TEMP TABLE r11_dep (id int, parent int, name text)");
+    try run("CREATE VIEW r11_vsub AS WITH RECURSIVE sub AS (SELECT * FROM r11_dep WHERE name = 'A' UNION ALL SELECT d.* FROM r11_dep AS d, sub AS sd WHERE d.parent = sd.id) SELECT * FROM sub");
+    try expect("SELECT pg_get_viewdef('r11_vsub'::regclass)", " WITH RECURSIVE sub AS (\n         SELECT r11_dep.id,\n            r11_dep.parent,\n            r11_dep.name\n           FROM r11_dep\n          WHERE (r11_dep.name = 'A'::text)\n        UNION ALL\n         SELECT d.id,\n            d.parent,\n            d.name\n           FROM r11_dep d,\n            sub sd\n          WHERE (d.parent = sd.id)\n        )\n SELECT id,\n    parent,\n    name\n   FROM sub;");
+    try run("DROP TABLE r11_dep CASCADE");
+}
+
 pub fn main() !void {
+    try deparseRound11();
     try ruleReturning();
     try updateForms();
     try viewOwner();
