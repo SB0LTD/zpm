@@ -11008,8 +11008,8 @@ pub fn Binder(comptime config: types.Config) type {
                 // An Aggref merges its arguments' collations, not its ORDER BY
                 // keys' (assign_collations_walker).
                 .aggregate => {
-                    try Collations.add(context, n.a, &merged);
-                    var item = n.b;
+                    // A bound call lists its input from n.a (aggregate_input).
+                    var item = n.a;
                     var values: usize = std.math.maxInt(usize);
                     if (item != none and context.node(item).kind == .function and context.node(item).func == .aggregate_input) {
                         values = @intCast(context.node(item).integer & 31);

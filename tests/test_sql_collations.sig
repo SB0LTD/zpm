@@ -373,11 +373,41 @@ fn craftedRecords() !void {
     try sameState(&.{ "SELECT count(*), min(collname COLLATE \"C\"), max(collcollate) FROM pg_collation WHERE oid >= 16384", "SELECT count(*) FROM information_schema.collations" });
 }
 
+/// The statement fails with `wanted`, PostgreSQL's message and position
+/// (byte offset + 1).
+fn failsAt(source: []const u8, wanted: anyerror, message: []const u8, position: u32) !void {
+    var result: DB.Result = .{};
+    if (db.execute(source, &result)) |_| {
+        std.debug.print("accepted: {s}\n", .{source});
+        return check(false);
+    } else |err| {
+        if (err != wanted) std.debug.print("{s}: {s}\n", .{ source, @errorName(err) });
+        try check(err == wanted);
+        const report = db.errorReport(err) orelse return check(false);
+        const text = report.text(.message);
+        if (!std.mem.eql(u8, text, message) or report.position != position)
+            std.debug.print("{s}\n  got  {s} @{d}\n  want {s} @{d}\n", .{ source, text, report.position, message, position });
+        try check(std.mem.eql(u8, text, message) and report.position == position);
+    }
+}
+
+/// Near lane (round 11): an aggregate's ORDER BY keys take no part in its
+/// collation; a quoted unknown CREATE COLLATION attribute is located at
+/// its quote.
+fn nearLane() !void {
+    try failsAt("SELECT string_agg(x COLLATE \"C\", y COLLATE \"POSIX\") FROM (VALUES ('a', 'b')) v(x, y)", error.CollationMismatch,
+        "collation mismatch between explicit collations \"C\" and \"POSIX\"", 36);
+    try expect("SELECT array_agg(x COLLATE \"C\" ORDER BY y COLLATE \"POSIX\") FROM (VALUES ('a', 'b')) v(x, y)", "{a}");
+    try failsAt("CREATE COLLATION case_coll (\"Lc_Collate\" = \"POSIX\", \"Lc_Ctype\" = \"POSIX\")", error.Syntax,
+        "collation attribute \"Lc_Collate\" not recognized", 29);
+}
+
 pub fn main() !void {
     try recorded();
     try transactions();
     try craftedRecords();
     try ddlObjects();
+    try nearLane();
     std.debug.print("contract-sql-collations: {d} assertions, {d} records replayed\n", .{ assertions, records_applied });
 }
 
