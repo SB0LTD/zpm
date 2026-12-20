@@ -563,6 +563,15 @@ fn transitionTables() !void {
     try run("CREATE TRIGGER rr AFTER INSERT ON r REFERENCING NEW TABLE AS nt FOR EACH ROW EXECUTE FUNCTION both_rows()");
     try run("INSERT INTO r VALUES (1), (2)");
     try expect("SELECT what FROM log WHERE what LIKE 'row%' ORDER BY what", "row 1 sees 2;row 2 sees 2");
+    // A data-modifying WITH entry of a query fires its statement
+    // triggers (with r11: ExecModifyTable's fireBSTriggers / fireASTriggers).
+    try run("CREATE TABLE ct(a INT)");
+    try run("CREATE FUNCTION ct_stmt() RETURNS TRIGGER LANGUAGE plpgsql AS $$BEGIN INSERT INTO log VALUES ('ct:' || TG_WHEN || ':' || TG_OP); RETURN NULL; END$$");
+    try run("CREATE TRIGGER ctb BEFORE INSERT ON ct FOR EACH STATEMENT EXECUTE FUNCTION ct_stmt()");
+    try run("CREATE TRIGGER cta AFTER INSERT ON ct FOR EACH STATEMENT EXECUTE FUNCTION ct_stmt()");
+    try run("WITH w AS (INSERT INTO ct VALUES (1), (2) RETURNING a) SELECT sum(a) FROM w");
+    try expect("SELECT sum(a) FROM ct", "3");
+    try expect("SELECT what FROM log WHERE what LIKE 'ct:%' ORDER BY what", "ct:AFTER:INSERT;ct:BEFORE:INSERT");
     try sameState(&.{ "SELECT what FROM log ORDER BY what", triggers, "SELECT pg_get_triggerdef(oid) FROM pg_trigger ORDER BY tgname" });
     // Partitioned tables and ON CONFLICT DO UPDATE.
     reset();

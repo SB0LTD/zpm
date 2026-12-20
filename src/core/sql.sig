@@ -6892,10 +6892,7 @@ pub fn Database(comptime config: Config) type {
                         self.workspace.query.pinned_cells = 0;
                         self.workspace.query.pinned_refs = 0;
                     }
-                    if (plans.dml_len != 0) {
-                        try self.modifyingCtes(slot, source, snap);
-                        try self.afterTriggers(slot, self.statement_start, null, snap);
-                    }
+                    if (plans.dml_len != 0) try self.queryModifyingCtes(slot, source, snap);
                     return X.runQuery(self.tables[0..], source, self.workspace.pool(), plans, root, snap, result, &self.session, &self.workspace.query, self.txs[slot].write_len == 0);
                 },
                 else => {},
@@ -8565,6 +8562,30 @@ pub fn Database(comptime config: Config) type {
         };
 
         fn modifyingCtes(self: *Self, slot: u16, source: []const u8, snap: Snapshot) Error!void {
+            return self.modifyingCtesFiring(slot, source, snap, false);
+        }
+
+        /// The data-modifying WITH entries of a query (SELECT): each fires
+        /// its table's BEFORE STATEMENT triggers as it starts and, after
+        /// the AFTER ROW triggers of every row they wrote, its AFTER
+        /// STATEMENT triggers (ExecModifyTable's fireBSTriggers and
+        /// fireASTriggers, the AS events queued behind the row events).
+        fn queryModifyingCtes(self: *Self, slot: u16, source: []const u8, snap: Snapshot) Error!void {
+            try self.modifyingCtesFiring(slot, source, snap, true);
+            try self.afterTriggers(slot, self.statement_start, null, snap);
+            const plans = &self.workspace.plans;
+            for (plans.dml[0..plans.dml_len]) |*dml| switch (dml.*) {
+                .insert => |*insert| {
+                    const upsert = insert.conflict.action == .update;
+                    const events: []const u8 = if (upsert) &.{ routine_catalog.tg_update, routine_catalog.tg_insert } else &.{routine_catalog.tg_insert};
+                    try self.statementTriggers(insert.table, 0, events, snap);
+                },
+                .update => |*update| try self.statementTriggersOf(update.table, 0, &.{routine_catalog.tg_update}, &update.values, snap),
+                .delete => |*delete| try self.statementTriggers(delete.table, 0, &.{routine_catalog.tg_delete}, snap),
+            };
+        }
+
+        fn modifyingCtesFiring(self: *Self, slot: u16, source: []const u8, snap: Snapshot, statement_triggers: bool) Error!void {
             const plans = &self.workspace.plans;
             const work = &self.workspace.query;
             work.pinned_cells = 0;
@@ -8579,6 +8600,17 @@ pub fn Database(comptime config: Config) type {
             };
             for (plans.dml[0..plans.dml_len], 0..) |*dml, k| {
                 if (!state.started[k]) {
+                    // A query's entry fires its BEFORE STATEMENT triggers
+                    // as it starts (queryModifyingCtes).
+                    if (statement_triggers) switch (dml.*) {
+                        .insert => |*insert| {
+                            const upsert = insert.conflict.action == .update;
+                            const events: []const u8 = if (upsert) &.{ routine_catalog.tg_insert, routine_catalog.tg_update } else &.{routine_catalog.tg_insert};
+                            try self.statementTriggers(insert.table, routine_catalog.tg_before, events, snap);
+                        },
+                        .update => |*update| try self.statementTriggersOf(update.table, routine_catalog.tg_before, &.{routine_catalog.tg_update}, &update.values, snap),
+                        .delete => |*delete| try self.statementTriggers(delete.table, routine_catalog.tg_before, &.{routine_catalog.tg_delete}, snap),
+                    };
                     state.started[k] = true;
                     state.start[k] = tx.write_len;
                 }
@@ -41148,8 +41180,7 @@ pub fn Database(comptime config: Config) type {
                 if (read_only) return error.UnsupportedStatement;
                 self.workspace.security_check = ast.none;
                 if (!self.privilegedRole(snap)) try self.secureQueryRows(snap);
-                try self.modifyingCtes(slot, source, snap);
-                try self.afterTriggers(slot, self.statement_start, null, snap);
+                try self.queryModifyingCtes(slot, source, snap);
             }
             const work = &self.workspace.query;
             const list = try X.queryRows(self.tables[0..], source, self.workspace.pool(), plans, root, snap, &self.session, work);
