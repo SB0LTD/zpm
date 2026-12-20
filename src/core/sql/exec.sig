@@ -2425,7 +2425,7 @@ pub fn Exec(comptime config: types.Config) type {
                     .column, .catalog_tableoid => n.level == 0 and n.relation >= first and n.relation <= stage,
                     .param => require_infallible and self.session.params != null and n.integer >= 1 and n.integer <= config.statement_parameters,
                     .null_literal, .bool_literal, .int_literal => true,
-                    .text_literal => !require_infallible or n.ty == .unknown or n.ty == .text or n.ty == .name or (n.ty == .date and n.date_bound),
+                    .text_literal => !require_infallible or n.ty == .unknown or n.ty == .text or n.ty == .name or n.ty == .pg_internal_char or (n.ty == .date and n.date_bound),
                     .cast => blk: {
                         if (!require_infallible or n.ty != .oid or n.typmod >= 0) break :blk false;
                         const operand = self.pool.nodes[n.a];
@@ -2581,6 +2581,18 @@ pub fn Exec(comptime config: types.Config) type {
                 return p.where;
             }
 
+            /// A catalog view alone, or as the first item of a join that LEFT JOINs
+            /// others: no later item nulls its columns, so the WHERE
+            /// conjuncts over it alone (earlyKeepWithin) may judge its rows
+            /// as it produces them, and its rows the WHERE rejects never
+            /// take workspace (round 10 catalog lane: pg_class lists the
+            /// system catalogs). A RIGHT or FULL join nulls it: none.
+            fn catalogFirstPredicate(p: *const B.Plan) u16 {
+                if (p.where == none or p.source_count == 0 or p.sources[0].view == null) return none;
+                for (p.sources[1..p.source_count]) |source| if (source.join == .right or source.join == .full) return none;
+                return p.where;
+            }
+
             /// Left-deep joins prune eligible WHERE conjuncts at their first
             /// complete tuple, before allocating the next intermediate stage.
             /// A cross join of two tables without a qualification runs as
@@ -2672,6 +2684,7 @@ pub fn Exec(comptime config: types.Config) type {
                 // unmatched inner rows null the stages before it.
                 for (p.sources[0..p.source_count]) |source| if (source.join == .right or source.join == .full) { early = false; break; };
                 const catalog_predicate = self.catalogJoinPredicate(p);
+                const first_predicate = if (catalog_predicate != none) catalog_predicate else catalogFirstPredicate(p);
                 const swapped = start == null and outer == null and self.crossOuterSecond(p);
                 for (p.sources[0..p.source_count], 0..) |*source, stage| {
                     if (start != null and stage < 2) continue;
@@ -2686,7 +2699,7 @@ pub fn Exec(comptime config: types.Config) type {
                     const probing = (source.probe != none and stage != 0) or index_probing;
                     const windowed = if (self.windowing) |w| stage == 0 and w.plan == p else false;
                     const memo = if (stage == 0 and !probing and !windowed) try self.memoRows(p, outer) else null;
-                    const rows: List = if (probing) .{} else if (windowed) try self.windowSource(source, self.windowing.?.window) else if (memo) |list| list else try self.sourceRows(source, outer, synchronizedProjection(p), stage, catalog_predicate);
+                    const rows: List = if (probing) .{} else if (windowed) try self.windowSource(source, self.windowing.?.window) else if (memo) |list| list else try self.sourceRows(source, outer, synchronizedProjection(p), stage, if (stage == 0) first_predicate else catalog_predicate);
                     const outer_join = source.join == .left or source.join == .full;
                     const tracks = source.join == .right or source.join == .full;
                     var matched: u32 = 0;
@@ -4921,7 +4934,7 @@ pub fn Exec(comptime config: types.Config) type {
                 // Its bound levels include this SELECT's context.
                 const source_outer = if (source.lateral) ctx else outer;
                 const windowed = if (self.windowing) |w| first == 0 and w.plan == p else false;
-                const rows = if (windowed) try self.windowSource(source, self.windowing.?.window) else try self.sourceRows(source, source_outer, false, first, none);
+                const rows = if (windowed) try self.windowSource(source, self.windowing.?.window) else try self.sourceRows(source, source_outer, false, first, if (first == 0) catalogFirstPredicate(p) else none);
                 var current = try self.leafTuples(p, first, rows);
                 judged.* = null;
                 if (generalPrune(p, first)) {

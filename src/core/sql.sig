@@ -119,6 +119,7 @@ const collation = @import("sql/collation.sig");
 const value_module = @import("sql/value.sig");
 const flat_record = @import("sql/flat_record.sig");
 const row_types = @import("sql/row_types.sig");
+const toast = @import("sql/toast.sig");
 const qualified_names = @import("sql/qualified_names.sig");
 const numeric_module = @import("sql/numeric.sig");
 const temporal_module = @import("sql/temporal.sig");
@@ -2269,7 +2270,7 @@ pub fn Database(comptime config: Config) type {
                     }
                     const schema_name = if (item.schema) |qualifier| identName(text, qualifier) else Name{};
                     if (catalog.findSystemView(if (item.schema != null) schema_name.slice() else null, name.slice())) |view| {
-                        if ((view == .pg_authid or view == .pg_shadow) and !privileged) {
+                        if ((view == .pg_authid or view == .pg_shadow or view == .pg_statistic) and !privileged) {
                             if (session.report) |report| _ = report.begin(error.InsufficientPrivilege).message("permission denied for {s} {s}", .{ if (view == .pg_shadow) "view" else "table", name.slice() });
                             return error.InsufficientPrivilege;
                         }
@@ -6403,6 +6404,9 @@ pub fn Database(comptime config: Config) type {
         /// DROP ACCESS METHOD: the built-in methods are pinned (2BP01);
         /// no other exists (42704, a NOTICE with IF EXISTS).
         noinline fn dropAccessMethod(self: *Self, drop: P.DropAccessMethod, result: *Result) Error!void {
+            // Runs before statementHooks: the session's current role, not
+            // the previous statement's (SET SESSION AUTHORIZATION).
+            self.installRole();
             const name = drop.name.slice();
             for (catalog_module.access_methods) |am| if (types.same(am.name, name))
                 return self.raiseWith(error.DependentObjects).message("cannot drop access method {s} because it is required by the database system", .{am.name}).raise();
@@ -6413,6 +6417,10 @@ pub fn Database(comptime config: Config) type {
         }
 
         noinline fn databaseCommand(self: *Self, command: P.DatabaseCommand, result: *Result) Error!void {
+            // Runs before statementHooks: check the session's current role,
+            // not the previous statement's (create_role: CREATE DATABASE
+            // right after SET SESSION AUTHORIZATION).
+            self.installRole();
             const snap: Snapshot = .{ .csn = self.csn };
             switch (command) {
                 .create => {
@@ -6424,9 +6432,9 @@ pub fn Database(comptime config: Config) type {
                     const name = drop.name.slice();
                     if (types.same(name, self.session.database))
                         return self.raiseWith(error.ObjectInUse).message("cannot drop the currently open database", .{}).raise();
-                    if (self.catalog.databases) |provider| if (!provider.use_session_database_name) for (0..provider.capacity) |index| {
-                        const entry = provider.row(provider.context, index) orelse continue;
-                        if (types.same(entry.name, name)) return error.UnsupportedStatement;
+                    if (self.catalog.databases) |provider| for (0..provider.capacity) |index| {
+                        const entry = catalog_module.databaseEntry(provider, index, self.session.database) orelse continue;
+                        if (!entry.current and types.same(entry.name, name)) return error.UnsupportedStatement;
                     };
                     if (!drop.if_exists) return self.raiseWith(error.DatabaseNotFound).message("database \"{s}\" does not exist", .{name}).raise();
                     self.notice(.notice).message("database \"{s}\" does not exist, skipping", .{name}).send();
@@ -18505,9 +18513,8 @@ pub fn Database(comptime config: Config) type {
             if (types.same(name.slice(), self.session.database)) return self.currentDatabaseOid();
             if (self.catalog.databases) |provider| {
                 for (0..provider.capacity) |index| {
-                    const entry = provider.row(provider.context, index) orelse continue;
-                    if (provider.use_session_database_name) continue;
-                    if (types.same(entry.name, name.slice())) return entry.oid;
+                    const entry = catalog_module.databaseEntry(provider, index, self.session.database) orelse continue;
+                    if (!entry.current and types.same(entry.name, name.slice())) return entry.row.oid;
                 }
             }
             return self.raiseWith(error.DatabaseNotFound).message("database \"{s}\" does not exist", .{name.slice()}).raise();
@@ -20361,8 +20368,8 @@ pub fn Database(comptime config: Config) type {
             if (types.same(wanted.slice(), self.session.database)) return;
             if (self.catalog.databases) |provider| {
                 for (0..provider.capacity) |index| {
-                    const entry = provider.row(provider.context, index) orelse continue;
-                    if (!provider.use_session_database_name and types.same(entry.name, wanted.slice())) return error.UnsupportedStatement;
+                    const entry = catalog_module.databaseEntry(provider, index, self.session.database) orelse continue;
+                    if (!entry.current and types.same(entry.name, wanted.slice())) return error.UnsupportedStatement;
                 }
             }
             return error.DatabaseNotFound;
@@ -22985,20 +22992,18 @@ pub fn Database(comptime config: Config) type {
                 .name => |name| {
                     if (types.same(name, current_name)) return .{ .current = true, .owner = CO.database_owner };
                     const provider = self.catalog.databases orelse return error.DatabaseNotFound;
-                    if (provider.use_session_database_name) return error.DatabaseNotFound;
                     for (0..provider.capacity) |index| {
-                        const entry = provider.row(provider.context, index) orelse continue;
-                        if (types.same(entry.name, name)) return .{ .current = false, .owner = entry.owner };
+                        const entry = catalog_module.databaseEntry(provider, index, current_name) orelse continue;
+                        if (!entry.current and types.same(entry.name, name)) return .{ .current = false, .owner = entry.row.owner };
                     }
                     return error.DatabaseNotFound;
                 },
                 .oid => |value| {
                     const provider = self.catalog.databases orelse return null;
                     for (0..provider.capacity) |index| {
-                        const entry = provider.row(provider.context, index) orelse continue;
-                        if (entry.oid != value) continue;
-                        const current = provider.use_session_database_name or types.same(entry.name, current_name);
-                        return .{ .current = current, .owner = if (current) CO.database_owner else entry.owner };
+                        const entry = catalog_module.databaseEntry(provider, index, current_name) orelse continue;
+                        if (entry.row.oid != value) continue;
+                        return .{ .current = entry.current, .owner = if (entry.current) CO.database_owner else entry.row.owner };
                     }
                     return null;
                 },
@@ -24264,7 +24269,7 @@ pub fn Database(comptime config: Config) type {
 
         fn addressRelkind(self: *const Self, oid: u32, snap: Snapshot) u8 {
             if (self.visibleTableSlot(oid, snap)) |slot| return self.tables[slot].relkind;
-            for (catalog_module.bootstrap_relations) |relation| if (relation.oid == oid) return 'v';
+            for (catalog_module.bootstrap_relations) |relation| if (relation.oid == oid) return 'r';
             for (&self.seqs) |*seq| if (seq.live and seq.oid == oid) return 'S';
             return 'i';
         }
@@ -26958,11 +26963,28 @@ pub fn Database(comptime config: Config) type {
 
         const RelationIdentity = struct { name: []const u8, namespace: u32 };
 
+        /// A derived TOAST table or index (toast.sig) of a visible table
+        /// that has one: pg_toast_<oid>[_index] in its TOAST namespace.
+        fn toastIdentity(self: *const Self, oid: u32, out: *Name) ?RelationIdentity {
+            const index = toast.relationOfToastIndex(oid);
+            const relation = index orelse toast.relationOfToast(oid) orelse return null;
+            const slot = self.visibleTableSlot(relation, self.seq_snap) orelse return null;
+            const table = &self.tables[slot];
+            if (!toast.needsToast(table.relkind, table.columns[0..table.column_count])) return null;
+            var buffer: [40]u8 = undefined;
+            const name = if (index != null) toast.toastIndexName(&buffer, relation) else toast.toastName(buffer[0..32], relation);
+            if (name.len > config.name_bytes) return null;
+            out.* = .{ .len = name.len };
+            @memcpy(out.bytes[0..name.len], name);
+            return .{ .name = out.slice(), .namespace = self.toastNamespace(table.namespace) };
+        }
+
         fn relationIdentity(self: *const Self, oid: u32, primary_name: *Name) ?RelationIdentity {
             for (catalog_module.bootstrap_relations) |relation| {
                 if (relation.oid != oid or (relation.view == .pg_database and self.catalog.databases == null)) continue;
                 return .{ .name = @tagName(relation.view), .namespace = catalog_module.catalog_namespace };
             }
+            if (oid >= toast.toast_base) return self.toastIdentity(oid, primary_name);
             var relations: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.visibleRelations(self.seq_snap, &relations);
             for (relations[0..count]) |found| {
@@ -27194,6 +27216,18 @@ pub fn Database(comptime config: Config) type {
         /// sequence is one block.
         fn relationSize(ptr: *anyopaque, kind: value_module.SizeKind, oid: u32) ?i64 {
             const self: *const Self = @ptrCast(@alignCast(ptr));
+            // A derived TOAST table holds nothing here (long values stay in
+            // the engine's value storage); its index is a metapage.
+            if (oid >= toast.toast_base) {
+                var name: Name = .{};
+                _ = self.toastIdentity(oid, &name) orelse return null;
+                const index = toast.relationOfToastIndex(oid) != null;
+                return switch (kind) {
+                    .relation, .table => if (index) size_block else 0,
+                    .indexes => if (index) 0 else size_block,
+                    .total => size_block,
+                };
+            }
             var relations: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.visibleRelations(self.seq_snap, &relations);
             for (relations[0..count]) |found| {
@@ -27596,11 +27630,13 @@ pub fn Database(comptime config: Config) type {
             replica: u8 = 0,
             /// A view's options (B11 wave 6).
             reloptions: Cell = .null_value,
+            /// reltoastrelid: the derived TOAST table (toast.sig; 0: none).
+            toast: u32 = 0,
         };
 
         fn classRow(sink: *X.RowSink, oid: u32, name: []const u8, namespace: u32, kind: u8, columns: usize, properties: ClassProperties) Error!void {
             const access: u32 = switch (kind) {
-                'r', 'm' => catalog_module.heap_access_method,
+                'r', 'm', 't' => catalog_module.heap_access_method,
                 'i', 'I' => if (properties.access != 0) properties.access else catalog_module.btree_access_method,
                 else => 0,
             };
@@ -27611,7 +27647,7 @@ pub fn Database(comptime config: Config) type {
                 intCell(oid), nameCell(name), intCell(namespace), .{ .pg_internal_char = kind }, intCell(@intCast(columns)),
                 intCell(properties.checks), boolCell(properties.has_index), boolCell(properties.has_rule), boolCell(properties.has_trigger), boolCell(properties.has_subclass),
                 boolCell(properties.security & CO.rls_enabled != 0), boolCell(properties.security & CO.rls_forced != 0), boolCell(properties.partition),
-                intCell(0), intCell(properties.of_type), .{ .pg_internal_char = if (properties.temporary) 't' else if (properties.unlogged) 'u' else 'p' }, .{ .pg_internal_char = identity }, intCell(0), intCell(access), boolCell(properties.populated), properties.partition_bound,
+                intCell(0), intCell(properties.of_type), .{ .pg_internal_char = if (properties.temporary) 't' else if (properties.unlogged) 'u' else 'p' }, .{ .pg_internal_char = identity }, intCell(properties.toast), intCell(access), boolCell(properties.populated), properties.partition_bound,
                 // This engine does not use pages, visibility maps or native
                 // PostgreSQL transaction IDs. It has no ANALYZE row estimate.
                 intCell(properties.row_type), intCell(properties.owner),
@@ -27709,6 +27745,7 @@ pub fn Database(comptime config: Config) type {
                 .unlogged = self.unloggedTable(table.oid),
                 .replica = if (self.relSetting(table.oid, rel_settings.replica_key)) |value| value[0] else 0,
                 .of_type = self.typedTableType(table.oid),
+                .toast = if (toast.needsToast(table.relkind, table.columns[0..table.column_count])) toast.toastOf(table.oid) else 0,
             };
             if (properties.partition) properties.partition_bound = try self.partitionBoundText(table, snapshot, session_values);
             if (table.relkind == 'v') properties.reloptions = try viewOptionsCell(table) else if (self.rel_options.find(table.oid).len != 0) properties.reloptions = try self.tableOptionsCell(table);
@@ -27836,6 +27873,63 @@ pub fn Database(comptime config: Config) type {
                 }
             }
             return count;
+        }
+
+        /// pg_class rows of the system catalogs themselves (round 10,
+        /// catalog lane): PostgreSQL's bootstrap OIDs, relkind 'r', heap
+        /// storage, owned by the bootstrap superuser. Generated from
+        /// catalog.bootstrap_relations, nothing stored; listed first, as a
+        /// sequential scan of PostgreSQL's pg_class meets them first.
+        noinline fn bootstrapClassRows(self: *const Self, sink: *X.RowSink) Error!void {
+            for (catalog_module.bootstrap_relations) |relation| {
+                if (relation.view == .pg_database and self.catalog.databases == null) continue;
+                try classRow(sink, relation.oid, @tagName(relation.view), catalog_module.catalog_namespace, 'r', catalog_module.viewColumns(relation.view).len, .{
+                    .has_index = true,
+                    .row_type = catalog_module.bootstrapRowType(relation.oid),
+                });
+            }
+        }
+
+        /// The TOAST namespace of a relation in `namespace`: pg_toast, or
+        /// a temporary schema's pg_toast_temp_N.
+        fn toastNamespace(self: *const Self, namespace: u32) u32 {
+            if (self.tempSpaceOf(namespace)) |index| return self.temp_spaces[index].toast_oid;
+            return catalog_module.toast_namespace;
+        }
+
+        /// pg_class rows of a table's derived TOAST table and its index
+        /// (toast.sig): relkind 't' with chunk_id, chunk_seq, chunk_data,
+        /// and a unique btree index on the first two, persistence and
+        /// owner as the table's.
+        noinline fn toastClassRows(self: *const Self, sink: *X.RowSink, table: *const S.Table, class: ClassProperties) Error!void {
+            const namespace = self.toastNamespace(table.namespace);
+            var name: [32]u8 = undefined;
+            try classRow(sink, class.toast, toast.toastName(&name, table.oid), namespace, 't', 3, .{
+                .has_index = true, .owner = class.owner, .temporary = class.temporary, .unlogged = class.unlogged,
+            });
+            var index_name: [40]u8 = undefined;
+            try classRow(sink, toast.toastIndexOf(table.oid), toast.toastIndexName(&index_name, table.oid), namespace, 'i', 2, .{
+                .owner = class.owner, .temporary = class.temporary, .unlogged = class.unlogged,
+            });
+        }
+
+        /// The pg_index row of a TOAST table's index: unique on (chunk_id
+        /// oid_ops, chunk_seq int4_ops), as create_toast_table makes it
+        /// (INDEX_CREATE_IS_PRIMARY: indisprimary, no constraint).
+        noinline fn toastIndexRow(sink: *X.RowSink, relation: u32) Error!void {
+            var key_cell: V.Text = .{};
+            var collation_cell: V.Text = .{};
+            var class_cell: V.Text = .{};
+            var option_cell: V.Text = .{};
+            try sink.add(&.{
+                intCell(toast.toastIndexOf(relation)), intCell(toast.toastOf(relation)), intCell(2), intCell(2),
+                boolCell(true), boolCell(false), boolCell(true), boolCell(false),
+                boolCell(true), boolCell(false), boolCell(true), boolCell(false),
+                boolCell(true), boolCell(true), boolCell(false),
+                try vectorCell(.smallint, &.{ 1, 2 }, &key_cell), try vectorCell(.oid, &.{ 0, 0 }, &collation_cell),
+                try vectorCell(.oid, &.{ 1981, 1978 }, &class_cell), try vectorCell(.smallint, &.{ 0, 0 }, &option_cell),
+                .null_value, .null_value,
+            });
         }
 
         fn compositeCatalogRows(self: *const Self, view: catalog_module.View, snapshot: Snapshot, sink: *X.RowSink) Error!void {
@@ -28147,6 +28241,7 @@ pub fn Database(comptime config: Config) type {
             if (try self.fixedSchemaViewRows(session_values, snapshot, view, sink)) return;
             var relations: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.visibleRelations(snapshot, &relations);
+            if (view == .pg_class) try self.bootstrapClassRows(sink);
             if (view == .pg_class or view == .pg_attribute) try self.compositeCatalogRows(view, snapshot, sink);
             switch (view) {
                 .pg_depend => return self.dependencyRows(session_values, snapshot, pool, relations[0..count], sink),
@@ -28202,6 +28297,8 @@ pub fn Database(comptime config: Config) type {
             // Parameter grants have no persisted objects. Stock tools still
             // discover the typed catalog before exporting global roles.
             if (view == .pg_parameter_acl) return true;
+            // No planner statistics are kept (ANALYZE gathers none).
+            if (view == .pg_statistic or view == .pg_stats) return true;
             // UTF-8 is the only client and server encoding. Identity
             // transfer does not invoke a catalog conversion procedure.
             if (view == .pg_conversion) {
@@ -28430,12 +28527,10 @@ pub fn Database(comptime config: Config) type {
             if (view == .pg_database) {
                 const provider = self.catalog.databases orelse return error.TableNotFound;
                 for (0..provider.capacity) |index| {
-                    const entry = provider.row(provider.context, index) orelse continue;
-                    const name = if (provider.use_session_database_name) session_values.database else entry.name;
                     // The current database's ACL lives in this store
                     // (privileges lane); another store's is not visible here.
-                    const current = provider.use_session_database_name or types.same(entry.name, session_values.database);
-                    try self.databaseRow(entry, name, current, snapshot, sink);
+                    const entry = catalog_module.databaseEntry(provider, index, session_values.database) orelse continue;
+                    try self.databaseRow(entry.row, entry.name, entry.current, snapshot, sink);
                 }
                 return true;
             }
@@ -28672,7 +28767,9 @@ pub fn Database(comptime config: Config) type {
                 switch (view) {
                     .pg_partitioned_table => if (table.relkind == 'p') try self.partitionCatalogRow(table, relations, sink),
                     .pg_class => {
-                        try classRow(sink, table.oid, name, table.namespace, table.relkind, table.column_count, try self.tableClass(table, snapshot, relations, session_values, include_class_acl, sink.valueBytes()));
+                        const class = try self.tableClass(table, snapshot, relations, session_values, include_class_acl, sink.valueBytes());
+                        try classRow(sink, table.oid, name, table.namespace, table.relkind, table.column_count, class);
+                        if (class.toast != 0) try self.toastClassRows(sink, table, class);
                         var entries = IndexEntries.init(table);
                         while (entries.next()) |entry| {
                             // Partition indexes (round 7, ddl lane): only a
@@ -28688,6 +28785,7 @@ pub fn Database(comptime config: Config) type {
                     .pg_index => {
                         var entries = IndexEntries.init(table);
                         while (entries.next()) |entry| try self.indexCatalogRow(&scope, sink, table, &entry);
+                        if (toast.needsToast(table.relkind, table.columns[0..table.column_count])) try toastIndexRow(sink, table.oid);
                     },
                     .pg_constraint => {
                         const primary = if (S.primaryConstraint(table)) |position| &table.constraints[position] else null;
@@ -38704,7 +38802,20 @@ pub fn Database(comptime config: Config) type {
                         .index, .table => {
                             const context = self.bindContext(source, .standard, snap);
                             const item = &spec.targets[0];
-                            const found = (try self.reindexTarget(&context, source, item, snap)) orelse return self.raiseWith(error.TableNotFound).message("relation \"{s}\" does not exist", .{identName(source, item.name).slice()}).raise();
+                            const found = (try self.reindexTarget(&context, source, item, snap)) orelse {
+                                // A system catalog (or its OID index): no
+                                // concurrent rebuild (ReindexRelationConcurrently,
+                                // 0A000); the engine's catalogs have nothing
+                                // to rebuild otherwise.
+                                if (reindexCatalog(source, item, spec.reindex == .index)) |name| {
+                                    if (spec.concurrently) return self.raiseWith(error.UnsupportedStatement).message("cannot reindex system catalogs concurrently", .{}).raise();
+                                    if (!self.catalog_objects.superuser(role, snap) and !self.catalog_objects.memberOf(role, CO.database_owner, true, snap))
+                                        return self.raiseWith(error.InsufficientPrivilege).message("permission denied for {s} {s}", .{ if (spec.reindex == .index) "index" else "table", name.slice() }).raise();
+                                    self.outcome = .{ .command = tag, .noop = true };
+                                    return;
+                                }
+                                return self.raiseWith(error.TableNotFound).message("relation \"{s}\" does not exist", .{identName(source, item.name).slice()}).raise();
+                            };
                             const table = &self.tables[found.table];
                             if (spec.reindex == .index and found.index == null) return self.raiseWith(error.WrongObjectType).message("\"{s}\" is not an index", .{identName(source, item.name).slice()}).raise();
                             if (spec.reindex == .table and found.index != null) return self.raiseWith(error.WrongObjectType).message("\"{s}\" is not a table or materialized view", .{identName(source, item.name).slice()}).raise();
@@ -38716,13 +38827,19 @@ pub fn Database(comptime config: Config) type {
                             const namespace = namespaceFor(&self.catalog, name.slice(), snap) orelse return self.raiseWith(error.UndefinedSchema).message("schema \"{s}\" does not exist", .{name.slice()}).raise();
                             if (!spec.concurrently and !self.statement_outside_block) return self.raiseWith(error.ActiveSqlTransaction).message("REINDEX SCHEMA cannot run inside a transaction block", .{}).raise();
                             if (!self.ownsNamespace(namespace, snap)) return self.raiseWith(error.InsufficientPrivilege).message("must be owner of schema {s}", .{name.slice()}).raise();
+                            // ReindexMultipleTables skips the catalogs of a
+                            // concurrent run with one warning.
+                            if (spec.concurrently and namespace == catalog_module.catalog_namespace)
+                                self.privilegeWarning("0A000", "cannot reindex system catalogs concurrently, skipping all", .{});
                         },
                         .database, .system => {
+                            // ReindexMultipleTables: SYSTEM CONCURRENTLY is
+                            // refused before the database name is checked.
+                            if (spec.reindex == .system and spec.concurrently) return self.raiseWith(error.UnsupportedStatement).message("cannot reindex system catalogs concurrently", .{}).raise();
                             if (spec.database) |ident| {
                                 const name = identName(source, ident);
                                 if (!std.mem.eql(u8, name.slice(), self.session.database)) return self.raiseWith(error.UnsupportedStatement).message("can only reindex the currently open database", .{}).raise();
                             }
-                            if (spec.reindex == .system and spec.concurrently) return self.raiseWith(error.UnsupportedStatement).message("cannot reindex system catalogs concurrently", .{}).raise();
                             if (!spec.concurrently and !self.statement_outside_block) return self.raiseWith(error.ActiveSqlTransaction).message("{s} cannot run inside a transaction block", .{if (spec.reindex == .system) "REINDEX SYSTEM" else "REINDEX DATABASE"}).raise();
                             if (!self.catalog_objects.superuser(role, snap) and !self.catalog_objects.memberOf(role, CO.database_owner, true, snap))
                                 return self.raiseWith(error.InsufficientPrivilege).message("must be owner of database {s}", .{self.session.database}).raise();
@@ -38764,6 +38881,19 @@ pub fn Database(comptime config: Config) type {
                 if (namesIndex(table, name.slice())) return .{ .table = slot, .index = 0 };
             }
             return null;
+        }
+
+        /// The system catalog (or, for REINDEX INDEX, its <catalog>_oid_index)
+        /// a REINDEX target names, unqualified or in pg_catalog.
+        fn reindexCatalog(source: []const u8, item: *const ast.MaintenanceTarget, index: bool) ?Name {
+            if (item.schema) |schema| if (!types.same(identName(source, schema).slice(), "pg_catalog")) return null;
+            const name = identName(source, item.name);
+            const suffix = "_oid_index";
+            const relation = if (!index) name.slice() else if (std.mem.endsWith(u8, name.slice(), suffix)) name.slice()[0 .. name.len - suffix.len] else return null;
+            const view = catalog_module.findView("pg_catalog", relation) orelse return null;
+            if (catalog_module.bootstrapRelationOid(view) == null) return null;
+            if (index and !types.same(catalog_module.viewColumns(view)[0].name, "oid")) return null;
+            return name;
         }
 
         /// Whether `name` is one of the table's indexes: CREATE INDEX ones,
@@ -48638,8 +48768,8 @@ pub fn Database(comptime config: Config) type {
         fn currentDatabaseOid(self: *const Self) u32 {
             const provider = self.catalog.databases orelse return 5;
             for (0..provider.capacity) |index| {
-                const entry = provider.row(provider.context, index) orelse continue;
-                if (provider.use_session_database_name or types.same(entry.name, self.session.database)) return entry.oid;
+                const entry = catalog_module.databaseEntry(provider, index, self.session.database) orelse continue;
+                if (entry.current) return entry.row.oid;
             }
             return 5;
         }

@@ -15,7 +15,7 @@ const sql = @import("sql");
 // pg_attribute lists system and index attributes and pg_constraint has
 // PostgreSQL 18's columns since the catalog lane (wave 6): the user-column
 // queries below filter attnum > 0, and catalog joins get 64 work rows.
-const DB = sql.Database(.{ .tables = 16, .columns = 8, .rows_per_table = 32, .work_rows = 64, .name_bytes = 32, .text_bytes = 128, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .sequences = 8, .expr_nodes = 1024 });
+const DB = sql.Database(.{ .tables = 16, .columns = 8, .rows_per_table = 32, .work_rows = 192, .name_bytes = 32, .text_bytes = 128, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .sequences = 8, .expr_nodes = 1024 });
 /// One secondary index per table holding at most six entries.
 const Small = sql.Database(.{ .tables = 4, .columns = 4, .rows_per_table = 16, .name_bytes = 32, .text_bytes = 64, .nulls_first_ascending = false, .integer_bits = 32, .table_indexes = 1, .index_entries = 6, .expansion_bytes = 160 });
 
@@ -202,7 +202,7 @@ fn reset() void {
 const index_probes = [_][]const u8{
     "SELECT schemaname, tablename, indexname, indexdef FROM pg_indexes WHERE schemaname = 'public' ORDER BY tablename, indexname",
     "SELECT relname, relkind FROM pg_class WHERE relnamespace = 2200 ORDER BY oid",
-    "SELECT c.relname, i.indisunique, i.indkey FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid ORDER BY c.relname",
+    "SELECT c.relname, i.indisunique, i.indkey FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relnamespace <> 11 AND c.relnamespace <> 99 ORDER BY c.relname",
     "SELECT id, g, v FROM t ORDER BY id",
 };
 
@@ -1372,7 +1372,7 @@ fn indexDefinitionCatalog() !void {
     replica = .{};
     try run("CREATE TABLE \"Case Table\" (\"Select\" INT PRIMARY KEY, qty INT, label TEXT)");
     try run("CREATE INDEX \"ix Weird\" ON \"Case Table\" (qty DESC NULLS LAST) INCLUDE (label) WHERE qty > 1");
-    const flags = "SELECT c.relname,i.indisprimary,i.indisvalid,i.indisclustered,i.indisreplident FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid ORDER BY c.relname";
+    const flags = "SELECT c.relname,i.indisprimary,i.indisvalid,i.indisclustered,i.indisreplident FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid WHERE c.relnamespace <> 99 ORDER BY c.relname";
     try expect(flags, "Case Table_pkey|t|t|f|f;ix Weird|f|t|f|f");
     const primary = "SELECT pg_catalog.pg_get_indexdef(oid), pg_catalog.pg_get_indexdef(oid,0,true), pg_get_indexdef(oid,1,true), pg_get_indexdef(oid,2,true) FROM pg_class WHERE relname='Case Table_pkey'";
     try expect(primary, "CREATE UNIQUE INDEX \"Case Table_pkey\" ON public.\"Case Table\" USING btree (\"Select\")|CREATE UNIQUE INDEX \"Case Table_pkey\" ON \"Case Table\" USING btree (\"Select\")|\"Select\"|");
@@ -1591,7 +1591,7 @@ fn partitionDefinitions() !void {
     try run("CREATE TABLE dd PARTITION OF d DEFAULT");
     try run("CREATE TABLE l(\"select\" TEXT) PARTITION BY LIST(\"select\")");
     try run("CREATE TABLE l1 PARTITION OF l FOR VALUES IN ('z''o','z\\z')");
-    const definitions = "SELECT relname, pg_catalog.pg_get_expr(relpartbound,oid), pg_catalog.pg_get_partkeydef(oid) FROM pg_class ORDER BY 1";
+    const definitions = "SELECT relname, pg_catalog.pg_get_expr(relpartbound,oid), pg_catalog.pg_get_partkeydef(oid) FROM pg_class WHERE relnamespace <> 11 AND relnamespace <> 99 ORDER BY 1";
     try expect(definitions, "d|NULL|RANGE (x);d1|FOR VALUES FROM ('2025-01-01') TO ('2025-02-01')|NULL;" ++
         "dd|DEFAULT|NULL;l|NULL|LIST (\"select\");l1|FOR VALUES IN ('z''o', 'z\\z')|NULL;" ++
         "r|NULL|RANGE (x);r1|FOR VALUES FROM (MINVALUE) TO ('-5')|NULL;r2|FOR VALUES FROM ('-5') TO (MAXVALUE)|NULL");
