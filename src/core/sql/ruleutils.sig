@@ -1020,6 +1020,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     scratch.* = self.ident(n.name);
                     break :blk scratch.slice();
                 } else "?column?",
+                .at_zone => "timezone",
                 .case_expr => "case",
                 .coalesce => "coalesce",
                 .nullif => "nullif",
@@ -1283,6 +1284,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 },
                 .cast => try self.castExpr(scope, id),
                 .function => try self.function(scope, id),
+                .at_zone => try self.atZone(scope, id),
                 .aggregate => return error.UnsupportedStatement,
                 .scalar_subquery => {
                     if (n.func == .array_subquery) return error.UnsupportedStatement;
@@ -1495,6 +1497,29 @@ pub fn Ruleutils(comptime config: types.Config) type {
             // `symmetric` marks a cast that is not a FuncExpr.
             n.symmetric = R.castMethod(typeOf(inner), target) != .function;
             try setType(n, target, castTypmod(n));
+        }
+
+        /// `x AT TIME ZONE z` is timezone(z, x) and `x AT LOCAL` is
+        /// timezone(x), both FuncExprs with COERCE_SQL_SYNTAX: `a` keeps
+        /// the value, `b` the zone (none: AT LOCAL).
+        fn atZone(self: *Self, scope: *const Scope, id: u16) Error!void {
+            const n = self.node(id);
+            try self.expr(scope, n.a);
+            var inputs: [2]u32 = undefined;
+            var count: usize = 0;
+            if (n.b != none) {
+                try self.expr(scope, n.b);
+                inputs[0] = typeOf(self.node(n.b));
+                count = 1;
+            }
+            inputs[count] = typeOf(self.node(n.a));
+            count += 1;
+            const chosen = R.function("timezone", inputs[0..count]) orelse return error.UnsupportedStatement;
+            if (n.b != none) {
+                try self.coerce(&n.b, chosen.args[0], -1);
+                try self.coerce(&n.a, chosen.args[1], -1);
+            } else try self.coerce(&n.a, chosen.args[0], -1);
+            try setType(n, chosen.result, -1);
         }
 
         /// SQL-syntax niladic functions (SQLValueFunction).
@@ -1887,6 +1912,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 switch (n.kind) {
                     .column, .param, .null_literal, .bool_literal, .int_literal, .text_literal, .decimal_literal => return true,
                     .function => return n.func != .array_any,
+                    .at_zone => return true,
                     .coalesce, .nullif, .case_expr => return true,
                     .scalar_subquery => {},
                     .cast => {
@@ -2084,6 +2110,19 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     },
                     .cast => try self.cast(id, show_implicit),
                     .function => try self.function(id),
+                    .at_zone => {
+                        // get_func_sql_syntax: F_TIMEZONE_* (arguments
+                        // reversed for AT TIME ZONE).
+                        try self.out.byte('(');
+                        try self.exprParen(n.a, false, id);
+                        if (n.b == none) {
+                            try self.add(" AT LOCAL)");
+                        } else {
+                            try self.add(" AT TIME ZONE ");
+                            try self.exprParen(n.b, false, id);
+                            try self.out.byte(')');
+                        }
+                    },
                     .scalar_subquery, .exists_subquery, .in_subquery => try self.sublink(id),
                     else => return error.UnsupportedStatement,
                 }

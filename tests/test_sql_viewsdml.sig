@@ -446,7 +446,17 @@ fn ruleReturning() !void {
     try run("DROP TABLE rr_hats, rr_data");
 }
 
+fn deparseRound11() !void {
+    // AT TIME ZONE / AT LOCAL are timezone() calls printed in SQL syntax
+    // (get_func_sql_syntax), always parenthesized.
+    try run("CREATE TABLE r11_tz (f1 timetz)");
+    try run("CREATE VIEW r11_tzv AS SELECT f1 AS dat, timezone(f1) AS dat_func, f1 AT LOCAL AS dat_at_local, f1 AT TIME ZONE current_setting('TimeZone') AS dat_at_tz FROM r11_tz ORDER BY f1");
+    try expect("SELECT pg_get_viewdef('r11_tzv'::regclass, true)", " SELECT f1 AS dat,\n    timezone(f1) AS dat_func,\n    (f1 AT LOCAL) AS dat_at_local,\n    (f1 AT TIME ZONE current_setting('TimeZone'::text)) AS dat_at_tz\n   FROM r11_tz\n  ORDER BY f1;");
+    try run("DROP TABLE r11_tz CASCADE");
+}
+
 pub fn main() !void {
+    try deparseRound11();
     try ruleReturning();
     try updateForms();
     try viewOwner();
