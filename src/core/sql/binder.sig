@@ -4594,6 +4594,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .pg_xact_status => return builtinSignature(context, n, args[0..count], &[_]T{.xid8}, .text),
                 .txid_status => return builtinSignature(context, n, args[0..count], &[_]T{.int8}, .text),
                 .xid8cmp => return builtinSignature(context, n, args[0..count], &[_]T{ .xid8, .xid8 }, .int4),
+                .gist_translate_cmptype_common => return builtinSignature(context, n, args[0..count], &[_]T{.int4}, .int2),
                 // Extension functions (B11 wave 7).
                 .digest => {
                     if (count != 2) return error.UndefinedFunction;
@@ -4971,7 +4972,14 @@ pub fn Binder(comptime config: types.Config) type {
                             value_item = context.node(value_item).next;
                         }
                         if (!found) {
-                            const builder = if (frameStart(context, key.expr)) |start| failAt(context, error.InvalidColumnReference, start) else fail(context, error.InvalidColumnReference);
+                            // exprLocation: an operator expression at the
+                            // leftmost of its operator and operands.
+                            var start = frameStart(context, key.expr);
+                            const key_node = context.node(key.expr);
+                            if (key_node.kind == .binary) if (frameStart(context, key_node.a)) |left| {
+                                start = if (start) |at| @min(at, left) else left;
+                            };
+                            const builder = if (start) |at| failAt(context, error.InvalidColumnReference, at) else fail(context, error.InvalidColumnReference);
                             return builder.message("in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list", .{}).raise();
                         }
                     }

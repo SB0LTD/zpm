@@ -125,6 +125,9 @@ pub const Fn = enum(u8) {
     // pg_relation_is_updatable(regclass, boolean) -> int4 and
     // pg_column_is_updatable(regclass, int2, boolean) -> boolean (misc.c).
     pg_relation_is_updatable, pg_column_is_updatable,
+    // gist_translate_cmptype_common(int4) -> int2 (gistutil.c; query lane
+    // r11, misc_functions).
+    gist_translate_cmptype_common,
     // Types lane (functions_types.sig): bit strings, bytea bits and bytes,
     // float specials, bool and money support, parse_ident and the hash
     // functions (type_hash: the family in `integer` bits 16-24). Keep
@@ -222,6 +225,7 @@ const entries = [_]Entry{
     .{ .name = "pg_walfile_name_offset", .f = .pg_walfile_name_offset },
     .{ .name = "pg_relation_is_updatable", .f = .pg_relation_is_updatable },
     .{ .name = "pg_column_is_updatable", .f = .pg_column_is_updatable },
+    .{ .name = "gist_translate_cmptype_common", .f = .gist_translate_cmptype_common },
 };
 
 /// The built-in of an (unqualified or pg_catalog-qualified) call name.
@@ -1066,6 +1070,26 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             return .{ .record = out };
         }
 
+        /// gist_translate_cmptype_common(int4): the GiST strategy number
+        /// of a CompareType (cmptype.h, stratnum.h); InvalidStrategy (0)
+        /// for the others.
+        fn gistStrategy(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            var cells: [1]V.Cell = undefined;
+            const args = try arguments(ctx, n, &cells);
+            if (args.any_null or args.count != 1) return .null_value;
+            const strategy: i64 = switch (cells[0].integer) {
+                3 => 18, // COMPARE_EQ: RTEqualStrategyNumber
+                1 => 20, // COMPARE_LT: RTLessStrategyNumber
+                2 => 21, // COMPARE_LE: RTLessEqualStrategyNumber
+                5 => 22, // COMPARE_GT: RTGreaterStrategyNumber
+                4 => 23, // COMPARE_GE: RTGreaterEqualStrategyNumber
+                7 => 3, // COMPARE_OVERLAP: RTOverlapStrategyNumber
+                8 => 8, // COMPARE_CONTAINED_BY: RTContainedByStrategyNumber
+                else => 0,
+            };
+            return .{ .integer = strategy };
+        }
+
         /// void_out's empty text.
         fn voidCell() V.Cell {
             return .{ .text = .{} };
@@ -1376,6 +1400,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .pg_split_walfile_name => return splitWalfileName(ctx, n),
                 .pg_walfile_name_offset => return walfileNameOffset(ctx, n),
                 .pg_relation_is_updatable, .pg_column_is_updatable => return relationUpdatable(ctx, n, f),
+                .gist_translate_cmptype_common => return gistStrategy(ctx, n),
                 .pg_event_trigger_table_rewrite_oid, .pg_event_trigger_table_rewrite_reason => {
                     const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
                     const text_fn = hook.catalog_text orelse return error.UnsupportedStatement;

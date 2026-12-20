@@ -2466,6 +2466,8 @@ fn objectIdentities() !void {
     try expect("SELECT segment_number > 0, timeline_id FROM pg_split_walfile_name('000000010000000100000000')", "t|1");
     try expect("SELECT * FROM pg_split_walfile_name(NULL)", "NULL|NULL");
     try expect("SELECT segment_number, file_offset FROM pg_walfile_name_offset('0/0'::pg_lsn + 16777217), pg_split_walfile_name(file_name)", "1|1");
+    // gist_translate_cmptype_common: COMPARE_OVERLAP, COMPARE_EQ, other.
+    try expect("SELECT gist_translate_cmptype_common(7), gist_translate_cmptype_common(3), gist_translate_cmptype_common(6), pg_typeof(gist_translate_cmptype_common(1))", "3|18|0|smallint");
     // PostgreSQL's errors.
     try failsMessage("SELECT pg_get_object_address('stone', '{}', '{}')", error.InvalidParameterValue, "unrecognized object type \"stone\"");
     try failsMessage("SELECT pg_get_object_address('table', '{}', '{}')", error.InvalidParameterValue, "name list length must be at least 1");
