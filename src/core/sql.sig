@@ -42077,7 +42077,7 @@ pub fn Database(comptime config: Config) type {
         /// A native regression-test library function (TEST BUILDS ONLY,
         /// Config.regress_helpers): false at compile time otherwise.
         inline fn regressNative(language: u8) bool {
-            return comptime config.regress_helpers and language == R.regress_language;
+            return (comptime config.regress_helpers) and language == R.regress_language;
         }
 
         /// A native regression-test helper's value (regress_helpers.sig;
