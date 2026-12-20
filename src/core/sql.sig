@@ -40376,6 +40376,33 @@ pub fn Database(comptime config: Config) type {
             return self.routineValueAs(frame, source, id, mark.len, goal, ty, output);
         }
 
+        /// The type of a PL/pgSQL expression, bound but not evaluated (a
+        /// RETURN in a function returning a composite type checks it, as
+        /// exec_stmt_return's type_is_rowtype). Null: an expression that is
+        /// a query (typed when it runs); .unknown: a NULL literal.
+        pub fn routineExpressionType(self: *Self, frame: *R.Frame, source: []const u8, start: usize, end: usize) Error!?types.Type {
+            const pool = self.workspace.pool();
+            const mark = poolMark(pool);
+            defer poolRestore(pool, mark);
+            const id = P.parseExpressionAt(source, start, end, pool) catch |err| {
+                if (err == error.Syntax) return null;
+                return err;
+            };
+            for (pool.nodes[mark.len..pool.len]) |*n| switch (n.kind) {
+                .scalar_subquery, .exists_subquery, .in_subquery => return null,
+                .function => if (n.func == .array_subquery) return null,
+                else => {},
+            };
+            if (pool.nodes[id].kind == .null_literal) return .unknown;
+            frame.variables.node_low = mark.len;
+            frame.variables.node_high = pool.len;
+            var context = self.bindContext(source, .standard, self.routine_snap);
+            context.plans = null;
+            context.variables = &frame.variables;
+            const bound = try B.bindRoutineExpression(&context, id, null);
+            return pool.nodes[bound].ty;
+        }
+
         /// `SELECT expr` as a statement of the routine: its one value,
         /// converted like an assignment to `goal`.
         noinline fn routineQueryValue(self: *Self, frame: *R.Frame, expression: []const u8, goal: ?*const V.Column, ty: ?*types.Type) Error!V.Cell {

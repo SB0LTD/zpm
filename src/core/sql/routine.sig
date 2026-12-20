@@ -34,6 +34,7 @@ const value_module = @import("value.sig");
 const messages = @import("messages.sig");
 const array_module = @import("array.sig");
 const polymorphic = @import("polymorphic.sig");
+const ruleutils = @import("ruleutils.sig");
 const Error = types.Error;
 const Token = lexer.Token;
 
@@ -1323,8 +1324,9 @@ pub fn Routines(comptime config: types.Config) type {
             if (outputs == 0) {
                 // RETURNS record needs OUT parameters (or a column list).
                 // A SQL function's record result takes its shape from
-                // the call's column definition list.
-                if (out.record and out.language != 0) return error.UnsupportedStatement;
+                // the call's column definition list; a PL/pgSQL function's
+                // from the record it returns (each RETURN [NEXT] row).
+                if (out.record and out.language != 0 and out.language != 1) return error.UnsupportedStatement;
                 if (!out.returns) return error.InvalidFunctionDefinition;
                 return;
             }
@@ -4216,7 +4218,7 @@ pub fn Routines(comptime config: types.Config) type {
                     // A record into a composite variable takes its type
                     // (its fields must match; composite lane).
                     if (place.ty == .record and place.field == null) {
-                        if (cell == .record and place.typmod > 0) cell = try E.cast(cell, .record, .record, place.typmod, self.host.routineSession());
+                        if (cell == .record and place.typmod > 0) cell = try self.moveRecord(cell, @intCast(place.typmod));
                         if (cell != .null_value and cell != .record) return error.TypeMismatch;
                         return self.store(place, cell, false);
                     }
@@ -4251,14 +4253,132 @@ pub fn Routines(comptime config: types.Config) type {
                     return cell;
                 }
 
+                /// exec_move_row into a variable of composite type `oid`: the
+                /// record's fields by position, each converted as
+                /// exec_cast_value does (missing ones NULL, extra ones
+                /// ignored).
+                noinline fn moveRecord(self: *Self, cell: V.Cell, oid: u32) Error!V.Cell {
+                    const bytes = cell.record.slice();
+                    if (V.Records.typeOf(bytes) == oid) return cell;
+                    const session = self.host.routineSession();
+                    const layout = value_module.compositeLayout(session, oid) orelse return error.UndefinedObject;
+                    var fields: catalog_objects.CompositeFields = .{ .bytes = layout };
+                    var reader = V.Records.Reader.init(bytes);
+                    var item: V.Records.Field = .{};
+                    var out: V.Text = .{};
+                    var builder = try V.Records.Builder.begin(&out, oid);
+                    while (fields.next()) |entry| {
+                        const typed = types.oidType(entry.oid, entry.typmod) orelse return error.UnsupportedStatement;
+                        var value: V.Cell = .null_value;
+                        if (reader.next(&item) and item.cell != .null_value) {
+                            const converted = try self.castValue(item.cell, types.typeOfData(item.data_type), typed.ty, typed.typmod);
+                            var column = columnOf(typed.ty, typed.typmod);
+                            column.domain = entry.domain;
+                            value = try D.store(&column, converted, session);
+                        }
+                        try builder.append(types.dataTypeOf(typed.ty), typed.typmod, &value);
+                    }
+                    return .{ .record = out };
+                }
+
+                /// The record a RETURN / RETURN NEXT gives a function
+                /// returning a composite type or `record`: a non-composite
+                /// value is 42804 (exec_stmt_return / exec_stmt_return_next);
+                /// a record of another type converts by position when its
+                /// field types are the result's (convert_tuples_by_position),
+                /// at the end of the function for RETURN ("while casting
+                /// return value to function's return type").
+                noinline fn recordResult(self: *Self, span: Span, next: bool) Error!V.Cell {
+                    const column = &self.return_column;
+                    const session = self.host.routineSession();
+                    self.noteExpression(span, false);
+                    if (try self.host.routineExpressionType(self.frame, self.source, span.start, span.end)) |ty| {
+                        if (ty != .record and ty != .unknown)
+                            return self.runFailure(error.TypeMismatch, "42804", "cannot return non-composite value from function returning composite type", .{});
+                    }
+                    var anonymous = column.*;
+                    anonymous.typmod = -1;
+                    anonymous.domain = 0;
+                    const value = try self.host.routineEvaluate(self.frame, self.source, span.start, span.end, &anonymous);
+                    if (value != .record) return self.ownLong(try D.storeValue(column, value, session));
+                    if (!next) self.current.casting = true;
+                    defer self.current.casting = false;
+                    var cell = value;
+                    if (column.typmod > 0) {
+                        const text = std.mem.trim(u8, self.source[span.start..span.end], " \t\r\n");
+                        const variable = next and self.frame.variables.find(text) != null;
+                        const message: []const u8 = if (variable) "wrong record type supplied in RETURN NEXT" else "returned record type does not match expected record type";
+                        cell = try self.positionalRecord(cell, @intCast(column.typmod), message);
+                    }
+                    return self.ownLong(try D.storeValue(column, cell, session));
+                }
+
+                /// build_attrmap_by_position: the record's fields have the
+                /// composite type's field types in order (a typmod where the
+                /// result's field has one) and their number; then the record
+                /// is of that type.
+                noinline fn positionalRecord(self: *Self, cell: V.Cell, oid: u32, message: []const u8) Error!V.Cell {
+                    const bytes = cell.record.slice();
+                    if (V.Records.typeOf(bytes) == oid) return cell;
+                    const layout = value_module.compositeLayout(self.host.routineSession(), oid) orelse return error.UndefinedObject;
+                    var fields: catalog_objects.CompositeFields = .{ .bytes = layout };
+                    var reader = V.Records.Reader.init(bytes);
+                    var item: V.Records.Field = .{};
+                    var expected: usize = 0;
+                    var same = true;
+                    while (fields.next()) |entry| {
+                        expected += 1;
+                        if (!reader.next(&item)) {
+                            same = false;
+                            continue;
+                        }
+                        const record_typmod = item.data_type == .record and item.typmod > 0;
+                        const given_oid: u32 = if (record_typmod) @intCast(item.typmod) else types.typeOid(item.data_type);
+                        const given_typmod: i32 = if (record_typmod) -1 else item.typmod;
+                        if (given_oid != entry.oid or (given_typmod != entry.typmod and entry.typmod >= 0)) {
+                            var given_name: [96]u8 = undefined;
+                            var wanted_name: [96]u8 = undefined;
+                            var detail: [400]u8 = undefined;
+                            const text = std.fmt.bufPrint(&detail, "Returned type {s} does not match expected type {s} in column \"{s}\" (position {d}).", .{
+                                typeText(given_oid, given_typmod, &given_name), typeText(entry.oid, entry.typmod, &wanted_name), entry.name, expected,
+                            }) catch "";
+                            return self.recordMismatch(message, text);
+                        }
+                    }
+                    const given = V.Records.count(bytes);
+                    if (!same or given != expected) {
+                        var detail: [160]u8 = undefined;
+                        const text = std.fmt.bufPrint(&detail, "Number of returned columns ({d}) does not match expected column count ({d}).", .{ given, expected }) catch "";
+                        return self.recordMismatch(message, text);
+                    }
+                    return .{ .record = V.Records.retyped(bytes, oid) };
+                }
+
+                /// format_type_with_typemod of a built-in type ("record" for
+                /// others).
+                fn typeText(oid: u32, typmod: i32, buffer: []u8) []const u8 {
+                    var out: ruleutils.Out = .{ .buf = buffer };
+                    ruleutils.formatType(oid, typmod, &out) catch return "record";
+                    return buffer[0..out.len];
+                }
+
+                noinline fn recordMismatch(self: *Self, message: []const u8, detail: []const u8) Error {
+                    var diag: Diagnostics = .{ .active = true, .err = error.TypeMismatch, .state = "42804".* };
+                    setText(&diag.message, message);
+                    setText(&diag.detail, detail);
+                    self.host.routineRaise(&diag);
+                    return error.TypeMismatch;
+                }
+
                 /// A RETURN / RETURN NEXT value of the function's result
                 /// column: exec_cast_value to the result type (I/O coercion
                 /// where no assignment cast exists), then the column's
                 /// domain. A composite result binds against its type.
-                fn resultValue(self: *Self, span: Span) Error!V.Cell {
+                fn resultValue(self: *Self, span: Span, next: bool) Error!V.Cell {
                     const column = &self.return_column;
                     const to = types.typeOfData(column.data_type);
-                    if (to == .record or types.recordArray(to)) {
+                    if (to == .record) return self.recordResult(span, next);
+                    if (types.recordArray(to)) {
                         const value = try self.evaluate(span, .run, column);
                         return self.ownLong(try D.storeValue(column, value, self.host.routineSession()));
                     }
@@ -5296,7 +5416,7 @@ pub fn Routines(comptime config: types.Config) type {
                         _ = try self.evaluate(span, mode, null);
                         return .normal;
                     }
-                    self.result = try self.resultValue(span);
+                    self.result = try self.resultValue(span, false);
                     self.returned = true;
                     return .returned;
                 }
@@ -5392,7 +5512,7 @@ pub fn Routines(comptime config: types.Config) type {
                             _ = try self.evaluate(span, mode, null);
                             return .normal;
                         }
-                        row[0] = try self.resultValue(span);
+                        row[0] = try self.resultValue(span, true);
                     }
                     const sink = self.rows orelse return error.UnsupportedStatement;
                     try sink.call(sink.ptr, &row);
