@@ -119,6 +119,7 @@ const collation = @import("sql/collation.sig");
 const value_module = @import("sql/value.sig");
 const flat_record = @import("sql/flat_record.sig");
 const row_types = @import("sql/row_types.sig");
+const toast = @import("sql/toast.sig");
 const qualified_names = @import("sql/qualified_names.sig");
 const numeric_module = @import("sql/numeric.sig");
 const temporal_module = @import("sql/temporal.sig");
@@ -26958,11 +26959,28 @@ pub fn Database(comptime config: Config) type {
 
         const RelationIdentity = struct { name: []const u8, namespace: u32 };
 
+        /// A derived TOAST table or index (toast.sig) of a visible table
+        /// that has one: pg_toast_<oid>[_index] in its TOAST namespace.
+        fn toastIdentity(self: *const Self, oid: u32, out: *Name) ?RelationIdentity {
+            const index = toast.relationOfToastIndex(oid);
+            const relation = index orelse toast.relationOfToast(oid) orelse return null;
+            const slot = self.visibleTableSlot(relation, self.seq_snap) orelse return null;
+            const table = &self.tables[slot];
+            if (!toast.needsToast(table.relkind, table.columns[0..table.column_count])) return null;
+            var buffer: [40]u8 = undefined;
+            const name = if (index != null) toast.toastIndexName(&buffer, relation) else toast.toastName(buffer[0..32], relation);
+            if (name.len > config.name_bytes) return null;
+            out.* = .{ .len = name.len };
+            @memcpy(out.bytes[0..name.len], name);
+            return .{ .name = out.slice(), .namespace = self.toastNamespace(table.namespace) };
+        }
+
         fn relationIdentity(self: *const Self, oid: u32, primary_name: *Name) ?RelationIdentity {
             for (catalog_module.bootstrap_relations) |relation| {
                 if (relation.oid != oid or (relation.view == .pg_database and self.catalog.databases == null)) continue;
                 return .{ .name = @tagName(relation.view), .namespace = catalog_module.catalog_namespace };
             }
+            if (oid >= toast.toast_base) return self.toastIdentity(oid, primary_name);
             var relations: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.visibleRelations(self.seq_snap, &relations);
             for (relations[0..count]) |found| {
@@ -27194,6 +27212,18 @@ pub fn Database(comptime config: Config) type {
         /// sequence is one block.
         fn relationSize(ptr: *anyopaque, kind: value_module.SizeKind, oid: u32) ?i64 {
             const self: *const Self = @ptrCast(@alignCast(ptr));
+            // A derived TOAST table holds nothing here (long values stay in
+            // the engine's value storage); its index is a metapage.
+            if (oid >= toast.toast_base) {
+                var name: Name = .{};
+                _ = self.toastIdentity(oid, &name) orelse return null;
+                const index = toast.relationOfToastIndex(oid) != null;
+                return switch (kind) {
+                    .relation, .table => if (index) size_block else 0,
+                    .indexes => if (index) 0 else size_block,
+                    .total => size_block,
+                };
+            }
             var relations: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.visibleRelations(self.seq_snap, &relations);
             for (relations[0..count]) |found| {
@@ -27596,11 +27626,13 @@ pub fn Database(comptime config: Config) type {
             replica: u8 = 0,
             /// A view's options (B11 wave 6).
             reloptions: Cell = .null_value,
+            /// reltoastrelid: the derived TOAST table (toast.sig; 0: none).
+            toast: u32 = 0,
         };
 
         fn classRow(sink: *X.RowSink, oid: u32, name: []const u8, namespace: u32, kind: u8, columns: usize, properties: ClassProperties) Error!void {
             const access: u32 = switch (kind) {
-                'r', 'm' => catalog_module.heap_access_method,
+                'r', 'm', 't' => catalog_module.heap_access_method,
                 'i', 'I' => if (properties.access != 0) properties.access else catalog_module.btree_access_method,
                 else => 0,
             };
@@ -27611,7 +27643,7 @@ pub fn Database(comptime config: Config) type {
                 intCell(oid), nameCell(name), intCell(namespace), .{ .pg_internal_char = kind }, intCell(@intCast(columns)),
                 intCell(properties.checks), boolCell(properties.has_index), boolCell(properties.has_rule), boolCell(properties.has_trigger), boolCell(properties.has_subclass),
                 boolCell(properties.security & CO.rls_enabled != 0), boolCell(properties.security & CO.rls_forced != 0), boolCell(properties.partition),
-                intCell(0), intCell(properties.of_type), .{ .pg_internal_char = if (properties.temporary) 't' else if (properties.unlogged) 'u' else 'p' }, .{ .pg_internal_char = identity }, intCell(0), intCell(access), boolCell(properties.populated), properties.partition_bound,
+                intCell(0), intCell(properties.of_type), .{ .pg_internal_char = if (properties.temporary) 't' else if (properties.unlogged) 'u' else 'p' }, .{ .pg_internal_char = identity }, intCell(properties.toast), intCell(access), boolCell(properties.populated), properties.partition_bound,
                 // This engine does not use pages, visibility maps or native
                 // PostgreSQL transaction IDs. It has no ANALYZE row estimate.
                 intCell(properties.row_type), intCell(properties.owner),
@@ -27709,6 +27741,7 @@ pub fn Database(comptime config: Config) type {
                 .unlogged = self.unloggedTable(table.oid),
                 .replica = if (self.relSetting(table.oid, rel_settings.replica_key)) |value| value[0] else 0,
                 .of_type = self.typedTableType(table.oid),
+                .toast = if (toast.needsToast(table.relkind, table.columns[0..table.column_count])) toast.toastOf(table.oid) else 0,
             };
             if (properties.partition) properties.partition_bound = try self.partitionBoundText(table, snapshot, session_values);
             if (table.relkind == 'v') properties.reloptions = try viewOptionsCell(table) else if (self.rel_options.find(table.oid).len != 0) properties.reloptions = try self.tableOptionsCell(table);
@@ -27851,6 +27884,47 @@ pub fn Database(comptime config: Config) type {
                     .row_type = catalog_module.bootstrapRowType(relation.oid),
                 });
             }
+        }
+
+        /// The TOAST namespace of a relation in `namespace`: pg_toast, or
+        /// a temporary schema's pg_toast_temp_N.
+        fn toastNamespace(self: *const Self, namespace: u32) u32 {
+            if (self.tempSpaceOf(namespace)) |index| return self.temp_spaces[index].toast_oid;
+            return catalog_module.toast_namespace;
+        }
+
+        /// pg_class rows of a table's derived TOAST table and its index
+        /// (toast.sig): relkind 't' with chunk_id, chunk_seq, chunk_data,
+        /// and a unique btree index on the first two, persistence and
+        /// owner as the table's.
+        noinline fn toastClassRows(self: *const Self, sink: *X.RowSink, table: *const S.Table, class: ClassProperties) Error!void {
+            const namespace = self.toastNamespace(table.namespace);
+            var name: [32]u8 = undefined;
+            try classRow(sink, class.toast, toast.toastName(&name, table.oid), namespace, 't', 3, .{
+                .has_index = true, .owner = class.owner, .temporary = class.temporary, .unlogged = class.unlogged,
+            });
+            var index_name: [40]u8 = undefined;
+            try classRow(sink, toast.toastIndexOf(table.oid), toast.toastIndexName(&index_name, table.oid), namespace, 'i', 2, .{
+                .owner = class.owner, .temporary = class.temporary, .unlogged = class.unlogged,
+            });
+        }
+
+        /// The pg_index row of a TOAST table's index: unique on (chunk_id
+        /// oid_ops, chunk_seq int4_ops), as create_toast_table makes it.
+        noinline fn toastIndexRow(sink: *X.RowSink, relation: u32) Error!void {
+            var key_cell: V.Text = .{};
+            var collation_cell: V.Text = .{};
+            var class_cell: V.Text = .{};
+            var option_cell: V.Text = .{};
+            try sink.add(&.{
+                intCell(toast.toastIndexOf(relation)), intCell(toast.toastOf(relation)), intCell(2), intCell(2),
+                boolCell(true), boolCell(false), boolCell(false), boolCell(false),
+                boolCell(true), boolCell(false), boolCell(true), boolCell(false),
+                boolCell(true), boolCell(true), boolCell(false),
+                try vectorCell(.smallint, &.{ 1, 2 }, &key_cell), try vectorCell(.oid, &.{ 0, 0 }, &collation_cell),
+                try vectorCell(.oid, &.{ 1981, 1978 }, &class_cell), try vectorCell(.smallint, &.{ 0, 0 }, &option_cell),
+                .null_value, .null_value,
+            });
         }
 
         fn compositeCatalogRows(self: *const Self, view: catalog_module.View, snapshot: Snapshot, sink: *X.RowSink) Error!void {
@@ -28688,7 +28762,9 @@ pub fn Database(comptime config: Config) type {
                 switch (view) {
                     .pg_partitioned_table => if (table.relkind == 'p') try self.partitionCatalogRow(table, relations, sink),
                     .pg_class => {
-                        try classRow(sink, table.oid, name, table.namespace, table.relkind, table.column_count, try self.tableClass(table, snapshot, relations, session_values, include_class_acl, sink.valueBytes()));
+                        const class = try self.tableClass(table, snapshot, relations, session_values, include_class_acl, sink.valueBytes());
+                        try classRow(sink, table.oid, name, table.namespace, table.relkind, table.column_count, class);
+                        if (class.toast != 0) try self.toastClassRows(sink, table, class);
                         var entries = IndexEntries.init(table);
                         while (entries.next()) |entry| {
                             // Partition indexes (round 7, ddl lane): only a
@@ -28704,6 +28780,7 @@ pub fn Database(comptime config: Config) type {
                     .pg_index => {
                         var entries = IndexEntries.init(table);
                         while (entries.next()) |entry| try self.indexCatalogRow(&scope, sink, table, &entry);
+                        if (toast.needsToast(table.relkind, table.columns[0..table.column_count])) try toastIndexRow(sink, table.oid);
                     },
                     .pg_constraint => {
                         const primary = if (S.primaryConstraint(table)) |position| &table.constraints[position] else null;
