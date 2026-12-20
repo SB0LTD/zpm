@@ -37458,7 +37458,9 @@ pub fn Database(comptime config: Config) type {
         /// resolution supports the default public path and an empty explicit
         /// path. Additional schema orderings require resolver support.
         fn searchPath(raw: []const u8, kind: SettingValueKind, out: *Sess.PathText) Error!void {
-            if (kind == .configuration_text and std.mem.trim(u8, raw, " \t\r\n").len == 0) return out.set("");
+            // A whitespace-only list names no schema; the string is kept as
+            // given (set_config('search_path', ' ', ...) shows ' ').
+            if (kind == .configuration_text and std.mem.trim(u8, raw, " \t\r\n").len == 0) return out.set(if (raw.len <= config.search_path_bytes) raw else "");
             if (kind == .string and raw.len == 0) return out.set("\"\"");
             var buffer: [config.search_path_bytes]u8 = undefined;
             var used: usize = 0;
