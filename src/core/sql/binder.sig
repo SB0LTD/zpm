@@ -15207,6 +15207,26 @@ pub fn Binder(comptime config: types.Config) type {
         /// column has the domain's value type, typmod and collation and the
         /// domain (for `domain[]` its array type) in `domain`; a composite
         /// type's is `record` with its OID as typmod (composite lane).
+        /// CheckAttributeType with CHKATYPE_IS_VIRTUAL (0A000): a virtual
+        /// generated column of a domain type (or of a range over one), or
+        /// of any other user-defined type (enum, composite, base, range).
+        fn virtualColumnType(context: *const Context, column: *const V.Column) Error!void {
+            if (!column.virtual or column.default_kind != .generated) return;
+            const name = column.name.slice();
+            if (column.domain != 0)
+                return fail(context, error.UnsupportedStatement).message("virtual generated column \"{s}\" cannot have a domain type", .{name}).raise();
+            if (column.typmod <= 0) return;
+            const element = types.elementData(column.data_type) orelse column.data_type;
+            if (types.userRangeValue(element)) {
+                if (compositeCatalog(context)) |user_types| if (user_types.byOid(.range_type, @intCast(column.typmod), context.snapshot)) |range_index| {
+                    if (user_types.byOid(.domain, user_types.items[range_index].rangeInfo().subtype_oid, context.snapshot) != null)
+                        return fail(context, error.UnsupportedStatement).message("virtual generated column \"{s}\" cannot have a domain type", .{name}).raise();
+                };
+            } else if (element != .enum_value and element != .record and !types.userBaseType(types.typeOfData(element))) return;
+            return fail(context, error.UnsupportedStatement).message("virtual generated column \"{s}\" cannot have a user-defined type", .{name})
+                .detail("Virtual generated columns that make use of user-defined types are not yet supported.", .{}).raise();
+        }
+
         fn userColumnType(context: *const Context, definition: *const Ast.ColumnDef, column: *V.Column) Error!void {
             if (try userTypeLookup(context, definition.user_type, definition.user_type_schema, .domain, true)) |index| {
                 const object = &compositeCatalog(context).?.items[index];
@@ -23674,6 +23694,7 @@ pub fn Binder(comptime config: types.Config) type {
                         column.data_type = columnType(context, definition);
                         if (column.data_type == .record or types.elementData(column.data_type) == .record) try userColumnType(context, definition, &column);
                         try columnAttributes(context, table_name, definition, &column);
+                        try virtualColumnType(context, &column);
                         if (column.data_type == .mysql_bigint_unsigned and
                             (context.dialect != .mysql or !types.validTypeTypmod(config, column.data_type, column.typmod) or
                                 definition.default_kind != .none or create.partition_by != .none or create.inherits != null))
@@ -24568,8 +24589,11 @@ pub fn Binder(comptime config: types.Config) type {
                     return (if (dropping) builder.hint("Use ALTER TABLE ... ALTER COLUMN ... DROP IDENTITY instead.", .{}) else builder).raise();
                 },
                 .generated => {
+                    // ATExecColumnDefault: SET points at SET EXPRESSION; DROP
+                    // at DROP EXPRESSION for a stored column only.
                     const builder = fail(context, error.Syntax).message("column \"{s}\" of relation \"{s}\" is a generated column", .{ column.name.slice(), out.name.slice() });
-                    return (if (dropping) builder.hint("Use ALTER TABLE ... ALTER COLUMN ... DROP EXPRESSION instead.", .{}) else builder).raise();
+                    if (!dropping) return builder.hint("Use ALTER TABLE ... ALTER COLUMN ... SET EXPRESSION instead.", .{}).raise();
+                    return (if (!column.virtual) builder.hint("Use ALTER TABLE ... ALTER COLUMN ... DROP EXPRESSION instead.", .{}) else builder).raise();
                 },
                 else => return error.Syntax,
             }
@@ -25404,7 +25428,7 @@ pub fn Binder(comptime config: types.Config) type {
             // its partitions); other changes keep their relkind check.
             var type_only = alter.actions.len != 0;
             for (context.pool.actionsOf(alter.actions)) |*action| type_only = type_only and switch (action.*) {
-                .alter_type, .add_column, .rename_column, .drop_column, .set_expression, .rename_constraint => true,
+                .alter_type, .add_column, .rename_column, .drop_column, .set_expression, .drop_expression, .rename_constraint => true,
                 // NOT NULL constraints recurse like CHECK; a rename is the
                 // relation's own (RenameRelation).
                 .set_not_null, .drop_not_null, .add_not_null, .alter_inherit, .rename_table => true,
@@ -25570,7 +25594,7 @@ pub fn Binder(comptime config: types.Config) type {
                         if (out.columns[position].not_null and !out.columns[position].not_null_no_inherit) out.family_type = true;
                     }
                 },
-                .alter_inherit, .set_expression => if (!alter.only and hasChildren(context, entry.oid)) {
+                .alter_inherit, .set_expression, .drop_expression => if (!alter.only and hasChildren(context, entry.oid)) {
                     out.family_type = true;
                 },
                 .drop_constraint => |*drop| {
@@ -25635,11 +25659,12 @@ pub fn Binder(comptime config: types.Config) type {
                         return fail(context, error.DuplicateColumn).message("column \"{s}\" of relation \"{s}\" already exists", .{ name.slice(), out.name.slice() }).raise();
                     }
                     if (out.count == config.columns) return over(context, .columns, error.ColumnCapacity);
-                    var column: V.Column = .{ .name = name, .not_null = definition.not_null, .typmod = definition.typmod, .default_kind = definition.default_kind };
+                    var column: V.Column = .{ .name = name, .not_null = definition.not_null, .typmod = definition.typmod, .default_kind = definition.default_kind, .virtual = definition.virtual };
                     column.data_type = columnType(context, definition);
                     if (column.data_type == .record or types.elementData(column.data_type) == .record) try userColumnType(context, definition, &column);
                     try selfMemberCheck(context, entry, &column);
                     try columnAttributes(context, out.name, definition, &column);
+                    try virtualColumnType(context, &column);
                     // AddRelationNewConstraints: a named NOT NULL takes a
                     // constraint name of its own (42710; round 6 ddl).
                     if (context.family_target == null and definition.not_null) if (definition.not_null_name) |ident| {
@@ -26199,13 +26224,15 @@ pub fn Binder(comptime config: types.Config) type {
                         }
                         return fail(context, error.ObjectNotInPrerequisiteState).message("column \"{s}\" of relation \"{s}\" is not a generated column", .{ column.name.slice(), out.name.slice() }).raise();
                     }
-                    // PostgreSQL's ATPrepDropExpression, then the virtual
-                    // check of ATExecDropExpression.
-                    if (alter.only and hasChildren(context, entry.oid)) return fail(context, error.InvalidTableDefinition).message("ALTER TABLE / DROP EXPRESSION must be applied to child tables too", .{}).raise();
-                    if (entry.parent != 0 and inheritedColumn(context, entry, position)) return fail(context, error.InvalidTableDefinition).message("cannot drop generation expression from inherited column", .{}).raise();
+                    // PostgreSQL's ATPrepDropExpression (the statement's
+                    // own table; its members are reached by recursion),
+                    // then the virtual check of ATExecDropExpression.
+                    if (context.family_target == null) {
+                        if (alter.only and hasChildren(context, entry.oid)) return fail(context, error.InvalidTableDefinition).message("ALTER TABLE / DROP EXPRESSION must be applied to child tables too", .{}).raise();
+                        if (entry.parent != 0 and inheritedColumn(context, entry, position)) return fail(context, error.InvalidTableDefinition).message("cannot drop generation expression from inherited column", .{}).raise();
+                    }
                     // A virtual column has no stored values to keep.
                     if (column.virtual) return fail(context, error.UnsupportedStatement).message("ALTER TABLE / DROP EXPRESSION is not supported for virtual generated columns", .{}).detail("Column \"{s}\" of relation \"{s}\" is a virtual generated column.", .{ column.name.slice(), out.name.slice() }).raise();
-                    if (entry.parent != 0 or hasChildren(context, entry.oid)) return error.UnsupportedStatement;
                     column.default_kind = .none;
                     column.expression = .{};
                 },
@@ -26225,6 +26252,25 @@ pub fn Binder(comptime config: types.Config) type {
                     const position = try alterColumnNamed(context, out, set.column);
                     const column = &out.columns[position];
                     if (column.default_kind != .generated) return fail(context, error.ObjectNotInPrerequisiteState).message("column \"{s}\" of relation \"{s}\" is not a generated column", .{ column.name.slice(), out.name.slice() }).raise();
+                    // ATExecSetExpression: a virtual column's table has no
+                    // CHECK constraints (0A000); a stored one's dependent
+                    // CHECK and FOREIGN KEY constraints are rebuilt, so they
+                    // see the rewritten rows (valid enforced ones again).
+                    for (out.constraints[0..out.constraint_count], 0..) |*constraint, at| {
+                        if (column.virtual) {
+                            if (constraint.kind == .check)
+                                return fail(context, error.UnsupportedStatement).message("ALTER TABLE / SET EXPRESSION is not supported for virtual generated columns in tables with check constraints", .{})
+                                    .detail("Column \"{s}\" of relation \"{s}\" is a virtual generated column.", .{ column.name.slice(), out.name.slice() }).raise();
+                            continue;
+                        }
+                        if (constraint.not_valid or constraint.not_enforced) continue;
+                        const dependent = switch (constraint.kind) {
+                            .check => true,
+                            .foreign => std.mem.indexOfScalar(S.ColumnNumber, constraint.keyColumns(), @intCast(position)) != null,
+                            else => false,
+                        };
+                        if (dependent) out.check_constraint[at] = true;
+                    }
                     // ATSimpleRecursion: each member of a family takes the
                     // expression on its own (ONLY: this table alone); a
                     // member may keep an expression of its own.
@@ -26297,6 +26343,7 @@ pub fn Binder(comptime config: types.Config) type {
                 // options and ALTER CONSTRAINT [NOT] DEFERRABLE.
                 .alter_type => |*change| {
                     try bindAlterType(context, entry, index, out, change, alter);
+                    if (alterColumn(out, toName(context, change.column).slice())) |at| try virtualColumnType(context, &out.columns[at]);
                     // The identity this statement adds: its sequence takes
                     // the column's new type (created after the rewrite).
                     if (out.identity) |*identity| if (alterColumn(out, toName(context, change.column).slice())) |at| if (at == identity.column) {
@@ -26901,6 +26948,13 @@ pub fn Binder(comptime config: types.Config) type {
                         target.not_null_inherited_only = true;
                         target.not_null_name = childNotNullName(out.name, column.name, notNullName(parent.name, column));
                     }
+                    // MergeInheritedAttribute: generated (and its kind) alike,
+                    // checked before the defaults merge; different
+                    // expressions need the child's own.
+                    const generated = column.default_kind == .generated;
+                    if (generated != (target.default_kind == .generated) or (generated and column.virtual != target.virtual))
+                        return fail(context, error.TypeMismatch).message("inherited column \"{s}\" has a generation conflict", .{column.name.slice()}).raise();
+                    if (generated and !sameExpressionText(target.expression.slice(), column.expression.slice())) conflict[at] = true;
                     const has_default = column.default_kind == .default;
                     if (has_default) {
                         if (target.default_kind != .default) {
@@ -26908,12 +26962,6 @@ pub fn Binder(comptime config: types.Config) type {
                             target.expression = column.expression;
                         } else if (!sameExpressionText(target.expression.slice(), column.expression.slice())) conflict[at] = true;
                     }
-                    // MergeInheritedAttribute: generated (and its kind) alike;
-                    // different expressions need the child's own.
-                    const generated = column.default_kind == .generated;
-                    if (generated != (target.default_kind == .generated) or (generated and column.virtual != target.virtual))
-                        return fail(context, error.TypeMismatch).message("inherited column \"{s}\" has a generation conflict", .{column.name.slice()}).raise();
-                    if (generated and !sameExpressionText(target.expression.slice(), column.expression.slice())) conflict[at] = true;
                 }
             }
             // Local definitions merge into the inherited columns.
@@ -27009,6 +27057,8 @@ pub fn Binder(comptime config: types.Config) type {
                             return fail(context, error.DuplicateObject).message("check constraint name \"{s}\" appears multiple times but with different expressions", .{constraint.name.slice()}).raise();
                         // An enforced parent makes the merged one enforced.
                         if (!constraint.not_enforced) existing.not_enforced = false;
+                        // A LIKE copy is local: MergeWithExistingConstraint.
+                        if (!existing.inherited and !known) skipNotice(context, "00000", "merging constraint \"{s}\" with inherited definition", .{existing.name.slice()});
                         known = true;
                     }
                     if (known) continue;
@@ -27970,6 +28020,12 @@ pub fn Binder(comptime config: types.Config) type {
                         else => return error.ColumnNotFound,
                     };
                     for (entry.keyColumns()) |previous| if (previous == column) return error.DuplicateColumn;
+                    // DefineIndex: no key over a virtual generated column.
+                    if (out.columns[column].virtual) switch (definition.kind) {
+                        .primary => return fail(context, error.UnsupportedStatement).message("primary keys on virtual generated columns are not supported", .{}).raise(),
+                        .unique => return fail(context, error.UnsupportedStatement).message("unique constraints on virtual generated columns are not supported", .{}).raise(),
+                        else => {},
+                    };
                     if (out.columns[column].data_type == .json) return error.UndefinedFunction;
                     if (entry.column_count == S.key_capacity) return error.ColumnCapacity;
                     entry.columns[entry.column_count] = column;
@@ -28277,6 +28333,21 @@ pub fn Binder(comptime config: types.Config) type {
                 }
             }
             if (!unique) return fail(context, error.InvalidForeignKey).message("there is no unique constraint matching given keys for referenced table \"{s}\"", .{referenced_name.slice()}).raise();
+            // ATAddForeignKeyConstraint: a generated referencing column
+            // takes no ON UPDATE SET NULL / SET DEFAULT / CASCADE nor ON
+            // DELETE SET NULL / SET DEFAULT (42601); a virtual one no key.
+            for (entry.keyColumns()) |child| {
+                if (columns[child].default_kind != .generated) continue;
+                switch (definition.on_update) {
+                    .set_null, .set_default, .cascade => return fail(context, error.Syntax).message("invalid {s} action for foreign key constraint containing generated column", .{"ON UPDATE"}).raise(),
+                    else => {},
+                }
+                switch (definition.on_delete) {
+                    .set_null, .set_default => return fail(context, error.Syntax).message("invalid {s} action for foreign key constraint containing generated column", .{"ON DELETE"}).raise(),
+                    else => {},
+                }
+                if (columns[child].virtual) return fail(context, error.UnsupportedStatement).message("foreign key constraints on virtual generated columns are not supported", .{}).raise();
+            }
             for (entry.keyColumns(), entry.refColumns()) |child, key| {
                 const a = types.typeOfData(columns[child].data_type);
                 const b = types.typeOfData(parent_columns[key].data_type);
@@ -28775,6 +28846,9 @@ pub fn Binder(comptime config: types.Config) type {
                 if (!wanted) continue;
                 if (out.constraint_count == config.table_constraints) return over(context, .table_constraints, error.ColumnCapacity);
                 var copy = constraint.*;
+                // expandTableLikeClause: a copied CHECK is not NOT VALID
+                // (initially_valid = ccenforced; NOT ENFORCED shows alone).
+                if (constraint.kind == .check) copy.not_valid = false;
                 for (copy.columns[0..copy.column_count]) |*column| column.* += offset;
                 mapIncludes(&copy, &.{}, &.{}, offset);
                 // CHECK texts name columns, not positions: they keep theirs.
@@ -29997,6 +30071,31 @@ pub fn Binder(comptime config: types.Config) type {
             }
         }
 
+        /// The table columns a COPY FROM WHERE condition reads; a bare
+        /// reference to the table (a whole-row reference) reads them all.
+        fn copyWhereColumns(context: *const Context, id: u16, entry: *const S.Table, seen: *[config.columns]bool) void {
+            if (id == none) return;
+            const n = context.node(id);
+            if (n.kind == .column) {
+                const name = toName(context, n.name);
+                const columns = entry.columns[0..entry.column_count];
+                if (!n.star) if (definitionColumn(columns, name.slice())) |column| {
+                    seen[column] = true;
+                    return;
+                };
+                if (n.star or types.same(name.slice(), entry.name.slice())) {
+                    for (seen[0..entry.column_count]) |*flag| flag.* = true;
+                    return;
+                }
+            }
+            copyWhereColumns(context, n.a, entry, seen);
+            copyWhereColumns(context, n.c, entry, seen);
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = context.node(item).next) copyWhereColumns(context, item, entry, seen);
+            } else copyWhereColumns(context, n.b, entry, seen);
+        }
+
         /// The first aggregate, window function, set-returning function or
         /// subquery of a COPY FROM WHERE condition (PostgreSQL's
         /// EXPR_KIND_COPY_WHERE refusals, at the call's position).
@@ -30085,6 +30184,16 @@ pub fn Binder(comptime config: types.Config) type {
                     if (err == error.TypeMismatch) return fail(context, err).message("argument of WHERE must be type boolean, not type {s}", .{messages.inputTypeName(context.node(copy.where).ty)}).raise();
                     return err;
                 };
+                // DoCopy: no generated column (a whole-row reference uses
+                // every column) in the condition; the lowest-numbered one
+                // is reported (42P10).
+                var seen: [config.columns]bool = @splat(false);
+                copyWhereColumns(context, copy.where, entry, &seen);
+                for (entry.columns[0..entry.column_count], 0..) |*column, at| {
+                    if (!seen[at] or column.default_kind != .generated) continue;
+                    return fail(context, error.InvalidColumnReference).message("generated columns are not supported in COPY FROM WHERE conditions", .{})
+                        .detail("Column \"{s}\" is a generated column.", .{column.name.slice()}).raise();
+                }
                 out.where = copy.where;
             }
             if (with_defaults) {

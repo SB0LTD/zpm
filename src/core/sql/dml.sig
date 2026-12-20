@@ -114,22 +114,59 @@ pub fn Dml(comptime config: types.Config) type {
         /// PostgreSQL's relcache sorts the CHECKs (CheckConstraintFetch).
         fn checkConstraints(ctx: *const E.Context, table: *const S.Table, derived: Derived, cells: *const E.Row) Error!void {
             const checks = derived.checks orelse return;
-            // PostgreSQL checks in name order (CheckConstraintFetch sorts
-            // them): after a failure only constraints named before it are
-            // still evaluated, so the first failing name is reported.
+            if (try failedCheck(ctx, table, checks, cells, null)) |constraint| return checkViolation(ctx.session, table, constraint, cells);
+        }
+
+        /// The CHECK of `table` reported as failing, or null. PostgreSQL
+        /// checks in name order (CheckConstraintFetch sorts them): after a
+        /// failure only constraints named before it are still evaluated,
+        /// so the first failing name is reported. `before`: a failure
+        /// already found elsewhere, which a later name does not displace.
+        pub fn failedCheck(ctx: *const E.Context, table: *const S.Table, checks: *const [config.table_constraints]u16, cells: *const E.Row, before: ?*const S.Constraint) Error!?*const S.Constraint {
             var failed: ?*const S.Constraint = null;
             for (table.constraints[0..table.constraint_count], 0..) |*constraint, index| {
                 if (constraint.kind != .check) continue;
                 const id = checks[index];
                 if (id == none) continue;
-                if (failed) |first| if (std.mem.order(u8, constraint.name.slice(), first.name.slice()) != .lt) continue;
+                if (failed orelse before) |first| if (std.mem.order(u8, constraint.name.slice(), first.name.slice()) != .lt) continue;
                 var sub = ctx.*;
                 sub.source = constraint.expression.slice();
                 sub.row = cells;
                 const verdict = try E.eval(&sub, id);
                 if (verdict == .boolean and !verdict.boolean) failed = constraint;
             }
-            if (failed) |constraint| return checkViolation(ctx.session, table, constraint, cells);
+            return failed;
+        }
+
+        /// ExecConstraints of a row a partitioned table routed to `leaf`:
+        /// the messages name the partition, the failing row is shown in
+        /// the root's column order (`root`, the layout of `cells`). NOT
+        /// NULL holds where the root or the partition declares it; the
+        /// root's bound CHECKs, then `leaf_failed` (a failing CHECK of the
+        /// partition's own) by name.
+        pub fn routedNotNull(session: *const value.Session, root: *const S.Table, leaf: *const S.Table, cells: *const E.Row) Error!void {
+            for (root.columns[0..root.column_count], 0..) |*column, index| {
+                if (cells[index] != .null_value) continue;
+                var required = column.not_null;
+                if (!required) for (leaf.columns[0..leaf.column_count]) |*own| {
+                    if (types.same(own.name.slice(), column.name.slice())) required = own.not_null;
+                };
+                if (required) return routedViolation(session, error.NotNullViolation, root, leaf, index, null, cells);
+            }
+        }
+
+        pub noinline fn routedViolation(session: *const value.Session, err: Error, root: *const S.Table, leaf: *const S.Table, column: usize, constraint: ?*const S.Constraint, cells: *const E.Row) Error {
+            const report = session.report orelse return err;
+            if (constraint) |failed| {
+                _ = report.begin(err).message("new row for relation \"{s}\" violates check constraint \"{s}\"", .{ leaf.name.slice(), failed.name.slice() });
+            } else {
+                _ = report.begin(err).message("null value in column \"{s}\" of relation \"{s}\" violates not-null constraint", .{ root.columns[column].name.slice(), leaf.name.slice() });
+            }
+            failingRow(report, session, root, cells);
+            report.put(.table, leaf.name.slice());
+            if (constraint) |failed| report.put(.constraint, failed.name.slice()) else report.put(.column, root.columns[column].name.slice());
+            report.namespace = leaf.namespace;
+            return err;
         }
 
         // ---- client messages (B11 wave 6) ------------------------------------
@@ -163,6 +200,12 @@ pub fn Dml(comptime config: types.Config) type {
             report.put(.detail, "Failing row contains (");
             for (cells[0..table.column_count], 0..) |*cell, index| {
                 if (index != 0) report.append(.detail, ", ");
+                // ExecBuildSlotValueDescription: a virtual generated
+                // column shows as "virtual".
+                if (table.columns[index].virtual) {
+                    report.append(.detail, "virtual");
+                    continue;
+                }
                 appendValue(report, session, cell, 64);
             }
             report.append(.detail, ").");
