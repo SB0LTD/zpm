@@ -3984,14 +3984,14 @@ pub fn Routines(comptime config: types.Config) type {
                         const field = try c.identifier();
                         const record = self.frame.variables.rowRecord(first.slice());
                         if (record == 0) {
-                            var target = try self.fieldTarget(first, field, mode);
+                            var place = try self.fieldTarget(first, field, mode);
                             // `record.field[...] := value`: array_set over the
                             // field's value, stored back into the field.
                             if (c.symbol(.lbracket)) {
-                                target.subscript = .{ .start = begin, .end = try self.subscriptEnd(begin) };
+                                place.subscript = .{ .start = begin, .end = try self.subscriptEnd(begin) };
                                 if (c.symbol(.dot)) return error.UnsupportedStatement;
                             }
-                            return target;
+                            return place;
                         }
                         const table = self.frame.variables.record_table orelse {
                             if (mode == .check) return .{ .record = record };

@@ -1567,7 +1567,11 @@ pub fn Catalog(comptime config: types.Config) type {
             // The result type follows the outputs (one: its type; more: record).
             if (out.kind == 'f' and out.out_count == 1 and out.return_oid != out.out_oids[0]) return error.InvalidChangeRecord;
             if (out.out_count > 1 and out.return_oid != record_oid) return error.InvalidChangeRecord;
-            if (out.return_oid == record_oid and out.out_count < (if (out.kind == 'p') @as(usize, 1) else 2)) return error.InvalidChangeRecord;
+            // A function's RETURNS record without OUT parameters takes its
+            // row's shape from the call (a column definition list) or from
+            // the record a PL/pgSQL body returns; one OUT parameter is its
+            // own type.
+            if (out.return_oid == record_oid and (if (out.kind == 'p') out.out_count == 0 else out.out_count == 1)) return error.InvalidChangeRecord;
             if (out.kind == 'p' and out.out_count == 0 and out.return_oid != void_oid) return error.InvalidChangeRecord;
             if (out.kind == 'p' and out.retset) return error.InvalidChangeRecord;
             if (!out.extended()) return error.InvalidChangeRecord;
