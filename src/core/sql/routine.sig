@@ -4453,7 +4453,13 @@ pub fn Routines(comptime config: types.Config) type {
                         try self.store(whole, value, false);
                         return .normal;
                     }
-                    const value = try self.host.routineEvaluateTyped(self.frame, self.source, span.start, span.end, null, &from);
+                    // A reg-typed value (`TG_RELID::regclass`) into a string
+                    // variable is its output function's text, the object's
+                    // name (exec_cast_value's I/O conversion).
+                    const value = if (place.field == null and value_module.stringType(place.ty))
+                        try self.host.routineEvaluateOutput(self.frame, self.source, span.start, span.end, &from)
+                    else
+                        try self.host.routineEvaluateTyped(self.frame, self.source, span.start, span.end, null, &from);
                     try self.storeCast(place, value, from);
                     return .normal;
                 }
