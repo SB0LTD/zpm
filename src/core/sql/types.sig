@@ -27,6 +27,12 @@ pub const Config = struct {
     /// hash probes) in Storage.path_stats, for contracts that keep the
     /// point-read path proven. Off in production builds: no code at all.
     path_stats: bool = false,
+    /// TEST BUILDS ONLY (RamSQL -Dregress-helpers): LANGUAGE C functions of
+    /// PostgreSQL's regression-test library (`.../regress.so`) run the
+    /// pure-Sig helpers of regress_helpers.sig, after src/test/regress/
+    /// regress.c. Off in every product build: no code at all, and LANGUAGE
+    /// C stays 58P01 as without it.
+    regress_helpers: bool = false,
     /// Caller supplies row/version/index buffers and query reference workspace.
     /// Stored-row capacity then comes from those buffers, not rows_per_table.
     /// Cells/results/schema/transaction capacities remain separately budgeted.

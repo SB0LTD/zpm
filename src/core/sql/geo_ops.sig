@@ -293,8 +293,8 @@ fn lsegInterptLine(result: ?*Point, s: Lseg, l: Line) Error!bool {
     return true;
 }
 
-/// lseg_interpt_lseg.
-fn lsegInterptLseg(result: ?*Point, l1: Lseg, l2: Lseg) Error!bool {
+/// lseg_interpt_lseg (public for the regression helpers' interpt_pp).
+pub fn lsegInterptLseg(result: ?*Point, l1: Lseg, l2: Lseg) Error!bool {
     var interpt: Point = undefined;
     const through = try lineConstruct(l2.a, try lsegSl(l2));
     if (!try lsegInterptLine(&interpt, l1, through)) return false;

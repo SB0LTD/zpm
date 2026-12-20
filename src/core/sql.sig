@@ -41511,7 +41511,7 @@ pub fn Database(comptime config: Config) type {
                         return self.raiseWith(error.InvalidFunctionDefinition).message("SQL functions cannot have arguments of type {s}", .{shown}).raise();
                     // A LANGUAGE internal function takes `internal` (a
                     // selectivity estimator's planner arguments).
-                    if (resolved.language == R.internal_language and !arg.user_type.array and types.same(arg.user_type.name.slice(), "internal") and
+                    if ((resolved.language == R.internal_language or regressNative(resolved.language)) and !arg.user_type.array and types.same(arg.user_type.name.slice(), "internal") and
                         (!arg.user_type.has_schema or types.same(arg.user_type.schema.slice(), "pg_catalog")))
                     {
                         arg.oid = 2281;
@@ -41520,7 +41520,7 @@ pub fn Database(comptime config: Config) type {
                         continue;
                     }
                     // A type input function takes `cstring` (round 4, ddl lane).
-                    if (cstringType(&arg.user_type) and (resolved.language == R.internal_language or resolved.language == R.c_language)) {
+                    if (cstringType(&arg.user_type) and (resolved.language == R.internal_language or resolved.language == R.c_language or regressNative(resolved.language))) {
                         arg.oid = cstring_oid;
                         arg.typmod = -1;
                         arg.user_type = .{};
@@ -41557,13 +41557,13 @@ pub fn Database(comptime config: Config) type {
             // compute_return_type (round 4, ddl lane): `cstring` (a type
             // output function), a shell type's NOTICE, and for a C or
             // internal function a missing type made a shell type.
-            if (resolved.return_user.named() and cstringType(&resolved.return_user) and (resolved.language == R.internal_language or resolved.language == R.c_language)) {
+            if (resolved.return_user.named() and cstringType(&resolved.return_user) and (resolved.language == R.internal_language or resolved.language == R.c_language or regressNative(resolved.language))) {
                 resolved.return_oid = cstring_oid;
                 resolved.return_typmod = -1;
                 resolved.return_user = .{};
             }
             if (resolved.return_user.named() and !resolved.has_setof_table and !resolved.return_user.array and !resolved.return_user.typmod and
-                (resolved.language == R.internal_language or resolved.language == R.c_language) and
+                (resolved.language == R.internal_language or resolved.language == R.c_language or regressNative(resolved.language)) and
                 (try self.signatureUserOid(&resolved.return_user, snap, true)) == null)
             {
                 const user = &resolved.return_user;
@@ -42067,7 +42067,63 @@ pub fn Database(comptime config: Config) type {
         /// body its built-in symbol stands for (B11 wave 6).
         fn routineText(routine: *const RC.Routine) []const u8 {
             if (routine.language == R.internal_language) return routine_catalog.internalBody(routine.body.slice()) orelse "";
+            if (regressNative(routine.language)) return "";
             return routine.body.slice();
+        }
+
+        /// pg_language.oid of C (a regression-test library function).
+        const c_language_oid: u32 = 13;
+
+        /// A native regression-test library function (TEST BUILDS ONLY,
+        /// Config.regress_helpers): false at compile time otherwise.
+        inline fn regressNative(language: u8) bool {
+            return comptime config.regress_helpers and language == R.regress_language;
+        }
+
+        /// A native regression-test helper's value (regress_helpers.sig;
+        /// the ones that read the catalog are here). Only compiled into
+        /// Config.regress_helpers builds.
+        noinline fn regressCall(self: *Self, routine: *const RC.Routine, args: []const V.Cell) Error!V.Cell {
+            const helpers = @import("sql/regress_helpers.sig");
+            const symbol = routine.body.slice();
+            var failure: helpers.Failure = .{};
+            const value = helpers.Natives(config).call(symbol, args, &failure) catch |err| {
+                if (failure.len != 0) return self.raiseWith(err).message("{s}", .{failure.text()}).raise();
+                return err;
+            };
+            if (value) |cell| return cell;
+            // expanded_record_*: a composite argument as an expanded record.
+            if (args.len == 0 or args[0] != .record) return error.UndefinedFunction;
+            const bytes = args[0].record.slice();
+            if (std.mem.eql(u8, symbol, "expanded_record_identity")) return args[0];
+            const record_module = @import("sql/record.sig");
+            const type_oid = record_module.typeOid(bytes);
+            const natts = record_module.fieldCount(bytes);
+            if (std.mem.eql(u8, symbol, "expanded_record_info")) {
+                // A named rowtype keeps typmod -1; an anonymous record has a
+                // registered (blessed) one.
+                var name_buffer: [type_text_bytes]u8 = undefined;
+                const anonymous = type_oid == types.record_oid;
+                const name = if (anonymous) "record" else self.typeText(type_oid, "record", &name_buffer);
+                var text: [type_text_bytes + 64]u8 = undefined;
+                const shown = std.fmt.bufPrint(&text, "type {s}, typmod is default: {s}, natts {d}", .{ name, if (anonymous) "no" else "yes", natts }) catch return error.TextCapacity;
+                return E.textCell(shown);
+            }
+            if (std.mem.eql(u8, symbol, "expanded_record_field_text")) {
+                const number = if (args.len > 1 and args[1] == .integer) args[1].integer else 0;
+                if (number < 1 or number > natts) return self.raiseWith(error.InternalError).message("field number {d} out of range", .{number}).raise();
+                var reader = V.Records.Reader.init(bytes);
+                var field: V.Records.Field = .{};
+                var position: i64 = 0;
+                while (reader.next(&field)) {
+                    position += 1;
+                    if (position != number) continue;
+                    if (field.cell == .null_value) return .null_value;
+                    return self.castCell(field.cell, types.typeOfData(field.data_type), types.typeOid(.text), -1);
+                }
+                return .null_value;
+            }
+            return error.UndefinedFunction;
         }
 
         fn validateRoutine(self: *Self, definition: *const RC.Routine, snap: Snapshot, body_at: usize) Error!void {
@@ -42076,7 +42132,7 @@ pub fn Database(comptime config: Config) type {
             try self.routineFrame(&frame, definition);
             // LANGUAGE internal names a built-in (checked when parsed): nothing
             // else to validate, as PostgreSQL's fmgr_internal_validator.
-            if (definition.language == R.internal_language) return;
+            if (definition.language == R.internal_language or regressNative(definition.language)) return;
             if (plpgsql) {
                 const purpose: R.Purpose = if (definition.kind == 'p') .procedure else if (definition.return_oid == tg.trigger_oid) .trigger else .function;
                 if (purpose == .trigger) try triggerVariableNames(&frame);
@@ -43178,6 +43234,10 @@ pub fn Database(comptime config: Config) type {
                 if (!routine.retset) try emit(sink, &row);
                 return;
             };
+            if (regressNative(routine.language)) {
+                row[0] = try self.regressCall(routine, args[0..count]);
+                return emit(sink, &row);
+            }
             try self.enterRoutine();
             defer self.routine_depth -= 1;
             self.routine_nested += 1;
@@ -43504,6 +43564,10 @@ pub fn Database(comptime config: Config) type {
                     return;
                 }
             };
+            if (regressNative(routine.language)) {
+                out.* = try self.regressCall(routine, args[0..count]);
+                return;
+            }
             try self.enterRoutine();
             defer self.routine_depth -= 1;
             self.routine_nested += 1;
@@ -49543,7 +49607,7 @@ pub fn Database(comptime config: Config) type {
                 }
                 // An aggregate is LANGUAGE internal with prosrc aggregate_dummy.
                 const aggregate = routine.kind == 'a';
-                const language = if (routine.language == 0) catalog_module.sql_language_oid else if (routine.language == R.internal_language or aggregate) operator_catalog.internal_language_oid else catalog_module.plpgsql_language_oid;
+                const language = if (routine.language == 0) catalog_module.sql_language_oid else if (routine.language == R.internal_language or aggregate) operator_catalog.internal_language_oid else if (regressNative(routine.language)) c_language_oid else catalog_module.plpgsql_language_oid;
                 const acl = if (sink.referencesColumn(12)) try self.routineAcl(routine, snapshot, sink.valueBytes()) else .null_value;
                 try procRowWith(sink, &.{ intCell(routine.oid), nameCell(routine.name.slice()), intCell(routine.namespace), .{ .pg_internal_char = routine.kind }, intCell(language), .{ .pg_internal_char = routine.volatility }, boolCell(routine.strict), intCell(@intCast(routine.arg_count)), intCell(routine.return_oid), nameCell(argtypes[0..at]), nameCell(if (aggregate) "aggregate_dummy" else routine.body.slice()), intCell(routine.owner), acl }, routine.retset, routine.security_definer, if (sink.referencesColumn(16)) try routineConfig(routine) else .null_value, routine);
             }
