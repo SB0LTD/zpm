@@ -33256,6 +33256,40 @@ pub fn Database(comptime config: Config) type {
             return true;
         }
 
+        /// ExecConstraints of a row routed from partitioned table `root`
+        /// to partition `leaf` (cells in the root's numbering): generated
+        /// columns, NOT NULL, then the root's CHECKs and the partition's
+        /// own (bound for the row) by name, reported for the partition.
+        noinline fn routedConstraints(self: *Self, ctx: *E.Context, root_index: usize, leaf_index: usize, derived: D.Derived, cells: *E.Row, snap: Snapshot) Error!void {
+            const root = &self.tables[root_index];
+            const leaf = &self.tables[leaf_index];
+            try D.generatedRow(ctx, root, derived, cells);
+            try D.routedNotNull(&self.session, root, leaf, cells);
+            var failed: ?*const S.Constraint = if (derived.checks) |checks| try D.failedCheck(ctx, root, checks, cells, null) else null;
+            var flags: [config.table_constraints]bool = @splat(false);
+            var own = false;
+            for (leaf.constraints[0..leaf.constraint_count], 0..) |*constraint, at| {
+                if (constraint.kind != .check or constraint.not_enforced) continue;
+                var shared = false;
+                for (root.constraints[0..root.constraint_count]) |*mine| shared = shared or (mine.kind == .check and types.same(mine.name.slice(), constraint.name.slice()));
+                if (shared) continue;
+                flags[at] = true;
+                own = true;
+            }
+            if (own) {
+                const pool = self.workspace.pool();
+                const mark = poolMark(pool);
+                defer poolRestore(pool, mark);
+                var checks: [config.table_constraints]u16 = @splat(ast.none);
+                const context = self.bindContext(ctx.source, .standard, snap);
+                try B.bindFlaggedChecks(&context, leaf_index, &flags, &checks);
+                var leaf_cells: E.Row = cells.*;
+                if (!sameLayout(root, leaf)) remapRow(root, leaf, cells, &leaf_cells);
+                if (try D.failedCheck(ctx, leaf, &checks, &leaf_cells, failed)) |constraint| failed = constraint;
+            }
+            if (failed) |constraint| return D.routedViolation(&self.session, error.CheckViolation, root, leaf, 0, constraint, cells);
+        }
+
         fn insertOne(self: *Self, slot: u16, ctx: *E.Context, insert: *const B.Insert, values: *const [config.columns]u16, derived: D.Derived, snap: Snapshot) Error!usize {
             // BEFORE ROW triggers and conditional rules see the row before
             // NOT NULL, generated columns and CHECKs (B11 wave 3).
@@ -33265,14 +33299,18 @@ pub fn Database(comptime config: Config) type {
             // Row security checks the new row before NOT NULL and CHECK
             // constraints (ddl-dml, wave 4).
             const secured_row = self.securedTarget(insert.table);
+            // Through a partitioned table the row is routed first, then
+            // the partition's constraints hold (ExecConstraints on the leaf).
+            const routed_checks = target_table.relkind == 'p' and !hooked and !secured_row and auto == null;
             var cells: E.Row = undefined;
             if (auto) |column| {
                 const replacement = try self.mysqlInsertValue(slot, ctx, insert.table, column, values[column]);
                 try D.insertedRowWithValue(ctx, target_table, values, derived, replacement, &cells);
-            } else if (hooked or secured_row) try D.insertedRowDeferred(ctx, target_table, values, derived, &cells) else try D.insertedRow(ctx, target_table, values, derived, &cells);
+            } else if (hooked or secured_row or routed_checks) try D.insertedRowDeferred(ctx, target_table, values, derived, &cells) else try D.insertedRow(ctx, target_table, values, derived, &cells);
             if (hooked and try self.ruleSkips(insert.table, '3', &cells, null, snap)) return 0;
             // A partitioned table routes the row to its partition.
             const table_index = try self.routeRow(slot, insert.table, &cells, snap);
+            if (routed_checks) try self.routedConstraints(ctx, insert.table, table_index, derived, &cells, snap);
             if (hooked) {
                 if (table_index != insert.table and !sameLayout(&self.tables[insert.table], &self.tables[table_index])) {
                     // The partition's triggers see the row in its numbering.
