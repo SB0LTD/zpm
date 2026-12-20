@@ -1309,6 +1309,24 @@ fn relativeSleepClock() !void {
     try quiescent(store);
 }
 
+// A detached read (autocommit SELECT) runs on detachedReadSession:
+// SET default_text_search_config must reach it (tsearch's to_tsvector(text)).
+fn detachedTextSearchConfig() !void {
+    const store = &struct { var static_fixture: Store = undefined; }.static_fixture;
+    store.* = .{};
+    const connection = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    connection.* = .{.store=store,.id=1};
+    var out:DB.Result=.{};
+    var control:sql.ExecutionControl=.{};
+    try check(connection.detachedReadSession(&control,null).text_search_config==DB.textSearchSetting("pg_catalog.english"));
+    try connection.execute("SET default_text_search_config=simple",&out);
+    try check(connection.detachedReadSession(&control,null).text_search_config==DB.textSearchSetting("pg_catalog.simple"));
+    try check(DB.textSearchSetting("pg_catalog.simple")!=DB.textSearchSetting("pg_catalog.english"));
+    try connection.execute("RESET default_text_search_config",&out);
+    try check(connection.detachedReadSession(&control,null).text_search_config==DB.textSearchSetting("pg_catalog.english"));
+    try quiescent(store);
+}
+
 pub fn main() !void {
     try transactions();
     try durability();
@@ -1321,6 +1339,7 @@ pub fn main() !void {
     try savepoints();
     try runningControl();
     try relativeSleepClock();
+    try detachedTextSearchConfig();
     try runningTransactionTimeout();
     try interleavedCommitOwner();
     try xmlInputSetting();

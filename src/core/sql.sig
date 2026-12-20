@@ -37808,6 +37808,13 @@ pub fn Database(comptime config: Config) type {
             return oid;
         }
 
+        /// The session's text_search_config ordinal for a
+        /// default_text_search_config value (also the detached-read
+        /// session's, which db_store fills without installRole).
+        pub fn textSearchSetting(value: []const u8) u8 {
+            return @intFromEnum(text_search_module.settingConfig(value));
+        }
+
         /// current_user / session_user of the next statement, from the
         /// session state (SET ROLE).
         fn installRole(self: *Self) void {
@@ -37822,7 +37829,7 @@ pub fn Database(comptime config: Config) type {
                 Sess.sameInsensitive(state.customValue(&state.values.custom[index]), "escape")
             else
                 false;
-            self.session.text_search_config = @intFromEnum(text_search_module.settingConfig(state.values.text_search_config.slice()));
+            self.session.text_search_config = textSearchSetting(state.values.text_search_config.slice());
             self.session.restricted_relation_kinds = state.values.restricted_relation_kinds;
         }
 
