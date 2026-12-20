@@ -9807,6 +9807,13 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// Schema name of a namespace OID for the system views.
+        /// get_namespace_name_or_temp: this session's temporary schema is
+        /// pg_temp.
+        fn namespaceNameOrTemp(self: *const Self, oid: u32) []const u8 {
+            if (oid != 0 and oid == self.ownTempNamespace()) return "pg_temp";
+            return self.namespaceName(oid);
+        }
+
         fn namespaceName(self: *const Self, oid: u32) []const u8 {
             for (catalog_module.namespaces) |namespace| if (namespace.oid == oid) return namespace.name;
             if (self.tempSpaceOf(oid)) |index| return self.temp_spaces[index].slice();
@@ -24200,12 +24207,17 @@ pub fn Database(comptime config: Config) type {
         /// arguments (an empty schema or name is NULL); null for an object
         /// this catalog does not know.
         noinline fn identifyObject(self: *Self, classoid: u32, oid: u32, sub: i32, snap: Snapshot, out: []u8) Error!?usize {
-            return self.identifyObjectAs(classoid, oid, sub, snap, out, false);
+            return self.identifyObjectAs(classoid, oid, sub, snap, out, false, false);
         }
 
         /// identifyObject; `raw_name` writes the name field unquoted
         /// (pg_event_trigger_dropped_objects' object_name).
-        noinline fn identifyObjectAs(self: *Self, classoid: u32, oid: u32, sub: i32, snap: Snapshot, out: []u8, raw_name: bool) Error!?usize {
+        /// `event`: an event trigger's row (pg_event_trigger_dropped_objects
+        /// with `raw_name`, pg_event_trigger_ddl_commands): the schema column
+        /// names this session's temporary schema pg_temp, as the identity
+        /// does (get_namespace_name_or_temp), and a dropped trigger, rule or
+        /// policy has its table's schema.
+        noinline fn identifyObjectAs(self: *Self, classoid: u32, oid: u32, sub: i32, snap: Snapshot, out: []u8, raw_name: bool, event: bool) Error!?usize {
             var w: CatalogTextWriter = .{ .out = out, .quote_all = self.session.quote_all_identifiers };
             switch (classoid) {
                 CO.class_relation => {
@@ -24225,7 +24237,7 @@ pub fn Database(comptime config: Config) type {
                         if (self.catalog_objects.byName(.composite_type, identity.namespace, identity.name, snap) != null) relkind = 'c';
                         if (sub != 0) return null;
                     }
-                    const schema = self.namespaceName(identity.namespace);
+                    const schema = self.namespaceNameOrTemp(identity.namespace);
                     w.add(switch (relkind) {
                         'r', 'p' => "table",
                         'i', 'I' => "index",
@@ -24239,7 +24251,7 @@ pub fn Database(comptime config: Config) type {
                     });
                     if (column.len != 0) w.add(" column");
                     identityEnd(&w);
-                    w.add(schema);
+                    w.add(if (event) schema else self.namespaceName(identity.namespace));
                     identityEnd(&w);
                     if (raw_name) w.add(identity.name) else w.ident(identity.name);
                     identityEnd(&w);
@@ -24330,11 +24342,11 @@ pub fn Database(comptime config: Config) type {
                     if (!found) if (row_relation) |relation| {
                         var primary: Name = undefined;
                         const identity = self.relationIdentity(relation, &primary) orelse return null;
-                        const schema_name = self.namespaceName(identity.namespace);
+                        const schema_name = self.namespaceNameOrTemp(identity.namespace);
                         const array = row_types.relationOfArrayType(oid) != null;
                         w.add("type");
                         identityEnd(&w);
-                        w.add(schema_name);
+                        w.add(if (event) schema_name else self.namespaceName(identity.namespace));
                         identityEnd(&w);
                         var type_name: [config.name_bytes + 1]u8 = undefined;
                         var type_len: usize = 0;
@@ -24443,9 +24455,12 @@ pub fn Database(comptime config: Config) type {
                     if (table_oid == 0) return null;
                     var primary: Name = undefined;
                     const identity = self.relationIdentity(table_oid, &primary) orelse return null;
-                    const schema = self.namespaceName(identity.namespace);
+                    const schema = self.namespaceNameOrTemp(identity.namespace);
                     w.add(if (classoid == CO.class_rewrite) "rule" else if (classoid == 2620) "trigger" else "policy");
                     identityEnd(&w);
+                    // EventTriggerSQLDropAddObject: a trigger's or policy's
+                    // table's schema (a rule has none).
+                    if (event and raw_name and classoid != CO.class_rewrite) w.add(schema);
                     identityEnd(&w);
                     identityEnd(&w);
                     w.ident(found_name);
@@ -40918,6 +40933,26 @@ pub fn Database(comptime config: Config) type {
         /// Only CREATE FUNCTION and DO check bodies; a DO inside a running
         /// statement is itself a nested statement with its own workspace.
         pub fn routineCheckStatement(self: *Self, text: []const u8) Error!void {
+            return self.routineCheckStatementAt(text, null);
+        }
+
+        /// routineCheckStatement for a statement of a body being created:
+        /// a syntax error keeps its position in the CREATE statement
+        /// (`shift`: the text's offset there; function_parse_error_transpose).
+        pub fn routineCheckStatementAt(self: *Self, text: []const u8, shift: ?usize) Error!void {
+            self.routineCheckText(text) catch |err| {
+                if (shift) |offset| {
+                    const pool = self.workspace.pool();
+                    if (pool.syntax_kind != .none) {
+                        pool.syntax_start += offset;
+                        pool.syntax_end += offset;
+                    }
+                }
+                return err;
+            };
+        }
+
+        fn routineCheckText(self: *Self, text: []const u8) Error!void {
             if (R.classify(text) != null) {
                 var routine: R.Statement = undefined;
                 return R.parse(text, self.workspace.pool(), &routine);
@@ -40968,6 +41003,33 @@ pub fn Database(comptime config: Config) type {
                 return self.routineQueryValue(frame, source[start..end], goal, ty);
             }
             return self.routineValueAs(frame, source, id, mark.len, goal, ty, output);
+        }
+
+        /// The type of a PL/pgSQL expression, bound but not evaluated (a
+        /// RETURN in a function returning a composite type checks it, as
+        /// exec_stmt_return's type_is_rowtype). Null: an expression that is
+        /// a query (typed when it runs); .unknown: a NULL literal.
+        pub fn routineExpressionType(self: *Self, frame: *R.Frame, source: []const u8, start: usize, end: usize) Error!?types.Type {
+            const pool = self.workspace.pool();
+            const mark = poolMark(pool);
+            defer poolRestore(pool, mark);
+            const id = P.parseExpressionAt(source, start, end, pool) catch |err| {
+                if (err == error.Syntax) return null;
+                return err;
+            };
+            for (pool.nodes[mark.len..pool.len]) |*n| switch (n.kind) {
+                .scalar_subquery, .exists_subquery, .in_subquery => return null,
+                .function => if (n.func == .array_subquery) return null,
+                else => {},
+            };
+            if (pool.nodes[id].kind == .null_literal) return .unknown;
+            frame.variables.node_low = mark.len;
+            frame.variables.node_high = pool.len;
+            var context = self.bindContext(source, .standard, self.routine_snap);
+            context.plans = null;
+            context.variables = &frame.variables;
+            const bound = try B.bindRoutineExpression(&context, id, null);
+            return pool.nodes[bound].ty;
         }
 
         /// `SELECT expr` as a statement of the routine: its one value,
@@ -44836,7 +44898,7 @@ pub fn Database(comptime config: Config) type {
             self.seq_snap = snap;
             defer self.seq_snap = saved;
             var length: usize = 13;
-            if (try self.identifyObjectAs(hit.classid, hit.objid, hit.sub, snap, out[13..], which == 0)) |written| {
+            if (try self.identifyObjectAs(hit.classid, hit.objid, hit.sub, snap, out[13..], which == 0, true)) |written| {
                 length += written;
             } else {
                 // Unknown now: type only, the rest NULL.

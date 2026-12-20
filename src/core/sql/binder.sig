@@ -9856,6 +9856,7 @@ pub fn Binder(comptime config: types.Config) type {
 
         fn bindRowFields(context: *const Context, scope: *const Scope, id: u16) Error!void {
             const row = context.node(id);
+            try expandRowStars(context, scope, row);
             var item = row.b;
             while (item != none) : (item = context.node(item).next) {
                 const field_node = context.node(item);
@@ -14603,14 +14604,10 @@ pub fn Binder(comptime config: types.Config) type {
             return left == .row_constructor and right == .scalar_subquery and context.node(n.b).func != .array_subquery;
         }
 
-        /// ROW(...) / (a, b) as a value: an anonymous record of its fields'
-        /// types. Untyped literals stay unknown until a composite target
-        /// types them; an anonymous record keeps them as text.
-        fn bindRecordValue(context: *const Context, scope: *const Scope, id: u16) Error!void {
-            const n = context.node(id);
-            var count: usize = 0;
-            var constant = true;
-            // `t.*` among the fields stands for t's columns (records lane).
+        /// `t.*` among a ROW's fields stands for t's columns (records lane;
+        /// transformRowExpr's ExpandIndirectionStar), in a row value and in a
+        /// row-wise comparison alike.
+        fn expandRowStars(context: *const Context, scope: *const Scope, n: *ast.Node) Error!void {
             if (context.dialect == .postgres) {
                 var link: *u16 = &n.b;
                 while (link.* != none) {
@@ -14650,6 +14647,16 @@ pub fn Binder(comptime config: types.Config) type {
                     link = &current.next;
                 }
             }
+        }
+
+        /// ROW(...) / (a, b) as a value: an anonymous record of its fields'
+        /// types. Untyped literals stay unknown until a composite target
+        /// types them; an anonymous record keeps them as text.
+        fn bindRecordValue(context: *const Context, scope: *const Scope, id: u16) Error!void {
+            const n = context.node(id);
+            var count: usize = 0;
+            var constant = true;
+            try expandRowStars(context, scope, n);
             var item = n.b;
             while (item != none) : (item = context.node(item).next) {
                 // Columns a `t.*` field expanded to are bound already.

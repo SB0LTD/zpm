@@ -811,6 +811,47 @@ fn section_view_temp_schema() !void {
 }
 
 // GENERATED-END
+/// Round 11 (plpgsql lane): RETURNS record, composite RETURN / RETURN NEXT
+/// of record values by position (convert_tuples_by_position), rows assigned
+/// to composite variables (exec_move_row), $n and record.field[...]
+/// targets, FOREACH into several targets, record shapes reused across
+/// loops, unknown statements, reg values into string variables and
+/// ROW(t.*) in row-wise comparisons.
+fn section_r11_records() !void {
+    try reset();
+    try steps(0, &.{
+        .{ "CREATE TYPE pair AS (a int, b text)", "C:CREATE TYPE" },
+        .{ "CREATE FUNCTION r1() RETURNS pair LANGUAGE plpgsql AS $$\nDECLARE r record;\nBEGIN\n  SELECT 1 AS x, 'q'::text AS y INTO r;\n  RETURN r;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "SELECT * FROM r1()", "T:a/23,b/25;1|q C:SELECT 1" },
+        .{ "CREATE FUNCTION r1b() RETURNS pair LANGUAGE plpgsql AS $$\nDECLARE r record;\nBEGIN\n  SELECT 1 AS x, 2 AS y INTO r;\n  RETURN r;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "SELECT * FROM r1b()", "E:42804" },
+        .{ "CREATE FUNCTION r1c() RETURNS pair LANGUAGE plpgsql AS $$\nBEGIN\n  RETURN 1;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "SELECT * FROM r1c()", "E:42804" },
+        .{ "CREATE FUNCTION r2() RETURNS record LANGUAGE plpgsql AS $$\nBEGIN\n  RETURN (1, 'x'::text);\nEND $$", "C:CREATE FUNCTION" },
+        .{ "SELECT r2()", "T:r2/2249;(1,x) C:SELECT 1" },
+        .{ "CREATE FUNCTION r3() RETURNS SETOF pair LANGUAGE plpgsql AS $$\nDECLARE r record;\nBEGIN\n  FOR r IN SELECT * FROM (VALUES (1, 'u'::text), (2, 'v')) v(a, b) ORDER BY a LOOP\n    RETURN NEXT r;\n  END LOOP;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "SELECT * FROM r3()", "T:a/23,b/25;1|u;2|v C:SELECT 2" },
+        .{ "CREATE FUNCTION r4() RETURNS text LANGUAGE plpgsql AS $$\nDECLARE p pair;\nBEGIN\n  p := ROW(5, 'z');\n  RETURN p.a || p.b;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "SELECT r4()", "T:r4/25;5z C:SELECT 1" },
+        .{ "CREATE FUNCTION p1(int) RETURNS int LANGUAGE plpgsql AS $$\nBEGIN\n  $1 := $1 + 1;\n  RETURN $1;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "SELECT p1(4)", "T:p1/23;5 C:SELECT 1" },
+        .{ "CREATE FUNCTION p2() RETURNS text LANGUAGE plpgsql AS $$\nDECLARE r record;\nBEGIN\n  SELECT ARRAY[1,2,3] AS ar INTO r;\n  r.ar[2] := 9;\n  RETURN r.ar::text;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "SELECT p2()", "T:p2/25;{1,9,3} C:SELECT 1" },
+        .{ "CREATE FUNCTION e1() RETURNS text LANGUAGE plpgsql AS $$\nDECLARE x int; y text; acc text := '';\nBEGIN\n  FOREACH x, y IN ARRAY ARRAY[ROW(1, 'a')::pair, ROW(2, 'b')::pair] LOOP\n    acc := acc || x || y;\n  END LOOP;\n  RETURN acc;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "SELECT e1()", "T:e1/25;1a2b C:SELECT 1" },
+        .{ "CREATE FUNCTION e2() RETURNS text LANGUAGE plpgsql AS $$\nDECLARE x int; y int;\nBEGIN\n  FOREACH x, y IN ARRAY ARRAY[1, 2] LOOP\n    RETURN 'loop';\n  END LOOP;\n  RETURN 'none';\nEND $$", "C:CREATE FUNCTION" },
+        .{ "SELECT e2()", "E:42804" },
+        .{ "CREATE FUNCTION l1() RETURNS int LANGUAGE plpgsql AS $$\nDECLARE n int := 0; r record;\nBEGIN\n  FOR k IN 1..6 LOOP\n    FOR r IN SELECT i AS a, 'x'::text AS b FROM generate_series(1, 2) i LOOP\n      n := n + r.a;\n    END LOOP;\n  END LOOP;\n  RETURN n;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "SELECT l1()", "T:l1/23;18 C:SELECT 1" },
+        .{ "CREATE FUNCTION b1() RETURNS int LANGUAGE plpgsql AS $$\nBEGIN\n  foo bar;\n  RETURN 1;\nEND $$", "E:42601" },
+        .{ "CREATE TABLE rr (a int, b text)", "C:CREATE TABLE" },
+        .{ "INSERT INTO rr VALUES (1, 'x'), (2, NULL)", "C:INSERT 0 2" },
+        .{ "CREATE FUNCTION g1() RETURNS text LANGUAGE plpgsql AS $$\nDECLARE s text;\nBEGIN\n  s := 'rr'::regclass;\n  RETURN s;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "SELECT g1()", "T:g1/25;rr C:SELECT 1" },
+        .{ "SELECT p.a, ROW(p.*) = ROW(q.*) FROM rr p JOIN rr q ON p.a = q.a ORDER BY p.a", "T:a/23,?column?/16;1|t;2|\\N C:SELECT 2" },
+    });
+}
+
 
 /// Near lane (round 11, portals_inflight): the portal an OPEN sets up is
 /// visible to the statements its query runs (pg_cursors) and cannot be
@@ -847,6 +888,7 @@ pub fn main() !void {
     try section_var_star();
     try section_view_temp_schema();
     try section_portal_setup();
+    try section_r11_records();
     try check(replayed != 0);
     std.debug.print("plpgsql contract: {d} assertions, {d} records replayed\n", .{ assertions, replayed });
 }
