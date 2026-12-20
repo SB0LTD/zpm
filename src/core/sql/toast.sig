@@ -40,6 +40,13 @@ pub fn relationOfToastIndex(oid: u32) ?u32 {
     return oid - toast_index_base;
 }
 
+/// Whether `oid` is in a derived TOAST table's or index's range. Other
+/// derived OIDs lie above toast_base too (index_catalog's unique index
+/// OIDs from 0xb000_0000), so a bare `oid >= toast_base` is not a test.
+pub fn derived(oid: u32) bool {
+    return relationOfToast(oid) != null or relationOfToastIndex(oid) != null;
+}
+
 /// TOAST_TUPLE_THRESHOLD of 8192-byte blocks.
 const toast_tuple_threshold: i64 = 2032;
 /// SizeofHeapTupleHeader.

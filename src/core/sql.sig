@@ -27008,7 +27008,7 @@ pub fn Database(comptime config: Config) type {
                 if (relation.oid != oid or (relation.view == .pg_database and self.catalog.databases == null)) continue;
                 return .{ .name = @tagName(relation.view), .namespace = catalog_module.catalog_namespace };
             }
-            if (oid >= toast.toast_base) return self.toastIdentity(oid, primary_name);
+            if (toast.derived(oid)) return self.toastIdentity(oid, primary_name);
             var relations: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.visibleRelations(self.seq_snap, &relations);
             for (relations[0..count]) |found| {
@@ -27243,7 +27243,7 @@ pub fn Database(comptime config: Config) type {
             const self: *const Self = @ptrCast(@alignCast(ptr));
             // A derived TOAST table holds nothing here (long values stay in
             // the engine's value storage); its index is a metapage.
-            if (oid >= toast.toast_base) {
+            if (toast.derived(oid)) {
                 var name: Name = .{};
                 _ = self.toastIdentity(oid, &name) orelse return null;
                 const index = toast.relationOfToastIndex(oid) != null;
