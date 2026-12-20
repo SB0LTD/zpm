@@ -18,6 +18,7 @@ const std = @import("std");
 const types = @import("types.sig");
 const temporal = @import("temporal.sig");
 const messages = @import("messages.sig");
+const datetime_decode = @import("datetime_decode.sig");
 const Error = types.Error;
 
 pub const Control = ?*types.ExecutionControl;
@@ -619,7 +620,20 @@ fn fromCharStd(input: []const u8, template: []const u8, out: *Fields, flags: *u8
                         flags.* |= 4;
                         continue;
                     }
-                    if (std.ascii.isAlphabetic(input[s])) return error.InvalidDatetimeFormat;
+                    if (std.ascii.isAlphabetic(input[s])) {
+                        // A fixed-offset abbreviation (EST: -05:00), as
+                        // DCH_TZ's DecodeTimezoneAbbrevPrefix (round 11).
+                        const found = datetime_decode.fixedAbbrevPrefix(input[s..]);
+                        if (found.len == 0) return error.InvalidDatetimeFormat;
+                        s += found.len;
+                        const east: i64 = found.offset;
+                        out.tzsign = if (east < 0) -1 else 1;
+                        const magnitude: i64 = if (east < 0) -east else east;
+                        out.tzh = @divTrunc(magnitude, 3600);
+                        out.tzm = @divTrunc(@mod(magnitude, 3600), 60);
+                        flags.* |= 4;
+                        continue;
+                    }
                 }
                 if (input[s] == '+' or input[s] == '-' or input[s] == ' ') {
                     out.tzsign = if (input[s] == '-') -1 else 1;

@@ -660,6 +660,11 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             ordinal: i64 = 0,
             rows: usize = 0,
             depth: usize = 0,
+            /// The column's own path failed to parse (never ON ERROR's).
+            path_failed: bool = false,
+            /// The path ran: errors now come from the coercion to the
+            /// column type (a domain's CHECK expression is not soft).
+            coercing: bool = false,
         };
 
         fn countEmit(raw: ?*anyopaque, _: JP.Item) Error!bool {
@@ -695,9 +700,17 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
         /// in turn (sibling rows are a UNION, the other siblings' columns
         /// NULL); a row whose nested levels produce nothing is emitted once
         /// with their columns NULL (the parent / child outer join).
+        /// The level's own columns come first, then each NESTED level's
+        /// (the binder's order; round 11 json).
         fn levelRow(state: *TableState, first: u16, base: usize, item: JP.Item, ordinal: i64) Error!void {
-            var column = base;
+            var own: usize = 0;
             var member = first;
+            while (member != none) : (member = node(state.ctx, member).next) {
+                if (node(state.ctx, member).func == .json_table_column) own += 1;
+            }
+            var column = base;
+            var nested_at = base + own;
+            member = first;
             var nested = false;
             while (member != none) : (member = node(state.ctx, member).next) {
                 const n = node(state.ctx, member);
@@ -706,24 +719,22 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
                     column += 1;
                 } else if (n.func == .json_table_nested) {
                     const width = levelWidth(state.ctx, n.b);
-                    @memset(state.cells[column..][0..width], .null_value);
-                    column += width;
+                    @memset(state.cells[nested_at..][0..width], .null_value);
+                    nested_at += width;
                     nested = true;
                 }
             }
             if (!nested) return state.sink.row(state.sink.context, state.cells);
             var emitted = false;
-            column = base;
+            nested_at = base + own;
             member = first;
             while (member != none) : (member = node(state.ctx, member).next) {
                 const n = node(state.ctx, member);
-                if (n.func == .json_table_column) {
-                    column += 1;
-                } else if (n.func == .json_table_nested) {
+                if (n.func == .json_table_nested) {
                     const width = levelWidth(state.ctx, n.b);
-                    if (try nestedRows(state, n, item, column)) emitted = true;
-                    @memset(state.cells[column..][0..width], .null_value);
-                    column += width;
+                    if (try nestedRows(state, n, item, nested_at)) emitted = true;
+                    @memset(state.cells[nested_at..][0..width], .null_value);
+                    nested_at += width;
                 }
             }
             if (!emitted) try state.sink.row(state.sink.context, state.cells);
@@ -851,10 +862,13 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             // RETURNING bytea: the UTF8 text's bytes.
             if (n.ty == .bytea) return .{ .bytea = cell.text };
             // RETURNING varchar(n) / char(n): an over-long result is 22001.
-            return Io.applyTypmod(try Io.cast(cell, .text, n.ty, -1, session), n.ty, n.typmod) catch |err| {
+            const typed = Io.applyTypmod(try Io.cast(cell, .text, n.ty, -1, session), n.ty, n.typmod) catch |err| {
                 if (session.report) |report| if (!report.describes(err)) messages.describeTypmod(report, err, n.ty, n.typmod, 0);
                 return err;
             };
+            // RETURNING a domain: its constraints (round 11 json).
+            if (n.nominal != 0) try value.checkDomain(session, n.nominal, &typed);
+            return typed;
         }
 
         /// An argument of a constructor, evaluated with the output so far
@@ -1115,8 +1129,16 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             const spec = ast.JsonTableColumn.decode(n.integer);
             if (spec.kind == .ordinality) return .{ .integer = ordinal };
             const on_error = onError(state, &spec);
+            state.path_failed = false;
+            state.coercing = false;
             const produced = columnResult(state, n, &spec, item, name, target.ty, target.typmod) catch |err| {
-                if (!catchable(err)) return err;
+                // A RETURNING type's input syntax error (jsonpath's 42601)
+                // is a soft error like any input failure (round 11 json).
+                const input_syntax = err == error.Syntax and !state.path_failed;
+                if (!catchable(err) and !input_syntax) return err;
+                // Division by zero is soft only inside the path (a domain
+                // CHECK expression raises it hard, round 11 json).
+                if (state.coercing and err == error.DivisionByZero) return err;
                 if (on_error == .error_value) {
                     // The target typmod's own message (char(n) lengths,
                     // numeric precision).
@@ -1280,7 +1302,10 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
                 path_text = out.slice();
             }
             var path: JP.P = undefined;
-            path.parse(path_text, session.control) catch |err| return pathFailure(session, err, path_text);
+            path.parse(path_text, session.control) catch |err| {
+                state.path_failed = true;
+                return pathFailure(session, err, path_text);
+            };
             var context: JP.Context = undefined;
             try JP.initItem(&context, &path, item, state.vars, session.control, session);
             context.typed_vars = state.typed_vars;
@@ -1303,11 +1328,14 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             var state_items: ItemCollect = .{ .out = &collected };
             const sink: JP.Sink = .{ .context = &state_items, .emit = itemEmit };
             _ = try JP.run(&context, &sink);
+            state.coercing = true;
             const count = state_items.count;
             if (count == 0) return null;
             try J.endContainer(&collected, header, count);
             // A composite type reads as JSON_QUERY does (transformJsonTableColumn).
-            const formatted = spec.format_json or spec.wrapper != .unspecified or spec.quotes != .unspecified or ty == .json or ty == .jsonb or (ty == .record and typmod > 0);
+            // An array type too (isCompositeType in parse_jsontable.c).
+            const formatted = spec.format_json or spec.wrapper != .unspecified or spec.quotes != .unspecified or ty == .json or ty == .jsonb or (ty == .record and typmod > 0) or
+                (state.table.func != .json_query_function and types.isArray(ty));
             // The first item (after a narrow or a wide container header).
             var items = jsonb.Members.init(collected.written(), 0);
             const first = items.next().?.value;

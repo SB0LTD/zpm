@@ -2475,7 +2475,12 @@ pub fn Engine(comptime config: types.Config) type {
         /// stay local unless the other side is a timestamptz.
         fn instant(ctx: *const Context, kind: formats.DatetimeKind, value: Datetime, other: formats.DatetimeKind) Error!i64 {
             const local: i64 = switch (kind) {
-                .date => (try temporal.dateToTimestamp(@intCast(value.value))),
+                // date2timestamp_opt_overflow: a date beyond the timestamp
+                // range compares as an infinity (round 11 json).
+                .date => temporal.dateToTimestamp(@intCast(value.value)) catch |err| switch (err) {
+                    error.DatetimeFieldOverflow, error.IntegerOverflow => return if (value.value > 0) temporal.timestamp_no_end else temporal.timestamp_no_begin,
+                    else => return err,
+                },
                 .timestamp => value.value,
                 else => return value.value,
             };

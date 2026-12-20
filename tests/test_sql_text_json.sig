@@ -453,6 +453,32 @@ fn jsonFeatures() !void {
     // text-json-time contract covers lengths and bytea).
     try rows("SELECT JSON_ARRAYAGG(1 RETURNING text)", "[1]");
 
+    // Round 11 (json lane), checked against PostgreSQL 18.7.
+    // JSON_ARRAY(query): JSON_ARRAYAGG over its one column, NULLs absent.
+    try rows("SELECT JSON_ARRAY(SELECT i FROM (VALUES (1), (2), (NULL), (4)) foo(i))", "[1, 2, 4]");
+    try meta(0, "json_array", 114, -1);
+    try rows("SELECT JSON_ARRAY(SELECT i FROM (VALUES (3), (1), (NULL), (2)) foo(i) ORDER BY i RETURNING jsonb)", "[1, 2, 3]");
+    try meta(0, "json_array", 3802, -1);
+    try rows("SELECT JSON_ARRAY(WITH x AS (SELECT 1) VALUES (TRUE))", "[true]");
+    try rejects("SELECT JSON_ARRAY(SELECT i, i FROM (VALUES (1)) foo(i))", error.Syntax);
+    // JSON aggregates as window functions.
+    try rows("SELECT i, JSON_ARRAYAGG(i NULL ON NULL RETURNING jsonb) OVER (ORDER BY i DESC) FROM generate_series(1, 3) i ORDER BY i", "1|[3, 2, 1];2|[3, 2];3|[3]");
+    try rows("SELECT k, JSON_OBJECTAGG(k : v ABSENT ON NULL) OVER (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM (VALUES (1, 1), (2, 2)) a(k, v) ORDER BY k", "1|{ \"1\" : 1, \"2\" : 2 };2|{ \"1\" : 1, \"2\" : 2 }");
+    try rejects("SELECT JSON_OBJECTAGG(k : v WITH UNIQUE KEYS) OVER (ORDER BY k) FROM (VALUES (1, 1), (1, 2), (2, 2)) a(k, v)", error.DuplicateJsonObjectKeyValue);
+    // JSON_TABLE: a level's own columns before its NESTED ones; an array
+    // column reads as JSON_QUERY; the row path is a string constant.
+    try rows("SELECT * FROM JSON_TABLE(jsonb '{\"a\": [1], \"c\": 3}', '$' COLUMNS (NESTED PATH '$.a[*]' COLUMNS (x int PATH '$'), c int PATH '$.c'))", "3|1");
+    try meta(0, "c", 23, -1);
+    try rows("SELECT * FROM JSON_TABLE(jsonb '{\"d\": [1, 2]}', '$' COLUMNS (d int[] PATH '$.d'))", "{1,2}");
+    try rejects("SELECT * FROM JSON_TABLE(jsonb '{\"a\": 123}', '$' || '.' || 'a' COLUMNS (foo int))", error.UnsupportedStatement);
+    try rejects("SELECT * FROM JSON_TABLE(jsonb '1', '$' COLUMNS (a int exists empty object on empty))", error.Syntax);
+    // A RETURNING type's input syntax error is soft (NULL ON ERROR).
+    try rows("SELECT JSON_QUERY(jsonb '[{\"a\": 1}]', '$[0]' RETURNING jsonpath)", "NULL");
+    // .datetime(): a fixed-offset zone abbreviation; a date beyond the
+    // timestamp range compares as infinity.
+    try rows("SELECT jsonb_path_query_first('\"2017-03-10T12:34:56.789EST\"', '$.datetime()')", "\"2017-03-10T12:34:56.789-05:00\"");
+    try rows("SELECT jsonb_path_query_first('\"1000000-01-01\"', '$.datetime() > \"2020-01-01 12:00:00\".datetime()')", "true");
+
     // Path evaluation, like_regex and constructors are budgeted.
     try controlled("SELECT jsonb_path_query_array('[\"aab\", \"ab\", \"b\", \"aaab\"]', '$[*] ? (@ like_regex \"^(a|aa)*b$\")')", "[\"aab\", \"ab\", \"b\", \"aaab\"]");
     try controlled("SELECT count(*) FROM jsonb_path_query('{\"a\": [1, 2, 3, 4, 5, 6]}', '$.a[*] ? (@ > 2)')", "4");

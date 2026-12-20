@@ -8115,7 +8115,9 @@ pub fn Parser(comptime config: types.Config) type {
             defer self.leave();
             const context_item = try self.expression();
             try self.expectSymbol(.comma);
-            const path = try self.jsonPathLiteral();
+            // The row path is an a_expr in PostgreSQL's grammar: anything
+            // but a string constant is refused by the binder (round 11).
+            const path = if (self.current.kind == .string) try self.expression() else try self.jsonPathLiteral();
             var list: ArgList = .{};
             if (try self.takeWord("AS")) list.push(self.pool, try self.pool.add(.{ .kind = .function, .func = .json_table_path_name, .name = try self.identifier() }));
             if (try self.takeRaw("passing")) {
@@ -8514,6 +8516,24 @@ pub fn Parser(comptime config: types.Config) type {
         fn jsonConstructor(self: *Self, name: ast.Ident, form: u8) Error!u16 {
             try self.enter();
             defer self.leave();
+            // JSON_ARRAY(select_no_parens [FORMAT JSON] [RETURNING type]):
+            // a sublink aggregating the query's one column, located at the
+            // JSON_ARRAY (transformJsonArrayQueryConstructor; round 11).
+            if (form == 1 and self.mode == .standard and self.queryWord()) {
+                const query_index = try self.query();
+                _ = try self.jsonFormat();
+                var sublink: ast.Node = .{ .kind = .scalar_subquery, .func = .json_array_subquery, .integer = query_index, .cast_type = .json, .typmod = -1,
+                    .text = .{ .start = @intCast(name.span.start + 1), .end = 0, .len = 0 } };
+                if (try self.takeRaw("returning")) {
+                    const type_spec = try self.typeName();
+                    sublink.cast_type = type_spec.ty;
+                    sublink.typmod = type_spec.typmod;
+                    _ = try self.jsonFormat();
+                }
+                try self.expectSymbol(.rparen);
+                self.pool.complex = true;
+                return self.pool.add(sublink);
+            }
             var list: ArgList = .{};
             var flags: i64 = form;
             // JSON_ARRAY defaults to ABSENT ON NULL.
@@ -8563,9 +8583,19 @@ pub fn Parser(comptime config: types.Config) type {
                 }
             }
             if (try self.takeRaw("returning")) {
-                const type_spec = try self.typeName();
-                node.cast_type = type_spec.ty;
-                node.typmod = type_spec.typmod;
+                if (self.tokens.dialect != .postgres or typeWord(self.current) or try self.catalogTypeAhead()) {
+                    const type_spec = try self.typeName();
+                    node.cast_type = type_spec.ty;
+                    node.typmod = type_spec.typmod;
+                } else {
+                    // RETURNING a domain (round 11 json): `qualifier` names
+                    // it, `star` marks it; the binder resolves it.
+                    const named = try self.qualifiedName();
+                    if (named.schema != null or self.isSymbol(.lbracket) or self.isSymbol(.lparen)) return error.UnsupportedStatement;
+                    node.qualifier = named.name;
+                    node.star = true;
+                    node.cast_type = .unknown;
+                }
                 // Bit 9: RETURNING given (else the binder derives it).
                 flags |= 512 | try self.jsonReturningFormat();
             }
@@ -8686,6 +8716,9 @@ pub fn Parser(comptime config: types.Config) type {
                     behavior = .unknown;
                 } else break;
                 try self.expectWord("ON");
+                // EXISTS has json_on_error_clause_opt only: ON EMPTY is a
+                // syntax error at EMPTY (round 11 json).
+                if (spec.kind == .exists and self.rawWord("empty")) return error.Syntax;
                 if (try self.takeRaw("empty")) {
                     if (spec.on_empty != .unspecified or spec.on_error != .unspecified) return error.Syntax;
                     spec.on_empty = behavior;

@@ -1285,7 +1285,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 .function => try self.function(scope, id),
                 .aggregate => return error.UnsupportedStatement,
                 .scalar_subquery => {
-                    if (n.func == .array_subquery) return error.UnsupportedStatement;
+                    if (n.func == .array_subquery or n.func == .json_array_subquery) return error.UnsupportedStatement;
                     try self.query(@intCast(n.integer), scope, false);
                     const block = self.outputBlock(@intCast(n.integer));
                     if (block.count != 1 or isValuesBlock(block) or block.targets.len == 0 or block.targets[0].star) return error.UnsupportedStatement;
