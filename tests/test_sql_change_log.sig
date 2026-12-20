@@ -564,11 +564,13 @@ fn outOfOrderSequences() !void {
     try log.commit(&db, b);
     try log.commit(&db, a);
     try log.commit(&db, d);
-    // r (oid); t, its key index and key constraint (oid + 1..3); t_id_seq;
-    // s; u.
+    // r (oid); t_id_seq (oid + 1: PostgreSQL creates an identity's
+    // sequence before its table); t, its key index and key constraint
+    // (oid + 2..4); s; u.
     try check(log.count == 3 and db.oid_counter == 7);
     try check(try integer(&db, "SELECT oid FROM pg_class WHERE relname = 'r'") == oid);
-    try check(try integer(&db, "SELECT oid FROM pg_class WHERE relname = 't_id_seq'") == oid + 4);
+    try check(try integer(&db, "SELECT oid FROM pg_class WHERE relname = 't_id_seq'") == oid + 1);
+    try check(try integer(&db, "SELECT oid FROM pg_class WHERE relname = 't'") == oid + 2);
     try check(try integer(&db, "SELECT oid FROM pg_class WHERE relname = 'u'") == oid + 6);
     var restarted: DB = .{};
     try log.replay(&restarted);
