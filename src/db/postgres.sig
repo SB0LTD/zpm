@@ -4581,6 +4581,8 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 .drop_policy => "DROP POLICY",
                 .comment => "COMMENT",
                 .create_foreign_data_wrapper => "CREATE FOREIGN DATA WRAPPER",
+                .create_tablespace => "CREATE TABLESPACE",
+                .drop_tablespace => "DROP TABLESPACE",
                 .drop_foreign_data_wrapper => "DROP FOREIGN DATA WRAPPER",
                 .create_server => "CREATE SERVER",
                 .drop_server => "DROP SERVER",

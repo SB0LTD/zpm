@@ -3143,6 +3143,8 @@ pub fn Eval(comptime config: types.Config) type {
                 if (!info) return .{ .boolean = true };
                 return inputErrorRecord(ctx, &.{ .null_value, .null_value, .null_value, .null_value });
             };
+            // regtypein's grammar error (parseTypeString) is not soft yet.
+            if (err == error.Syntax and ((target.kind == .cast and target.cast_type == .regtype) or (target.kind == .function and target.func == .regtype_in))) return err;
             const state = messages.softInputState(err) orelse return err;
             var local_bytes: [512]u8 = undefined;
             var local: messages.Report = .{ .bytes = &local_bytes };

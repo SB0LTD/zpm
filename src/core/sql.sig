@@ -11879,6 +11879,14 @@ pub fn Database(comptime config: Config) type {
                     try self.createServer(slot, source, server, snap);
                     break :blk .create_server;
                 },
+                .create_tablespace => |*spec| blk: {
+                    try self.createTablespace(slot, source, spec, snap);
+                    break :blk .create_tablespace;
+                },
+                .drop_tablespace => |*spec| blk: {
+                    try self.dropTablespace(slot, source, spec, snap);
+                    break :blk .drop_tablespace;
+                },
                 .alter_foreign => |*spec| blk: {
                     try self.alterForeign(slot, source, spec, snap);
                     break :blk switch (spec.kind) {
@@ -16835,7 +16843,7 @@ pub fn Database(comptime config: Config) type {
             // The option loop: an unknown attribute or a repeated one (42601).
             switch (create.bad_option) {
                 .none => {},
-                .unknown => return self.raiseWith(error.Syntax).message("collation attribute \"{s}\" not recognized", .{objectName(source, create.bad_name).slice()}).position(create.bad_name.span.start).raise(),
+                .unknown => return self.raiseWith(error.Syntax).message("collation attribute \"{s}\" not recognized", .{objectName(source, create.bad_name).slice()}).position(create.bad_name.span.start - @intFromBool(create.bad_name.quoted and create.bad_name.span.start != 0)).raise(),
                 .repeat => return self.raiseWith(error.Syntax).message("conflicting or redundant options", .{}).position(create.bad_name.span.start).raise(),
             }
             // LOCALE with LC_COLLATE / LC_CTYPE, FROM with other options (42601).
@@ -21561,6 +21569,83 @@ pub fn Database(comptime config: Config) type {
             if (self.catalog_objects.pendingConflict(&object, snap)) |other| return self.objectPark(slot, other);
             try self.reserveWrites(slot, 1);
             _ = try self.objectInsert(slot, &object, true, snap);
+        }
+
+        /// CREATE TABLESPACE (CreateTableSpace, its order of checks). A RAM
+        /// database keeps no relation files: only allow_in_place_tablespaces'
+        /// in-place form (LOCATION '') is a tablespace here, and placing a
+        /// relation in one changes nothing.
+        fn createTablespace(self: *Self, slot: u16, source: []const u8, spec: *const CO.Tablespace, snap: Snapshot) Error!void {
+            if (!self.statement_outside_block) return self.raiseWith(error.ActiveSqlTransaction).message("CREATE TABLESPACE cannot run inside a transaction block", .{}).raise();
+            var object: O.Object = .{ .kind = .tablespace, .owner = self.session.role };
+            try object.setName(objectName(source, spec.name).slice());
+            const name = object.name.slice();
+            if (!self.privilegedRole(snap)) return self.raiseWith(error.InsufficientPrivilege).message("permission denied to create tablespace \"{s}\"", .{name})
+                .hint("Must be superuser to create a tablespace.", .{}).raise();
+            if (spec.owner) |owner| object.owner = try self.objectRole(source, owner, snap);
+            var location: [256]u8 = undefined;
+            if (spec.location.len > location.len) return self.raiseWith(error.InvalidParameterValue).message("tablespace location \"{s}\" is too long", .{source[spec.location.start..spec.location.end]}).raise();
+            lexer.decodeQuoted(source, spec.location, location[0..spec.location.len]);
+            const path = location[0..spec.location.len];
+            if (std.mem.indexOfScalar(u8, path, '\'') != null) return self.raiseWith(error.InvalidName).message("tablespace location cannot contain single quotes", .{}).raise();
+            const in_place = path.len == 0 and self.inPlaceTablespaces();
+            if (!in_place and (path.len == 0 or path[0] != '/')) return self.raiseWith(error.InvalidObjectDefinition).message("tablespace location must be an absolute path", .{}).raise();
+            if (!in_place) return self.raiseWith(error.UnsupportedStatement).message("tablespace location \"{s}\" is not supported: relations are kept in memory", .{path})
+                .hint("Set allow_in_place_tablespaces and use LOCATION ''.", .{}).raise();
+            if (name.len >= 3 and std.mem.eql(u8, name[0..3], "pg_")) return self.raiseWith(error.ReservedName).message("unacceptable tablespace name \"{s}\"", .{name})
+                .detail("The prefix \"pg_\" is reserved for system tablespaces.", .{}).raise();
+            if (self.catalog_objects.byName(.tablespace, 0, name, snap) != null)
+                return self.raiseWith(error.DuplicateObject).message("tablespace \"{s}\" already exists", .{name}).raise();
+            // tablespace_reloptions: the planner costs and I/O concurrencies.
+            var options: OptionText = .{};
+            for (spec.option_names[0..spec.option_count], spec.option_values[0..spec.option_count]) |ident, value_span| {
+                const option = objectName(source, ident);
+                const real = types.same(option.slice(), "seq_page_cost") or types.same(option.slice(), "random_page_cost");
+                const integer = types.same(option.slice(), "effective_io_concurrency") or types.same(option.slice(), "maintenance_io_concurrency");
+                if (!real and !integer) return self.raiseWith(error.InvalidParameterValue).message("unrecognized parameter \"{s}\"", .{option.slice()}).raise();
+                const value = if (value_span.len == 0) "true" else source[value_span.start..][0..value_span.len];
+                const valid = if (real) (if (std.fmt.parseFloat(f64, value)) |number| number >= 0 else |_| false) else (if (std.fmt.parseInt(i64, value, 10)) |number| number >= 0 and number <= 1000 else |_| false);
+                if (!valid) return self.raiseWith(error.InvalidParameterValue).message("invalid value for {s} option \"{s}\": {s}", .{ if (real) "floating point" else "integer", option.slice(), value }).raise();
+                if (options.len + option.len + value.len + 2 > options.bytes.len) return error.TextCapacity;
+                @memcpy(options.bytes[options.len..][0..option.len], option.slice());
+                options.bytes[options.len + option.len] = '=';
+                @memcpy(options.bytes[options.len + option.len + 1 ..][0..value.len], value);
+                options.len += option.len + value.len + 2;
+                options.bytes[options.len - 1] = 0;
+            }
+            try object.setText(options.slice(), "");
+            object.split = 0;
+            if (self.catalog_objects.pendingConflict(&object, snap)) |other| return self.objectPark(slot, other);
+            try self.reserveWrites(slot, 1);
+            _ = try self.objectInsert(slot, &object, true, snap);
+        }
+
+        /// allow_in_place_tablespaces (a developer option, off by default).
+        fn inPlaceTablespaces(self: *Self) bool {
+            const state = self.sessionState();
+            const index = state.values.findCustom(&state.custom_text, "allow_in_place_tablespaces") orelse return false;
+            return guc_catalog.parseBool(state.customValue(&state.values.custom[index])) orelse false;
+        }
+
+        /// DROP TABLESPACE (DropTableSpace): its owner or a superuser.
+        /// Relations are never placed in one, so it is always empty.
+        fn dropTablespace(self: *Self, slot: u16, source: []const u8, spec: *const CO.DropTablespace, snap: Snapshot) Error!void {
+            if (!self.statement_outside_block) return self.raiseWith(error.ActiveSqlTransaction).message("DROP TABLESPACE cannot run inside a transaction block", .{}).raise();
+            const name = objectName(source, spec.name);
+            const index = self.catalog_objects.byName(.tablespace, 0, name.slice(), snap) orelse {
+                if (spec.if_exists) {
+                    self.notice(.notice).message("tablespace \"{s}\" does not exist, skipping", .{name.slice()}).send();
+                    return;
+                }
+                return self.raiseWith(error.UndefinedObject).message("tablespace \"{s}\" does not exist", .{name.slice()}).raise();
+            };
+            const o = &self.catalog_objects.items[index];
+            if (!self.privilegedRole(snap) and !self.catalog_objects.memberOf(self.session.role, o.owner, true, snap))
+                return self.denied("must be owner of tablespace {s}", .{name.slice()});
+            if (self.catalog_objects.pendingConflict(o, snap)) |other| return self.objectPark(slot, other);
+            if (self.catalog_objects.pendingReference(o.oid, snap)) |other| return self.objectPark(slot, other);
+            try self.reserveWrites(slot, 1);
+            self.objectDelete(slot, index, snap);
         }
 
         /// CREATE SERVER (CreateForeignServer: USAGE on the wrapper, here
@@ -28679,6 +28764,10 @@ pub fn Database(comptime config: Config) type {
                 // are supported. Relations use the implicit placement.
                 try sink.add(&.{ intCell(catalog_module.default_tablespace), nameCell("pg_default"), intCell(CO.bootstrap_role), .null_value, .null_value });
                 try sink.add(&.{ intCell(catalog_module.global_tablespace), nameCell("pg_global"), intCell(CO.bootstrap_role), .null_value, .null_value });
+                // In-place tablespaces (CREATE TABLESPACE ... LOCATION '').
+                for (&self.catalog_objects.items) |*o| if (o.kind == .tablespace and O.visible(o, snapshot)) {
+                    try sink.add(&.{ intCell(o.oid), nameCell(o.name.slice()), intCell(o.owner), .null_value, try optionsCell(o.optionEntries()) });
+                };
                 return true;
             }
             // SQL cannot install foreign tables. FDWs and foreign servers
@@ -37838,7 +37927,9 @@ pub fn Database(comptime config: Config) type {
         /// resolution supports the default public path and an empty explicit
         /// path. Additional schema orderings require resolver support.
         fn searchPath(raw: []const u8, kind: SettingValueKind, out: *Sess.PathText) Error!void {
-            if (kind == .configuration_text and std.mem.trim(u8, raw, " \t\r\n").len == 0) return out.set("");
+            // A whitespace-only list names no schema; the string is kept as
+            // given (set_config('search_path', ' ', ...) shows ' ').
+            if (kind == .configuration_text and std.mem.trim(u8, raw, " \t\r\n").len == 0) return out.set(if (raw.len <= config.search_path_bytes) raw else "");
             if (kind == .string and raw.len == 0) return out.set("\"\"");
             var buffer: [config.search_path_bytes]u8 = undefined;
             var used: usize = 0;
@@ -41386,8 +41477,13 @@ pub fn Database(comptime config: Config) type {
             // nested deeper inside it.
             const staging = self.row_staging;
             self.row_staging = null;
-            const portal = self.portal_staging;
-            self.portal_staging = null;
+            // The portal being set up stays visible to the statements
+            // nested in its query (pg_cursors, PortalDrop's 24000); only
+            // the statement that fills it takes it.
+            const portal: ?*PortalStaging = if (self.portal_staging) |setup| (if (setup.claimed) null else claim: {
+                setup.claimed = true;
+                break :claim setup;
+            }) else null;
             // Routine DDL (CREATE FUNCTION, TRIGGER, RULE ...) runs nested
             // too (T651, B11 wave 5); a non-volatile routine runs none.
             if (read_only and kind != null) return error.UnsupportedStatement;
@@ -47664,6 +47760,7 @@ pub fn Database(comptime config: Config) type {
                         .collation => self.dependentLine(lines, "owner of collation {s}", .{o.name.slice()}),
                         .large_object => self.dependentLine(lines, "owner of large object {d}", .{o.oid}),
                         .event_trigger => self.dependentLine(lines, "owner of event trigger {s}", .{o.name.slice()}),
+                        .tablespace => self.dependentLine(lines, "owner of tablespace {s}", .{o.name.slice()}),
                         .user_mapping => {
                             var described: [3 * config.name_bytes + 64]u8 = undefined;
                             self.dependentLine(lines, "owner of {s}", .{self.mappingDescription(o, snap, &described)});
@@ -48911,6 +49008,8 @@ pub fn Database(comptime config: Config) type {
             /// FROM, which a Result plan cannot scan backward, or locks rows).
             scroll: ?bool = null,
             pinned: bool = false,
+            /// The routine statement filling the portal has taken it.
+            claimed: bool = false,
         };
 
         /// Copies a routine statement's rows into the shared cursor pool as

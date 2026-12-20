@@ -9137,8 +9137,9 @@ pub fn Parser(comptime config: types.Config) type {
                     return self.pool.add(.{ .kind = .column, .name = .{ .span = .{ .start = token.start, .len = token.len }, .len = token.len } });
                 }
                 if (try self.takeWord("NULL")) return self.pool.add(.{ .kind = .null_literal });
-                if (try self.takeWord("TRUE")) return self.pool.add(.{ .kind = .bool_literal, .boolean = true });
-                if (try self.takeWord("FALSE")) return self.pool.add(.{ .kind = .bool_literal, .boolean = false });
+                // TRUE / FALSE keep their token's place (exprLocation of an A_Const).
+                if (try self.takeWord("TRUE")) return self.pool.add(.{ .kind = .bool_literal, .boolean = true, .text = token.quoted() });
+                if (try self.takeWord("FALSE")) return self.pool.add(.{ .kind = .bool_literal, .boolean = false, .text = token.quoted() });
                 if (try self.takeWord("CASE")) return self.caseExpr();
                 if (self.mode == .standard and self.isWord("ROW") and lparenNext(try self.peek())) {
                     try self.advance();
