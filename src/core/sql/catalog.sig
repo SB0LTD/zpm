@@ -1757,6 +1757,24 @@ pub const bootstrap_relations = [_]struct { view: View, oid: u32 }{
     .{ .view = .pg_publication_rel, .oid = 6106 }, .{ .view = .pg_publication_namespace, .oid = 6237 },
 };
 
+/// pg_class.reltype of a system catalog: the row types PostgreSQL fixes
+/// with BKI_ROWTYPE_OID (pg_type.h etc.); the other catalogs' row types
+/// get initdb-assigned OIDs, which this engine does not list (0).
+pub fn bootstrapRowType(relation: u32) u32 {
+    return switch (relation) {
+        1247 => 71, // pg_type
+        1249 => 75, // pg_attribute
+        1255 => 81, // pg_proc
+        1259 => 83, // pg_class
+        1260 => 2842, // pg_authid
+        1261 => 2843, // pg_auth_members
+        1262 => 1248, // pg_database
+        3592 => 4066, // pg_shseclabel
+        6100 => 6101, // pg_subscription
+        else => 0,
+    };
+}
+
 pub fn bootstrapRelationOid(view: View) ?u32 {
     for (bootstrap_relations) |relation| {
         if (relation.view == view) return relation.oid;

@@ -24264,7 +24264,7 @@ pub fn Database(comptime config: Config) type {
 
         fn addressRelkind(self: *const Self, oid: u32, snap: Snapshot) u8 {
             if (self.visibleTableSlot(oid, snap)) |slot| return self.tables[slot].relkind;
-            for (catalog_module.bootstrap_relations) |relation| if (relation.oid == oid) return 'v';
+            for (catalog_module.bootstrap_relations) |relation| if (relation.oid == oid) return 'r';
             for (&self.seqs) |*seq| if (seq.live and seq.oid == oid) return 'S';
             return 'i';
         }
@@ -27838,6 +27838,21 @@ pub fn Database(comptime config: Config) type {
             return count;
         }
 
+        /// pg_class rows of the system catalogs themselves (round 10,
+        /// catalog lane): PostgreSQL's bootstrap OIDs, relkind 'r', heap
+        /// storage, owned by the bootstrap superuser. Generated from
+        /// catalog.bootstrap_relations, nothing stored; listed first, as a
+        /// sequential scan of PostgreSQL's pg_class meets them first.
+        noinline fn bootstrapClassRows(self: *const Self, sink: *X.RowSink) Error!void {
+            for (catalog_module.bootstrap_relations) |relation| {
+                if (relation.view == .pg_database and self.catalog.databases == null) continue;
+                try classRow(sink, relation.oid, @tagName(relation.view), catalog_module.catalog_namespace, 'r', catalog_module.viewColumns(relation.view).len, .{
+                    .has_index = true,
+                    .row_type = catalog_module.bootstrapRowType(relation.oid),
+                });
+            }
+        }
+
         fn compositeCatalogRows(self: *const Self, view: catalog_module.View, snapshot: Snapshot, sink: *X.RowSink) Error!void {
             for (&self.catalog_objects.items) |*object| {
                 if (object.kind != .composite_type or !O.visible(object, snapshot)) continue;
@@ -28147,6 +28162,7 @@ pub fn Database(comptime config: Config) type {
             if (try self.fixedSchemaViewRows(session_values, snapshot, view, sink)) return;
             var relations: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.visibleRelations(snapshot, &relations);
+            if (view == .pg_class) try self.bootstrapClassRows(sink);
             if (view == .pg_class or view == .pg_attribute) try self.compositeCatalogRows(view, snapshot, sink);
             switch (view) {
                 .pg_depend => return self.dependencyRows(session_values, snapshot, pool, relations[0..count], sink),
