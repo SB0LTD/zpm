@@ -40915,8 +40915,13 @@ pub fn Database(comptime config: Config) type {
             // nested deeper inside it.
             const staging = self.row_staging;
             self.row_staging = null;
-            const portal = self.portal_staging;
-            self.portal_staging = null;
+            // The portal being set up stays visible to the statements
+            // nested in its query (pg_cursors, PortalDrop's 24000); only
+            // the statement that fills it takes it.
+            const portal: ?*PortalStaging = if (self.portal_staging) |setup| (if (setup.claimed) null else claim: {
+                setup.claimed = true;
+                break :claim setup;
+            }) else null;
             // Routine DDL (CREATE FUNCTION, TRIGGER, RULE ...) runs nested
             // too (T651, B11 wave 5); a non-volatile routine runs none.
             if (read_only and kind != null) return error.UnsupportedStatement;
@@ -48422,6 +48427,8 @@ pub fn Database(comptime config: Config) type {
             /// FROM, which a Result plan cannot scan backward, or locks rows).
             scroll: ?bool = null,
             pinned: bool = false,
+            /// The routine statement filling the portal has taken it.
+            claimed: bool = false,
         };
 
         /// Copies a routine statement's rows into the shared cursor pool as
