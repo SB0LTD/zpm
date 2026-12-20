@@ -197,6 +197,11 @@ pub const Kind = enum(u8) { role = 1, member = 2, acl = 3, relation = 4, policy 
     /// (pg_inherits for indexes, IndexSetParentIndex): `target` the
     /// partition's index, `grantee` the parent index. No OID of its own.
     index_inherits = 150,
+    // Near lane (round 11): kind 160.
+    /// A tablespace (pg_tablespace row): oid, name, owner, spcoptions in
+    /// text (`name=value` entries). Only in-place tablespaces: a RAM
+    /// database keeps no relation files, so placement changes nothing.
+    tablespace = 160,
     _ };
 
 pub fn encodeMember(words: []const u32, out: []u8) usize {
@@ -1104,6 +1109,22 @@ pub const CreateExtension = struct {
 };
 pub const Drop = struct { names: [list_capacity]Ident = @splat(.{}), count: usize = 0, if_exists: bool = false, cascade: bool = false };
 
+/// CREATE TABLESPACE name [OWNER role] LOCATION 'dir' [WITH (option [=
+/// value], ...)] (CreateTableSpaceStmt).
+pub const tablespace_options: usize = 4;
+pub const Tablespace = struct {
+    name: Ident = .{},
+    owner: ?Grantee = null,
+    location: lexer.Quoted = .{ .start = 0, .end = 0, .len = 0 },
+    option_count: usize = 0,
+    option_names: [tablespace_options]Ident = @splat(.{}),
+    /// The value's token as written (empty: no `= value`).
+    option_values: [tablespace_options]Span = @splat(.{}),
+};
+
+/// DROP TABLESPACE [IF EXISTS] name (one name, no CASCADE).
+pub const DropTablespace = struct { name: Ident = .{}, if_exists: bool = false };
+
 pub const Server = struct {
     name: Ident = .{},
     if_not_exists: bool = false,
@@ -1370,6 +1391,8 @@ pub const Statement = union(enum) {
     comment: Comment,
     create_fdw: Fdw,
     drop_fdw: Drop,
+    create_tablespace: Tablespace,
+    drop_tablespace: DropTablespace,
     /// ALTER FOREIGN DATA WRAPPER / SERVER (round 6, catalog lane).
     alter_foreign: AlterForeign,
     /// CREATE / ALTER / DROP USER MAPPING (round 6, catalog lane).
@@ -1549,6 +1572,7 @@ fn parseStatement(p: *Parser, source: []const u8, dialect: types.Dialect) Error!
             return error.Syntax;
         }
         if (try p.take("server")) return .{ .create_server = try p.server() };
+        if (dialect == .postgres and try p.take("tablespace")) return .{ .create_tablespace = try p.tablespace() };
         if (try p.take("publication")) return .{ .create_publication = try p.publication() };
         if (dialect == .postgres and try p.take("statistics")) return .{ .create_statistics = try p.statistics() };
         if (p.word("subscription")) return error.UnsupportedStatement;
@@ -1687,6 +1711,12 @@ fn parseStatement(p: *Parser, source: []const u8, dialect: types.Dialect) Error!
             return error.Syntax;
         }
         if (try p.take("server")) return .{ .drop_server = try p.dropList() };
+        if (dialect == .postgres and try p.take("tablespace")) {
+            var out: DropTablespace = .{ .if_exists = try p.ifExists() };
+            out.name = try p.ident();
+            try p.finish();
+            return .{ .drop_tablespace = out };
+        }
         if (try p.take("publication")) return .{ .drop_publication = try p.dropList() };
         if (try p.take("extension")) return .{ .drop_extension = try p.dropList() };
         if (p.word("subscription")) return error.UnsupportedStatement;
@@ -3605,6 +3635,31 @@ const Parser = struct {
         return out;
     }
 
+    fn tablespace(self: *Parser) Error!Tablespace {
+        var out: Tablespace = .{ .name = try self.ident() };
+        if (try self.take("owner")) out.owner = try self.grantee();
+        try self.expect("location");
+        out.location = try self.string();
+        if (try self.take("with")) {
+            try self.expectSymbol(.lparen);
+            while (true) {
+                if (out.option_count == tablespace_options) return error.ProgramLimitExceeded;
+                out.option_names[out.option_count] = try self.ident();
+                if (try self.takeSymbol(.eq)) {
+                    const token = self.current;
+                    if (token.kind == .end) return error.Syntax;
+                    out.option_values[out.option_count] = .{ .start = token.start, .len = token.end - token.start };
+                    try self.advance();
+                }
+                out.option_count += 1;
+                if (!try self.takeSymbol(.comma)) break;
+            }
+            try self.expectSymbol(.rparen);
+        }
+        try self.finish();
+        return out;
+    }
+
     fn publication(self: *Parser) Error!Publication {
         var out: Publication = .{ .name = try self.ident() };
         if (try self.take("for")) {
@@ -3943,7 +3998,7 @@ pub fn Objects(comptime config: types.Config) type {
             pub fn optionEntries(self: *const Object) []const u8 {
                 return switch (self.kind) {
                     .server => if (self.flags & server_options != 0) self.text[self.grant_flags..self.text_len] else "",
-                    .fdw, .user_mapping => self.textSlice(),
+                    .fdw, .user_mapping, .tablespace => self.textSlice(),
                     else => "",
                 };
             }
@@ -4616,7 +4671,7 @@ pub fn Objects(comptime config: types.Config) type {
 
         fn checkKey(o: *const Object) Error!void {
             const ok = switch (o.kind) {
-                .role, .fdw, .publication => o.oid != 0 and o.target == 0 and o.grantee == 0 and o.sub == 0,
+                .role, .fdw, .publication, .tablespace => o.oid != 0 and o.target == 0 and o.grantee == 0 and o.sub == 0,
                 .policy, .server => o.oid != 0 and o.grantee == 0 and o.sub == 0,
                 .user_mapping => o.oid >= first_oid and o.target != 0 and o.sub == 0,
                 .domain, .enum_type, .composite_type, .collation, .domain_constraint, .range_type, .multirange_type, .base_type => o.oid != 0 and o.target != 0 and o.grantee == 0 and o.sub == 0,
@@ -4760,6 +4815,7 @@ pub fn Objects(comptime config: types.Config) type {
                 .user_mapping => !has_name and o.target != 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.owner == 0 and o.split == 0 and
                     settingEntriesValid(o.textSlice()),
                 .publication => has_name and o.flags & ~@as(u32, 63) == 0 and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0 and o.owner != 0,
+                .tablespace => has_name and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.split == 0 and o.owner != 0 and settingEntriesValid(o.textSlice()),
                 .statistics => has_name and o.flags != 0 and o.flags & ~all_statistics_kinds == 0 and o.grant_flags == 0 and o.role_count == 0 and
                     o.owner != 0 and o.split == o.text_len and o.text_len >= 2 and o.text_len <= statistics_columns,
                 // A table's column list (prattrs): two-byte attnums.
