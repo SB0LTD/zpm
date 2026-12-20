@@ -899,7 +899,10 @@ fn checkpointAndCopy() !void {
     restored.session_state = &copy_state;
     const slot = try restored.begin();
     try restored.statement(slot, "SELECT count(*) FROM pg_class WHERE relpersistence = 't'", &result, .{});
-    try check(result.row(0)[0].integer == 4);
+    // before_perm, its pkey, after_seq, after_perm, and before_perm's TOAST
+    // table and index (text column): PostgreSQL gives a temporary table's
+    // TOAST relations its persistence, so they count too.
+    try check(result.row(0)[0].integer == 6);
     if (restored.statement(slot, "SELECT * FROM before_perm", &result, .{})) |_| return error.OrphanVisible else |err| try check(err == error.TableNotFound);
     restored.abort(slot);
     const create = try restored.begin();
