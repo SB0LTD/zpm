@@ -12909,7 +12909,12 @@ pub fn Database(comptime config: Config) type {
                         return .{ .name = "", .oid = types.typeOid(data_type), .typmod = typed.typmod, .domain = object.oid };
                     }
                 };
-                const oid = (try self.dependedCompositeOid(&user, snap)) orelse return error.UndefinedObject;
+                const oid = (try self.dependedCompositeOid(&user, snap)) orelse {
+                    // CheckAttributeType: a pseudo-type attribute (42P16).
+                    if (!user.has_schema or types.same(user.schema.slice(), "pg_catalog")) if (B.pseudoTypeName(user.name.slice())) |pseudo|
+                        return self.raiseWith(error.InvalidTableDefinition).message("column \"{s}\" has pseudo-type {s}{s}", .{ identName(source, field.name).slice(), pseudo, if (field.spec.ty != .record) "[]" else "" }).raise();
+                    return error.UndefinedObject;
+                };
                 try self.needTypeUsage(oid, snap);
                 if (field.spec.ty != .record) return .{ .name = "", .oid = types.record_array_oid, .typmod = @intCast(oid) };
                 return .{ .name = "", .oid = oid, .typmod = -1 };
@@ -22563,6 +22568,19 @@ pub fn Database(comptime config: Config) type {
                 if (index.oid != 0 and index.oid == other.oid and !std.mem.eql(u8, index.name.slice(), other.name.slice()))
                     return self.denied("must be owner of index {s}", .{index.name.slice()});
             }
+            // A PRIMARY KEY / UNIQUE / EXCLUDE constraint's index renamed
+            // (ALTER INDEX ... RENAME renames its constraint too).
+            if (!alter.index_rename) return;
+            if (alter.constraint_count != table.constraint_count) {
+                // The implicit single-column primary key's index.
+                const pkey = B.objectName(table.name.slice(), "", "pkey");
+                return self.denied("must be owner of index {s}", .{pkey.slice()});
+            }
+            for (table.constraints[0..table.constraint_count], alter.constraints[0..alter.constraint_count]) |*constraint, *other| {
+                if (constraint.kind != other.kind or (constraint.kind != .primary and constraint.kind != .unique and constraint.kind != .exclusion)) continue;
+                if (!std.mem.eql(u8, constraint.name.slice(), other.name.slice()))
+                    return self.denied("must be owner of index {s}", .{constraint.name.slice()});
+            }
         }
 
         fn needOwner(self: *const Self, table_slot: usize, snap: Snapshot) Error!void {
@@ -28289,6 +28307,8 @@ pub fn Database(comptime config: Config) type {
             domain: u32 = 0,
             /// attoptions (ALTER COLUMN SET (...); tableddl lane).
             options: Cell = .null_value,
+            /// attstorage set by SET STORAGE / STORAGE / LIKE (0: the type's).
+            storage: u8 = 0,
         };
 
         fn attributeRow(sink: *X.RowSink, relation: i64, name: []const u8, data_type: DataType, typmod: i32, ordinal: i64, metadata: AttributeMetadata) Error!void {
@@ -28311,7 +28331,7 @@ pub fn Database(comptime config: Config) type {
                 boolCell(metadata.not_null), boolCell(false), .{ .pg_internal_char = metadata.identity },
                 .{ .pg_internal_char = metadata.generated }, boolCell(metadata.has_expression),
                 intCell(if (metadata.no_collation) 0 else if (metadata.collation != 0) metadata.collation else collation.typeCollation(types.typeOfData(data_type))), intCell(info.len),
-                .{ .pg_internal_char = info.alignment }, .null_value, .{ .pg_internal_char = types.typeStorage(data_type) },
+                .{ .pg_internal_char = info.alignment }, .null_value, .{ .pg_internal_char = if (metadata.storage != 0) metadata.storage else types.typeStorage(data_type) },
                 boolCell(metadata.local), intCell(metadata.inherited_count), metadata.options, .null_value, .{ .pg_internal_char = 0 }, boolCell(false), .null_value, metadata.acl,
             });
         }
@@ -29363,6 +29383,7 @@ pub fn Database(comptime config: Config) type {
                                     .collation = column.collation,
                                     .domain = column.domain,
                                     .options = try self.columnOptionsCell(oid, attnum),
+                                    .storage = self.columnStorageSetting(oid, attnum),
                                 });
                             },
                             .pg_attrdef => if (has_expression) {
@@ -29662,7 +29683,10 @@ pub fn Database(comptime config: Config) type {
                     const key = self.indexKey(scope, table, column, &expressions);
                     names[attnum] = if (key.attribute) |attribute| table.columns[attribute].name else indexExpressionName(scope, key.expression, names[0..attnum]);
                     attnum += 1;
-                    try attributeRow(sink, entry.oid, names[attnum - 1].slice(), key.data_type, key.typmod, @intCast(attnum), .{ .collation = key.collation });
+                    // An index column of a table column has its attstorage
+                    // (ATExecSetStorage carries it to the indexes).
+                    const attstorage: u8 = if (key.attribute) |attribute| self.columnStorageSetting(table.oid, @as(usize, attribute) + 1) else 0;
+                    try attributeRow(sink, entry.oid, names[attnum - 1].slice(), key.data_type, key.typmod, @intCast(attnum), .{ .collation = key.collation, .storage = attstorage });
                 }
                 for (entry.includes()) |column| {
                     const definition = &table.columns[column];
@@ -33388,6 +33412,14 @@ pub fn Database(comptime config: Config) type {
                 try writer.append(&cell);
             }
             return .{ .array = out };
+        }
+
+        /// attstorage a column's settings give (rel_settings "s"; 0: none).
+        fn columnStorageSetting(self: *const Self, oid: anytype, attnum: anytype) u8 {
+            const bytes = self.rel_options.find(@intCast(oid));
+            if (bytes.len == 0) return 0;
+            const value = rel_settings.columnSetting(bytes, @intCast(attnum), 's') orelse return 0;
+            return if (value.len == 1) value[0] else 0;
         }
 
         fn namedSetting(self: *const Self, oid: u32, key: []const u8, name: []const u8) bool {

@@ -4555,7 +4555,7 @@ pub fn Parser(comptime config: types.Config) type {
                 if (self.mode == .standard and self.current.kind == .word and types.keyword(self.current.raw(self.source), serial.word)) {
                     try self.advance();
                     column.type_name = serial.ty;
-                    column.serial = serial.oid;
+                    column.serial = @intCast(serial.oid);
                     break;
                 }
             } else {
@@ -4592,8 +4592,11 @@ pub fn Parser(comptime config: types.Config) type {
                         if (!try self.takeWord("DEFAULT")) {
                             var buffer: [64]u8 = undefined;
                             const word = identText(self.source, try self.identifier(), &buffer) orelse return error.InvalidParameterValue;
-                            for ([_][]const u8{ "plain", "external", "extended", "main" }) |candidate| {
-                                if (types.same(word, candidate)) break;
+                            for ([_][]const u8{ "plain", "external", "extended", "main" }, "pexm") |candidate, letter| {
+                                if (types.same(word, candidate)) {
+                                    column.storage = letter;
+                                    break;
+                                }
                             } else return error.InvalidParameterValue;
                         }
                     }
@@ -4859,6 +4862,7 @@ pub fn Parser(comptime config: types.Config) type {
                         var identity = all;
                         var generated = all;
                         var comments = all;
+                        var storage = all;
                         if (!all) {
                             if (try self.takeWord("DEFAULT") or try self.takeRaw("defaults")) defaults = true
                             else if (try self.takeWord("CONSTRAINT") or try self.takeRaw("constraints")) constraints = true
@@ -4866,7 +4870,8 @@ pub fn Parser(comptime config: types.Config) type {
                             else if (try self.takeWord("IDENTITY")) identity = true
                             else if (try self.takeWord("GENERATED")) generated = true
                             else if (try self.takeRaw("comments")) comments = true
-                            else if (!try self.takeRaw("storage") and !try self.takeRaw("statistics") and !try self.takeRaw("compression")) return error.Syntax;
+                            else if (try self.takeRaw("storage")) storage = true
+                            else if (!try self.takeRaw("statistics") and !try self.takeRaw("compression")) return error.Syntax;
                         }
                         if (defaults) like.defaults = including;
                         if (constraints) like.constraints = including;
@@ -4874,6 +4879,7 @@ pub fn Parser(comptime config: types.Config) type {
                         if (identity) like.identity = including;
                         if (generated) like.generated = including;
                         if (comments) like.comments = including;
+                        if (storage) like.storage = including;
                     }
                     if (out.like != null) out.like_more = like else out.like = like;
                     if (!try self.takeSymbol(.comma)) break;

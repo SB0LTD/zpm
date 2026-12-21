@@ -1104,12 +1104,20 @@ fn roles() !void {
     try expect("SELECT COUNT(*) FROM pg_class c JOIN pg_roles r ON r.oid = c.relowner WHERE r.rolname = 'r_aowner'", "4");
     try as("r_amember");
     try failsMessage("CREATE TABLE r_astranger () INHERITS (r_aparent)", error.InsufficientPrivilege, "must be owner of table r_aparent");
+    // ALTER INDEX ... RENAME names the index (a constraint's or the
+    // implicit primary key's).
+    try as("r_aowner");
+    try run("CREATE TABLE r_akeyed (k int PRIMARY KEY, u int CONSTRAINT r_akeyed_u UNIQUE)");
+    try as("r_amember");
+    try failsMessage("ALTER INDEX r_akeyed_pkey RENAME TO r_ax", error.InsufficientPrivilege, "must be owner of index r_akeyed_pkey");
+    try failsMessage("ALTER INDEX r_akeyed_u RENAME TO r_ax", error.InsufficientPrivilege, "must be owner of index r_akeyed_u");
+    try failsMessage("ALTER TABLE r_akeyed RENAME CONSTRAINT r_akeyed_u TO r_ax", error.InsufficientPrivilege, "must be owner of table r_akeyed");
     const locker = try db.begin();
     try statementFails(locker, "LOCK TABLE r_aparent", error.InsufficientPrivilege);
     try same(if (db.errorReport(error.InsufficientPrivilege)) |report| report.text(.message) else "", "permission denied for table r_aparent");
     db.abort(locker);
     try as("ramsql");
-    try run("DROP TABLE r_achild, r_aparent, r_aparted");
+    try run("DROP TABLE r_achild, r_aparent, r_aparted, r_akeyed");
     try run("REVOKE CREATE ON SCHEMA public FROM r_aowner, r_amember");
     try run("DROP ROLE r_aowner");
     try run("DROP ROLE r_agroup2");

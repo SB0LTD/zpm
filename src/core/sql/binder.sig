@@ -1000,6 +1000,9 @@ pub fn Binder(comptime config: types.Config) type {
             /// extras.reloptions holds the table's settings list after the
             /// statement (rel_settings.sig): the engine records it.
             settings: bool = false,
+            /// ALTER INDEX ... RENAME of a constraint's index: a non-owner
+            /// is told the index's name (RangeVarCallbackForAlterRelation).
+            index_rename: bool = false,
             /// ALTER INDEX parent ATTACH PARTITION child: the child and
             /// parent index OIDs; the table is left as it is (round 7).
             attach_index: ?[2]u32 = null,
@@ -9763,6 +9766,37 @@ pub fn Binder(comptime config: types.Config) type {
             return missingAttribute(context, table, wanted.slice());
         }
 
+        /// The attstorage letter SET STORAGE gives (0: DEFAULT, the type's
+        /// own); null for an option other than STORAGE.
+        fn storageLetter(option: Ast.ColumnOption) ?u8 {
+            return switch (option) {
+                .storage_plain => 'p',
+                .storage_external => 'e',
+                .storage_extended => 'x',
+                .storage_main => 'm',
+                .storage_default => 0,
+                else => null,
+            };
+        }
+
+        /// A column's attstorage: its stored setting (rel_settings "s"),
+        /// else its type's.
+        fn columnStorage(context: *const Context, oid: u32, attnum: usize, data_type: types.DataType) u8 {
+            if (context.rel_options) |pool| if (RS.columnSetting(pool.find(oid), attnum, 's')) |setting| if (setting.len == 1) return setting[0];
+            return types.typeStorage(data_type);
+        }
+
+        /// PostgreSQL's storage_name (errdetail of a storage conflict).
+        fn storageName(letter: u8) []const u8 {
+            return switch (letter) {
+                'p' => "PLAIN",
+                'e' => "EXTERNAL",
+                'x' => "EXTENDED",
+                'm' => "MAIN",
+                else => "???",
+            };
+        }
+
         /// ATExecSetStatistics / ATExecSetStorage ...: a system column is
         /// 0A000, any other missing name 42703.
         fn missingAttribute(context: *const Context, table: []const u8, name: []const u8) Error {
@@ -15507,7 +15541,7 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         /// The pg_catalog pseudo-types (typtype 'p') a column cannot have.
-        fn pseudoTypeName(name: []const u8) ?[]const u8 {
+        pub fn pseudoTypeName(name: []const u8) ?[]const u8 {
             const pseudo = [_][]const u8{ "record", "unknown", "any", "anyelement", "anyarray", "anynonarray", "anyenum", "anyrange", "anymultirange",
                 "anycompatible", "anycompatiblearray", "anycompatiblenonarray", "anycompatiblerange", "anycompatiblemultirange",
                 "cstring", "internal", "language_handler", "fdw_handler", "table_am_handler", "index_am_handler", "tsm_handler",
@@ -24152,6 +24186,7 @@ pub fn Binder(comptime config: types.Config) type {
                         out.extras.relkind = 'p';
                     }
                     out.extras.on_commit = on_commit;
+                    try createStorage(context, create, out, &reloptions);
                     out.extras.reloptions = reloptions;
                     return;
 
@@ -25702,6 +25737,7 @@ pub fn Binder(comptime config: types.Config) type {
                 const out = (try ddlSlot(context)).alter();
                 bound.* = .{ .alter_table = out };
                 alterOfInto(context, slot, .alter_table, out);
+                out.index_rename = true;
                 if (secondary) |at| {
                     out.extras.indexes[at].name = to;
                 } else if (constraint) |at| {
@@ -25842,8 +25878,10 @@ pub fn Binder(comptime config: types.Config) type {
             var sets_defaults = alter.actions.len != 0;
             var has_legacy_options = false;
             for (context.pool.actionsOf(alter.actions)) |*action| {
-                // SET STATISTICS / STORAGE / COMPRESSION store nothing either.
-                const legacy = action.* == .legacy_attribute_options or action.* == .column_option or
+                // SET STATISTICS / COMPRESSION store nothing either; SET
+                // STORAGE of a plain table is kept (attstorage, bindSettings).
+                const kept_storage = action.* == .column_option and kind == 'r' and storageLetter(action.column_option.option) != null;
+                const legacy = action.* == .legacy_attribute_options or (action.* == .column_option and !kept_storage) or
                     (action.* == .column_settings and attverOnly(alter, context, &action.column_settings));
                 has_legacy_options = has_legacy_options or legacy;
                 only_legacy_options = only_legacy_options and legacy;
@@ -25876,7 +25914,11 @@ pub fn Binder(comptime config: types.Config) type {
             for (context.pool.actionsOf(alter.actions)) |*action| switch (action.*) {
                 // AlterTableNamespace moves the table's owned sequences
                 // too: a table that owns one stays outside the subset.
-                .set_schema => if (kind != 'r' or ownsSequence(&context.tables[index]) or context.tables[index].parent != 0 or hasChildren(context, context.tables[index].oid)) return error.UnsupportedStatement,
+                .set_schema => |ident| if (kind != 'r' or ownsSequence(&context.tables[index]) or context.tables[index].parent != 0 or hasChildren(context, context.tables[index].oid)) {
+                    // The table's own schema: nothing moves (a no-op).
+                    const same = if (specifiedNamespace(context, ident)) |target| target == context.tables[index].namespace else |_| false;
+                    if (kind != 'r' or !same) return error.UnsupportedStatement;
+                },
                 .view_options => return error.WrongObjectType,
                 else => {},
             };
@@ -26948,6 +26990,7 @@ pub fn Binder(comptime config: types.Config) type {
             var any = current.len != 0;
             for (context.pool.actionsOf(alter.actions)) |*action| switch (action.*) {
                 .set_persistence, .table_options, .cluster_on, .without_cluster, .replica_identity, .column_settings, .of_type, .not_of => any = true,
+                .column_option => |*option| any = any or storageLetter(option.option) != null,
                 else => {},
             };
             if (!any) return;
@@ -26962,7 +27005,26 @@ pub fn Binder(comptime config: types.Config) type {
                     return .{ .out = &both[at.*] };
                 }
             };
+            // ATExecAlterColumnType: a retyped column takes its new type's
+            // storage.
+            for (out.columns[0..out.count], out.sources[0..out.count], 0..) |*column, origin, position| {
+                if (origin >= entry.column_count or entry.columns[origin].data_type == column.data_type) continue;
+                if (RS.columnSetting(list.slice(), position + 1, 's') == null) continue;
+                var next = Step.swap(&lists, &which, &list);
+                try RS.putColumnSetting(list.slice(), position + 1, 's', null, &next);
+                list = next;
+            }
             for (context.pool.actionsOf(alter.actions)) |*action| switch (action.*) {
+                // ATExecSetStorage: attstorage (DEFAULT: the type's own).
+                .column_option => |*option| if (storageLetter(option.option)) |letter| {
+                    const column_name = toName(context, option.column);
+                    const position = alterColumn(out, column_name.slice()) orelse
+                        return missingAttribute(context, out.name.slice(), column_name.slice());
+                    const own = types.typeStorage(out.columns[position].data_type);
+                    var next = Step.swap(&lists, &which, &list);
+                    try RS.putColumnSetting(list.slice(), position + 1, 's', if (letter == 0 or letter == own) null else &[_]u8{letter}, &next);
+                    list = next;
+                },
                 .set_persistence => |unlogged| {
                     const own = tablePersistence(context, entry);
                     if (own == 't') return fail(context, error.InvalidTableDefinition).message("cannot change logged status of table \"{s}\" because it is temporary", .{entry.name.slice()}).raise();
@@ -27131,6 +27193,60 @@ pub fn Binder(comptime config: types.Config) type {
             return out[0..count];
         }
 
+        /// attstorage of a new table's columns (MergeAttributes): the
+        /// parents' (which must agree, 42804), merged with a LIKE INCLUDING
+        /// STORAGE source's (which must agree too); else the column's own
+        /// STORAGE clause. A setting other than the type's own is kept in
+        /// the table's settings list (rel_settings "s").
+        fn createStorage(context: *const Context, create: *const Ast.CreateTable, out: *const Create, reloptions: *S.RelOptions) Error!void {
+            var like_slots: [2]?usize = .{ null, null };
+            if (create.like) |*like| if (like.storage) {
+                like_slots[0] = (try resolveRelation(context, like.table.schema, like.table.name)).slot;
+            };
+            if (create.like_more) |*like| if (like.storage) {
+                like_slots[1] = (try resolveRelation(context, like.table.schema, like.table.name)).slot;
+            };
+            var parent_slots: [1 + ast.inherit_more]usize = undefined;
+            const parents: []const usize = if (create.inherits != null) try inheritParents(context, create, out.namespace, &parent_slots) else &.{};
+            for (out.columns[0..out.count], 0..) |*column, position| {
+                const name = column.name.slice();
+                var letter: u8 = 0;
+                for (parents) |slot| {
+                    const parent = &context.tables[slot];
+                    const at = definitionColumn(parent.columns[0..parent.column_count], name) orelse continue;
+                    const own = columnStorage(context, parent.oid, @as(usize, at) + 1, parent.columns[at].data_type);
+                    if (letter != 0 and letter != own) return fail(context, error.TypeMismatch).message("inherited column \"{s}\" has a storage parameter conflict", .{name})
+                        .detail("{s} versus {s}", .{ storageName(letter), storageName(own) }).raise();
+                    letter = own;
+                }
+                for (like_slots) |maybe| if (maybe) |slot| {
+                    const source = &context.tables[slot];
+                    const at = definitionColumn(source.columns[0..source.column_count], name) orelse continue;
+                    const own = columnStorage(context, source.oid, @as(usize, at) + 1, source.columns[at].data_type);
+                    if (letter != 0 and letter != own) return fail(context, error.TypeMismatch).message("column \"{s}\" has a storage parameter conflict", .{name})
+                        .detail("{s} versus {s}", .{ storageName(letter), storageName(own) }).raise();
+                    letter = own;
+                };
+                if (letter == 0) for (context.pool.columnDefsOf(create.columns)) |*definition| {
+                    if (definition.storage != 0 and types.same(toName(context, definition.name).slice(), name)) letter = definition.storage;
+                };
+                if (letter == 0 or letter == types.typeStorage(column.data_type)) continue;
+                var prefix: [16]u8 = undefined;
+                const key = RS.columnPrefix(&prefix, 3, position + 1);
+                const letter_bytes = [1]u8{letter};
+                const parts = [_][]const u8{ key, "s=", &letter_bytes };
+                var need: usize = 1;
+                for (parts) |part| need += part.len;
+                if (reloptions.len + need > reloptions.bytes.len) return fail(context, error.ProgramLimitExceeded).message("the storage parameters of one table take more than {d} bytes (a limit of the engine with no option of its own)", .{S.reloptions_capacity}).raise();
+                for (parts) |part| {
+                    @memcpy(reloptions.bytes[reloptions.len..][0..part.len], part);
+                    reloptions.len += @intCast(part.len);
+                }
+                reloptions.bytes[reloptions.len] = 0;
+                reloptions.len += 1;
+            }
+        }
+
         fn sourceColumn(context: *const Context, parents: []const usize, source: InheritedSource) *const V.Column {
             return &context.tables[parents[source.parent]].columns[source.column];
         }
@@ -27188,6 +27304,15 @@ pub fn Binder(comptime config: types.Config) type {
                 const at = definitionColumn(out.columns[0..out.count], name.slice()) orelse
                     return fail(context, error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ name.slice(), out.name.slice() }).raise();
                 const column = &out.columns[at];
+                // A table PRIMARY KEY's columns take an inheritable NOT NULL
+                // (AddRelationNotNullConstraints, 42601).
+                if (element.no_inherit and column.primary_key)
+                    return fail(context, error.Syntax).message("conflicting NO INHERIT declaration for not-null constraint on column \"{s}\"", .{name.slice()}).raise();
+                if (element.no_inherit) for (create.constraints[0..create.constraint_count]) |*constraint| {
+                    if (constraint.kind != .primary) continue;
+                    for (context.pool.namesOf(constraint.columns)) |ident| if (types.same(toName(context, ident).slice(), name.slice()))
+                        return fail(context, error.Syntax).message("conflicting NO INHERIT declaration for not-null constraint on column \"{s}\"", .{name.slice()}).raise();
+                };
                 if (column.not_null and column.not_null_inherited_only) {
                     if (element.no_inherit) return fail(context, error.TypeMismatch).message("cannot define not-null constraint with NO INHERIT on column \"{s}\"", .{name.slice()})
                         .detail("The column has an inherited not-null constraint.", .{}).raise();
