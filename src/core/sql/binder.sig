@@ -5276,9 +5276,11 @@ pub fn Binder(comptime config: types.Config) type {
         /// (func_get_detail, positional; VARIADIC expands; "any" takes
         /// anything, polymorphic inputs must agree): the exact-match score,
         /// null when it is no candidate.
-        fn userAggregateMatch(routine: *const RC.Routine, arg_types: []const ast.Type, unknown: []const bool, resolver: *polymorphic.Resolver) ?usize {
+        fn userAggregateMatch(routine: *const RC.Routine, arg_types: []const ast.Type, unknown: []const bool, variadic_call: bool, resolver: *polymorphic.Resolver) ?usize {
             const params = routine.arg_oids[0..routine.arg_count];
-            const variadic = routine.variadic();
+            // `VARIADIC array` passes the variadic array itself.
+            if (variadic_call and (!routine.variadic() or arg_types.len != params.len)) return null;
+            const variadic = routine.variadic() and !variadic_call;
             if (variadic) {
                 if (arg_types.len < params.len) return null;
             } else if (arg_types.len != params.len) return null;
@@ -5342,14 +5344,23 @@ pub fn Binder(comptime config: types.Config) type {
             var unknown: [config.routine_args]bool = undefined;
             var values: [config.routine_args]u16 = undefined;
             var count: usize = 0;
+            var variadic_call = false;
             var item = n.b;
             while (item != none) : (item = context.node(item).next) {
                 if (count == config.routine_args) return error.UndefinedFunction;
-                try typeExpr(context, &inner, item);
-                const kind = context.node(item).kind;
-                values[count] = item;
-                arg_types[count] = context.node(item).ty;
-                unknown[count] = kind == .text_literal or kind == .null_literal or context.node(item).ty == .unknown;
+                // `VARIADIC array` as the last argument (an unnamed
+                // named_argument marked 1, as in a function call).
+                var value_id = item;
+                const wrapper = context.node(item);
+                if (wrapper.kind == .named_argument and wrapper.integer == 1 and wrapper.name.len == 0 and wrapper.next == none) {
+                    value_id = wrapper.a;
+                    variadic_call = true;
+                }
+                try typeExpr(context, &inner, value_id);
+                const kind = context.node(value_id).kind;
+                values[count] = value_id;
+                arg_types[count] = context.node(value_id).ty;
+                unknown[count] = kind == .text_literal or kind == .null_literal or context.node(value_id).ty == .unknown;
                 count += 1;
             }
             if (n.star and count != 0) return error.Syntax;
@@ -5369,7 +5380,7 @@ pub fn Binder(comptime config: types.Config) type {
                     ordered_named = true;
                     continue;
                 }
-                const score = userAggregateMatch(routine, arg_types[0..count], unknown[0..count], &resolver) orelse continue;
+                const score = userAggregateMatch(routine, arg_types[0..count], unknown[0..count], variadic_call, &resolver) orelse continue;
                 if (best == null or score > best_score) {
                     best = index;
                     best_score = score;
@@ -5389,7 +5400,7 @@ pub fn Binder(comptime config: types.Config) type {
             var array_node: u16 = none;
             var element_tail: u16 = none;
             const params = routine.arg_oids[0..routine.arg_count];
-            const variadic = routine.variadic();
+            const variadic = routine.variadic() and !variadic_call;
             const last_param = if (params.len != 0) params[params.len - 1] else 0;
             n.b = none;
             for (values[0..count], 0..) |value_id, position| {
