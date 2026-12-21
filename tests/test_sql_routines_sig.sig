@@ -762,8 +762,8 @@ fn aggregates() !void {
     // least_agg / cleast_agg): the array is its variadic argument.
     try run("CREATE FUNCTION vleast_accum(anyelement, VARIADIC anyarray) RETURNS anyelement LANGUAGE sql AS 'SELECT least($1, min($2[i])) FROM generate_subscripts($2, 1) g(i)'");
     try run("CREATE AGGREGATE vleast_agg(VARIADIC items anyarray) (stype = anyelement, sfunc = vleast_accum)");
-    try expect("SELECT vleast_agg(a, b) FROM (VALUES (1, 10::int8, 1.5::float8), (2, 20, 2.5)) aggt(a, b, f)", "1");
-    try expect("SELECT vleast_agg(VARIADIC ARRAY[b, a]) FROM (VALUES (1, 10::int8, 1.5::float8), (2, 20, 2.5)) aggt(a, b, f)", "1");
+    try expect("SELECT vleast_agg(b, b + 1) FROM (VALUES (1, 10::int8, 1.5::float8), (2, 20, 2.5)) aggt(a, b, f)", "10");
+    try expect("SELECT vleast_agg(VARIADIC ARRAY[b, b - 15]) FROM (VALUES (1, 10::int8, 1.5::float8), (2, 20, 2.5)) aggt(a, b, f)", "-5");
     try run("DROP AGGREGATE vleast_agg(anyarray)");
     try run("DROP FUNCTION vleast_accum(anyelement, anyarray)");
     // Errors in PostgreSQL's words.
