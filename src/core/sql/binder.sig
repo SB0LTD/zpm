@@ -3694,8 +3694,9 @@ pub fn Binder(comptime config: types.Config) type {
                 n.func = .srf_subscripts;
             }
             n.typmod = -1;
-            // unnest(composite[]): the composite type (records lane).
-            if (unnest and n.ty == .record) n.typmod = context.node(n.b).typmod;
+            // unnest(composite[]): the composite type (records lane);
+            // unnest(tsvector): an anonymous record.
+            if (unnest and n.ty == .record and context.node(n.b).ty != .tsvector) n.typmod = context.node(n.b).typmod;
             // unnest(int2vector[] / oidvector[]): the vectors.
             if (unnest and n.ty == .text and vectorTypmod(context.node(n.b).typmod)) n.typmod = context.node(n.b).typmod;
             n.constant = false;
@@ -10414,7 +10415,10 @@ pub fn Binder(comptime config: types.Config) type {
             if (try dateTimeCall(context, scope, id)) return true;
             if (try numericIncCall(context, scope, id)) return true;
             const n = context.node(id);
-            if (n.kind != .function or n.func != .none or n.b == none) return false;
+            // A range type's name binds its constructors (two or three
+            // arguments); with one argument it is the cast, as
+            // int4range(int4range(1,2)).
+            if (n.kind != .function or (n.func != .none and n.func != .range_constructor) or n.b == none) return false;
             if (n.distinct or n.star or n.order != none or n.window != none or n.c != none) return false;
             if (context.report) |report| if (report.active) return false;
             const arg = n.b;
@@ -11708,6 +11712,10 @@ pub fn Binder(comptime config: types.Config) type {
                         inner.constant = true;
                     } else if (inner.kind == .function and inner.func == .array_constructor and castArrayTarget(target)) {
                         try typeArrayUnderCast(context, scope, n.a, target, n.typmod);
+                    } else if (inner.kind == .function and inner.func == .array_constructor and inner.b != none and types.recordArray(target) and n.typmod > 0) {
+                        // ARRAY[ROW(...)]::domain over composite[]: the rows
+                        // take the composite type (transformTypeCast).
+                        try typeRecordArrayUnderCast(context, scope, n.a, @intCast(n.typmod));
                     } else if (inner.kind == .decimal_literal and (target == .float4 or target == .float8) and lexer.plainDecimal(inner.name.span.slice(context.source))) {
                         // numeric -> float8 is float8in of the numeric's text,
                         // so a float-cast literal is parsed as a float directly
@@ -14759,7 +14767,14 @@ pub fn Binder(comptime config: types.Config) type {
             if (context.dialect != .postgres) return error.UnsupportedStatement;
             const oid = (try compositeNamed(context, n.name, n.qualifier)) orelse return error.UnsupportedStatement;
             const array_type = types.arrayType(.record).?;
-            try typeExpr(context, scope, n.a);
+            // ARRAY[ROW(...), ...]::composite[]: transformTypeCast passes the
+            // array type to transformArrayExpr, so each row is coerced to
+            // the composite type (coerce_record_to_complex), not cast at
+            // run time from an anonymous record.
+            if (context.node(n.a).kind == .function and context.node(n.a).func == .array_constructor and context.node(n.a).b != none)
+                try typeRecordArrayUnderCast(context, scope, n.a, oid)
+            else
+                try typeExpr(context, scope, n.a);
             const inner = context.node(n.a);
             if (types.recordArray(inner.ty)) {
                 if (inner.typmod > 0 and inner.typmod != @as(i64, oid)) return error.CannotCoerce;
@@ -14769,6 +14784,46 @@ pub fn Binder(comptime config: types.Config) type {
             n.ty = array_type;
             n.constant = isConstant(context, n.a);
             n.collation = collation.none_oid;
+        }
+
+        /// ARRAY[...] under a cast to an array of composite type `oid`
+        /// (transformArrayExpr with the cast's type): row constructors are
+        /// coerced to the composite field by field, other elements convert
+        /// as to the composite, written sub-arrays take the same type.
+        fn typeRecordArrayUnderCast(context: *const Context, scope: *const Scope, id: u16, oid: u32) Error!void {
+            const array_type = types.arrayType(.record).?;
+            var first = context.node(id).b;
+            var previous: u16 = none;
+            var item = first;
+            while (item != none) {
+                const next = context.node(item).next;
+                const child = context.node(item);
+                var converted = item;
+                if (child.kind == .function and child.func == .array_constructor and child.b != none) {
+                    try typeRecordArrayUnderCast(context, scope, item, oid);
+                } else if (child.kind == .row_constructor) {
+                    try bindRecordValue(context, scope, item);
+                    converted = try convertRecord(context, item, .record, @intCast(oid), .explicit);
+                } else {
+                    try typeExpr(context, scope, item);
+                    converted = if (types.recordArray(context.node(item).ty))
+                        try convertRecordArray(context, item, array_type, @intCast(oid), .explicit)
+                    else
+                        try convertRecord(context, item, .record, @intCast(oid), .explicit);
+                }
+                if (converted != item) {
+                    context.node(converted).next = next;
+                    context.node(item).next = none;
+                    if (previous == none) first = converted else context.node(previous).next = converted;
+                }
+                previous = converted;
+                item = next;
+            }
+            const n = context.node(id);
+            n.b = first;
+            n.ty = array_type;
+            n.typmod = @intCast(oid);
+            n.constant = listConstant(context, n.b);
         }
 
         /// `x::composite` (typmod: its OID, -1 for `record`): a row
@@ -15084,6 +15139,13 @@ pub fn Binder(comptime config: types.Config) type {
                     1 => .{ .index = 1, .ty = .int4, .typmod = -1, .name = "n" },
                     else => null,
                 };
+            }
+            if (n.kind == .function and n.func == .srf_unnest and n.ty == .record and n.b != none and context.node(n.b).ty == .tsvector) {
+                for (tsvector_unnest_fields, 0..) |field, index| {
+                    const hit = if (name) |wanted| types.same(field.name, wanted) else index == want;
+                    if (hit) return .{ .index = index, .ty = field.ty, .typmod = -1, .name = field.name };
+                }
+                return null;
             }
             if (n.kind == .function and n.func == .srf_aclexplode) {
                 for (acl_explode_fields, 0..) |field, index| {
@@ -20872,8 +20934,18 @@ pub fn Binder(comptime config: types.Config) type {
             const argument = context.node(call.b).ty;
             if (argument == .unknown) return error.AmbiguousFunction;
             if (multirange_module.isMultirange(argument)) return rangeOfMultirange(argument);
+            // unnest(tsvector) (tsvector_unnest): the record (lexeme text,
+            // positions int2[], weights text[]) per lexeme.
+            if (argument == .tsvector) return .record;
             return types.elementType(argument) orelse error.UndefinedFunction;
         }
+
+        /// The fields of unnest(tsvector)'s record (pg_proc's OUT parameters).
+        const tsvector_unnest_fields = [_]struct { name: []const u8, ty: ast.Type }{
+            .{ .name = "lexeme", .ty = .text },
+            .{ .name = "positions", .ty = types.arrayType(.int2).? },
+            .{ .name = "weights", .ty = types.arrayType(.text).? },
+        };
 
         /// unnest(anyarray, anyarray [, ...]) in FROM (B11 wave 4): one
         /// element type per argument into `out`; returns the count.

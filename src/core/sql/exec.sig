@@ -1929,12 +1929,56 @@ pub fn Exec(comptime config: types.Config) type {
             fn unnestSetRows(ctx: *const E.Context, call: *const ast.Node, sink: regex_eval.RegexEval(config, E).Sink) Error!void {
                 var value = try E.eval(ctx, call.b);
                 if (value == .null_value) return;
+                if (value == .tsvector) return tsvectorSetRows(ctx, &value, sink);
                 if (value == .multirange) value = try types_ext_eval.TypesExt(config, E).rangesArray(&value);
                 var reader = V.Arrays.Reader.init(value.array.slice());
                 var element: V.Cell = undefined;
                 while (reader.next(&element)) {
                     try ctx.session.checkpoint();
                     if (!try sink.row(sink.context, &element)) return;
+                }
+            }
+
+            /// unnest(tsvector) in a select list (tsvector_unnest): per lexeme
+            /// the record (lexeme, positions, weights), as tsvectorRows in
+            /// FROM (both arrays NULL without positions).
+            fn tsvectorSetRows(ctx: *const E.Context, document: *const V.Cell, sink: regex_eval.RegexEval(config, E).Sink) Error!void {
+                const TS = Io.TextSearch;
+                var vector: TS.Vector = undefined;
+                try TS.readVector(document.tsvector.slice(), &vector);
+                const weight_names = [_][]const u8{ "D", "C", "B", "A" };
+                const int2_array = types.dataTypeOf(types.arrayType(.int2).?);
+                const text_array = types.dataTypeOf(types.arrayType(.text).?);
+                for (vector.entries[0..vector.count]) |entry| {
+                    try ctx.session.checkpoint();
+                    var out: V.Text = .{};
+                    var builder = try Io.recordBuilder(&out, types.record_oid, ctx.session);
+                    errdefer builder.discard();
+                    try builder.append(.text, -1, &.{ .text = try Io.textIn(vector.lexeme(entry), ctx.session) });
+                    const positions = vector.positionsOf(entry);
+                    if (positions.len == 0) {
+                        const absent: V.Cell = .null_value;
+                        try builder.append(int2_array, -1, &absent);
+                        try builder.append(text_array, -1, &absent);
+                    } else {
+                        var numbers: V.Text = .{};
+                        var number_writer = try V.Arrays.Writer.begin(&numbers, &.{ .element = .smallint, .ndim = 1, .dims = .{ @intCast(positions.len), 0, 0, 0, 0, 0 } });
+                        for (positions) |position| {
+                            const cell: V.Cell = .{ .integer = position & 0x3fff };
+                            try number_writer.append(&cell);
+                        }
+                        var weights: V.Text = .{};
+                        var weight_writer = try V.Arrays.Writer.begin(&weights, &.{ .element = .text, .ndim = 1, .dims = .{ @intCast(positions.len), 0, 0, 0, 0, 0 } });
+                        for (positions) |position| {
+                            const cell = try E.textCell(weight_names[position >> 14]);
+                            try weight_writer.append(&cell);
+                        }
+                        try builder.append(int2_array, -1, &.{ .array = numbers });
+                        try builder.append(text_array, -1, &.{ .array = weights });
+                    }
+                    try Io.finishRecord(&builder, ctx.session);
+                    const cell: V.Cell = .{ .record = out };
+                    if (!try sink.row(sink.context, &cell)) return;
                 }
             }
 
