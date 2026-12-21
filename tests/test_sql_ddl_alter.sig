@@ -689,9 +689,32 @@ fn columnOptionsAndTiming() !void {
     // checks require (42703, 22023, 42804).
     try quiet("ALTER TABLE u ALTER COLUMN b SET STATISTICS 100");
     try quiet("ALTER TABLE u ALTER COLUMN b SET STATISTICS 20000");
-    try quiet("ALTER TABLE u ALTER COLUMN b SET STORAGE EXTERNAL");
-    try quiet("ALTER TABLE u ALTER COLUMN a SET STORAGE PLAIN");
     try quiet("ALTER TABLE u ALTER COLUMN b SET COMPRESSION pglz, ALTER COLUMN b SET COMPRESSION default");
+    // SET STORAGE is kept (attstorage; DEFAULT is the type's own), and
+    // an index column shows its table column's.
+    const storage = "SELECT attname, attstorage FROM pg_attribute WHERE attrelid = 'u'::regclass AND attnum > 0 ORDER BY attnum";
+    try run("ALTER TABLE u ALTER COLUMN b SET STORAGE EXTERNAL");
+    try run("ALTER TABLE u ALTER COLUMN a SET STORAGE PLAIN");
+    try expect(storage, "a|p;b|e");
+    try run("CREATE INDEX u_b ON u(b)");
+    try expect("SELECT attstorage FROM pg_attribute WHERE attrelid = 'u_b'::regclass", "e");
+    try run("ALTER TABLE u ALTER COLUMN b SET STORAGE DEFAULT");
+    try expect(storage, "a|p;b|x");
+    try run("ALTER TABLE u ALTER COLUMN b SET STORAGE MAIN");
+    // CREATE TABLE ... STORAGE, LIKE INCLUDING STORAGE and inheritance
+    // (MergeAttributes), with their conflicts (42804).
+    try run("CREATE TABLE us(a TEXT STORAGE EXTERNAL, b TEXT)");
+    try expect("SELECT attname, attstorage FROM pg_attribute WHERE attrelid = 'us'::regclass AND attnum > 0 ORDER BY attnum", "a|e;b|x");
+    try run("CREATE TABLE ul(LIKE u INCLUDING STORAGE)");
+    try expect("SELECT attname, attstorage FROM pg_attribute WHERE attrelid = 'ul'::regclass AND attnum > 0 ORDER BY attnum", "a|p;b|m");
+    try run("CREATE TABLE ui() INHERITS (u)");
+    try expect("SELECT attname, attstorage FROM pg_attribute WHERE attrelid = 'ui'::regclass AND attnum > 0 ORDER BY attnum", "a|p;b|m");
+    try run("CREATE TABLE ux2(a INT, b TEXT)");
+    try rejectsSaying("CREATE TABLE ue() INHERITS (u, ux2)", error.TypeMismatch, "inherited column \"b\" has a storage parameter conflict", "MAIN versus EXTENDED", "SELECT count(*) FROM pg_class WHERE relname = 'ue'", "0");
+    try rejectsSaying("CREATE TABLE ue(LIKE ux2 INCLUDING STORAGE) INHERITS (u)", error.TypeMismatch, "column \"b\" has a storage parameter conflict", "MAIN versus EXTENDED", "SELECT count(*) FROM pg_class WHERE relname = 'ue'", "0");
+    try run("ALTER TABLE ul ALTER COLUMN b TYPE varchar");
+    try expect("SELECT attstorage FROM pg_attribute WHERE attrelid = 'ul'::regclass AND attname = 'b'", "x");
+    try sameState(&.{ storage, "SELECT attrelid::regclass, attname, attstorage FROM pg_attribute WHERE attrelid IN ('us'::regclass, 'ul'::regclass, 'ui'::regclass) AND attnum > 0 ORDER BY 1, 2" });
     try rejects("ALTER TABLE u ALTER COLUMN b SET STATISTICS -2", error.InvalidParameterValue, "SELECT count(*) FROM u", "0");
     try rejects("ALTER TABLE u ALTER COLUMN a SET STORAGE EXTERNAL", error.TypeMismatch, "SELECT count(*) FROM u", "0");
     try rejects("ALTER TABLE u ALTER COLUMN b SET STORAGE fast", error.InvalidParameterValue, "SELECT count(*) FROM u", "0");

@@ -1480,6 +1480,9 @@ pub fn Ast(comptime config: types.Config) type {
             not_null_name: ?Ident = null,
             /// NOT NULL NO INHERIT.
             not_null_no_inherit: bool = false,
+            /// STORAGE { PLAIN | EXTERNAL | EXTENDED | MAIN }: attstorage
+            /// p e x m (0: not written, or DEFAULT).
+            storage: u8 = 0,
             /// PARTITION OF column options: no type was written (round 2,
             /// partitioning lane); the column must exist in the parent.
             options_only: bool = false,
@@ -1576,6 +1579,8 @@ pub fn Ast(comptime config: types.Config) type {
             identity: bool = false,
             generated: bool = false,
             comments: bool = false,
+            /// INCLUDING STORAGE: the source columns' attstorage.
+            storage: bool = false,
         };
 
         pub const PartitionStrategy = enum { none, range, list, hash };

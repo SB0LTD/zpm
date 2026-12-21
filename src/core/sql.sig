@@ -28137,6 +28137,8 @@ pub fn Database(comptime config: Config) type {
             domain: u32 = 0,
             /// attoptions (ALTER COLUMN SET (...); tableddl lane).
             options: Cell = .null_value,
+            /// attstorage set by SET STORAGE / STORAGE / LIKE (0: the type's).
+            storage: u8 = 0,
         };
 
         fn attributeRow(sink: *X.RowSink, relation: i64, name: []const u8, data_type: DataType, typmod: i32, ordinal: i64, metadata: AttributeMetadata) Error!void {
@@ -28159,7 +28161,7 @@ pub fn Database(comptime config: Config) type {
                 boolCell(metadata.not_null), boolCell(false), .{ .pg_internal_char = metadata.identity },
                 .{ .pg_internal_char = metadata.generated }, boolCell(metadata.has_expression),
                 intCell(if (metadata.no_collation) 0 else if (metadata.collation != 0) metadata.collation else collation.typeCollation(types.typeOfData(data_type))), intCell(info.len),
-                .{ .pg_internal_char = info.alignment }, .null_value, .{ .pg_internal_char = types.typeStorage(data_type) },
+                .{ .pg_internal_char = info.alignment }, .null_value, .{ .pg_internal_char = if (metadata.storage != 0) metadata.storage else types.typeStorage(data_type) },
                 boolCell(metadata.local), intCell(metadata.inherited_count), metadata.options, .null_value, .{ .pg_internal_char = 0 }, boolCell(false), .null_value, metadata.acl,
             });
         }
@@ -29210,6 +29212,7 @@ pub fn Database(comptime config: Config) type {
                                     .collation = column.collation,
                                     .domain = column.domain,
                                     .options = try self.columnOptionsCell(oid, attnum),
+                                    .storage = self.columnStorageSetting(oid, attnum),
                                 });
                             },
                             .pg_attrdef => if (has_expression) {
@@ -29509,7 +29512,10 @@ pub fn Database(comptime config: Config) type {
                     const key = self.indexKey(scope, table, column, &expressions);
                     names[attnum] = if (key.attribute) |attribute| table.columns[attribute].name else indexExpressionName(scope, key.expression, names[0..attnum]);
                     attnum += 1;
-                    try attributeRow(sink, entry.oid, names[attnum - 1].slice(), key.data_type, key.typmod, @intCast(attnum), .{ .collation = key.collation });
+                    // An index column of a table column has its attstorage
+                    // (ATExecSetStorage carries it to the indexes).
+                    const attstorage: u8 = if (key.attribute) |attribute| self.columnStorageSetting(table.oid, @as(usize, attribute) + 1) else 0;
+                    try attributeRow(sink, entry.oid, names[attnum - 1].slice(), key.data_type, key.typmod, @intCast(attnum), .{ .collation = key.collation, .storage = attstorage });
                 }
                 for (entry.includes()) |column| {
                     const definition = &table.columns[column];
@@ -33082,6 +33088,14 @@ pub fn Database(comptime config: Config) type {
                 try writer.append(&cell);
             }
             return .{ .array = out };
+        }
+
+        /// attstorage a column's settings give (rel_settings "s"; 0: none).
+        fn columnStorageSetting(self: *const Self, oid: anytype, attnum: anytype) u8 {
+            const bytes = self.rel_options.find(@intCast(oid));
+            if (bytes.len == 0) return 0;
+            const value = rel_settings.columnSetting(bytes, @intCast(attnum), 's') orelse return 0;
+            return if (value.len == 1) value[0] else 0;
         }
 
         fn namedSetting(self: *const Self, oid: u32, key: []const u8, name: []const u8) bool {
