@@ -714,6 +714,12 @@ fn columnOptionsAndTiming() !void {
     try rejectsSaying("CREATE TABLE ue(LIKE ux2 INCLUDING STORAGE) INHERITS (u)", error.TypeMismatch, "column \"b\" has a storage parameter conflict", "MAIN versus EXTENDED", "SELECT count(*) FROM pg_class WHERE relname = 'ue'", "0");
     // A PRIMARY KEY column's NOT NULL is inheritable (42601).
     try rejectsSaying("CREATE TABLE unn(a int, PRIMARY KEY (a), NOT NULL a NO INHERIT)", error.Syntax, "conflicting NO INHERIT declaration for not-null constraint on column \"a\"", null, "SELECT count(*) FROM pg_class WHERE relname = 'unn'", "0");
+    // SET SCHEMA to the table's own schema moves nothing (a table that
+    // owns a sequence too).
+    try run("CREATE TABLE usq(id serial)");
+    try run("ALTER TABLE usq SET SCHEMA public");
+    try run("INSERT INTO usq DEFAULT VALUES");
+    try expect("SELECT n.nspname, u.id FROM usq u, pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relname = 'usq'", "public|1");
     // CheckAttributeType: a composite type's pseudo-type attribute.
     try rejectsSaying("CREATE TYPE upt AS (u unknown)", error.InvalidTableDefinition, "column \"u\" has pseudo-type unknown", null, "SELECT count(*) FROM pg_type WHERE typname = 'upt'", "0");
     try run("ALTER TABLE ul ALTER COLUMN b TYPE varchar");

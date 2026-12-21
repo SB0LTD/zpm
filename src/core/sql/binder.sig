@@ -25738,7 +25738,11 @@ pub fn Binder(comptime config: types.Config) type {
             for (context.pool.actionsOf(alter.actions)) |*action| switch (action.*) {
                 // AlterTableNamespace moves the table's owned sequences
                 // too: a table that owns one stays outside the subset.
-                .set_schema => if (kind != 'r' or ownsSequence(&context.tables[index]) or context.tables[index].parent != 0 or hasChildren(context, context.tables[index].oid)) return error.UnsupportedStatement,
+                .set_schema => |ident| if (kind != 'r' or ownsSequence(&context.tables[index]) or context.tables[index].parent != 0 or hasChildren(context, context.tables[index].oid)) {
+                    // The table's own schema: nothing moves (a no-op).
+                    const same = if (specifiedNamespace(context, ident)) |target| target == context.tables[index].namespace else |_| false;
+                    if (kind != 'r' or !same) return error.UnsupportedStatement;
+                },
                 .view_options => return error.WrongObjectType,
                 else => {},
             };
