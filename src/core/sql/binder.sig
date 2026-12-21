@@ -5611,7 +5611,7 @@ pub fn Binder(comptime config: types.Config) type {
             // arguments may not read a lower level (check_agg_arguments).
             var direct: u16 = none;
             var direct_count: usize = 0;
-            var level = if (ast.orderedSetAggregate(n.agg) and n.a != none and context.node(n.a).kind == .aggregate_input) blk: {
+            var level = if (ast.orderedSetAggregate(n.agg) and n.a != none and context.node(n.a).kind == .function and context.node(n.a).func == .aggregate_input) blk: {
                 const input = context.node(n.a);
                 direct_count = ast.AggregateInput.decode(input.integer).values;
                 direct = input.b;
