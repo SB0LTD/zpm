@@ -8813,6 +8813,7 @@ pub fn Parser(comptime config: types.Config) type {
                 if(self.isWord("ROWS") or self.isWord("GROUPS") or self.isWord("RANGE")) {
                     spec.framed=true;spec.frame=if(self.isWord("ROWS")) .rows else if(self.isWord("GROUPS")) .groups else .range;
                     try self.advance();const between=try self.takeWord("BETWEEN");
+                    spec.between=between;
                     spec.start=try self.frameBound(owner);
                     if(between) {try self.expectWord("AND");spec.end=try self.frameBound(owner);}
                     if(spec.start.kind==.unbounded_following or spec.end.kind==.unbounded_preceding or @intFromEnum(spec.end.kind)<@intFromEnum(spec.start.kind)) return error.WindowingError;

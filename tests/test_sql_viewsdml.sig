@@ -524,9 +524,27 @@ fn deparseRound12() !void {
     try expect("SELECT pg_get_viewdef('r12_fv'::regclass, true)", " SELECT f1,\n    f4\n   FROM r12_f() t(f1, f4);");
     try run("CREATE VIEW r12_fo AS SELECT * FROM r12_f() WITH ORDINALITY AS z(a, b, ord)");
     try expect("SELECT pg_get_viewdef('r12_fo'::regclass, true)", " SELECT a,\n    b,\n    ord\n   FROM r12_f() WITH ORDINALITY z(a, b, ord);");
-    try run("DROP VIEW r12_gs, r12_un, r12_fv, r12_fo");
+    for ([_][]const u8{ "DROP VIEW r12_gs", "DROP VIEW r12_un", "DROP VIEW r12_fv", "DROP VIEW r12_fo" }) |statement| try run(statement);
     try run("DROP FUNCTION r12_f()");
     try run("DROP TABLE r12_ft");
+    // Window functions over inline windows (get_windowfunc_expr): the
+    // frame as written, offsets without their implicit casts.
+    try run("CREATE VIEW r12_w AS SELECT i, sum(i) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) AS sum_rows FROM generate_series(1, 10) i");
+    try expect("SELECT pg_get_viewdef('r12_w'::regclass, true)", " SELECT i,\n    sum(i) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) AS sum_rows\n   FROM generate_series(1, 10) i(i);");
+    try run("CREATE VIEW r12_w2 AS SELECT i, row_number() OVER (PARTITION BY i % 2 ORDER BY i DESC) AS rn FROM generate_series(1, 4) i");
+    try expect("SELECT pg_get_viewdef('r12_w2'::regclass, true)", " SELECT i,\n    row_number() OVER (PARTITION BY (i % 2) ORDER BY i DESC) AS rn\n   FROM generate_series(1, 4) i(i);");
+    try run("DROP VIEW r12_w");
+    try run("DROP VIEW r12_w2");
+    // REFRESH against the view's unique indexes (matview).
+    try run("CREATE TABLE r12_mf (a int, b int)");
+    try run("INSERT INTO r12_mf VALUES (1, 10)");
+    try run("CREATE MATERIALIZED VIEW r12_mv AS SELECT * FROM r12_mf");
+    try run("CREATE UNIQUE INDEX r12_mv_a_idx ON r12_mv (a)");
+    try run("INSERT INTO r12_mf SELECT * FROM r12_mf");
+    try fails("REFRESH MATERIALIZED VIEW r12_mv", "could not create unique index \"r12_mv_a_idx\"", "Key (a)=(1) is duplicated.", null);
+    try fails("REFRESH MATERIALIZED VIEW CONCURRENTLY r12_mv", "new data for materialized view \"r12_mv\" contains duplicate rows without any null columns", "Row: (1,10)", null);
+    try expect("SELECT count(*) FROM r12_mv", "1");
+    try run("DROP TABLE r12_mf CASCADE");
 }
 
 pub fn main() !void {

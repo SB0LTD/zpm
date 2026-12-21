@@ -32406,7 +32406,87 @@ pub fn Database(comptime config: Config) type {
             }
             try self.truncateSlot(slot, index, snap, .refresh_rows);
             if (!refresh.with_data) return 0;
-            return self.fillFromPlan(slot, index, source, refresh.plan, snap);
+            const count = try self.fillFromPlan(slot, index, source, refresh.plan, snap);
+            try self.refreshUnique(index, refresh.concurrently, snap);
+            return count;
+        }
+
+        /// The new rows of a refreshed materialized view against its
+        /// unique indexes: REFRESH rebuilds them (_bt_load's `could not
+        /// create unique index`); CONCURRENTLY first refuses new data
+        /// with two equal rows without nulls (refresh_by_match_merge),
+        /// then a duplicate key is the index insert's 23505.
+        noinline fn refreshUnique(self: *Self, index: usize, concurrently: bool, snap: Snapshot) Error!void {
+            const table = &self.tables[index];
+            var any = false;
+            for (table.indexes[0..table.index_count]) |*unique| any = any or unique.unique;
+            if (!any) return;
+            // The statement's own rows, written under its command id.
+            const after: Snapshot = .{ .csn = snap.csn, .slot = snap.slot, .epoch = snap.epoch, .cid = snap.cid +% 1 };
+            var scratch: S.VersionRowScratch = undefined;
+            var other_scratch: S.VersionRowScratch = undefined;
+            var pass: usize = @intFromBool(!concurrently);
+            while (pass < 2) : (pass += 1) {
+                for (0..table.row_high) |row| {
+                    if (table.rows[row].newest == 0) continue;
+                    const version = S.visibleAt(table, row, after) orelse continue;
+                    try self.session.checkpoint();
+                    const cells = S.borrowVersionRow(table, version, &scratch);
+                    for (table.indexes[0..table.index_count], 0..) |*unique, which| {
+                        if (!unique.unique) continue;
+                        switch (try S.indexUniqueCheck(table, which, cells, @intCast(row), after, self.session.control)) {
+                            .free, .wait => continue,
+                            .taken => {},
+                        }
+                        if (pass == 1) {
+                            if (concurrently) return self.uniqueViolation(index, .{ .index = which }, cells);
+                            return self.uniqueCreateViolation(table, unique.name.slice(), unique.keyColumns(), cells);
+                        }
+                        // CONCURRENTLY's duplicate check: an equal row with
+                        // no null column.
+                        var nulls = false;
+                        for (cells[0..table.column_count]) |*cell| nulls = nulls or cell.* == .null_value;
+                        if (nulls) continue;
+                        for (0..table.row_high) |other_row| {
+                            if (other_row == row or table.rows[other_row].newest == 0) continue;
+                            const other_version = S.visibleAt(table, other_row, after) orelse continue;
+                            const other = S.borrowVersionRow(table, other_version, &other_scratch);
+                            var equal = true;
+                            for (0..table.column_count) |column| equal = equal and V.compare(&cells[column], &other[column]) == 0;
+                            if (equal) return self.refreshDuplicateRows(table, cells);
+                        }
+                    }
+                }
+            }
+        }
+
+        /// `new data for materialized view "mv" contains duplicate rows
+        /// without any null columns`, DETAIL `Row: (1,10)` (record_out).
+        noinline fn refreshDuplicateRows(self: *Self, table: *const S.Table, cells: *const E.Row) Error {
+            const record_text = @import("sql/record.sig");
+            _ = self.raiseWith(error.CardinalityViolation).message("new data for materialized view \"{s}\" contains duplicate rows without any null columns", .{table.name.slice()});
+            var text: [1024]u8 = undefined;
+            var used: usize = 0;
+            text[0] = '(';
+            used = 1;
+            var buffer: [Io.format_bytes]u8 = undefined;
+            const complete = for (cells[0..table.column_count], 0..) |*cell, column| {
+                if (column != 0) {
+                    if (used == text.len) break false;
+                    text[used] = ',';
+                    used += 1;
+                }
+                const formatted = Io.format(cell, false, &self.session, &buffer) catch break false;
+                record_text.appendQuoted(&text, &used, formatted) catch break false;
+            } else true;
+            if (complete and used < text.len) {
+                text[used] = ')';
+                used += 1;
+                self.messages.put(.detail, "Row: ");
+                self.messages.append(.detail, text[0..used]);
+            }
+            _ = self.amendFailure(error.CardinalityViolation).schema(self.namespaceName(table.namespace)).table(table.name.slice());
+            return error.CardinalityViolation;
         }
 
         /// AccessExclusive already stabilizes the table. Retire its latest

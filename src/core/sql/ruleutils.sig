@@ -1429,7 +1429,8 @@ pub fn Ruleutils(comptime config: types.Config) type {
         fn expr(self: *Self, scope: *const Scope, id: u16) Error!void {
             if (id == none) return error.UnsupportedStatement;
             const n = self.node(id);
-            if (n.window != none or n.order != none or n.within_group) return error.UnsupportedStatement;
+            if (n.order != none or n.within_group) return error.UnsupportedStatement;
+            if (n.window != none) return self.windowFunction(scope, id);
             switch (n.kind) {
                 .null_literal, .text_literal => try setType(n, R.UNKNOWN, -1),
                 .bool_literal => try setType(n, R.BOOL, -1),
@@ -1798,6 +1799,104 @@ pub fn Ruleutils(comptime config: types.Config) type {
             if (types.same(name.slice(), "localtime")) return R.TIME;
             if (types.same(name.slice(), "current_time")) return R.TIMETZ;
             return null;
+        }
+
+        /// transformWindowFuncCall: a window function or an aggregate over
+        /// an inline window (no WINDOW clause name), its FILTER, the
+        /// window's keys and its frame offsets (transformFrameOffset: ROWS
+        /// and GROUPS take bigint, RANGE the in_range type of its one
+        /// ORDER BY key: an untyped offset of a date/time key is an
+        /// interval).
+        fn windowFunction(self: *Self, scope: *const Scope, id: u16) Error!void {
+            const n = self.node(id);
+            if (n.kind != .function or n.func != .none or n.distinct or n.window >= self.pool.window_len) return error.UnsupportedStatement;
+            const spec = &self.pool.windows[n.window];
+            if (spec.direct or spec.base != null or spec.definition != null) return error.UnsupportedStatement;
+            const name = self.ident(n.name);
+            if (n.qualifier.len != 0 and !types.same(self.ident(n.qualifier).slice(), "pg_catalog")) return error.UnsupportedStatement;
+            const window = n.window;
+            const filter = n.c;
+            const arg_count = blk: {
+                var count: usize = 0;
+                var item = n.b;
+                while (item != none) : (item = self.node(item).next) count += 1;
+                break :blk count;
+            };
+            const ranking = [_][]const u8{ "row_number", "rank", "dense_rank", "percent_rank", "cume_dist" };
+            var handled = false;
+            for (ranking) |candidate| if (types.same(name.slice(), candidate)) {
+                if (arg_count != 0 or n.star) return error.UnsupportedStatement;
+                try setType(n, if (candidate[0] == 'p' or candidate[0] == 'c') R.FLOAT8 else R.INT8, -1);
+                handled = true;
+            };
+            if (!handled and (types.same(name.slice(), "lag") or types.same(name.slice(), "lead") or types.same(name.slice(), "first_value") or
+                types.same(name.slice(), "last_value") or types.same(name.slice(), "nth_value") or types.same(name.slice(), "ntile")))
+            {
+                if (n.star or arg_count == 0) return error.UnsupportedStatement;
+                const ntile = types.same(name.slice(), "ntile");
+                const nth = types.same(name.slice(), "nth_value");
+                const shifts = name.slice()[0] == 'l' and name.slice().len <= 4;
+                const most: usize = if (ntile) 1 else if (nth) 2 else if (shifts) 3 else 1;
+                if (arg_count > most or (nth and arg_count != 2)) return error.UnsupportedStatement;
+                try self.expr(scope, n.b);
+                if (ntile) {
+                    try self.coerce(&n.b, R.INT4, -1);
+                    try setType(n, R.INT4, -1);
+                } else {
+                    const value = self.node(n.b);
+                    if (typeOf(value) == R.UNKNOWN) return error.UnsupportedStatement;
+                    var slot: *u16 = &value.next;
+                    var position: usize = 1;
+                    while (slot.* != none) : (position += 1) {
+                        try self.expr(scope, slot.*);
+                        // lag / lead's offset is integer, the default the
+                        // value's type (nth_value's n integer).
+                        try self.coerce(slot, if (position == 1) R.INT4 else typeOf(self.node(n.b)), -1);
+                        slot = &self.node(slot.*).next;
+                    }
+                    try setType(n, typeOf(self.node(n.b)), typmodOf(self.node(n.b)));
+                }
+                handled = true;
+            }
+            if (!handled) {
+                // An aggregate as a window function.
+                n.window = none;
+                n.c = none;
+                defer {
+                    self.node(id).window = window;
+                    self.node(id).c = filter;
+                }
+                try self.function(scope, id);
+                if (n.integer != 2) return error.UnsupportedStatement;
+            }
+            if (filter != none) {
+                if (handled) return error.UnsupportedStatement;
+                try self.expr(scope, filter);
+                try self.coerceBool(&self.node(id).c);
+            }
+            for (self.pool.partitionOf(spec)) |key| try self.expr(scope, key);
+            const order = self.pool.orderOf(spec);
+            for (order) |*key| try self.expr(scope, key.expr);
+            if (!spec.framed) return;
+            for ([_]*Ast.FrameBound{ &spec.start, &spec.end }) |bound| {
+                if (bound.offset == none) continue;
+                try self.expr(scope, bound.offset);
+                const offset = typeOf(self.node(bound.offset));
+                const target: u32 = switch (spec.frame) {
+                    .rows, .groups => R.INT8,
+                    .range => blk: {
+                        if (order.len != 1) return error.UnsupportedStatement;
+                        const key = typeOf(self.node(order[0].expr));
+                        if (offset != R.UNKNOWN) break :blk offset;
+                        break :blk switch (key) {
+                            R.DATE, R.TIMESTAMP, R.TIMESTAMPTZ, R.TIME, R.TIMETZ => R.INTERVAL,
+                            else => key,
+                        };
+                    },
+                    else => return error.UnsupportedStatement,
+                };
+                try self.coerce(&bound.offset, target, -1);
+            }
         }
 
         fn function(self: *Self, scope: *const Scope, id: u16) Error!void {
@@ -2576,6 +2675,94 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     }
                 }
                 try self.out.byte(')');
+                // get_windowfunc_expr_helper: FILTER, then OVER (...).
+                if (n.window != none) {
+                    if (n.c != none) {
+                        try self.add(" FILTER (WHERE ");
+                        try self.expr(n.c, false);
+                        try self.out.byte(')');
+                    }
+                    try self.add(" OVER ");
+                    try self.windowSpec(&self.rules.pool.windows[n.window]);
+                }
+            }
+
+            /// get_rule_windowspec of an inline window: PARTITION BY,
+            /// ORDER BY and a written frame (get_window_frame_options).
+            fn windowSpec(self: *Printer, spec: *const Ast.Window) Error!void {
+                try self.out.byte('(');
+                var space = false;
+                const partition = self.rules.pool.partitionOf(spec);
+                if (partition.len != 0) {
+                    try self.add("PARTITION BY ");
+                    for (partition, 0..) |key, position| {
+                        if (position != 0) try self.add(", ");
+                        try self.windowKey(key);
+                    }
+                    space = true;
+                }
+                const order = self.rules.pool.orderOf(spec);
+                if (order.len != 0) {
+                    if (space) try self.out.byte(' ');
+                    try self.add("ORDER BY ");
+                    for (order, 0..) |*key, position| {
+                        if (position != 0) try self.add(", ");
+                        try self.windowKey(key.expr);
+                        try self.rules.orderOptions(self, key);
+                    }
+                    space = true;
+                }
+                if (spec.framed) {
+                    if (space) try self.out.byte(' ');
+                    try self.add(switch (spec.frame) {
+                        .range => "RANGE ",
+                        .groups => "GROUPS ",
+                        else => "ROWS ",
+                    });
+                    if (spec.between) try self.add("BETWEEN ");
+                    try self.frameBound(spec.start);
+                    if (spec.between) {
+                        try self.add("AND ");
+                        try self.frameBound(spec.end);
+                    }
+                    try self.add(switch (spec.exclude) {
+                        .current_row => "EXCLUDE CURRENT ROW ",
+                        .group => "EXCLUDE GROUP ",
+                        .ties => "EXCLUDE TIES ",
+                        .no_others => "",
+                    });
+                    // The trailing space goes.
+                    self.out.len -= 1;
+                }
+                try self.out.byte(')');
+            }
+
+            fn frameBound(self: *Printer, bound: Ast.FrameBound) Error!void {
+                switch (bound.kind) {
+                    .unbounded_preceding => try self.add("UNBOUNDED PRECEDING "),
+                    .unbounded_following => try self.add("UNBOUNDED FOLLOWING "),
+                    .current_row => try self.add("CURRENT ROW "),
+                    .preceding, .following => {
+                        try self.expr(bound.offset, false);
+                        try self.add(if (bound.kind == .preceding) " PRECEDING " else " FOLLOWING ");
+                    },
+                }
+            }
+
+            /// get_rule_sortgroupclause of a window key: a constant with
+            /// its type, a column bare, anything else parenthesized when
+            /// it is a function call (or when not pretty).
+            fn windowKey(self: *Printer, id: u16) Error!void {
+                const n = self.node(id);
+                if (!n.collate_clause) switch (n.kind) {
+                    .column => return self.expr(id, true),
+                    .int_literal, .decimal_literal, .text_literal, .bool_literal, .null_literal => return self.constant(id, 1),
+                    else => {},
+                };
+                const paren = self.flags.paren or n.kind == .function;
+                if (paren) try self.out.byte('(');
+                try self.expr(id, true);
+                if (paren) try self.out.byte(')');
             }
 
             /// FuncExpr / RelabelType casts: an implicit cast shows only

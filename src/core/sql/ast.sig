@@ -1944,6 +1944,8 @@ pub fn Ast(comptime config: types.Config) type {
             partition_start:u16=0,partition_count:usize=0,
             order_start:u16=0,order_count:usize=0,
             frame:Frame=.default,
+            /// `BETWEEN start AND end` was written (ruleutils prints it so).
+            between:bool=false,
             start:FrameBound=.{.kind=.unbounded_preceding},end:FrameBound=.{},
             exclude:Exclusion=.no_others,
         };
