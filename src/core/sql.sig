@@ -9330,8 +9330,15 @@ pub fn Database(comptime config: Config) type {
                 self.cascade_count = 0;
                 self.cascade_used = 0;
             }
+            // Items found but still depended on in this run: one gone at
+            // its retry was taken by a later listed item (performMultiple
+            // Deletions: an object already in the deletion set is no
+            // error), as a partition named before its partitioned table
+            // whose foreign key references that table.
+            var deferred: [config.drop_list_items]bool = undefined;
             restart: while (true) {
                 done = @splat(false);
+                deferred = @splat(false);
                 remaining = list.count;
                 var dropped_any = false;
                 // An object named twice is dropped once: PostgreSQL collects the
@@ -9395,11 +9402,14 @@ pub fn Database(comptime config: Config) type {
                             // (a parent listed before its children).
                             if (err == error.DependentObjects) {
                                 if (failure == null) failure = err;
+                                deferred[index] = true;
                                 continue;
                             }
                             // Found in the RESTRICT pass, gone now: an earlier
-                            // item's cascade dropped it.
-                            if (cascaded and err == error.TableNotFound) {
+                            // item's cascade dropped it. Likewise an item
+                            // deferred above that another listed item's drop
+                            // took with it.
+                            if ((cascaded or (deferred[index] and dropped_any)) and err == error.TableNotFound) {
                                 self.clearMessages();
                                 done[index] = true;
                                 remaining -= 1;

@@ -609,6 +609,27 @@ fn dropLists() !void {
     try expect("SELECT count(*) FROM dc", "0");
     try exec("DROP TABLE dp, dc");
     try empty();
+    // A partitioned table whose foreign key references itself, dropped with
+    // its partition in either order (PostgreSQL collects the listed objects
+    // first; one already being deleted is no error). The partition alone
+    // stays 2BP01: the key's clone depends on it.
+    for ([_][]const u8{ "DROP TABLE sfp, sfc1", "DROP TABLE sfc1, sfp" }) |drop| {
+        try exec("CREATE TABLE sfp (a INT PRIMARY KEY, f INT REFERENCES sfp) PARTITION BY LIST (a)");
+        try exec("CREATE TABLE sfc1 PARTITION OF sfp FOR VALUES IN (1)");
+        try fails("DROP TABLE sfc1", error.DependentObjects, "cannot drop table sfc1 because other objects depend on it");
+        try exec(drop);
+        try fails("SELECT * FROM sfp", error.TableNotFound, null);
+        try fails("SELECT * FROM sfc1", error.TableNotFound, null);
+        try empty();
+    }
+    // Inheritance children listed after or before their parent.
+    for ([_][]const u8{ "DROP TABLE ip2, ic2", "DROP TABLE ic2, ip2" }) |drop| {
+        try exec("CREATE TABLE ip2 (a INT)");
+        try exec("CREATE TABLE ic2 () INHERITS (ip2)");
+        try exec(drop);
+        try fails("SELECT * FROM ic2", error.TableNotFound, null);
+        try empty();
+    }
 }
 
 /// SERIAL in a table created unqualified in the search path's schema:
