@@ -39482,10 +39482,25 @@ pub fn Database(comptime config: Config) type {
             return false;
         }
 
+        /// A routine naming the row type (or its array type) of a relation
+        /// in any temporary schema.
+        fn temporaryRoutineSignature(self: *const Self, routine: *const RC.Routine) bool {
+            if (self.temporaryRowTypeAny(routine.return_oid)) return true;
+            for (routine.arg_oids[0..routine.arg_count]) |arg| if (self.temporaryRowTypeAny(arg)) return true;
+            for (routine.out_oids[0..routine.out_count]) |out| if (self.temporaryRowTypeAny(out)) return true;
+            return false;
+        }
+
+        fn temporaryRowTypeAny(self: *const Self, oid: u32) bool {
+            const relation = row_types.relationOfRowType(oid) orelse row_types.relationOfArrayType(oid) orelse return false;
+            for (self.tables[0..]) |*table| if (table.live and table.oid == relation) return self.temporaryNamespace(table.namespace);
+            return false;
+        }
+
         /// A permanent definition depends on temporary schema `namespace`:
         /// a table or view column of one of its collations or of a
         /// temporary relation's row type (or an array of it), a field of a
-        /// composite type, or a routine's or cast's type, of such a row
+        /// composite type, or a cast's type, of such a row
         /// type. PostgreSQL drops such columns, views, types and routines
         /// when the session ends; here the transaction that makes the
         /// dependency fails at COMMIT / PREPARE (0A000) instead, so no
@@ -39494,12 +39509,8 @@ pub fn Database(comptime config: Config) type {
             if (namespace == 0) return false;
             const tx = &self.txs[slot];
             const snap: Snapshot = .{ .csn = self.csn, .slot = slot, .epoch = tx.epoch, .cid = tx.cid +% 1 };
-            for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
-                if (!routine.live or routine.stamp.deleted(snap)) continue;
-                if (self.temporaryRowType(routine.return_oid, namespace)) return true;
-                for (routine.arg_oids[0..routine.arg_count]) |arg| if (self.temporaryRowType(arg, namespace)) return true;
-                for (routine.out_oids[0..routine.out_count]) |out| if (self.temporaryRowType(out, namespace)) return true;
-            }
+            // A routine naming a temporary row type is itself temporary
+            // (temporaryRoutineObject): dropped with the schema, never durable.
             for (self.objects.casts[0..self.objects.casts_end]) |*cast| {
                 if (!cast.live or cast.stamp.deleted(snap)) continue;
                 if (self.temporaryRowType(cast.source, namespace) or self.temporaryRowType(cast.target, namespace)) return true;
@@ -39537,10 +39548,15 @@ pub fn Database(comptime config: Config) type {
             return false;
         }
 
-        /// A routine-catalog object (trigger or rule) of a temporary table.
+        /// A routine-catalog object (trigger or rule) of a temporary table,
+        /// or a routine whose signature names a temporary table's row type
+        /// (or its array type): PostgreSQL drops such a function with the
+        /// temporary schema at session end (its pg_depend entry on the
+        /// type), so it is never durable here; dropTable's CASCADE over
+        /// routines naming the row type removes it with the table.
         pub fn temporaryRoutineObject(self: *const Self, class: tg.Class, index: usize) bool {
             return switch (class) {
-                .routine => false,
+                .routine => self.temporaryRoutineSignature(&self.objects.routines[index]),
                 .trigger => self.temporaryOid(self.objects.triggers[index].table_oid),
                 .rule => self.temporaryOid(self.objects.rules[index].table_oid),
                 // A cast is durable even when a temporary table uses it.
@@ -43683,6 +43699,9 @@ pub fn Database(comptime config: Config) type {
                 // final query returns one assignment-coercible column each.
                 if (!final_seen) return error.InvalidFunctionDefinition;
                 if (!analyzable) return;
+                // One record column (`SELECT (a, b)`): check_sql_fn_retval
+                // takes it as the row; its fields are checked per call.
+                if (final_count == 1 and final_type == .record and definition.kind != 'p') return;
                 if (final_count != definition.out_count or final_type == null) return error.InvalidFunctionDefinition;
                 for (final_types[0..final_count], definition.out_oids[0..final_count]) |result, oid| {
                     const wanted = self.typeOfOid(oid);
@@ -49937,6 +49956,14 @@ pub fn Database(comptime config: Config) type {
                     return if (err == error.InvalidFunctionDefinition) error.TypeMismatch else err;
                 return sink.call(sink.ptr, &row);
             }
+            // One record column for several result columns (a function with
+            // OUT parameters whose body returns `SELECT (a, b)`): its fields
+            // by position, each of the column's own type (PostgreSQL's
+            // convert_tuples_by_position).
+            if (capture.rows != 0 and capture.count == 1 and columns.len > 1 and capture.tys[0] == .record) {
+                if (capture.cells[0] != .null_value) try self.spreadReturnedRow(capture.cells[0].record.slice(), columns, &row);
+                return sink.call(sink.ptr, &row);
+            }
             if (capture.rows != 0) {
                 if (capture.count != columns.len) return error.TypeMismatch;
                 for (columns, 0..) |*column, position| {
@@ -49948,6 +49975,29 @@ pub fn Database(comptime config: Config) type {
                 }
             }
             try sink.call(sink.ptr, &row);
+        }
+
+        /// convert_tuples_by_position: a returned row's fields into the
+        /// query's columns (42804 when the count or a field type differs).
+        fn spreadReturnedRow(self: *Self, bytes: []const u8, columns: []const V.Column, row: []V.Cell) Error!void {
+            const fields = V.Records.count(bytes);
+            if (fields != columns.len) {
+                const builder = self.raiseWith(error.TypeMismatch).message("function return row and query-specified return row do not match", .{});
+                return (if (fields == 1)
+                    builder.detail("Returned row contains {d} attribute, but query expects {d}.", .{ fields, columns.len })
+                else
+                    builder.detail("Returned row contains {d} attributes, but query expects {d}.", .{ fields, columns.len })).raise();
+            }
+            var reader = V.Records.Reader.init(bytes);
+            var field: V.Records.Field = .{};
+            var position: usize = 0;
+            while (reader.next(&field)) : (position += 1) {
+                const column = &columns[position];
+                if (field.data_type != column.data_type)
+                    return self.raiseWith(error.TypeMismatch).message("function return row and query-specified return row do not match", .{})
+                        .detail("Returned type {s} at ordinal position {d}, but query expects {s}.", .{ types.sqlTypeName(field.data_type), position + 1, types.sqlTypeName(column.data_type) }).raise();
+                row[position] = try D.store(column, field.cell, &self.session);
+            }
         }
 
         // ---- SQL/XML table mapping queries (B11 wave 5 xml lane) -------------

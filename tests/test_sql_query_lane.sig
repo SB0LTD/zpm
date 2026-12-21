@@ -322,6 +322,39 @@ fn usingOperators() !void {
     try fails("SELECT a FROM g ORDER BY a USING @@", "operator does not exist: integer @@ integer", null, null);
 }
 
+/// A function with OUT parameters whose body returns one row value
+/// (rangefuncs.sql, bug #5777): the validator accepts it and each call
+/// spreads the row's fields by position (convert_tuples_by_position).
+fn returnedRows() !void {
+    try db.execute("CREATE FUNCTION rowbar(OUT integer, OUT numeric) AS $$ SELECT (1, 2.1) $$ LANGUAGE sql", &result);
+    try rows("SELECT * FROM rowbar()", &.{"1|2.1"});
+    try db.execute("CREATE OR REPLACE FUNCTION rowbar(OUT integer, OUT numeric) AS $$ SELECT (1, 2) $$ LANGUAGE sql", &result);
+    try fails("SELECT * FROM rowbar()", "function return row and query-specified return row do not match", null, null);
+    try check(std.mem.eql(u8, db.messages.text(.detail), "Returned type integer at ordinal position 2, but query expects numeric."));
+    try db.execute("CREATE OR REPLACE FUNCTION rowbar(OUT integer, OUT numeric) AS $$ SELECT (1, 2.1, 3) $$ LANGUAGE sql", &result);
+    try fails("SELECT * FROM rowbar()", "function return row and query-specified return row do not match", null, null);
+    try check(std.mem.eql(u8, db.messages.text(.detail), "Returned row contains 3 attributes, but query expects 2."));
+    try db.execute("DROP FUNCTION rowbar()", &result);
+}
+
+/// GROUPING() of a grouped sub-select names the same query text as the
+/// grouping expression (groupingsets.sql, gstest5).
+fn groupingSublinks() !void {
+    try db.execute("CREATE TABLE gs5(id INTEGER PRIMARY KEY, v INTEGER)", &result);
+    try db.execute("INSERT INTO gs5 VALUES (1, 1), (2, 2)", &result);
+    try rows("SELECT grouping((SELECT t1.v FROM gs5 t2 WHERE id = t1.id)), (SELECT t1.v FROM gs5 t2 WHERE id = t1.id) AS s FROM gs5 t1 GROUP BY GROUPING SETS (v, s) ORDER BY 1, 2", &.{ "0|1", "0|2", "1|NULL", "1|NULL" });
+    try fails("SELECT grouping((SELECT t1.id FROM gs5 t2 WHERE id = t1.id)) FROM gs5 t1 GROUP BY v", "arguments to GROUPING must be grouping expressions of the associated query level", "(SELECT t1.id", null);
+    try db.execute("DROP TABLE gs5", &result);
+    // check_agg_arguments: an ordered-set aggregate belongs to its WITHIN
+    // GROUP keys' level; a direct argument of a lower level is 42803.
+    try fails("SELECT array(SELECT percentile_disc(a) WITHIN GROUP (ORDER BY x) FROM (VALUES (0.3), (0.7)) v(a) GROUP BY a) FROM generate_series(1, 5) g(x)", "outer-level aggregate cannot contain a lower-level variable in its direct arguments", "a) WITHIN", null);
+    // assign_hypothetical_collations: two explicit collations are 42P21.
+    try fails("SELECT rank('adam'::text COLLATE \"C\") WITHIN GROUP (ORDER BY x COLLATE \"POSIX\") FROM (VALUES ('fred'), ('jim')) v(x)", "collation mismatch between explicit collations \"C\" and \"POSIX\"", "COLLATE \"POSIX\"", null);
+    try rows("SELECT rank('adam'::text COLLATE \"C\") WITHIN GROUP (ORDER BY x COLLATE \"C\") FROM (VALUES ('fred'), ('jim')) v(x)", &.{"1"});
+    // xid = int4 / xid <> int4 (xideqint4, update.sql's xmax = 0).
+    try rows("SELECT '5'::xid = 5, '5'::xid <> 5, '5'::xid = 6::smallint", &.{"t|f|f"});
+}
+
 pub fn main() !void {
     db.session.clock = &fixedClock;
     try grouping();
@@ -337,5 +370,7 @@ pub fn main() !void {
     try primaryKeyViews();
     try correlatedFrames();
     try usingOperators();
+    try returnedRows();
+    try groupingSublinks();
     std.debug.print("{{\"suite\":\"query-lane\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }

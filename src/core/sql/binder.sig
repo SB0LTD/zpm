@@ -3099,6 +3099,10 @@ pub fn Binder(comptime config: types.Config) type {
             if ((left == .macaddr and right == .macaddr8) or (left == .macaddr8 and right == .macaddr)) return error.AmbiguousFunction;
             if (left == right) return;
             if (value.integral(left) and value.integral(right)) return;
+            // xideqint4 / xidneqint4: xid = int4 and xid <> int4 (an int2
+            // right side casts to int4; no commutator); the caller refuses
+            // the ordering operators.
+            if (left == .xid and (right == .int4 or right == .int2)) return;
             if (context.legacy) {
                 // Alpha replay compared boolean columns with integer 0/1.
                 if (left == .boolean and context.node(b.*).kind == .int_literal) return legacyBoolean(context, b.*);
@@ -5152,6 +5156,20 @@ pub fn Binder(comptime config: types.Config) type {
                     };
                     if (target == .unknown) target = .text;
                     try sortableType(target);
+                    // assign_hypothetical_collations: a direct argument and
+                    // its ordering column share one collation (42P21 for two
+                    // explicit ones, at the ordering column's COLLATE).
+                    const arg_node = context.node(arg.*);
+                    const key_node = context.node(key.expr);
+                    if (collation.collatable(target) and arg_node.collation_state == .explicit and key_node.collation_state == .explicit and arg_node.collation != key_node.collation) {
+                        const first = collation.nameOfOid(arg_node.collation);
+                        const second = collation.nameOfOid(key_node.collation);
+                        if (first.len != 0 and second.len != 0) {
+                            const at = if (collateFrom(context, key.expr)) |start| collateKeyword(context.source, start) else null;
+                            const builder = if (at) |position| failAt(context, error.CollationMismatch, position) else fail(context, error.CollationMismatch);
+                            return builder.message("collation mismatch between explicit collations \"{s}\" and \"{s}\"", .{ first, second }).raise();
+                        }
+                    }
                     arg.* = try convert(context, arg.*, target, -1, .implicit);
                     key.expr = try convert(context, key.expr, target, -1, .implicit);
                 }
@@ -5270,9 +5288,11 @@ pub fn Binder(comptime config: types.Config) type {
         /// (func_get_detail, positional; VARIADIC expands; "any" takes
         /// anything, polymorphic inputs must agree): the exact-match score,
         /// null when it is no candidate.
-        fn userAggregateMatch(routine: *const RC.Routine, arg_types: []const ast.Type, unknown: []const bool, resolver: *polymorphic.Resolver) ?usize {
+        fn userAggregateMatch(routine: *const RC.Routine, arg_types: []const ast.Type, unknown: []const bool, variadic_call: bool, resolver: *polymorphic.Resolver) ?usize {
             const params = routine.arg_oids[0..routine.arg_count];
-            const variadic = routine.variadic();
+            // `VARIADIC array` passes the variadic array itself.
+            if (variadic_call and (!routine.variadic() or arg_types.len != params.len)) return null;
+            const variadic = routine.variadic() and !variadic_call;
             if (variadic) {
                 if (arg_types.len < params.len) return null;
             } else if (arg_types.len != params.len) return null;
@@ -5336,14 +5356,23 @@ pub fn Binder(comptime config: types.Config) type {
             var unknown: [config.routine_args]bool = undefined;
             var values: [config.routine_args]u16 = undefined;
             var count: usize = 0;
+            var variadic_call = false;
             var item = n.b;
             while (item != none) : (item = context.node(item).next) {
                 if (count == config.routine_args) return error.UndefinedFunction;
-                try typeExpr(context, &inner, item);
-                const kind = context.node(item).kind;
-                values[count] = item;
-                arg_types[count] = context.node(item).ty;
-                unknown[count] = kind == .text_literal or kind == .null_literal or context.node(item).ty == .unknown;
+                // `VARIADIC array` as the last argument (an unnamed
+                // named_argument marked 1, as in a function call).
+                var value_id = item;
+                const wrapper = context.node(item);
+                if (wrapper.kind == .named_argument and wrapper.integer == 1 and wrapper.name.len == 0 and wrapper.next == none) {
+                    value_id = wrapper.a;
+                    variadic_call = true;
+                }
+                try typeExpr(context, &inner, value_id);
+                const kind = context.node(value_id).kind;
+                values[count] = value_id;
+                arg_types[count] = context.node(value_id).ty;
+                unknown[count] = kind == .text_literal or kind == .null_literal or context.node(value_id).ty == .unknown;
                 count += 1;
             }
             if (n.star and count != 0) return error.Syntax;
@@ -5363,7 +5392,7 @@ pub fn Binder(comptime config: types.Config) type {
                     ordered_named = true;
                     continue;
                 }
-                const score = userAggregateMatch(routine, arg_types[0..count], unknown[0..count], &resolver) orelse continue;
+                const score = userAggregateMatch(routine, arg_types[0..count], unknown[0..count], variadic_call, &resolver) orelse continue;
                 if (best == null or score > best_score) {
                     best = index;
                     best_score = score;
@@ -5383,7 +5412,7 @@ pub fn Binder(comptime config: types.Config) type {
             var array_node: u16 = none;
             var element_tail: u16 = none;
             const params = routine.arg_oids[0..routine.arg_count];
-            const variadic = routine.variadic();
+            const variadic = routine.variadic() and !variadic_call;
             const last_param = if (params.len != 0) params[params.len - 1] else 0;
             n.b = none;
             for (values[0..count], 0..) |value_id, position| {
@@ -5589,8 +5618,38 @@ pub fn Binder(comptime config: types.Config) type {
         /// placement is checked at that block, which is marked aggregated.
         /// The owning block's groupify lifts the call (groupifySublink).
         fn aggregateLevel(context: *const Context, scope: *const Scope, n: *ast.Node) Error!void {
-            var level = @min(minimumLevel(context, n.a), minimumLevel(context, n.c));
+            // An ordered-set aggregate's level comes from its aggregated
+            // arguments (the WITHIN GROUP keys) and FILTER; its direct
+            // arguments may not read a lower level (check_agg_arguments).
+            var direct: u16 = none;
+            var direct_count: usize = 0;
+            var level = if (ast.orderedSetAggregate(n.agg) and n.a != none and context.node(n.a).kind == .function and context.node(n.a).func == .aggregate_input) blk: {
+                const input = context.node(n.a);
+                direct_count = ast.AggregateInput.decode(input.integer).values;
+                direct = input.b;
+                var item = input.b;
+                for (0..direct_count) |_| {
+                    if (item == none) break;
+                    item = context.node(item).next;
+                }
+                var keys_level: u8 = minimumLevel(context, n.c);
+                while (item != none) : (item = context.node(item).next) keys_level = @min(keys_level, minimumLevel(context, item));
+                break :blk keys_level;
+            } else @min(minimumLevel(context, n.a), minimumLevel(context, n.c));
             if (level == no_level) level = 0;
+            if (direct != none) {
+                var item = direct;
+                for (0..direct_count) |_| {
+                    if (item == none) break;
+                    const lowest = minimumLevel(context, item);
+                    if (lowest != no_level and lowest < level) {
+                        const column = columnOfLevel(context, item, lowest);
+                        const builder = if (column) |found| failAt(context, error.GroupingError, identStart(if (context.node(found).qualifier.len != 0) context.node(found).qualifier else context.node(found).name)) else fail(context, error.GroupingError);
+                        return builder.message("outer-level aggregate cannot contain a lower-level variable in its direct arguments", .{}).raise();
+                    }
+                    item = context.node(item).next;
+                }
+            }
             var owner: *const Scope = scope;
             for (0..level) |_| owner = owner.parent orelse return error.GroupingError;
             if (level != 0 and owner.from_clause) return failAt(context, error.GroupingError, identStart(n.name)).message("aggregate functions are not allowed in FROM clause of their own query level", .{}).raise();
@@ -5616,6 +5675,23 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         const no_level: u8 = 0xff;
+
+        /// locate_var_of_level: the first column of `id` at query `level`.
+        fn columnOfLevel(context: *const Context, id: u16, level: u8) ?u16 {
+            if (id == none) return null;
+            const n = context.node(id);
+            switch (n.kind) {
+                .column => return if (n.level == level and n.name.len != 0) id else null,
+                .scalar_subquery, .exists_subquery, .in_subquery => return null,
+                else => {},
+            }
+            if (columnOfLevel(context, n.a, level)) |found| return found;
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = context.node(item).next) if (columnOfLevel(context, item, level)) |found| return found;
+            } else if (columnOfLevel(context, n.b, level)) |found| return found;
+            return columnOfLevel(context, n.c, level);
+        }
 
         /// An aggregate call in `id`'s own expression tree that belongs to
         /// block `level` or a nearer one, or null.
@@ -19406,7 +19482,17 @@ pub fn Binder(comptime config: types.Config) type {
                     return types.same(left.slice(), right.slice());
                 },
                 .decimal_literal => return types.same(x.name.span.slice(context.source), y.name.span.slice(context.source)),
-                .scalar_subquery, .exists_subquery, .in_subquery => return false,
+                // A parenthesized sub-select (located at its "("): the same
+                // query text in the same block is the same SubLink, as
+                // PostgreSQL's equal() of the analyzed trees finds (GROUPING
+                // of a grouped sub-select, groupingsets.sql).
+                .scalar_subquery => {
+                    if (x.func != .none or y.func != .none or x.text.start == 0 or y.text.start == 0) return false;
+                    const left = sublinkText(context.source, x.text.start) orelse return false;
+                    const right = sublinkText(context.source, y.text.start) orelse return false;
+                    return std.mem.eql(u8, left, right);
+                },
+                .exists_subquery, .in_subquery => return false,
                 else => {},
             }
             if (x.op != y.op or x.test_kind != y.test_kind or x.negated != y.negated or x.insensitive != y.insensitive or
@@ -19423,6 +19509,35 @@ pub fn Binder(comptime config: types.Config) type {
                 right = context.node(right).next;
             }
             return left == none and right == none;
+        }
+
+        /// The text of a parenthesized sub-select whose "(" is at 1-based
+        /// `at`, through its matching ")" (quotes and comments skipped).
+        fn sublinkText(source: []const u8, at: usize) ?[]const u8 {
+            const open = at - 1;
+            if (open >= source.len or source[open] != '(') return null;
+            var depth: usize = 0;
+            var i = open;
+            while (i < source.len) : (i += 1) {
+                switch (source[i]) {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if (depth == 0) return source[open .. i + 1];
+                    },
+                    '\'', '"' => {
+                        const quote = source[i];
+                        i += 1;
+                        while (i < source.len and source[i] != quote) i += 1;
+                        if (i == source.len) return null;
+                    },
+                    '-' => if (i + 1 < source.len and source[i + 1] == '-') {
+                        while (i < source.len and source[i] != '\n') i += 1;
+                    },
+                    else => {},
+                }
+            }
+            return null;
         }
 
         fn registerAgg(context: *const Context, p: *Plan, id: u16) Error!usize {
