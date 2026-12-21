@@ -42887,30 +42887,54 @@ pub fn Database(comptime config: Config) type {
         /// names 42704, bad values 22023 (validated at CREATE).
         fn routineSettingValues(state: *Sess.State, routine: *const RC.Routine, into: *Sess.Values) Error!void {
             for (0..routine.setting_count) |index| {
-                const entry = routine.setting(index);
-                const eq = std.mem.indexOfScalar(u8, entry, '=') orelse return error.InvalidChangeRecord;
-                const name = entry[0..eq];
-                const raw = entry[eq + 1 ..];
-                const which = settingKind(name) orelse return if (callerSetting(name)) error.UnsupportedStatement else error.UndefinedSetting;
-                switch (which) {
-                    .role, .session_authorization, .transaction_isolation, .transaction_read_only, .transaction_deferrable => return error.UnsupportedStatement,
-                    else => {},
-                }
-                var value: ControlText = .{};
-                var kind: SettingValueKind = .word;
-                if (raw.len >= 2 and raw[0] == '\'' and raw[raw.len - 1] == '\'') {
-                    var cursor = R.Cursor.init(raw, 0) catch return error.InvalidSettingValue;
-                    value.len = cursor.string(&value.bytes) catch return error.InvalidSettingValue;
-                    if (!cursor.atEnd()) return error.InvalidSettingValue;
-                    kind = .string;
-                } else {
-                    if (raw.len > value.bytes.len) return error.InvalidSettingValue;
-                    @memcpy(value.bytes[0..raw.len], raw);
-                    value.len = raw.len;
-                    if (raw.len != 0 and (types.digit(raw[0]) or raw[0] == '-')) kind = .number;
-                }
-                try assignSetting(state, into, which, name, kind, value.slice());
+                const setting = try routineSetting(routine.setting(index));
+                try assignSetting(state, into, setting.which, setting.name, setting.kind, setting.value.slice());
             }
+        }
+
+        /// One proconfig entry: its name, the setting it names and its
+        /// value (a quoted string's content).
+        const RoutineSetting = struct { name: []const u8, which: SettingKind, kind: SettingValueKind = .word, value: ControlText = .{} };
+
+        fn routineSetting(entry: []const u8) Error!RoutineSetting {
+            const eq = std.mem.indexOfScalar(u8, entry, '=') orelse return error.InvalidChangeRecord;
+            const name = entry[0..eq];
+            const raw = entry[eq + 1 ..];
+            const which = settingKind(name) orelse return if (callerSetting(name)) error.UnsupportedStatement else error.UndefinedSetting;
+            switch (which) {
+                .role, .session_authorization, .transaction_isolation, .transaction_read_only, .transaction_deferrable => return error.UnsupportedStatement,
+                else => {},
+            }
+            var out: RoutineSetting = .{ .name = name, .which = which };
+            if (raw.len >= 2 and raw[0] == '\'' and raw[raw.len - 1] == '\'') {
+                var cursor = R.Cursor.init(raw, 0) catch return error.InvalidSettingValue;
+                out.value.len = cursor.string(&out.value.bytes) catch return error.InvalidSettingValue;
+                if (!cursor.atEnd()) return error.InvalidSettingValue;
+                out.kind = .string;
+            } else {
+                if (raw.len > out.value.bytes.len) return error.InvalidSettingValue;
+                @memcpy(out.value.bytes[0..raw.len], raw);
+                out.value.len = raw.len;
+                if (raw.len != 0 and (types.digit(raw[0]) or raw[0] == '-')) out.kind = .number;
+            }
+            return out;
+        }
+
+        /// guc.c's texts for the first SET clause of `routine` that
+        /// refuses (ProcessGUCArray at a call: `invalid value for
+        /// parameter "name": "value"`).
+        fn routineSettingFailure(self: *Self, routine: *const RC.Routine, err: Error) Error {
+            if (err != error.InvalidSettingValue and err != error.UndefinedSetting and err != error.NumericValueOutOfRange) return err;
+            const state = self.sessionState();
+            var scratch_values = state.values;
+            for (0..routine.setting_count) |index| {
+                const entry = routine.setting(index);
+                const eq = std.mem.indexOfScalar(u8, entry, '=') orelse return err;
+                const setting = routineSetting(entry) catch |failure| return self.settingFailure(failure, entry[0..eq], entry[eq + 1 ..]);
+                assignSetting(state, &scratch_values, setting.which, setting.name, setting.kind, setting.value.slice()) catch |failure|
+                    return self.settingFailure(failure, setting.name, setting.value.slice());
+            }
+            return err;
         }
 
         /// `SET name FROM CURRENT` takes the session's value at CREATE, kept
@@ -42994,8 +43018,26 @@ pub fn Database(comptime config: Config) type {
                     else => {},
                 }
             }
-            var scratch_values = self.sessionState().values;
-            try routineSettingValues(self.sessionState(), routine, &scratch_values);
+            const state = self.sessionState();
+            var scratch_values = state.values;
+            for (0..routine.setting_count) |index| {
+                const entry = routine.setting(index);
+                const eq = std.mem.indexOfScalar(u8, entry, '=') orelse return error.InvalidChangeRecord;
+                const setting = routineSetting(entry) catch |err| return self.settingFailure(err, entry[0..eq], entry[eq + 1 ..]);
+                assignSetting(state, &scratch_values, setting.which, setting.name, setting.kind, setting.value.slice()) catch |err| {
+                    // check_default_text_search_config under PGC_S_TEST
+                    // (ProcedureCreate): a missing configuration is a
+                    // NOTICE; the body check applies the settings and
+                    // refuses it (guc.sql's func_with_bad_set).
+                    if (err == error.InvalidSettingValue and setting.which == .default_text_search_config) {
+                        if (text_search_module.configByNameImpl(setting.value.slice())) |_| {} else |missing| if (missing == error.UndefinedObject) {
+                            self.notice(.notice).message("text search configuration \"{s}\" does not exist", .{setting.value.slice()}).send();
+                            if (!state.values.check_function_bodies) continue;
+                        }
+                    }
+                    return self.settingFailure(err, setting.name, setting.value.slice());
+                };
+            }
         }
 
         /// SECURITY DEFINER and SET clauses of one call: current_user is
@@ -43022,7 +43064,7 @@ pub fn Database(comptime config: Config) type {
                 self.routine_saved[scope.level] = state.values;
                 routineSettingValues(state, routine, &state.values) catch |err| {
                     state.values = self.routine_saved[scope.level];
-                    return err;
+                    return self.routineSettingFailure(routine, err);
                 };
                 scope.settings = true;
                 self.routine_configured += 1;
