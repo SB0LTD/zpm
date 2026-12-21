@@ -2311,6 +2311,8 @@ pub fn Ast(comptime config: types.Config) type {
             if_exists: bool = false,
             /// ALTER VIEW (B11 wave 6): the relation must be a view.
             view: bool = false,
+            /// ALTER MATERIALIZED VIEW: a materialized view.
+            materialized: bool = false,
             /// ALTER INDEX ... RENAME TO (round 4, ddl lane).
             index: bool = false,
             table: TableRef = .{},

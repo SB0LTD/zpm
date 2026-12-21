@@ -545,6 +545,18 @@ fn deparseRound12() !void {
     try fails("REFRESH MATERIALIZED VIEW CONCURRENTLY r12_mv", "new data for materialized view \"r12_mv\" contains duplicate rows without any null columns", "Row: (1,10)", null);
     try expect("SELECT count(*) FROM r12_mv", "1");
     try run("DROP TABLE r12_mf CASCADE");
+    // ALTER MATERIALIZED VIEW ... SET SCHEMA: a view reading it names
+    // the new schema.
+    try run("CREATE TABLE r12_mt (a int)");
+    try run("INSERT INTO r12_mt VALUES (1)");
+    try run("CREATE MATERIALIZED VIEW r12_mtv AS SELECT a FROM r12_mt");
+    try run("CREATE VIEW r12_mtvv AS SELECT a FROM r12_mtv");
+    try run("CREATE SCHEMA r12_s");
+    try run("ALTER MATERIALIZED VIEW r12_mtv SET SCHEMA r12_s");
+    try expect("SELECT pg_get_viewdef('r12_mtvv'::regclass, true)", " SELECT a\n   FROM r12_s.r12_mtv;");
+    try expect("SELECT a FROM r12_s.r12_mtv", "1");
+    try run("DROP TABLE r12_mt CASCADE");
+    try run("DROP SCHEMA r12_s");
 }
 
 pub fn main() !void {

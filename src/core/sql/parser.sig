@@ -1375,6 +1375,18 @@ pub fn Parser(comptime config: types.Config) type {
                 try self.advance();
                 if (try self.takeWord("TABLE")) { dest.* = .{ .alter_table = try self.alterTable() }; return; }
                 if (try self.takeRaw("view")) { dest.* = .{ .alter_table = try self.alterView() }; return; }
+                // ALTER MATERIALIZED VIEW: the forms ALTER VIEW shares.
+                if (self.rawWord("materialized") and wordIs(self.source, try self.peek(), "view")) {
+                    try self.advance();
+                    try self.advance();
+                    // Its other forms (SET ACCESS METHOD, SET TABLESPACE,
+                    // ALL IN TABLESPACE, ...) stay outside the subset.
+                    var out = self.alterView() catch |err| return if (err == error.Syntax) error.UnsupportedStatement else err;
+                    out.view = false;
+                    out.materialized = true;
+                    dest.* = .{ .alter_table = out };
+                    return;
+                }
                 // ALTER INDEX [IF EXISTS] name RENAME TO new (RenameRelation:
                 // any relation kind renames).
                 if (self.rawWord("index") and !wordIs(self.source, try self.peek(), "all")) {
