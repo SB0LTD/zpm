@@ -998,6 +998,9 @@ pub fn Binder(comptime config: types.Config) type {
             /// extras.reloptions holds the table's settings list after the
             /// statement (rel_settings.sig): the engine records it.
             settings: bool = false,
+            /// ALTER INDEX ... RENAME of a constraint's index: a non-owner
+            /// is told the index's name (RangeVarCallbackForAlterRelation).
+            index_rename: bool = false,
             /// ALTER INDEX parent ATTACH PARTITION child: the child and
             /// parent index OIDs; the table is left as it is (round 7).
             attach_index: ?[2]u32 = null,
@@ -25569,6 +25572,7 @@ pub fn Binder(comptime config: types.Config) type {
                 const out = (try ddlSlot(context)).alter();
                 bound.* = .{ .alter_table = out };
                 alterOfInto(context, slot, .alter_table, out);
+                out.index_rename = true;
                 if (secondary) |at| {
                     out.extras.indexes[at].name = to;
                 } else if (constraint) |at| {

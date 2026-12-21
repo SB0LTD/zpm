@@ -22440,6 +22440,19 @@ pub fn Database(comptime config: Config) type {
                 if (index.oid != 0 and index.oid == other.oid and !std.mem.eql(u8, index.name.slice(), other.name.slice()))
                     return self.denied("must be owner of index {s}", .{index.name.slice()});
             }
+            // A PRIMARY KEY / UNIQUE / EXCLUDE constraint's index renamed
+            // (ALTER INDEX ... RENAME renames its constraint too).
+            if (!alter.index_rename) return;
+            if (alter.constraint_count != table.constraint_count) {
+                // The implicit single-column primary key's index.
+                const pkey = B.objectName(table.name.slice(), "", "pkey");
+                return self.denied("must be owner of index {s}", .{pkey.slice()});
+            }
+            for (table.constraints[0..table.constraint_count], alter.constraints[0..alter.constraint_count]) |*constraint, *other| {
+                if (constraint.kind != other.kind or (constraint.kind != .primary and constraint.kind != .unique and constraint.kind != .exclusion)) continue;
+                if (!std.mem.eql(u8, constraint.name.slice(), other.name.slice()))
+                    return self.denied("must be owner of index {s}", .{constraint.name.slice()});
+            }
         }
 
         fn needOwner(self: *const Self, table_slot: usize, snap: Snapshot) Error!void {
