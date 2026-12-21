@@ -39635,6 +39635,17 @@ pub fn Database(comptime config: Config) type {
                             if (spec.reindex == .table and found.index != null) return self.raiseWith(error.WrongObjectType).message("\"{s}\" is not a table or materialized view", .{identName(source, item.name).slice()}).raise();
                             if (!self.maintainPermitted(role, table, snap)) return self.raiseWith(error.InsufficientPrivilege).message("permission denied for {s} {s}", .{ if (found.index != null) "index" else "table", identName(source, item.name).slice() }).raise();
                             try self.lockTable(slot, found.table, if (spec.concurrently) .share_update_exclusive else .share);
+                            // ReindexTable: a plain table without indexes
+                            // (its TOAST table's index counts) is a NOTICE.
+                            if (found.index == null and table.relkind != 'p') {
+                                var entries = IndexEntries.init(table);
+                                if (entries.next() == null and !toast.needsToast(table.relkind, table.columns[0..table.column_count])) {
+                                    if (spec.concurrently)
+                                        self.notice(.notice).message("table \"{s}\" has no indexes that can be reindexed concurrently", .{table.name.slice()}).send()
+                                    else
+                                        self.notice(.notice).message("table \"{s}\" has no indexes to reindex", .{table.name.slice()}).send();
+                                }
+                            }
                         },
                         .schema => {
                             const name = identName(source, spec.targets[0].name);
@@ -42421,16 +42432,30 @@ pub fn Database(comptime config: Config) type {
         /// `table.column%TYPE` in a signature (LookupTypeNameExtended): the
         /// column's type, with PostgreSQL's NOTICE.
         fn percentTypeOid(self: *Self, user: *const R.UserType, snap: Snapshot) Error!u32 {
-            const table_name: R.TableName = .{ .name = user.schema };
+            // `schema.table.column%TYPE` keeps `schema NUL table` (parser).
+            var table_name: R.TableName = .{ .name = user.schema };
+            var shown_bytes: [config.name_bytes]u8 = undefined;
+            const qualifier = user.schema.slice();
+            @memcpy(shown_bytes[0..qualifier.len], qualifier);
+            const shown = shown_bytes[0..qualifier.len];
+            if (std.mem.indexOfScalar(u8, qualifier, 0)) |split| {
+                table_name.schema = .{};
+                @memcpy(table_name.schema.bytes[0..split], qualifier[0..split]);
+                table_name.schema.len = split;
+                table_name.name = .{};
+                @memcpy(table_name.name.bytes[0 .. qualifier.len - split - 1], qualifier[split + 1 ..]);
+                table_name.name.len = qualifier.len - split - 1;
+                shown[split] = '.';
+            }
             const table_index = try self.namedTable(&table_name, snap);
             const table = &self.tables[table_index];
             for (table.columns[0..table.column_count]) |*column| {
                 if (!types.same(column.name.slice(), user.name.slice())) continue;
                 if (column.domain != 0 or column.data_type == .record) return error.UnsupportedStatement;
-                self.notice(.notice).message("type reference {s}.{s}%TYPE converted to {s}", .{ user.schema.slice(), user.name.slice(), types.sqlTypeName(column.data_type) }).send();
+                self.notice(.notice).message("type reference {s}.{s}%TYPE converted to {s}", .{ shown, user.name.slice(), types.sqlTypeName(column.data_type) }).send();
                 return types.typeOid(column.data_type);
             }
-            return self.raiseWith(error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ user.name.slice(), user.schema.slice() }).raise();
+            return self.raiseWith(error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ user.name.slice(), table_name.name.slice() }).raise();
         }
 
         /// The type whose USAGE a signature type needs: an array type's
@@ -42506,6 +42531,16 @@ pub fn Database(comptime config: Config) type {
                     // only as an output column) (42P13).
                     if (resolved.language == 0) if (sqlPseudoArgument(&arg.user_type, R.outputMode(arg.mode))) |shown|
                         return self.raiseWith(error.InvalidFunctionDefinition).message("SQL functions cannot have arguments of type {s}", .{shown}).raise();
+                    // `OUT a record` / `OUT a record[]`: an output column of
+                    // type record (functest_A_9 / A_10).
+                    if ((arg.mode == 'o' or arg.mode == 't') and !arg.user_type.percent_type and types.same(arg.user_type.name.slice(), "record") and
+                        (!arg.user_type.has_schema or types.same(arg.user_type.schema.slice(), "pg_catalog")))
+                    {
+                        arg.oid = if (arg.user_type.array) 2287 else types.record_oid;
+                        arg.typmod = -1;
+                        arg.user_type = .{};
+                        continue;
+                    }
                     // A LANGUAGE internal function takes `internal` (a
                     // selectivity estimator's planner arguments).
                     if ((resolved.language == R.internal_language or regressNative(resolved.language)) and !arg.user_type.array and types.same(arg.user_type.name.slice(), "internal") and
@@ -42645,8 +42680,12 @@ pub fn Database(comptime config: Config) type {
                 if (old.return_oid != built.return_oid or old.return_typmod != built.return_typmod or old.retset != built.retset) {
                     return self.raiseWith(error.InvalidFunctionDefinition).message("cannot change return type of existing function", .{}).hint("Use DROP {s} {s} first.", .{ drop_kind, self.procedureText(old, &drop_text) }).raise();
                 }
-                var row_differs = old.out_count != built.out_count;
-                for (0..@min(old.out_count, built.out_count)) |position| {
+                // ProcedureCreate compares the OUT row type only for a
+                // RECORD result (a function with one OUT parameter returns
+                // its type; a procedure's OUT parameters make its RECORD).
+                const row_result = kind == 'p' or built.return_oid == types.record_oid;
+                var row_differs = row_result and old.out_count != built.out_count;
+                if (row_result) for (0..@min(old.out_count, built.out_count)) |position| {
                     if (old.out_oids[position] != built.out_oids[position] or !types.same(old.out_names[position].slice(), built.out_names[position].slice())) row_differs = true;
                 }
                 if (row_differs) return self.raiseWith(error.InvalidFunctionDefinition).message("cannot change return type of existing function", .{}).detail("Row type defined by OUT parameters is different.", .{}).hint("Use DROP {s} {s} first.", .{ drop_kind, self.procedureText(old, &drop_text) }).raise();
@@ -42804,6 +42843,7 @@ pub fn Database(comptime config: Config) type {
                 .procedure_out_default => return builder.message("procedure OUT parameters cannot appear after one with a default value", .{}).position(at).raise(),
                 .procedure_attribute => return builder.message("invalid attribute in procedure definition", .{}).position(definition.invalid_at).raise(),
                 .duplicate_body => unreachable,
+                .extra_as_item => return builder.message("only one AS item needed for language \"{s}\"", .{if (definition.language == 0) "sql" else if (definition.language == 1) "plpgsql" else "internal"}).raise(),
                 .result_mismatch => {
                     if (definition.invalid_arg >= args.len) return builder.message("function result type must be record because of OUT parameters", .{}).raise();
                     var type_name: [type_text_bytes]u8 = undefined;
@@ -43389,6 +43429,28 @@ pub fn Database(comptime config: Config) type {
                     found = self.objects.findRoutine(namespace, name, args[0..drop.arg_count], snap);
                     if (found != null) break;
                 }
+                // LookupFuncWithArgs: PROCEDURE / ROUTINE with an argument
+                // list free of mode markers also matches every parameter
+                // (OUT ones included); hits both ways on different objects,
+                // or two in one schema, are ambiguous (42725, no hint).
+                if ((drop.procedure or drop.any_kind) and drop.arg_count != 0 and !drop.mode_marked) {
+                    var all_found: ?usize = null;
+                    var all_ambiguous = false;
+                    for (path[0..path_len]) |namespace| {
+                        for (self.objects.routines[0..self.objects.routines_end], 0..) |*item, index| {
+                            if (!item.live or item.namespace != namespace or !item.stamp.visible(snap) or !types.same(item.name.slice(), name)) continue;
+                            if (drop.procedure and item.kind != 'p') continue;
+                            if (!routineAllArgsMatch(item, args[0..drop.arg_count])) continue;
+                            if (all_found != null) all_ambiguous = true else all_found = index;
+                        }
+                        if (all_found != null) break;
+                    }
+                    if (all_ambiguous or (all_found != null and found != null and found.? != all_found.?)) {
+                        const noun = if (drop.procedure) "procedure" else "routine";
+                        return self.raiseWith(error.AmbiguousFunction).message("{s} name \"{s}\" is not unique", .{ noun, name }).raise();
+                    }
+                    if (all_found != null) found = all_found;
+                }
             } else {
                 for (self.objects.routines[0..self.objects.routines_end], 0..) |*item, index| {
                     if (!item.live or !item.stamp.visible(snap) or !types.same(item.name.slice(), name)) continue;
@@ -43415,6 +43477,24 @@ pub fn Database(comptime config: Config) type {
                 }
             }
             return found;
+        }
+
+        /// Whether every declared parameter of `routine` (proallargtypes
+        /// order, OUT ones included) has the types `args`.
+        fn routineAllArgsMatch(routine: *const RC.Routine, args: []const u32) bool {
+            const declared = if (routine.param_count != 0) routine.param_count else routine.arg_count;
+            if (declared != args.len) return false;
+            var input: usize = 0;
+            var output: usize = 0;
+            for (0..declared) |position| {
+                const mode: u8 = if (routine.param_count != 0) routine.param_modes[position] else 'i';
+                const is_input = mode != 'o' and mode != 't';
+                const oid = if (is_input) routine.arg_oids[input] else routine.out_oids[output];
+                if (oid != args[position]) return false;
+                if (is_input) input += 1;
+                if (mode == 'o' or mode == 'b' or mode == 't') output += 1;
+            }
+            return true;
         }
 
         fn builtinRoutineGraph(self: *const Self, oid: u32, snap: Snapshot, edges: []LoAcl.Edge) LoAcl.Graph {
@@ -44185,6 +44265,7 @@ pub fn Database(comptime config: Config) type {
             var frame: R.Frame = .{};
             try routineParameters(&frame, &.{}, &.{}, &.{}, .{}, true);
             var checker: Interp = .{ .host = self, .source = block.body.slice(), .frame = &frame, .purpose = .do_block, .void_result = true };
+            checker.body_at = block.body_at;
             try checker.execute(.check);
             var interpreter: Interp = .{ .host = self, .source = block.body.slice(), .frame = &frame, .purpose = .do_block, .void_result = true };
             return interpreter.execute(.run);
@@ -44968,6 +45049,11 @@ pub fn Database(comptime config: Config) type {
             var state: EventState = .{ .event = .ddl_command_start, .tag = tag orelse "" };
             // The statement's snapshot reads the catalog before its own writes.
             if (tag != null) state.before = options.event_before orelse snap;
+            // REINDEX reports the indexes it rebuilt (pg_event_trigger_ddl_commands).
+            if (tag != null and !routine and parsed.* == .control and parsed.control == .maintenance) {
+                state.reindex = &parsed.control.maintenance;
+                state.source = source;
+            }
             if (tag) |name| if (options.event_start and !options.@"resume") try self.fireEventTriggers(slot, .ddl_command_start, name, snap, &state);
             if (routine) try self.routineBody(slot, source, snap, result) else try self.body(slot, source, parsed, snap, result, body_options);
             if (tag) |name| if (options.event_end) {
@@ -44992,6 +45078,10 @@ pub fn Database(comptime config: Config) type {
             after: Snapshot = .{ .csn = 0 },
             rewrite_oid: u32 = 0,
             rewrite_reason: i32 = 0,
+            /// REINDEX: the statement and its text (its indexes are the
+            /// command's objects).
+            reindex: ?*const ast.Maintenance = null,
+            source: []const u8 = "",
         };
 
         /// One object of an event trigger's lists.
@@ -45214,6 +45304,7 @@ pub fn Database(comptime config: Config) type {
         /// CREATE tags), routines and catalog objects with versions the
         /// command wrote.
         noinline fn walkCommands(self: *Self, state: *const EventState, cursor: *EventCursor) Error!void {
+            if (state.reindex) |spec| return self.walkReindexed(state, spec, cursor);
             var changed: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.relationDiff(state.after, state.before, true, &changed);
             const creating = state.tag.len > 7 and types.same(state.tag[0..7], "CREATE ");
@@ -45250,6 +45341,112 @@ pub fn Database(comptime config: Config) type {
                 if (item.oid == 0 or !item.stamp.visible(state.after) or item.stamp.visible(state.before)) continue;
                 if (cursor.visit(.{ .classid = CO.class_rewrite, .objid = item.oid, .tag = state.tag })) return;
             }
+        }
+
+        /// The indexes a REINDEX rebuilt (EventTriggerCollectSimpleCommand
+        /// per index): a partitioned index or table stands for its leaf
+        /// partitions' indexes; REINDEX SCHEMA for its tables' indexes.
+        noinline fn walkReindexed(self: *Self, state: *const EventState, spec: *const ast.Maintenance, cursor: *EventCursor) Error!void {
+            const snap = state.after;
+            switch (spec.reindex) {
+                .index, .table => {
+                    if (spec.target_count == 0) return;
+                    const context = self.bindContext(state.source, .standard, snap);
+                    const item = &spec.targets[0];
+                    const found = (self.reindexTarget(&context, state.source, item, snap) catch return) orelse return;
+                    if (found.index != null) {
+                        const name = identName(state.source, item.name);
+                        var entries = IndexEntries.init(&self.tables[found.table]);
+                        while (entries.next()) |entry| {
+                            if (!std.mem.eql(u8, entry.name, name.slice())) continue;
+                            _ = self.visitLeafIndexes(entry.oid, snap, cursor, 0);
+                            return;
+                        }
+                        return;
+                    }
+                    _ = self.visitReindexedTable(found.table, snap, cursor, 0);
+                },
+                .schema => {
+                    const name = identName(state.source, spec.targets[0].name);
+                    const namespace = namespaceFor(&self.catalog, name.slice(), snap) orelse return;
+                    var after: u32 = 0;
+                    while (true) {
+                        var next: ?usize = null;
+                        for (0..config.tables) |member| {
+                            const candidate = &self.tables[member];
+                            if (!candidate.live or candidate.namespace != namespace or (candidate.relkind != 'r' and candidate.relkind != 'm') or candidate.oid <= after) continue;
+                            if (next) |earlier| if (candidate.oid >= self.tables[earlier].oid) continue;
+                            if (self.catalog.findIn(candidate.namespace, candidate.name.slice(), snap) == null) continue;
+                            next = member;
+                        }
+                        const member = next orelse break;
+                        after = self.tables[member].oid;
+                        var entries = IndexEntries.init(&self.tables[member]);
+                        while (entries.next()) |entry| {
+                            if (cursor.visit(.{ .classid = CO.class_relation, .objid = entry.oid, .tag = state.tag })) return;
+                        }
+                    }
+                },
+                else => {},
+            }
+        }
+
+        /// A table's indexes, or a partitioned table's leaf partitions'
+        /// (in OID order). True once the cursor found its row.
+        fn visitReindexedTable(self: *Self, table_slot: usize, snap: Snapshot, cursor: *EventCursor, depth: usize) bool {
+            const table = &self.tables[table_slot];
+            if (table.relkind != 'p') {
+                var entries = IndexEntries.init(table);
+                while (entries.next()) |entry| {
+                    if (cursor.visit(.{ .classid = CO.class_relation, .objid = entry.oid, .tag = "REINDEX" })) return true;
+                }
+                return false;
+            }
+            if (depth > 32) return false;
+            var after: u32 = 0;
+            while (true) {
+                var next: ?usize = null;
+                for (0..config.tables) |member| {
+                    const candidate = &self.tables[member];
+                    if (!candidate.live or candidate.parent != table.oid or candidate.partition.bound == .none or candidate.oid <= after) continue;
+                    if (next) |earlier| if (candidate.oid >= self.tables[earlier].oid) continue;
+                    if (self.catalog.findIn(candidate.namespace, candidate.name.slice(), snap) == null) continue;
+                    next = member;
+                }
+                const member = next orelse return false;
+                after = self.tables[member].oid;
+                if (self.visitReindexedTable(member, snap, cursor, depth + 1)) return true;
+            }
+        }
+
+        /// A partitioned index's leaf indexes (index_inherits), or the index.
+        fn visitLeafIndexes(self: *Self, oid: u32, snap: Snapshot, cursor: *EventCursor, depth: usize) bool {
+            const owner = self.indexOwnerSlot(oid, snap);
+            if (owner == null or self.tables[owner.?].relkind != 'p') return cursor.visit(.{ .classid = CO.class_relation, .objid = oid, .tag = "REINDEX" });
+            if (depth > 32) return false;
+            var after: u32 = 0;
+            while (true) {
+                var next: ?u32 = null;
+                for (&self.catalog_objects.items) |*o| {
+                    if (o.kind != .index_inherits or o.grantee != oid or !O.visible(o, snap) or o.target <= after) continue;
+                    if (next) |earlier| if (o.target >= earlier) continue;
+                    next = o.target;
+                }
+                const child = next orelse return false;
+                after = child;
+                if (self.visitLeafIndexes(child, snap, cursor, depth + 1)) return true;
+            }
+        }
+
+        /// The table slot holding index `oid` (any kind of index entry).
+        fn indexOwnerSlot(self: *const Self, oid: u32, snap: Snapshot) ?usize {
+            for (0..config.tables) |member| {
+                const table = &self.tables[member];
+                if (!table.live or self.catalog.findIn(table.namespace, table.name.slice(), snap) == null) continue;
+                var entries = IndexEntries.init(table);
+                while (entries.next()) |entry| if (entry.oid == oid) return member;
+            }
+            return null;
         }
 
         /// ATColumnChangeRequiresRewrite for a column retyped without
@@ -45315,7 +45512,9 @@ pub fn Database(comptime config: Config) type {
         fn eventTag(self: *const Self, source: []const u8, parsed: ?*const A.Statement) ?[]const u8 {
             if (self.dialect != .postgres) return null;
             if (parsed) |given| switch (given.*) {
-                .insert, .select, .query, .update, .delete, .merge, .control, .session => return null,
+                .insert, .select, .query, .update, .delete, .merge, .session => return null,
+                // REINDEX is the one maintenance command event triggers see.
+                .control => |command| if (command != .maintenance or command.maintenance.operation != .reindex) return null,
                 else => {},
             };
             const tag = ET.commandTag(source) orelse return null;

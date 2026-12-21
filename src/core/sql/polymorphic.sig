@@ -136,6 +136,10 @@ pub const Failure = enum {
     no_range,
     /// could not find multirange type for data type %s
     no_multirange,
+    /// cannot determine element type of "anyarray" argument (an actual
+    /// anyarray, from pg_statistic, with other family-1 inputs or a
+    /// result needing its element type)
+    anyarray_element,
 };
 
 /// The message of a resolution failure (`type_name`: the element type's
@@ -149,6 +153,7 @@ pub fn failureMessage(failure: Failure) []const u8 {
         .no_array => "could not find array type for data type",
         .no_range => "could not find range type for data type",
         .no_multirange => "could not find multirange type for data type",
+        .anyarray_element => "cannot determine element type of \"anyarray\" argument",
     };
 }
 
@@ -174,10 +179,17 @@ pub const Resolver = struct {
     need_compatible_multi: bool = false,
     /// After finish: the family-2 common type.
     common: ?Arg = null,
+    /// An actual anyarray (a pg_statistic column) for an anyarray input
+    /// (check_generic_type_consistency allows it), the family-1 inputs
+    /// counted, and a family-1 result other than anyarray noted.
+    pseudo_array: bool = false,
+    family1_count: usize = 0,
+    result_needs_element: bool = false,
 
     /// Adds one argument for declared type `oid`; false when it
     /// contradicts an earlier one (the routine is no candidate).
     pub fn add(self: *Resolver, oid: u32, actual: Arg) bool {
+        if (family1(oid)) self.family1_count += 1;
         switch (oid) {
             anyelement, anynonarray, anyenum => {
                 self.have_family1 = true;
@@ -190,6 +202,12 @@ pub const Resolver = struct {
             anyarray => {
                 self.have_family1 = true;
                 if (actual.unknown) return true;
+                if (actual.ty == types.catalog_anyarray) {
+                    if (self.array) |array| if (!sameType(array, actual)) return false;
+                    self.pseudo_array = true;
+                    self.array = actual;
+                    return true;
+                }
                 if (types.elementType(actual.ty) == null) return false;
                 if (self.array) |array| if (!sameType(array, actual)) return false;
                 self.array = actual;
@@ -253,13 +271,14 @@ pub const Resolver = struct {
 
     /// Notes a polymorphic result type (OUT parameter or RETURNS).
     pub fn noteResult(self: *Resolver, oid: u32) void {
+        if (family1(oid) and oid != anyarray) self.result_needs_element = true;
         if (oid == anycompatiblerange) self.need_compatible_range = true;
         if (oid == anycompatiblemultirange) self.need_compatible_multi = true;
     }
 
     /// Cross-checks the families (false: no candidate).
     pub fn consistent(self: *Resolver) bool {
-        if (self.array) |array| {
+        if (self.array) |array| if (!self.pseudo_array) {
             const element: Arg = .{ .ty = types.elementType(array.ty) orelse return false, .typmod = array.typmod, .unknown = false };
             if (self.elem) |elem| {
                 if (!sameType(elem, element)) return false;
@@ -306,7 +325,9 @@ pub const Resolver = struct {
 
     /// enforce_generic_type_consistency's errors for the chosen routine.
     pub fn enforce(self: *Resolver) Failure {
-        if (self.have_family1 and self.elem == null) return .unknown_family1;
+        if (self.pseudo_array) {
+            if (self.family1_count != 1 or self.result_needs_element) return .anyarray_element;
+        } else if (self.have_family1 and self.elem == null) return .unknown_family1;
         if (self.have_family2) {
             if (self.need_compatible_range and self.compatible_range == null) return .unknown_compatible_range;
             if (self.need_compatible_multi and self.compatible_multi == null and self.compatible_range == null) return .unknown_compatible_multirange;
