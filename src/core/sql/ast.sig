@@ -1499,6 +1499,8 @@ pub fn Ast(comptime config: types.Config) type {
             name: TableRef = .{},
             options: sequence.Options = .{},
             owned_by: ?SequenceOwner = null,
+            /// RENAME TO name (ALTER SEQUENCE, or ALTER TABLE on a sequence).
+            rename: ?Ident = null,
         };
 
         pub const SequenceOwner = struct { table: TableRef = .{}, column: ?Ident = null,

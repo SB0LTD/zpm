@@ -105,6 +105,11 @@
 //!                     each ended by a zero byte), written after the
 //!                     definition of a table created WITH (...). Tables
 //!                     without them keep their records byte for byte.
+//!    166 rename_sequence (regression security lane, round 12): oid u32 and
+//!                     the new name (len u8 + bytes), written after the op 14
+//!                     record of a sequence renamed (ALTER SEQUENCE / ALTER
+//!                     TABLE ... RENAME TO); the name must be free in the
+//!                     sequence's schema.
 //!    85 create_rule_action (B11 wave 4): a rule with INSERT / UPDATE /
 //!                     DELETE actions, payload_len u32 + payload: the op 64
 //!                     payload, flags u8 (1: parenthesized actions) and the
@@ -300,7 +305,9 @@ pub const Op = enum(u8) { create_table = 1, drop_table = 2, insert = 3, update =
     // B11 wave 6 (routines lane): view options beyond WITH CHECK OPTION.
     view_options = 125,
     // Regression dml lane: a table's storage parameters (reloptions).
-    table_options = 157 };
+    table_options = 157,
+    // Regression security lane (round 12): RENAME of a sequence (oid, name).
+    rename_sequence = 166 };
 
 fn Unsigned(comptime T: type) type {
     return switch (T) {
@@ -1097,6 +1104,14 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 try writer.int(u32, seq.owner);
                 try writer.number(wide, seq.owner_column);
             }
+        }
+
+        /// ALTER SEQUENCE / ALTER TABLE ... RENAME TO on a sequence, written
+        /// after the alter_sequence record of the same oid.
+        pub fn encodeRenameSequence(writer: *Writer, oid: u32, new_name: []const u8) Error!void {
+            try writer.op(.rename_sequence);
+            try writer.int(u32, oid);
+            try writer.name(new_name);
         }
 
         pub fn encodeDropSequence(writer: *Writer, oid: u32) Error!void {
@@ -3772,6 +3787,16 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         const index = try findVSeq(scratch, try reader.int(u32));
                         scratch.seqs[index].live = false;
                     },
+                    @intFromEnum(Op.rename_sequence) => {
+                        const index = try findVSeq(scratch, try reader.int(u32));
+                        const new_name = try reader.name();
+                        if (!validName(new_name)) return error.InvalidChangeRecord;
+                        const seq = &scratch.seqs[index];
+                        if (relationNameTaken(scratch, new_name, seq.namespace) or
+                            scratch.object_overlay.compositeRelationNameTaken(seq.namespace, new_name)) return error.ChangeRecordConflict;
+                        seq.name.len = new_name.len;
+                        @memcpy(seq.name.bytes[0..new_name.len], new_name);
+                    },
                     @intFromEnum(Op.sequence) => {
                         const oid = try reader.int(u32);
                         _ = try findVSeq(scratch, oid);
@@ -4263,6 +4288,15 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         const index = try seqByOid(db, try reader.int(u32));
                         db.replayDropSequence(index, csn);
                         db.seqs[index].live = false;
+                    },
+                    @intFromEnum(Op.rename_sequence) => {
+                        const index = try seqByOid(db, try reader.int(u32));
+                        const new_name = try reader.name();
+                        db.replayDropSequence(index, csn);
+                        const seq = &db.seqs[index];
+                        seq.name.len = new_name.len;
+                        @memcpy(seq.name.bytes[0..new_name.len], new_name);
+                        try db.replayCreateSequence(index, csn);
                     },
                     @intFromEnum(Op.sequence) => {
                         const index = try seqByOid(db, try reader.int(u32));

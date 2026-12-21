@@ -7143,7 +7143,7 @@ pub fn Database(comptime config: Config) type {
                     break :blk 0;
                 },
                 .alter_sequence => |*alter| blk: {
-                    try self.alterSequence(slot, alter.slot, alter.options, alter.ownership, snap);
+                    try self.alterSequenceNamed(slot, alter.slot, alter.options, alter.ownership, alter.rename, snap);
                     break :blk 0;
                 },
                 .create_schema => |*create| blk: {
@@ -26081,6 +26081,13 @@ pub fn Database(comptime config: Config) type {
         /// waits for it (PostgreSQL's lock); abort discards the copy. The
         /// own session forgets its cached values.
         fn alterSequence(self: *Self, slot: u16, index: usize, options: sequence_module.Options, ownership: ?sequence_module.Ownership, snap: Snapshot) Error!void {
+            return self.alterSequenceNamed(slot, index, options, ownership, null, snap);
+        }
+
+        /// alterSequence with RENAME TO (RenameRelation): the copy takes the
+        /// new name; a relation or composite type of that name in the
+        /// sequence's schema is 42P07.
+        fn alterSequenceNamed(self: *Self, slot: u16, index: usize, options: sequence_module.Options, ownership: ?sequence_module.Ownership, rename: ?Name, snap: Snapshot) Error!void {
             const tx = &self.txs[slot];
             const seq = &self.seqs[index];
             if (seq.pending_drop and seq.creator != slot) {
@@ -26088,6 +26095,21 @@ pub fn Database(comptime config: Config) type {
                 waits.add(seq.creator);
                 tx.fresh = tx.write_len == tx.subs[tx.sub_len - 1].write_start;
                 return self.park(slot, waits);
+            }
+            if (rename) |name| {
+                if (self.catalog.creatorIn(seq.namespace, name.slice(), snap)) |other| {
+                    var waits: L.Set = .{};
+                    waits.add(other);
+                    tx.fresh = tx.write_len == tx.subs[tx.sub_len - 1].write_start;
+                    return self.park(slot, waits);
+                }
+                var latest = snap;
+                latest.csn = self.csn;
+                latest.cid +%= 1;
+                // RenameRelationInternal: any relation of that name, the
+                // sequence's own included.
+                if (self.catalog.findIn(seq.namespace, name.slice(), latest) != null or self.catalog_objects.byName(.composite_type, seq.namespace, name.slice(), latest) != null)
+                    return self.raiseWith(error.TableExists).message("relation \"{s}\" already exists", .{name.slice()}).raise();
             }
             const altered = try sequence_module.alterDescribed(seq.spec, seq.last_value, options, self.messageReport(), false);
             if (ownership) |dependency| {
@@ -26137,6 +26159,7 @@ pub fn Database(comptime config: Config) type {
             const copy = &self.seqs[fresh_slot];
             copy.* = seq.*;
             copy.spec = altered.spec;
+            if (rename) |name| copy.name = name;
             if (ownership) |dependency| {
                 copy.owner = dependency.table;
                 copy.owner_column = @intCast(dependency.column);
@@ -37486,6 +37509,7 @@ pub fn Database(comptime config: Config) type {
                         const previous = &self.seqs[entry.old];
                         const ownership_changed = seq.owner != previous.owner or seq.owner_column != previous.owner_column;
                         try C.encodeAlterSequence(writer, seq, ownership_changed);
+                        if (!std.mem.eql(u8, seq.name.slice(), previous.name.slice())) try C.encodeRenameSequence(writer, seq.oid, seq.name.slice());
                     },
                     .create_schema => try C.encodeCreateSchema(writer, &self.schemas[entry.table]),
                     .drop_schema => try C.encodeDropSchema(writer, self.schemas[entry.table].oid),
