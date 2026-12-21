@@ -13343,10 +13343,13 @@ pub fn Database(comptime config: Config) type {
                 return self.needTypeUsage(if (element) column.domain - 1 else column.domain, snap);
             }
             const enum_column = column.data_type == .enum_value or types.elementData(column.data_type) == .enum_value;
+            // An array of a composite type: aclcheck_error_type names the
+            // element type (privileges.sql's test10a).
+            const record_column = column.data_type == .record or types.elementData(column.data_type) == .record;
             // A user range column's range type (range types lane): a
             // multirange's USAGE is its range type's.
             const range_column = types.userRangeValue(types.elementData(column.data_type) orelse column.data_type);
-            if ((column.data_type != .record and !enum_column and !range_column) or column.typmod <= 0) return;
+            if ((!record_column and !enum_column and !range_column) or column.typmod <= 0) return;
             if (range_column and !self.typeUsable(@intCast(column.typmod), self.session.role, snap)) {
                 var buffer: [type_text_bytes]u8 = undefined;
                 const oid = types.userRangeOid(types.elementData(column.data_type) orelse column.data_type, column.typmod);
@@ -22641,6 +22644,12 @@ pub fn Database(comptime config: Config) type {
                         if (from != S.added_column and from < table.column_count and table.columns[from].data_type == column.data_type and table.columns[from].typmod == column.typmod and
                             table.columns[from].domain == column.domain) continue;
                         try self.columnTypeUsage(column, snap);
+                    }
+                    // ALTER TABLE ... OF type (ATExecAddOf): USAGE on the type.
+                    if (alter.settings) {
+                        const wanted = rel_settings.find(alter.extras.reloptions.slice(), rel_settings.of_type_key);
+                        const oid = if (wanted) |digits| std.fmt.parseInt(u32, digits, 10) catch 0 else 0;
+                        if (oid != 0 and oid != self.typedTableType(table.oid)) try self.needTypeUsage(oid, snap);
                     }
                     for (alter.constraints[0..alter.constraint_count]) |*constraint| {
                         var existing = false;

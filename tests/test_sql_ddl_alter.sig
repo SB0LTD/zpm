@@ -355,6 +355,22 @@ fn alterColumnType() !void {
     try run("SET ROLE r");
     try run("ALTER TABLE ro ALTER COLUMN a TYPE pt USING NULL");
     try run("RESET ROLE");
+    // ALTER TABLE ... OF type and an array-of-composite column need USAGE
+    // on the type too (privileges.sql's test6a2 and test10a).
+    try run("CREATE TYPE pq AS (x INT, y INT)");
+    try run("REVOKE USAGE ON TYPE pq FROM PUBLIC");
+    try run("CREATE TABLE ro2(x INT, y INT)");
+    try run("ALTER TABLE ro2 OWNER TO r");
+    try run("SET ROLE r");
+    try rejects("ALTER TABLE ro2 OF pq", error.InsufficientPrivilege, "SELECT count(*) FROM ro2", "0");
+    try rejects("ALTER TABLE ro2 ADD COLUMN z pq[]", error.InsufficientPrivilege, "SELECT count(*) FROM ro2", "0");
+    try run("RESET ROLE");
+    try run("GRANT USAGE ON TYPE pq TO r");
+    try run("SET ROLE r");
+    try run("ALTER TABLE ro2 OF pq");
+    try run("ALTER TABLE ro2 NOT OF");
+    try run("ALTER TABLE ro2 ADD COLUMN z pq[]");
+    try run("RESET ROLE");
     // User casts: an assignment cast converts without USING, an explicit
     // one does not (42804).
     try run("CREATE FUNCTION d2i(date) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT extract(year from $1)::int'");
