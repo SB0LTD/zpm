@@ -103,6 +103,8 @@ pub const numeric_battery = [_][2][]const u8{
     .{ "SELECT cbrt(27), cbrt(2), cbrt(-8), cbrt(10), cbrt(0.125), cbrt(-27), cbrt(64), cbrt(3), cbrt('Infinity'), cbrt('-0'::float8)", "3.0000000000000004|1.2599210498948734|-2|2.1544346900318834|0.49999999999999994|-3.0000000000000004|4|1.4422495703074083|Infinity|-0" },
     .{ "SELECT factorial(0), factorial(1), factorial(5), factorial(20), factorial(40), pg_typeof(factorial(3))", "1|1|120|2432902008176640000|815915283247897734345611269596115894272000000000|numeric" },
     .{ "SELECT factorial(-1)", "!22003" },
+    // numeric_fac refuses at once past 32177! (the last that fits).
+    .{ "SELECT factorial(100000)", "!22003" },
 };
 
 pub const small_battery = [_][2][]const u8{

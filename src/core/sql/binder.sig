@@ -16041,6 +16041,7 @@ pub fn Binder(comptime config: types.Config) type {
                     try valueExpr(context, &scope, id);
                 }
                 try sortableType(context.node(id).ty);
+                if (key.using == 0) try recordOrdering(context, key.expr, id);
                 try usingOperator(context, key, context.node(id).ty);
                 try keyCollation(context, id, true);
                 out.order[out.order_count] = .{ .expr = id, .descending = key.descending, .nulls_first = key.nulls_first };

@@ -239,6 +239,21 @@ pub fn main() !void {
     try exec("drop domain mydomain cascade");
     try rejects("select '[1,2)'::mydomainrange", error.UndefinedObject, null, null, null);
 
+    // Types lane (round 12): a range constructor of one argument of the
+    // range type is a cast; the multirange follows its range's owner and
+    // privileges; a multirange may take a name only an array type holds
+    // (moveArrayTypeName renames the array type).
+    try rows("select int4range(int4range(1, 2))", "[1,2)");
+    try exec("create type textrange1 as range(subtype=text, multirange_type_name=multitextrange1, collation=\"C\")");
+    try rejects("alter type multitextrange1 owner to current_user", error.WrongObjectType, "cannot alter multirange type multitextrange1", null,
+        "You can alter type textrange1, which will alter the multirange type as well.");
+    try exec("alter type textrange1 owner to current_user");
+    try rejects("revoke usage on type multitextrange1 from public", error.InvalidGrantOperation, "cannot set privileges of multirange types", null,
+        "Set the privileges of the range type instead.");
+    try exec("create type textrange2 as range(subtype=text, multirange_type_name=_textrange1, collation=\"C\")");
+    try rows("select typname, typtype from pg_type where typname like '%textrange1' order by typname", "___textrange1|b;__textrange1|b;_multitextrange1|b;_textrange1|m;multitextrange1|m;textrange1|r");
+    try exec("drop type textrange1, textrange2");
+
     // Durability: the types, a column of each and its values replay.
     try replay(&.{
         "create type float8range as range (subtype = float8, subtype_diff = float8mi)",

@@ -57,6 +57,7 @@
 //! VALID UNTIL time in its text; the embedder authenticates against them
 //! through the database's roleLogin API.
 const types = @import("types.sig");
+const row_types = @import("row_types.sig");
 const storage = @import("storage.sig");
 const lexer = @import("lexer.sig");
 const role_defaults = @import("role_defaults.sig");
@@ -5433,7 +5434,12 @@ pub fn Objects(comptime config: types.Config) type {
                     .domain, .enum_type, .composite_type, .collation, .range_type, .multirange_type, .base_type => {
                         if ((target != 2200 and target < first_oid) or !ctx.objectSchemaLive(target)) return error.ChangeRecordConflict;
                         // A version-2 domain's user base type (domains lane).
-                        if (v.kind == .domain and v.base_oid >= first_oid and (v.base_oid == v.oid or
+                        // A table's row type (or its array type) as the base
+                        // (types lane): the relation must be live.
+                        const base_relation = if (v.kind == .domain) row_types.relationOfRowType(v.base_oid) orelse row_types.relationOfArrayType(v.base_oid) else null;
+                        if (base_relation) |base_rel| {
+                            if (ctx.objectTableColumns(base_rel) == null) return error.ChangeRecordConflict;
+                        } else if (v.kind == .domain and v.base_oid >= first_oid and (v.base_oid == v.oid or
                             (!self.typeLive(v.base_oid) and !(v.base_oid > first_oid and self.typeLive(v.base_oid - 1))))) return error.ChangeRecordConflict;
                         // Its user collation (wave 6 collations).
                         if (v.kind == .domain and v.collation >= first_oid and !self.collationLive(v.collation)) return error.ChangeRecordConflict;

@@ -1957,9 +1957,9 @@ pub fn Exec(comptime config: types.Config) type {
                     try builder.append(.text, -1, &.{ .text = try Io.textIn(vector.lexeme(entry), ctx.session) });
                     const positions = vector.positionsOf(entry);
                     if (positions.len == 0) {
-                        const absent: V.Cell = .null_value;
-                        try builder.append(int2_array, -1, &absent);
-                        try builder.append(text_array, -1, &absent);
+                        const null_array: V.Cell = .null_value;
+                        try builder.append(int2_array, -1, &null_array);
+                        try builder.append(text_array, -1, &null_array);
                     } else {
                         var numbers: V.Text = .{};
                         var number_writer = try V.Arrays.Writer.begin(&numbers, &.{ .element = .smallint, .ndim = 1, .dims = .{ @intCast(positions.len), 0, 0, 0, 0, 0 } });
