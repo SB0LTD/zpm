@@ -19222,7 +19222,17 @@ pub fn Binder(comptime config: types.Config) type {
                     return types.same(left.slice(), right.slice());
                 },
                 .decimal_literal => return types.same(x.name.span.slice(context.source), y.name.span.slice(context.source)),
-                .scalar_subquery, .exists_subquery, .in_subquery => return false,
+                // A parenthesized sub-select (located at its "("): the same
+                // query text in the same block is the same SubLink, as
+                // PostgreSQL's equal() of the analyzed trees finds (GROUPING
+                // of a grouped sub-select, groupingsets.sql).
+                .scalar_subquery => {
+                    if (x.func != .none or y.func != .none or x.text.start == 0 or y.text.start == 0) return false;
+                    const left = sublinkText(context.source, x.text.start) orelse return false;
+                    const right = sublinkText(context.source, y.text.start) orelse return false;
+                    return std.mem.eql(u8, left, right);
+                },
+                .exists_subquery, .in_subquery => return false,
                 else => {},
             }
             if (x.op != y.op or x.test_kind != y.test_kind or x.negated != y.negated or x.insensitive != y.insensitive or
@@ -19239,6 +19249,35 @@ pub fn Binder(comptime config: types.Config) type {
                 right = context.node(right).next;
             }
             return left == none and right == none;
+        }
+
+        /// The text of a parenthesized sub-select whose "(" is at 1-based
+        /// `at`, through its matching ")" (quotes and comments skipped).
+        fn sublinkText(source: []const u8, at: usize) ?[]const u8 {
+            const open = at - 1;
+            if (open >= source.len or source[open] != '(') return null;
+            var depth: usize = 0;
+            var i = open;
+            while (i < source.len) : (i += 1) {
+                switch (source[i]) {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if (depth == 0) return source[open .. i + 1];
+                    },
+                    '\'', '"' => {
+                        const quote = source[i];
+                        i += 1;
+                        while (i < source.len and source[i] != quote) i += 1;
+                        if (i == source.len) return null;
+                    },
+                    '-' => if (i + 1 < source.len and source[i + 1] == '-') {
+                        while (i < source.len and source[i] != '\n') i += 1;
+                    },
+                    else => {},
+                }
+            }
+            return null;
         }
 
         fn registerAgg(context: *const Context, p: *Plan, id: u16) Error!usize {

@@ -337,6 +337,16 @@ fn returnedRows() !void {
     try db.execute("DROP FUNCTION rowbar()", &result);
 }
 
+/// GROUPING() of a grouped sub-select names the same query text as the
+/// grouping expression (groupingsets.sql, gstest5).
+fn groupingSublinks() !void {
+    try db.execute("CREATE TABLE gs5(id INTEGER PRIMARY KEY, v INTEGER)", &result);
+    try db.execute("INSERT INTO gs5 VALUES (1, 1), (2, 2)", &result);
+    try rows("SELECT grouping((SELECT t1.v FROM gs5 t2 WHERE id = t1.id)), (SELECT t1.v FROM gs5 t2 WHERE id = t1.id) AS s FROM gs5 t1 GROUP BY GROUPING SETS (v, s) ORDER BY 1, 2", &.{ "0|1", "0|2", "1|NULL", "1|NULL" });
+    try fails("SELECT grouping((SELECT t1.id FROM gs5 t2 WHERE id = t1.id)) FROM gs5 t1 GROUP BY v", "arguments to GROUPING must be grouping expressions of the associated query level", "(SELECT t1.id", null);
+    try db.execute("DROP TABLE gs5", &result);
+}
+
 pub fn main() !void {
     db.session.clock = &fixedClock;
     try grouping();
@@ -353,5 +363,6 @@ pub fn main() !void {
     try correlatedFrames();
     try usingOperators();
     try returnedRows();
+    try groupingSublinks();
     std.debug.print("{{\"suite\":\"query-lane\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }
