@@ -712,6 +712,8 @@ fn columnOptionsAndTiming() !void {
     try run("CREATE TABLE ux2(a INT, b TEXT)");
     try rejectsSaying("CREATE TABLE ue() INHERITS (u, ux2)", error.TypeMismatch, "inherited column \"b\" has a storage parameter conflict", "MAIN versus EXTENDED", "SELECT count(*) FROM pg_class WHERE relname = 'ue'", "0");
     try rejectsSaying("CREATE TABLE ue(LIKE ux2 INCLUDING STORAGE) INHERITS (u)", error.TypeMismatch, "column \"b\" has a storage parameter conflict", "MAIN versus EXTENDED", "SELECT count(*) FROM pg_class WHERE relname = 'ue'", "0");
+    // CheckAttributeType: a composite type's pseudo-type attribute.
+    try rejectsSaying("CREATE TYPE upt AS (u unknown)", error.InvalidTableDefinition, "column \"u\" has pseudo-type unknown", null, "SELECT count(*) FROM pg_type WHERE typname = 'upt'", "0");
     try run("ALTER TABLE ul ALTER COLUMN b TYPE varchar");
     try expect("SELECT attstorage FROM pg_attribute WHERE attrelid = 'ul'::regclass AND attname = 'b'", "x");
     try sameState(&.{ storage, "SELECT attrelid::regclass, attname, attstorage FROM pg_attribute WHERE attrelid IN ('us'::regclass, 'ul'::regclass, 'ui'::regclass) AND attnum > 0 ORDER BY 1, 2" });

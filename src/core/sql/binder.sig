@@ -15435,7 +15435,7 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         /// The pg_catalog pseudo-types (typtype 'p') a column cannot have.
-        fn pseudoTypeName(name: []const u8) ?[]const u8 {
+        pub fn pseudoTypeName(name: []const u8) ?[]const u8 {
             const pseudo = [_][]const u8{ "record", "unknown", "any", "anyelement", "anyarray", "anynonarray", "anyenum", "anyrange", "anymultirange",
                 "anycompatible", "anycompatiblearray", "anycompatiblenonarray", "anycompatiblerange", "anycompatiblemultirange",
                 "cstring", "internal", "language_handler", "fdw_handler", "table_am_handler", "index_am_handler", "tsm_handler",

@@ -12861,7 +12861,12 @@ pub fn Database(comptime config: Config) type {
                         return .{ .name = "", .oid = types.typeOid(data_type), .typmod = typed.typmod, .domain = object.oid };
                     }
                 };
-                const oid = (try self.dependedCompositeOid(&user, snap)) orelse return error.UndefinedObject;
+                const oid = (try self.dependedCompositeOid(&user, snap)) orelse {
+                    // CheckAttributeType: a pseudo-type attribute (42P16).
+                    if (!user.has_schema or types.same(user.schema.slice(), "pg_catalog")) if (B.pseudoTypeName(user.name.slice())) |pseudo|
+                        return self.raiseWith(error.InvalidTableDefinition).message("column \"{s}\" has pseudo-type {s}{s}", .{ identName(source, field.name).slice(), pseudo, if (field.spec.ty != .record) "[]" else "" }).raise();
+                    return error.UndefinedObject;
+                };
                 try self.needTypeUsage(oid, snap);
                 if (field.spec.ty != .record) return .{ .name = "", .oid = types.record_array_oid, .typmod = @intCast(oid) };
                 return .{ .name = "", .oid = oid, .typmod = -1 };
