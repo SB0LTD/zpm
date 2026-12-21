@@ -919,6 +919,44 @@ fn roundTwoLeftovers() !void {
     try returns("SELECT count(*) FROM trigger_ddl_table", "0");
 }
 
+/// Round 12 (plpgsql lane): partitions' clones of their parents' row
+/// triggers, routine lookup without parameter modes, PL/pgSQL compile
+/// checks.
+fn roundTwelve() !void {
+    try run("CREATE TABLE r12_parted (a int) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE r12_part1 PARTITION OF r12_parted FOR VALUES FROM (0) TO (10)");
+    try run("CREATE FUNCTION r12_noop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$");
+    try run("CREATE TRIGGER r12_trg AFTER INSERT ON r12_parted FOR EACH ROW EXECUTE FUNCTION r12_noop()");
+    try expect("SELECT tgrelid::regclass::text, tgname, tgparentid <> 0 FROM pg_trigger WHERE tgname = 'r12_trg' ORDER BY 1", "r12_part1|r12_trg|t;r12_parted|r12_trg|f");
+    try expect("SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgrelid = 'r12_part1'::regclass", "CREATE TRIGGER r12_trg AFTER INSERT ON public.r12_part1 FOR EACH ROW EXECUTE FUNCTION r12_noop()");
+    try failsWith("CREATE OR REPLACE TRIGGER r12_trg AFTER INSERT ON r12_part1 FOR EACH ROW EXECUTE FUNCTION r12_noop()", error.DuplicateObject, "trigger \"r12_trg\" for relation \"r12_part1\" is an internal or a child trigger");
+    try failsWith("ALTER TRIGGER r12_trg ON r12_part1 RENAME TO r12_other", error.UnsupportedStatement, "cannot rename trigger \"r12_trg\" on table \"r12_part1\"");
+    try run("CREATE TABLE r12_part2 (a int)");
+    try run("CREATE TRIGGER r12_trg AFTER INSERT ON r12_part2 FOR EACH ROW EXECUTE FUNCTION r12_noop()");
+    try failsWith("ALTER TABLE r12_parted ATTACH PARTITION r12_part2 FOR VALUES FROM (10) TO (20)", error.DuplicateObject, "trigger \"r12_trg\" for relation \"r12_part2\" already exists");
+    try run("DROP TABLE r12_part2");
+    try run("DROP TRIGGER r12_trg ON r12_parted");
+    try run("CREATE TRIGGER r12_trg AFTER INSERT ON r12_part1 FOR EACH ROW EXECUTE FUNCTION r12_noop()");
+    try failsWith("CREATE TRIGGER r12_trg AFTER INSERT ON r12_parted FOR EACH ROW EXECUTE FUNCTION r12_noop()", error.DuplicateObject, "trigger \"r12_trg\" for relation \"r12_part1\" already exists");
+    try run("CREATE OR REPLACE TRIGGER r12_trg AFTER INSERT ON r12_parted FOR EACH ROW EXECUTE FUNCTION r12_noop()");
+    try expect("SELECT count(*) FROM pg_trigger WHERE tgname = 'r12_trg' AND tgparentid = 0", "1");
+    try run("DROP TABLE r12_parted");
+    try run("DROP FUNCTION r12_noop()");
+    // DROP PROCEDURE p(types) also matches all parameters (OUT included).
+    try run("CREATE PROCEDURE r12_p(OUT a int, IN b int, IN c int) LANGUAGE sql AS $$ SELECT b - c $$");
+    try run("CREATE PROCEDURE r12_p(IN a int, IN b int, IN c int) LANGUAGE sql AS $$ SELECT a + b - c $$");
+    try failsWith("DROP PROCEDURE r12_p(int, int, int)", error.AmbiguousFunction, "procedure name \"r12_p\" is not unique");
+    try run("DROP PROCEDURE r12_p(OUT int, int, int)");
+    try run("DROP PROCEDURE r12_p(int, int, int)");
+    try expect("SELECT count(*) FROM pg_proc WHERE proname = 'r12_p'", "0");
+    // CREATE FUNCTION and PL/pgSQL compile checks in PostgreSQL's words.
+    try failsWith("CREATE FUNCTION r12_as() RETURNS int LANGUAGE sql AS 'select 1', 'x'", error.InvalidFunctionDefinition, "only one AS item needed for language \"sql\"");
+    try run("CREATE FUNCTION r12_ret() RETURNS int LANGUAGE plpgsql AS $$ DECLARE return int := 1; BEGIN return := return + 1; RETURN return; END $$");
+    try expect("SELECT r12_ret()", "2");
+    try failsWith("CREATE FUNCTION r12_diag() RETURNS int LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN GET DIAGNOSTICS r = ROW_COUNT; RETURN 1; END $$", error.Syntax, "\"r\" is not a scalar variable");
+    try run("DROP FUNCTION r12_ret()");
+}
+
 pub fn main() !void {
     try schemaStatements();
     try dynamicStatements();
@@ -933,5 +971,6 @@ pub fn main() !void {
     try setReturning();
     try roundTwoTriggers();
     try roundTwoLeftovers();
+    try roundTwelve();
     std.debug.print("routines-trig: {d} assertions, {d} records replayed\n", .{ assertions, records_applied });
 }

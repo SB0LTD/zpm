@@ -42693,8 +42693,10 @@ pub fn Database(comptime config: Config) type {
                 // its type; a procedure's OUT parameters make its RECORD).
                 const row_result = kind == 'p' or built.return_oid == types.record_oid;
                 var row_differs = row_result and old.out_count != built.out_count;
-                if (row_result) for (0..@min(old.out_count, built.out_count)) |position| {
-                    if (old.out_oids[position] != built.out_oids[position] or !types.same(old.out_names[position].slice(), built.out_names[position].slice())) row_differs = true;
+                if (row_result) {
+                    for (0..@min(old.out_count, built.out_count)) |position| {
+                        if (old.out_oids[position] != built.out_oids[position] or !types.same(old.out_names[position].slice(), built.out_names[position].slice())) row_differs = true;
+                    }
                 }
                 if (row_differs) return self.raiseWith(error.InvalidFunctionDefinition).message("cannot change return type of existing function", .{}).detail("Row type defined by OUT parameters is different.", .{}).hint("Use DROP {s} {s} first.", .{ drop_kind, self.procedureText(old, &drop_text) }).raise();
                 for (0..old.arg_count) |position| {
@@ -45522,7 +45524,9 @@ pub fn Database(comptime config: Config) type {
             if (parsed) |given| switch (given.*) {
                 .insert, .select, .query, .update, .delete, .merge, .session => return null,
                 // REINDEX is the one maintenance command event triggers see.
-                .control => |command| if (command != .maintenance or command.maintenance.operation != .reindex) return null,
+                .control => |command| {
+                    if (command != .maintenance or command.maintenance.operation != .reindex) return null;
+                },
                 else => {},
             };
             const tag = ET.commandTag(source) orelse return null;

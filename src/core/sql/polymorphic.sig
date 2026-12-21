@@ -278,11 +278,13 @@ pub const Resolver = struct {
 
     /// Cross-checks the families (false: no candidate).
     pub fn consistent(self: *Resolver) bool {
-        if (self.array) |array| if (!self.pseudo_array) {
-            const element: Arg = .{ .ty = types.elementType(array.ty) orelse return false, .typmod = array.typmod, .unknown = false };
-            if (self.elem) |elem| {
-                if (!sameType(elem, element)) return false;
-            } else self.elem = element;
+        if (self.array) |array| {
+            if (!self.pseudo_array) {
+                const element: Arg = .{ .ty = types.elementType(array.ty) orelse return false, .typmod = array.typmod, .unknown = false };
+                if (self.elem) |elem| {
+                    if (!sameType(elem, element)) return false;
+                } else self.elem = element;
+            }
         }
         if (self.multi) |multi| {
             const range: Arg = .{ .ty = multirangeRange(multi.ty) orelse return false, .typmod = multi.typmod, .unknown = false };
