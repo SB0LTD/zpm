@@ -7126,6 +7126,7 @@ pub fn Database(comptime config: Config) type {
                     // DROP INDEX in the partitioned index hierarchy.
                     var attached_drops: [64]u32 = undefined;
                     const attached_count = if (definition.command == .drop_index) try self.indexDropFamily(definition, snap, &attached_drops) else 0;
+                    if (definition.attach) if (definition.partition_parent) |parent| try self.attachTriggerConflicts(definition.table, parent, snap);
                     try self.alterTable(slot, definition, snap);
                     for (attached_drops[0..attached_count]) |oid| try self.dropAttachedIndex(slot, oid, snap);
                     if (definition.family_type) try self.familyAlterType(slot, source, definition.table, snap);
@@ -30893,10 +30894,17 @@ pub fn Database(comptime config: Config) type {
         fn triggerDefinitionIn(scope: *const CatalogScope, oid: u32, pretty: bool, out: []u8) Error!?usize {
             const self = scope.db;
             const snapshot = scope.snap;
-            for (self.objects.triggers[0..self.objects.triggers_end]) |*trigger| {
-                if (!trigger.live or trigger.oid != oid or !trigger.stamp.visible(snapshot)) continue;
+            // A clone on a partition (viewRowsPgTrigger): its parent's
+            // definition ON the partition.
+            const clone = self.clonedTrigger(oid, snapshot);
+            for (self.objects.triggers[0..self.objects.triggers_end], 0..) |*trigger, trigger_index| {
+                if (!trigger.live or !trigger.stamp.visible(snapshot)) continue;
+                if (clone) |found| {
+                    if (found.trigger != trigger_index) continue;
+                } else if (trigger.oid != oid) continue;
                 const slot = self.visibleTableSlot(trigger.table_oid, snapshot) orelse return null;
                 const table = &self.tables[slot];
+                const on_table = if (clone) |found| &self.tables[found.table] else table;
                 const routine_slot = self.objects.routineByOid(trigger.function_oid, snapshot) orelse return null;
                 const routine = &self.objects.routines[routine_slot];
                 var text: CatalogTextWriter = .{ .out = out, .quote_all = scope.session.quote_all_identifiers };
@@ -30920,11 +30928,11 @@ pub fn Database(comptime config: Config) type {
                     }
                 }
                 text.add(" ON ");
-                if (!pretty or !self.inScopePath(scope, table.namespace, table.name.slice())) {
-                    text.ident(self.namespaceName(table.namespace));
+                if (!pretty or !self.inScopePath(scope, on_table.namespace, on_table.name.slice())) {
+                    text.ident(self.namespaceName(on_table.namespace));
                     text.add(".");
                 }
-                text.ident(table.name.slice());
+                text.ident(on_table.name.slice());
                 text.add(" ");
                 // pg_get_triggerdef: FROM, deferral and REFERENCING (B11 wave 5).
                 if (trigger.constraint) {
@@ -46341,6 +46349,29 @@ pub fn Database(comptime config: Config) type {
             const existing = self.objects.findTrigger(table.oid, definition.name.slice(), snap);
             if (existing != null and !definition.replace)
                 return self.raiseWith(error.DuplicateObject).message("trigger \"{s}\" for relation \"{s}\" already exists", .{ definition.name.slice(), relname }).raise();
+            // A partition holds its parents' row triggers as clones
+            // (CreateTriggerFiringOn): the name is taken, and OR REPLACE
+            // does not replace a child trigger (42710).
+            if (existing == null and self.clonedTriggerOwner(table_index, definition.name.slice(), snap) != null) {
+                if (definition.replace)
+                    return self.raiseWith(error.DuplicateObject).message("trigger \"{s}\" for relation \"{s}\" is an internal or a child trigger", .{ definition.name.slice(), relname }).raise();
+                return self.raiseWith(error.DuplicateObject).message("trigger \"{s}\" for relation \"{s}\" already exists", .{ definition.name.slice(), relname }).raise();
+            }
+            // A row trigger on a partitioned table is cloned onto every
+            // partition: one with its own trigger of that name is 42710,
+            // unless OR REPLACE, which replaces it.
+            if (row and table.relkind == 'p') {
+                for (0..config.tables) |partition_slot| {
+                    const partition = &self.tables[partition_slot];
+                    if (!partition.live or partition.parent == 0 or partition.partition.bound == .none or !self.descendsFrom(partition_slot, table.oid)) continue;
+                    if ((self.visibleTableSlot(partition.oid, snap) orelse continue) != partition_slot) continue;
+                    const own = self.objects.findTrigger(partition.oid, definition.name.slice(), snap) orelse continue;
+                    if (!definition.replace)
+                        return self.raiseWith(error.DuplicateObject).message("trigger \"{s}\" for relation \"{s}\" already exists", .{ definition.name.slice(), partition.name.slice() }).raise();
+                    try self.reserveWrites(slot, 1);
+                    try self.dropObject(slot, .trigger, own, snap);
+                }
+            }
             try self.reserveWrites(slot, 2);
             const index = try self.objectSlot(.trigger);
             const oid = try self.takeOid();
@@ -46918,8 +46949,25 @@ pub fn Database(comptime config: Config) type {
                 return self.raiseWith(error.InsufficientPrivilege).message("must be owner of {s} {s}", .{ if (table.relkind == 'v') "view" else "table", table.name.slice() }).raise();
             if (self.objects.findTrigger(table.oid, new_name, snap) != null)
                 return self.raiseWith(error.DuplicateObject).message("trigger \"{s}\" for relation \"{s}\" already exists", .{ new_name, table.name.slice() }).raise();
-            const old = self.objects.findTrigger(table.oid, name, snap) orelse
+            const old = self.objects.findTrigger(table.oid, name, snap) orelse {
+                // A partition's clone of its parents' row trigger (renametrig).
+                if (self.clonedTriggerOwner(table_index, name, snap) != null) {
+                    const parent = self.visibleTableSlot(table.parent, snap) orelse table_index;
+                    return self.raiseWith(error.UnsupportedStatement).message("cannot rename trigger \"{s}\" on table \"{s}\"", .{ name, table.name.slice() }).hint("Rename the trigger on the partitioned table \"{s}\" instead.", .{self.tables[parent].name.slice()}).raise();
+                }
                 return self.raiseWith(error.UndefinedObject).message("trigger \"{s}\" for table \"{s}\" does not exist", .{ name, table.name.slice() }).raise();
+            };
+            // A row trigger's clones are renamed with it: a partition's own
+            // trigger of the new name is 42710 (renametrig_partition).
+            if (table.relkind == 'p' and self.objects.triggers[old].tgtype & tg.tg_row != 0) {
+                for (0..config.tables) |member| {
+                    const partition = &self.tables[member];
+                    if (!partition.live or partition.parent == 0 or partition.partition.bound == .none or !self.descendsFrom(member, table.oid)) continue;
+                    if ((self.visibleTableSlot(partition.oid, snap) orelse continue) != member) continue;
+                    if (self.objects.findTrigger(partition.oid, new_name, snap) != null)
+                        return self.raiseWith(error.DuplicateObject).message("trigger \"{s}\" for relation \"{s}\" already exists", .{ new_name, partition.name.slice() }).raise();
+                }
+            }
             try self.reserveWrites(slot, 2);
             const index = try self.objectSlot(.trigger);
             const copy = self.objects.triggers[old];
@@ -50865,6 +50913,84 @@ pub fn Database(comptime config: Config) type {
                 try sink.add(&.{ intCell(trigger.oid), intCell(trigger.table_oid), nameCell(trigger.name.slice()), intCell(trigger.function_oid), intCell(trigger.tgtype), .{ .pg_internal_char = trigger.enabled }, boolCell(false), intCell(@intCast(trigger.nargs)), intCell(0),
                     intCell(trigger.constraint_relid), intCell(trigger.constraint_oid), boolCell(trigger.deferrable), boolCell(trigger.initially_deferred),
                     if (trigger.old_table.len != 0) nameCell(trigger.old_table.slice()) else .null_value, if (trigger.new_table.len != 0) nameCell(trigger.new_table.slice()) else .null_value });
+            }
+            // A partitioned table's row triggers apply to its partitions
+            // (rowTriggerList): their clones' rows (CloneRowTriggersToPartition),
+            // tgparentid the clone on the partition's parent.
+            if (!clone_trigger_oids) return;
+            for (0..config.tables) |member| {
+                const table = &self.tables[member];
+                if (!table.live or table.parent == 0 or table.partition.bound == .none) continue;
+                if ((self.visibleTableSlot(table.oid, snapshot) orelse continue) != member) continue;
+                const direct = self.visibleTableSlot(table.parent, snapshot) orelse continue;
+                var current = member;
+                var guard: usize = 0;
+                while (guard < config.tables) : (guard += 1) {
+                    const level = &self.tables[current];
+                    if (level.parent == 0 or level.partition.bound == .none) break;
+                    const ancestor = self.visibleTableSlot(level.parent, snapshot) orelse break;
+                    for (self.objects.triggers[0..self.objects.triggers_end], 0..) |*trigger, index| {
+                        if (!trigger.live or !trigger.stamp.visible(snapshot) or trigger.table_oid != self.tables[ancestor].oid or trigger.tgtype & tg.tg_row == 0) continue;
+                        const parent_oid = if (ancestor == direct) trigger.oid else clonedTriggerOid(index, direct);
+                        try sink.add(&.{ intCell(clonedTriggerOid(index, member)), intCell(table.oid), nameCell(trigger.name.slice()), intCell(trigger.function_oid), intCell(trigger.tgtype), .{ .pg_internal_char = trigger.enabled }, boolCell(false), intCell(@intCast(trigger.nargs)), intCell(parent_oid),
+                            intCell(trigger.constraint_relid), intCell(trigger.constraint_oid), boolCell(trigger.deferrable), boolCell(trigger.initially_deferred),
+                            if (trigger.old_table.len != 0) nameCell(trigger.old_table.slice()) else .null_value, if (trigger.new_table.len != 0) nameCell(trigger.new_table.slice()) else .null_value });
+                    }
+                    current = ancestor;
+                }
+            }
+        }
+
+        /// OIDs of the cloned partition triggers' pg_trigger rows: above
+        /// every allocated OID, one per (trigger slot, partition slot).
+        const clone_trigger_base: u32 = 0xF000_0000;
+        const clone_trigger_oids = config.triggers * config.tables <= 0x0FFF_FFFF;
+
+        fn clonedTriggerOid(trigger_index: usize, table_slot: usize) u32 {
+            return clone_trigger_base + @as(u32, @intCast(trigger_index * config.tables + table_slot));
+        }
+
+        /// The trigger slot and partition slot of a clone's OID, when the
+        /// trigger is a row trigger of a partitioned table above it.
+        fn clonedTrigger(self: *const Self, oid: u32, snap: Snapshot) ?struct { trigger: usize, table: usize } {
+            if (!clone_trigger_oids or oid < clone_trigger_base) return null;
+            const offset: usize = oid - clone_trigger_base;
+            const trigger_index = offset / config.tables;
+            const table_slot = offset % config.tables;
+            if (trigger_index >= self.objects.triggers_end) return null;
+            const trigger = &self.objects.triggers[trigger_index];
+            if (!trigger.live or !trigger.stamp.visible(snap) or trigger.tgtype & tg.tg_row == 0) return null;
+            const table = &self.tables[table_slot];
+            if (!table.live or (self.visibleTableSlot(table.oid, snap) orelse return null) != table_slot) return null;
+            var current = table_slot;
+            var guard: usize = 0;
+            while (guard < config.tables) : (guard += 1) {
+                const level = &self.tables[current];
+                if (level.parent == 0 or level.partition.bound == .none) return null;
+                const ancestor = self.visibleTableSlot(level.parent, snap) orelse return null;
+                if (self.tables[ancestor].oid == trigger.table_oid) return .{ .trigger = trigger_index, .table = table_slot };
+                current = ancestor;
+            }
+            return null;
+        }
+
+        /// ATTACH PARTITION clones the new parents' row triggers onto the
+        /// partition (CloneRowTriggersToPartition): one of its own with a
+        /// name taken is 42710.
+        fn attachTriggerConflicts(self: *Self, child_slot: usize, parent_slot: usize, snap: Snapshot) Error!void {
+            const child = &self.tables[child_slot];
+            if (self.tables[parent_slot].relkind != 'p') return;
+            var ancestor = parent_slot;
+            var guard: usize = 0;
+            while (guard < config.tables) : (guard += 1) {
+                for (self.objects.triggers[0..self.objects.triggers_end]) |*trigger| {
+                    if (!trigger.live or !trigger.stamp.visible(snap) or trigger.table_oid != self.tables[ancestor].oid or trigger.tgtype & tg.tg_row == 0) continue;
+                    if (self.objects.findTrigger(child.oid, trigger.name.slice(), snap) != null)
+                        return self.raiseWith(error.DuplicateObject).message("trigger \"{s}\" for relation \"{s}\" already exists", .{ trigger.name.slice(), child.name.slice() }).raise();
+                }
+                const level = &self.tables[ancestor];
+                if (level.parent == 0 or level.partition.bound == .none) return;
+                ancestor = self.visibleTableSlot(level.parent, snap) orelse return;
             }
         }
 
