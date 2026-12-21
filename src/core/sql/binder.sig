@@ -713,7 +713,13 @@ pub fn Binder(comptime config: types.Config) type {
             arbiter: Arbiter = .primary,
         };
 
-        pub const Arbiter = union(enum) { primary, constraint: usize, index: usize, any };
+        pub const Arbiter = union(enum) { primary, constraint: usize, index: usize, any, exclusion: usize };
+
+        /// ExecCheckIndexConstraints: a deferrable arbiter named by ON
+        /// CONSTRAINT (55000).
+        fn deferredArbiter(context: *const Context) Error {
+            return fail(context, error.ObjectNotInPrerequisiteState).message("ON CONFLICT does not support deferrable unique constraints/exclusion constraints as arbiters", .{}).raise();
+        }
 
         /// infer_arbiter_indexes found no arbiter (42P10).
         fn noArbiter(context: *const Context) Error {
@@ -9633,19 +9639,26 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     for (entry.constraints[0..entry.constraint_count], 0..) |*constraint, position| {
                         if (!types.same(wanted.slice(), constraint.name.slice())) continue;
+                        // An exclusion constraint (WITHOUT OVERLAPS keys
+                        // too) arbitrates DO NOTHING only (infer_arbiter_indexes).
+                        if (constraint.kind == .exclusion) {
+                            if (conflict.action == .update) return fail(context, error.WrongObjectType).message("ON CONFLICT DO UPDATE not supported with exclusion constraints", .{}).raise();
+                            if (constraint.deferrable) return deferredArbiter(context);
+                            break :blk .{ .exclusion = position };
+                        }
                         if (!S.scannedUnique(entry, constraint)) return error.UndefinedObject;
-                        if (constraint.deferrable) return error.WrongObjectType;
+                        if (constraint.deferrable) return deferredArbiter(context);
                         break :blk .{ .constraint = position };
                     }
                     // A plain unique index is not a constraint: PostgreSQL
                     // resolves ON CONSTRAINT through pg_constraint only (42704).
-                    return error.UndefinedObject;
+                    return fail(context, error.UndefinedObject).message("constraint \"{s}\" for table \"{s}\" does not exist", .{ wanted.slice(), entry.name.slice() }).raise();
                 };
                 // transformOnConflictArbiter: the constrained columns need
                 // SELECT, as an inference list naming them would.
                 if (context.column_reads) |reads| switch (out.arbiter) {
                     .primary => if (entry.primary_column) |column| reads.note(index, column),
-                    .constraint => |position| for (entry.constraints[position].keyColumns()) |column| reads.note(index, column),
+                    .constraint, .exclusion => |position| for (entry.constraints[position].keyColumns()) |column| reads.note(index, column),
                     else => {},
                 };
             } else if (conflict.columns.len + conflict.expressions.len != 0) {
@@ -22398,7 +22411,13 @@ pub fn Binder(comptime config: types.Config) type {
                     source.plan = child;
                     if (item.secured_table != none) rel.read_table = item.secured_table;
                     source.expansion = item.view and item.view_table == none;
-                    rel.family_tableoid = item.family;
+                    // The hidden tableoid is the family branch's last
+                    // column unless the parent was too wide for it
+                    // (Database.appendFamily).
+                    rel.family_tableoid = item.family and blk: {
+                        const child_plan = &plans.items[child];
+                        break :blk child_plan.count != 0 and types.same(child_plan.names[child_plan.count - 1].slice(), "tableoid");
+                    };
                     source.family = item.family;
                     if (item.secured_table != none) {
                         // tableoid through a row-security expansion: a
@@ -25107,7 +25126,9 @@ pub fn Binder(comptime config: types.Config) type {
         fn inPrimaryKey(out: *const AlterTable, column: usize) bool {
             if (out.columns[column].primary_key) return true;
             for (out.constraints[0..out.constraint_count]) |*constraint| {
-                if (constraint.kind != .primary) continue;
+                // A WITHOUT OVERLAPS primary key is stored as an exclusion
+                // key (period 'p').
+                if (constraint.kind != .primary and !(constraint.kind == .exclusion and constraint.period == 'p')) continue;
                 for (constraint.keyColumns()) |key| if (key == column) return true;
             }
             return false;
@@ -26974,7 +26995,7 @@ pub fn Binder(comptime config: types.Config) type {
             _ = context;
             for (entry.indexes[0..entry.index_count]) |*index| if (types.same(index.name.slice(), name)) return index.unique;
             for (out.constraints[0..out.constraint_count]) |*constraint| {
-                if ((constraint.kind == .unique or constraint.kind == .primary or constraint.kind == .exclusion) and types.same(constraint.name.slice(), name)) return constraint.kind != .exclusion;
+                if ((constraint.kind == .unique or constraint.kind == .primary or constraint.kind == .exclusion) and types.same(constraint.name.slice(), name)) return constraint.kind != .exclusion or constraint.period != 0;
             }
             if (entry.primary_column != null and S.primaryConstraint(entry) == null and types.same(objectName(entry.name.slice(), "", "pkey").slice(), name)) return true;
             return null;
@@ -28532,7 +28553,9 @@ pub fn Binder(comptime config: types.Config) type {
                         .unique, .primary => return fail(context, error.ColumnNotFound).message("column \"{s}\" named in key does not exist", .{wanted.slice()}).raise(),
                         else => return error.ColumnNotFound,
                     };
-                    for (entry.keyColumns()) |previous| if (previous == column) return error.DuplicateColumn;
+                    // A FOREIGN KEY's referencing list may repeat a column
+                    // (transformColumnNameList); the referenced list may not.
+                    if (definition.kind != .foreign) for (entry.keyColumns()) |previous| if (previous == column) return error.DuplicateColumn;
                     // DefineIndex: no key over a virtual generated column.
                     if (out.columns[column].virtual) switch (definition.kind) {
                         .primary => return fail(context, error.UnsupportedStatement).message("primary keys on virtual generated columns are not supported", .{}).raise(),
@@ -28717,10 +28740,6 @@ pub fn Binder(comptime config: types.Config) type {
                     return fail(context, error.InvalidForeignKey).message("foreign key uses PERIOD on the referenced table but not the referencing table", .{}).raise();
                 }
                 if (!definition.period) return fail(context, error.InvalidForeignKey).message("foreign key uses PERIOD on the referenced table but not the referencing table", .{}).raise();
-                for ([_]struct { action: Ast.ForeignAction, label: []const u8 }{ .{ .action = definition.on_delete, .label = "DELETE" }, .{ .action = definition.on_update, .label = "UPDATE" } }) |item| switch (item.action) {
-                    .no_action, .restrict => {},
-                    else => return fail(context, error.UnsupportedStatement).message("unsupported {s} action for foreign key constraint using PERIOD", .{item.label}).raise(),
-                };
                 const period_column = entry.columns[entry.column_count - 1];
                 const ty = types.typeOfData(columns[period_column].data_type);
                 if (!types.isRange(ty) and IC.defaultClass(.gist, false, ty) != 10082) return fail(context, error.TypeMismatch).message("column \"{s}\" in PERIOD is not a range or multirange type", .{columns[period_column].name.slice()}).raise();
@@ -28794,6 +28813,11 @@ pub fn Binder(comptime config: types.Config) type {
                         keys = constraint.keyColumns();
                     };
                     if (keys.len == 0) return fail(context, error.InvalidForeignKey).message("there is no primary key for referenced table \"{s}\"", .{referenced_name.slice()}).raise();
+                    // transformFkeyGetPrimaryKey: a WITHOUT OVERLAPS key
+                    // needs PERIOD on the referencing side, before the counts.
+                    if (entry.period == 0) for (candidates) |*constraint| if (constraint.kind == .exclusion and constraint.period == 'p') {
+                        return fail(context, error.InvalidForeignKey).message("foreign key uses PERIOD on the referenced table but not the referencing table", .{}).raise();
+                    };
                     if (keys.len != entry.column_count) return fail(context, error.InvalidForeignKey).message("number of referencing and referenced columns for foreign key disagree", .{}).raise();
                     for (keys, 0..) |key, position| {
                         entry.ref_columns[position] = key;
@@ -28845,7 +28869,21 @@ pub fn Binder(comptime config: types.Config) type {
                     if (constraint.kind == .exclusion and constraint.period != 0 and entry.period != 0 and !constraint.deferrable and sameColumnSet(constraint.keyColumns(), &used)) unique = true;
                 }
             }
-            if (!unique) return fail(context, error.InvalidForeignKey).message("there is no unique constraint matching given keys for referenced table \"{s}\"", .{referenced_name.slice()}).raise();
+            if (!unique) {
+                // transformFkeyCheckAttrs: without PERIOD a temporal key
+                // matches as a unique index, then needs PERIOD (42830).
+                const candidates: []const S.Constraint = if (parent) |table| table.constraints[0..table.constraint_count] else out.constraints[0..out.constraint_count.*];
+                if (entry.period == 0) for (candidates) |*constraint| if (constraint.kind == .exclusion and constraint.period != 0 and !constraint.deferrable and sameColumnSet(constraint.keyColumns(), &used)) {
+                    return fail(context, error.InvalidForeignKey).message("foreign key must use PERIOD when referencing a primary key using WITHOUT OVERLAPS", .{}).raise();
+                };
+                return fail(context, error.InvalidForeignKey).message("there is no unique constraint matching given keys for referenced table \"{s}\"", .{referenced_name.slice()}).raise();
+            }
+            // ATAddForeignKeyConstraint: a PERIOD key takes no ON UPDATE,
+            // then no ON DELETE action but NO ACTION (0A000).
+            if (entry.period != 0) for ([_]struct { action: Ast.ForeignAction, label: []const u8 }{ .{ .action = definition.on_update, .label = "ON UPDATE" }, .{ .action = definition.on_delete, .label = "ON DELETE" } }) |item| switch (item.action) {
+                .no_action => {},
+                else => return fail(context, error.UnsupportedStatement).message("unsupported {s} action for foreign key constraint using PERIOD", .{item.label}).raise(),
+            };
             // ATAddForeignKeyConstraint: a generated referencing column
             // takes no ON UPDATE SET NULL / SET DEFAULT / CASCADE nor ON
             // DELETE SET NULL / SET DEFAULT (42601); a virtual one no key.

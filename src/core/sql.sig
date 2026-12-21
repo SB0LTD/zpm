@@ -2141,8 +2141,10 @@ pub fn Database(comptime config: Config) type {
                     if (position != 0) try text.add(", ");
                     try text.quoted(column.name.slice());
                 }
-                // The hidden tableoid column (FromItem.family).
-                try text.add(if (parent.column_count == 0) "tableoid" else ", tableoid");
+                // The hidden tableoid column (FromItem.family), when the
+                // branch has room for it past the parent's columns (a
+                // parent of projection_columns columns reads without it).
+                if (parent.column_count < comptime types.projectionColumns(config)) try text.add(if (parent.column_count == 0) "tableoid" else ", tableoid");
                 try text.add(" FROM ONLY ");
                 try text.quoted(db.namespaceName(member.namespace));
                 try text.add(".");
@@ -24044,7 +24046,9 @@ pub fn Database(comptime config: Config) type {
                                 // has none: no u32 underflow, RB-10).
                                 if (self.catalog_objects.byOid(kind, oid, snap) orelse if (oid != 0) self.catalog_objects.byOid(kind, oid - 1, snap) else null) |index| break :blk index;
                             }
-                            if (types.typeFromOid(oid) == null) return null;
+                            // OID 0 has no pg_type row (a DataType may carry
+                            // oid 0): has_type_privilege_id gives NULL.
+                            if (oid == 0 or types.typeFromOid(oid) == null) return null;
                             break :blk null;
                         },
                         .name => |name| blk: {
@@ -34194,6 +34198,16 @@ pub fn Database(comptime config: Config) type {
                     if (wanted.kind == .primary and wanted.column_count == 1) if (leaf.primary_column) |column| if (columnIn(parent, wanted.columns[0], leaf) == column) return .primary;
                     return error.UnsupportedStatement;
                 },
+                .exclusion => |position| {
+                    const wanted = &parent.constraints[position];
+                    for (leaf.constraints[0..leaf.constraint_count], 0..) |*candidate, index| {
+                        if (candidate.kind != .exclusion or candidate.column_count != wanted.column_count) continue;
+                        var same = true;
+                        for (candidate.keyColumns(), wanted.keyColumns(), candidate.operators[0..candidate.column_count], wanted.operators[0..wanted.column_count]) |a, b, x, y| same = same and columnIn(parent, b, leaf) == a and x == y;
+                        if (same) return .{ .exclusion = index };
+                    }
+                    return error.UnsupportedStatement;
+                },
                 .index => return error.UnsupportedStatement,
             }
         }
@@ -35886,6 +35900,7 @@ pub fn Database(comptime config: Config) type {
                     break :blk S.primaryKeyCheck(table, &cells[column], 0xffffffff, snap);
                 },
                 .constraint => |index| S.uniqueCheck(table, &table.constraints[index], cells, 0xffffffff, snap),
+                .exclusion => |index| try exclusionCheck(table, &table.constraints[index], cells, 0xffffffff, snap),
                 .index => |which| blk: {
                     if (S.hasIndexTree(table, which)) self.dml_index_walks += 1;
                     break :blk try S.indexUniqueCheck(table, which, cells, 0xffffffff, snap, self.session.control);
@@ -35900,7 +35915,22 @@ pub fn Database(comptime config: Config) type {
                     return self.park(slot, waits);
                 },
             }
-            if (arbiter == .any) return self.uniqueTaken(slot, table_index, cells, 0xffffffff, null, snap);
+            if (arbiter != .any) return null;
+            if (try self.uniqueTaken(slot, table_index, cells, 0xffffffff, null, snap)) |version| return version;
+            // Without a target every immediate exclusion constraint
+            // arbitrates DO NOTHING too (ExecCheckIndexConstraints).
+            for (table.constraints[0..table.constraint_count]) |*constraint| {
+                if (constraint.kind != .exclusion or constraint.deferrable) continue;
+                switch (try exclusionCheck(table, constraint, cells, 0xffffffff, snap)) {
+                    .free => {},
+                    .taken => |version| return version,
+                    .wait => |owner| {
+                        var waits: L.Set = .{};
+                        waits.add(owner);
+                        return self.park(slot, waits);
+                    },
+                }
+            }
             return null;
         }
 

@@ -7,7 +7,9 @@
 //! Expected values come from native PostgreSQL 18.7 (C.UTF-8, TimeZone
 //! UTC), recorded by the lane's oracle scripts.
 const std=@import("std");const sql=@import("sql");
-const DB=sql.Database(.{.tables=8,.columns=8,.rows_per_table=64,.text_bytes=256,.expr_nodes=1024,.work_rows=128,.result_rows=128,.nulls_first_ascending=false});
+// work_rows 192: pg_class lists the system catalogs and pg_toast relations
+// (round 10), more than 128 rows for the index-kinds pg_index JOIN pg_class.
+const DB=sql.Database(.{.tables=8,.columns=8,.rows_per_table=64,.text_bytes=256,.expr_nodes=1024,.work_rows=192,.result_rows=128,.nulls_first_ascending=false});
 var db:DB=.{};var r:DB.Result=.{};
 var replica:DB=.{};var replay_scratch:DB.ReplayScratch=.{};
 var assertions:usize=0;var failures:usize=0;var section:[]const u8="";
