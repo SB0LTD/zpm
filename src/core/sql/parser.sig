@@ -4535,7 +4535,7 @@ pub fn Parser(comptime config: types.Config) type {
                 if (self.mode == .standard and self.current.kind == .word and types.keyword(self.current.raw(self.source), serial.word)) {
                     try self.advance();
                     column.type_name = serial.ty;
-                    column.serial = serial.oid;
+                    column.serial = @intCast(serial.oid);
                     break;
                 }
             } else {
