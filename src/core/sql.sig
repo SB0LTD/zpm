@@ -12222,7 +12222,14 @@ pub fn Database(comptime config: Config) type {
             if (name.len == 0) return error.Syntax;
             if (name.len > config.text_bytes) return error.NameCapacity;
             if (self.pendingTypeName(namespace, name.slice(), snap)) |other| return self.objectPark(slot, other);
-            if (self.typeNameOccupied(namespace, name.slice(), latest)) return self.raiseWith(error.DuplicateObject).message("type \"{s}\" already exists", .{name.slice()}).raise();
+            // TypeCreate's moveArrayTypeName: a name only another type's
+            // array type holds moves that array type to its next free name.
+            var moved: [O.text_capacity]u8 = undefined;
+            var moved_len: usize = 0;
+            if (self.typeNameOccupied(namespace, name.slice(), latest)) {
+                moved_len = try self.moveArrayTypeName(slot, namespace, name.slice(), &moved, snap);
+                if (moved_len == 0) return self.raiseWith(error.DuplicateObject).message("type \"{s}\" already exists", .{name.slice()}).raise();
+            }
             if (object.kind == .composite_type and self.catalog.findIn(namespace, name.slice(), latest) != null) return error.TableExists;
             object.target = namespace;
             object.owner = owner;
@@ -12242,6 +12249,8 @@ pub fn Database(comptime config: Config) type {
                 if (types.same(name.slice(), candidate)) continue;
                 if (self.pendingTypeName(namespace, candidate, snap)) |other| return self.objectPark(slot, other);
                 if (self.typeNameOccupied(namespace, candidate, latest)) continue;
+                // The array type moved aside this statement holds its new name.
+                if (moved_len != 0 and types.same(moved[0..moved_len], candidate)) continue;
                 found = true;
                 break;
             }
@@ -12287,6 +12296,42 @@ pub fn Database(comptime config: Config) type {
             // ALTER DEFAULT PRIVILEGES ... ON TYPES (privileges lane); a
             // multirange type has its range type's privileges.
             if (object.kind != .multirange_type) try self.applyDefaultAcl(slot, 'T', .type_acl, object.oid, owner, namespace, snap);
+        }
+
+        /// moveArrayTypeName: when `name` is held only by another user
+        /// type's array type (no type or relation of that name), that type
+        /// gets a new version whose array type takes the next free name
+        /// (makeArrayTypeName: one more leading underscore). Returns the
+        /// moved array type's new name in `out` (its length), 0 when the
+        /// name is not movable.
+        fn moveArrayTypeName(self: *Self, slot: u16, namespace: u32, name: []const u8, out: *[O.text_capacity]u8, snap: Snapshot) Error!usize {
+            var latest = snap;
+            latest.csn = self.csn;
+            const index = self.arrayNameHolder(namespace, name, latest) orelse return 0;
+            if (self.catalog_objects.pendingConflict(&self.catalog_objects.items[index], snap)) |other| return self.objectPark(slot, other);
+            var next = self.catalog_objects.items[index];
+            try self.renameArrayType(&next, false, snap);
+            const array_name = next.arrayName();
+            @memcpy(out[0..array_name.len], array_name);
+            try self.reserveWrites(slot, 2);
+            self.objectDelete(slot, index, snap);
+            _ = try self.objectInsert(slot, &next, false, snap);
+            return array_name.len;
+        }
+
+        /// The user type whose array type alone holds `name` (no type or
+        /// relation of that name): moveArrayTypeName can free the name.
+        fn arrayNameHolder(self: *const Self, namespace: u32, name: []const u8, latest: Snapshot) ?usize {
+            if (self.catalog.findIn(namespace, name, latest)) |relation| if (relation.kind != 'S') return null;
+            var holder: ?usize = null;
+            for (&self.catalog_objects.items, 0..) |*o, position| {
+                if (!CO.userType(o.kind) or o.target != namespace or !O.visible(o, latest)) continue;
+                if (types.same(o.name.slice(), name)) return null;
+                if (!types.same(o.arrayName(), name)) continue;
+                if (holder != null or (o.kind == .domain and o.domain.version == 1)) return null;
+                holder = position;
+            }
+            return holder;
         }
 
         // ---- base and shell types (round 4, ddl lane) ----------------------
@@ -12746,7 +12791,10 @@ pub fn Database(comptime config: Config) type {
                 }
                 multirange_name = given_name;
                 if (self.pendingTypeName(multirange_namespace, multirange_name.slice(), snap)) |other| return self.objectPark(slot, other);
-                if (self.typeNameOccupied(multirange_namespace, multirange_name.slice(), latest)) return self.raiseWith(error.DuplicateObject).message("type \"{s}\" already exists", .{multirange_name.slice()}).raise();
+                // A name only an array type holds is moved aside when the
+                // multirange type is made (moveArrayTypeName).
+                if (self.typeNameOccupied(multirange_namespace, multirange_name.slice(), latest) and self.arrayNameHolder(multirange_namespace, multirange_name.slice(), latest) == null)
+                    return self.raiseWith(error.DuplicateObject).message("type \"{s}\" already exists", .{multirange_name.slice()}).raise();
             } else {
                 multirange_name = try multirangeTypeName(name.slice());
                 if (self.pendingTypeName(multirange_namespace, multirange_name.slice(), snap)) |other| return self.objectPark(slot, other);

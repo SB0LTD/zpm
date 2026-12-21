@@ -15109,6 +15109,48 @@ pub fn Binder(comptime config: types.Config) type {
             return coerceRowTo(context, id, oid, .implicit);
         }
 
+        /// Field `want` of the record target `target` of plan `plan_id`
+        /// (a derived table or WITH query): an anonymous record column of
+        /// a further FROM item is followed to the target computing it
+        /// (expandRecordVariable), through nested derived tables and WITH
+        /// queries. `outer`: the scope a level-1 reference inside the plan
+        /// names (a derived table sees the blocks enclosing its holder).
+        fn derivedRecordField(context: *const Context, outer: ?*const Scope, plan_id: u16, target: u16, name: ?[]const u8, want: usize) Error!?RecordField {
+            var plan_index = plan_id;
+            var node_id = target;
+            var scope = outer;
+            var depth: usize = 0;
+            while (depth < 32) : (depth += 1) {
+                const n = context.node(node_id);
+                if (!(n.kind == .column and n.typmod <= 0)) return recordField(context, null, node_id, name, want);
+                var next_plan: u16 = none;
+                var next_scope: ?*const Scope = null;
+                if (n.level == 0) {
+                    const plan = &plansOf(context).items[plan_index];
+                    if (n.relation >= plan.source_count) return null;
+                    const source = plan.sources[n.relation];
+                    if (source.table != null or source.view != null or source.sequence != null or source.plan == none) return null;
+                    next_plan = source.plan;
+                    next_scope = if (source.cte == no_cte) scope else null;
+                } else {
+                    var owner = scope orelse return null;
+                    var level = n.level - 1;
+                    while (level > 0) : (level -= 1) owner = owner.parent orelse return null;
+                    if (n.relation >= owner.rel_count) return null;
+                    const rel = &owner.rels[n.relation];
+                    if (rel.plan == none or rel.table != null or rel.view != null) return null;
+                    next_plan = rel.plan;
+                    next_scope = if (rel.cte == no_cte) owner.parent else null;
+                }
+                const inner = &plansOf(context).items[next_plan];
+                if (inner.set_op != .none or inner.values != none or n.column >= inner.count) return null;
+                plan_index = next_plan;
+                node_id = inner.targets[n.column];
+                scope = next_scope;
+            }
+            return null;
+        }
+
         /// One field of a record expression's row type.
         const RecordField = struct { index: usize, ty: ast.Type, typmod: i32, name: []const u8,
             /// A domain-typed OUT parameter's domain (domain-routines lane).
@@ -15130,7 +15172,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (rel.plan == none or rel.table != null or rel.view != null) return null;
                 const plan = &plansOf(context).items[rel.plan];
                 if (plan.set_op != .none or plan.values != none or n.column >= plan.count) return null;
-                return recordField(context, null, plan.targets[n.column], name, want);
+                return derivedRecordField(context, if (rel.cte == no_cte) owner.parent else null, rel.plan, plan.targets[n.column], name, want);
             }
             if (n.kind == .function and n.func == .srf_expandarray) {
                 const index: usize = if (name) |wanted| (if (types.same(wanted, "x")) 0 else if (types.same(wanted, "n")) 1 else return null) else want;
@@ -19044,6 +19086,36 @@ pub fn Binder(comptime config: types.Config) type {
             return .{ .expr = id };
         }
 
+        /// get_sort_group_operators' 42883 for a composite sort key some
+        /// field of which (at any depth, or an array's element) has no
+        /// btree ordering: record_cmp needs one for every field.
+        fn recordOrdering(context: *const Context, written: u16, key: u16) Error!void {
+            const n = context.node(key);
+            const typmod = outputTypmod(context, key);
+            if ((n.ty != .record and !types.recordArray(n.ty)) or typmod <= 0) return;
+            if (recordOrderable(context, @intCast(typmod), 0)) return;
+            const builder = if (expressionStart(context, written)) |offset| failAt(context, error.UndefinedFunction, offset) else fail(context, error.UndefinedFunction);
+            const name = valueTypeName(context, .record, typmod);
+            if (types.recordArray(n.ty)) return builder.message("could not identify an ordering operator for type {s}[]", .{name}).hint("Use an explicit ordering operator or modify the query.", .{}).raise();
+            return builder.message("could not identify an ordering operator for type {s}", .{name}).hint("Use an explicit ordering operator or modify the query.", .{}).raise();
+        }
+
+        /// Whether every field of row type `oid` has a btree ordering
+        /// (json, xml and the geometric types other than none have none).
+        fn recordOrderable(context: *const Context, oid: u32, depth: usize) bool {
+            if (depth > 8) return true;
+            var fields = rowFields(context, oid) orelse return true;
+            while (fields.next()) |field| {
+                const typed = types.oidType(field.oid, field.typmod) orelse continue;
+                switch (types.elementType(typed.ty) orelse typed.ty) {
+                    .json, .xml, .point, .lseg, .line, .box, .path, .polygon, .circle => return false,
+                    .record => if (typed.typmod > 0 and !recordOrderable(context, @intCast(typed.typmod), depth + 1)) return false,
+                    else => {},
+                }
+            }
+            return true;
+        }
+
         /// An output column as an order item; a SEARCH sequence or CYCLE path
         /// column taken straight from its CTE sorts by its key instead.
         fn searchTarget(context: *const Context, scope: *const Scope, p: *const Plan, column: u16) Error!OrderRef {
@@ -22485,6 +22557,13 @@ pub fn Binder(comptime config: types.Config) type {
             scope.windows=true;
             var order_refs: [config.list_keys]OrderRef = undefined;
             for (q.order[0..q.order_count], 0..) |*key, index| order_refs[index] = try orderRef(context, &scope, p, key.expr, "ORDER BY");
+            for (q.order[0..q.order_count], 0..) |*key, index| if (key.using == 0) {
+                const key_node = switch (order_refs[index]) {
+                    .column => |column| p.targets[column],
+                    .expr => |expr_id| expr_id,
+                };
+                if (key_node != none) try recordOrdering(context, key.expr, key_node);
+            };
             var on_refs: [config.list_keys]OrderRef = undefined;
             for (q.distinct_on[0..q.distinct_on_count], 0..) |expr_id, index| on_refs[index] = try orderRef(context, &scope, p, expr_id, "DISTINCT ON");
             // Preserve diagnostics before lowering, separately for each output.
