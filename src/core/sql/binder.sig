@@ -5144,6 +5144,20 @@ pub fn Binder(comptime config: types.Config) type {
                     };
                     if (target == .unknown) target = .text;
                     try sortableType(target);
+                    // assign_hypothetical_collations: a direct argument and
+                    // its ordering column share one collation (42P21 for two
+                    // explicit ones, at the ordering column's COLLATE).
+                    const arg_node = context.node(arg.*);
+                    const key_node = context.node(key.expr);
+                    if (collation.collatable(target) and arg_node.collation_state == .explicit and key_node.collation_state == .explicit and arg_node.collation != key_node.collation) {
+                        const first = collation.nameOfOid(arg_node.collation);
+                        const second = collation.nameOfOid(key_node.collation);
+                        if (first.len != 0 and second.len != 0) {
+                            const at = if (collateFrom(context, key.expr)) |start| collateKeyword(context.source, start) else null;
+                            const builder = if (at) |position| failAt(context, error.CollationMismatch, position) else fail(context, error.CollationMismatch);
+                            return builder.message("collation mismatch between explicit collations \"{s}\" and \"{s}\"", .{ first, second }).raise();
+                        }
+                    }
                     arg.* = try convert(context, arg.*, target, -1, .implicit);
                     key.expr = try convert(context, key.expr, target, -1, .implicit);
                 }
@@ -5581,8 +5595,38 @@ pub fn Binder(comptime config: types.Config) type {
         /// placement is checked at that block, which is marked aggregated.
         /// The owning block's groupify lifts the call (groupifySublink).
         fn aggregateLevel(context: *const Context, scope: *const Scope, n: *ast.Node) Error!void {
-            var level = @min(minimumLevel(context, n.a), minimumLevel(context, n.c));
+            // An ordered-set aggregate's level comes from its aggregated
+            // arguments (the WITHIN GROUP keys) and FILTER; its direct
+            // arguments may not read a lower level (check_agg_arguments).
+            var direct: u16 = none;
+            var direct_count: usize = 0;
+            var level = if (ast.orderedSetAggregate(n.agg) and n.a != none and context.node(n.a).kind == .aggregate_input) blk: {
+                const input = context.node(n.a);
+                direct_count = ast.AggregateInput.decode(input.integer).values;
+                direct = input.b;
+                var item = input.b;
+                for (0..direct_count) |_| {
+                    if (item == none) break;
+                    item = context.node(item).next;
+                }
+                var keys_level: u8 = minimumLevel(context, n.c);
+                while (item != none) : (item = context.node(item).next) keys_level = @min(keys_level, minimumLevel(context, item));
+                break :blk keys_level;
+            } else @min(minimumLevel(context, n.a), minimumLevel(context, n.c));
             if (level == no_level) level = 0;
+            if (direct != none) {
+                var item = direct;
+                for (0..direct_count) |_| {
+                    if (item == none) break;
+                    const lowest = minimumLevel(context, item);
+                    if (lowest != no_level and lowest < level) {
+                        const column = columnOfLevel(context, item, lowest);
+                        const builder = if (column) |found| failAt(context, error.GroupingError, identStart(if (context.node(found).qualifier.len != 0) context.node(found).qualifier else context.node(found).name)) else fail(context, error.GroupingError);
+                        return builder.message("outer-level aggregate cannot contain a lower-level variable in its direct arguments", .{}).raise();
+                    }
+                    item = context.node(item).next;
+                }
+            }
             var owner: *const Scope = scope;
             for (0..level) |_| owner = owner.parent orelse return error.GroupingError;
             if (level != 0 and owner.from_clause) return failAt(context, error.GroupingError, identStart(n.name)).message("aggregate functions are not allowed in FROM clause of their own query level", .{}).raise();
@@ -5608,6 +5652,23 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         const no_level: u8 = 0xff;
+
+        /// locate_var_of_level: the first column of `id` at query `level`.
+        fn columnOfLevel(context: *const Context, id: u16, level: u8) ?u16 {
+            if (id == none) return null;
+            const n = context.node(id);
+            switch (n.kind) {
+                .column => return if (n.level == level and n.name.len != 0) id else null,
+                .scalar_subquery, .exists_subquery, .in_subquery => return null,
+                else => {},
+            }
+            if (columnOfLevel(context, n.a, level)) |found| return found;
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = context.node(item).next) if (columnOfLevel(context, item, level)) |found| return found;
+            } else if (columnOfLevel(context, n.b, level)) |found| return found;
+            return columnOfLevel(context, n.c, level);
+        }
 
         /// An aggregate call in `id`'s own expression tree that belongs to
         /// block `level` or a nearer one, or null.

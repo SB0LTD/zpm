@@ -345,6 +345,12 @@ fn groupingSublinks() !void {
     try rows("SELECT grouping((SELECT t1.v FROM gs5 t2 WHERE id = t1.id)), (SELECT t1.v FROM gs5 t2 WHERE id = t1.id) AS s FROM gs5 t1 GROUP BY GROUPING SETS (v, s) ORDER BY 1, 2", &.{ "0|1", "0|2", "1|NULL", "1|NULL" });
     try fails("SELECT grouping((SELECT t1.id FROM gs5 t2 WHERE id = t1.id)) FROM gs5 t1 GROUP BY v", "arguments to GROUPING must be grouping expressions of the associated query level", "(SELECT t1.id", null);
     try db.execute("DROP TABLE gs5", &result);
+    // check_agg_arguments: an ordered-set aggregate belongs to its WITHIN
+    // GROUP keys' level; a direct argument of a lower level is 42803.
+    try fails("SELECT array(SELECT percentile_disc(a) WITHIN GROUP (ORDER BY x) FROM (VALUES (0.3), (0.7)) v(a) GROUP BY a) FROM generate_series(1, 5) g(x)", "outer-level aggregate cannot contain a lower-level variable in its direct arguments", "a) WITHIN", null);
+    // assign_hypothetical_collations: two explicit collations are 42P21.
+    try fails("SELECT rank('adam'::text COLLATE \"C\") WITHIN GROUP (ORDER BY x COLLATE \"POSIX\") FROM (VALUES ('fred'), ('jim')) v(x)", "collation mismatch between explicit collations \"C\" and \"POSIX\"", "COLLATE \"POSIX\"", null);
+    try rows("SELECT rank('adam'::text COLLATE \"C\") WITHIN GROUP (ORDER BY x COLLATE \"C\") FROM (VALUES ('fred'), ('jim')) v(x)", &.{"1"});
     // xid = int4 / xid <> int4 (xideqint4, update.sql's xmax = 0).
     try rows("SELECT '5'::xid = 5, '5'::xid <> 5, '5'::xid = 6::smallint", &.{"t|f|f"});
 }
