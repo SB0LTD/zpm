@@ -27124,6 +27124,15 @@ pub fn Binder(comptime config: types.Config) type {
                 const at = definitionColumn(out.columns[0..out.count], name.slice()) orelse
                     return fail(context, error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ name.slice(), out.name.slice() }).raise();
                 const column = &out.columns[at];
+                // A table PRIMARY KEY's columns take an inheritable NOT NULL
+                // (AddRelationNotNullConstraints, 42601).
+                if (element.no_inherit and column.primary_key)
+                    return fail(context, error.Syntax).message("conflicting NO INHERIT declaration for not-null constraint on column \"{s}\"", .{name.slice()}).raise();
+                if (element.no_inherit) for (create.constraints[0..create.constraint_count]) |*constraint| {
+                    if (constraint.kind != .primary) continue;
+                    for (context.pool.namesOf(constraint.columns)) |ident| if (types.same(toName(context, ident).slice(), name.slice()))
+                        return fail(context, error.Syntax).message("conflicting NO INHERIT declaration for not-null constraint on column \"{s}\"", .{name.slice()}).raise();
+                };
                 if (column.not_null and column.not_null_inherited_only) {
                     if (element.no_inherit) return fail(context, error.TypeMismatch).message("cannot define not-null constraint with NO INHERIT on column \"{s}\"", .{name.slice()})
                         .detail("The column has an inherited not-null constraint.", .{}).raise();
