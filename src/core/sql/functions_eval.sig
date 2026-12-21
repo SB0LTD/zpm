@@ -418,6 +418,10 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
                     // numeric_fac: negative is 22003 (PostgreSQL 18); 0! = 1! = 1.
                     const value = cells[0].integer;
                     if (value < 0) return error.NumericValueOutOfRange;
+                    // numeric_fac fails at once when the result would
+                    // overflow the numeric format (32177! is the last that
+                    // fits): 22003 "value overflows numeric format".
+                    if (value > 32177) return error.NumericValueOutOfRange;
                     var product = NOps.fromInt(1);
                     var factor: i64 = 2;
                     while (factor <= value) : (factor += 1) {
