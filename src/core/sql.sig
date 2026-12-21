@@ -16089,6 +16089,17 @@ pub fn Database(comptime config: Config) type {
             return false;
         }
 
+        /// Whether a user range (or multirange) column's range type has
+        /// domain `oid` (or a domain over it) as its subtype: its values
+        /// are not revalidated (find_composite_type_dependencies).
+        fn rangeColumnHoldsDomain(self: *const Self, column: *const V.Column, oid: u32, snap: Snapshot) Error!bool {
+            const data = types.elementData(column.data_type) orelse column.data_type;
+            if (!types.userRangeValue(data) or column.typmod <= 0) return false;
+            const index = self.catalog_objects.byOid(.range_type, @intCast(column.typmod), snap) orelse return false;
+            var array = false;
+            return self.domainColumnOf(self.catalog_objects.items[index].rangeInfo().subtype_oid, oid, snap, &array);
+        }
+
         /// ALTER DOMAIN ADD / SET NOT NULL / VALIDATE: every stored value of
         /// domain `oid` (in a column of it, of a domain over it, or of an
         /// array of one) must satisfy the new constraint: CHECK `text`
@@ -16107,7 +16118,7 @@ pub fn Database(comptime config: Config) type {
                     var array = false;
                     const nested = (column.data_type == .record or types.elementData(column.data_type) == .record) and column.typmod > 0 and
                         try self.rowTypeHoldsDomain(@intCast(column.typmod), oid, latest);
-                    if (nested or (try self.domainColumnOf(column.domain, oid, latest, &array) and array)) {
+                    if (nested or (try self.domainColumnOf(column.domain, oid, latest, &array) and array) or try self.rangeColumnHoldsDomain(column, oid, latest)) {
                         const domain_name = if (self.catalog_objects.byOid(.domain, oid, latest)) |at| self.catalog_objects.items[at].name.slice() else "";
                         return self.raiseWith(error.UnsupportedStatement).message("cannot alter type \"{s}\" because column \"{s}.{s}\" uses it", .{ domain_name, table.name.slice(), column.name.slice() }).raise();
                     }
@@ -36673,6 +36684,15 @@ pub fn Database(comptime config: Config) type {
                     self.checkDomainValue(column.domain, &cell, snap) catch |err| {
                         if (messages.softInputState(err) != null or err == error.CheckViolation or err == error.NotNullViolation)
                             return self.copySkipRow(slot, table_index, options, at, column.name.slice(), field);
+                        return err;
+                    };
+                } else if (column.domain != 0) {
+                    // domain_in checks the constraints as the field is read
+                    // (CopyFromErrorCallback names the column, or its null
+                    // input).
+                    self.checkDomainValue(column.domain, &cell, snap) catch |err| {
+                        self.copyContext(err, table_index, at, if (field != null) .column else .null_column, column.name.slice(), field orelse "");
+                        described.* = true;
                         return err;
                     };
                 }
