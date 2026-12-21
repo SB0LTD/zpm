@@ -426,7 +426,9 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// ALTER SEQUENCE target slot and options (resolved against the
         /// sequence's current state when it runs).
-        pub const AlterSequence = struct { slot: usize, options: sequence.Options, ownership: ?sequence.Ownership = null };
+        pub const AlterSequence = struct { slot: usize, options: sequence.Options, ownership: ?sequence.Ownership = null,
+            /// RENAME TO (RenameRelation on a sequence).
+            rename: ?V.Name = null };
 
         pub const CreateSequence = struct { name: V.Name, namespace: u32, spec: sequence.Spec, ownership: sequence.Ownership = .{} };
 
@@ -24408,6 +24410,9 @@ pub fn Binder(comptime config: types.Config) type {
                         }
                         return err;
                     };
+                    // RenameRelation's RangeVarCallbackForAlterRelation (42809).
+                    if (alter.rename != null and found.kind != 'S')
+                        return fail(context, error.WrongObjectType).message("\"{s}\" is not a sequence", .{context.tables[found.slot].name.slice()}).raise();
                     // init_sequence -> validate_relation_kind (42809).
                     if (found.kind != 'S') {
                         const noun = switch (found.kind) {
@@ -24423,6 +24428,7 @@ pub fn Binder(comptime config: types.Config) type {
                         return fail(context, error.WrongObjectType).message("cannot open relation \"{s}\"", .{context.tables[found.slot].name.slice()}).detail("This operation is not supported for {s}.", .{noun}).raise();
                     }
                     var sequence_binding: AlterSequence = .{ .slot = found.slot, .options = alter.options };
+                    if (alter.rename) |ident| sequence_binding.rename = toName(context, ident);
                     if (alter.owned_by) |*owned_by| sequence_binding.ownership = try sequenceOwnership(context, owned_by, null);
                     return setBound(bound, .alter_sequence, sequence_binding);
                 },
@@ -25587,6 +25593,12 @@ pub fn Binder(comptime config: types.Config) type {
                 const described = relationAbsent(context, alter.table.schema, alter.table.name, "relation", error.TableNotFound, alter.if_exists);
                 if (alter.if_exists) { bound.* = .{ .noop = if (alter.view) .alter_view else .alter_table }; return; }
                 return described;
+            };
+            // ALTER TABLE seq RENAME TO name: RenameRelation takes any
+            // relation kind ALTER TABLE names (a sequence included).
+            if (found.kind == 'S' and context.family_target == null and !alter.view and !alter.index and alter.actions.len == 1) switch (context.pool.actionsOf(alter.actions)[0]) {
+                .rename_table => |ident| return setBound(bound, .alter_sequence, AlterSequence{ .slot = found.slot, .options = .{}, .rename = toName(context, ident) }),
+                else => {},
             };
             // A descendant of an ALTER COLUMN TYPE recursion (wave 6).
             const index = context.family_target orelse found.slot;

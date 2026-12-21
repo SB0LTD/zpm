@@ -671,6 +671,32 @@ fn scopedStandaloneSequences() !void {
     try log.commit(&db, explicit_drop);
     try restarted.applyChangeRecord(log.record(3), &scratch);
     try check(try integer(&restarted, "SELECT count(*) FROM pg_class WHERE relname='s' AND relkind='S'") == 0);
+
+    // RENAME TO (ALTER SEQUENCE, and ALTER TABLE naming a sequence:
+    // sequence.sql) keeps the OID and value; op 166 replays the name.
+    const renamed = try db.begin();
+    try run(&db, renamed, "CREATE SEQUENCE ren_a START WITH 7");
+    try run(&db, renamed, "SELECT nextval('ren_a')");
+    try log.commit(&db, renamed);
+    try restarted.applyChangeRecord(log.record(4), &scratch);
+    const rename = try db.begin();
+    try run(&db, rename, "ALTER TABLE ren_a RENAME TO ren_b");
+    try run(&db, rename, "ALTER SEQUENCE ren_b RENAME TO ren_c");
+    try log.commit(&db, rename);
+    try restarted.applyChangeRecord(log.record(5), &scratch);
+    try check(try integer(&db, "SELECT nextval('ren_c')") == 8);
+    try check(try integer(&restarted, "SELECT count(*) FROM pg_class WHERE relname = 'ren_c' AND relkind = 'S'") == 1);
+    try check(try sameCatalog(&db, &restarted));
+    try check(try integer(&restarted, "SELECT count(*) FROM pg_class WHERE relname IN ('ren_a','ren_b')") == 0);
+    var taken: DB.Result = .{};
+    if (db.execute("CREATE SEQUENCE ren_d", &taken)) |_| {} else |err| return err;
+    if (db.execute("ALTER SEQUENCE ren_d RENAME TO ren_c", &taken)) |_| {
+        return error.RenamedOverRelation;
+    } else |err| try check(err == error.TableExists);
+    if (db.execute("CREATE TABLE ren_t (a int)", &taken)) |_| {} else |err| return err;
+    if (db.execute("ALTER SEQUENCE ren_t RENAME TO ren_u", &taken)) |_| {
+        return error.RenamedTableAsSequence;
+    } else |err| try check(err == error.WrongObjectType);
 }
 
 fn addIdentityToColumn() !void {

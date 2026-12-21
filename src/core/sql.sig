@@ -7143,7 +7143,7 @@ pub fn Database(comptime config: Config) type {
                     break :blk 0;
                 },
                 .alter_sequence => |*alter| blk: {
-                    try self.alterSequence(slot, alter.slot, alter.options, alter.ownership, snap);
+                    try self.alterSequenceNamed(slot, alter.slot, alter.options, alter.ownership, alter.rename, snap);
                     break :blk 0;
                 },
                 .create_schema => |*create| blk: {
@@ -13343,10 +13343,13 @@ pub fn Database(comptime config: Config) type {
                 return self.needTypeUsage(if (element) column.domain - 1 else column.domain, snap);
             }
             const enum_column = column.data_type == .enum_value or types.elementData(column.data_type) == .enum_value;
+            // An array of a composite type: aclcheck_error_type names the
+            // element type (privileges.sql's test10a).
+            const record_column = column.data_type == .record or types.elementData(column.data_type) == .record;
             // A user range column's range type (range types lane): a
             // multirange's USAGE is its range type's.
             const range_column = types.userRangeValue(types.elementData(column.data_type) orelse column.data_type);
-            if ((column.data_type != .record and !enum_column and !range_column) or column.typmod <= 0) return;
+            if ((!record_column and !enum_column and !range_column) or column.typmod <= 0) return;
             if (range_column and !self.typeUsable(@intCast(column.typmod), self.session.role, snap)) {
                 var buffer: [type_text_bytes]u8 = undefined;
                 const oid = types.userRangeOid(types.elementData(column.data_type) orelse column.data_type, column.typmod);
@@ -22642,6 +22645,12 @@ pub fn Database(comptime config: Config) type {
                             table.columns[from].domain == column.domain) continue;
                         try self.columnTypeUsage(column, snap);
                     }
+                    // ALTER TABLE ... OF type (ATExecAddOf): USAGE on the type.
+                    if (alter.settings) {
+                        const wanted = rel_settings.find(alter.extras.reloptions.slice(), rel_settings.of_type_key);
+                        const oid = if (wanted) |digits| std.fmt.parseInt(u32, digits, 10) catch 0 else 0;
+                        if (oid != 0 and oid != self.typedTableType(table.oid)) try self.needTypeUsage(oid, snap);
+                    }
                     for (alter.constraints[0..alter.constraint_count]) |*constraint| {
                         var existing = false;
                         for (table.constraints[0..table.constraint_count]) |*old| existing = existing or (old.kind == .foreign and old.oid == constraint.oid and constraint.oid != 0);
@@ -26081,6 +26090,13 @@ pub fn Database(comptime config: Config) type {
         /// waits for it (PostgreSQL's lock); abort discards the copy. The
         /// own session forgets its cached values.
         fn alterSequence(self: *Self, slot: u16, index: usize, options: sequence_module.Options, ownership: ?sequence_module.Ownership, snap: Snapshot) Error!void {
+            return self.alterSequenceNamed(slot, index, options, ownership, null, snap);
+        }
+
+        /// alterSequence with RENAME TO (RenameRelation): the copy takes the
+        /// new name; a relation or composite type of that name in the
+        /// sequence's schema is 42P07.
+        fn alterSequenceNamed(self: *Self, slot: u16, index: usize, options: sequence_module.Options, ownership: ?sequence_module.Ownership, rename: ?Name, snap: Snapshot) Error!void {
             const tx = &self.txs[slot];
             const seq = &self.seqs[index];
             if (seq.pending_drop and seq.creator != slot) {
@@ -26088,6 +26104,21 @@ pub fn Database(comptime config: Config) type {
                 waits.add(seq.creator);
                 tx.fresh = tx.write_len == tx.subs[tx.sub_len - 1].write_start;
                 return self.park(slot, waits);
+            }
+            if (rename) |name| {
+                if (self.catalog.creatorIn(seq.namespace, name.slice(), snap)) |other| {
+                    var waits: L.Set = .{};
+                    waits.add(other);
+                    tx.fresh = tx.write_len == tx.subs[tx.sub_len - 1].write_start;
+                    return self.park(slot, waits);
+                }
+                var latest = snap;
+                latest.csn = self.csn;
+                latest.cid +%= 1;
+                // RenameRelationInternal: any relation of that name, the
+                // sequence's own included.
+                if (self.catalog.findIn(seq.namespace, name.slice(), latest) != null or self.catalog_objects.byName(.composite_type, seq.namespace, name.slice(), latest) != null)
+                    return self.raiseWith(error.TableExists).message("relation \"{s}\" already exists", .{name.slice()}).raise();
             }
             const altered = try sequence_module.alterDescribed(seq.spec, seq.last_value, options, self.messageReport(), false);
             if (ownership) |dependency| {
@@ -26137,6 +26168,7 @@ pub fn Database(comptime config: Config) type {
             const copy = &self.seqs[fresh_slot];
             copy.* = seq.*;
             copy.spec = altered.spec;
+            if (rename) |name| copy.name = name;
             if (ownership) |dependency| {
                 copy.owner = dependency.table;
                 copy.owner_column = @intCast(dependency.column);
@@ -37486,6 +37518,7 @@ pub fn Database(comptime config: Config) type {
                         const previous = &self.seqs[entry.old];
                         const ownership_changed = seq.owner != previous.owner or seq.owner_column != previous.owner_column;
                         try C.encodeAlterSequence(writer, seq, ownership_changed);
+                        if (!std.mem.eql(u8, seq.name.slice(), previous.name.slice())) try C.encodeRenameSequence(writer, seq.oid, seq.name.slice());
                     },
                     .create_schema => try C.encodeCreateSchema(writer, &self.schemas[entry.table]),
                     .drop_schema => try C.encodeDropSchema(writer, self.schemas[entry.table].oid),
@@ -42863,30 +42896,54 @@ pub fn Database(comptime config: Config) type {
         /// names 42704, bad values 22023 (validated at CREATE).
         fn routineSettingValues(state: *Sess.State, routine: *const RC.Routine, into: *Sess.Values) Error!void {
             for (0..routine.setting_count) |index| {
-                const entry = routine.setting(index);
-                const eq = std.mem.indexOfScalar(u8, entry, '=') orelse return error.InvalidChangeRecord;
-                const name = entry[0..eq];
-                const raw = entry[eq + 1 ..];
-                const which = settingKind(name) orelse return if (callerSetting(name)) error.UnsupportedStatement else error.UndefinedSetting;
-                switch (which) {
-                    .role, .session_authorization, .transaction_isolation, .transaction_read_only, .transaction_deferrable => return error.UnsupportedStatement,
-                    else => {},
-                }
-                var value: ControlText = .{};
-                var kind: SettingValueKind = .word;
-                if (raw.len >= 2 and raw[0] == '\'' and raw[raw.len - 1] == '\'') {
-                    var cursor = R.Cursor.init(raw, 0) catch return error.InvalidSettingValue;
-                    value.len = cursor.string(&value.bytes) catch return error.InvalidSettingValue;
-                    if (!cursor.atEnd()) return error.InvalidSettingValue;
-                    kind = .string;
-                } else {
-                    if (raw.len > value.bytes.len) return error.InvalidSettingValue;
-                    @memcpy(value.bytes[0..raw.len], raw);
-                    value.len = raw.len;
-                    if (raw.len != 0 and (types.digit(raw[0]) or raw[0] == '-')) kind = .number;
-                }
-                try assignSetting(state, into, which, name, kind, value.slice());
+                const setting = try routineSetting(routine.setting(index));
+                try assignSetting(state, into, setting.which, setting.name, setting.kind, setting.value.slice());
             }
+        }
+
+        /// One proconfig entry: its name, the setting it names and its
+        /// value (a quoted string's content).
+        const RoutineSetting = struct { name: []const u8, which: SettingKind, kind: SettingValueKind = .word, value: ControlText = .{} };
+
+        fn routineSetting(entry: []const u8) Error!RoutineSetting {
+            const eq = std.mem.indexOfScalar(u8, entry, '=') orelse return error.InvalidChangeRecord;
+            const name = entry[0..eq];
+            const raw = entry[eq + 1 ..];
+            const which = settingKind(name) orelse return if (callerSetting(name)) error.UnsupportedStatement else error.UndefinedSetting;
+            switch (which) {
+                .role, .session_authorization, .transaction_isolation, .transaction_read_only, .transaction_deferrable => return error.UnsupportedStatement,
+                else => {},
+            }
+            var out: RoutineSetting = .{ .name = name, .which = which };
+            if (raw.len >= 2 and raw[0] == '\'' and raw[raw.len - 1] == '\'') {
+                var cursor = R.Cursor.init(raw, 0) catch return error.InvalidSettingValue;
+                out.value.len = cursor.string(&out.value.bytes) catch return error.InvalidSettingValue;
+                if (!cursor.atEnd()) return error.InvalidSettingValue;
+                out.kind = .string;
+            } else {
+                if (raw.len > out.value.bytes.len) return error.InvalidSettingValue;
+                @memcpy(out.value.bytes[0..raw.len], raw);
+                out.value.len = raw.len;
+                if (raw.len != 0 and (types.digit(raw[0]) or raw[0] == '-')) out.kind = .number;
+            }
+            return out;
+        }
+
+        /// guc.c's texts for the first SET clause of `routine` that
+        /// refuses (ProcessGUCArray at a call: `invalid value for
+        /// parameter "name": "value"`).
+        fn routineSettingFailure(self: *Self, routine: *const RC.Routine, err: Error) Error {
+            if (err != error.InvalidSettingValue and err != error.UndefinedSetting and err != error.NumericValueOutOfRange) return err;
+            const state = self.sessionState();
+            var scratch_values = state.values;
+            for (0..routine.setting_count) |index| {
+                const entry = routine.setting(index);
+                const eq = std.mem.indexOfScalar(u8, entry, '=') orelse return err;
+                const setting = routineSetting(entry) catch |failure| return self.settingFailure(failure, entry[0..eq], entry[eq + 1 ..]);
+                assignSetting(state, &scratch_values, setting.which, setting.name, setting.kind, setting.value.slice()) catch |failure|
+                    return self.settingFailure(failure, setting.name, setting.value.slice());
+            }
+            return err;
         }
 
         /// `SET name FROM CURRENT` takes the session's value at CREATE, kept
@@ -42970,8 +43027,26 @@ pub fn Database(comptime config: Config) type {
                     else => {},
                 }
             }
-            var scratch_values = self.sessionState().values;
-            try routineSettingValues(self.sessionState(), routine, &scratch_values);
+            const state = self.sessionState();
+            var scratch_values = state.values;
+            for (0..routine.setting_count) |index| {
+                const entry = routine.setting(index);
+                const eq = std.mem.indexOfScalar(u8, entry, '=') orelse return error.InvalidChangeRecord;
+                const setting = routineSetting(entry) catch |err| return self.settingFailure(err, entry[0..eq], entry[eq + 1 ..]);
+                assignSetting(state, &scratch_values, setting.which, setting.name, setting.kind, setting.value.slice()) catch |err| {
+                    // check_default_text_search_config under PGC_S_TEST
+                    // (ProcedureCreate): a missing configuration is a
+                    // NOTICE; the body check applies the settings and
+                    // refuses it (guc.sql's func_with_bad_set).
+                    if (err == error.InvalidSettingValue and setting.which == .default_text_search_config) {
+                        if (text_search_module.configByNameImpl(setting.value.slice())) |_| {} else |missing| if (missing == error.UndefinedObject) {
+                            self.notice(.notice).message("text search configuration \"{s}\" does not exist", .{setting.value.slice()}).send();
+                            if (!state.values.check_function_bodies) continue;
+                        }
+                    }
+                    return self.settingFailure(err, setting.name, setting.value.slice());
+                };
+            }
         }
 
         /// SECURITY DEFINER and SET clauses of one call: current_user is
@@ -42998,7 +43073,7 @@ pub fn Database(comptime config: Config) type {
                 self.routine_saved[scope.level] = state.values;
                 routineSettingValues(state, routine, &state.values) catch |err| {
                     state.values = self.routine_saved[scope.level];
-                    return err;
+                    return self.routineSettingFailure(routine, err);
                 };
                 scope.settings = true;
                 self.routine_configured += 1;

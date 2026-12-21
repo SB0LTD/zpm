@@ -1416,6 +1416,14 @@ pub fn Parser(comptime config: types.Config) type {
                 if (try self.takeWord("SEQUENCE")) {
                     var out: Ast.AlterSequence = .{ .if_exists = try self.ifExists() };
                     out.name = try self.qualifiedName();
+                    // ALTER SEQUENCE name RENAME TO name (RenameStmt, gram.y).
+                    if (self.tokens.dialect == .postgres and try self.takeRaw("rename")) {
+                        try self.expectWord("TO");
+                        out.rename = try self.identifier();
+                        try self.finish();
+                        dest.* = .{ .alter_sequence = out };
+                        return;
+                    }
                     try self.sequenceOptions(&out.options, &out.owned_by);
                     if (self.current.kind != .end and !self.isSymbol(.semicolon)) return error.UnsupportedStatement;
                     try self.finish();

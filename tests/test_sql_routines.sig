@@ -1061,6 +1061,17 @@ fn bodyValidationSetting() !void {
     try same(try query(&replica, "SELECT deferred_body()"), "31");
     try expect("SELECT value FROM body_dependency", "31");
     try same(try query(&replica, "SELECT value FROM body_dependency"), "31");
+    // A SET clause naming no text search configuration (guc.sql's
+    // func_with_bad_set): CREATE refuses it while bodies are checked,
+    // keeps it (after a NOTICE) when they are not, and the call refuses
+    // it with guc.c's texts.
+    const bad_set = "CREATE FUNCTION func_with_bad_set() RETURNS integer LANGUAGE SQL AS $$SELECT 1$$ SET default_text_search_config = no_such_config";
+    const bad_value = "invalid value for parameter \"default_text_search_config\": \"no_such_config\"";
+    try failsWith(bad_set, error.InvalidSettingValue, bad_value, null, null);
+    try run("SET check_function_bodies = off");
+    try run(bad_set);
+    try run("RESET check_function_bodies");
+    try failsWith("SELECT func_with_bad_set()", error.InvalidSettingValue, bad_value, null, null);
 }
 
 fn executeLists() !void {
