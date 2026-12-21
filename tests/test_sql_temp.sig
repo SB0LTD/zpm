@@ -1284,18 +1284,24 @@ const row_type_scenario = [_]Step{
         .{ 0, "ALTER TABLE prow2 ADD COLUMN rs trow[]", "E:0A000" },
         .{ 0, "CREATE TYPE crow AS (x pg_temp.trow)", "E:0A000" },
         .{ 0, "CREATE DOMAIN drow AS trow", "E:0A000" },
-        .{ 0, "CREATE FUNCTION frow(r pg_temp.trow) RETURNS int LANGUAGE sql AS 'SELECT 1'", "E:0A000" },
+        // A routine naming a temporary row type is created, as in
+        // PostgreSQL, and is temporary itself: never durable, dropped with
+        // the temporary schema (PostgreSQL's pg_depend on the type).
+        .{ 0, "CREATE FUNCTION frow(r pg_temp.trow) RETURNS int LANGUAGE sql AS 'SELECT 1'", "C:CREATE FUNCTION" },
+        .{ 0, "SELECT frow(ROW(1, 'x')::trow)", "T:frow;1 C:SELECT 1" },
         // Unqualified composite fields and routine arguments find the
-        // temporary schema's type, as PostgreSQL does, and are refused like
-        // the qualified name.
+        // temporary schema's type, as PostgreSQL does.
         .{ 0, "CREATE TYPE crow AS (x trow)", "E:0A000" },
-        .{ 0, "CREATE FUNCTION frow(r trow) RETURNS int LANGUAGE sql AS 'SELECT 1'", "E:0A000" },
+        .{ 0, "CREATE FUNCTION frow2() RETURNS SETOF trow LANGUAGE sql AS 'SELECT * FROM trow'", "C:CREATE FUNCTION" },
+        .{ 0, "SELECT * FROM frow2()", "T:a,b;1|x C:SELECT 1" },
+        .{ 0, "SELECT count(*) FROM pg_proc WHERE proname IN ('frow', 'frow2')", "T:count;2 C:SELECT 1" },
         .{ 0, "CREATE VIEW vrow AS SELECT ROW(1, 'q')::trow AS r", "E:0A000" },
         .{ 0, "SELECT count(*) FROM pg_class WHERE relname IN ('prow', 'vrow')", "T:count;0 C:SELECT 1" },
         .{ 0, "SELECT count(*) FROM pg_attribute WHERE attrelid = 'prow2'::regclass AND attnum > 0", "T:count;1 C:SELECT 1" },
         .{ 0, "\\mark", "" },
         .{ 0, "\\disconnect", "" },
         .{ 1, "SELECT count(*) FROM pg_type WHERE typname IN ('trow', 'trow_holder')", "T:count;0 C:SELECT 1" },
+        .{ 1, "SELECT count(*) FROM pg_proc WHERE proname IN ('frow', 'frow2')", "T:count;0 C:SELECT 1" },
         .{ 0, "\\unchanged", "" },
 };
 

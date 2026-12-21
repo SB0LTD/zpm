@@ -39104,10 +39104,25 @@ pub fn Database(comptime config: Config) type {
             return false;
         }
 
+        /// A routine naming the row type (or its array type) of a relation
+        /// in any temporary schema.
+        fn temporaryRoutineSignature(self: *const Self, routine: *const RC.Routine) bool {
+            if (self.temporaryRowTypeAny(routine.return_oid)) return true;
+            for (routine.arg_oids[0..routine.arg_count]) |arg| if (self.temporaryRowTypeAny(arg)) return true;
+            for (routine.out_oids[0..routine.out_count]) |out| if (self.temporaryRowTypeAny(out)) return true;
+            return false;
+        }
+
+        fn temporaryRowTypeAny(self: *const Self, oid: u32) bool {
+            const relation = row_types.relationOfRowType(oid) orelse row_types.relationOfArrayType(oid) orelse return false;
+            for (self.tables[0..]) |*table| if (table.live and table.oid == relation) return self.temporaryNamespace(table.namespace);
+            return false;
+        }
+
         /// A permanent definition depends on temporary schema `namespace`:
         /// a table or view column of one of its collations or of a
         /// temporary relation's row type (or an array of it), a field of a
-        /// composite type, or a routine's or cast's type, of such a row
+        /// composite type, or a cast's type, of such a row
         /// type. PostgreSQL drops such columns, views, types and routines
         /// when the session ends; here the transaction that makes the
         /// dependency fails at COMMIT / PREPARE (0A000) instead, so no
@@ -39116,12 +39131,8 @@ pub fn Database(comptime config: Config) type {
             if (namespace == 0) return false;
             const tx = &self.txs[slot];
             const snap: Snapshot = .{ .csn = self.csn, .slot = slot, .epoch = tx.epoch, .cid = tx.cid +% 1 };
-            for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
-                if (!routine.live or routine.stamp.deleted(snap)) continue;
-                if (self.temporaryRowType(routine.return_oid, namespace)) return true;
-                for (routine.arg_oids[0..routine.arg_count]) |arg| if (self.temporaryRowType(arg, namespace)) return true;
-                for (routine.out_oids[0..routine.out_count]) |out| if (self.temporaryRowType(out, namespace)) return true;
-            }
+            // A routine naming a temporary row type is itself temporary
+            // (temporaryRoutineObject): dropped with the schema, never durable.
             for (self.objects.casts[0..self.objects.casts_end]) |*cast| {
                 if (!cast.live or cast.stamp.deleted(snap)) continue;
                 if (self.temporaryRowType(cast.source, namespace) or self.temporaryRowType(cast.target, namespace)) return true;
@@ -39159,10 +39170,15 @@ pub fn Database(comptime config: Config) type {
             return false;
         }
 
-        /// A routine-catalog object (trigger or rule) of a temporary table.
+        /// A routine-catalog object (trigger or rule) of a temporary table,
+        /// or a routine whose signature names a temporary table's row type
+        /// (or its array type): PostgreSQL drops such a function with the
+        /// temporary schema at session end (its pg_depend entry on the
+        /// type), so it is never durable here; dropTable's CASCADE over
+        /// routines naming the row type removes it with the table.
         pub fn temporaryRoutineObject(self: *const Self, class: tg.Class, index: usize) bool {
             return switch (class) {
-                .routine => false,
+                .routine => self.temporaryRoutineSignature(&self.objects.routines[index]),
                 .trigger => self.temporaryOid(self.objects.triggers[index].table_oid),
                 .rule => self.temporaryOid(self.objects.rules[index].table_oid),
                 // A cast is durable even when a temporary table uses it.
