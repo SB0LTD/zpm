@@ -322,6 +322,21 @@ fn usingOperators() !void {
     try fails("SELECT a FROM g ORDER BY a USING @@", "operator does not exist: integer @@ integer", null, null);
 }
 
+/// A function with OUT parameters whose body returns one row value
+/// (rangefuncs.sql, bug #5777): the validator accepts it and each call
+/// spreads the row's fields by position (convert_tuples_by_position).
+fn returnedRows() !void {
+    try db.execute("CREATE FUNCTION rowbar(OUT integer, OUT numeric) AS $$ SELECT (1, 2.1) $$ LANGUAGE sql", &result);
+    try rows("SELECT * FROM rowbar()", &.{"1|2.1"});
+    try db.execute("CREATE OR REPLACE FUNCTION rowbar(OUT integer, OUT numeric) AS $$ SELECT (1, 2) $$ LANGUAGE sql", &result);
+    try fails("SELECT * FROM rowbar()", "function return row and query-specified return row do not match", null, null);
+    try check(std.mem.eql(u8, db.messages.text(.detail), "Returned type integer at ordinal position 2, but query expects numeric."));
+    try db.execute("CREATE OR REPLACE FUNCTION rowbar(OUT integer, OUT numeric) AS $$ SELECT (1, 2.1, 3) $$ LANGUAGE sql", &result);
+    try fails("SELECT * FROM rowbar()", "function return row and query-specified return row do not match", null, null);
+    try check(std.mem.eql(u8, db.messages.text(.detail), "Returned row contains 3 attributes, but query expects 2."));
+    try db.execute("DROP FUNCTION rowbar()", &result);
+}
+
 pub fn main() !void {
     db.session.clock = &fixedClock;
     try grouping();
@@ -337,5 +352,6 @@ pub fn main() !void {
     try primaryKeyViews();
     try correlatedFrames();
     try usingOperators();
+    try returnedRows();
     std.debug.print("{{\"suite\":\"query-lane\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }

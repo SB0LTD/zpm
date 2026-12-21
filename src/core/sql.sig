@@ -43279,6 +43279,9 @@ pub fn Database(comptime config: Config) type {
                 // final query returns one assignment-coercible column each.
                 if (!final_seen) return error.InvalidFunctionDefinition;
                 if (!analyzable) return;
+                // One record column (`SELECT (a, b)`): check_sql_fn_retval
+                // takes it as the row; its fields are checked per call.
+                if (final_count == 1 and final_type == .record and definition.kind != 'p') return;
                 if (final_count != definition.out_count or final_type == null) return error.InvalidFunctionDefinition;
                 for (final_types[0..final_count], definition.out_oids[0..final_count]) |result, oid| {
                     const wanted = self.typeOfOid(oid);
@@ -49533,6 +49536,14 @@ pub fn Database(comptime config: Config) type {
                     return if (err == error.InvalidFunctionDefinition) error.TypeMismatch else err;
                 return sink.call(sink.ptr, &row);
             }
+            // One record column for several result columns (a function with
+            // OUT parameters whose body returns `SELECT (a, b)`): its fields
+            // by position, each of the column's own type (PostgreSQL's
+            // convert_tuples_by_position).
+            if (capture.rows != 0 and capture.count == 1 and columns.len > 1 and capture.tys[0] == .record) {
+                if (capture.cells[0] != .null_value) try self.spreadReturnedRow(capture.cells[0].record.slice(), columns, &row);
+                return sink.call(sink.ptr, &row);
+            }
             if (capture.rows != 0) {
                 if (capture.count != columns.len) return error.TypeMismatch;
                 for (columns, 0..) |*column, position| {
@@ -49544,6 +49555,29 @@ pub fn Database(comptime config: Config) type {
                 }
             }
             try sink.call(sink.ptr, &row);
+        }
+
+        /// convert_tuples_by_position: a returned row's fields into the
+        /// query's columns (42804 when the count or a field type differs).
+        fn spreadReturnedRow(self: *Self, bytes: []const u8, columns: []const V.Column, row: []V.Cell) Error!void {
+            const fields = V.Records.count(bytes);
+            if (fields != columns.len) {
+                const builder = self.raiseWith(error.TypeMismatch).message("function return row and query-specified return row do not match", .{});
+                return (if (fields == 1)
+                    builder.detail("Returned row contains {d} attribute, but query expects {d}.", .{ fields, columns.len })
+                else
+                    builder.detail("Returned row contains {d} attributes, but query expects {d}.", .{ fields, columns.len })).raise();
+            }
+            var reader = V.Records.Reader.init(bytes);
+            var field: V.Records.Field = .{};
+            var position: usize = 0;
+            while (reader.next(&field)) : (position += 1) {
+                const column = &columns[position];
+                if (field.data_type != column.data_type)
+                    return self.raiseWith(error.TypeMismatch).message("function return row and query-specified return row do not match", .{})
+                        .detail("Returned type {s} at ordinal position {d}, but query expects {s}.", .{ types.sqlTypeName(field.data_type), position + 1, types.sqlTypeName(column.data_type) }).raise();
+                row[position] = try D.store(column, field.cell, &self.session);
+            }
         }
 
         // ---- SQL/XML table mapping queries (B11 wave 5 xml lane) -------------
