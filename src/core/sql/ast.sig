@@ -1946,6 +1946,8 @@ pub fn Ast(comptime config: types.Config) type {
             partition_start:u16=0,partition_count:usize=0,
             order_start:u16=0,order_count:usize=0,
             frame:Frame=.default,
+            /// `BETWEEN start AND end` was written (ruleutils prints it so).
+            between:bool=false,
             start:FrameBound=.{.kind=.unbounded_preceding},end:FrameBound=.{},
             exclude:Exclusion=.no_others,
         };
@@ -2311,6 +2313,8 @@ pub fn Ast(comptime config: types.Config) type {
             if_exists: bool = false,
             /// ALTER VIEW (B11 wave 6): the relation must be a view.
             view: bool = false,
+            /// ALTER MATERIALIZED VIEW: a materialized view.
+            materialized: bool = false,
             /// ALTER INDEX ... RENAME TO (round 4, ddl lane).
             index: bool = false,
             table: TableRef = .{},

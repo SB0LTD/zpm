@@ -30431,7 +30431,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn deparseEnv(scope: *const CatalogScope) RU.Env {
-            return .{ .ptr = scope, .relation = &deparseRelation, .column = &deparseColumn, .session = scope.session, .quote_all = scope.session.quote_all_identifiers, .stored_form = scope.stored_form };
+            return .{ .ptr = scope, .relation = &deparseRelation, .column = &deparseColumn, .function = &deparseFunction, .function_column = &deparseFunctionColumn, .session = scope.session, .quote_all = scope.session.quote_all_identifiers, .stored_form = scope.stored_form };
         }
 
         fn deparseRelationOf(self: *const Self, scope: *const CatalogScope, table: *const S.Table) RU.Relation {
@@ -30489,6 +30489,79 @@ pub fn Database(comptime config: Config) type {
             };
             if (column.data_type == .record) return .{ .name = column.name.slice(), .print = print };
             return .{ .name = column.name.slice(), .oid = types.typeOid(column.data_type), .typmod = column.typmod, .print = print };
+        }
+
+        /// A user function a deparsed FROM item calls: the routine of
+        /// that name in the named schema (else the first schema of the
+        /// search path holding one) whose inputs are the argument types
+        /// (0: any); null when there is none or two.
+        fn deparseFunction(ptr: *const anyopaque, schema: ?[]const u8, name: []const u8, args: []const u32, out: *RU.FromFunction) bool {
+            const scope: *const CatalogScope = @ptrCast(@alignCast(ptr));
+            const self = scope.db;
+            const snap = scope.snap;
+            var path: [routine_path_capacity]u32 = undefined;
+            const path_len = self.scopePath(scope, false, &path);
+            var explicit: u32 = 0;
+            if (schema) |qualifier| explicit = namespaceFor(&self.catalog, qualifier, snap) orelse return false;
+            var found: ?*const RC.Routine = null;
+            var found_rank: usize = std.math.maxInt(usize);
+            var ambiguous = false;
+            // The rank of the first schema of the path an unqualified call
+            // would resolve in (FunctionIsVisible).
+            var path_rank: usize = std.math.maxInt(usize);
+            for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
+                if (!routine.live or routine.kind != 'f' or !routine.stamp.visible(snap) or !types.same(routine.name.slice(), name)) continue;
+                if (routine.arg_count != args.len) continue;
+                var matches = true;
+                for (args, routine.args()) |given, declared| matches = matches and (given == 0 or given == declared);
+                if (!matches) continue;
+                const rank = std.mem.indexOfScalar(u32, path[0..path_len], routine.namespace);
+                if (rank) |at| path_rank = @min(path_rank, at);
+                const order: usize = if (schema != null) (if (routine.namespace == explicit) 0 else continue) else rank orelse continue;
+                if (order == found_rank) ambiguous = true;
+                if (order < found_rank) {
+                    found = routine;
+                    found_rank = order;
+                    ambiguous = false;
+                }
+            }
+            const routine = found orelse return false;
+            if (ambiguous or routine.arg_count > RU.max_function_arguments) return false;
+            const rank = std.mem.indexOfScalar(u32, path[0..path_len], routine.namespace);
+            const visible = if (scope.stored_form) routine.namespace == catalog_module.public_namespace else rank != null and rank.? == path_rank;
+            out.* = .{ .handle = @intFromPtr(routine), .schema = self.namespaceName(routine.namespace), .visible = visible, .arg_count = routine.arg_count };
+            for (routine.args(), 0..) |oid, index| out.args[index] = if (RC.userTypeOid(oid)) 0 else oid;
+            if (row_types.relationOfRowType(routine.return_oid)) |relation| {
+                const slot = self.visibleTableSlot(relation, snap) orelse return false;
+                out.kind = .rowtype;
+                out.rowtype = self.deparseRelationOf(scope, &self.tables[slot]);
+                return true;
+            }
+            if (routine.out_count > 1) {
+                out.kind = .columns;
+                out.count = routine.out_count;
+                return true;
+            }
+            if (routine.out_count == 1) {
+                out.oid = routine.out_oids[0];
+                out.typmod = routine.out_typmods[0];
+                out.out_name = routine.out_names[0].slice();
+                return !RC.userTypeOid(out.oid);
+            }
+            if (routine.return_oid == routine_catalog.record_oid) {
+                out.kind = .record;
+                return true;
+            }
+            if (routine.return_oid == routine_catalog.void_oid or RC.userTypeOid(routine.return_oid)) return false;
+            out.oid = routine.return_oid;
+            out.typmod = routine.return_typmod;
+            return true;
+        }
+
+        fn deparseFunctionColumn(ptr: *const anyopaque, function: *const RU.FromFunction, index: usize) RU.Column {
+            _ = ptr;
+            const routine: *const RC.Routine = @ptrFromInt(function.handle);
+            return .{ .name = routine.out_names[index].slice(), .oid = routine.out_oids[index], .typmod = routine.out_typmods[index] };
         }
 
         const DeparseMark = struct { len: usize, query_len: usize, window_len: usize, complex: bool, lists: A.Pool.ListMark };
@@ -32365,7 +32438,87 @@ pub fn Database(comptime config: Config) type {
             }
             try self.truncateSlot(slot, index, snap, .refresh_rows);
             if (!refresh.with_data) return 0;
-            return self.fillFromPlan(slot, index, source, refresh.plan, snap);
+            const count = try self.fillFromPlan(slot, index, source, refresh.plan, snap);
+            try self.refreshUnique(index, refresh.concurrently, snap);
+            return count;
+        }
+
+        /// The new rows of a refreshed materialized view against its
+        /// unique indexes: REFRESH rebuilds them (_bt_load's `could not
+        /// create unique index`); CONCURRENTLY first refuses new data
+        /// with two equal rows without nulls (refresh_by_match_merge),
+        /// then a duplicate key is the index insert's 23505.
+        noinline fn refreshUnique(self: *Self, index: usize, concurrently: bool, snap: Snapshot) Error!void {
+            const table = &self.tables[index];
+            var any = false;
+            for (table.indexes[0..table.index_count]) |*unique| any = any or unique.unique;
+            if (!any) return;
+            // The statement's own rows, written under its command id.
+            const after: Snapshot = .{ .csn = snap.csn, .slot = snap.slot, .epoch = snap.epoch, .cid = snap.cid +% 1 };
+            var scratch: S.VersionRowScratch = undefined;
+            var other_scratch: S.VersionRowScratch = undefined;
+            var pass: usize = @intFromBool(!concurrently);
+            while (pass < 2) : (pass += 1) {
+                for (0..table.row_high) |row| {
+                    if (table.rows[row].newest == 0) continue;
+                    const version = S.visibleAt(table, row, after) orelse continue;
+                    try self.session.checkpoint();
+                    const cells = S.borrowVersionRow(table, version, &scratch);
+                    for (table.indexes[0..table.index_count], 0..) |*unique, which| {
+                        if (!unique.unique) continue;
+                        switch (try S.indexUniqueCheck(table, which, cells, @intCast(row), after, self.session.control)) {
+                            .free, .wait => continue,
+                            .taken => {},
+                        }
+                        if (pass == 1) {
+                            if (concurrently) return self.uniqueViolation(index, .{ .index = which }, cells);
+                            return self.uniqueCreateViolation(table, unique.name.slice(), unique.keyColumns(), cells);
+                        }
+                        // CONCURRENTLY's duplicate check: an equal row with
+                        // no null column.
+                        var nulls = false;
+                        for (cells[0..table.column_count]) |*cell| nulls = nulls or cell.* == .null_value;
+                        if (nulls) continue;
+                        for (0..table.row_high) |other_row| {
+                            if (other_row == row or table.rows[other_row].newest == 0) continue;
+                            const other_version = S.visibleAt(table, other_row, after) orelse continue;
+                            const other = S.borrowVersionRow(table, other_version, &other_scratch);
+                            var equal = true;
+                            for (0..table.column_count) |column| equal = equal and V.compare(&cells[column], &other[column]) == 0;
+                            if (equal) return self.refreshDuplicateRows(table, cells);
+                        }
+                    }
+                }
+            }
+        }
+
+        /// `new data for materialized view "mv" contains duplicate rows
+        /// without any null columns`, DETAIL `Row: (1,10)` (record_out).
+        noinline fn refreshDuplicateRows(self: *Self, table: *const S.Table, cells: *const E.Row) Error {
+            const record_text = @import("sql/record.sig");
+            _ = self.raiseWith(error.CardinalityViolation).message("new data for materialized view \"{s}\" contains duplicate rows without any null columns", .{table.name.slice()});
+            var text: [1024]u8 = undefined;
+            var used: usize = 0;
+            text[0] = '(';
+            used = 1;
+            var buffer: [Io.format_bytes]u8 = undefined;
+            const complete = for (cells[0..table.column_count], 0..) |*cell, column| {
+                if (column != 0) {
+                    if (used == text.len) break false;
+                    text[used] = ',';
+                    used += 1;
+                }
+                const formatted = Io.format(cell, false, &self.session, &buffer) catch break false;
+                record_text.appendQuoted(&text, &used, formatted) catch break false;
+            } else true;
+            if (complete and used < text.len) {
+                text[used] = ')';
+                used += 1;
+                self.messages.put(.detail, "Row: ");
+                self.messages.append(.detail, text[0..used]);
+            }
+            _ = self.amendFailure(error.CardinalityViolation).schema(self.namespaceName(table.namespace)).table(table.name.slice());
+            return error.CardinalityViolation;
         }
 
         /// AccessExclusive already stabilizes the table. Retire its latest

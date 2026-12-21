@@ -1375,6 +1375,18 @@ pub fn Parser(comptime config: types.Config) type {
                 try self.advance();
                 if (try self.takeWord("TABLE")) { dest.* = .{ .alter_table = try self.alterTable() }; return; }
                 if (try self.takeRaw("view")) { dest.* = .{ .alter_table = try self.alterView() }; return; }
+                // ALTER MATERIALIZED VIEW: the forms ALTER VIEW shares.
+                if (self.rawWord("materialized") and wordIs(self.source, try self.peek(), "view")) {
+                    try self.advance();
+                    try self.advance();
+                    // Its other forms (SET ACCESS METHOD, SET TABLESPACE,
+                    // ALL IN TABLESPACE, ...) stay outside the subset.
+                    var out = self.alterView() catch |err| return if (err == error.Syntax) error.UnsupportedStatement else err;
+                    out.view = false;
+                    out.materialized = true;
+                    dest.* = .{ .alter_table = out };
+                    return;
+                }
                 // ALTER INDEX [IF EXISTS] name RENAME TO new (RenameRelation:
                 // any relation kind renames).
                 if (self.rawWord("index") and !wordIs(self.source, try self.peek(), "all")) {
@@ -8821,6 +8833,7 @@ pub fn Parser(comptime config: types.Config) type {
                 if(self.isWord("ROWS") or self.isWord("GROUPS") or self.isWord("RANGE")) {
                     spec.framed=true;spec.frame=if(self.isWord("ROWS")) .rows else if(self.isWord("GROUPS")) .groups else .range;
                     try self.advance();const between=try self.takeWord("BETWEEN");
+                    spec.between=between;
                     spec.start=try self.frameBound(owner);
                     if(between) {try self.expectWord("AND");spec.end=try self.frameBound(owner);}
                     if(spec.start.kind==.unbounded_following or spec.end.kind==.unbounded_preceding or @intFromEnum(spec.end.kind)<@intFromEnum(spec.start.kind)) return error.WindowingError;

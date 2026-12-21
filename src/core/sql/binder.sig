@@ -25268,11 +25268,18 @@ pub fn Binder(comptime config: types.Config) type {
         /// cannot be renamed or moved (0A000, as for tables here).
         fn bindAlterView(context: *const Context, alter: *const Ast.AlterTable, index: usize, bound: *Bound) Error!void {
             const entry = &context.tables[index];
-            if (entry.relkind != 'v') return error.WrongObjectType;
+            const materialized = alter.materialized and entry.relkind == 'm';
+            if (entry.relkind != 'v' and !materialized) return error.WrongObjectType;
             const out = (try ddlSlot(context)).alter();
             bound.* = .{ .alter_table = out };
-            alterOfInto(context, index, if (alter.view) .alter_view else .alter_table, out);
+            alterOfInto(context, index, if (materialized) .alter_materialized_view else if (alter.view) .alter_view else .alter_table, out);
             out.rewrite_source = context.source;
+            for (context.pool.actionsOf(alter.actions)) |*action| {
+                if (materialized) switch (action.*) {
+                    .rename_table, .rename_column, .set_schema => {},
+                    else => return error.UnsupportedStatement,
+                };
+            }
             for (context.pool.actionsOf(alter.actions)) |*action| switch (action.*) {
                 .rename_table => |ident| {
                     // The engine writes dependent views' text again
@@ -25705,6 +25712,11 @@ pub fn Binder(comptime config: types.Config) type {
                     break :blk null;
                 };
                 { bound.* = .{ .legacy_attribute_options = .{ .table = index, .validation = validation } }; return; }
+            }
+            // ALTER MATERIALIZED VIEW: RENAME, RENAME COLUMN and SET SCHEMA.
+            if (alter.materialized) {
+                if (kind != 'm') return error.WrongObjectType;
+                return bindAlterView(context, alter, index, bound);
             }
             // ALTER VIEW, and the ALTER TABLE forms a view accepts (B11 wave 6).
             if (alter.view and kind != 'v') return error.WrongObjectType;

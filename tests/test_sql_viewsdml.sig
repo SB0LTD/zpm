@@ -497,7 +497,70 @@ fn deparseRound11() !void {
     try run("DROP TABLE r11_dep CASCADE");
 }
 
+fn deparseRound12() !void {
+    // A join group whose sides share a column name: the alias list
+    // names the second one apart (make_colname_unique, changed_any).
+    try run("CREATE TABLE r12_a (a int, b int, c int, e int)");
+    try run("CREATE TABLE r12_b (ax int8, b int, c int, e int)");
+    try run("CREATE VIEW r12_j AS SELECT j.b, j.a FROM (r12_a JOIN r12_b USING (b, c)) j");
+    try expect("SELECT pg_get_viewdef('r12_j'::regclass, true)", " SELECT j.b,\n    j.a\n   FROM (r12_a\n     JOIN r12_b USING (b, c)) j(b, c, a, e, ax, e_1);");
+    try run("DROP TABLE r12_a, r12_b CASCADE");
+    // A set operation whose right leaf has another type than the left:
+    // the leaf stays as written (transformSetOperationTree).
+    try run("CREATE TABLE r12_i8 (q1 int8, q2 int8)");
+    try run("CREATE VIEW r12_u (col_a, col_b) AS SELECT q1 AS other_name1, q2 AS other_name2 FROM r12_i8 UNION SELECT 42, 43");
+    try expect("SELECT pg_get_viewdef('r12_u'::regclass, true)", " SELECT r12_i8.q1 AS col_a,\n    r12_i8.q2 AS col_b\n   FROM r12_i8\nUNION\n SELECT 42 AS col_a,\n    43 AS col_b;");
+    try run("DROP TABLE r12_i8 CASCADE");
+    // Functions in FROM: the alias and a full column alias list always
+    // print; several unnests collapse into UNNEST(...).
+    try run("CREATE VIEW r12_gs AS SELECT i FROM generate_series(1, 3) i");
+    try expect("SELECT pg_get_viewdef('r12_gs'::regclass, true)", " SELECT i\n   FROM generate_series(1, 3) i(i);");
+    try expect("SELECT * FROM r12_gs", "1;2;3");
+    try run("CREATE VIEW r12_un AS SELECT * FROM unnest(array[10,20], array['foo','bar']) AS z(a,b)");
+    try expect("SELECT pg_get_viewdef('r12_un'::regclass, true)", " SELECT a,\n    b\n   FROM UNNEST(ARRAY[10, 20], ARRAY['foo'::text, 'bar'::text]) z(a, b);");
+    try run("CREATE TABLE r12_ft (f1 text, f4 text)");
+    try run("CREATE FUNCTION r12_f() RETURNS SETOF r12_ft AS 'SELECT * FROM r12_ft' LANGUAGE sql");
+    try run("CREATE VIEW r12_fv AS SELECT t.* FROM r12_f() t");
+    try expect("SELECT pg_get_viewdef('r12_fv'::regclass, true)", " SELECT f1,\n    f4\n   FROM r12_f() t(f1, f4);");
+    try run("CREATE VIEW r12_fo AS SELECT * FROM r12_f() WITH ORDINALITY AS z(a, b, ord)");
+    try expect("SELECT pg_get_viewdef('r12_fo'::regclass, true)", " SELECT a,\n    b,\n    ord\n   FROM r12_f() WITH ORDINALITY z(a, b, ord);");
+    for ([_][]const u8{ "DROP VIEW r12_gs", "DROP VIEW r12_un", "DROP VIEW r12_fv", "DROP VIEW r12_fo" }) |statement| try run(statement);
+    try run("DROP FUNCTION r12_f()");
+    try run("DROP TABLE r12_ft");
+    // Window functions over inline windows (get_windowfunc_expr): the
+    // frame as written, offsets without their implicit casts.
+    try run("CREATE VIEW r12_w AS SELECT i, sum(i) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) AS sum_rows FROM generate_series(1, 10) i");
+    try expect("SELECT pg_get_viewdef('r12_w'::regclass, true)", " SELECT i,\n    sum(i) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) AS sum_rows\n   FROM generate_series(1, 10) i(i);");
+    try run("CREATE VIEW r12_w2 AS SELECT i, row_number() OVER (PARTITION BY i % 2 ORDER BY i DESC) AS rn FROM generate_series(1, 4) i");
+    try expect("SELECT pg_get_viewdef('r12_w2'::regclass, true)", " SELECT i,\n    row_number() OVER (PARTITION BY (i % 2) ORDER BY i DESC) AS rn\n   FROM generate_series(1, 4) i(i);");
+    try run("DROP VIEW r12_w");
+    try run("DROP VIEW r12_w2");
+    // REFRESH against the view's unique indexes (matview).
+    try run("CREATE TABLE r12_mf (a int, b int)");
+    try run("INSERT INTO r12_mf VALUES (1, 10)");
+    try run("CREATE MATERIALIZED VIEW r12_mv AS SELECT * FROM r12_mf");
+    try run("CREATE UNIQUE INDEX r12_mv_a_idx ON r12_mv (a)");
+    try run("INSERT INTO r12_mf SELECT * FROM r12_mf");
+    try fails("REFRESH MATERIALIZED VIEW r12_mv", "could not create unique index \"r12_mv_a_idx\"", "Key (a)=(1) is duplicated.", null);
+    try fails("REFRESH MATERIALIZED VIEW CONCURRENTLY r12_mv", "new data for materialized view \"r12_mv\" contains duplicate rows without any null columns", "Row: (1,10)", null);
+    try expect("SELECT count(*) FROM r12_mv", "1");
+    try run("DROP TABLE r12_mf CASCADE");
+    // ALTER MATERIALIZED VIEW ... SET SCHEMA: a view reading it names
+    // the new schema.
+    try run("CREATE TABLE r12_mt (a int)");
+    try run("INSERT INTO r12_mt VALUES (1)");
+    try run("CREATE MATERIALIZED VIEW r12_mtv AS SELECT a FROM r12_mt");
+    try run("CREATE VIEW r12_mtvv AS SELECT a FROM r12_mtv");
+    try run("CREATE SCHEMA r12_s");
+    try run("ALTER MATERIALIZED VIEW r12_mtv SET SCHEMA r12_s");
+    try expect("SELECT pg_get_viewdef('r12_mtvv'::regclass, true)", " SELECT a\n   FROM r12_s.r12_mtv;");
+    try expect("SELECT a FROM r12_s.r12_mtv", "1");
+    try run("DROP TABLE r12_mt CASCADE");
+    try run("DROP SCHEMA r12_s");
+}
+
 pub fn main() !void {
+    try deparseRound12();
     try deparseRound11();
     try ruleReturning();
     try updateForms();
