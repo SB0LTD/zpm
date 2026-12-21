@@ -122,7 +122,9 @@ pub fn Routines(comptime config: types.Config) type {
         }
 
         /// Parameter-list errors of CREATE FUNCTION / PROCEDURE (42P13).
-        pub const Invalid = enum { none, default_order, output_default, duplicate_name, variadic_last, variadic_array, result_mismatch, procedure_out_default, procedure_attribute, duplicate_body };
+        pub const Invalid = enum { none, default_order, output_default, duplicate_name, variadic_last, variadic_array, result_mismatch, procedure_out_default, procedure_attribute, duplicate_body,
+            /// interpret_AS_clause: `AS a, b` outside LANGUAGE C (42P13).
+            extra_as_item };
 
         pub const CreateRoutine = struct {
             replace: bool = false,
@@ -210,6 +212,9 @@ pub fn Routines(comptime config: types.Config) type {
             name: Name = .{},
             /// An argument list was written (else the name must be unique).
             has_args: bool = false,
+            /// A parameter mode (IN / OUT / INOUT / VARIADIC) was written
+            /// in the list (LookupFuncWithArgs' have_param_mode).
+            mode_marked: bool = false,
             args: [config.routine_args]u32 = @splat(0),
             arg_count: usize = 0,
             /// User type names of `args` (0 OIDs until resolved; B11 wave 5).
@@ -416,7 +421,9 @@ pub fn Routines(comptime config: types.Config) type {
             all_kind: u8 = 0,
         };
 
-        pub const DoBlock = struct { body: Text = .{} };
+        /// `body_at`: the body's statement offset + 1 when it is the text
+        /// as written (0: unknown), for compile error positions.
+        pub const DoBlock = struct { body: Text = .{}, body_at: usize = 0 };
 
         /// CREATE CAST (source AS target) {WITH FUNCTION f[(args)] | WITHOUT
         /// FUNCTION | WITH INOUT} [AS ASSIGNMENT | AS IMPLICIT] (B11 wave 5).
@@ -1175,6 +1182,26 @@ pub fn Routines(comptime config: types.Config) type {
                     out.user_type.has_schema = true;
                     out.user_type.schema = out.user_type.name;
                     out.user_type.name = try cursor.identifier();
+                    // `schema.table.column%TYPE`: `schema` holds the schema
+                    // and the table, NUL-separated (percentTypeOid).
+                    if (cursor.symbol(.dot)) {
+                        const peeked = try cursor.peek();
+                        if (peeked.kind == .word or peeked.kind == .quoted_word) {
+                            var probe = cursor.*;
+                            try probe.advance();
+                            const column = try probe.identifier();
+                            if (probe.symbol(.percent)) {
+                                const schema = out.user_type.schema;
+                                const table = out.user_type.name;
+                                if (schema.len + 1 + table.len > config.name_bytes) return error.NameCapacity;
+                                @memcpy(out.user_type.schema.bytes[schema.len + 1 ..][0..table.len], table.slice());
+                                out.user_type.schema.bytes[schema.len] = 0;
+                                out.user_type.schema.len = schema.len + 1 + table.len;
+                                out.user_type.name = column;
+                                cursor.* = probe;
+                            }
+                        }
+                    }
                 }
                 if (cursor.symbol(.lparen)) {
                     // A type modifier list of constants (typenameTypeMod).
@@ -1579,7 +1606,10 @@ pub fn Routines(comptime config: types.Config) type {
                 }
                 if (out.language == c_language) return error.UndefinedFile;
             }
-            if (c_symbol) return error.InvalidFunctionDefinition;
+            if (c_symbol) {
+                if (language and (out.language == 0 or out.language == 1 or out.language == internal_language)) out.invalid = .extra_as_item;
+                return error.InvalidFunctionDefinition;
+            }
             if (out.sql_body and language and out.language != 0) return error.InvalidFunctionDefinition;
             // LANGUAGE internal (B11 wave 6): the symbol must name a built-in
             // function (42883, "there is no built-in function named ...").
@@ -1866,7 +1896,9 @@ pub fn Routines(comptime config: types.Config) type {
                 if (!try cursor.takeSymbol(.rparen)) while (true) {
                     if (out.arg_count == config.routine_args) return error.ColumnCapacity;
                     // Only inputs identify a routine (OUT ones are skipped).
+                    const leading_mode = cursor.is("in") or cursor.is("out") or cursor.is("inout") or cursor.is("variadic");
                     const arg = try argument(cursor, pool, true, false);
+                    if (leading_mode or arg.mode != 'i') out.mode_marked = true;
                     if (!inputMode(arg.mode)) {
                         if (try cursor.takeSymbol(.rparen)) break;
                         try cursor.expectSymbol(.comma);
@@ -2349,6 +2381,7 @@ pub fn Routines(comptime config: types.Config) type {
                 } else if (cursor.current.kind == .string) {
                     if (body) return error.Syntax;
                     body = true;
+                    if (cursor.current.form == .dollar or (cursor.current.form == .standard and cursor.current.len == cursor.current.end - cursor.current.start)) out.body_at = cursor.current.start + 1;
                     out.body.len = try cursor.string(&out.body.bytes);
                 } else return error.Syntax;
             }
@@ -3514,7 +3547,10 @@ pub fn Routines(comptime config: types.Config) type {
                 fn statementKind(self: *Self, mode: Mode) Error!Signal {
                     const name = try self.label();
                     const c = &self.cursor;
-                    if (mode == .run) self.current = .{ .start = c.start(), .kind = try self.kindName() };
+                    if (mode == .run) self.current = .{ .start = c.start(), .kind = if (assignmentAhead(c)) "assignment" else try self.kindName() };
+                    // pl_scanner.c: an unreserved keyword followed by `:=`
+                    // is a variable being assigned (`return := return + 1`).
+                    if (name.len == 0 and assignmentAhead(c)) return self.assignment(mode);
                     if (c.is("declare") or c.is("begin")) return self.block(mode, name, false);
                     if (c.is("loop") or c.is("while") or c.is("for") or c.is("foreach")) return self.loopStatement(mode, name);
                     if (name.len != 0) return error.Syntax;
@@ -3542,6 +3578,16 @@ pub fn Routines(comptime config: types.Config) type {
                     if (c.is("close")) return self.closeStatement(mode);
                     if (sqlWord(c)) return self.sqlStatement(mode);
                     return self.assignment(mode);
+                }
+
+                /// A word followed by `:=` (an assignment's target).
+                fn assignmentAhead(c: *const Cursor) bool {
+                    if (c.current.kind != .word) return false;
+                    var probe = c.*;
+                    probe.advance() catch return false;
+                    if (!probe.symbol(.colon)) return false;
+                    const next = probe.peek() catch return false;
+                    return next.kind == .symbol and next.symbol == .eq and next.start == probe.current.end;
                 }
 
                 fn sqlWord(c: *const Cursor) bool {
@@ -6187,7 +6233,17 @@ pub fn Routines(comptime config: types.Config) type {
                     try c.expect("diagnostics");
                     if (stacked and mode == .run and self.diag == null) return error.StackedDiagnosticsAccessedWithoutActiveHandler;
                     while (true) {
+                        const target_at = c.start();
+                        var probe = c.*;
+                        const target_name = probe.identifier() catch Name{};
                         const place = try self.target(mode);
+                        // getdiag_target: only scalar variables (42601 at
+                        // the target).
+                        if (place.record == 0 and place.field == null and place.ty == .record) {
+                            var text: [config.name_bytes + 32]u8 = undefined;
+                            const message = std.fmt.bufPrint(&text, "\"{s}\" is not a scalar variable", .{target_name.slice()}) catch "target is not a scalar variable";
+                            return self.returnClauseFailure(error.Syntax, message, target_at);
+                        }
                         if (!try c.takeSymbol(.eq)) {
                             if (!try self.assignOperator()) return error.Syntax;
                         }

@@ -16677,6 +16677,20 @@ pub fn Binder(comptime config: types.Config) type {
                 _ = resolver.consistent();
                 const failure = resolver.enforce();
                 if (failure != .none) return polyFailure(context, &resolver, failure);
+                // An actual anyarray (pg_statistic) that resolved: PL/pgSQL
+                // refuses it as an argument type at compilation, a SQL body
+                // as its result type when inlined (0A000).
+                if (resolver.pseudo_array) {
+                    var line: [config.name_bytes + 64]u8 = undefined;
+                    if (routine.language == 1) {
+                        const text = std.fmt.bufPrint(&line, "compilation of PL/pgSQL function \"{s}\" near line 1", .{routine.name.slice()}) catch "";
+                        return fail(context, error.UnsupportedStatement).message("PL/pgSQL functions cannot accept type anyarray", .{}).field(.context, text).raise();
+                    }
+                    if (routine.language == 0 and routine.return_oid == polymorphic.anyarray) {
+                        const text = std.fmt.bufPrint(&line, "SQL function \"{s}\" during inlining", .{routine.name.slice()}) catch "";
+                        return fail(context, error.UnsupportedStatement).message("return type anyarray is not supported for SQL functions", .{}).field(.context, text).raise();
+                    }
+                }
             }
             var poly_returned: ?routine_types.ValueType = null;
             if (poly and polymorphic.isPolymorphic(routine.return_oid)) poly_returned = try polyValueType(context, &resolver, routine.return_oid);
