@@ -35,6 +35,16 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
             return err;
         }
 
+        /// report_invalid_encoding_db over a character cut short: its
+        /// bytes left, at most 8 (22021).
+        noinline fn invalidText(ctx: *const E.Context, err: Error, text: []const u8) Error {
+            if (err != error.CharacterNotInRepertoire) return err;
+            const at = strings.truncatedChar(text) orelse return stringFailure(ctx, err, "invalid byte sequence for encoding \"UTF8\"", .{});
+            var list: [8 * 5]u8 = undefined;
+            const bytes = text[at..][0..@min(text.len - at, 8)];
+            return stringFailure(ctx, err, "invalid byte sequence for encoding \"UTF8\": {s}", .{@import("encoding.sig").byteList(bytes, &list)});
+        }
+
         /// timestamp_bin / timestamptz_bin's messages.
         noinline fn dateBinFailure(ctx: *const E.Context, err: Error, stride: *const temporal.Interval, input: i64, origin: i64) Error {
             return switch (err) {
@@ -160,13 +170,14 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
             }
             switch (n.func) {
                 .quote_ident, .quote_literal, .lower, .casefold, .upper, .initcap, .replace, .translate, .repeat, .reverse, .lpad, .rpad, .overlay => produce(ctx, n, &cells, count, &out) catch |err| {
+                    if (err == error.CharacterNotInRepertoire and n.func == .reverse) return invalidText(ctx, err, textOf(&cells[0]));
                     if (err != error.TextCapacity or Io.spillRegion(ctx.session) == null) return err;
                     return produceOutOfLine(ctx, n, &cells, count);
                 },
-                .char_length => return .{ .integer = @intCast(try strings.charLength(textOf(&cells[0]), control)) },
+                .char_length => return .{ .integer = @intCast(strings.textLength(textOf(&cells[0]), control) catch |err| return invalidText(ctx, err, textOf(&cells[0]))) },
                 .octet_length => return .{ .integer = @intCast(textOf(&cells[0]).len) },
                 .bit_length => return .{ .integer = @as(i64, @intCast(textOf(&cells[0]).len)) * 8 },
-                .ascii => return .{ .integer = strings.ascii(textOf(&cells[0])) },
+                .ascii => return .{ .integer = strings.ascii(textOf(&cells[0])) catch |err| return stringFailure(ctx, err, "invalid byte sequence for encoding \"UTF8\"", .{}) },
                 .substring => return textValue(ctx, try strings.substring(textOf(&cells[0]), cells[1].integer, if (count == 3) cells[2].integer else null, control)),
                 .btrim, .ltrim, .rtrim => {
                     const set = if (count == 2) textOf(&cells[1]) else " ";

@@ -136,6 +136,33 @@ pub fn charLength(text: []const u8, control: Control) Error!usize {
     return count;
 }
 
+/// textlen's pg_mbstrlen_with_len (UTF8): characters up to a NUL byte; a
+/// character its bytes left cannot hold is CharacterNotInRepertoire
+/// (pg_mblen_with_len; `truncatedChar` finds it for the message).
+pub fn textLength(text: []const u8, control: Control) Error!usize {
+    var count: usize = 0;
+    var at: usize = 0;
+    while (at < text.len and text[at] != 0) : (count += 1) {
+        try tick(control);
+        const width = leadWidth(text[at]);
+        if (width > text.len - at) return error.CharacterNotInRepertoire;
+        at += width;
+    }
+    return count;
+}
+
+/// The first character whose lead byte claims more bytes than are left:
+/// its offset, or null.
+pub fn truncatedChar(text: []const u8) ?usize {
+    var at: usize = 0;
+    while (at < text.len) {
+        const width = leadWidth(text[at]);
+        if (width > text.len - at) return at;
+        at += width;
+    }
+    return null;
+}
+
 /// Byte offset after the first `limit` characters (pg_mbcharcliplen);
 /// a limit <= 0 is 0.
 pub fn clip(text: []const u8, limit: i64, control: Control) Error!usize {
@@ -446,7 +473,9 @@ pub fn reverse(text: []const u8, out: *Out, control: Control) Error!void {
     const base = out.len;
     while (at < text.len) {
         try tick(control);
-        const width = widthAt(text, at);
+        // text_reverse's pg_mblen_range: a cut character is refused.
+        const width = leadWidth(text[at]);
+        if (width > text.len - at) return error.CharacterNotInRepertoire;
         const target = base + text.len - at - width;
         @memcpy(out.bytes[target..][0..width], text[at..][0..width]);
         at += width;
@@ -548,7 +577,7 @@ pub fn startsWith(text: []const u8, prefix: []const u8) bool {
 }
 
 /// ascii: the first character's code point (0 for empty text).
-pub fn ascii(text: []const u8) i64 {
+pub fn ascii(text: []const u8) error{CharacterNotInRepertoire}!i64 {
     if (text.len == 0) return 0;
     const lead = text[0];
     if (lead <= 127) return lead;
@@ -560,12 +589,14 @@ pub fn ascii(text: []const u8) i64 {
     } else if (lead >= 0xe0) {
         value = lead & 0x0f;
         extra = 2;
-    } else {
+    } else if (lead > 0xc0) {
         value = lead & 0x1f;
         extra = 1;
-    }
+    } else return error.CharacterNotInRepertoire;
+    // oracle_compat.c ascii(): every continuation byte present and one.
+    if (extra >= text.len) return error.CharacterNotInRepertoire;
     for (1..extra + 1) |index| {
-        if (index >= text.len) break;
+        if (text[index] & 0xc0 != 0x80) return error.CharacterNotInRepertoire;
         value = (value << 6) + (text[index] & 0x3f);
     }
     return value;

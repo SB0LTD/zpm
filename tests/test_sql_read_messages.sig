@@ -209,8 +209,10 @@ fn bindTime() !void {
     try fails("SELECT 1::nosuchtype", error.UndefinedObject, "");
     try fails("SELECT CASE WHEN a THEN 1 END FROM t", error.TypeMismatch, "");
     try fails("SELECT a FROM t UNION SELECT s FROM t", error.TypeMismatch, "");
-    try fails("SELECT a, b FROM t GROUP BY a", error.GroupingError, "");
-    try fails("SELECT id FROM t WHERE count(*) > 1", error.GroupingError, "");
+    // Grouping errors parse_agg.c describes (check_ungrouped_columns,
+    // check_agglevels_and_constraints).
+    try fails("SELECT a, b FROM t GROUP BY a", error.GroupingError, "column \"t.b\" must appear in the GROUP BY clause or be used in an aggregate function");
+    try fails("SELECT id FROM t WHERE count(*) > 1", error.GroupingError, "aggregate functions are not allowed in WHERE");
 }
 
 fn runTime() !void {

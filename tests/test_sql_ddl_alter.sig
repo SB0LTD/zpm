@@ -972,6 +972,23 @@ fn withoutOverlaps() !void {
     try sameState(&.{ "SELECT * FROM tf", "SELECT contype, conperiod FROM pg_constraint WHERE conname = 'tf_fk'" });
     try rejects("CREATE TABLE tg(v int4range, pid int4range, FOREIGN KEY (pid, PERIOD v) REFERENCES tr (id, v))", error.InvalidForeignKey, probe, "4");
     try rejects("CREATE TABLE tg(v int4range, pid int4range, FOREIGN KEY (pid, PERIOD v) REFERENCES tr ON DELETE CASCADE)", error.UnsupportedStatement, probe, "4");
+    // ATAddForeignKeyConstraint's order (round 12, near lane): the
+    // referenced key first, then the PERIOD actions (ON UPDATE first).
+    try rejectsSaying("CREATE TABLE tg(v int4range, pid int4range, FOREIGN KEY (pid) REFERENCES tr)", error.InvalidForeignKey, "foreign key uses PERIOD on the referenced table but not the referencing table", null, probe, "4");
+    try rejectsSaying("CREATE TABLE tg(v int4range, pid int4range, FOREIGN KEY (pid, v) REFERENCES tr (id, v))", error.InvalidForeignKey, "foreign key must use PERIOD when referencing a primary key using WITHOUT OVERLAPS", null, probe, "4");
+    try rejectsSaying("CREATE TABLE tg(v int4range, pid int4range, FOREIGN KEY (pid, PERIOD pid) REFERENCES tr (id, PERIOD id))", error.InvalidForeignKey, "foreign key referenced-columns list must not contain duplicates", null, probe, "4");
+    try rejectsSaying("CREATE TABLE tg(v int4range, pid int4range, FOREIGN KEY (pid, PERIOD v) REFERENCES tr ON DELETE CASCADE ON UPDATE RESTRICT)", error.UnsupportedStatement, "unsupported ON UPDATE action for foreign key constraint using PERIOD", null, probe, "4");
+    // ON CONFLICT: a WITHOUT OVERLAPS key arbitrates DO NOTHING, with no
+    // target or named, never DO UPDATE (infer_arbiter_indexes).
+    try run("INSERT INTO tr VALUES ('[1,2)', '[2,3)') ON CONFLICT DO NOTHING");
+    try run("INSERT INTO tr VALUES ('[1,2)', '[3,4)') ON CONFLICT ON CONSTRAINT tr_pk DO NOTHING");
+    try expect(rows_probe, "2");
+    try rejectsSaying("INSERT INTO tr VALUES ('[1,2)', '[3,4)') ON CONFLICT ON CONSTRAINT tr_pk DO UPDATE SET v = excluded.v", error.WrongObjectType, "ON CONFLICT DO UPDATE not supported with exclusion constraints", null, rows_probe, "2");
+    try rejectsSaying("INSERT INTO tr VALUES ('[1,2)', '[3,4)') ON CONFLICT ON CONSTRAINT nope DO NOTHING", error.UndefinedObject, "constraint \"nope\" for table \"tr\" does not exist", null, rows_probe, "2");
+    try run("INSERT INTO tr VALUES ('[3,4)', '[3,4)') ON CONFLICT DO NOTHING");
+    try expect(rows_probe, "3");
+    // A temporal primary key's columns keep NOT NULL.
+    try rejectsSaying("ALTER TABLE tr ALTER COLUMN v DROP NOT NULL", error.InvalidTableDefinition, "column \"v\" is in a primary key", null, rows_probe, "3");
     // A multirange period: overlap is any component's; the empty
     // multirange is refused like an empty range.
     try run("CREATE TABLE tm(id int4range, v int4multirange)");
