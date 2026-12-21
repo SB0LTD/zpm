@@ -579,6 +579,26 @@ fn informationSchema() !void {
     try fails("CREATE TABLE ex AS SELECT information_schema._pg_expandarray(ARRAY[1]) AS e", error.InvalidTableDefinition);
 }
 
+/// Types lane (round 12): record fields through chained WITH queries and
+/// derived tables, tsvector unnest in the select list, ARRAY[ROW(..)]
+/// cast to a composite array, domains over a table's row type, and
+/// composite sort keys whose fields have no ordering.
+fn typesLane() !void {
+    try expect("WITH c(c) AS MATERIALIZED (SELECT ROW(1,2)), c2(c) AS (SELECT * FROM c) SELECT (c).f1 FROM c2", "1");
+    try expect("SELECT (s.c).f2 FROM (SELECT c FROM (SELECT ROW(1,'a') AS c) t) s", "a");
+    try expect("SELECT unnest('a:1A b'::tsvector)", "(a,{1},{A});(b,,)");
+    try expect("SELECT ARRAY[ROW(1,'q'), ROW(2,'r')]::pt[]", "{\"(1,q)\",\"(2,r)\"}");
+    try run("CREATE TABLE tl(a int, b int)");
+    try run("CREATE DOMAIN tl_d AS tl CHECK ((VALUE).a > 0)");
+    try expect("SELECT ROW(1,2)::tl_d", "(1,2)");
+    try fails("SELECT ROW(0,2)::tl_d", error.CheckViolation);
+    try run("DROP DOMAIN tl_d");
+    try run("DROP TABLE tl");
+    try run("CREATE TYPE ptpt AS (p point)");
+    try fails("SELECT ROW(point(1,1))::ptpt ORDER BY 1", error.UndefinedFunction);
+    try run("DROP TYPE ptpt");
+}
+
 fn contract() !void {
     try values();
     try columns();
@@ -589,6 +609,7 @@ fn contract() !void {
     try projectSet();
     try concurrency();
     try informationSchema();
+    try typesLane();
 }
 
 pub fn main(init: std.process.Init) !void {

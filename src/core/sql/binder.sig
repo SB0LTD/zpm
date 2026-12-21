@@ -3696,8 +3696,9 @@ pub fn Binder(comptime config: types.Config) type {
                 n.func = .srf_subscripts;
             }
             n.typmod = -1;
-            // unnest(composite[]): the composite type (records lane).
-            if (unnest and n.ty == .record) n.typmod = context.node(n.b).typmod;
+            // unnest(composite[]): the composite type (records lane);
+            // unnest(tsvector): an anonymous record.
+            if (unnest and n.ty == .record and context.node(n.b).ty != .tsvector) n.typmod = context.node(n.b).typmod;
             // unnest(int2vector[] / oidvector[]): the vectors.
             if (unnest and n.ty == .text and vectorTypmod(context.node(n.b).typmod)) n.typmod = context.node(n.b).typmod;
             n.constant = false;
@@ -10416,7 +10417,10 @@ pub fn Binder(comptime config: types.Config) type {
             if (try dateTimeCall(context, scope, id)) return true;
             if (try numericIncCall(context, scope, id)) return true;
             const n = context.node(id);
-            if (n.kind != .function or n.func != .none or n.b == none) return false;
+            // A range type's name binds its constructors (two or three
+            // arguments); with one argument it is the cast, as
+            // int4range(int4range(1,2)).
+            if (n.kind != .function or (n.func != .none and n.func != .range_constructor) or n.b == none) return false;
             if (n.distinct or n.star or n.order != none or n.window != none or n.c != none) return false;
             if (context.report) |report| if (report.active) return false;
             const arg = n.b;
@@ -11710,6 +11714,10 @@ pub fn Binder(comptime config: types.Config) type {
                         inner.constant = true;
                     } else if (inner.kind == .function and inner.func == .array_constructor and castArrayTarget(target)) {
                         try typeArrayUnderCast(context, scope, n.a, target, n.typmod);
+                    } else if (inner.kind == .function and inner.func == .array_constructor and inner.b != none and types.recordArray(target) and n.typmod > 0) {
+                        // ARRAY[ROW(...)]::domain over composite[]: the rows
+                        // take the composite type (transformTypeCast).
+                        try typeRecordArrayUnderCast(context, scope, n.a, @intCast(n.typmod));
                     } else if (inner.kind == .decimal_literal and (target == .float4 or target == .float8) and lexer.plainDecimal(inner.name.span.slice(context.source))) {
                         // numeric -> float8 is float8in of the numeric's text,
                         // so a float-cast literal is parsed as a float directly
@@ -14761,7 +14769,14 @@ pub fn Binder(comptime config: types.Config) type {
             if (context.dialect != .postgres) return error.UnsupportedStatement;
             const oid = (try compositeNamed(context, n.name, n.qualifier)) orelse return error.UnsupportedStatement;
             const array_type = types.arrayType(.record).?;
-            try typeExpr(context, scope, n.a);
+            // ARRAY[ROW(...), ...]::composite[]: transformTypeCast passes the
+            // array type to transformArrayExpr, so each row is coerced to
+            // the composite type (coerce_record_to_complex), not cast at
+            // run time from an anonymous record.
+            if (context.node(n.a).kind == .function and context.node(n.a).func == .array_constructor and context.node(n.a).b != none)
+                try typeRecordArrayUnderCast(context, scope, n.a, oid)
+            else
+                try typeExpr(context, scope, n.a);
             const inner = context.node(n.a);
             if (types.recordArray(inner.ty)) {
                 if (inner.typmod > 0 and inner.typmod != @as(i64, oid)) return error.CannotCoerce;
@@ -14771,6 +14786,46 @@ pub fn Binder(comptime config: types.Config) type {
             n.ty = array_type;
             n.constant = isConstant(context, n.a);
             n.collation = collation.none_oid;
+        }
+
+        /// ARRAY[...] under a cast to an array of composite type `oid`
+        /// (transformArrayExpr with the cast's type): row constructors are
+        /// coerced to the composite field by field, other elements convert
+        /// as to the composite, written sub-arrays take the same type.
+        fn typeRecordArrayUnderCast(context: *const Context, scope: *const Scope, id: u16, oid: u32) Error!void {
+            const array_type = types.arrayType(.record).?;
+            var first = context.node(id).b;
+            var previous: u16 = none;
+            var item = first;
+            while (item != none) {
+                const next = context.node(item).next;
+                const child = context.node(item);
+                var converted = item;
+                if (child.kind == .function and child.func == .array_constructor and child.b != none) {
+                    try typeRecordArrayUnderCast(context, scope, item, oid);
+                } else if (child.kind == .row_constructor) {
+                    try bindRecordValue(context, scope, item);
+                    converted = try convertRecord(context, item, .record, @intCast(oid), .explicit);
+                } else {
+                    try typeExpr(context, scope, item);
+                    converted = if (types.recordArray(context.node(item).ty))
+                        try convertRecordArray(context, item, array_type, @intCast(oid), .explicit)
+                    else
+                        try convertRecord(context, item, .record, @intCast(oid), .explicit);
+                }
+                if (converted != item) {
+                    context.node(converted).next = next;
+                    context.node(item).next = none;
+                    if (previous == none) first = converted else context.node(previous).next = converted;
+                }
+                previous = converted;
+                item = next;
+            }
+            const n = context.node(id);
+            n.b = first;
+            n.ty = array_type;
+            n.typmod = @intCast(oid);
+            n.constant = listConstant(context, n.b);
         }
 
         /// `x::composite` (typmod: its OID, -1 for `record`): a row
@@ -15056,6 +15111,48 @@ pub fn Binder(comptime config: types.Config) type {
             return coerceRowTo(context, id, oid, .implicit);
         }
 
+        /// Field `want` of the record target `target` of plan `plan_id`
+        /// (a derived table or WITH query): an anonymous record column of
+        /// a further FROM item is followed to the target computing it
+        /// (expandRecordVariable), through nested derived tables and WITH
+        /// queries. `outer`: the scope a level-1 reference inside the plan
+        /// names (a derived table sees the blocks enclosing its holder).
+        fn derivedRecordField(context: *const Context, outer: ?*const Scope, plan_id: u16, target: u16, name: ?[]const u8, want: usize) Error!?RecordField {
+            var plan_index = plan_id;
+            var node_id = target;
+            var scope = outer;
+            var depth: usize = 0;
+            while (depth < 32) : (depth += 1) {
+                const n = context.node(node_id);
+                if (!(n.kind == .column and n.typmod <= 0)) return recordField(context, null, node_id, name, want);
+                var next_plan: u16 = none;
+                var next_scope: ?*const Scope = null;
+                if (n.level == 0) {
+                    const plan = &plansOf(context).items[plan_index];
+                    if (n.relation >= plan.source_count) return null;
+                    const source = plan.sources[n.relation];
+                    if (source.table != null or source.view != null or source.sequence != null or source.plan == none) return null;
+                    next_plan = source.plan;
+                    next_scope = if (source.cte == no_cte) scope else null;
+                } else {
+                    var owner = scope orelse return null;
+                    var level = n.level - 1;
+                    while (level > 0) : (level -= 1) owner = owner.parent orelse return null;
+                    if (n.relation >= owner.rel_count) return null;
+                    const rel = &owner.rels[n.relation];
+                    if (rel.plan == none or rel.table != null or rel.view != null) return null;
+                    next_plan = rel.plan;
+                    next_scope = if (rel.cte == no_cte) owner.parent else null;
+                }
+                const inner = &plansOf(context).items[next_plan];
+                if (inner.set_op != .none or inner.values != none or n.column >= inner.count) return null;
+                plan_index = next_plan;
+                node_id = inner.targets[n.column];
+                scope = next_scope;
+            }
+            return null;
+        }
+
         /// One field of a record expression's row type.
         const RecordField = struct { index: usize, ty: ast.Type, typmod: i32, name: []const u8,
             /// A domain-typed OUT parameter's domain (domain-routines lane).
@@ -15077,7 +15174,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (rel.plan == none or rel.table != null or rel.view != null) return null;
                 const plan = &plansOf(context).items[rel.plan];
                 if (plan.set_op != .none or plan.values != none or n.column >= plan.count) return null;
-                return recordField(context, null, plan.targets[n.column], name, want);
+                return derivedRecordField(context, if (rel.cte == no_cte) owner.parent else null, rel.plan, plan.targets[n.column], name, want);
             }
             if (n.kind == .function and n.func == .srf_expandarray) {
                 const index: usize = if (name) |wanted| (if (types.same(wanted, "x")) 0 else if (types.same(wanted, "n")) 1 else return null) else want;
@@ -15086,6 +15183,13 @@ pub fn Binder(comptime config: types.Config) type {
                     1 => .{ .index = 1, .ty = .int4, .typmod = -1, .name = "n" },
                     else => null,
                 };
+            }
+            if (n.kind == .function and n.func == .srf_unnest and n.ty == .record and n.b != none and context.node(n.b).ty == .tsvector) {
+                for (tsvector_unnest_fields, 0..) |field, index| {
+                    const hit = if (name) |wanted| types.same(field.name, wanted) else index == want;
+                    if (hit) return .{ .index = index, .ty = field.ty, .typmod = -1, .name = field.name };
+                }
+                return null;
             }
             if (n.kind == .function and n.func == .srf_aclexplode) {
                 for (acl_explode_fields, 0..) |field, index| {
@@ -15939,6 +16043,7 @@ pub fn Binder(comptime config: types.Config) type {
                     try valueExpr(context, &scope, id);
                 }
                 try sortableType(context.node(id).ty);
+                if (key.using == 0) try recordOrdering(context, key.expr, id);
                 try usingOperator(context, key, context.node(id).ty);
                 try keyCollation(context, id, true);
                 out.order[out.order_count] = .{ .expr = id, .descending = key.descending, .nulls_first = key.nulls_first };
@@ -18984,6 +19089,36 @@ pub fn Binder(comptime config: types.Config) type {
             return .{ .expr = id };
         }
 
+        /// get_sort_group_operators' 42883 for a composite sort key some
+        /// field of which (at any depth, or an array's element) has no
+        /// btree ordering: record_cmp needs one for every field.
+        fn recordOrdering(context: *const Context, written: u16, key: u16) Error!void {
+            const n = context.node(key);
+            const typmod = outputTypmod(context, key);
+            if ((n.ty != .record and !types.recordArray(n.ty)) or typmod <= 0) return;
+            if (recordOrderable(context, @intCast(typmod), 0)) return;
+            const builder = if (expressionStart(context, written)) |offset| failAt(context, error.UndefinedFunction, offset) else fail(context, error.UndefinedFunction);
+            const name = valueTypeName(context, .record, typmod);
+            if (types.recordArray(n.ty)) return builder.message("could not identify an ordering operator for type {s}[]", .{name}).hint("Use an explicit ordering operator or modify the query.", .{}).raise();
+            return builder.message("could not identify an ordering operator for type {s}", .{name}).hint("Use an explicit ordering operator or modify the query.", .{}).raise();
+        }
+
+        /// Whether every field of row type `oid` has a btree ordering
+        /// (json, xml and the geometric types other than none have none).
+        fn recordOrderable(context: *const Context, oid: u32, depth: usize) bool {
+            if (depth > 8) return true;
+            var fields = rowFields(context, oid) orelse return true;
+            while (fields.next()) |field| {
+                const typed = types.oidType(field.oid, field.typmod) orelse continue;
+                switch (types.elementType(typed.ty) orelse typed.ty) {
+                    .json, .xml, .point, .lseg, .line, .box, .path, .polygon, .circle => return false,
+                    .record => if (typed.typmod > 0 and !recordOrderable(context, @intCast(typed.typmod), depth + 1)) return false,
+                    else => {},
+                }
+            }
+            return true;
+        }
+
         /// An output column as an order item; a SEARCH sequence or CYCLE path
         /// column taken straight from its CTE sorts by its key instead.
         fn searchTarget(context: *const Context, scope: *const Scope, p: *const Plan, column: u16) Error!OrderRef {
@@ -20874,8 +21009,18 @@ pub fn Binder(comptime config: types.Config) type {
             const argument = context.node(call.b).ty;
             if (argument == .unknown) return error.AmbiguousFunction;
             if (multirange_module.isMultirange(argument)) return rangeOfMultirange(argument);
+            // unnest(tsvector) (tsvector_unnest): the record (lexeme text,
+            // positions int2[], weights text[]) per lexeme.
+            if (argument == .tsvector) return .record;
             return types.elementType(argument) orelse error.UndefinedFunction;
         }
+
+        /// The fields of unnest(tsvector)'s record (pg_proc's OUT parameters).
+        const tsvector_unnest_fields = [_]struct { name: []const u8, ty: ast.Type }{
+            .{ .name = "lexeme", .ty = .text },
+            .{ .name = "positions", .ty = types.arrayType(.int2).? },
+            .{ .name = "weights", .ty = types.arrayType(.text).? },
+        };
 
         /// unnest(anyarray, anyarray [, ...]) in FROM (B11 wave 4): one
         /// element type per argument into `out`; returns the count.
@@ -22415,6 +22560,13 @@ pub fn Binder(comptime config: types.Config) type {
             scope.windows=true;
             var order_refs: [config.list_keys]OrderRef = undefined;
             for (q.order[0..q.order_count], 0..) |*key, index| order_refs[index] = try orderRef(context, &scope, p, key.expr, "ORDER BY");
+            for (q.order[0..q.order_count], 0..) |*key, index| if (key.using == 0) {
+                const key_node = switch (order_refs[index]) {
+                    .column => |column| p.targets[column],
+                    .expr => |expr_id| expr_id,
+                };
+                if (key_node != none) try recordOrdering(context, key.expr, key_node);
+            };
             var on_refs: [config.list_keys]OrderRef = undefined;
             for (q.distinct_on[0..q.distinct_on_count], 0..) |expr_id, index| on_refs[index] = try orderRef(context, &scope, p, expr_id, "DISTINCT ON");
             // Preserve diagnostics before lowering, separately for each output.
