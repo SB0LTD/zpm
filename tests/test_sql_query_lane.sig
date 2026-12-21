@@ -345,6 +345,8 @@ fn groupingSublinks() !void {
     try rows("SELECT grouping((SELECT t1.v FROM gs5 t2 WHERE id = t1.id)), (SELECT t1.v FROM gs5 t2 WHERE id = t1.id) AS s FROM gs5 t1 GROUP BY GROUPING SETS (v, s) ORDER BY 1, 2", &.{ "0|1", "0|2", "1|NULL", "1|NULL" });
     try fails("SELECT grouping((SELECT t1.id FROM gs5 t2 WHERE id = t1.id)) FROM gs5 t1 GROUP BY v", "arguments to GROUPING must be grouping expressions of the associated query level", "(SELECT t1.id", null);
     try db.execute("DROP TABLE gs5", &result);
+    // xid = int4 / xid <> int4 (xideqint4, update.sql's xmax = 0).
+    try rows("SELECT '5'::xid = 5, '5'::xid <> 5, '5'::xid = 6::smallint", &.{"t|f|f"});
 }
 
 pub fn main() !void {

@@ -3088,6 +3088,10 @@ pub fn Binder(comptime config: types.Config) type {
             if ((left == .macaddr and right == .macaddr8) or (left == .macaddr8 and right == .macaddr)) return error.AmbiguousFunction;
             if (left == right) return;
             if (value.integral(left) and value.integral(right)) return;
+            // xideqint4 / xidneqint4: xid = int4 and xid <> int4 (an int2
+            // right side casts to int4; no commutator); the caller refuses
+            // the ordering operators.
+            if (left == .xid and (right == .int4 or right == .int2)) return;
             if (context.legacy) {
                 // Alpha replay compared boolean columns with integer 0/1.
                 if (left == .boolean and context.node(b.*).kind == .int_literal) return legacyBoolean(context, b.*);
