@@ -511,6 +511,25 @@ fn multipleInheritance() !void {
 }
 
 /// NOT NULL constraints as inheritable objects (PostgreSQL 18): names,
+/// A partition's own NOT NULL declaration is local and named after the
+/// partition; CHECK constraints merged with its parent's never are
+/// (AddRelationNotNullConstraints, MergeWithExistingConstraint;
+/// create_table.out, round 15 ddl).
+fn partitionConstraintLocality() !void {
+    reset();
+    const info = "SELECT conname, conislocal, coninhcount FROM pg_constraint WHERE conrelid = 'lp_b'::regclass ORDER BY coninhcount DESC, conname";
+    try run("CREATE TABLE lp (a text, b int NOT NULL DEFAULT 0, CONSTRAINT check_a CHECK (length(a) > 0)) PARTITION BY LIST (a)");
+    try run("CREATE TABLE lp_a PARTITION OF lp FOR VALUES IN ('a')");
+    try run("CREATE TABLE lp_b PARTITION OF lp (b NOT NULL DEFAULT 1, CONSTRAINT check_a CHECK (length(a) > 0), CONSTRAINT check_b CHECK (b >= 0)) FOR VALUES IN ('b')");
+    try expect(info, "check_a|f|1;lp_b_b_not_null|t|1;check_b|t|0");
+    try expect("SELECT conname, conislocal, coninhcount FROM pg_constraint WHERE conrelid = 'lp_a'::regclass AND contype = 'n'", "lp_b_not_null|f|1");
+    try run("ALTER TABLE lp ADD CONSTRAINT check_b CHECK (b >= 0)");
+    try expect(info, "check_a|f|1;check_b|f|1;lp_b_b_not_null|t|1");
+    try run("ALTER TABLE lp DROP CONSTRAINT check_a, DROP CONSTRAINT check_b");
+    try expect(info, "lp_b_b_not_null|t|1");
+    try sameState(&.{info});
+}
+
 /// conislocal / coninhcount / connoinherit, NO INHERIT, merging, SET / DROP
 /// NOT NULL recursion, ADD NOT NULL and ALTER CONSTRAINT [NO] INHERIT.
 fn notNullInheritance() !void {
@@ -1015,6 +1034,8 @@ pub fn main() !void {
     try partitionShapes();
     try satisfiesHashPartition();
     try referencedPartitions();
+    try partitionedReferentialActions();
+    try partitionConstraintLocality();
     try reorderedPartitions();
     try reorderedReturning();
     try partitionTrees();
@@ -1522,6 +1543,45 @@ fn satisfiesHashPartition() !void {
 /// Foreign keys to a partitioned table (CloneFkReferenced): a key is found
 /// in whichever leaf holds it, deleting it there runs the action, and
 /// TRUNCATE of a partition reaches the referencing tables.
+/// Referential actions on a partitioned referencing table run through it
+/// (RI_FKey_setdefault's UPDATE names the constraint's table): SET DEFAULT
+/// takes its defaults, and a new row leaving its partition moves. A key of a
+/// partitioned table reports the partition and the constraint's clone for
+/// it, numbered depth-first (foreign_key.out; round 15 ddl).
+fn partitionedReferentialActions() !void {
+    reset();
+    try run("CREATE TABLE ap (a int, b int, PRIMARY KEY (a, b))");
+    try run("CREATE TABLE af (a int DEFAULT 2501, b int DEFAULT 142857) PARTITION BY LIST (a)");
+    try run("CREATE TABLE af1 PARTITION OF af FOR VALUES IN (NULL, 500)");
+    try run("CREATE TABLE af3 (a int, b int)");
+    try run("ALTER TABLE af ATTACH PARTITION af3 FOR VALUES IN (2501, 2502)");
+    try run("ALTER TABLE af ADD FOREIGN KEY (a, b) REFERENCES ap ON DELETE SET NULL ON UPDATE SET NULL");
+    try run("INSERT INTO ap VALUES (2502, 2503)");
+    try run("INSERT INTO af3 VALUES (2502, 2503)");
+    try run("UPDATE ap SET a = a + 1 WHERE a = 2502");
+    try expect("SELECT tableoid::regclass::text, a, b FROM af", "af1|NULL|NULL");
+    try run("ALTER TABLE af DROP CONSTRAINT af_a_b_fkey");
+    try run("ALTER TABLE af ADD FOREIGN KEY (a, b) REFERENCES ap ON DELETE SET DEFAULT ON UPDATE SET DEFAULT");
+    try run("INSERT INTO ap VALUES (2502, 2503)");
+    try run("INSERT INTO af3 VALUES (2502, 2503)");
+    try rejectsSaying("UPDATE ap SET a = 1500 WHERE a = 2502", error.ForeignKeyViolation, "insert or update on table \"af3\" violates foreign key constraint \"af_a_b_fkey\"", "Key (a, b)=(2501, 142857) is not present in table \"ap\".", "SELECT a FROM ap ORDER BY a", "2502;2503");
+    try run("INSERT INTO ap VALUES (2501, 142857)");
+    try run("UPDATE ap SET a = 1500 WHERE a = 2502");
+    try expect("SELECT tableoid::regclass::text, a, b FROM af WHERE b = 142857", "af3|2501|142857");
+    try run("CREATE TABLE cp (a int PRIMARY KEY) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE cp1 PARTITION OF cp FOR VALUES FROM (0) TO (10)");
+    try run("CREATE TABLE cp2 PARTITION OF cp FOR VALUES FROM (10) TO (20) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE cp21 PARTITION OF cp2 FOR VALUES FROM (10) TO (20)");
+    try run("CREATE TABLE cf (a int REFERENCES cp)");
+    try run("CREATE TABLE cp3 PARTITION OF cp FOR VALUES FROM (20) TO (30)");
+    try run("INSERT INTO cp VALUES (1), (11), (21)");
+    try run("INSERT INTO cf VALUES (1), (11), (21)");
+    try rejectsSaying("DELETE FROM cp WHERE a = 1", error.ForeignKeyViolation, "update or delete on table \"cp1\" violates foreign key constraint \"cf_a_fkey_1\" on table \"cf\"", "Key (a)=(1) is still referenced from table \"cf\".", "SELECT count(*) FROM cp", "3");
+    try rejectsSaying("DELETE FROM cp WHERE a = 11", error.ForeignKeyViolation, "update or delete on table \"cp21\" violates foreign key constraint \"cf_a_fkey_3\" on table \"cf\"", "Key (a)=(11) is still referenced from table \"cf\".", "SELECT count(*) FROM cp", "3");
+    try rejectsSaying("UPDATE cp SET a = 22 WHERE a = 21", error.ForeignKeyViolation, "update or delete on table \"cp3\" violates foreign key constraint \"cf_a_fkey_4\" on table \"cf\"", "Key (a)=(21) is still referenced from table \"cf\".", "SELECT count(*) FROM cp", "3");
+    try sameState(&.{ "SELECT tableoid::regclass::text, a, b FROM af ORDER BY a, b", "SELECT a, b FROM ap ORDER BY a, b", "SELECT a FROM cf ORDER BY a" });
+}
+
 fn referencedPartitions() !void {
     reset();
     try run("CREATE TABLE rp (a INT PRIMARY KEY) PARTITION BY RANGE (a)");
@@ -1540,7 +1600,7 @@ fn referencedPartitions() !void {
     try expect(probe, "3|10;4|25");
     try run("CREATE TABLE rn (a INT REFERENCES rp)");
     try run("INSERT INTO rn VALUES (5)");
-    try rejectsSaying("DELETE FROM rp WHERE a = 5", error.ForeignKeyViolation, "update or delete on table \"rp\" violates foreign key constraint \"rn_a_fkey\" on table \"rn\"", "Key (a)=(5) is still referenced from table \"rn\".", "SELECT a FROM rp ORDER BY a", "5;10;25");
+    try rejectsSaying("DELETE FROM rp WHERE a = 5", error.ForeignKeyViolation, "update or delete on table \"rp1\" violates foreign key constraint \"rn_a_fkey_1\" on table \"rn\"", "Key (a)=(5) is still referenced from table \"rn\".", "SELECT a FROM rp ORDER BY a", "5;10;25");
     try rejectsHinting("TRUNCATE TABLE rp21", error.UnsupportedStatement, "cannot truncate a table referenced in a foreign key constraint", "Table \"rc\" references \"rp21\".", "Truncate table \"rc\" at the same time, or use TRUNCATE ... CASCADE.");
     try run("TRUNCATE TABLE rp21 CASCADE");
     try expect(probe, "");

@@ -678,6 +678,53 @@ fn multiActionKeys() !void {
     try sameState(&.{ "SELECT f1, f2, f4 FROM ma ORDER BY f1", "SELECT * FROM pk_parent ORDER BY b", "SELECT * FROM apk", "SELECT conname FROM pg_constraint WHERE conrelid = 'apk3'::regclass ORDER BY 1" });
 }
 
+// ---- ADD COLUMN ... SERIAL / PRIMARY KEY on keyless tables (round 15) -------
+
+fn addColumnSerialAndKeys() !void {
+    reset();
+    // SERIAL (transformColumnDefinition): an owned sequence, a nextval
+    // DEFAULT and NOT NULL; existing rows take the sequence's values.
+    try run("CREATE TABLE acs(c1 int)");
+    try run("INSERT INTO acs VALUES (10), (20)");
+    try run("ALTER TABLE acs ADD COLUMN c5 SERIAL CHECK (c5 > 0)");
+    try expect("SELECT c1, c5 FROM acs ORDER BY c1", "10|1;20|2");
+    try expect("SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'acs'::regclass", "nextval('acs_c5_seq'::regclass)");
+    try expect("SELECT attnotnull FROM pg_attribute WHERE attrelid = 'acs'::regclass AND attname = 'c5'", "t");
+    try expect("SELECT pg_get_serial_sequence('acs', 'c5')", "public.acs_c5_seq");
+    try run("INSERT INTO acs(c1) VALUES (30)");
+    try expect("SELECT c5 FROM acs WHERE c1 = 30", "3");
+    // ATExecAddColumn: IF NOT EXISTS skips the column's own constraints.
+    try run("ALTER TABLE acs ADD COLUMN IF NOT EXISTS c5 SERIAL CHECK (c5 > 10)");
+    try expect("SELECT conname FROM pg_constraint WHERE conrelid = 'acs'::regclass AND contype = 'c' ORDER BY 1", "acs_c5_check");
+    // ADD COLUMN ... PRIMARY KEY on a keyless table (alter_table.out atacc1).
+    try run("CREATE TABLE akl (test int)");
+    try run("INSERT INTO akl (test) VALUES (0)");
+    try rejectsSaying("ALTER TABLE akl ADD COLUMN test2 int PRIMARY KEY", error.NotNullViolation, "column \"test2\" of relation \"akl\" contains null values", null,
+        "SELECT count(*) FROM pg_attribute WHERE attrelid = 'akl'::regclass AND attname = 'test2'", "0");
+    try run("ALTER TABLE akl ADD COLUMN test2 int DEFAULT 0 PRIMARY KEY");
+    try expect("SELECT conname FROM pg_constraint WHERE conrelid = 'akl'::regclass AND contype = 'p'", "akl_pkey");
+    try rejects("INSERT INTO akl VALUES (1, 0)", error.PrimaryKeyViolation, "SELECT count(*) FROM akl", "1");
+    // A NOT NULL column replaced in the same ALTER as the new key.
+    try run("CREATE TABLE akn (id int NOT NULL)");
+    try run("ALTER TABLE akn DROP COLUMN id, ADD COLUMN id int, ADD PRIMARY KEY (id)");
+    try expect("SELECT conname FROM pg_constraint WHERE conrelid = 'akn'::regclass AND contype = 'p'", "akn_pkey");
+    try run("INSERT INTO akn VALUES (1)");
+    // ADD COLUMN with a key over it and an existing column.
+    try run("CREATE TABLE akc (a int)");
+    try run("INSERT INTO akc VALUES (1), (2)");
+    try run("ALTER TABLE akc ADD COLUMN c int DEFAULT 7, ADD PRIMARY KEY (a, c)");
+    try expect("SELECT a, c FROM akc ORDER BY a", "1|7;2|7");
+    try rejects("INSERT INTO akc VALUES (1, 7)", error.PrimaryKeyViolation, "SELECT count(*) FROM akc", "2");
+    // ADD PRIMARY KEY with a FOREIGN KEY referencing it (ataddindex).
+    try run("CREATE TABLE akf (id int, ref_id int)");
+    try run("ALTER TABLE akf ADD PRIMARY KEY (id), ADD FOREIGN KEY (ref_id) REFERENCES akf");
+    try expect("SELECT conname FROM pg_constraint WHERE conrelid = 'akf'::regclass AND contype IN ('p', 'f') ORDER BY 1", "akf_pkey;akf_ref_id_fkey");
+    try run("INSERT INTO akf VALUES (1, 1)");
+    try rejects("INSERT INTO akf VALUES (2, 3)", error.ForeignKeyViolation, "SELECT count(*) FROM akf", "1");
+    try sameState(&.{ "SELECT c1, c5 FROM acs ORDER BY c1", "SELECT * FROM akl", "SELECT * FROM akn", "SELECT a, c FROM akc ORDER BY a", "SELECT * FROM akf",
+        "SELECT conname FROM pg_constraint WHERE conrelid IN ('acs'::regclass, 'akl'::regclass, 'akn'::regclass, 'akc'::regclass, 'akf'::regclass) ORDER BY 1" });
+}
+
 // ---- CREATE TABLE odds and ends (round 7) ------------------------------------
 
 fn createTableOdds() !void {
@@ -1239,7 +1286,7 @@ fn temporalPartitioned() !void {
     try run("CREATE TABLE tfk (id int4range, valid_at daterange, parent_id int4range, CONSTRAINT tfk_fk FOREIGN KEY (parent_id, PERIOD valid_at) REFERENCES tpr (id, PERIOD valid_at))");
     try run("INSERT INTO tfk VALUES ('[1,2)', daterange('2000-01-05', '2000-02-15'), '[1,2)')");
     try rejectsSaying("INSERT INTO tfk VALUES ('[2,3)', daterange('2000-01-05', '2000-04-15'), '[1,2)')", error.ForeignKeyViolation, "insert or update on table \"tfk\" violates foreign key constraint \"tfk_fk\"", "Key (parent_id, valid_at)=([1,2), [2000-01-05,2000-04-15)) is not present in table \"tpr\".", "SELECT count(*) FROM tfk", "1");
-    try rejectsSaying("DELETE FROM tpr WHERE id = '[1,2)' AND valid_at = daterange('2000-02-01', '2000-03-01')", error.ForeignKeyViolation, "update or delete on table \"tpr\" violates foreign key constraint \"tfk_fk\" on table \"tfk\"", "Key (id, valid_at)=([1,2), [2000-02-01,2000-03-01)) is still referenced from table \"tfk\".", "SELECT count(*) FROM tpr", "3");
+    try rejectsSaying("DELETE FROM tpr WHERE id = '[1,2)' AND valid_at = daterange('2000-02-01', '2000-03-01')", error.ForeignKeyViolation, "update or delete on table \"tp1\" violates foreign key constraint \"tfk_fk_1\" on table \"tfk\"", "Key (id, valid_at)=([1,2), [2000-02-01,2000-03-01)) is still referenced from table \"tfk\".", "SELECT count(*) FROM tpr", "3");
     try run("DELETE FROM tpr WHERE id = '[3,4)'");
     try expect("SELECT count(*) FROM tp2", "0");
 }
@@ -1650,5 +1697,6 @@ pub fn main() !void {
     try identityPartitions();
     try notNullNotValid();
     try partitionedKeysAdded();
+    try addColumnSerialAndKeys();
     std.debug.print("contract-sql-ddl-alter: {d} assertions, {d} records replayed\n", .{ assertions, records_applied });
 }

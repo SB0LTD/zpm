@@ -3522,15 +3522,26 @@ pub fn ChangeLog(comptime config: types.Config) type {
                                 // a child or partition keeping its parent may take one (round 7);
                                 // so may a partitioned table (DefineIndex; round 14).
                                 (base.relkind != 'r' and base.relkind != 'p') or (base.parent != 0 and base.parent != definition.extras.parent) or
-                                definition.constraint_count != base.constraint_count + 1 or definition.extras.index_count != vt.index_count or
-                                definition.count != vt.column_count or !types.same(definition.name.slice(), vt.name.slice()) or
+                                definition.extras.index_count != vt.index_count or
+                                !types.same(definition.name.slice(), vt.name.slice()) or
                                 oidTaken(db, scratch, definition.primary_index_oid, 1)) return error.ChangeRecordConflict;
                             for (definition.extras.indexes[0..vt.index_count], vt.index_oids[0..vt.index_count]) |*new, old| {
                                 if (new.oid != old) return error.ChangeRecordConflict;
                             }
-                            for (sources[0..definition.count], 0..) |source, column| {
-                                if (source != column or !types.same(vt.columns[column].name.slice(), definition.columns[column].name.slice())) return error.ChangeRecordConflict;
+                            // The key is the only index-backed constraint the
+                            // ALTER adds (CHECK and FOREIGN KEY may go with it,
+                            // dropped columns may take constraints away).
+                            var base_keys: usize = 0;
+                            var keys: usize = 0;
+                            var primaries: usize = 0;
+                            for (base.constraints[0..base.constraint_count]) |*constraint| {
+                                if (constraint.kind == .unique or constraint.kind == .exclusion or constraint.kind == .primary) base_keys += 1;
                             }
+                            for (definition.constraints[0..definition.constraint_count]) |*constraint| {
+                                if (constraint.kind == .unique or constraint.kind == .exclusion) keys += 1;
+                                if (constraint.kind == .primary) primaries += 1;
+                            }
+                            if (primaries != 1 or keys > base_keys) return error.ChangeRecordConflict;
                             const scalar = [1]Column{@intCast(primary orelse 0)};
                             const columns = if (primary != null) &scalar else blk: {
                                 for (definition.constraints[0..definition.constraint_count]) |*constraint| {
@@ -3538,7 +3549,24 @@ pub fn ChangeLog(comptime config: types.Config) type {
                                 }
                                 return error.ChangeRecordConflict;
                             };
-                            try validateLatePrimary(db, scratch, record, index, columns, definition.columns[0..definition.count]);
+                            // The key's columns as the base bank numbers them
+                            // (ADD COLUMN ... PRIMARY KEY, DROP / ADD COLUMN
+                            // with ADD PRIMARY KEY): an added column holds its
+                            // fill in every row, non-null when rows exist
+                            // (checked above), so the kept columns alone decide
+                            // uniqueness; a key of added columns only allows
+                            // one row.
+                            var mapped: [config.columns]Column = undefined;
+                            var kept: usize = 0;
+                            for (columns) |column| {
+                                if (column >= definition.count) return error.ChangeRecordConflict;
+                                if (sources[column] == S.added_column) continue;
+                                mapped[kept] = sources[column];
+                                kept += 1;
+                            }
+                            if (kept == 0) {
+                                if (vt.live_rows > 1) return error.ChangeRecordConflict;
+                            } else try validateLatePrimary(db, scratch, record, index, mapped[0..kept], base.columns[0..base.column_count]);
                             vt.late_primary = true;
                             next_oid = @max(next_oid, definition.primary_index_oid + 1);
                         } else {

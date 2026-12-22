@@ -2164,7 +2164,7 @@ pub fn Parser(comptime config: types.Config) type {
                         var invalid = false;
                         var has_primary = false;
                         const column = try self.columnDef(false, &invalid, &has_primary, .{ .items = constraints[0..], .count = &constraint_count });
-                        try self.pushAction(&out, .{ .add_column = .{ .column = column, .if_not_exists = conditional } });
+                        try self.pushAction(&out, .{ .add_column = .{ .column = column, .if_not_exists = conditional, .constraints = @intCast(constraint_count) } });
                         for (constraints[0..constraint_count]) |constraint| try self.pushAlterConstraint(&out, constraint);
                     }
                 } else if (self.mode == .standard and self.rawWord("alter") and (try self.peek()).isWord("CONSTRAINT")) {
