@@ -250,6 +250,11 @@ fn recursiveForms() !void {
     try rows("SELECT n FROM fd_item WHERE fd_id = 9", &.{"11"});
     try db.execute("DROP TABLE wq", &result);
     try fails("WITH RECURSIVE t AS (INSERT INTO graph SELECT * FROM t) VALUES (false)", "recursive query \"t\" must not contain data-modifying statements", "t AS", null);
+    // A recursive UNION removes duplicates by hashing (with.sql): varbit
+    // has no hash class; UNION ALL needs none.
+    try fails("WITH RECURSIVE t(n) AS (VALUES ('01'::varbit) UNION SELECT n || '10'::varbit FROM t WHERE n < '100'::varbit) SELECT n FROM t", "could not implement recursive UNION", null, null);
+    try check(std.mem.eql(u8, db.messages.text(.detail), "All column datatypes must be hashable."));
+    try rows("WITH RECURSIVE t(n) AS (VALUES ('01'::varbit) UNION ALL SELECT n || '1'::varbit FROM t WHERE length(n) < 4) SELECT n FROM t", &.{ "01", "011", "0111" });
 }
 
 fn havingAndIn() !void {

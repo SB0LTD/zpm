@@ -18471,6 +18471,12 @@ pub fn Binder(comptime config: types.Config) type {
                     if (rt != .unknown and !value.castable(rt, lt, .implicit)) return error.TypeMismatch;
                     try castColumn(context, right, column, lt);
                 }
+                // generate_recursion_path: a recursive UNION (not ALL)
+                // removes duplicates by hashing only (0A000).
+                if (plans.ctes[id].referenced and !body.set_all) for (p.tys[0..p.count]) |ty| {
+                    if (!recursiveHashable(ty)) return fail(context, error.UnsupportedStatement).message("could not implement recursive UNION", .{})
+                        .detail("All column datatypes must be hashable.", .{}).raise();
+                };
                 adoptOuter(p, l);
                 adoptOuter(p, r);
                 if (!plans.ctes[id].referenced) plans.ctes[id].recursive = false;
@@ -18503,6 +18509,17 @@ pub fn Binder(comptime config: types.Config) type {
             }
             local.ids[local.count] = id;
             local.count += 1;
+        }
+
+        /// Whether a column type has a hash equality (pg_opclass.dat: bit,
+        /// varbit, money, tsvector and tsquery have btree classes only; an
+        /// array hashes when its element type does).
+        fn recursiveHashable(ty: types.Type) bool {
+            const element = types.elementType(ty) orelse ty;
+            return switch (element) {
+                .bit, .varbit, .money, .tsvector, .tsquery => false,
+                else => true,
+            };
         }
 
         /// A data-modifying WITH entry (B11): its INSERT / UPDATE / DELETE is
