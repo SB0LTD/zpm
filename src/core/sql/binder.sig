@@ -25962,6 +25962,12 @@ pub fn Binder(comptime config: types.Config) type {
             // A descendant of an ALTER COLUMN TYPE recursion (wave 6).
             const index = context.family_target orelse found.slot;
             const kind = if (context.family_target) |target| context.tables[target].relkind else found.kind;
+            // ATTACH PARTITION's recursion into the attached table's
+            // partitions (bindAttachMember).
+            if (alter.actions.len == 1) if (context.family_target) |member| switch (context.pool.actionsOf(alter.actions)[0]) {
+                .attach_partition => |*attach| return bindAttachMember(context, found.slot, try partitionNamed(context, attach.table), member, bound),
+                else => {},
+            };
             // ALTER INDEX naming a table (RangeVarCallbackForAlterRelation).
             if (alter.index and context.family_target == null) for (context.pool.actionsOf(alter.actions)) |*action| {
                 if (action.* == .attach_partition) return fail(context, error.WrongObjectType).message("\"{s}\" is not an index", .{wanted.slice()}).raise();
@@ -27935,6 +27941,11 @@ pub fn Binder(comptime config: types.Config) type {
                 if (added_primary and added != 1) return error.UnsupportedStatement;
             }
             try attachForeignKeys(context, parent, entry, out);
+            // A partitioned table's partitions take the foreign keys too
+            // (bindAttachMember, through the family recursion).
+            if (entry.relkind == 'p' and hasChildren(context, entry.oid)) for (parent.constraints[0..parent.constraint_count]) |*constraint| {
+                if (constraint.kind == .foreign) out.family_type = true;
+            };
             try attachIndexes(context, parent, out);
             out.extras.parent = parent.oid;
             out.extras.partition.setBound(&bound);
@@ -28352,6 +28363,35 @@ pub fn Binder(comptime config: types.Config) type {
         fn attachForeignKeys(context: *const Context, parent: *const S.Table, entry: *const S.Table, out: *AlterTable) Error!void {
             for (parent.constraints[0..parent.constraint_count]) |*constraint| {
                 if (constraint.kind != .foreign) continue;
+                try attachForeignKey(context, parent, constraint, entry, out);
+            }
+        }
+
+        /// ATTACH PARTITION of a partitioned table with partitions: each
+        /// descendant (`member`, the family recursion) takes a clone of
+        /// every foreign key of the partitioned table (`root`) the attached
+        /// table did not have already (addFkRecurseReferencing recurses
+        /// through CloneFkReferencing), checked over its rows.
+        fn bindAttachMember(context: *const Context, root_index: usize, attached_index: usize, member: usize, result: *Bound) Error!void {
+            const root = &context.tables[root_index];
+            const attached = &context.tables[attached_index];
+            const entry = &context.tables[member];
+            const out = (try ddlSlot(context)).alter();
+            result.* = .{ .alter_table = out };
+            alterOfInto(context, member, .alter_table, out);
+            for (root.constraints[0..root.constraint_count]) |*constraint| {
+                if (constraint.kind != .foreign) continue;
+                var present = false;
+                for (attached.constraints[0..attached.constraint_count]) |*own| present = present or S.sameForeignKey(root.columns[0..root.column_count], constraint, attached.columns[0..attached.column_count], own);
+                if (present) continue;
+                try attachForeignKey(context, root, constraint, entry, out);
+            }
+        }
+
+        /// One foreign key of `parent` on the partition being attached: an
+        /// equal one of its own is attached, else it gets a clone.
+        fn attachForeignKey(context: *const Context, parent: *const S.Table, constraint: *const S.Constraint, entry: *const S.Table, out: *AlterTable) Error!void {
+            {
                 // CloneFkReferencing: the partitioned table may not already
                 // reference the table being attached (0A000).
                 if (constraint.ref_oid == entry.oid)
@@ -28367,7 +28407,7 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     break true;
                 } else false;
-                if (attached) continue;
+                if (attached) return;
                 if (out.constraint_count == config.table_constraints) return over(context, .table_constraints, error.ColumnCapacity);
                 var copy = constraint.*;
                 copy.oid = 0;

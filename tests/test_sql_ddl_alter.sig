@@ -1168,6 +1168,18 @@ fn foreignKeyForms() !void {
     try expect(ri_probe, "pk|RI_ConstraintTrigger_a_N|\"RI_FKey_cascade_del\"|9|f|f|t;pk|RI_ConstraintTrigger_a_N|\"RI_FKey_noaction_upd\"|17|t|t|t;rfk|RI_ConstraintTrigger_c_N|\"RI_FKey_check_ins\"|5|t|t|t;rfk|RI_ConstraintTrigger_c_N|\"RI_FKey_check_upd\"|17|t|t|t");
     try run("ALTER TABLE rfk ALTER CONSTRAINT rfk_a_fkey NOT ENFORCED");
     try expect("SELECT count(*) FROM pg_trigger WHERE tgconstraint = (SELECT oid FROM pg_constraint WHERE conname = 'rfk_a_fkey')", "0");
+    // ATTACH PARTITION of a partitioned table clones the foreign keys
+    // into its partitions too (round 13, ddl lane).
+    try run("CREATE TABLE apk (a int PRIMARY KEY)");
+    try run("INSERT INTO apk VALUES (1)");
+    try run("CREATE TABLE afk (a int) PARTITION BY RANGE (a)");
+    try run("ALTER TABLE afk ADD FOREIGN KEY (a) REFERENCES apk");
+    try run("CREATE TABLE afk_3 (a int) PARTITION BY LIST (a)");
+    try run("CREATE TABLE afk_3_1 PARTITION OF afk_3 FOR VALUES IN (1, 2)");
+    try run("ALTER TABLE afk ATTACH PARTITION afk_3 FOR VALUES FROM (0) TO (10)");
+    try rejectsSaying("INSERT INTO afk_3_1 VALUES (2)", error.ForeignKeyViolation, "insert or update on table \"afk_3_1\" violates foreign key constraint \"afk_a_fkey\"", "Key (a)=(2) is not present in table \"apk\".", "SELECT count(*) FROM afk", "0");
+    try run("INSERT INTO afk VALUES (1)");
+    try expect("SELECT conrelid::regclass, conname, conparentid <> 0 FROM pg_constraint WHERE contype = 'f' AND conrelid IN ('afk_3'::regclass, 'afk_3_1'::regclass) ORDER BY 1", "afk_3|afk_a_fkey|t;afk_3_1|afk_a_fkey|t");
 }
 
 /// A table whose row type another table stores (find_composite_type_dependencies).
