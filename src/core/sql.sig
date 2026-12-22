@@ -51249,20 +51249,28 @@ pub fn Database(comptime config: Config) type {
             const pool = self.workspace.pool();
             const n = &pool.nodes[id];
             if (n.kind == .column and n.qualifier.len != 0 and types.same(identName(text, n.qualifier).slice(), "excluded")) {
-                if (n.star) return error.UnsupportedStatement;
-                const wanted = identName(text, n.name);
                 const table = &self.tables[view];
+                const excluded = n.qualifier;
+                const keep_next = n.next;
+                if (n.star) {
+                    // EXCLUDED.* of the view: its row, one field per view
+                    // column over EXCLUDED (rewriteTargetView's whole-row
+                    // reference to the view).
+                    var first: u16 = ast.none;
+                    var last: u16 = ast.none;
+                    for (0..table.column_count) |index| {
+                        const field = try self.excludedField(text, shape, index, excluded);
+                        if (last == ast.none) first = field else pool.nodes[last].next = field;
+                        last = field;
+                    }
+                    pool.nodes[id] = .{ .kind = .row_constructor, .b = first, .next = keep_next };
+                    return;
+                }
+                const wanted = identName(text, n.name);
                 for (table.columns[0..table.column_count], 0..) |*column, index| {
                     if (!types.same(column.name.slice(), wanted.slice())) continue;
-                    const excluded = n.qualifier;
-                    const keep_next = n.next;
-                    if (shape.plain[index]) {
-                        n.name = pool.nodes[shape.columns[index]].name;
-                    } else {
-                        const copy = try copyTree(pool, shape.columns[index]);
-                        requalify(pool, copy, excluded);
-                        pool.nodes[id] = pool.nodes[copy];
-                    }
+                    const field = try self.excludedField(text, shape, index, excluded);
+                    pool.nodes[id] = pool.nodes[field];
                     pool.nodes[id].next = keep_next;
                     return;
                 }
@@ -51272,6 +51280,50 @@ pub fn Database(comptime config: Config) type {
                 var item = child;
                 while (item != ast.none) : (item = pool.nodes[item].next) try self.substituteExcluded(text, view, shape, item);
             }
+        }
+
+        /// View column `index` read from EXCLUDED: its base column, or its
+        /// expression with every reference to the base relation's columns
+        /// (and its whole row) reading EXCLUDED's.
+        fn excludedField(self: *Self, text: []const u8, shape: *const ViewShape, index: usize, excluded: ast.Ident) Error!u16 {
+            const pool = self.workspace.pool();
+            if (shape.plain[index]) {
+                var field = pool.nodes[shape.columns[index]];
+                field.qualifier = excluded;
+                field.next = ast.none;
+                return pool.add(field);
+            }
+            const copy = try copyTree(pool, shape.columns[index]);
+            const base = try self.viewBase(text, &shape.item);
+            self.requalifyExcluded(text, base, shape.item.alias orelse shape.item.name, copy, excluded);
+            return copy;
+        }
+
+        /// requalify onto EXCLUDED, where a whole-row reference to the
+        /// base relation (`tab`, `tab.*`) becomes EXCLUDED's whole row.
+        fn requalifyExcluded(self: *Self, text: []const u8, base: usize, range: ast.Ident, id: u16, excluded: ast.Ident) void {
+            if (id == ast.none) return;
+            const pool = self.workspace.pool();
+            const n = &pool.nodes[id];
+            if (n.kind == .column) {
+                if (n.star) {
+                    if (n.qualifier.len != 0 and sameIdent(text, n.qualifier, range)) n.qualifier = excluded;
+                } else if (n.qualifier.len == 0 and sameIdent(text, n.name, range) and !self.baseHasColumn(base, identName(text, n.name).slice())) {
+                    n.star = true;
+                    n.name = .{};
+                    n.qualifier = excluded;
+                } else n.qualifier = excluded;
+            }
+            for ([_]u16{ n.a, n.b, n.c }) |child| {
+                var item = child;
+                while (item != ast.none) : (item = pool.nodes[item].next) self.requalifyExcluded(text, base, range, item, excluded);
+            }
+        }
+
+        fn baseHasColumn(self: *const Self, base: usize, name: []const u8) bool {
+            const table = &self.tables[base];
+            for (table.columns[0..table.column_count]) |*column| if (types.same(column.name.slice(), name)) return true;
+            return false;
         }
 
         /// Unqualified column references under `id` read relation `qualifier`.

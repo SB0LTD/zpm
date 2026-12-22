@@ -869,6 +869,24 @@ fn ruleConflictDeparse() !void {
     try run("DROP TABLE r15_t1, r15_dest");
 }
 
+/// EXCLUDED.* through an automatically updatable view is the view's row
+/// over EXCLUDED; a view column reading the base relation's whole row
+/// reads EXCLUDED's (round 15, updatable_views' uv_iocu_view; values from
+/// PostgreSQL 18.7's updatable_views.out).
+fn excludedWholeRow() !void {
+    try run("create table uv_iocu_tab (a int unique, b text)");
+    try run("create view uv_iocu_view as select b as bb, a as aa, uv_iocu_tab::text as cc from uv_iocu_tab");
+    try run("insert into uv_iocu_view (aa,bb) values (1,'x')");
+    try run("insert into uv_iocu_view (aa,bb) values (1,'y') on conflict (aa) do update set bb = 'Rejected: '||excluded.* where excluded.aa > 0 and excluded.bb != '' and excluded.cc is not null");
+    try expect("select * from uv_iocu_view", "Rejected: (y,1,\"(1,y)\")|1|(1,\"Rejected: (y,1,\"\"(1,y)\"\")\")");
+    try run("delete from uv_iocu_view");
+    try run("insert into uv_iocu_view (aa,bb) values (1,'x')");
+    try run("insert into uv_iocu_view (aa) values (1) on conflict (aa) do update set bb = 'Rejected: '||excluded.*");
+    try expect("select * from uv_iocu_view", "Rejected: (,1,\"(1,)\")|1|(1,\"Rejected: (,1,\"\"(1,)\"\")\")");
+    try run("drop view uv_iocu_view");
+    try run("drop table uv_iocu_tab");
+}
+
 pub fn main() !void {
     try viewBelowInstead();
     try deparseRound13();
@@ -890,5 +908,6 @@ pub fn main() !void {
     try conflictCollated();
     try sequenceViews();
     try ruleConflictDeparse();
+    try excludedWholeRow();
     std.debug.print("{{\"suite\":\"sql-viewsdml\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }
