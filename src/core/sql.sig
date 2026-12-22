@@ -30461,15 +30461,22 @@ pub fn Database(comptime config: Config) type {
             if (column != S.expression_key) return text.ident(table.columns[column].name.slice());
             const element = takeIndexExpression(expressions);
             if (indexCollateAt(element)) |at| {
-                if (element[0] != '(') {
-                    text.add(if (decorate) element else element[0..at]);
-                    return;
-                }
-                self.writeIndexExpression(scope, table, element[1 .. at - 1], pretty, text);
-                if (decorate) text.add(element[at..]);
+                if (element[0] != '(') text.add(element[0..at]) else self.writeIndexExpression(scope, table, element[1 .. at - 1], pretty, text);
+                if (decorate) writeIndexCollate(element[at..], text);
                 return;
             }
             self.writeIndexExpression(scope, table, element, pretty, text);
+        }
+
+        /// An element's ` collate name [opclass ...]` tail (indexCollateAt)
+        /// as pg_get_indexdef prints it: the keyword in upper case.
+        fn writeIndexCollate(tail: []const u8, text: *CatalogTextWriter) void {
+            var at: usize = 0;
+            while (at < tail.len and tail[at] == ' ') at += 1;
+            at += "collate".len;
+            while (at < tail.len and tail[at] == ' ') at += 1;
+            text.add(" COLLATE ");
+            text.add(tail[@min(at, tail.len)..]);
         }
 
         fn writeIndexExpression(self: *const Self, scope: *const CatalogScope, table: *const S.Table, source: []const u8, pretty: bool, text: *CatalogTextWriter) void {
