@@ -559,7 +559,36 @@ fn deparseRound12() !void {
     try run("DROP SCHEMA r12_s");
 }
 
+fn deparseRound13() !void {
+    // JSON_TABLE in FROM (get_json_table): the paths in jsonpath_out's
+    // form, unnamed paths json_table_path_N (root first, then the NESTED
+    // levels depth first), a level's columns before its NESTED levels,
+    // the default path $."name", options printed when not the default.
+    try run("CREATE VIEW r13_jt8 AS SELECT * from JSON_TABLE('\"a\"', '$' COLUMNS (a text PATH '$'))");
+    try expect("SELECT pg_get_viewdef('r13_jt8'::regclass, true)", " SELECT a\n   FROM JSON_TABLE(\n            '\"a\"'::text, '$' AS json_table_path_0\n            COLUMNS (\n                a text PATH '$'\n            )\n        );");
+    try run("CREATE VIEW r13_jt9 AS SELECT * from JSON_TABLE('\"a\"', '$' COLUMNS (a text PATH '$') ERROR ON ERROR)");
+    try expect("SELECT pg_get_viewdef('r13_jt9'::regclass)", " SELECT a\n   FROM JSON_TABLE('\"a\"'::text, '$' AS json_table_path_0 COLUMNS (a text PATH '$') ERROR ON ERROR);");
+    try run("CREATE VIEW r13_jtn AS SELECT * FROM JSON_TABLE(jsonb 'null', 'lax $[*]' PASSING 1 + 2 AS a, json '\"foo\"' AS \"b c\" COLUMNS (id FOR ORDINALITY, NESTED PATH '$[1]' AS p1 COLUMNS (a1 int, NESTED PATH '$[*]' AS \"p1 1\" COLUMNS (a11 text), b1 text), NESTED PATH '$[2]' COLUMNS (NESTED PATH '$[*]' COLUMNS (a21 text), NESTED PATH '$[*]' AS p22 COLUMNS (a22 text))))");
+    try expect("SELECT pg_get_viewdef('r13_jtn'::regclass, true)", " SELECT id,\n    a1,\n    b1,\n    a11,\n    a21,\n    a22\n   FROM JSON_TABLE(\n            'null'::jsonb, '$[*]' AS json_table_path_0\n            PASSING\n                1 + 2 AS a,\n                '\"foo\"'::json AS \"b c\"\n            COLUMNS (\n                id FOR ORDINALITY,\n                NESTED PATH '$[1]' AS p1\n                COLUMNS (\n                    a1 integer PATH '$.\"a1\"',\n                    b1 text PATH '$.\"b1\"',\n                    NESTED PATH '$[*]' AS \"p1 1\"\n                    COLUMNS (\n                        a11 text PATH '$.\"a11\"'\n                    )\n                ),\n                NESTED PATH '$[2]' AS json_table_path_1\n                COLUMNS (\n                    NESTED PATH '$[*]' AS json_table_path_2\n                    COLUMNS (\n                        a21 text PATH '$.\"a21\"'\n                    ),\n                    NESTED PATH '$[*]' AS p22\n                    COLUMNS (\n                        a22 text PATH '$.\"a22\"'\n                    )\n                )\n            )\n        );");
+    try run("CREATE VIEW r13_jto AS SELECT * FROM JSON_TABLE(jsonb 'null', '$' COLUMNS (e1 int EXISTS PATH '$.aaa' TRUE ON ERROR, e2 text EXISTS PATH 'strict $.aaa' UNKNOWN ON ERROR, w jsonb PATH '$' WITH WRAPPER, q jsonb PATH '$' OMIT QUOTES, f text FORMAT JSON PATH '$', ia int[] PATH '$', d int PATH '$' DEFAULT 0 ON EMPTY))");
+    try expect("SELECT pg_get_viewdef('r13_jto'::regclass)", " SELECT e1,\n    e2,\n    w,\n    q,\n    f,\n    ia,\n    d\n   FROM JSON_TABLE('null'::jsonb, '$' AS json_table_path_0 COLUMNS (e1 integer EXISTS PATH '$.\"aaa\"' TRUE ON ERROR, e2 text EXISTS PATH 'strict $.\"aaa\"' UNKNOWN ON ERROR, w jsonb PATH '$' WITH UNCONDITIONAL WRAPPER KEEP QUOTES, q jsonb PATH '$' WITHOUT WRAPPER OMIT QUOTES, f text FORMAT JSON PATH '$' WITHOUT WRAPPER KEEP QUOTES, ia integer[] PATH '$' WITHOUT WRAPPER KEEP QUOTES, d integer PATH '$' DEFAULT 0 ON EMPTY));");
+    // Reading an earlier FROM item makes it LATERAL; its alias prints.
+    try run("CREATE TABLE r13_s (js jsonb)");
+    try run("INSERT INTO r13_s VALUES ('[1, 5]')");
+    try run("CREATE VIEW r13_jtl AS SELECT jt.* FROM r13_s, JSON_TABLE(js, '$[*]' PASSING 1 AS x COLUMNS (a int PATH '$ ? (@ > $x)')) jt");
+    try expect("SELECT pg_get_viewdef('r13_jtl'::regclass, true)", " SELECT jt.a\n   FROM r13_s,\n    LATERAL JSON_TABLE(\n            r13_s.js, '$[*]' AS json_table_path_0\n            PASSING\n                1 AS x\n            COLUMNS (\n                a integer PATH '$?(@ > $\"x\")'\n            )\n        ) jt;");
+    try expect("SELECT * FROM r13_jtl", "NULL;5");
+    // JSON_EXISTS / JSON_VALUE / JSON_QUERY in a CHECK and a DEFAULT
+    // (get_rule_expr's JsonExpr: RETURNING but for EXISTS's boolean,
+    // QUERY's wrapper and quotes, behaviors when not the default).
+    try run("CREATE TABLE r13_c (js text, i int, x jsonb DEFAULT JSON_QUERY(jsonb '[1,2]', '$[*]' WITH WRAPPER), CONSTRAINT r13_c2 CHECK (JSON_EXISTS(js::jsonb, '$.a' PASSING i + 5 AS int, i::text AS \"TXT\", array[1,2,3] as arr)), CONSTRAINT r13_c3 CHECK (JSON_VALUE(js::jsonb, '$.a' RETURNING int DEFAULT '12' ON EMPTY ERROR ON ERROR) > i), CONSTRAINT r13_c4 CHECK (JSON_QUERY(js::jsonb, '$.a' WITH CONDITIONAL WRAPPER EMPTY OBJECT ON ERROR) = jsonb '[10]'))");
+    try expect("SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conname LIKE 'r13_c_' ORDER BY 1", "r13_c2|CHECK (JSON_EXISTS((js)::jsonb, '$.\"a\"' PASSING (i + 5) AS \"int\", (i)::text AS \"TXT\", ARRAY[1, 2, 3] AS arr));r13_c3|CHECK ((JSON_VALUE((js)::jsonb, '$.\"a\"' RETURNING integer DEFAULT 12 ON EMPTY ERROR ON ERROR) > i));r13_c4|CHECK ((JSON_QUERY((js)::jsonb, '$.\"a\"' RETURNING jsonb WITH CONDITIONAL WRAPPER KEEP QUOTES EMPTY OBJECT ON ERROR) = '[10]'::jsonb))");
+    try expect("SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'r13_c'::regclass", "JSON_QUERY('[1, 2]'::jsonb, '$[*]' RETURNING jsonb WITH UNCONDITIONAL WRAPPER KEEP QUOTES)");
+    for ([_][]const u8{ "DROP VIEW r13_jt8", "DROP VIEW r13_jt9", "DROP VIEW r13_jtn", "DROP VIEW r13_jto", "DROP TABLE r13_s CASCADE", "DROP TABLE r13_c" }) |statement| try run(statement);
+}
+
 pub fn main() !void {
+    try deparseRound13();
     try deparseRound12();
     try deparseRound11();
     try ruleReturning();

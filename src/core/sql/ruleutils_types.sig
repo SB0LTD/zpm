@@ -50,6 +50,7 @@ pub const ANYARRAY: u32 = 2277;
 pub const ANYELEMENT: u32 = 2283;
 pub const UUID: u32 = 2950;
 pub const JSONB: u32 = 3802;
+pub const JSONPATH: u32 = 4072;
 pub const REGNAMESPACE: u32 = 4089;
 pub const REGPROCEDURE: u32 = 2202;
 pub const REGROLE: u32 = 4096;
