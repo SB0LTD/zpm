@@ -2420,6 +2420,8 @@ fn objectDescriptions() !void {
     try expect("SELECT pg_describe_object('pg_namespace'::regclass, 'od_s'::regnamespace, 0), pg_describe_object('pg_authid'::regclass, 'od_role'::regrole, 0)", "schema od_s|role od_role");
     try expect("SELECT pg_describe_object(classid, objid, 0) FROM (SELECT 'pg_policy'::regclass AS classid, oid AS objid FROM pg_policy WHERE polname = 'od_pol') p", "policy od_pol on table od_t");
     try expect("SELECT pg_describe_object('pg_class'::regclass, 0, 0), pg_describe_object(NULL, 1, 0)", "NULL|NULL");
+    // getObjectDescription's "constraint %s on %s" (round 16).
+    try expect("SELECT pg_describe_object(classid, objid, 0) FROM (SELECT 'pg_constraint'::regclass AS classid, oid AS objid FROM pg_constraint WHERE conname = 'od_t_pkey') c", "constraint od_t_pkey on table od_t");
     try run("DROP POLICY od_pol ON od_t");
     try run("DROP ROLE od_role");
     try run("DROP PROCEDURE od_p()");

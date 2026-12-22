@@ -24748,6 +24748,25 @@ pub fn Database(comptime config: Config) type {
                     writer.add("role ");
                     writer.add(self.catalog_objects.roleName(oid, snap) orelse return null);
                 },
+                CO.class_constraint => {
+                    // getObjectDescription: "constraint %s on %s" with the
+                    // relation's description, or "constraint %s" for a
+                    // domain's.
+                    if (self.tablePart(CO.class_constraint, oid, snap)) |part| {
+                        const table = &self.tables[part.slot];
+                        const len = (try relationDisplayName(self, table.oid, &name_buffer)) orelse return null;
+                        writer.add("constraint ");
+                        writer.add(part.name.slice());
+                        writer.add(" on ");
+                        writer.add(relationKindName(table.relkind));
+                        writer.add(" ");
+                        writer.add(name_buffer[0..len]);
+                    } else {
+                        const index = self.catalog_objects.byOid(.domain_constraint, oid, snap) orelse return null;
+                        writer.add("constraint ");
+                        writer.add(self.catalog_objects.items[index].name.slice());
+                    }
+                },
                 CO.class_operator => {
                     const index = self.catalog_objects.byOid(.operator, oid, snap) orelse return null;
                     var described: [3 * config.name_bytes + 2 * type_text_bytes]u8 = undefined;
@@ -38192,16 +38211,17 @@ pub fn Database(comptime config: Config) type {
             const tx = &self.txs[slot];
             if (tx.copy_table == null) return error.NoActiveTransaction;
             try self.copyStart(slot, tx.copy_freeze);
-            // AFTER ROW, then AFTER STATEMENT triggers (B11 wave 5); an
-            // error leaves the COPY to the caller's rollback.
-            self.copyTriggers(slot, 0) catch |err| return if (err == error.WouldBlock) error.LockNotAvailable else err;
-            // CopyFrom's summary of rows ON_ERROR IGNORE skipped.
+            // CopyFrom's summary of rows ON_ERROR IGNORE skipped, sent
+            // before the queued AFTER triggers run (AfterTriggerEndQuery).
             if (tx.copy_skipped != 0 and !tx.copy_silent) {
                 if (tx.copy_skipped == 1)
                     self.notice(.notice).message("{d} row was skipped due to data type incompatibility", .{tx.copy_skipped}).send()
                 else
                     self.notice(.notice).message("{d} rows were skipped due to data type incompatibility", .{tx.copy_skipped}).send();
             }
+            // AFTER ROW, then AFTER STATEMENT triggers (B11 wave 5); an
+            // error leaves the COPY to the caller's rollback.
+            self.copyTriggers(slot, 0) catch |err| return if (err == error.WouldBlock) error.LockNotAvailable else err;
             const rows = tx.copy_rows;
             tx.copy_table = null;
             tx.copy_rows = 0;
