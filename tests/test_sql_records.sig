@@ -741,14 +741,14 @@ fn alterTypes() !void {
     try expect("SELECT ROW(1,2.5,3,'b')::at1", "(1,2.50,3,b)");
     // A domain CHECK reading an attribute depends on it (domain.sql
     // comptype / dcomptype c1, PostgreSQL 18.7: 2BP01 for r, i drops).
-    try run("CREATE TYPE atd AS (r FLOAT8, i FLOAT8)");
-    try run("CREATE DOMAIN datd AS atd");
-    try run("ALTER DOMAIN datd ADD CONSTRAINT c1 CHECK ((VALUE).r > 0)");
-    try fails("ALTER TYPE atd DROP ATTRIBUTE r", error.DependentObjects);
-    try run("ALTER TYPE atd DROP ATTRIBUTE i");
-    try expect("SELECT ROW(2)::datd", "(2)");
-    try run("DROP DOMAIN datd");
-    try run("DROP TYPE atd");
+    try run("CREATE TYPE atdom AS (r FLOAT8, i FLOAT8)");
+    try run("CREATE DOMAIN datdom AS atdom");
+    try run("ALTER DOMAIN datdom ADD CONSTRAINT c1 CHECK ((VALUE).r > 0)");
+    try fails("ALTER TYPE atdom DROP ATTRIBUTE r", error.DependentObjects);
+    try run("ALTER TYPE atdom DROP ATTRIBUTE i");
+    try expect("SELECT ROW(2)::datdom", "(2)");
+    try run("DROP DOMAIN datdom");
+    try run("DROP TYPE atdom");
     try run("ALTER TYPE at1 ALTER ATTRIBUTE b SET DATA TYPE VARCHAR(5) RESTRICT");
     try expect("SELECT pg_typeof((ROW(1,2.5,3,'b')::at1).b)", "character varying");
     try run("CREATE TABLE att(id INT, v at1)");
