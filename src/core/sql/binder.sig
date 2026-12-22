@@ -10570,9 +10570,14 @@ pub fn Binder(comptime config: types.Config) type {
             const argument = context.node(n.b);
             if (argument.next != none or argument.kind == .named_argument or argument.ty != .record) return false;
             const saved = n.*;
+            // Binding the selection binds the argument again (a whole-row
+            // reference would lose its row type): keep it as it was for the
+            // 42883 report naming the argument's type (text(fullname)).
+            const saved_argument = argument.*;
             n.* = .{ .kind = .field_select, .a = saved.b, .name = saved.name, .next = saved.next, .depth = saved.depth };
             typeExprKind(context, scope, id) catch |err| {
                 n.* = saved;
+                context.node(saved.b).* = saved_argument;
                 if (err == error.ColumnNotFound) return false;
                 return err;
             };

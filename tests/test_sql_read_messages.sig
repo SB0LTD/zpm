@@ -182,6 +182,9 @@ fn bindTime() !void {
     try fails("SELECT a + s FROM t", error.UndefinedFunction, "operator does not exist: integer + text");
     try check(std.mem.indexOf(u8, through_store.text(.hint), "No operator matches the given name and argument types") != null);
     try fails("SELECT sum(s) FROM t", error.UndefinedFunction, "function sum(text) does not exist");
+    // A whole-row argument keeps its row type in the report (rowtypes.sql
+    // text(fullname), PostgreSQL 18.7).
+    try fails("SELECT text(t) FROM t", error.UndefinedFunction, "function text(t) does not exist");
     try fails("SELECT max(a, b) FROM t", error.UndefinedFunction, "function max(unknown, unknown) does not exist");
     try fails("SELECT string_agg(s, ',' ORDER BY nope) FROM t", error.ColumnNotFound, "column \"nope\" does not exist");
     try check(through_store.position == 35);
