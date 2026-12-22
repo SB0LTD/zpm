@@ -30347,7 +30347,11 @@ pub fn Database(comptime config: Config) type {
         const IndexElement = struct { attribute: ?u8 = null, expression: []const u8, collation: ?u32 = null };
 
         fn indexElement(self: *const Self, scope: *const CatalogScope, table: *const S.Table, element: []const u8) IndexElement {
-            const at = indexCollateAt(element) orelse return .{ .expression = element };
+            const at = indexCollateAt(element) orelse {
+                // `(expr COLLATE name)`: expr, with the clause's collation.
+                if (innerCollateAt(scope, element)) |inner| return .{ .expression = element[0..inner], .collation = self.indexElementCollation(scope, element) };
+                return .{ .expression = element };
+            };
             const oid = self.indexElementCollation(scope, element);
             if (element[0] == '(') return .{ .expression = element[1 .. at - 1], .collation = oid };
             var name: Name = .{};
@@ -30624,6 +30628,13 @@ pub fn Database(comptime config: Config) type {
                 if (decorate) writeIndexCollate(element[at..], text);
                 return;
             }
+            // `(expr COLLATE name)`: the top-level COLLATE is stripped
+            // into indcollation as well (ComputeIndexAttrs).
+            if (innerCollateAt(scope, element)) |at| {
+                self.writeIndexExpression(scope, table, element[0..at], pretty, text);
+                if (decorate) writeIndexCollate(element[at..], text);
+                return;
+            }
             self.writeIndexExpression(scope, table, element, pretty, text);
         }
 
@@ -30669,6 +30680,38 @@ pub fn Database(comptime config: Config) type {
                 .function => n.func != .array_constructor and n.func != .array_any,
                 else => false,
             };
+        }
+
+        /// A stored expression element (written `(expr COLLATE name)`)
+        /// whose expression is a COLLATE clause at its top: the length of
+        /// the expression before ` COLLATE `, else null.
+        fn innerCollateAt(scope: *const CatalogScope, element: []const u8) ?usize {
+            const inner = element;
+            // The last ` collate ` keyword outside parentheses and
+            // quotes splits it.
+            var depth: usize = 0;
+            var quoted: u8 = 0;
+            var split: ?usize = null;
+            for (inner, 0..) |byte, at| {
+                if (quoted != 0) {
+                    if (byte == quoted) quoted = 0;
+                    continue;
+                }
+                if (byte == '\'' or byte == '"') quoted = byte;
+                if (byte == '(') depth += 1;
+                if (byte == ')') {
+                    if (depth == 0) return null;
+                    depth -= 1;
+                }
+                if (depth == 0 and byte == ' ' and at + 9 <= inner.len and types.keyword(inner[at + 1 ..][0..7], "collate") and inner[at + 8] == ' ') split = at;
+            }
+            const at = split orelse return null;
+            const pool = scope.pool;
+            const mark = markPool(pool);
+            defer resetPool(pool, mark);
+            const id = P.parseExpression(inner, pool) catch return null;
+            if (!pool.nodes[id].collate_clause) return null;
+            return at;
         }
 
         /// Where ` COLLATE ` follows a stored index element's leading column
