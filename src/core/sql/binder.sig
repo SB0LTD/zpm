@@ -13711,9 +13711,9 @@ pub fn Binder(comptime config: types.Config) type {
                 else => return error.WrongObjectType,
             }
             if (entry.relkind == 'p' and !family_member) {
+                // Any access method recurses (indexing.out: brin, spgist and
+                // gin indexes on a partitioned table).
                 if (create.concurrently) return fail(context, error.UnsupportedStatement).message("cannot create index on partitioned table \"{s}\" concurrently", .{entry.name.slice()}).raise();
-                if (create.method != 0 and create.method != @intFromEnum(IC.Method.btree)) return fail(context, error.WrongObjectType)
-                    .message("cannot create index on partitioned table \"{s}\"", .{entry.name.slice()}).raise();
             }
             var definition: S.Index = .{ .unique = create.unique, .nulls_not_distinct = create.nulls_not_distinct, .hash = create.hash, .method = create.method };
             if (create.rtree) skipNotice(context, "00000", "substituting access method \"gist\" for obsolete method \"rtree\"", .{});

@@ -1483,6 +1483,12 @@ fn partitionIndexes() !void {
     try run("INSERT INTO ix VALUES (1, 1), (15, 1), (25, 2)");
     try expect("SELECT a FROM ix WHERE b = 1 ORDER BY a", "1;15");
     try sameState(&.{ names, "SELECT a, b FROM ix ORDER BY a" });
+    // Any access method recurses (indexing.out: brin on a partitioned
+    // table); a btree of the partition is no equivalent; DROP takes all.
+    try run("CREATE INDEX ix_brin ON ix USING brin (b)");
+    try expect("SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_am a ON a.oid = c.relam WHERE a.amname = 'brin'", "5");
+    try run("DROP INDEX ix_brin");
+    try expect("SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_am a ON a.oid = c.relam WHERE a.amname = 'brin'", "0");
 }
 
 /// satisfies_hash_partition (partbounds.c): argument checks in
