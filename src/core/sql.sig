@@ -40543,6 +40543,8 @@ pub fn Database(comptime config: Config) type {
                 .schema_acl, .schema_acl_state, .schema_owner, .publication_schema => self.temporaryNamespace(object.target) or self.temporaryNamespace(object.grantee),
                 .comment => self.temporaryOid(object.target) or self.temporaryNamespace(object.target) or self.temporaryDependent(object.target) or self.temporaryCollation(object.target) != 0,
                 .collation => self.temporaryNamespace(object.target),
+                // An operator of a temporary schema (pg_temp.@@; round 16).
+                .operator => self.temporaryNamespace(object.target),
                 .index_inherits => self.temporaryIndex(object.target),
                 else => false,
             };
@@ -40580,6 +40582,8 @@ pub fn Database(comptime config: Config) type {
         /// A routine naming the row type (or its array type) of a relation
         /// in any temporary schema.
         fn temporaryRoutineSignature(self: *const Self, routine: *const RC.Routine) bool {
+            // A routine of a temporary schema (pg_temp.f; round 16).
+            if (self.temporaryNamespace(routine.namespace)) return true;
             if (self.temporaryRowTypeAny(routine.return_oid)) return true;
             for (routine.arg_oids[0..routine.arg_count]) |arg| if (self.temporaryRowTypeAny(arg)) return true;
             for (routine.out_oids[0..routine.out_count]) |out| if (self.temporaryRowTypeAny(out)) return true;
@@ -40878,6 +40882,17 @@ pub fn Database(comptime config: Config) type {
                 const seq = &self.seqs[found.slot];
                 if (!seq.live or seq.namespace != namespace or seq.pending_drop) continue;
                 try self.dropSequence(slot, found.slot, snap);
+            }
+            // Its routines and operators (RemoveTempRelations drops every
+            // object of the schema; round 16, security lane).
+            for (self.objects.routines[0..self.objects.routines_end], 0..) |*routine, index| {
+                if (!routine.live or routine.namespace != namespace or !routine.stamp.visible(snap) or routine.stamp.xmax.epoch != 0) continue;
+                try self.dropObject(slot, .routine, index, snap);
+            }
+            for (&self.catalog_objects.items, 0..) |*o, index| {
+                if (o.kind != .operator or o.target != namespace or !O.visible(o, snap) or o.xmax.epoch != 0) continue;
+                try self.reserveWrites(slot, 1);
+                self.objectDelete(slot, index, snap);
             }
             // Its collations go with it, their comments with them (the
             // relations that used them went first).
@@ -43166,6 +43181,18 @@ pub fn Database(comptime config: Config) type {
         fn routineCreateNamespace(self: *Self, has_schema: bool, schema: V.Name, snap: Snapshot) Error!u32 {
             var latest = snap;
             latest.csn = self.csn;
+            // pg_temp (LookupCreationNamespace): the session's temporary
+            // schema, made on first use; its routines and operators go
+            // when the session ends (round 16, security lane).
+            if (has_schema and types.same(schema.slice(), "pg_temp")) {
+                const temp = try self.claimTempNamespace(snap, true);
+                try bindNamespaceCreate(self, self.session.role, temp, latest, true);
+                return temp;
+            }
+            if (has_schema) if (try self.tempQualifier(schema.slice())) |temp| {
+                try bindNamespaceCreate(self, self.session.role, temp, latest, true);
+                return temp;
+            };
             const namespace = if (has_schema) namespaceFor(&self.catalog, schema.slice(), snap) orelse return error.UndefinedSchema else blk: {
                 var path: [routine_path_capacity]u32 = undefined;
                 if (self.routinePath(snap, &path) == 0) return error.UndefinedSchema;

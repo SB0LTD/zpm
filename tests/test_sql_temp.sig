@@ -1330,6 +1330,47 @@ fn temporaryRowTypes() !void {
     try journalLacks(&.{"trow"});
 }
 
+// ---- Routines and operators in pg_temp (round 16, security lane; temp.sql)
+
+const temp_routine_scenario = [_]Step{
+        .{ 0, "CREATE FUNCTION whoami() RETURNS text LANGUAGE sql AS $$ SELECT 'public'::text $$", "C:CREATE FUNCTION" },
+        .{ 0, "\\mark", "" },
+        .{ 0, "CREATE FUNCTION pg_temp.whoami() RETURNS text LANGUAGE sql AS $$ SELECT 'temp'::text $$", "C:CREATE FUNCTION" },
+        .{ 0, "SET search_path = pg_temp, public", "C:SET" },
+        // Functions are never found in pg_temp unqualified.
+        .{ 0, "SELECT whoami()", "T:whoami;public C:SELECT 1" },
+        .{ 0, "SELECT pg_temp.whoami()", "T:whoami;temp C:SELECT 1" },
+        .{ 0, "RESET search_path", "C:RESET" },
+        .{ 0, "SELECT count(*) FROM pg_proc WHERE proname = 'whoami' AND pronamespace = pg_my_temp_schema()", "T:count;1 C:SELECT 1" },
+        .{ 0, "BEGIN", "C:BEGIN" },
+        .{ 0, "CREATE FUNCTION pg_temp.twophase_func() RETURNS void LANGUAGE sql AS $$ SELECT '2pc_func'::text $$", "C:CREATE FUNCTION" },
+        .{ 0, "PREPARE TRANSACTION 'twophase_func'", "E:0A000" },
+        .{ 0, "CREATE FUNCTION pg_temp.twophase_func() RETURNS void LANGUAGE sql AS $$ SELECT '2pc_func'::text $$", "C:CREATE FUNCTION" },
+        .{ 0, "BEGIN", "C:BEGIN" },
+        .{ 0, "DROP FUNCTION pg_temp.twophase_func()", "C:DROP FUNCTION" },
+        .{ 0, "PREPARE TRANSACTION 'twophase_func'", "E:0A000" },
+        .{ 0, "BEGIN", "C:BEGIN" },
+        .{ 0, "CREATE OPERATOR pg_temp.@@ (leftarg = int4, rightarg = int4, procedure = int4mi)", "C:CREATE OPERATOR" },
+        .{ 0, "PREPARE TRANSACTION 'twophase_operator'", "E:0A000" },
+        .{ 0, "CREATE OPERATOR pg_temp.@@ (leftarg = int4, rightarg = int4, procedure = int4mi)", "C:CREATE OPERATOR" },
+        .{ 0, "\\unchanged", "" },
+        // The session end drops them and publishes nothing.
+        .{ 0, "\\disconnect", "" },
+        .{ 1, "SELECT count(*) FROM pg_proc WHERE proname IN ('whoami', 'twophase_func')", "T:count;1 C:SELECT 1" },
+        .{ 1, "SELECT count(*) FROM pg_operator WHERE oprname = '@@' AND oprnamespace >= 16384", "T:count;0 C:SELECT 1" },
+        .{ 0, "\\unchanged", "" },
+};
+
+/// Routines and operators created in pg_temp (temp.sql): explicitly
+/// qualified calls only, PREPARE TRANSACTION refused, never durable,
+/// dropped with the session.
+fn temporaryRoutineObjects() !void {
+    try reset();
+    try steps(&temp_routine_scenario);
+    try expectRows(&replica, "SELECT count(*) FROM pg_proc WHERE proname = 'whoami'", "1");
+    try journalLacks(&.{ "twophase_func", "'temp'" });
+}
+
 fn namespaceRollback() !void {
     try reset();
     // Parse analysis must not publish a schema before execution.
@@ -1413,5 +1454,6 @@ pub fn main() !void {
     try temporaryCollations();
     try claimRollback();
     try temporaryRowTypes();
+    try temporaryRoutineObjects();
     std.debug.print("temp contract: {d} assertions, {d} records replayed\n", .{ assertions, replayed });
 }
