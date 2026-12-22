@@ -271,7 +271,50 @@ pub fn main() !void {
     try exec("drop schema mr_sch");
     try exec("drop role regress_mr");
 
+    // Types lane (round 15): ranges of arrays and of composites
+    // (rangetypes.sql); a composite type cannot contain a range over
+    // itself; dropping the subtype cascades to the range.
+    try exec("create type arrayrange as range (subtype=int4[])");
+    try rows("select arrayrange(ARRAY[1,2], ARRAY[2,1])", "[\"{1,2}\",\"{2,1}\")");
+    try rejects("select arrayrange(ARRAY[2,1], ARRAY[1,2])", error.DataException, "range lower bound must be less than or equal to range upper bound", null, null);
+    try rows("select array[1,1] <@ arrayrange(array[1,2], array[2,1]), array[1,3] <@ arrayrange(array[1,2], array[2,1])", "f|t");
+    try rows("select upper(arrayrange(array[1,2], array[2,1]))", "{2,1}");
+    try rows("select arraymultirange(arrayrange(ARRAY[1,2], ARRAY[2,1]))", "{[\"{1,2}\",\"{2,1}\")}");
+    try rows("select array[1,1] <@ arraymultirange(arrayrange(array[1,2], array[2,1])), array[1,3] <@ arraymultirange(arrayrange(array[1,2], array[2,1]))", "f|t");
+    try exec("drop type arrayrange");
+    try exec("create type two_ints as (a int, b int)");
+    try exec("create type two_ints_range as range (subtype = two_ints)");
+    try rows("select *, row_to_json(upper(t)) as u from (values (two_ints_range(row(1,2), row(3,4))), (two_ints_range(row(5,6), row(7,8)))) v(t)",
+        "[\"(1,2)\",\"(3,4)\")|{\"a\":3,\"b\":4};[\"(5,6)\",\"(7,8)\")|{\"a\":7,\"b\":8}");
+    try rejects("alter type two_ints add attribute c two_ints_range", error.InvalidTableDefinition, "composite type two_ints cannot be made a member of itself", null, null);
+    try rows("select *, row_to_json(upper(t)) as u from (values (two_ints_multirange(two_ints_range(row(1,2), row(3,4)))), (two_ints_multirange(two_ints_range(row(5,6), row(7,8))))) v(t)",
+        "{[\"(1,2)\",\"(3,4)\")}|{\"a\":3,\"b\":4};{[\"(5,6)\",\"(7,8)\")}|{\"a\":7,\"b\":8}");
+    try rejects("alter type two_ints add attribute c two_ints_multirange", error.InvalidTableDefinition, "composite type two_ints cannot be made a member of itself", null, null);
+    try exec("drop type two_ints cascade");
+    try rejects("select two_ints_range(null, null)", error.UndefinedFunction, null, null, null);
+    try exec("create role regress_subtype");
+    try exec("create type mytype as (a int, b int)");
+    try exec("revoke usage on type mytype from public");
+    try exec("set role regress_subtype");
+    try rejects("create type myrange as range (subtype = mytype)", error.InsufficientPrivilege, "permission denied for type mytype", null, null);
+    try exec("reset role");
+    try exec("grant usage on type mytype to regress_subtype");
+    try exec("set role regress_subtype");
+    try exec("create type myrange as range (subtype = mytype)");
+    try exec("reset role");
+    try rejects("drop type mytype", error.DependentObjects, "cannot drop type mytype because other objects depend on it", "type myrange depends on type mytype", null);
+    try exec("drop type mytype cascade");
+    try exec("drop role regress_subtype");
+
     // Durability: the types, a column of each and its values replay.
+    try replay(&.{
+        "create type arrayrange as range (subtype=int4[])",
+        "create table ar(r arrayrange)",
+        "insert into ar values (arrayrange(array[1,2], array[2,1])), (arrayrange(null, array[5]))",
+    }, &.{
+        "select * from ar",
+        "select r @> array[1,5] from ar",
+    });
     try replay(&.{
         "create type float8range as range (subtype = float8, subtype_diff = float8mi)",
         "create type textrange as range (subtype = text, collation = \"C\")",

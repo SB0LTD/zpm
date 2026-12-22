@@ -7,6 +7,7 @@ const decode = fmt.decode;
 const temporal = fmt.temporal;
 
 var assertions: usize = 0;
+var long_numeric: [131080]u8 = undefined;
 
 fn check(ok: bool) !void {
     assertions += 1;
@@ -104,6 +105,21 @@ pub fn main() !void {
     try numericText("1234.5", "99.9", " ##.#");
     try numericText("-0.0001", "9.999EEEE", "-1.000e-04");
     try numericText("NaN", "9.99EEEE", " #.######");
+    // numeric_out text longer than any fixed buffer (numeric.sql's
+    // to_char(('1.2345e'||exp)::numeric, '9.999EEEE') rows).
+    {
+        @memset(long_numeric[0..131072], '0');
+        @memcpy(long_numeric[0..5], "12345");
+        try numericText(long_numeric[0..131072], "9.999EEEE", " 1.235e+131071");
+        long_numeric[0] = '-';
+        @memcpy(long_numeric[1..6], "12345");
+        @memset(long_numeric[6..131073], '0');
+        try numericText(long_numeric[0..131073], "9.999EEEE", "-1.235e+131071");
+        @memset(long_numeric[0..16384], '0');
+        long_numeric[1] = '.';
+        @memcpy(long_numeric[16379..16384], "12345");
+        try numericText(long_numeric[0..16384], "9.999EEEE", " 1.235e-16378");
+    }
     try floatText(0.1, false, "9.999", "  .100");
     try floatText(1234567890123.0, false, "9999999999999999.99", "    1234567890123.00");
     try floatText(-1.5e-10, false, "9.99EEEE", "-1.50e-10");

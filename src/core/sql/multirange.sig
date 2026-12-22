@@ -21,7 +21,7 @@ pub const variadic_count: i64 = -1;
 
 /// The multirange type over a range type, and back.
 pub fn ofRange(range: DataType) ?DataType {
-    if (types.userRangeIndex(range)) |index| return if (types.userMultirangeData(range)) null else types.userRangeData(types.user_range_subtypes[index], true);
+    if (types.userRangeIndex(range)) |index| return if (types.userMultirangeData(range)) null else types.userRangeData(types.userRangeSubtype(index), true);
     return switch (range) {
         .int4range => .int4multirange,
         .int8range => .int8multirange,
@@ -34,7 +34,7 @@ pub fn ofRange(range: DataType) ?DataType {
 }
 
 pub fn rangeOf(multirange: DataType) ?DataType {
-    if (types.userRangeIndex(multirange)) |index| return if (types.userMultirangeData(multirange)) types.userRangeData(types.user_range_subtypes[index], false) else null;
+    if (types.userRangeIndex(multirange)) |index| return if (types.userMultirangeData(multirange)) types.userRangeData(types.userRangeSubtype(index), false) else null;
     return switch (multirange) {
         .int4multirange => .int4range,
         .int8multirange => .int8range,

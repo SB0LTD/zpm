@@ -89,7 +89,7 @@ fn userRange(items: anytype, oid: u32) ?ValueType {
     const index = find(items, .range_type, range_oid) orelse return null;
     const value = items[index].rangeInfo().value;
     const position = types.userRangeIndex(value) orelse return null;
-    const data = types.userRangeData(types.user_range_subtypes[position], multi) orelse return null;
+    const data = types.userRangeData(types.userRangeSubtype(position), multi) orelse return null;
     return .{ .ty = types.typeOfData(data), .typmod = @intCast(range_oid) };
 }
 

@@ -1020,7 +1020,10 @@ pub const DataType = enum(u8) { integer, integer32, boolean, text, smallint, num
     // write (user_base_reprs); the typmod holds the base type's OID.
     ub_int4, ub_int8, ub_text, ub_bool,
     // System column ctid (tid.c): a heap block and line pointer.
-    tid, _ };
+    tid,
+    // User ranges and multiranges over user_range_extra_subtypes (round 15,
+    // types lane): appended so the stored ordinals above stay as they are.
+    ur_record, ur_int4array, umr_record, umr_int4array, _ };
 
 /// Bound expression type. `unknown` is an untyped string or NULL literal
 /// that has not been resolved by context yet. Unnamed values are array
@@ -1043,7 +1046,10 @@ pub const Type = enum(u8) { unknown, int2, int4, int8, numeric, float4, float8, 
     // write (user_base_reprs); the typmod holds the base type's OID.
     ub_int4, ub_int8, ub_text, ub_bool,
     // System column ctid (tid.c): a heap block and line pointer.
-    tid, _ };
+    tid,
+    // User ranges and multiranges over user_range_extra_subtypes (round 15,
+    // types lane): appended so the stored ordinals above stay as they are.
+    ur_record, ur_int4array, umr_record, umr_int4array, _ };
 
 /// Array types set this bit over the element type's ordinal.
 pub const array_bit: u8 = 0x80;
@@ -1164,12 +1170,26 @@ pub fn unorderable(ty: Type) bool {
 /// the order of the ur_* / umr_* value types. A user range over a domain
 /// takes its base type.
 pub const user_range_subtypes = [_]DataType{ .smallint, .integer32, .integer, .numeric, .real, .double, .text, .varchar, .bpchar, .name, .oid, .date, .timestamp, .timestamptz, .time, .timetz, .interval, .uuid, .inet, .bit, .varbit, .bytea, .money, .macaddr };
-pub const user_range_count = user_range_subtypes.len;
+/// More subtypes (round 15, types lane), whose value types follow tid:
+/// composite types (`record`; the bounds' composite type is the range
+/// type's subtype OID) and int4[].
+pub const user_range_extra_subtypes = [_]DataType{ .record, arrayData(.integer32).? };
+pub const user_range_count = user_range_subtypes.len + user_range_extra_subtypes.len;
+
+/// The subtype of user range value types at `index` (userRangeIndex).
+pub fn userRangeSubtype(index: usize) DataType {
+    if (index < user_range_subtypes.len) return user_range_subtypes[index];
+    return user_range_extra_subtypes[index - user_range_subtypes.len];
+}
 
 /// The user range value type (`multi`: multirange) over `subtype`.
 pub fn userRangeData(subtype: DataType, multi: bool) ?DataType {
     for (user_range_subtypes, 0..) |candidate, index| if (candidate == subtype) {
         const first = if (multi) @intFromEnum(DataType.umr_int2) else @intFromEnum(DataType.ur_int2);
+        return @enumFromInt(first + index);
+    };
+    for (user_range_extra_subtypes, 0..) |candidate, index| if (candidate == subtype) {
+        const first = if (multi) @intFromEnum(DataType.umr_record) else @intFromEnum(DataType.ur_record);
         return @enumFromInt(first + index);
     };
     return null;
@@ -1181,6 +1201,8 @@ pub fn userRangeIndex(data_type: DataType) ?usize {
     const raw = @intFromEnum(data_type);
     if (raw >= @intFromEnum(DataType.ur_int2) and raw <= @intFromEnum(DataType.ur_macaddr)) return raw - @intFromEnum(DataType.ur_int2);
     if (raw >= @intFromEnum(DataType.umr_int2) and raw <= @intFromEnum(DataType.umr_macaddr)) return raw - @intFromEnum(DataType.umr_int2);
+    if (raw >= @intFromEnum(DataType.ur_record) and raw <= @intFromEnum(DataType.ur_int4array)) return user_range_subtypes.len + raw - @intFromEnum(DataType.ur_record);
+    if (raw >= @intFromEnum(DataType.umr_record) and raw <= @intFromEnum(DataType.umr_int4array)) return user_range_subtypes.len + raw - @intFromEnum(DataType.umr_record);
     return null;
 }
 
@@ -1197,7 +1219,8 @@ pub fn userRangeType(ty: Type) bool {
 
 pub fn userMultirangeData(data_type: DataType) bool {
     const raw = @intFromEnum(data_type);
-    return raw >= @intFromEnum(DataType.umr_int2) and raw <= @intFromEnum(DataType.umr_macaddr);
+    return (raw >= @intFromEnum(DataType.umr_int2) and raw <= @intFromEnum(DataType.umr_macaddr)) or
+        (raw >= @intFromEnum(DataType.umr_record) and raw <= @intFromEnum(DataType.umr_int4array));
 }
 
 /// The built-in representations of user base types (ub_int4 ...): the
@@ -1261,6 +1284,8 @@ pub fn rangeSubtype(ty: Type) ?Type {
         const raw = @intFromEnum(ty);
         if (raw >= @intFromEnum(Type.ur_int2) and raw <= @intFromEnum(Type.ur_macaddr))
             return typeOfData(user_range_subtypes[raw - @intFromEnum(Type.ur_int2)]);
+        if (raw >= @intFromEnum(Type.ur_record) and raw <= @intFromEnum(Type.ur_int4array))
+            return typeOfData(user_range_extra_subtypes[raw - @intFromEnum(Type.ur_record)]);
     }
     return switch (ty) {
         .int4range => .int4,
@@ -1295,6 +1320,8 @@ pub fn dataTypeOf(ty: Type) DataType {
         const raw = @intFromEnum(ty);
         if (raw >= @intFromEnum(Type.ur_int2) and raw <= @intFromEnum(Type.umr_macaddr))
             return @enumFromInt(raw - @intFromEnum(Type.ur_int2) + @intFromEnum(DataType.ur_int2));
+        if (raw >= @intFromEnum(Type.ur_record) and raw <= @intFromEnum(Type.umr_int4array))
+            return @enumFromInt(raw - @intFromEnum(Type.ur_record) + @intFromEnum(DataType.ur_record));
     }
     return switch (ty) {
         catalog_anyarray => catalog_anyarray_data,
@@ -1379,6 +1406,8 @@ pub fn typeOfData(data_type: DataType) Type {
         const raw = @intFromEnum(data_type);
         if (raw >= @intFromEnum(DataType.ur_int2) and raw <= @intFromEnum(DataType.umr_macaddr))
             return @enumFromInt(raw - @intFromEnum(DataType.ur_int2) + @intFromEnum(Type.ur_int2));
+        if (raw >= @intFromEnum(DataType.ur_record) and raw <= @intFromEnum(DataType.umr_int4array))
+            return @enumFromInt(raw - @intFromEnum(DataType.ur_record) + @intFromEnum(Type.ur_record));
     }
     return switch (data_type) {
         catalog_anyarray_data => catalog_anyarray,

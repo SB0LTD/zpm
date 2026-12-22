@@ -2326,8 +2326,17 @@ pub fn Eval(comptime config: types.Config) type {
                 .float8 => |value| formatting.floatToChar(value, false, template, out, report, control),
                 .numeric => |*value| blk: {
                     var digits: [2048]u8 = undefined;
-                    const text = Io.Numerics.format(value, &digits) catch |err| break :blk err;
-                    break :blk formatting.numericToChar(text, template, out, report, control);
+                    const length = Io.Numerics.formatLength(value);
+                    if (length <= digits.len) {
+                        const text = Io.Numerics.format(value, &digits) catch |err| break :blk err;
+                        break :blk formatting.numericToChar(text, template, out, report, control);
+                    }
+                    // A long value's numeric_out text (up to 147457 bytes)
+                    // sits at the end of the output space and the result is
+                    // written in front of it.
+                    if (length >= out.len) break :blk error.TextCapacity;
+                    const text = Io.Numerics.format(value, out[out.len - length ..]) catch |err| break :blk err;
+                    break :blk formatting.numericToChar(text, template, out[0 .. out.len - length], report, control);
                 },
                 else => return error.UndefinedFunction,
             } catch |err| {

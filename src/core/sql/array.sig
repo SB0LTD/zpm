@@ -468,7 +468,13 @@ pub fn Arrays(comptime V: type) type {
                     try putInt(out, u32, value.type_oid);
                     try putInt(out, u64, value.key);
                 },
-                .array => return error.TypeMismatch,
+                // An array is no array element (no arrays of arrays); an
+                // array-typed range bound (round 15, types lane: a range
+                // over int4[]) keeps its array bytes.
+                .array => |*text| {
+                    if (types.elementData(element) == null) return error.TypeMismatch;
+                    try putText(out, text.slice());
+                },
             }
         }
 
@@ -481,7 +487,8 @@ pub fn Arrays(comptime V: type) type {
 
         fn decode(bytes: []const u8, at: *usize, element: DataType) Cell {
             return switch (V.cellTag(element)) {
-                .null_value, .array => unreachable,
+                .null_value => unreachable,
+                .array => .{ .array = takeText(bytes, at) },
                 .record => .{ .record = takeText(bytes, at) },
                 .integer => .{ .integer = switch (element) {
                     .smallint => getInt(i16, bytes, at),
