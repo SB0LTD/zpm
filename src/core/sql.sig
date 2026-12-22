@@ -44102,6 +44102,17 @@ pub fn Database(comptime config: Config) type {
             return types.sqlTypeName(types.dataTypeOf(ty));
         }
 
+        /// A SQL function with no statements called for a value: its
+        /// declared result (a polymorphic one resolved) has no final query.
+        noinline fn emptySqlBody(self: *Self, definition: *const RC.Routine, result_column: *const V.Column) Error {
+            var type_name: [type_text_bytes]u8 = undefined;
+            const shown = if (polymorphic.isPolymorphic(definition.return_oid)) typeDisplayName(types.typeOfData(result_column.data_type)) else self.signatureTypeName(definition.return_oid, &type_name) catch "record";
+            var context_text: [config.name_bytes + 32]u8 = undefined;
+            const context = std.fmt.bufPrint(&context_text, "SQL function \"{s}\" during startup", .{definition.name.slice()}) catch "";
+            return self.raiseWith(error.InvalidFunctionDefinition).message("return type mismatch in function declared to return {s}", .{shown})
+                .detail("Function's final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING.", .{}).field(.context, context).raise();
+        }
+
         /// check_sql_fn_retval's 42P13 (round 2, routines lane).
         noinline fn returnMismatch(self: *Self, definition: *const RC.Routine, comptime detail: []const u8, args: anytype) Error {
             var type_name: [type_text_bytes]u8 = undefined;
@@ -45485,6 +45496,9 @@ pub fn Database(comptime config: Config) type {
                 number += 1;
                 _ = try self.sqlFunctionStatement(frame, text_body[span.start..span.end], &last, routine, number);
             }
+            // A body without statements (check_function_bodies was off):
+            // check_sql_fn_retval at the call's startup (42P13; round 14).
+            if (number == 0 and !void_result) if (routine) |index| return self.emptySqlBody(&self.objects.routines[index], result_column);
             if (void_result or last.rows == 0 or last.count == 0) return .null_value;
             // A composite result from the final row's columns (composite lane).
             if (result_column.data_type == .record and (last.count != 1 or last.tys[0] != .record))

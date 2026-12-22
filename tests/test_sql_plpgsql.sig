@@ -944,6 +944,10 @@ fn section_r14() !void {
         .{ "CREATE FUNCTION r14_dfunc(anyelement = 'World'::text) RETURNS text AS $$ select 'Hello, ' || $1::text; $$ LANGUAGE sql", "C:CREATE FUNCTION" },
         .{ "SELECT r14_dfunc()", "T:r14_dfunc/25;Hello, World C:SELECT 1" },
         .{ "SELECT r14_dfunc(0)", "T:r14_dfunc/25;Hello, 0 C:SELECT 1" },
+        .{ "SET check_function_bodies = off", "C:SET" },
+        .{ "CREATE FUNCTION r14_empty(anyelement) RETURNS anyarray LANGUAGE sql AS ''", "C:CREATE FUNCTION" },
+        .{ "SELECT r14_empty(0)", "E:42P13" },
+        .{ "RESET check_function_bodies", "C:RESET" },
     });
 }
 
