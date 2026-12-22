@@ -2966,6 +2966,10 @@ pub fn Routines(comptime config: types.Config) type {
             expr_start: usize = 0,
             expr_end: usize = 0,
             assignment: bool = false,
+            /// The expression's text when it is not a span of the body: a
+            /// bound cursor's arguments, which read_cursor_args joins into
+            /// one query ("42/0 AS p1, 77 AS p2").
+            expr_text: []const u8 = "",
         };
 
         /// One line of the routine error context, innermost last: a
@@ -3683,6 +3687,7 @@ pub fn Routines(comptime config: types.Config) type {
                     self.current.expr_start = if (assigned) self.current.start else span.start;
                     self.current.expr_end = span.end;
                     self.current.assignment = assigned;
+                    self.current.expr_text = "";
                 }
 
                 /// A condition (IF, ELSIF, WHILE, EXIT / CONTINUE WHEN):
@@ -4387,23 +4392,27 @@ pub fn Routines(comptime config: types.Config) type {
                     anonymous.domain = 0;
                     const value = try self.host.routineEvaluate(self.frame, self.source, span.start, span.end, &anonymous);
                     if (value != .record) return self.ownLong(try D.storeValue(column, value, session));
+                    // The error context is captured after this returns: an
+                    // error keeps "while casting return value" (as
+                    // resultValue does), success clears it.
                     if (!next) self.current.casting = true;
-                    defer self.current.casting = false;
                     var cell = value;
                     if (column.typmod > 0) {
                         const text = std.mem.trim(u8, self.source[span.start..span.end], " \t\r\n");
                         const variable = next and self.frame.variables.find(text) != null;
                         const message: []const u8 = if (variable) "wrong record type supplied in RETURN NEXT" else "returned record type does not match expected record type";
-                        cell = try self.positionalRecord(cell, @intCast(column.typmod), message);
+                        cell = try self.positionalRecord(cell, @intCast(column.typmod), message, text);
                     }
-                    return self.ownLong(try D.storeValue(column, cell, session));
+                    const stored = try D.storeValue(column, cell, session);
+                    self.current.casting = false;
+                    return self.ownLong(stored);
                 }
 
                 /// build_attrmap_by_position: the record's fields have the
                 /// composite type's field types in order (a typmod where the
                 /// result's field has one) and their number; then the record
                 /// is of that type.
-                noinline fn positionalRecord(self: *Self, cell: V.Cell, oid: u32, message: []const u8) Error!V.Cell {
+                noinline fn positionalRecord(self: *Self, cell: V.Cell, oid: u32, message: []const u8, source: []const u8) Error!V.Cell {
                     const bytes = cell.record.slice();
                     if (V.Records.typeOf(bytes) == oid) return cell;
                     const layout = value_module.compositeLayout(self.host.routineSession(), oid) orelse return error.UndefinedObject;
@@ -4425,8 +4434,13 @@ pub fn Routines(comptime config: types.Config) type {
                             var given_name: [96]u8 = undefined;
                             var wanted_name: [96]u8 = undefined;
                             var detail: [400]u8 = undefined;
+                            // A row constructor keeps an untyped literal
+                            // `unknown` (transformRowExpr); RamSQL's record
+                            // holds it as text.
+                            const literal = given_oid == 25 and rowItemIsLiteral(source, expected - 1);
+                            const given_text = if (literal) "unknown" else typeText(given_oid, given_typmod, &given_name);
                             const text = std.fmt.bufPrint(&detail, "Returned type {s} does not match expected type {s} in column \"{s}\" (position {d}).", .{
-                                typeText(given_oid, given_typmod, &given_name), typeText(entry.oid, entry.typmod, &wanted_name), entry.name, expected,
+                                given_text, typeText(entry.oid, entry.typmod, &wanted_name), entry.name, expected,
                             }) catch "";
                             return self.recordMismatch(message, text);
                         }
@@ -4438,6 +4452,54 @@ pub fn Routines(comptime config: types.Config) type {
                         return self.recordMismatch(message, text);
                     }
                     return .{ .record = V.Records.retyped(bytes, oid) };
+                }
+
+                /// Whether item `position` of the row constructor `source`
+                /// ("(1, 'a')" or "ROW(1, 'a')") is a bare string literal.
+                fn rowItemIsLiteral(source: []const u8, position: usize) bool {
+                    var text = std.mem.trim(u8, source, " \t\r\n");
+                    if (text.len >= 3 and std.ascii.eqlIgnoreCase(text[0..3], "row")) text = std.mem.trimLeft(u8, text[3..], " \t\r\n");
+                    if (text.len < 2 or text[0] != '(' or text[text.len - 1] != ')') return false;
+                    const inner = text[1 .. text.len - 1];
+                    var depth: usize = 0;
+                    var quoted = false;
+                    var item: usize = 0;
+                    var start: usize = 0;
+                    for (inner, 0..) |byte, at| {
+                        if (quoted) {
+                            if (byte == '\'') quoted = false;
+                            continue;
+                        }
+                        switch (byte) {
+                            '\'' => quoted = true,
+                            '(' => depth += 1,
+                            ')' => {
+                                if (depth == 0) return false;
+                                depth -= 1;
+                            },
+                            ',' => if (depth == 0) {
+                                if (item == position) return bareLiteral(inner[start..at]);
+                                item += 1;
+                                start = at + 1;
+                            },
+                            else => {},
+                        }
+                    }
+                    return item == position and item != 0 and bareLiteral(inner[start..]);
+                }
+
+                fn bareLiteral(item: []const u8) bool {
+                    const text = std.mem.trim(u8, item, " \t\r\n");
+                    if (text.len < 2 or text[0] != '\'' or text[text.len - 1] != '\'') return false;
+                    // One literal ('a''b' doubles its quotes), nothing after it.
+                    var at: usize = 1;
+                    while (at < text.len - 1) : (at += 1) {
+                        if (text[at] == '\'') {
+                            if (text[at + 1] != '\'') return false;
+                            at += 1;
+                        }
+                    }
+                    return true;
                 }
 
                 /// format_type_with_typemod of a built-in type ("record" for
@@ -5069,13 +5131,42 @@ pub fn Routines(comptime config: types.Config) type {
                     defer self.frame.variables.count = saved;
                     var values: [config.routine_args]V.Cell = undefined;
                     var from: [config.routine_args]types.Type = undefined;
+                    // read_cursor_args evaluates the arguments as one query,
+                    // "SELECT a1 AS p1, a2 AS p2", in the cursor's parameter
+                    // order: an error's context quotes all of it.
+                    var joined: [512]u8 = undefined;
+                    var joined_out: ruleutils.Out = .{ .buf = &joined };
+                    var joined_ok = true;
+                    for (spec.args[0..spec.arg_count], 0..) |arg, position| {
+                        for (0..actuals.count) |index| {
+                            if ((actualPosition(spec, actuals, index) catch continue) != position) continue;
+                            const span = actuals.spans[index];
+                            if (position != 0) joined_out.add(", ") catch {
+                                joined_ok = false;
+                            };
+                            joined_out.add(std.mem.trim(u8, self.source[span.start..span.end], " \t\r\n")) catch {
+                                joined_ok = false;
+                            };
+                            joined_out.add(" AS ") catch {
+                                joined_ok = false;
+                            };
+                            joined_out.ident(arg.name.slice(), false) catch {
+                                joined_ok = false;
+                            };
+                        }
+                    }
                     for (0..actuals.count) |index| {
                         const position = try actualPosition(spec, actuals, index);
                         const span = actuals.spans[index];
                         self.noteExpression(span, false);
+                        if (joined_ok) self.current.expr_text = joined_out.slice();
                         from[position] = .unknown;
-                        values[position] = try self.host.routineEvaluateTyped(self.frame, self.source, span.start, span.end, null, &from[position]);
+                        values[position] = self.host.routineEvaluateTyped(self.frame, self.source, span.start, span.end, null, &from[position]) catch |err| {
+                            self.current.expr_text = "";
+                            return err;
+                        };
                     }
+                    self.current.expr_text = "";
                     for (spec.args[0..spec.arg_count], 0..) |arg, position| {
                         const index = try self.frame.declare(arg.name.slice(), arg.ty, arg.typmod);
                         try self.storeCast(.{ .index = index, .ty = arg.ty, .typmod = arg.typmod }, values[position], from[position]);
@@ -6525,10 +6616,15 @@ pub fn Routines(comptime config: types.Config) type {
                         if (parts.strict and capture.rows == 0) return self.strictFailure(error.NoDataFound, false, params);
                         if (parts.strict and capture.rows > 1) return self.strictFailure(error.TooManyRows, false, params);
                         // A lone `record` variable takes the row and its shape,
-                        // as with a static INTO.
+                        // a composite one the columns as its fields, as with
+                        // a static INTO (exec_move_row).
                         const lone = parts.targets[0];
-                        if (parts.target_count == 1 and lone.record == 0 and lone.field == null and lone.ty == .record and lone.typmod <= 0) {
-                            self.frame.cells[lone.index] = if (capture.rows == 0) V.Cell.null_value else try self.rowRecord(lone, &capture);
+                        if (parts.target_count == 1 and lone.record == 0 and lone.field == null and lone.ty == .record) {
+                            if (lone.typmod > 0 and capture.rows != 0) try self.ioRecordColumns(lone, &capture);
+                            const row = if (capture.rows == 0) V.Cell.null_value else try self.rowRecord(lone, &capture);
+                            if (lone.typmod <= 0) {
+                                self.frame.cells[lone.index] = row;
+                            } else try self.storeCast(lone, row, .record);
                             return .normal;
                         }
                         for (parts.targets[0..parts.target_count], 0..) |place, index| {

@@ -45423,7 +45423,7 @@ pub fn Database(comptime config: Config) type {
                         const current = item.current.?;
                         writer.add(if (current.assignment) "PL/pgSQL assignment \"" else "PL/pgSQL expression \"");
                         const end = @min(current.expr_end, item.source.len);
-                        writer.add(std.mem.trim(u8, item.source[@min(current.expr_start, end)..end], " \t\r\n"));
+                        writer.add(if (current.expr_text.len != 0) current.expr_text else std.mem.trim(u8, item.source[@min(current.expr_start, end)..end], " \t\r\n"));
                         writer.add("\"");
                     },
                     .sql_function => {
