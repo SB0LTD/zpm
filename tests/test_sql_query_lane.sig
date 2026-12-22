@@ -388,6 +388,14 @@ fn groupingSublinks() !void {
     try rows("SELECT '5'::xid = 5, '5'::xid <> 5, '5'::xid = 6::smallint", &.{"t|f|f"});
 }
 
+/// Round 14 (close lane): a set operation over a hash-only type (xid:
+/// union.sql's HashAggregate), and nextval's untyped literal read by
+/// regclassin while parsing (truncate.sql: the literal's position).
+fn closeLane() !void {
+    try rows("SELECT '123'::xid UNION SELECT '123'::xid", &.{"123"});
+    try fails("SELECT nextval('close_no_seq')", "relation \"close_no_seq\" does not exist", "'close_no_seq'", null);
+}
+
 pub fn main() !void {
     db.session.clock = &fixedClock;
     try grouping();
@@ -405,5 +413,6 @@ pub fn main() !void {
     try usingOperators();
     try returnedRows();
     try groupingSublinks();
+    try closeLane();
     std.debug.print("{{\"suite\":\"query-lane\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }

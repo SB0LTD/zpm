@@ -6804,6 +6804,9 @@ pub fn Binder(comptime config: types.Config) type {
                         // A regclass (OID) names the sequence directly.
                         if (index == 0 and ty == .oid) continue;
                         if (ty != .unknown and ty != target and !(value.integral(ty) and value.integral(target))) return error.UndefinedFunction;
+                        // nextval(regclass): an untyped literal is read by
+                        // regclassin while parsing (the literal's position).
+                        if (index == 0 and ty == .unknown) try regLiteralCheck(context, args[0], .regclass);
                         args[index] = try convert(context, args[index], target, -1, .implicit);
                     }
                     for (0..count) |index| context.node(args[index]).next = if (index + 1 < count) args[index + 1] else none;
