@@ -24548,6 +24548,43 @@ pub fn Database(comptime config: Config) type {
         /// policy has its table's schema.
         noinline fn identifyObjectAs(self: *Self, classoid: u32, oid: u32, sub: i32, snap: Snapshot, out: []u8, raw_name: bool, event: bool) Error!?usize {
             var w: CatalogTextWriter = .{ .out = out, .quote_all = self.session.quote_all_identifiers };
+            // A column default (pg_attrdef) or a table constraint, as
+            // sql_drop reports them (round 14; pg_identify_object still
+            // answers NULL for them, and a domain's constraint is below).
+            if (event and (classoid == catalog_module.attrdef_catalog or classoid == CO.class_constraint)) if (self.tablePart(classoid, oid, snap)) |part| {
+                const table = &self.tables[part.slot];
+                const schema = self.namespaceNameOrTemp(table.namespace);
+                const default_value = classoid == catalog_module.attrdef_catalog;
+                w.add(if (default_value) "default value" else "table constraint");
+                identityEnd(&w);
+                w.add(schema);
+                identityEnd(&w);
+                identityEnd(&w);
+                if (default_value) {
+                    w.add("for ");
+                    w.ident(schema);
+                    w.add(".");
+                    w.ident(table.name.slice());
+                    w.add(".");
+                    w.ident(part.name.slice());
+                } else {
+                    w.ident(part.name.slice());
+                    w.add(" on ");
+                    w.ident(schema);
+                    w.add(".");
+                    w.ident(table.name.slice());
+                }
+                identityEnd(&w);
+                w.add(schema);
+                w.add("\x1f");
+                w.add(table.name.slice());
+                w.add("\x1f");
+                w.add(part.name.slice());
+                identityEnd(&w);
+                identityEnd(&w);
+                if (w.shortened) return error.TextCapacity;
+                return w.len;
+            };
             switch (classoid) {
                 CO.class_relation => {
                     var primary: Name = undefined;
@@ -24762,43 +24799,6 @@ pub fn Database(comptime config: Config) type {
                     if (large) w.add(name) else w.ident(name);
                     identityEnd(&w);
                     w.add(name);
-                    identityEnd(&w);
-                    identityEnd(&w);
-                },
-                // A column default (pg_attrdef) or a table constraint, as
-                // sql_drop reports them (round 14; pg_identify_object
-                // still answers NULL for them).
-                catalog_module.attrdef_catalog, CO.class_constraint => {
-                    if (!event) return null;
-                    const part = self.tablePart(classoid, oid, snap) orelse return null;
-                    const table = &self.tables[part.slot];
-                    const schema = self.namespaceNameOrTemp(table.namespace);
-                    const default_value = classoid == catalog_module.attrdef_catalog;
-                    w.add(if (default_value) "default value" else "table constraint");
-                    identityEnd(&w);
-                    w.add(schema);
-                    identityEnd(&w);
-                    identityEnd(&w);
-                    if (default_value) {
-                        w.add("for ");
-                        w.ident(schema);
-                        w.add(".");
-                        w.ident(table.name.slice());
-                        w.add(".");
-                        w.ident(part.name.slice());
-                    } else {
-                        w.ident(part.name.slice());
-                        w.add(" on ");
-                        w.ident(schema);
-                        w.add(".");
-                        w.ident(table.name.slice());
-                    }
-                    identityEnd(&w);
-                    w.add(schema);
-                    w.add("\x1f");
-                    w.add(table.name.slice());
-                    w.add("\x1f");
-                    w.add(part.name.slice());
                     identityEnd(&w);
                     identityEnd(&w);
                 },
