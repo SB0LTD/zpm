@@ -26531,6 +26531,10 @@ pub fn Binder(comptime config: types.Config) type {
                         for (out.columns[0..out.count]) |*other| if (other.primary_key) return multiplePrimaryKeys(context, out.name.slice());
                         for (out.constraints[0..out.constraint_count]) |*constraint| if (constraint.kind == .primary or (constraint.kind == .exclusion and constraint.period == 'p'))
                             return multiplePrimaryKeys(context, out.name.slice());
+                        // A keyless table's first key is the late primary-key
+                        // rewrite, which keeps the columns as they are (the
+                        // change-record replay validates it in place).
+                        if (!S.keyed(entry)) return error.UnsupportedStatement;
                         if (out.constraint_count == config.table_constraints) return over(context, .table_constraints, error.ColumnCapacity);
                     }
                     const text = definition.expression.slice(context.source);
@@ -26891,8 +26895,18 @@ pub fn Binder(comptime config: types.Config) type {
                         // partitions would need one in each. Other actions
                         // of the statement apply in order (ATController),
                         // a column type change aside.
+                        // A keyless table's first key (the late primary-key
+                        // rewrite) keeps its columns and other constraints:
+                        // only NOT NULL and default changes go with it.
                         var retyped = false;
-                        for (context.pool.actionsOf(alter.actions)) |*other| retyped = retyped or other.* == .alter_type;
+                        for (context.pool.actionsOf(alter.actions)) |*other| retyped = retyped or switch (other.*) {
+                            .alter_type => true,
+                            .add_constraint => |other_index| other_index != constraint_index and !S.keyed(entry),
+                            .set_not_null, .drop_not_null, .add_not_null, .set_default, .drop_default => false,
+                            // DROP CONSTRAINT of a NOT NULL (column-level).
+                            .drop_constraint => |*drop| !S.keyed(entry) and notNullColumn(entry.name, entry.columns[0..entry.column_count], toName(context, drop.name).slice()) == null,
+                            else => !S.keyed(entry),
+                        };
                         if (context.dialect != .postgres or retyped or
                             (entry.relkind == 'p' and alter.only and hasChildren(context, entry.oid))) return error.UnsupportedStatement;
                         if (definition.usingIndex(context.pool) == null) if (definition.name) |ident| if (indexNameTaken(context, entry.namespace, toName(context, ident).slice())) return error.TableExists;

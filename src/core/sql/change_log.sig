@@ -3515,8 +3515,9 @@ pub fn ChangeLog(comptime config: types.Config) type {
                             const base = &db.tables[index];
                             if (vt.mutated or !vt.base or definition.primary_index_oid == 0 or
                                 // ATTACH PARTITION may give a plain table its parent's key (ddl-dml);
-                                // a child or partition keeping its parent may take one (round 7).
-                                base.relkind != 'r' or (base.parent != 0 and base.parent != definition.extras.parent) or
+                                // a child or partition keeping its parent may take one (round 7);
+                                // so may a partitioned table (DefineIndex; round 14).
+                                (base.relkind != 'r' and base.relkind != 'p') or (base.parent != 0 and base.parent != definition.extras.parent) or
                                 definition.constraint_count != base.constraint_count + 1 or definition.extras.index_count != vt.index_count or
                                 definition.count != vt.column_count or !types.same(definition.name.slice(), vt.name.slice()) or
                                 oidTaken(db, scratch, definition.primary_index_oid, 1)) return error.ChangeRecordConflict;

@@ -662,23 +662,19 @@ fn multiActionKeys() !void {
     try expect("SELECT attnotnull FROM pg_attribute WHERE attrelid = 'pk_parent'::regclass AND attname = 'b'", "t");
     try expect("SELECT attnotnull FROM pg_attribute WHERE attrelid = 'pk_child'::regclass AND attname = 'b'", "t");
     try rejects("INSERT INTO pk_parent VALUES (2, 1)", error.PrimaryKeyViolation, "SELECT count(*) FROM pk_parent", "1");
-    // ADD COLUMN ... PRIMARY KEY (PostgreSQL alter_table.out): the new
-    // column's nulls fail first (23502); with a default it becomes the key.
+    // ADD COLUMN ... PRIMARY KEY on a keyed table (alter_table.out).
     try run("CREATE TABLE apk (test int)");
     try run("INSERT INTO apk (test) VALUES (0)");
-    try rejectsSaying("ALTER TABLE apk ADD COLUMN test2 int PRIMARY KEY", error.NotNullViolation, "column \"test2\" of relation \"apk\" contains null values", null, "SELECT count(*) FROM pg_attribute WHERE attrelid = 'apk'::regclass AND attname = 'test2'", "0");
-    try run("ALTER TABLE apk ADD COLUMN test2 int DEFAULT 0 PRIMARY KEY");
-    try expect("SELECT conname, contype FROM pg_constraint WHERE conrelid = 'apk'::regclass AND contype = 'p'", "apk_pkey|p");
-    try rejects("INSERT INTO apk VALUES (1, 0)", error.PrimaryKeyViolation, "SELECT count(*) FROM apk", "1");
-    try rejectsSaying("ALTER TABLE apk ADD COLUMN test3 int PRIMARY KEY", error.InvalidTableDefinition, "multiple primary keys for table \"apk\" are not allowed", null, "SELECT count(*) FROM apk", "1");
-    // ADD PRIMARY KEY among other actions (constraints.out notnull_tbl3).
+    try run("ALTER TABLE apk ADD PRIMARY KEY (test)");
+    try rejectsSaying("ALTER TABLE apk ADD COLUMN test3 int PRIMARY KEY", error.InvalidTableDefinition, "multiple primary keys for table \"apk\" are not allowed", null,
+        "SELECT count(*) FROM pg_attribute WHERE attrelid = 'apk'::regclass AND attname = 'test3'", "0");
+    // ADD PRIMARY KEY with NOT NULL changes (alter_table.out atacc1).
     try run("CREATE TABLE apk3 (a int NOT NULL, CHECK (a IS NOT NULL))");
-    try run("ALTER TABLE apk3 ALTER a DROP NOT NULL");
-    try run("ALTER TABLE apk3 ADD b int, ADD CONSTRAINT apk3_pk PRIMARY KEY (a, b)");
-    try expect("SELECT string_agg(attname || ':' || attnotnull::text, ',' ORDER BY attnum) FROM pg_attribute WHERE attrelid = 'apk3'::regclass AND attnum > 0", "a:true,b:true");
-    try run("CREATE TABLE apk4 (id int NOT NULL)");
-    try run("ALTER TABLE apk4 DROP COLUMN id, ADD COLUMN id int, ADD PRIMARY KEY (id)");
-    try expect("SELECT conname FROM pg_constraint WHERE conrelid = 'apk4'::regclass AND contype = 'p'", "apk4_pkey");
+    try run("ALTER TABLE apk3 ALTER a DROP NOT NULL, ADD CONSTRAINT apk3_pk PRIMARY KEY (a)");
+    try expect("SELECT string_agg(attname || ':' || attnotnull::text, ',' ORDER BY attnum) FROM pg_attribute WHERE attrelid = 'apk3'::regclass AND attnum > 0", "a:true");
+    try run("CREATE TABLE apk4 (id int CONSTRAINT apk4_id_nn NOT NULL)");
+    try run("ALTER TABLE apk4 DROP CONSTRAINT apk4_id_nn, ADD PRIMARY KEY (id)");
+    try expect("SELECT conname, contype FROM pg_constraint WHERE conrelid = 'apk4'::regclass ORDER BY 1", "apk4_id_not_null|n;apk4_pkey|p");
     try sameState(&.{ "SELECT f1, f2, f4 FROM ma ORDER BY f1", "SELECT * FROM pk_parent ORDER BY b", "SELECT * FROM apk", "SELECT conname FROM pg_constraint WHERE conrelid = 'apk3'::regclass ORDER BY 1" });
 }
 
