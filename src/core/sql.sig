@@ -6806,7 +6806,10 @@ pub fn Database(comptime config: Config) type {
                 // view as well as reads (55000), before any INSTEAD OF trigger,
                 // rule or automatic rewrite runs.
                 try self.restrictedView(view);
-                if (explain != null) return error.UnsupportedStatement;
+                // EXPLAIN ANALYZE would run the write through the view;
+                // plain EXPLAIN plans it below (the rewritten statement on
+                // the base relation, or the view's INSTEAD OF triggers).
+                if (explain) |options| if (options.analyze or options.json) return error.UnsupportedStatement;
                 if (parsed.* == .merge) {
                     // matchLocks: non-SELECT rules refuse MERGE.
                     if (self.anyRule(view, snap)) return self.mergeRules(view);
@@ -6820,6 +6823,7 @@ pub fn Database(comptime config: Config) type {
                         all_triggers = all_triggers and self.insteadTriggers(view, action_event, snap);
                     }
                     if (!any_action) {
+                        if (explain) |options| return self.explainViewTarget(slot, view, parsed, result, options);
                         try self.lockTable(slot, view, .row_exclusive);
                         self.outcome = .{ .affected = 0, .command = .merge };
                         return;
@@ -6833,11 +6837,20 @@ pub fn Database(comptime config: Config) type {
                         tg.tg_update => '2',
                         else => '4',
                     };
-                    if (self.insteadTriggers(view, event, snap) or self.ruleKind(view, rule_event, snap) != .none) return self.viewModify(slot, original, parsed, snap, mode, view, false);
+                    const triggers = self.insteadTriggers(view, event, snap);
+                    const instead_rules = self.ruleKind(view, rule_event, snap) != .none;
+                    if (explain) |options| {
+                        // INSTEAD OF triggers: the write runs on the view
+                        // itself. INSTEAD rules replace it with their
+                        // actions (not planned here).
+                        if (instead_rules) return error.UnsupportedStatement;
+                        if (triggers) return self.explainViewTarget(slot, view, parsed, result, options);
+                    } else if (triggers or instead_rules) return self.viewModify(slot, original, parsed, snap, mode, view, false);
                     // Only ALSO rules: the view is still updated automatically
                     // and the rule actions run beside it (before an UPDATE /
                     // DELETE, after an INSERT; with RETURNING, before).
-                    if (self.anyRuleFor(view, event, snap)) {
+                    // EXPLAIN plans the automatic update alone.
+                    if (explain == null and self.anyRuleFor(view, event, snap)) {
                         const returns = parsed.* == .insert and (parsed.insert.returning.targets.len != 0 or parsed.insert.conflict != null);
                         if (event == tg.tg_insert and !returns) also_after = view else try self.viewModify(slot, original, parsed, snap, mode, view, true);
                     }
@@ -8312,6 +8325,39 @@ pub fn Database(comptime config: Config) type {
                 .nothing => try lines.property(0, "Conflict Resolution: NOTHING"),
                 .update => try lines.property(0, "Conflict Resolution: UPDATE"),
             };
+        }
+
+        /// EXPLAIN of a write a view's INSTEAD OF triggers carry out (or a
+        /// MERGE that only does nothing): one ModifyTable node on the view
+        /// itself, under the view's RowExclusiveLock; nothing runs.
+        fn explainViewTarget(self: *Self, slot: u16, view: usize, parsed: *const A.Statement, result: *Result, options: P.Explain) Error!void {
+            if (result.cells.len == 0) return error.RowCapacity;
+            try self.lockTable(slot, view, .row_exclusive);
+            const verb = switch (parsed.*) {
+                .insert => "Insert on ",
+                .update => "Update on ",
+                .delete => "Delete on ",
+                else => "Merge on ",
+            };
+            result.clear(0);
+            result.command = .explain;
+            result.setColumns(1);
+            var name: Name = .{ .len = @min(config.name_bytes, explain_column.len) };
+            @memcpy(name.bytes[0..name.len], explain_column[0..name.len]);
+            result.column_names[0] = name;
+            result.column_types[0] = .text;
+            result.column_typmods[0] = -1;
+            var lines: ExplainLines = .{ .result = result, .costs = options.costs };
+            var buffer: [16 + config.name_bytes]u8 = undefined;
+            var writer: CatalogTextWriter = .{ .out = &buffer };
+            writer.add(verb);
+            writer.add(self.tables[view].name.slice());
+            try lines.line(0, false, writer.slice(), 0, 0);
+            if (options.summary orelse false) {
+                try lines.property(0, "Planning Time: 0.000 ms");
+                result.rowMut(result.row_count - 1)[0] = nameCell("Planning Time: 0.000 ms");
+            }
+            self.outcome = .{ .command = .explain, .noop = true };
         }
 
         const EP = explain_plan_module.Explain(config);

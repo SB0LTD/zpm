@@ -559,6 +559,22 @@ fn deparseRound12() !void {
     try run("DROP SCHEMA r12_s");
 }
 
+/// EXPLAIN of a write through a view (round 13): an automatically
+/// updatable view plans the statement rewritten onto its base relation;
+/// nothing runs.
+fn explainViews() !void {
+    try run("CREATE TABLE r13_eb (a int PRIMARY KEY, b text)");
+    try run("INSERT INTO r13_eb VALUES (1, 'one'), (5, 'five')");
+    try run("CREATE VIEW r13_ev AS SELECT * FROM r13_eb WHERE a > 0");
+    try expect("EXPLAIN (costs off) UPDATE r13_ev SET a = 6 WHERE a = 5", "Update on r13_eb");
+    try expect("EXPLAIN (costs off) DELETE FROM r13_ev WHERE a = 5", "Delete on r13_eb");
+    try expect("EXPLAIN (costs off) INSERT INTO r13_ev VALUES (7, 'seven')", "Insert on r13_eb");
+    try expect("EXPLAIN (costs off) MERGE INTO r13_ev t USING (VALUES (5)) v(a) ON t.a = v.a WHEN MATCHED THEN UPDATE SET b = 'x'", "Merge on r13_eb");
+    try expect("SELECT a, b FROM r13_eb ORDER BY a", "1|one;5|five");
+    try run("DROP VIEW r13_ev");
+    try run("DROP TABLE r13_eb");
+}
+
 pub fn main() !void {
     try deparseRound12();
     try deparseRound11();
@@ -572,5 +588,6 @@ pub fn main() !void {
     try rules();
     try selectInto();
     try prepared();
+    try explainViews();
     std.debug.print("{{\"suite\":\"sql-viewsdml\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }
