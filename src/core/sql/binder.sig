@@ -29748,7 +29748,12 @@ pub fn Binder(comptime config: types.Config) type {
                         } else return missingRelationEntry(context, &scope, qualifier.slice(), identStart(qualifier_ident));
                         last = first + 1;
                     }
-                    for (scope.rels[first..last], first..) |*rel, relation| {
+                    // transformMergeStmt adds the source to the namespace
+                    // before the target: a bare * lists the sources' columns
+                    // first, then the target's.
+                    for (first..last) |position| {
+                        const relation = if (target.expr != none) position else if (position + 1 < last) position + 1 else 0;
+                        const rel = &scope.rels[relation];
                         for (0..relationWidth(context, rel)) |column| {
                             if (result.count == config.columns) return over(context, .columns, error.ColumnCapacity);
                             const ty = relationColumnType(context, rel, column);

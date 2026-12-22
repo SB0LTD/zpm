@@ -2304,8 +2304,8 @@ pub fn Database(comptime config: Config) type {
                     }
                     const schema_name = if (item.schema) |qualifier| identName(text, qualifier) else Name{};
                     if (catalog.findSystemView(if (item.schema != null) schema_name.slice() else null, name.slice())) |view| {
-                        if ((view == .pg_authid or view == .pg_shadow or view == .pg_statistic) and !privileged) {
-                            if (session.report) |report| _ = report.begin(error.InsufficientPrivilege).message("permission denied for {s} {s}", .{ if (view == .pg_shadow) "view" else "table", name.slice() });
+                        if (!privileged and !db.catalogReadable(view, session.role, snap)) {
+                            if (session.report) |report| _ = report.begin(error.InsufficientPrivilege).message("permission denied for {s} {s}", .{ if (catalog_module.bootstrapRelationOid(view) == null) "view" else "table", name.slice() });
                             return error.InsufficientPrivilege;
                         }
                         continue;
@@ -6850,6 +6850,8 @@ pub fn Database(comptime config: Config) type {
             // EXPLAIN ANALYZE runs one bound statement: a family's members
             // are not expanded under it.
             if (explain != null and explain.?.analyze and view_owner == null and (try self.familyRoot(&statement_copy, original, mode, snap)) != null) return error.UnsupportedStatement;
+            if (explain != null and view_owner == null and statement_copy != .merge) if (try self.familyRoot(&statement_copy, original, mode, snap)) |root|
+                return self.explainFamily(slot, original, root, snap, result, mode, explain.?);
             if (explain == null and view_owner == null) if (try self.familyRoot(&statement_copy, original, mode, snap)) |root| {
                 if (statement_copy == .merge) return self.familyMerge(slot, original, root, snap, result, mode, null);
                 return self.familyMutation(slot, original, root, snap, result, mode, null);
@@ -7658,6 +7660,59 @@ pub fn Database(comptime config: Config) type {
                 .delete => |*delete| try self.returnRows(slot, source, &delete.returning, root, true, result.cells.len, snap, .{ .root = delete.using, .offsets = &delete.offsets, .where = delete.where }),
                 else => return error.UnsupportedStatement,
             }
+        }
+
+        /// EXPLAIN (without ANALYZE) of an UPDATE / DELETE through an
+        /// inheritance parent or a partitioned table: the statement binds
+        /// and is checked as familyMutation runs it, and the plan names the
+        /// ModifyTable on the root with one result relation per member the
+        /// statement is run on (PostgreSQL's "Update on t1 t1_1" lines).
+        noinline fn explainFamily(self: *Self, slot: u16, original: []const u8, root: usize, snap: Snapshot, result: *Result, mode: ParseMode, options: P.Explain) Error!void {
+            if (result.cells.len == 0) return error.RowCapacity;
+            var members: [config.tables]usize = undefined;
+            const count = self.familyMembers(root, snap, &members);
+            self.family_root = root;
+            defer self.family_root = null;
+            const ddl_mark = self.ddl.len;
+            defer self.ddl.len = ddl_mark;
+            var bound: B.Bound = undefined;
+            _ = try self.bindFamily(original, mode, root, snap, &bound, null);
+            const is_update = bound == .update;
+            if (!is_update and bound != .delete) return error.UnsupportedStatement;
+            try self.checkPrivileges(&bound, snap);
+            self.workspace.security_check = ast.none;
+            try self.lockTable(slot, root, .row_exclusive);
+            result.clear(0);
+            result.command = .explain;
+            result.setColumns(1);
+            var name: Name = .{ .len = @min(config.name_bytes, explain_column.len) };
+            @memcpy(name.bytes[0..name.len], explain_column[0..name.len]);
+            result.column_names[0] = name;
+            result.column_types[0] = .text;
+            result.column_typmods[0] = -1;
+            var lines: ExplainLines = .{ .result = result, .costs = options.costs };
+            const verb = if (is_update) "Update on " else "Delete on ";
+            const root_name = self.tables[root].name.slice();
+            var buffer: [48 + 2 * config.name_bytes]u8 = undefined;
+            var writer: CatalogTextWriter = .{ .out = &buffer };
+            writer.add(verb);
+            writer.add(root_name);
+            try lines.line(0, false, writer.slice(), liveRows(&self.tables[root]), 0);
+            var leaf: usize = 0;
+            for (members[0..count]) |member| {
+                if (self.tables[member].relkind == 'p') continue;
+                leaf += 1;
+                var digits: [20]u8 = undefined;
+                writer = .{ .out = &buffer };
+                writer.add(verb);
+                writer.add(self.tables[member].name.slice());
+                writer.add(" ");
+                writer.add(root_name);
+                writer.add("_");
+                writer.add(std.fmt.bufPrint(&digits, "{d}", .{leaf}) catch "");
+                try lines.property(0, writer.slice());
+            }
+            self.outcome = .{ .command = .explain, .noop = true };
         }
 
         /// Row movement (PostgreSQL ExecCrossPartitionUpdate): an UPDATE
@@ -10551,8 +10606,33 @@ pub fn Database(comptime config: Config) type {
             return index;
         }
 
+        /// SELECT on a pg_catalog relation for a role that is not a
+        /// superuser: initdb grants it to PUBLIC except on pg_authid,
+        /// pg_shadow, pg_statistic and pg_largeobject (none) and the
+        /// server-internals views system_views.sql grants to
+        /// pg_read_all_stats only; pg_read_all_data reads them all.
+        fn catalogReadable(self: *const Self, view: catalog_module.View, role: u32, snap: Snapshot) bool {
+            const granted: ?u32 = switch (view) {
+                .pg_authid, .pg_shadow, .pg_statistic, .pg_largeobject => null,
+                .pg_aios, .pg_backend_memory_contexts, .pg_shmem_allocations, .pg_shmem_allocations_numa => CO.role_pg_read_all_stats,
+                else => return true,
+            };
+            if (role == CO.bootstrap_role or self.catalog_objects.superuser(role, snap)) return true;
+            if (self.catalog_objects.predefinedPrivileges(role, snap) & CO.priv_select != 0) return true;
+            return if (granted) |group| self.catalog_objects.memberOf(role, group, true, snap) else false;
+        }
+
         fn ownsLargeObject(self: *const Self, owner: u32, snap: Snapshot) bool {
             return self.privilegedRole(snap) or self.catalog_objects.memberOf(self.session.role, owner, true, snap);
+        }
+
+        /// lo_compat_privileges (inv_api.c, be-fsstubs.c, acl.c): on, the
+        /// large object functions skip their SELECT / UPDATE and ownership
+        /// checks and has_largeobject_privilege answers true.
+        fn largeObjectCompat(self: *const Self) bool {
+            const state = self.currentSession();
+            const index = state.values.findCustom(&state.custom_text, "lo_compat_privileges") orelse return false;
+            return guc_catalog.parseBool(state.customValue(&state.values.custom[index])) orelse false;
         }
 
         /// Common statement boundary for PostgreSQL function calls carrying
@@ -10629,7 +10709,7 @@ pub fn Database(comptime config: Config) type {
                     const snap = if (write) current else visible;
                     const object = try self.largeObjectAt(args.oid, snap);
                     const wanted = CO.priv_select | if (write) CO.priv_update else 0;
-                    if (self.largeObjectPrivileges(object, self.session.role, snap) & wanted != wanted) return self.denied("permission denied for large object {d}", .{args.oid});
+                    if (!self.largeObjectCompat() and self.largeObjectPrivileges(object, self.session.role, snap) & wanted != wanted) return self.denied("permission denied for large object {d}", .{args.oid});
                     return .{ .int4 = try tx.large_objects.open(.{
                         .oid = args.oid, .depth = tx.userSavepoints(),
                         .opened_cid = original_snap.cid, .snapshot = if (write) null else snap,
@@ -10690,7 +10770,7 @@ pub fn Database(comptime config: Config) type {
                     if (args.offset < 0 or args.offset > large_object_pages.max_size) return error.InvalidParameterValue;
                     if (args.count) |count| if (count < 0) return error.InvalidParameterValue;
                     const object = try self.largeObjectAt(args.oid, visible);
-                    if (self.largeObjectPrivileges(object, self.session.role, visible) & CO.priv_select == 0) return self.denied("permission denied for large object {d}", .{args.oid});
+                    if (!self.largeObjectCompat() and self.largeObjectPrivileges(object, self.session.role, visible) & CO.priv_select == 0) return self.denied("permission denied for large object {d}", .{args.oid});
                     // be_lo_get: more than MaxAllocSize - VARHDRSZ bytes.
                     const wanted = object.largeObjectLength() -| @as(u64, @intCast(args.offset));
                     if ((if (args.count) |count| @min(wanted, @as(u64, @intCast(count))) else wanted) > 0x3fff_fffb)
@@ -10744,8 +10824,9 @@ pub fn Database(comptime config: Config) type {
             const snap = try largeObjectView(original_snap);
             const index = (try self.lockLargeObject(slot, oid, snap)) orelse return error.UndefinedObject;
             var object = self.catalog_objects.items[index];
-            if (check_privileges and self.largeObjectPrivileges(&object, self.session.role, snap) != CO.large_object_privileges)
-                return error.InsufficientPrivilege;
+            // inv_open(INV_WRITE): SELECT and UPDATE (42501 names the object).
+            if (check_privileges and !self.largeObjectCompat() and self.largeObjectPrivileges(&object, self.session.role, snap) != CO.large_object_privileges)
+                return self.denied("permission denied for large object {d}", .{oid});
             if (input_len == 0) return;
             const pages = if (self.large_pages) |*value| value else return error.UnsupportedStatement;
             const size = large_object_pages.page_bytes;
@@ -10824,7 +10905,7 @@ pub fn Database(comptime config: Config) type {
             const key: O.Object = .{ .kind = .large_object, .target = oid };
             const index = self.catalog_objects.findKey(&key, snap) orelse return error.UndefinedObject;
             const object = &self.catalog_objects.items[index];
-            if (self.largeObjectPrivileges(object, self.session.role, snap) & CO.priv_select == 0) return self.denied("permission denied for large object {d}", .{oid});
+            if (!self.largeObjectCompat() and self.largeObjectPrivileges(object, self.session.role, snap) & CO.priv_select == 0) return self.denied("permission denied for large object {d}", .{oid});
             const at: u64 = @intCast(offset);
             const length = object.largeObjectLength();
             const count = if (requested) |limit| @min(length -| at, limit) else length -| at;
@@ -11020,7 +11101,7 @@ pub fn Database(comptime config: Config) type {
             }
 
             const index = (try self.lockLargeObject(slot, oid, snap)) orelse return error.UndefinedObject;
-            if (!self.ownsLargeObject(self.catalog_objects.items[index].owner, snap)) return self.denied("must be owner of large object {d}", .{oid});
+            if (!self.largeObjectCompat() and !self.ownsLargeObject(self.catalog_objects.items[index].owner, snap)) return self.denied("must be owner of large object {d}", .{oid});
             try self.unlinkLargeObject(slot, index, snap, original_snap);
             return 1;
         }
@@ -22972,6 +23053,9 @@ pub fn Database(comptime config: Config) type {
             var length: usize = 0;
             try self.securedSource(source, source, &length);
             try self.securityParts(oid, merge.table, .insert, .insert, false, &length, snap);
+            // With RETURNING an inserted row must be visible too: the
+            // SELECT USING expressions as WCO_RLS_INSERT_CHECK.
+            if (merge.returning.count != 0) try self.securityParts(oid, merge.table, .select, .insert, true, &length, snap);
             try self.securityParts(oid, merge.table, .select, .merge_select, true, &length, snap);
             try self.securityParts(oid, merge.table, .update, .merge_update, true, &length, snap);
             try self.securityParts(oid, merge.table, .select, .merge_update, true, &length, snap);
@@ -23574,6 +23658,8 @@ pub fn Database(comptime config: Config) type {
                     const key: O.Object = .{ .kind = .large_object, .target = oid };
                     const index = self.catalog_objects.findKey(&key, snap) orelse return null;
                     const object = &self.catalog_objects.items[index];
+                    // has_lo_priv_byid: lo_compat_privileges grants all.
+                    if (self.largeObjectCompat()) return true;
                     const privileges = self.largeObjectPrivileges(object, role, snap);
                     const owner = superuser or self.catalog_objects.memberOf(role, object.owner, true, snap);
                     return privilegeGranted(mode, privileges, if (owner) all else 0);
@@ -23912,6 +23998,7 @@ pub fn Database(comptime config: Config) type {
             if (self.visibleTableSlot(oid, self.seq_snap)) |slot| return .{ .table = slot };
             for (&self.seqs, 0..) |*seq, slot| if (seq.live and seq.oid == oid and seq.dead_csn == 0) return .{ .sequence = slot };
             for (catalog_module.bootstrap_relations) |relation| if (relation.oid == oid) return .{ .catalog = relation.view };
+            for (catalog_module.system_view_relations) |relation| if (relation.oid == oid) return .{ .catalog = relation.view };
             return null;
         }
 
@@ -23959,7 +24046,7 @@ pub fn Database(comptime config: Config) type {
                                 self.objectOptions(.acl, self.tables[slot].oid, self.catalog_objects.owner(self.tables[slot].oid, snap), role, snap)),
                             .sequence => |slot| privilegeGranted(mode, self.sequencePrivileges(slot, role, snap) | (self.catalog_objects.predefinedPrivileges(role, snap) & CO.table_privileges),
                                 self.objectOptions(.sequence_acl, self.seqs[slot].oid, self.sequenceOwner(slot, snap), role, snap)),
-                            .catalog => privilegeGranted(mode, if (superuser or role == CO.bootstrap_role) CO.table_privileges else CO.priv_select, if (superuser) CO.table_privileges else 0),
+                            .catalog => |view| privilegeGranted(mode, if (superuser or role == CO.bootstrap_role) CO.table_privileges else if (self.catalogReadable(view, role, snap)) CO.priv_select else 0, if (superuser) CO.table_privileges else 0),
                         };
                     }
                     const mode = try self.privilegeTextReported(request.privileges, &column_privilege_names, &column_privilege_bits, false);
@@ -26446,7 +26533,7 @@ pub fn Database(comptime config: Config) type {
                 for (catalog_module.bootstrap_relations) |relation| {
                     if (relation.view == view) return relation.oid;
                 }
-                return null;
+                return catalog_module.systemViewOid(view);
             }
             if (self.catalog.findIn(namespace, name, self.seq_snap)) |found| {
                 return if (found.kind == 'S') self.seqs[found.slot].oid else self.tables[found.slot].oid;
@@ -27500,6 +27587,9 @@ pub fn Database(comptime config: Config) type {
             for (catalog_module.bootstrap_relations) |relation| {
                 if (relation.oid != oid or (relation.view == .pg_database and self.catalog.databases == null)) continue;
                 return .{ .name = @tagName(relation.view), .namespace = catalog_module.catalog_namespace };
+            }
+            for (catalog_module.system_view_relations) |relation| {
+                if (relation.oid == oid) return .{ .name = @tagName(relation.view), .namespace = catalog_module.catalog_namespace };
             }
             if (toast.derived(oid)) return self.toastIdentity(oid, primary_name);
             var relations: [K.relation_rows]K.Found = undefined;
@@ -28819,6 +28909,9 @@ pub fn Database(comptime config: Config) type {
             if (view == .pg_parameter_acl) return true;
             // No planner statistics are kept (ANALYZE gathers none).
             if (view == .pg_statistic or view == .pg_stats) return true;
+            // No asynchronous I/O, memory contexts or shared memory
+            // segments (the server's regions are ramsql_stat_memory).
+            if (view == .pg_aios or view == .pg_backend_memory_contexts or view == .pg_shmem_allocations or view == .pg_shmem_allocations_numa) return true;
             // UTF-8 is the only client and server encoding. Identity
             // transfer does not invoke a catalog conversion procedure.
             if (view == .pg_conversion) {

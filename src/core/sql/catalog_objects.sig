@@ -371,6 +371,7 @@ pub const predefined_oids = [_]u32{ 3373, 3374, 3375, 3377, 4200, 4544, 4550, 45
 pub const predefined_names = [_][]const u8{ "pg_monitor", "pg_read_all_settings", "pg_read_all_stats", "pg_stat_scan_tables", "pg_signal_backend", "pg_checkpoint", "pg_use_reserved_connections", "pg_read_server_files", "pg_write_server_files", "pg_execute_server_program", "pg_database_owner", "pg_read_all_data", "pg_write_all_data", "pg_create_subscription", "pg_maintain", "pg_signal_autovacuum_worker" };
 pub const role_pg_monitor: u32 = 3373;
 pub const role_pg_database_owner: u32 = 6171;
+pub const role_pg_read_all_stats: u32 = 3375;
 pub const role_pg_read_all_data: u32 = 6181;
 pub const role_pg_write_all_data: u32 = 6182;
 pub const role_pg_maintain: u32 = 6337;

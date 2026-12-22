@@ -63,7 +63,17 @@ fn publicSelect(view: View) bool {
     return switch (view) {
         .pg_authid, .pg_largeobject, .pg_subscription, .sql_parts, .transforms, ._pg_foreign_data_wrappers,
         ._pg_foreign_servers, ._pg_foreign_table_columns, ._pg_foreign_tables, ._pg_user_mappings => false,
+        .pg_aios, .pg_backend_memory_contexts, .pg_shmem_allocations, .pg_shmem_allocations_numa => false,
         else => true,
+    };
+}
+
+/// System views system_views.sql grants SELECT to pg_read_all_stats
+/// instead of PUBLIC.
+fn statsOnly(view: View) bool {
+    return switch (view) {
+        .pg_aios, .pg_backend_memory_contexts, .pg_shmem_allocations, .pg_shmem_allocations_numa => true,
+        else => false,
     };
 }
 
@@ -378,7 +388,7 @@ pub fn Rows(comptime config: types.Config) type {
                 }
 
                 fn seesSystemRelation(self: *const Self, view: View) bool {
-                    return self.superuser() or self.hasRole(CO.bootstrap_role) or publicSelect(view);
+                    return self.superuser() or self.hasRole(CO.bootstrap_role) or publicSelect(view) or (statsOnly(view) and self.hasRole(CO.role_pg_read_all_stats));
                 }
 
                 // ---- namespaces ---------------------------------------------
@@ -1645,6 +1655,10 @@ pub fn Rows(comptime config: types.Config) type {
 
                 fn systemAcl(view: View, out: *[2]AclEntry) []const AclEntry {
                     out[0] = .{ .grantor = CO.bootstrap_role, .grantee = CO.bootstrap_role, .flags = CO.table_privileges, .options = 0 };
+                    if (statsOnly(view)) {
+                        out[1] = .{ .grantor = CO.bootstrap_role, .grantee = CO.role_pg_read_all_stats, .flags = CO.priv_select, .options = 0 };
+                        return out[0..2];
+                    }
                     if (!publicSelect(view)) return out[0..1];
                     out[1] = .{ .grantor = CO.bootstrap_role, .grantee = CO.public_role, .flags = CO.priv_select, .options = 0 };
                     return out[0..2];

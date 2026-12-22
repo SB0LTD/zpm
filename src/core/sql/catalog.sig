@@ -89,6 +89,10 @@ pub const View = enum(u8) { pg_type, pg_namespace, pg_class, pg_attribute, pg_in
     // The session's prepared statements (PREPARE and named protocol
     // Parse; PostgreSQL 18's pg_prepared_statements).
     pg_prepared_statements,
+    // Server internals system_views.sql grants to pg_read_all_stats only
+    // (round 13, security lane): no asynchronous I/O, memory contexts or
+    // shared memory segments exist here, so they read no rows.
+    pg_aios, pg_backend_memory_contexts, pg_shmem_allocations, pg_shmem_allocations_numa,
     // A text search configuration's dictionaries per token type (types
     // lane round 5).
     pg_ts_config_map,
@@ -1619,6 +1623,17 @@ const ramsql_stat_memory_columns = [_]ViewColumn{
 const regtype_array = types.arrayType(.regtype).?;
 const pg_prepared_statements_columns = [_]ViewColumn{ col("name", .text), col("statement", .text), col("prepare_time", .timestamptz), col("parameter_types", regtype_array),
     col("result_types", regtype_array), col("from_sql", .boolean), col("generic_plans", .int8), col("custom_plans", .int8) };
+const pg_aios_columns = [_]ViewColumn{
+    col("pid", .int4), col("io_id", .int4), col("io_generation", .int8), col("state", .text), col("operation", .text),
+    col("off", .int8), col("length", .int8), col("target", .text), col("handle_data_len", .int2), col("raw_result", .int4),
+    col("result", .text), col("target_desc", .text), col("f_sync", .boolean), col("f_localmem", .boolean), col("f_buffered", .boolean),
+};
+const pg_backend_memory_contexts_columns = [_]ViewColumn{
+    col("name", .text), col("ident", .text), col("type", .text), col("level", .int4), col("path", types.arrayType(.int4).?),
+    col("total_bytes", .int8), col("total_nblocks", .int8), col("free_bytes", .int8), col("free_chunks", .int8), col("used_bytes", .int8),
+};
+const pg_shmem_allocations_columns = [_]ViewColumn{ col("name", .text), col("off", .int8), col("size", .int8), col("allocated_size", .int8) };
+const pg_shmem_allocations_numa_columns = [_]ViewColumn{ col("name", .text), col("numa_node", .int4), col("size", .int8) };
 const pg_cursors_columns = [_]ViewColumn{ col("name", .text), col("statement", .text), col("is_holdable", .boolean), col("is_binary", .boolean), col("is_scrollable", .boolean), col("creation_time", .timestamptz) };
 
 const pg_settings_columns = [_]ViewColumn{
@@ -1642,6 +1657,10 @@ pub fn viewColumns(view: View) []const ViewColumn {
         .pg_settings => &pg_settings_columns,
         .pg_cursors => &pg_cursors_columns,
         .pg_prepared_statements => &pg_prepared_statements_columns,
+        .pg_aios => &pg_aios_columns,
+        .pg_backend_memory_contexts => &pg_backend_memory_contexts_columns,
+        .pg_shmem_allocations => &pg_shmem_allocations_columns,
+        .pg_shmem_allocations_numa => &pg_shmem_allocations_numa_columns,
         .pg_attribute => &pg_attribute_columns,
         .pg_index => &pg_index_columns,
         .pg_constraint => &pg_constraint_columns,
@@ -1732,7 +1751,8 @@ pub fn findView(schema: ?[]const u8, name: []const u8) ?View {
         .pg_cursors, .pg_prepared_statements, .pg_ts_config_map, .pg_user_mapping, .pg_sequences, .pg_shdepend,
         .pg_stat_activity, .pg_locks, .pg_stat_all_tables, .pg_stat_user_tables, .pg_statio_all_tables, .pg_statio_user_tables,
         .pg_stat_database, .pg_stat_all_indexes, .pg_stat_user_indexes, .pg_statio_all_indexes, .pg_statio_user_indexes,
-        .pg_available_extensions, .pg_statistic, .pg_stats };
+        .pg_available_extensions, .pg_statistic, .pg_stats,
+        .pg_aios, .pg_backend_memory_contexts, .pg_shmem_allocations, .pg_shmem_allocations_numa };
     comptime {
         for (catalog_views) |view| {
             const tag = @tagName(view);
@@ -1807,6 +1827,19 @@ pub const bootstrap_relations = [_]struct { view: View, oid: u32 }{
     .{ .view = .pg_collation, .oid = 3456 }, .{ .view = .pg_publication, .oid = 6104 },
     .{ .view = .pg_publication_rel, .oid = 6106 }, .{ .view = .pg_publication_namespace, .oid = 6237 },
 };
+
+/// initdb-assigned OIDs (PostgreSQL 18.7) of system views that regclass
+/// and the privilege inquiries name (heap_create_with_catalog: the view,
+/// then its array and row types, as the _<view> rows above list).
+pub const system_view_relations = [_]struct { view: View, oid: u32 }{
+    .{ .view = .pg_shmem_allocations, .oid = 12134 }, .{ .view = .pg_shmem_allocations_numa, .oid = 12138 },
+    .{ .view = .pg_backend_memory_contexts, .oid = 12142 }, .{ .view = .pg_aios, .oid = 12355 },
+};
+
+pub fn systemViewOid(view: View) ?u32 {
+    for (system_view_relations) |relation| if (relation.view == view) return relation.oid;
+    return null;
+}
 
 /// pg_class.reltype of a system catalog: the row types PostgreSQL fixes
 /// with BKI_ROWTYPE_OID (pg_type.h etc.); the other catalogs' row types
