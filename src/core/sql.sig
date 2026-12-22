@@ -34477,7 +34477,10 @@ pub fn Database(comptime config: Config) type {
                 var dropped: ?usize = null;
                 for (0..source.column_count) |column| {
                     if (!columns_used.used[column]) continue;
-                    if (retyped[column]) return error.UnsupportedStatement;
+                    // ATExecAlterColumnType: the view's _RETURN rule
+                    // depends on the column (0A000).
+                    if (retyped[column]) return self.raiseWith(error.UnsupportedStatement).message("cannot alter type of a column used by a view or rule", .{})
+                        .detail("rule _RETURN on {f} depends on column \"{s}\"", .{ self.relationLabel(view), source.columns[column].name.slice() }).raise();
                     if (!kept[column] and dropped == null) dropped = column;
                 }
                 const column = dropped orelse continue;
