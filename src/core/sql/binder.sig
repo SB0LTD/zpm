@@ -25370,10 +25370,12 @@ pub fn Binder(comptime config: types.Config) type {
                     } else false;
                     if (!uses) continue;
                     if (found == 0) first = .{ .constraint = constraint.name.slice(), .table = other.name.slice() };
-                    if (cascade)
-                        writer.print("{s}drop cascades to constraint {s} on table {s}", .{ if (found != 0) "\n" else "", constraint.name.slice(), other.name.slice() }) catch {}
-                    else
-                        writer.print("{s}constraint {s} on table {s} depends on column {s} of table {s}", .{ if (found != 0) "\n" else "", constraint.name.slice(), other.name.slice(), dropped, entry.name.slice() }) catch {};
+                    const separator: []const u8 = if (found != 0) "\n" else "";
+                    if (cascade) {
+                        writer.print("{s}drop cascades to constraint {s} on table {s}", .{ separator, constraint.name.slice(), other.name.slice() }) catch {};
+                    } else {
+                        writer.print("{s}constraint {s} on table {s} depends on column {s} of table {s}", .{ separator, constraint.name.slice(), other.name.slice(), dropped, entry.name.slice() }) catch {};
+                    }
                     found += 1;
                 }
             }
