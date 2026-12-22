@@ -360,6 +360,11 @@ fn mergeReturning() !void {
     try fails("SELECT merge_action() FROM mt", "MERGE_ACTION() can only be used in the RETURNING list of a MERGE command", null, null);
     try fails("MERGE INTO mt t USING ms s ON t.tid = s.sid WHEN MATCHED AND merge_action() = 'UPDATE' THEN DELETE",
         "MERGE_ACTION() can only be used in the RETURNING list of a MERGE command", null, null);
+    // merge_action() in a RETURNING subquery reads the action of the row
+    // (merge.sql "sq_target_merge_log"-style lookup).
+    try expect("MERGE INTO mt t USING ms s ON t.tid = s.sid WHEN MATCHED AND t.tid = 2 THEN UPDATE SET balance = t.balance + 1 " ++
+        "WHEN NOT MATCHED THEN INSERT VALUES (s.sid + 100, s.delta) " ++
+        "RETURNING (SELECT v.ab FROM (VALUES ('INSERT', 'ins'), ('UPDATE', 'upd')) v(act, ab) WHERE v.act = merge_action()) AS ab, t.tid", "upd|2;ins|103");
 }
 
 fn viewOwner() !void {
