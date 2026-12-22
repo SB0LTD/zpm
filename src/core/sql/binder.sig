@@ -26212,8 +26212,9 @@ pub fn Binder(comptime config: types.Config) type {
             }
             // The last column may go (PostgreSQL keeps a zero-column
             // table, as CREATE TABLE t () makes); identity columns keep
-            // their positions (their sequences record them).
-            for (out.columns[position..out.count]) |*column| switch (column.default_kind) {
+            // their positions (their sequences record them); the dropped
+            // identity column's own sequence goes with it (the engine).
+            for (out.columns[position + 1 .. out.count]) |*column| switch (column.default_kind) {
                 .identity_always, .identity_by_default => return error.UnsupportedStatement,
                 else => {},
             };

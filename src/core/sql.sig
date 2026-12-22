@@ -18306,7 +18306,8 @@ pub fn Database(comptime config: Config) type {
                     if (raw.len > type_buffer.len) return error.NameCapacity;
                     const lowered = std.ascii.lowerString(&type_buffer, raw);
                     // A built-in type, else a user type (round 4: base types).
-                    object.flags = if (types.typeByCatalogName(lowered)) |data_type| types.typeOid(data_type) else (try self.namedTypeOid(raw)) orelse
+                    // FOR TYPE takes a Typename: SQL aliases (int) too.
+                    object.flags = if (types.typeByCatalogName(lowered) orelse types.typeByName(raw)) |data_type| types.typeOid(data_type) else (try self.namedTypeOid(raw)) orelse
                         return self.raiseWith(error.UndefinedObject).message("type \"{s}\" does not exist", .{raw}).raise();
                     object.grant_flags = @intFromBool(create.is_default);
                     if (create.family) |family_name| {
@@ -25205,8 +25206,37 @@ pub fn Database(comptime config: Config) type {
                             .publication => if (classoid == CO.class_publication) "publication" else continue,
                             .extension => if (classoid == 3079) "extension" else continue,
                             .collation => if (classoid == CO.class_collation) "collation" else continue,
+                            // An event trigger's operator class or family
+                            // (getObjectIdentityParts: "schema.name USING
+                            // am", address {am, schema, name}).
+                            .opclass => if (event and classoid == class_opclass) "operator class" else continue,
+                            .opfamily => if (event and classoid == class_opfamily) "operator family" else continue,
                             else => continue,
                         };
+                        if (o.kind == .opclass or o.kind == .opfamily) {
+                            const schema = self.namespaceNameOrTemp(o.target);
+                            const method = accessMethodName(o.grantee);
+                            w.add(noun);
+                            identityEnd(&w);
+                            w.add(schema);
+                            identityEnd(&w);
+                            if (raw_name) w.add(o.name.slice()) else w.ident(o.name.slice());
+                            identityEnd(&w);
+                            w.ident(schema);
+                            w.add(".");
+                            w.ident(o.name.slice());
+                            w.add(" USING ");
+                            w.ident(method);
+                            identityEnd(&w);
+                            w.add(method);
+                            w.add("\x1f");
+                            w.add(schema);
+                            w.add("\x1f");
+                            w.add(o.name.slice());
+                            identityEnd(&w);
+                            identityEnd(&w);
+                            break;
+                        }
                         const qualified = o.kind == .collation;
                         const schema = if (qualified) self.namespaceName(o.target) else "";
                         w.add(noun);
@@ -34040,11 +34070,23 @@ pub fn Database(comptime config: Config) type {
             }
             const index = destination orelse return error.TableCapacity;
             // Owned sequences (identity, SERIAL) record their column: it must
-            // keep its position (dropping or shifting it is 0A000).
-            for (&self.seqs) |*seq| {
+            // keep its position (shifting it is 0A000). DROP COLUMN takes
+            // the sequence its column owns along (an auto dependency,
+            // findDependentObjects): it is dropped first, so its change
+            // record comes before the table's.
+            var owned_drops: [config.sequences]bool = @splat(false);
+            for (&self.seqs, 0..) |*seq, at| {
                 if (!seq.live or seq.owner != source.oid or seq.dead_csn != 0) continue;
-                if (seq.owner_column >= alter.count or alter.sources[seq.owner_column] != seq.owner_column) return error.UnsupportedStatement;
+                if (seq.owner_column < alter.count and alter.sources[seq.owner_column] == seq.owner_column) continue;
+                // A version this transaction already replaced or dropped.
+                if (seq.pending_drop and seq.creator == slot) continue;
+                const kept = for (alter.sources[0..alter.count]) |from| {
+                    if (from == seq.owner_column) break true;
+                } else false;
+                if (kept or seq.pending_drop or alter.command != .alter_table) return error.UnsupportedStatement;
+                owned_drops[at] = true;
             }
+            for (owned_drops, 0..) |drop, at| if (drop) try self.dropSequence(slot, at, snap);
             const copy = &self.tables[index];
             if (!S.dynamic_banks and (copy.rows.len < source.row_high or copy.versions.len < source.version_high)) return error.TableCapacity;
             var fills: [config.columns]Cell = @splat(.null_value);
@@ -47061,6 +47103,20 @@ pub fn Database(comptime config: Config) type {
             const relation = self.relationOfFound(found);
             const temporary = self.temporaryNamespace(relation.namespace);
             if (cursor.visit(.{ .classid = CO.class_relation, .objid = relation.oid, .original = original, .normal = normal, .temporary = temporary })) return true;
+            // An owned sequence dropped with its table: the column default
+            // reading it depends on it normally (pg_attrdef), so it is
+            // reached through the sequence, after it.
+            if (found.kind == 'S') {
+                const seq = &self.seqs[found.slot];
+                if (seq.owner != 0 and self.visibleTableSlot(seq.owner, state.after) == null) if (self.visibleTableSlot(seq.owner, state.before)) |owner_slot| {
+                    const owner = &self.tables[owner_slot];
+                    if (seq.owner_column < owner.column_count) {
+                        const column = &owner.columns[seq.owner_column];
+                        if (column.default_oid != 0) if (self.defaultSequence(self.workspace.pool(), column, state.before)) |read| if (read.oid == seq.oid and
+                            cursor.visit(.{ .classid = catalog_module.attrdef_catalog, .objid = column.default_oid, .normal = true, .temporary = temporary })) return true;
+                    }
+                };
+            }
             if (row_types.hasRowType(relation.relkind)) {
                 if (cursor.visit(.{ .classid = 1247, .objid = row_types.rowTypeOf(relation.oid), .temporary = temporary })) return true;
                 if (cursor.visit(.{ .classid = 1247, .objid = row_types.arrayTypeOf(relation.oid), .temporary = temporary })) return true;
@@ -47122,6 +47178,9 @@ pub fn Database(comptime config: Config) type {
             };
             for (before.columns[0..before.column_count]) |*column| {
                 if (column.default_oid == 0) continue;
+                // A dropped table's default reading its owned sequence
+                // comes with that sequence (visitDroppedRelation).
+                if (!altered) if (self.defaultSequence(self.workspace.pool(), column, snap)) |read| if (read.owner == before.oid) continue;
                 const kept = Kept.column(after, column.name.slice());
                 if (altered and (kept == null or kept.?.default_oid == column.default_oid)) continue;
                 if (cursor.visit(.{ .classid = catalog_module.attrdef_catalog, .objid = column.default_oid, .original = altered, .temporary = temporary })) return true;
@@ -47170,6 +47229,10 @@ pub fn Database(comptime config: Config) type {
             return false;
         }
 
+        /// pg_opclass and pg_opfamily.
+        const class_opclass: u32 = 2616;
+        const class_opfamily: u32 = 2753;
+
         /// The catalog class of a catalog object kind with an identity.
         fn eventObjectClass(kind: CO.Kind) ?u32 {
             return switch (kind) {
@@ -47179,6 +47242,8 @@ pub fn Database(comptime config: Config) type {
                 .publication => CO.class_publication,
                 .extension => 3079,
                 .collation => CO.class_collation,
+                .opclass => class_opclass,
+                .opfamily => class_opfamily,
                 .domain, .enum_type, .composite_type, .range_type, .multirange_type, .base_type => 1247,
                 else => null,
             };
@@ -47272,6 +47337,24 @@ pub fn Database(comptime config: Config) type {
                 const relation = self.relationOfFound(found);
                 if (found.kind == 'S') {
                     if (self.visibleSequenceOid(relation.oid, state.after)) continue;
+                    // An owned sequence of a table that remains (ALTER
+                    // TABLE): DROP IDENTITY deletes it internally
+                    // (PERFORM_DELETION_INTERNAL: not reported); a dropped
+                    // column takes it along (auto).
+                    const seq = &self.seqs[found.slot];
+                    if (seq.owner != 0) if (self.visibleTableSlot(seq.owner, state.after)) |after_slot| {
+                        const before_slot = self.visibleTableSlot(seq.owner, state.before) orelse continue;
+                        const before = &self.tables[before_slot];
+                        if (seq.owner_column >= before.column_count) continue;
+                        const name = before.columns[seq.owner_column].name.slice();
+                        const after = &self.tables[after_slot];
+                        const kept = for (after.columns[0..after.column_count]) |*column| {
+                            if (types.same(column.name.slice(), name)) break true;
+                        } else false;
+                        if (kept) continue;
+                        if (self.visitDroppedRelation(state, found, false, false, cursor)) return;
+                        continue;
+                    };
                 } else if (self.visibleTableSlot(relation.oid, state.after)) |after_slot| {
                     if (self.visitAlteredRelation(found.slot, after_slot, state.before, cursor)) return;
                     continue;
@@ -47353,7 +47436,12 @@ pub fn Database(comptime config: Config) type {
                 // Owned sequences first, as CREATE TABLE creates them first.
                 if (found.kind == 'n' or (found.kind == 'S') != sequences) continue;
                 const relation = self.relationOfFound(found);
-                const tag: []const u8 = if (creating and found.kind == 'S' and !types.same(state.tag, "CREATE SEQUENCE")) "CREATE SEQUENCE" else state.tag;
+                var tag: []const u8 = if (creating and found.kind == 'S' and !types.same(state.tag, "CREATE SEQUENCE")) "CREATE SEQUENCE" else state.tag;
+                // ALTER TABLE's own sequence work (an identity column's
+                // new type: AlterSequence; a new identity or SERIAL column:
+                // DefineSequence) is collected under the sequence's tag.
+                if (found.kind == 'S' and types.same(state.tag, "ALTER TABLE"))
+                    tag = if (self.visibleSequenceOid(relation.oid, state.before)) "ALTER SEQUENCE" else "CREATE SEQUENCE";
                 if (cursor.visit(.{ .classid = CO.class_relation, .objid = relation.oid, .tag = tag })) return;
                 if (found.kind == 'S' or !creating or types.same(state.tag, "CREATE INDEX")) continue;
                 var entries = IndexEntries.init(&self.tables[found.slot]);
@@ -47365,11 +47453,15 @@ pub fn Database(comptime config: Config) type {
                 if (routine.oid == 0 or !routine.stamp.visible(state.after) or routine.stamp.visible(state.before)) continue;
                 if (cursor.visit(.{ .classid = 1255, .objid = routine.oid, .tag = state.tag })) return;
             }
-            for (&self.catalog_objects.items) |*o| {
+            // CREATE OPERATOR CLASS's own family (DefineOpClass:
+            // CreateOpFamily collects CREATE OPERATOR FAMILY) first.
+            for ([_]bool{ true, false }) |families| for (&self.catalog_objects.items) |*o| {
                 const class = eventObjectClass(o.kind) orelse (if (o.kind == .policy) CO.class_policy else continue);
+                if ((o.kind == .opfamily) != families) continue;
                 if (!O.visible(o, state.after) or O.visible(o, state.before)) continue;
-                if (cursor.visit(.{ .classid = class, .objid = o.oid, .tag = state.tag })) return;
-            }
+                const tag = if (o.kind == .opfamily and types.same(state.tag, "CREATE OPERATOR CLASS")) "CREATE OPERATOR FAMILY" else state.tag;
+                if (cursor.visit(.{ .classid = class, .objid = o.oid, .tag = tag })) return;
+            };
             for (&self.objects.triggers) |*item| {
                 if (item.oid == 0 or !item.stamp.visible(state.after) or item.stamp.visible(state.before)) continue;
                 if (cursor.visit(.{ .classid = 2620, .objid = item.oid, .tag = state.tag })) return;
