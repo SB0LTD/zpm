@@ -26401,13 +26401,29 @@ pub fn Database(comptime config: Config) type {
 
         /// The identity sequence of a table column visible to the statement.
         fn identitySequence(self: *const Self, table_index: usize, column: usize) Error!usize {
-            const oid = self.tables[table_index].oid;
-            for (&self.seqs, 0..) |*seq, index| {
-                if (!seq.live or seq.owner != oid or seq.owner_column != column or seq.dead_csn != 0) continue;
-                if (seq.pending_create and seq.creator != self.seq_slot) continue;
-                // This transaction replaced it (ALTER SEQUENCE) or dropped it.
-                if (seq.pending_drop and seq.creator == self.seq_slot) continue;
-                return index;
+            var current = table_index;
+            var position = column;
+            var guard: usize = 0;
+            ancestors: while (guard < config.tables) : (guard += 1) {
+                const table = &self.tables[current];
+                const oid = table.oid;
+                for (&self.seqs, 0..) |*seq, index| {
+                    if (!seq.live or seq.owner != oid or seq.owner_column != position or seq.dead_csn != 0) continue;
+                    if (seq.pending_create and seq.creator != self.seq_slot) continue;
+                    // This transaction replaced it (ALTER SEQUENCE) or dropped it.
+                    if (seq.pending_drop and seq.creator == self.seq_slot) continue;
+                    return index;
+                }
+                // A partition's identity column takes its partitioned
+                // table's sequence (getIdentitySequence; round 13, ddl).
+                if (table.parent == 0 or table.partition.bound == .none) break;
+                const parent_slot = self.visibleTableSlot(table.parent, self.seq_snap) orelse break;
+                const parent = &self.tables[parent_slot];
+                const name = table.columns[position].name.slice();
+                position = for (parent.columns[0..parent.column_count], 0..) |*candidate, at| {
+                    if (types.same(candidate.name.slice(), name)) break at;
+                } else break :ancestors;
+                current = parent_slot;
             }
             return error.TableNotFound;
         }
@@ -35112,6 +35128,18 @@ pub fn Database(comptime config: Config) type {
             return switch (operator) {
                 .equal => V.compare(left, right) == 0,
                 .overlap => blk: {
+                    // A box, circle or polygon column: its && (geo_ops.c;
+                    // gist's default opclasses; round 13, ddl lane).
+                    if (geometricOverlap(left, right)) |which| {
+                        const Geo = @import("sql/geo_ops.sig");
+                        var empty_bytes: [0]u8 = .{};
+                        var writer: @import("sql/geometry.sig").Writer = .{ .bytes = &empty_bytes };
+                        const args = [2]Geo.Arg{ geoArg(left), geoArg(right) };
+                        break :blk switch (try Geo.evaluate(which, &args, &writer)) {
+                            .boolean => |value| value,
+                            else => false,
+                        };
+                    }
                     // A multirange period (WITHOUT OVERLAPS over a
                     // multirange column) overlaps by any component.
                     const MR = V.Multiranges;
@@ -35121,6 +35149,24 @@ pub fn Database(comptime config: Config) type {
                     break :blk range_eval_module.RangeEval(config, E).predicate(.overlap, left, right);
                 },
             };
+        }
+
+        /// The geo_ops && of two geometric exclusion keys of one type.
+        fn geometricOverlap(left: *const V.Cell, right: *const V.Cell) ?@import("sql/geo_ops.sig").Fn {
+            const geometry = @import("sql/geometry.sig");
+            if (left.* == .box and right.* == .box) return .box_overlap;
+            if (left.* != .geo or right.* != .geo) return null;
+            const kind = geometry.kindOf(left.geo.slice());
+            if (kind != geometry.kindOf(right.geo.slice())) return null;
+            return switch (kind) {
+                .circle => .circle_overlap,
+                .polygon => .poly_overlap,
+                else => null,
+            };
+        }
+
+        fn geoArg(cell: *const V.Cell) @import("sql/geo_ops.sig").Arg {
+            return if (cell.* == .box) .{ .box = cell.box } else .{ .geo = cell.geo.slice() };
         }
 
         // ---- foreign keys -------------------------------------------------
@@ -51624,6 +51670,7 @@ pub fn Database(comptime config: Config) type {
                     intCell(trigger.constraint_relid), intCell(trigger.constraint_oid), boolCell(trigger.deferrable), boolCell(trigger.initially_deferred),
                     if (trigger.old_table.len != 0) nameCell(trigger.old_table.slice()) else .null_value, if (trigger.new_table.len != 0) nameCell(trigger.new_table.slice()) else .null_value });
             }
+            try self.foreignKeyTriggerRows(snapshot, sink);
             // A partitioned table's row triggers apply to its partitions
             // (rowTriggerList): their clones' rows (CloneRowTriggersToPartition),
             // tgparentid the clone on the partition's parent.
@@ -51649,6 +51696,69 @@ pub fn Database(comptime config: Config) type {
                     current = ancestor;
                 }
             }
+        }
+
+        /// pg_trigger rows of every enforced foreign key's internal
+        /// triggers (createForeignKeyActionTriggers,
+        /// createForeignKeyCheckTriggers): AFTER ROW DELETE and UPDATE
+        /// action triggers on the referenced table (none for a partition's
+        /// clone, CloneFkReferencing), AFTER ROW INSERT and UPDATE check
+        /// triggers on the referencing table, named
+        /// RI_ConstraintTrigger_a_/c_ and their OID. Derived from the
+        /// constraint, so NOT ENFORCED drops them and ALTER CONSTRAINT
+        /// moves the deferrability of the check and NO ACTION ones.
+        noinline fn foreignKeyTriggerRows(self: *const Self, snapshot: Snapshot, sink: *X.RowSink) Error!void {
+            var visible: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(snapshot, &visible);
+            for (visible[0..count]) |found| {
+                if (found.kind == 'S') continue;
+                const table = &self.tables[found.slot];
+                if (table.relkind != 'r' and table.relkind != 'p') continue;
+                for (table.constraints[0..table.constraint_count]) |*constraint| {
+                    if (constraint.kind != .foreign or constraint.not_enforced) continue;
+                    if (foreignKeyTriggerOid(constraint.oid, 0) == 0) continue;
+                    const parent = self.parentForeignKey(table, constraint, snapshot);
+                    if (parent == 0) {
+                        const no_action_delete = constraint.on_delete == .no_action;
+                        const no_action_update = constraint.on_update == .no_action;
+                        try foreignKeyTriggerRow(sink, constraint, 0, constraint.ref_oid, table.oid, 0, foreignKeyActionFunction(constraint.on_delete, false), no_action_delete);
+                        try foreignKeyTriggerRow(sink, constraint, 1, constraint.ref_oid, table.oid, 0, foreignKeyActionFunction(constraint.on_update, true), no_action_update);
+                    }
+                    try foreignKeyTriggerRow(sink, constraint, 2, table.oid, constraint.ref_oid, foreignKeyTriggerOid(parent, 2), 1644, true);
+                    try foreignKeyTriggerRow(sink, constraint, 3, table.oid, constraint.ref_oid, foreignKeyTriggerOid(parent, 3), 1645, true);
+                }
+            }
+        }
+
+        /// One internal foreign-key trigger row: `which` 0 ON DELETE action,
+        /// 1 ON UPDATE action, 2 INSERT check, 3 UPDATE check. A RESTRICT,
+        /// CASCADE, SET NULL or SET DEFAULT action is never deferrable.
+        fn foreignKeyTriggerRow(sink: *X.RowSink, constraint: *const S.Constraint, which: u32, relation: u32, other: u32, parent: u32, function: u32, follows_constraint: bool) Error!void {
+            const oid = foreignKeyTriggerOid(constraint.oid, which);
+            var name_buffer: [40]u8 = undefined;
+            const name = std.fmt.bufPrint(&name_buffer, "RI_ConstraintTrigger_{s}_{d}", .{ if (which < 2) "a" else "c", oid }) catch unreachable;
+            const tgtype: i64 = switch (which) { 0 => 9, 2 => 5, else => 17 };
+            try sink.add(&.{ intCell(oid), intCell(relation), nameCell(name), intCell(function), intCell(tgtype), .{ .pg_internal_char = 'O' }, boolCell(true), intCell(0), intCell(parent),
+                intCell(other), intCell(constraint.oid), boolCell(follows_constraint and constraint.deferrable), boolCell(follows_constraint and constraint.initially_deferred),
+                .null_value, .null_value });
+        }
+
+        /// RI_FKey_<action>_del / _upd (PostgreSQL 18.7's pg_proc OIDs).
+        fn foreignKeyActionFunction(action: S.ForeignAction, update: bool) u32 {
+            const delete_oid: u32 = switch (action) { .no_action => 1654, .restrict => 1648, .cascade => 1646, .set_null => 1650, .set_default => 1652 };
+            return delete_oid + @intFromBool(update);
+        }
+
+        /// pg_trigger OIDs of a foreign key's internal triggers: derived
+        /// from the constraint's OID in a range no allocated OID reaches
+        /// (0: none, or a constraint OID beyond that range).
+        const foreign_trigger_base: u32 = 0xE000_0000;
+
+        fn foreignKeyTriggerOid(constraint_oid: u32, which: u32) u32 {
+            if (constraint_oid < change_log.first_oid) return 0;
+            const relative = constraint_oid - change_log.first_oid;
+            if (relative >= 1 << 26) return 0;
+            return foreign_trigger_base | (relative << 2) | which;
         }
 
         /// OIDs of the cloned partition triggers' pg_trigger rows: above
