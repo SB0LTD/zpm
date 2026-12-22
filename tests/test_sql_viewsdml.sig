@@ -765,6 +765,14 @@ fn viewBelowInstead() !void {
     try run("INSERT INTO r14_v2 VALUES (2, 3)");
     try expect("SELECT * FROM r14_b", "2");
     try run("DROP TABLE r14_b CASCADE");
+    // Subscripted targets of one column through a view (array
+    // assignments with view defaults).
+    try run("CREATE TABLE r14_at (a serial, b int[], c text, d text DEFAULT 'Table default')");
+    try run("CREATE VIEW r14_atv AS SELECT c, a, b FROM r14_at");
+    try run("ALTER VIEW r14_atv ALTER COLUMN c SET DEFAULT 'View default'");
+    try run("INSERT INTO r14_atv (b[1], b[2], c, b[5], b[4], a, b[3]) VALUES (1, 2, default, 5, 4, default, 3), (10, 11, 'C value', 14, 13, 100, 12)");
+    try expect("SELECT * FROM r14_at ORDER BY a", "1|{1,2,3,4,5}|View default|Table default;100|{10,11,12,13,14}|C value|Table default");
+    try run("DROP TABLE r14_at CASCADE");
 }
 
 pub fn main() !void {

@@ -49842,10 +49842,13 @@ pub fn Database(comptime config: Config) type {
         /// rewriteTargetListIU: two different view columns of an INSERT
         /// that name one base column (42601); the same view column twice
         /// is checkInsertTargets' 42701 at the column.
-        fn viewAssignedOnce(self: *Self, text: []const u8, listed: ast.Run, columns: ast.Run) Error!void {
+        fn viewAssignedOnce(self: *Self, text: []const u8, listed: ast.Run, columns: ast.Run, indirection: u16) Error!void {
             const pool = self.workspace.pool();
             const explicit = listed.len == columns.len;
             for (0..columns.len) |later| for (0..later) |earlier| {
+                // Subscripted or field targets (`b[1], b[2]`) assign parts
+                // of one column: the base INSERT's binding decides them.
+                if (indirectTarget(pool, indirection, later) and indirectTarget(pool, indirection, earlier)) continue;
                 const name = identName(text, pool.names[columns.start + later]);
                 if (!types.same(name.slice(), identName(text, pool.names[columns.start + earlier]).slice())) continue;
                 if (explicit) {
@@ -49856,6 +49859,16 @@ pub fn Database(comptime config: Config) type {
                 }
                 return self.raiseWith(error.Syntax).message("multiple assignments to same column \"{s}\"", .{name.slice()}).raise();
             };
+        }
+
+        /// INSERT target `position` has a subscript or field (a carrier of
+        /// Ast.Insert.indirection).
+        fn indirectTarget(pool: *const A.Pool, head: u16, position: usize) bool {
+            var carrier = head;
+            while (carrier != ast.none) : (carrier = pool.nodes[carrier].next) {
+                if (pool.nodes[carrier].integer == @as(i64, @intCast(position))) return true;
+            }
+            return false;
         }
 
         /// The view columns an UPDATE's SET list names (by name in `text`).
@@ -50017,7 +50030,7 @@ pub fn Database(comptime config: Config) type {
                                 try name_pool.pushName(&columns, name_pool.nodes[shape.columns[column]].name, 0);
                             }
                         }
-                        try self.viewAssignedOnce(current, insert.columns, columns);
+                        try self.viewAssignedOnce(current, insert.columns, columns, insert.indirection);
                         insert.columns = columns;
                         insert.explicit_columns = columns.len != 0;
                         insert.schema = shape.item.schema;
