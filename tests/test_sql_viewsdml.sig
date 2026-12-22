@@ -928,13 +928,34 @@ fn wholeRowsRound16() !void {
     try run("CREATE FUNCTION r16_view1_aa(x r16_view1) RETURNS int AS $$ SELECT x.aa $$ LANGUAGE sql");
     try expect("UPDATE r16_view1 v SET bb='Updated row 2' WHERE r16_view1_aa(v)=2 RETURNING r16_view1_aa(v), v.bb", "2|Updated row 2");
     try expect("SELECT * FROM r16_base ORDER BY a", "-2|Row -2;-1|Row -1;0|Row 0;1|Row 1;2|Updated row 2");
-    try run("DROP FUNCTION r16_view1_aa(r16_view1)");
+    try run("DROP FUNCTION r16_view1_aa");
     try run("DROP VIEW r16_view1");
     try run("DROP TABLE r16_base");
     try expect("select (r).column2 from (select r from (values(1,2),(3,4)) r limit 1) ss", "2");
     try run("create view r16_tt24v as with cte as materialized (select r from (values(1,2),(3,4)) r) select (r).column2 as col_a, (rr).column2 as col_b from cte join (select rr from (values(1,7),(3,8)) rr limit 2) ss on (r).column1 = (rr).column1");
     try expect("select * from r16_tt24v order by col_a", "2|7;4|8");
     try run("drop view r16_tt24v");
+}
+
+/// Round 16 (views lane): MERGE through an automatically updatable view
+/// onto a view with INSTEAD OF triggers for only some actions names the
+/// first action without one (updatable_views; PostgreSQL 18.7's
+/// error_view_not_updatable text).
+fn mergePartialTriggers() !void {
+    try run("CREATE TABLE r16_mb (a int PRIMARY KEY, b text)");
+    try run("CREATE VIEW r16_mv1 AS SELECT *, 'Const1' AS c1 FROM r16_mb WHERE a>0 OFFSET 0");
+    try run("CREATE VIEW r16_mv2 AS SELECT *, 'Const2' AS c2 FROM r16_mv1 WHERE a<10");
+    try run("CREATE FUNCTION r16_mv1_fn() RETURNS trigger AS $$ BEGIN IF TG_OP = 'INSERT' THEN INSERT INTO r16_mb VALUES (NEW.a, NEW.b); RETURN NEW; " ++
+        "ELSIF TG_OP = 'UPDATE' THEN UPDATE r16_mb SET b = NEW.b WHERE a = OLD.a; RETURN NEW; ELSIF TG_OP = 'DELETE' THEN DELETE FROM r16_mb WHERE a = OLD.a; RETURN OLD; END IF; END; $$ LANGUAGE plpgsql");
+    try run("CREATE TRIGGER r16_mv1_ins INSTEAD OF INSERT ON r16_mv1 FOR EACH ROW EXECUTE PROCEDURE r16_mv1_fn()");
+    try run("CREATE TRIGGER r16_mv1_upd INSTEAD OF UPDATE ON r16_mv1 FOR EACH ROW EXECUTE PROCEDURE r16_mv1_fn()");
+    try fails("MERGE INTO r16_mv2 t USING (SELECT x, 'R'||x FROM generate_series(0,3) x) AS s(a,b) ON t.a = s.a WHEN MATCHED AND t.a <= 1 THEN DELETE WHEN MATCHED THEN UPDATE SET b = s.b WHEN NOT MATCHED AND s.a > 0 THEN INSERT VALUES (s.a, s.b)",
+        "cannot delete from view \"r16_mv1\"", "Views containing LIMIT or OFFSET are not automatically updatable.", "To enable deleting from the view using MERGE, provide an INSTEAD OF DELETE trigger.");
+    try run("DROP TRIGGER r16_mv1_ins ON r16_mv1");
+    try fails("MERGE INTO r16_mv2 t USING (SELECT x, 'R'||x FROM generate_series(0,3) x) AS s(a,b) ON t.a = s.a WHEN MATCHED THEN UPDATE SET b = s.b WHEN NOT MATCHED AND s.a > 0 THEN INSERT VALUES (s.a, s.b)",
+        "cannot insert into view \"r16_mv1\"", "Views containing LIMIT or OFFSET are not automatically updatable.", "To enable inserting into the view using MERGE, provide an INSTEAD OF INSERT trigger.");
+    try run("DROP TABLE r16_mb CASCADE");
+    try run("DROP FUNCTION r16_mv1_fn()");
 }
 
 pub fn main() !void {
@@ -961,5 +982,6 @@ pub fn main() !void {
     try excludedWholeRow();
     try rulesRound16();
     try wholeRowsRound16();
+    try mergePartialTriggers();
     std.debug.print("{{\"suite\":\"sql-viewsdml\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }

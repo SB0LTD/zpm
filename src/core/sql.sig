@@ -51549,6 +51549,11 @@ pub fn Database(comptime config: Config) type {
                     };
                 }
                 if (depth != 0) try self.lockTable(slot, view, .row_exclusive);
+                // error_view_not_updatable names a MERGE's first action the
+                // view has no INSTEAD OF trigger for.
+                if (rewritten.* == .merge) if (self.mergeUntriggered(view, &rewritten.merge, snap)) |untriggered| {
+                    action = untriggered;
+                };
                 const shape = self.viewShape(view, &text, writes) catch |err| return self.viewNotUpdatable(err, view, action);
                 if (rewritten.* == .insert) try self.viewDefaults(&text, view, &rewritten.insert);
                 if (rewritten.* == .merge) for (rewritten.merge.whens[0..rewritten.merge.when_count]) |*when| try self.viewMergeDefaults(&text, view, when);
@@ -51672,10 +51677,11 @@ pub fn Database(comptime config: Config) type {
                     // RewriteQuery on the view below: matchLocks refuses
                     // MERGE on a relation with rules (0A000).
                     if (self.anyRule(base, snap)) return self.mergeRules(base);
-                    // A MERGE onto an INSTEAD OF trigger view is outside the subset.
-                    for (rewritten.merge.whens[0..rewritten.merge.when_count]) |*when| {
-                        if (mergeEvent(when.action)) |action_event| if (self.insteadTriggers(base, action_event, snap)) return error.UnsupportedStatement;
-                    }
+                    // A MERGE carried out by the INSTEAD OF triggers of the
+                    // view below is outside the subset; with a trigger for
+                    // only some actions the view below is rewritten in turn
+                    // (and refused, as RewriteQuery does).
+                    if (self.mergeUntriggered(base, &rewritten.merge, snap) == null) return error.UnsupportedStatement;
                 } else if (self.insteadTriggers(base, event, snap) or self.ruleKind(base, ruleEventOf(event), snap) != .none) {
                     // RewriteQuery on the view below: its INSTEAD OF
                     // triggers or INSTEAD rules carry out the rewritten
@@ -51688,6 +51694,21 @@ pub fn Database(comptime config: Config) type {
                 view = base;
             }
             return text.bytes[0..text.len];
+        }
+
+        /// The first action of `merge` that writes and that `view` has no
+        /// INSTEAD OF trigger for; null when every writing action has one.
+        fn mergeUntriggered(self: *const Self, view: usize, merge: *const A.Merge, snap: Snapshot) ?ViewAction {
+            for (merge.whens[0..merge.when_count]) |*when| {
+                const action_event = mergeEvent(when.action) orelse continue;
+                if (self.insteadTriggers(view, action_event, snap)) continue;
+                return switch (when.action) {
+                    .insert => .merge_insert,
+                    .update => .merge_update,
+                    else => .merge_delete,
+                };
+            }
+            return null;
         }
 
         /// MERGE on an automatically updatable view (rewriteTargetView):
