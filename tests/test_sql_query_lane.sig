@@ -432,6 +432,18 @@ fn queryLane15() !void {
     try db.execute("DROP TABLE fp", &result);
 }
 
+/// Round 16 (query lane): a `t.*` item of a VALUES row expands into t's
+/// columns (transformExpressionList; select.sql nocols).
+fn queryLane16() !void {
+    try db.execute("CREATE TABLE nc16()", &result);
+    try db.execute("INSERT INTO nc16 DEFAULT VALUES", &result);
+    try db.execute("SELECT * FROM nc16 n, LATERAL (VALUES (n.*)) v", &result);
+    try check(result.row_count == 1 and result.column_count == 0);
+    try db.execute("DROP TABLE nc16", &result);
+    try rows("SELECT v.* FROM g, LATERAL (VALUES (g.*)) v(x, y, z) ORDER BY 1", &.{ "1|1|x", "2|1|y", "3|2|z" });
+    try rows("SELECT v.column3 FROM g, LATERAL (VALUES (g.*, 0)) v WHERE v.column1 = 2", &.{"y"});
+}
+
 pub fn main() !void {
     db.session.clock = &fixedClock;
     try grouping();
@@ -451,5 +463,6 @@ pub fn main() !void {
     try groupingSublinks();
     try closeLane();
     try queryLane15();
+    try queryLane16();
     std.debug.print("{{\"suite\":\"query-lane\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }

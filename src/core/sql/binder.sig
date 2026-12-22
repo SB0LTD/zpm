@@ -18717,6 +18717,45 @@ pub fn Binder(comptime config: types.Config) type {
             return typmod == ast.int2vector_typmod or typmod == ast.oidvector_typmod;
         }
 
+        /// transformValuesClause reads each row with transformExpressionList,
+        /// which expands a `t.*` item into t's columns (`VALUES (n.*)` over a
+        /// zero-column n is a zero-column row). Rows without such an item
+        /// keep the parsed width.
+        fn valuesStarWidth(context: *const Context, scope: *const Scope, q: *const Ast.Select) Error!usize {
+            if (context.dialect != .postgres) return q.count;
+            var starred = false;
+            var row = q.values;
+            while (row != none and !starred) : (row = context.node(row).next) {
+                var item = context.node(row).b;
+                while (item != none) : (item = context.node(item).next) {
+                    const n = context.node(item);
+                    if (n.kind == .column and n.star and n.qualifier.len != 0) {
+                        starred = true;
+                        break;
+                    }
+                }
+            }
+            if (!starred) return q.count;
+            var width: usize = 0;
+            row = q.values;
+            while (row != none) : (row = context.node(row).next) {
+                try expandRowStars(context, scope, context.node(row));
+                var count: usize = 0;
+                var item = context.node(row).b;
+                while (item != none) : (item = context.node(item).next) count += 1;
+                if (count > config.columns) return error.ColumnCapacity;
+                if (row == q.values) {
+                    width = count;
+                } else if (count != width) {
+                    const offset = valuesItemOffset(context, row, 0);
+                    const builder = fail(context, error.Syntax).message("VALUES lists must all be the same length", .{});
+                    return (if (offset != 0) builder.position(offset) else builder).raise();
+                }
+                context.node(row).integer = @intCast(count);
+            }
+            return width;
+        }
+
         /// A VALUES block (PostgreSQL transformValuesClause): every column
         /// takes the common type of its items (text when all are untyped)
         /// and is named columnN. Items may be correlated; aggregates and
@@ -18726,7 +18765,7 @@ pub fn Binder(comptime config: types.Config) type {
             const plans = plansOf(context);
             const id = try newPlan(context);
             var scope: Scope = .{ .parent = parent, .plan = id, .ctes = env, .srf_clause = .values };
-            const width = q.count;
+            const width = try valuesStarWidth(context, &scope, q);
             var targets: [config.columns]ast.Type = @splat(.unknown);
             var typmods: [config.columns]i32 = @splat(-1);
             var enum_seen: [config.columns]bool = @splat(false);
@@ -18737,7 +18776,9 @@ pub fn Binder(comptime config: types.Config) type {
                 var item = context.node(row).b;
                 var column: usize = 0;
                 while (item != none) : (item = context.node(item).next) {
-                    try typeExpr(context, &scope, item);
+                    // Columns a `t.*` item expanded to are bound already.
+                    const pending = context.node(item);
+                    if (!(pending.kind == .column and pending.name.len == 0 and !pending.star)) try typeExpr(context, &scope, item);
                     const ty = context.node(item).ty;
                     try unifyInto(&targets[column], ty);
                     const typmod = outputTypmod(context, item);
