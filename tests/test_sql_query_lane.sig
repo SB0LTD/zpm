@@ -482,6 +482,13 @@ fn queryLane16() !void {
     try db.execute("CREATE TABLE ic16 (key int PRIMARY KEY, fruit text)", &result);
     try fails("INSERT INTO ic16 VALUES (1, 'Apple') ON CONFLICT (keyy) DO UPDATE SET fruit = excluded.fruit", "column \"keyy\" does not exist", "(keyy)", "Perhaps you meant to reference the column \"ic16.key\" or the column \"excluded.key\".");
     try db.execute("DROP TABLE ic16", &result);
+    // pg_relation_size(regclass, fork) (insert.sql large_tuple_test): the
+    // main fork is the relation; RamSQL keeps no fsm, vm or init fork.
+    try db.execute("CREATE TABLE rs16 (a int)", &result);
+    try db.execute("INSERT INTO rs16 VALUES (1)", &result);
+    try rows("SELECT pg_relation_size('rs16'::regclass, 'main') = pg_relation_size('rs16'), pg_relation_size('rs16', 'fsm'), pg_relation_size(0, 'heap') IS NULL", &.{"t|0|t"});
+    try fails("SELECT pg_relation_size('rs16'::regclass, 'heap')", "invalid fork name", null, "Valid fork names are \"main\", \"fsm\", \"vm\", and \"init\".");
+    try db.execute("DROP TABLE rs16", &result);
 }
 
 pub fn main() !void {

@@ -4571,13 +4571,18 @@ pub fn Binder(comptime config: types.Config) type {
                 .pg_table_size, .pg_relation_size, .pg_total_relation_size, .pg_indexes_size => {
                     // A regclass argument: an untyped literal is a relation
                     // name (regclassin; 42P01 when missing).
-                    if (count == 1 and context.node(args[0]).ty == .unknown) {
+                    const forked = count == 2 and f == .pg_relation_size;
+                    if ((count == 1 or forked) and context.node(args[0]).ty == .unknown) {
+                        const following = context.node(args[0]).next;
                         try coerce(context, args[0], .text);
                         context.node(args[0]).next = none;
                         const lookup = try context.pool.add(.{ .kind = .function, .func = .regclass_in, .b = args[0], .ty = .oid, .typmod = -1, .reg = .regclass });
                         try context.pool.raise(lookup, args[0]);
+                        context.node(lookup).next = following;
                         args[0] = lookup;
                     }
+                    // pg_relation_size(regclass, text): one fork.
+                    if (forked) return builtinSignature(context, n, args[0..count], &[_]T{ .oid, .text }, .int8);
                     return builtinSignature(context, n, args[0..count], &[_]T{.oid}, .int8);
                 },
                 .pg_opfamily_is_visible, .pg_opclass_is_visible, .pg_operator_is_visible, .pg_conversion_is_visible,
