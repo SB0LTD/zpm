@@ -798,6 +798,37 @@ fn wireContracts() !void {
     try check(std.mem.eql(u8, try frame(cascaded, 'C'), "DROP DOMAIN\x00"));
 }
 
+// ---- domains over user base types (create_type.sql) ----------------------
+
+fn baseTypeDomains() !void {
+    reset();
+    try run("CREATE TYPE myvarchar");
+    try run("CREATE FUNCTION myvarcharin(cstring, oid, integer) RETURNS myvarchar LANGUAGE internal IMMUTABLE STRICT AS 'varcharin'");
+    try run("CREATE FUNCTION myvarcharout(myvarchar) RETURNS cstring LANGUAGE internal IMMUTABLE STRICT AS 'varcharout'");
+    try run("CREATE FUNCTION myvarcharsend(myvarchar) RETURNS bytea LANGUAGE internal STABLE STRICT AS 'varcharsend'");
+    // A shell type: typenameType's 42704.
+    try rejects("CREATE DOMAIN shelldom AS myvarchar", error.UndefinedObject);
+    try check(std.mem.eql(u8, db.messages.text(.message), "type \"myvarchar\" is only a shell"));
+    try run("CREATE TYPE myvarchar (input = myvarcharin, output = myvarcharout, alignment = integer, storage = main)");
+    try run("CREATE DOMAIN myvarchardom AS myvarchar");
+    try run("ALTER TYPE myvarchar SET (storage = extended)");
+    try run("ALTER TYPE myvarchar SET (send = myvarcharsend)");
+    // The domain shows the base's output, send and storage (create_type.out).
+    try expect("SELECT typinput, typoutput, typreceive, typsend, typmodin, typmodout, typstorage, typtype, typbasetype = (SELECT oid FROM pg_type WHERE typname = 'myvarchar') FROM pg_type WHERE typname = 'myvarchardom'",
+        "domain_in|myvarcharout|domain_recv|myvarcharsend|-|-|x|d|t");
+    try expect("SELECT typinput, typoutput, typreceive, typsend, typmodin, typmodout, typstorage FROM pg_type WHERE typname = '_myvarchardom'",
+        "array_in|array_out|array_recv|array_send|-|-|x");
+    try rejects("DROP FUNCTION myvarcharsend(myvarchar)", error.DependentObjects);
+    const function_detail = db.messages.text(.detail);
+    try check(std.mem.startsWith(u8, function_detail, "type myvarchar depends on function myvarcharsend(myvarchar)\n"));
+    try check(std.mem.endsWith(u8, function_detail, "\ntype myvarchardom depends on function myvarcharsend(myvarchar)"));
+    try rejects("DROP TYPE myvarchar", error.DependentObjects);
+    try check(std.mem.indexOf(u8, db.messages.text(.detail), "\ntype myvarchardom depends on type myvarchar") != null);
+    try run("DROP TYPE myvarchar CASCADE");
+    try expect("SELECT count(*) FROM pg_type WHERE typname IN ('myvarchar', 'myvarchardom', '_myvarchardom')", "0");
+    try sameState(&.{"SELECT count(*) FROM pg_type WHERE typtype = 'd'"});
+}
+
 pub fn main(init: std.process.Init) !void {
     const sections = [_]struct { name: []const u8, run: *const fn () anyerror!void }{
         .{ .name = "create domain", .run = &createDomain },
@@ -809,6 +840,7 @@ pub fn main(init: std.process.Init) !void {
         .{ .name = "collations", .run = &collations },
         .{ .name = "owned", .run = &owned },
         .{ .name = "alter type kinds", .run = &alterTypeKinds },
+        .{ .name = "base type domains", .run = &baseTypeDomains },
         .{ .name = "crafted records", .run = &craftedRecords },
         .{ .name = "wire", .run = &wireContracts },
     };

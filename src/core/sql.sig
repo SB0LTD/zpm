@@ -15646,6 +15646,29 @@ pub fn Database(comptime config: Config) type {
                     self.writeRoutineSignature(&writer, index);
                     self.messages.appendPrint(.detail, "\nfunction {s} depends on type {s}", .{ signature[0..writer.len], type_name });
                 }
+                // Domains over the type hold its output, send and analyze
+                // functions as their own (GenerateTypeDependencies; ALTER
+                // TYPE ... SET carries them to the domains): they depend on
+                // the function directly, reported after the type's
+                // dependents (round 15, types lane).
+                if (routine.oid == info.output or routine.oid == info.send or routine.oid == info.analyze) {
+                    var last_domain: u32 = 0;
+                    while (true) {
+                        var key: u32 = std.math.maxInt(u32);
+                        var found: ?usize = null;
+                        for (&self.catalog_objects.items, 0..) |*candidate, item_index| {
+                            if (candidate.kind != .domain or candidate.domain.version == 1 or candidate.domain.base_oid != o.oid or !O.visible(candidate, snap)) continue;
+                            if (candidate.oid <= last_domain or candidate.oid >= key) continue;
+                            key = candidate.oid;
+                            found = item_index;
+                        }
+                        const position = found orelse break;
+                        last_domain = key;
+                        const d = &self.catalog_objects.items[position];
+                        var domain_buffer: [type_text_bytes]u8 = undefined;
+                        self.messages.appendPrint(.detail, "\ntype {s} depends on function {s}", .{ self.typeText(d.oid, d.name.slice(), &domain_buffer), self.procedureText(routine, &text) });
+                    }
+                }
                 return error.DependentObjects;
             }
         }
@@ -16201,6 +16224,15 @@ pub fn Database(comptime config: Config) type {
                     },
                     .enum_type => {
                         object.domain.base = .enum_value;
+                        object.domain.typmod = @intCast(base.oid);
+                    },
+                    // A user base type (DefineDomain: typtype 'b'): its
+                    // representation's value type with the type's OID as
+                    // typmod, as a column of it. A shell type is refused
+                    // by typenameType (42704).
+                    .base_type => {
+                        const info = base.baseInfo() orelse return self.raiseWith(error.UndefinedObject).message("type \"{s}\" is only a shell", .{base.name.slice()}).position(definition.type_at).raise();
+                        object.domain.base = types.typeOfData(types.userBaseData(info.repr) orelse return error.UnsupportedStatement);
                         object.domain.typmod = @intCast(base.oid);
                     },
                     else => return error.UnsupportedStatement,
@@ -29820,6 +29852,20 @@ pub fn Database(comptime config: Config) type {
                         const composite = domain.base == .record;
                         const category: u8 = if (domain.version == 1) 'N' else if (composite) 'C' else info.category;
                         const typmod: i64 = if (domain.version == 1) -1 else domain.base_typmod;
+                        // Over a user base type (round 15, types lane): the
+                        // base's length, category, storage, output, send
+                        // and analyze functions (DefineDomain copies them;
+                        // ALTER TYPE ... SET carries them to its domains).
+                        if (domain.version != 1 and types.userBaseValue(types.dataTypeOf(domain.base))) if (self.catalog_objects.byOid(.base_type, domain.base_oid, snapshot)) |base_index| {
+                            if (self.catalog_objects.items[base_index].baseInfo()) |base| {
+                                const io: catalog_module.TypeIo = .{ .oid = object.oid, .receive = catalog_module.domain_receive, .send = base.send, .output = base.output, .analyze = base.analyze, .alignment = base.alignment, .byval = base.byval };
+                                try typeRowIo(sink, &.{ intCell(object.oid), nameCell(object.name.slice()), intCell(object.target), intCell(base.len), .{ .pg_internal_char = 'd' }, .{ .pg_internal_char = base.category }, intCell(object.oid + 1), .{ .pg_internal_char = base.delimiter }, nameCell("domain_in"), intCell(domain.baseOid()), intCell(0), intCell(object.owner), intCell(typmod), boolCell(domain.not_null), intCell(0), type_collation, try self.typeAclCell(want_acl, object.oid, object.owner, snapshot, sink), boolCell(true), .{ .pg_internal_char = base.storage }, try domainDefaultCell(object, pool) }, io);
+                                var array_io = catalog_module.array_io;
+                                array_io.alignment = if (base.alignment == 'd') 'd' else 'i';
+                                try typeRowIo(sink, &.{ intCell(object.oid + 1), nameCell(object.arrayName()), intCell(object.target), intCell(-1), .{ .pg_internal_char = 'b' }, .{ .pg_internal_char = 'A' }, intCell(0), .{ .pg_internal_char = base.delimiter }, nameCell("array_in"), intCell(0), intCell(object.oid), intCell(object.owner), intCell(-1), boolCell(false), intCell(0), type_collation, .null_value, boolCell(true), .{ .pg_internal_char = 'x' }, .null_value }, array_io);
+                                continue;
+                            }
+                        };
                         try typeRow(sink, &.{ intCell(object.oid), nameCell(object.name.slice()), intCell(object.target), intCell(info.len), .{ .pg_internal_char = 'd' }, .{ .pg_internal_char = category }, intCell(object.oid + 1), .{ .pg_internal_char = ',' }, nameCell("domain_in"), intCell(domain.baseOid()), intCell(0), intCell(object.owner), intCell(typmod), boolCell(domain.not_null), intCell(0), type_collation, try self.typeAclCell(want_acl, object.oid, object.owner, snapshot, sink), boolCell(true), .{ .pg_internal_char = if (composite) 'x' else types.typeStorage(types.dataTypeOf(domain.base)) }, try domainDefaultCell(object, pool) });
                     },
                     .enum_type => try typeRow(sink, &.{ intCell(object.oid), nameCell(object.name.slice()), intCell(object.target), intCell(4), .{ .pg_internal_char = 'e' }, .{ .pg_internal_char = 'E' }, intCell(object.oid + 1), .{ .pg_internal_char = ',' }, nameCell("enum_in"), intCell(0), intCell(0), intCell(object.owner), intCell(-1), boolCell(false), intCell(0), type_collation, try self.typeAclCell(want_acl, object.oid, object.owner, snapshot, sink), boolCell(true), .{ .pg_internal_char = 'p' }, .null_value }),
