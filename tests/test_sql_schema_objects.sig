@@ -1498,6 +1498,10 @@ fn statisticsDefinitions() !void {
     const ordinal = "SELECT stxnamespace::regnamespace::text, stxkeys, stxkind::text FROM pg_statistic_ext ORDER BY 1";
     try expect(ordinal, "handoff|3 4|{d,f,m};public|2 3|{d,m}");
     try sameState(&.{ discovery, ordinal });
+    // pg_get_statisticsobjdef (ruleutils.c): the kinds only when some are
+    // off; NULL for an OID that is no statistics object (rules.out).
+    try expect("SELECT pg_get_statisticsobjdef(oid) FROM pg_statistic_ext ORDER BY stxnamespace::regnamespace::text", "CREATE STATISTICS handoff.s ON \"B Col\", c FROM public.stats_tbl;CREATE STATISTICS public.s (ndistinct, mcv) ON a, \"B Col\" FROM public.stats_tbl");
+    try expect("SELECT pg_get_statisticsobjdef(0)", "NULL");
     try run("CREATE STATISTICS IF NOT EXISTS s ON a,c FROM stats_tbl");
     try rejects("CREATE STATISTICS s ON a,c FROM stats_tbl", error.DuplicateObject, discovery, original);
     try rejects("CREATE STATISTICS dup ON a,a FROM stats_tbl", error.DuplicateColumn, discovery, original);

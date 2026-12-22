@@ -114,6 +114,8 @@ pub const Fn = enum(u8) {
     pg_settings_get_flags,
     // pg_describe_object(oid, oid, integer) -> text (objectaddress.c).
     pg_describe_object,
+    // pg_get_statisticsobjdef(oid) -> text (ruleutils.c; views lane r15).
+    pg_get_statisticsobjdef,
     // pg_get_acl(classid, objid, objsubid) -> aclitem[] (acl.c, PG 18).
     pg_get_acl,
     // Object identities (objectaddress.c): records.
@@ -221,6 +223,7 @@ const entries = [_]Entry{
     .{ .name = "xid8cmp", .f = .xid8cmp },
     .{ .name = "pg_settings_get_flags", .f = .pg_settings_get_flags },
     .{ .name = "pg_describe_object", .f = .pg_describe_object },
+    .{ .name = "pg_get_statisticsobjdef", .f = .pg_get_statisticsobjdef },
     .{ .name = "pg_get_acl", .f = .pg_get_acl },
     .{ .name = "pg_identify_object", .f = .pg_identify_object },
     .{ .name = "pg_identify_object_as_address", .f = .pg_identify_object_as_address },
@@ -286,7 +289,7 @@ pub fn volatility(f: Fn) u8 {
         // field selection read stable or volatile calls.
         .pg_split_walfile_name => 's',
         .pg_relation_is_updatable, .pg_column_is_updatable => 's',
-        .pg_settings_get_flags, .pg_describe_object, .pg_get_acl, .pg_identify_object, .pg_identify_object_as_address, .pg_get_object_address, .pg_event_trigger_table_rewrite_oid, .pg_event_trigger_table_rewrite_reason => 's',
+        .pg_settings_get_flags, .pg_describe_object, .pg_get_statisticsobjdef, .pg_get_acl, .pg_identify_object, .pg_identify_object_as_address, .pg_get_object_address, .pg_event_trigger_table_rewrite_oid, .pg_event_trigger_table_rewrite_reason => 's',
         else => 'i',
     };
 }
@@ -828,6 +831,20 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             if (cells[0].integer < 0 or cells[0].integer > 0xffffffff or cells[1].integer < 0 or cells[1].integer > 0xffffffff) return .null_value;
             var buffer: [config.text_bytes]u8 = undefined;
             const length = (try text_fn(hook.ptr, .object_description, @intCast(cells[1].integer), @intCast(cells[0].integer), @intCast(std.math.clamp(cells[2].integer, -0x80000000, 0x7fffffff)), &buffer)) orelse return .null_value;
+            return E.textCell(buffer[0..length]);
+        }
+
+        /// pg_get_statisticsobjdef(oid): the statistics object's CREATE
+        /// STATISTICS command; NULL for an OID that names none.
+        fn statisticsDefinition(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            var cells: [1]V.Cell = undefined;
+            const args = try arguments(ctx, n, &cells);
+            if (args.any_null or args.count != 1) return .null_value;
+            const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+            const text_fn = hook.catalog_text orelse return error.UnsupportedStatement;
+            if (cells[0].integer < 0 or cells[0].integer > 0xffffffff) return .null_value;
+            var buffer: [config.text_bytes]u8 = undefined;
+            const length = (try text_fn(hook.ptr, .statistics_definition, @intCast(cells[0].integer), 0, 0, &buffer)) orelse return .null_value;
             return E.textCell(buffer[0..length]);
         }
 
@@ -1401,6 +1418,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .pg_settings_get_flags => return settingsFlags(ctx, n),
                 .pg_basetype => return baseType(ctx, n),
                 .pg_describe_object => return describeObject(ctx, n),
+                .pg_get_statisticsobjdef => return statisticsDefinition(ctx, n),
                 .pg_get_acl => return objectAcl(ctx, n),
                 .pg_identify_object => return identifyObject(ctx, n, false),
                 .pg_identify_object_as_address => return identifyObject(ctx, n, true),

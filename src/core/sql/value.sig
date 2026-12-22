@@ -669,7 +669,10 @@ pub const CatalogText = enum { description, shared_description, role_name, funct
     // INSTEAD OF triggers counted when classid is 1, only column `sub`
     // (an attnum) when it is not 0; the event bits as 4 little-endian
     // bytes.
-    relation_updatable };
+    relation_updatable,
+    // pg_get_statisticsobjdef: the statistics object's CREATE STATISTICS
+    // text; null for no such object (views lane r15).
+    statistics_definition };
 
 /// Access privilege inquiry (privileges lane, B11 wave 5).
 pub const PrivilegeInquiry = enum(u8) { table, column, any_column, schema, sequence, type_usage, role,

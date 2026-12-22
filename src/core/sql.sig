@@ -24525,6 +24525,7 @@ pub fn Database(comptime config: Config) type {
                 .event_object => return self.eventObject(classoid, object, out),
                 .event_rewrite => return self.eventRewrite(classoid, out),
                 .object_acl => return self.objectAclBytes(classoid, object, sub, snap, out),
+                .statistics_definition => return self.statisticsDefinition(object, snap, out),
                 .relation_updatable => {
                     if (out.len < 4) return error.TextCapacity;
                     const column: usize = if (sub > 0) @intCast(sub) else 0;
@@ -30913,6 +30914,45 @@ pub fn Database(comptime config: Config) type {
                 if (position != 0) text.add(", ");
                 text.ident(table.columns[column].name.slice());
             }
+            if (text.shortened) return error.TextCapacity;
+            return text.len;
+        }
+
+        /// pg_get_statisticsobjdef_worker: `CREATE STATISTICS schema.name
+        /// [(kinds)] ON columns FROM schema.table`, the kinds shown when
+        /// some are off and the object has several columns.
+        fn statisticsDefinition(self: *const Self, oid: u32, snap: Snapshot, out: []u8) Error!?usize {
+            const index = self.catalog_objects.byOid(.statistics, oid, snap) orelse return null;
+            const object = &self.catalog_objects.items[index];
+            const slot = self.visibleTableSlot(object.grantee, snap) orelse return null;
+            const table = &self.tables[slot];
+            var text: CatalogTextWriter = .{ .out = out, .quote_all = self.session.quote_all_identifiers };
+            text.add("CREATE STATISTICS ");
+            text.ident(self.namespaceNameOrTemp(object.target));
+            text.add(".");
+            text.ident(object.name.slice());
+            const all: u32 = (1 << CO.statistics_kinds.len) - 1;
+            if (object.flags & all != all and object.textSlice().len > 1) {
+                const names = [_][]const u8{ "ndistinct", "dependencies", "mcv" };
+                text.add(" (");
+                var first = true;
+                for (names, 0..) |name, bit| {
+                    if (object.flags & (@as(u32, 1) << @as(u5, @intCast(bit))) == 0) continue;
+                    if (!first) text.add(", ");
+                    first = false;
+                    text.add(name);
+                }
+                text.add(")");
+            }
+            text.add(" ON ");
+            for (object.textSlice(), 0..) |column, position| {
+                if (position != 0) text.add(", ");
+                text.ident(table.columns[column].name.slice());
+            }
+            text.add(" FROM ");
+            text.ident(self.namespaceNameOrTemp(table.namespace));
+            text.add(".");
+            text.ident(table.name.slice());
             if (text.shortened) return error.TextCapacity;
             return text.len;
         }
