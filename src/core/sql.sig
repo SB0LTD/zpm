@@ -36517,6 +36517,11 @@ pub fn Database(comptime config: Config) type {
                     schema = delete.schema;
                     table = delete.table;
                 },
+                // MERGE has no rules of its own to apply here (merge.sql).
+                .merge => |merge| {
+                    if (merge.returning.targets.len == 0) return self.raiseWith(error.UnsupportedStatement).message("COPY query must have a RETURNING clause", .{}).raise();
+                    return;
+                },
                 else => return,
             }
             const name = identName(text, table);

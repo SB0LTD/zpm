@@ -108,6 +108,9 @@ fn selectInto() !void {
     try fails("INSERT INTO si_src SELECT 1 INTO f", "SELECT ... INTO is not allowed here", null, null);
     try fails("CREATE VIEW si_view AS SELECT 1 INTO si_x", "views must not contain SELECT INTO", null, null);
     try fails("COPY (SELECT 1 INTO frak UNION SELECT 2) TO STDOUT", "COPY (SELECT INTO) is not supported", null, null);
+    // BeginCopyTo: a MERGE without RETURNING has no rows to copy (merge.sql).
+    try fails("COPY (MERGE INTO si_src USING (VALUES (1)) v(a) ON si_src.a = v.a WHEN MATCHED THEN DELETE) TO STDOUT", "COPY query must have a RETURNING clause", null, null);
+    try expect("SELECT count(*) FROM si_src", "3");
     try fails("CREATE TABLE si_names (x, y, z) AS SELECT a, b FROM si_src", "too many column names were specified", null, null);
 }
 
