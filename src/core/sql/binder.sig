@@ -28932,11 +28932,22 @@ pub fn Binder(comptime config: types.Config) type {
             const index = &out.extras.indexes[position];
             const detail = "Cannot create a primary key or unique constraint using such an index.";
             if (!index.unique) return fail(context, error.WrongObjectType).message("\"{s}\" is not a unique index", .{wanted}).detail(detail, .{}).raise();
-            if (index.expressions.len != 0) return fail(context, error.WrongObjectType).message("index \"{s}\" contains expressions", .{wanted}).detail(detail, .{}).raise();
+            // A column with a COLLATE clause is kept as an expression
+            // element; PostgreSQL's is a plain column with a collation of
+            // its own (refused below, as non-default sorting).
+            if (index.expressions.len != 0) {
+                var parts = std.mem.splitScalar(u8, index.expressions.slice(), 0);
+                while (parts.next()) |part| if (!collatedColumnElement(context, part, entry.columns[0..entry.column_count]))
+                    return fail(context, error.WrongObjectType).message("index \"{s}\" contains expressions", .{wanted}).detail(detail, .{}).raise();
+            }
             if (index.predicate.len != 0) return fail(context, error.WrongObjectType).message("\"{s}\" is a partial index", .{wanted}).detail(detail, .{}).raise();
             if (index.hash or index.method != 0) return fail(context, error.WrongObjectType).message("index \"{s}\" is not a btree", .{wanted}).raise();
-            for (0..index.key_count) |element| if (index.options[element] != 0 or index.opclasses[element] != 0)
+            for (0..index.key_count) |element| if (index.options[element] != 0 or index.opclasses[element] != 0 or index.keys[element] == S.expression_key)
                 return fail(context, error.WrongObjectType).message("index \"{s}\" column number {d} does not have default sorting behavior", .{ wanted, element + 1 }).detail(detail, .{}).raise();
+            // index_check_primary_key (ATExecAddIndexConstraint), before
+            // the rename.
+            if (definition.kind == .primary and index.nulls_not_distinct)
+                return fail(context, error.InvalidTableDefinition).message("primary keys cannot use NULLS NOT DISTINCT indexes", .{}).raise();
             const name = if (definition.name) |ident| toName(context, ident) else index_name;
             if (!types.same(name.slice(), wanted)) {
                 if (indexNameTaken(context, entry.namespace, name.slice()) or context.catalog.findIn(entry.namespace, name.slice(), context.snapshot) != null)
@@ -28970,6 +28981,17 @@ pub fn Binder(comptime config: types.Config) type {
             var at = position;
             while (at + 1 < out.extras.index_count) : (at += 1) out.extras.indexes[at] = out.extras.indexes[at + 1];
             out.extras.index_count -= 1;
+        }
+
+        /// An index expression element that is only a column of the table
+        /// with a COLLATE clause (`b COLLATE "POSIX"`).
+        fn collatedColumnElement(context: *const Context, text: []const u8, columns: []const V.Column) bool {
+            const id = P.parseExpression(text, context.pool) catch return false;
+            const n = context.node(id);
+            if (n.kind != .column or !n.collate_clause or n.star or n.qualifier.len != 0 or n.name.len == 0) return false;
+            var sub = context.*;
+            sub.source = text;
+            return definitionColumn(columns, toName(&sub, n.name).slice()) != null;
         }
 
         /// heap_create without allow_system_table_mods (42501).

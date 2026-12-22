@@ -1155,6 +1155,15 @@ fn foreignKeyForms() !void {
     // create_index.out: system columns in index expressions and predicates.
     try rejectsSaying("CREATE INDEX ON ipk ((ctid >= '(1000,0)'))", error.UnsupportedStatement, "index creation on system columns is not supported", null, "SELECT count(*) FROM pg_class WHERE relname LIKE 'ipk_%' AND relkind = 'i'", "1");
     try rejectsSaying("CREATE INDEX ON ipk (id) WHERE ctid >= '(1000,0)'", error.UnsupportedStatement, "index creation on system columns is not supported", null, "SELECT count(*) FROM pg_class WHERE relname LIKE 'ipk_%' AND relkind = 'i'", "1");
+    // create_index.out: ADD CONSTRAINT USING INDEX over a collated column
+    // or a NULLS NOT DISTINCT index.
+    try run("CREATE TABLE cwi (a int, b varchar(10))");
+    try run("CREATE UNIQUE INDEX cwi_b ON cwi (b COLLATE \"POSIX\")");
+    try rejectsSaying("ALTER TABLE cwi ADD UNIQUE USING INDEX cwi_b", error.WrongObjectType, "index \"cwi_b\" column number 1 does not have default sorting behavior", "Cannot create a primary key or unique constraint using such an index.", "SELECT count(*) FROM pg_constraint WHERE conrelid = 'cwi'::regclass", "0");
+    try run("CREATE UNIQUE INDEX cwi_e ON cwi (lower(b))");
+    try rejectsSaying("ALTER TABLE cwi ADD UNIQUE USING INDEX cwi_e", error.WrongObjectType, "index \"cwi_e\" contains expressions", "Cannot create a primary key or unique constraint using such an index.", "SELECT count(*) FROM pg_constraint WHERE conrelid = 'cwi'::regclass", "0");
+    try run("CREATE UNIQUE INDEX cwi_a ON cwi (a) NULLS NOT DISTINCT");
+    try rejectsSaying("ALTER TABLE cwi ADD PRIMARY KEY USING INDEX cwi_a", error.InvalidTableDefinition, "primary keys cannot use NULLS NOT DISTINCT indexes", null, "SELECT count(*) FROM pg_constraint WHERE conrelid = 'cwi'::regclass", "0");
     // An anonymous record is no index column (CheckAttributeType, 42P16).
     try rejectsSaying("CREATE INDEX ON ipk ((id + 1), (row(id, id)))", error.InvalidTableDefinition, "column \"row\" has pseudo-type record", null, "SELECT count(*) FROM pg_class WHERE relname LIKE 'ipk_%' AND relkind = 'i'", "1");
     // A self reference finds the table's own PRIMARY KEY (columns).
