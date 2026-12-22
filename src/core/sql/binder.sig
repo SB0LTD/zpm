@@ -13086,8 +13086,10 @@ pub fn Binder(comptime config: types.Config) type {
         /// names in stored view texts keep public. With no holder, the
         /// creation schema (so the caller's lookup reports it missing).
         fn relationPathNamespace(context: *const Context, schema: ?ast.Ident, name: ast.Ident) Error!u32 {
+            // An inlined SQL routine body resolves on the search path (the
+            // session's temporary schema first), as its own statement would.
             if (schema != null or !context.routine_path_known or
-                (context.stored_source_start != 0 and name.span.start >= context.stored_source_start)) return qualifierNamespace(context, schema);
+                (context.stored_source_start != 0 and name.span.start >= context.stored_source_start and !inlinedText(context, name.span.start))) return qualifierNamespace(context, schema);
             const wanted = toName(context, name);
             for (context.relation_path orelse context.routine_path) |namespace| {
                 if (context.catalog.findIn(namespace, wanted.slice(), context.snapshot) == null) continue;
@@ -14184,6 +14186,15 @@ pub fn Binder(comptime config: types.Config) type {
                 if (list.output and fixedInt4(context, &.{.{ .table = index }}, target.expr))
                     out.non_null_columns.set(out.count);
                 out.count += 1;
+            }
+            // transformReturningClause: stars over zero-column relations
+            // leave no column (42601, at the first item).
+            if (out.count == 0) {
+                const first = context.pool.returningOf(list.targets)[0];
+                const builder = if (first.expr == none) fail(context, error.Syntax) else if (context.node(first.expr).qualifier.len != 0)
+                    failAt(context, error.Syntax, identStart(context.node(first.expr).qualifier))
+                else if (frameStart(context, first.expr)) |start| failAt(context, error.Syntax, start) else fail(context, error.Syntax);
+                return builder.message("RETURNING must have at least one column", .{}).raise();
             }
             const base = entry.column_count;
             for (out.targets[0..out.count]) |id| if (imageSystemColumn(context, id, base)) {
@@ -18481,6 +18492,7 @@ pub fn Binder(comptime config: types.Config) type {
                 // own name (cterecursive) cannot be recursive.
                 if (q.recursive and try dmlReadsItself(context, cte, name.slice()))
                     return failAt(context, error.InvalidRecursion, identStart(cte.name)).message("recursive query \"{s}\" must not contain data-modifying statements", .{name.slice()}).raise();
+                if (cte.dml == .merge) return mergeCte(context, cte, name.slice());
                 try bindModifyingCte(context, cte, id, local);
                 local.ids[local.count] = id;
                 local.count += 1;
@@ -18581,6 +18593,12 @@ pub fn Binder(comptime config: types.Config) type {
                     if (rt != .unknown and !value.castable(rt, lt, .implicit)) return error.TypeMismatch;
                     try castColumn(context, right, column, lt);
                 }
+                // generate_recursion_path: a recursive UNION (not ALL)
+                // removes duplicates by hashing only (0A000).
+                if (plans.ctes[id].referenced and !body.set_all) for (p.tys[0..p.count]) |ty| {
+                    if (!recursiveHashable(ty)) return fail(context, error.UnsupportedStatement).message("could not implement recursive UNION", .{})
+                        .detail("All column datatypes must be hashable.", .{}).raise();
+                };
                 adoptOuter(p, l);
                 adoptOuter(p, r);
                 if (!plans.ctes[id].referenced) plans.ctes[id].recursive = false;
@@ -18613,6 +18631,35 @@ pub fn Binder(comptime config: types.Config) type {
             }
             local.ids[local.count] = id;
             local.count += 1;
+        }
+
+        /// A MERGE WITH entry: its RETURNING rows are not captured
+        /// (0A000). Without RETURNING, a FROM reference to it is
+        /// PostgreSQL's parse-time 0A000 at that reference (merge.sql).
+        fn mergeCte(context: *const Context, cte: *const Ast.Cte, name: []const u8) Error!void {
+            const first = context.pool.query_len;
+            const statement = try P.parseNestedWithDialect(context.source, cte.dml_start, context.pool, context.dialect);
+            const returns = switch (statement) {
+                .merge => |*merge| merge.returning.targets.len != 0,
+                else => true,
+            };
+            if (!returns) for (context.pool.queries[0..first]) |*block| for (block.items[0..block.item_count]) |*item| {
+                if (item.schema != null or item.query != none or item.name.span.start < cte.dml_start) continue;
+                if (!types.same(toName(context, item.name).slice(), name)) continue;
+                return failAt(context, error.UnsupportedStatement, identStart(item.name)).message("WITH query \"{s}\" does not have a RETURNING clause", .{name}).raise();
+            };
+            return error.UnsupportedStatement;
+        }
+
+        /// Whether a column type has a hash equality (pg_opclass.dat: bit,
+        /// varbit, money, tsvector and tsquery have btree classes only; an
+        /// array hashes when its element type does).
+        fn recursiveHashable(ty: types.Type) bool {
+            const element = types.elementType(ty) orelse ty;
+            return switch (element) {
+                .bit, .varbit, .money, .tsvector, .tsquery => false,
+                else => true,
+            };
         }
 
         /// A data-modifying WITH entry (B11): its INSERT / UPDATE / DELETE is

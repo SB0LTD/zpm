@@ -250,6 +250,39 @@ fn recursiveForms() !void {
     try rows("SELECT n FROM fd_item WHERE fd_id = 9", &.{"11"});
     try db.execute("DROP TABLE wq", &result);
     try fails("WITH RECURSIVE t AS (INSERT INTO graph SELECT * FROM t) VALUES (false)", "recursive query \"t\" must not contain data-modifying statements", "t AS", null);
+    // A recursive UNION removes duplicates by hashing (with.sql): varbit
+    // has no hash class; UNION ALL needs none.
+    try fails("WITH RECURSIVE t(n) AS (VALUES ('01'::varbit) UNION SELECT n || '10'::varbit FROM t WHERE n < '100'::varbit) SELECT n FROM t", "could not implement recursive UNION", null, null);
+    try check(std.mem.eql(u8, db.messages.text(.detail), "All column datatypes must be hashable."));
+    try rows("WITH RECURSIVE t(n) AS (VALUES ('01'::varbit) UNION ALL SELECT n || '1'::varbit FROM t WHERE length(n) < 4) SELECT n FROM t", &.{ "01", "011", "0111" });
+    // An inlined SQL function body names relations on the search path,
+    // the temporary schema first (rangefuncs' get_users, returning's foo_f).
+    try db.execute("CREATE TEMP TABLE tusers(id INTEGER, name TEXT)", &result);
+    try db.execute("INSERT INTO tusers VALUES (2, 'b'), (1, 'a')", &result);
+    try db.execute("CREATE FUNCTION get_tusers() RETURNS SETOF tusers AS $$ SELECT * FROM tusers ORDER BY id $$ LANGUAGE sql STABLE", &result);
+    try rows("SELECT * FROM get_tusers()", &.{ "1|a", "2|b" });
+    try rows("SELECT id FROM get_tusers() WITH ORDINALITY AS t(id, name, n) WHERE n = 2", &.{"2"});
+    try db.execute("UPDATE tusers SET name = f.name || '!' FROM get_tusers() f WHERE f.id = tusers.id AND f.id = 1", &result);
+    try rows("SELECT name FROM tusers ORDER BY id", &.{ "a!", "b" });
+    try db.execute("DROP FUNCTION get_tusers()", &result);
+    try db.execute("DROP TABLE tusers", &result);
+    // An empty target list ends at RETURNING; stars over a zero-column
+    // table leave RETURNING no column (returning.sql's zerocol).
+    try db.execute("CREATE TABLE zc()", &result);
+    try fails("INSERT INTO zc SELECT RETURNING old.*, new.*, *", "RETURNING must have at least one column", "old.*", null);
+    try db.execute("INSERT INTO zc SELECT", &result);
+    try rows("SELECT count(*) FROM zc", &.{"1"});
+    try fails("DELETE FROM zc RETURNING *", "RETURNING must have at least one column", null, null);
+    try db.execute("DROP TABLE zc", &result);
+    // MERGE as a WITH entry (merge.sql, with.sql): read without RETURNING,
+    // or reading its own name under RECURSIVE.
+    try db.execute("CREATE TABLE mt(a INTEGER)", &result);
+    try db.execute("INSERT INTO mt VALUES (1), (2), (3)", &result);
+    try fails("WITH foo AS (MERGE INTO mt USING (VALUES (1)) s(a) ON (true) WHEN MATCHED THEN DELETE) SELECT * FROM foo", "WITH query \"foo\" does not have a RETURNING clause", null, null);
+    try check(db.messages.position == "WITH foo AS (MERGE INTO mt USING (VALUES (1)) s(a) ON (true) WHEN MATCHED THEN DELETE) SELECT * FROM ".len + 1);
+    try fails("WITH RECURSIVE t(a) AS (MERGE INTO mt USING (VALUES (11)) v(a) ON mt.a = v.a WHEN NOT MATCHED THEN INSERT VALUES (v.a) RETURNING (SELECT a FROM t)) SELECT * FROM t", "recursive query \"t\" must not contain data-modifying statements", "t(a)", null);
+    try rows("SELECT count(*) FROM mt", &.{"3"});
+    try db.execute("DROP TABLE mt", &result);
 }
 
 fn havingAndIn() !void {

@@ -2037,7 +2037,7 @@ pub fn Ast(comptime config: types.Config) type {
             cycle: CycleClause = .{},
         };
 
-        pub const DmlKind = enum { none, insert, update, delete };
+        pub const DmlKind = enum { none, insert, update, delete, merge };
 
         pub const SearchClause = struct {
             present: bool = false,

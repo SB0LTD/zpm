@@ -965,6 +965,10 @@ pub fn Parser(comptime config: types.Config) type {
             if (try self.takeWord("INSERT")) return .{ .insert = try self.insert() };
             if (try self.takeWord("UPDATE")) return .{ .update = try self.update() };
             if (try self.takeWord("DELETE")) return .{ .delete = try self.delete() };
+            if (self.rawWord("merge")) {
+                try self.advance();
+                return .{ .merge = try self.merge() };
+            }
             return error.Syntax;
         }
 
@@ -5519,13 +5523,13 @@ pub fn Parser(comptime config: types.Config) type {
                         cte.materialized = 2;
                     }
                     try self.expectSymbol(.lparen);
-                    if (self.mode == .standard and (self.isWord("INSERT") or self.isWord("UPDATE") or self.isWord("DELETE"))) {
+                    if (self.mode == .standard and (self.isWord("INSERT") or self.isWord("UPDATE") or self.isWord("DELETE") or self.rawWord("merge"))) {
                         // Data-modifying WITH entry (B11): checked here, bound
                         // again from its offset. PostgreSQL: only at the top
                         // level of the statement (0A000).
                         cte.dml_nested = self.recursion != 1;
                         cte.dml_start = self.tokenStart();
-                        cte.dml = if (self.isWord("INSERT")) .insert else if (self.isWord("UPDATE")) .update else .delete;
+                        cte.dml = if (self.isWord("INSERT")) .insert else if (self.isWord("UPDATE")) .update else if (self.isWord("DELETE")) .delete else .merge;
                         try self.advance();
                         self.nested += 1;
                         defer self.nested -= 1;
@@ -5533,6 +5537,7 @@ pub fn Parser(comptime config: types.Config) type {
                             .insert => _ = try self.insert(),
                             .update => _ = try self.update(),
                             .delete => _ = try self.delete(),
+                            .merge => _ = try self.merge(),
                             .none => return error.Syntax,
                         }
                         self.pool.complex = true;
@@ -6280,7 +6285,7 @@ pub fn Parser(comptime config: types.Config) type {
         fn emptyTargetList(self: *const Self) bool {
             if (self.current.kind == .end) return true;
             if (self.isSymbol(.semicolon) or self.isSymbol(.rparen)) return true;
-            inline for (.{ "FROM", "WHERE", "GROUP", "HAVING", "WINDOW", "UNION", "INTERSECT", "EXCEPT", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "INTO" }) |word| {
+            inline for (.{ "FROM", "WHERE", "GROUP", "HAVING", "WINDOW", "UNION", "INTERSECT", "EXCEPT", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "INTO", "RETURNING" }) |word| {
                 if (self.isWord(word)) return true;
             }
             return false;
