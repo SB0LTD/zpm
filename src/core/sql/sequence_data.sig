@@ -120,7 +120,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             };
             var out: V.Text = .{};
             var builder = try V.Records.Builder.begin(&out, types.record_oid);
-            for (fields, parameter_fields) |*cell, field| try builder.append(types.dataTypeOf(field.ty), -1, cell);
+            for (&fields, parameter_fields) |*cell, field| try builder.append(types.dataTypeOf(field.ty), -1, cell);
             return .{ .record = out };
         }
     };
