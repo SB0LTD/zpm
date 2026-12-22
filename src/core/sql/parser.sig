@@ -9485,6 +9485,14 @@ pub fn Parser(comptime config: types.Config) type {
                 var schema: ?ast.Ident = null;
                 if (self.mode == .standard and self.isSymbol(.dot)) {
                     try self.advance();
+                    // `A.B.*` (columnref with a star third field):
+                    // schema.table.* or, in a SQL function,
+                    // function.parameter.* (sql_fn_post_column_ref).
+                    if (try self.takeSymbol(.star)) {
+                        const star = try self.pool.add(.{ .kind = .column, .star = true, .qualifier = column });
+                        ast.setColumnSchema(&self.pool.nodes[star], name);
+                        return star;
+                    }
                     const third = try self.identifier();
                     if (self.isSymbol(.dot)) {
                         try self.advance();

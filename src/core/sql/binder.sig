@@ -10682,7 +10682,8 @@ pub fn Binder(comptime config: types.Config) type {
                             report.append(.message, typeDisplayName(context.node(argument.a).ty));
                             continue;
                         }
-                        report.append(.message, typeDisplayName(argument.ty));
+                        var name_buffer: [64]u8 = undefined;
+                        report.append(.message, argumentTypeName(context, argument.ty, argument.typmod, &name_buffer));
                     }
                     // ParseFuncOrColumn's FUNCDETAIL_MULTIPLE (42725).
                     if (not_unique) {
@@ -10963,6 +10964,31 @@ pub fn Binder(comptime config: types.Config) type {
             };
             const name = operandTypeName(oid);
             if (name.len == 0) writer.print("{d}", .{oid}) catch {} else writer.writeAll(name) catch {};
+        }
+
+        /// format_type_be of an argument's type in funcname_signature_string:
+        /// a composite, enum, user range or user base value by its type's
+        /// name, anything else by its SQL name.
+        fn argumentTypeName(context: *const Context, ty: ast.Type, typmod: i32, out: *[64]u8) []const u8 {
+            if (typmod > 0) {
+                if (ty == .record) return valueTypeName(context, ty, typmod);
+                if (ty == .enum_value) return enumTypeName(context, typmod);
+                if (types.userBaseType(ty)) return castTypeName(context, ty, typmod, out);
+                if (types.userRangeType(ty)) {
+                    var writer: std.Io.Writer = .fixed(out);
+                    writeOperandTypeNameKinds(context, &writer, types.userRangeOid(types.dataTypeOf(ty), typmod), &.{ .range_type, .multirange_type });
+                    if (writer.end != 0) return out[0..writer.end];
+                }
+            }
+            return typeDisplayName(ty);
+        }
+
+        fn writeOperandTypeNameKinds(context: *const Context, writer: *std.Io.Writer, oid: u32, kinds: []const catalog_objects.Kind) void {
+            const user_types = compositeCatalog(context) orelse return;
+            for (kinds) |kind| {
+                if (user_types.byOid(kind, oid, context.snapshot)) |index| return writer.writeAll(user_types.items[index].name.slice()) catch {};
+                if (user_types.byOid(kind, oid - 1, context.snapshot)) |index| return writer.print("{s}[]", .{user_types.items[index].name.slice()}) catch {};
+            }
         }
 
         fn operandTypeName(oid: u32) []const u8 {
@@ -12802,7 +12828,9 @@ pub fn Binder(comptime config: types.Config) type {
             var column_buffer: [64]u8 = undefined;
             var value_buffer: [64]u8 = undefined;
             const builder = if (expressionStart(context, id)) |offset| failAt(context, error.TypeMismatch, offset) else fail(context, error.TypeMismatch);
-            return builder.message("column \"{s}\" is of type {s} but expression is of type {s}", .{ column.name.slice(), typeNameText(target, &column_buffer), typeNameText(ty, &value_buffer) })
+            // A composite value is named by its type (format_type_be).
+            const shown = if (ty == .record) valueTypeName(context, ty, context.node(id).typmod) else typeNameText(ty, &value_buffer);
+            return builder.message("column \"{s}\" is of type {s} but expression is of type {s}", .{ column.name.slice(), typeNameText(target, &column_buffer), shown })
                 .hint("You will need to rewrite or cast the expression.", .{}).raise();
         }
 
@@ -17634,6 +17662,36 @@ pub fn Binder(comptime config: types.Config) type {
         /// `t.*` outside a select list's top level: the whole row of `t`.
         fn bindStarRow(context: *const Context, scope: *const Scope, n: *ast.Node) Error!void {
             const wanted = toName(context, n.qualifier);
+            if (ast.columnSchema(n)) |schema_ident| {
+                // `schema.table.*`: an unaliased relation of that schema.
+                var outer: ?*const Scope = scope;
+                var depth: u8 = 0;
+                while (outer) |s| : ({
+                    outer = s.parent;
+                    depth += 1;
+                }) {
+                    for (s.rels[s.rel_first..s.rel_count], s.rel_first..) |*rel, index| {
+                        if (!types.same(rel.name.slice(), wanted.slice()) or !relationInSchema(context, rel, schema_ident)) continue;
+                        return bindWholeRow(context, scope, n, s, depth, index);
+                    }
+                }
+                // sql_fn_post_column_ref: `function.parameter.*`, the
+                // parameter's whole row.
+                const variables = context.variables orelse return error.TableNotFound;
+                if (variables.routine_name.len == 0 or !types.same(toName(context, schema_ident).slice(), variables.routine_name.slice())) return error.TableNotFound;
+                const star = (try variableStar(context, null, n)) orelse return error.TableNotFound;
+                var head: u16 = none;
+                var last: u16 = none;
+                for (0..star.count) |index| {
+                    const field_id = try variableStarItem(context, star, index);
+                    if (last == none) head = field_id else context.node(last).next = field_id;
+                    last = field_id;
+                }
+                const next = n.next;
+                const name = n.name;
+                n.* = .{ .kind = .row_constructor, .b = head, .next = next, .name = name };
+                return bindRecordValue(context, scope, nodeIndex(context, n));
+            }
             var current: ?*const Scope = scope;
             var level: u8 = 0;
             while (current) |s| : ({
@@ -17864,7 +17922,12 @@ pub fn Binder(comptime config: types.Config) type {
         /// width must match (42601). Ordering operators stay 0A000.
         fn typeRowInSubquery(context: *const Context, scope: *const Scope, n: *ast.Node) Error!void {
             const plans = context.plans orelse return error.UnsupportedStatement;
-            if (n.op != .eq) return error.UnsupportedStatement;
+            // `=` / `<>` compare rows field by field; `<` `<=` `>` `>=` as
+            // a RowCompareExpr (make_row_comparison_op).
+            switch (n.op) {
+                .eq, .ne, .lt, .le, .gt, .ge => {},
+                else => return error.UnsupportedStatement,
+            }
             try bindRowFields(context, scope, n.a);
             const plan_id = try bindPlan(context, @intCast(n.integer), scope, scope.ctes, false);
             n.integer = plan_id;

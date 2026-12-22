@@ -408,6 +408,10 @@ fn compositeResults() !void {
     try fails("SELECT rc5d()", error.InvalidTextRepresentation);
     try run("CREATE FUNCTION rc5e() RETURNS TEXT LANGUAGE plpgsql AS $$DECLARE r rpt; BEGIN r := ROW(7,'w')::rpt; RETURN r::text; END$$");
     try expect("SELECT rc5e()", "(7,w)");
+    // sql_fn_post_column_ref: `function.parameter.*` (rowtypes' fcompos3).
+    try run("CREATE FUNCTION rf1(v rpt) RETURNS INT LANGUAGE SQL AS $$SELECT (v).x$$");
+    try run("CREATE FUNCTION rf3(v rpt) RETURNS INT LANGUAGE SQL AS $$SELECT rf1(rf3.v.*)$$");
+    try expect("SELECT rf3(ROW(4,'q'))", "4");
     try sameState(&.{ "SELECT * FROM rb1(3)", "SELECT rb2(2)", "SELECT * FROM rd2()", "SELECT * FROM rc3()" });
 }
 
