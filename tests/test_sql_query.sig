@@ -371,6 +371,58 @@ fn joins() !void {
     try rejects(&db, &r, "SELECT n FROM t UNION SELECT k FROM w ORDER BY n + 1", error.UnsupportedStatement);
 }
 
+/// LIMIT / OFFSET on a WITH RECURSIVE body (SQLite's recursive-CTE LIMIT,
+/// a superset of PostgreSQL, which refuses it): the recursion stops once
+/// OFFSET + LIMIT rows were made and the rows after OFFSET are the CTE's.
+/// Expressions and parameters are evaluated once per execution. ORDER BY
+/// there (SQLite's queue order), WITH TIES and SEARCH / CYCLE with a LIMIT
+/// stay refused (0A000); a LIMIT is never ignored.
+fn recursiveLimits() !void {
+    var db: DB = .{};
+    var r: DB.Result = .{};
+    try base(&db, &r);
+    // Constant LIMIT: an unbounded recursion ends after 3 rows.
+    try expect(&db, &r, "WITH RECURSIVE c(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM c LIMIT 3) SELECT i FROM c ORDER BY i", "0;1;2");
+    // An expression LIMIT (was ignored: the recursion filled the workspace).
+    try expect(&db, &r, "WITH RECURSIVE c(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM c LIMIT abs(3)) SELECT count(*) FROM c", "3");
+    // OFFSET rows feed the recursion but are not output.
+    try expect(&db, &r, "WITH RECURSIVE c(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM c LIMIT 3 OFFSET 2) SELECT i FROM c ORDER BY i", "2;3;4");
+    try expect(&db, &r, "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 5 OFFSET 2) SELECT i FROM c ORDER BY i", "3;4;5");
+    try expect(&db, &r, "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 5 OFFSET 9) SELECT count(*) FROM c", "0");
+    // LIMIT 0: no row, the recursion never runs.
+    try expect(&db, &r, "WITH RECURSIVE c(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM c LIMIT 0) SELECT count(*) FROM c", "0");
+    try expect(&db, &r, "WITH RECURSIVE c(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM c LIMIT abs(0)) SELECT count(*) FROM c", "0");
+    // A LIMIT above the WHERE stop changes nothing; no LIMIT is unchanged.
+    try expect(&db, &r, "WITH RECURSIVE c(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM c WHERE i < 4 LIMIT 100) SELECT count(*), sum(i) FROM c", "5|10");
+    try expect(&db, &r, "WITH RECURSIVE c(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM c WHERE i < 4) SELECT count(*), sum(i) FROM c", "5|10");
+    // A seed larger than the LIMIT is cut; UNION (distinct) counts new rows.
+    try expect(&db, &r, "WITH RECURSIVE c(x) AS (SELECT id FROM t UNION ALL SELECT x + 10 FROM c LIMIT 2) SELECT count(*) FROM c", "2");
+    try expect(&db, &r, "WITH RECURSIVE c(x) AS (SELECT id FROM t UNION ALL SELECT x + 10 FROM c LIMIT 7) SELECT count(*), max(x) > 10 FROM c", "7|t");
+    try expect(&db, &r, "WITH RECURSIVE c(x) AS (SELECT 1 UNION SELECT (x % 3) + 1 FROM c LIMIT 2) SELECT x FROM c ORDER BY x", "1;2");
+    // A parameter LIMIT, evaluated again on every execution.
+    try db.execute("PREPARE rl(int) AS WITH RECURSIVE c(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM c LIMIT $1) SELECT count(*), max(i) FROM c", &r);
+    try expect(&db, &r, "EXECUTE rl(4)", "4|3");
+    try expect(&db, &r, "EXECUTE rl(2)", "2|1");
+    try rejects(&db, &r, "EXECUTE rl(-1)", error.InvalidRowCountInLimit);
+    try db.execute("PREPARE ro(int, int) AS WITH RECURSIVE c(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM c LIMIT $1 OFFSET $2) SELECT min(i), max(i) FROM c", &r);
+    try expect(&db, &r, "EXECUTE ro(3, 5)", "5|7");
+    // galaxy-macho's shape: index rows bounded by a parameter feed an INSERT.
+    try db.execute("CREATE TABLE z (k INTEGER)", &r);
+    try db.execute("PREPARE ins(int) AS WITH RECURSIVE idx(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM idx LIMIT $1), input(v) AS (SELECT i * 2 FROM idx) INSERT INTO z SELECT v FROM input", &r);
+    try db.execute("EXECUTE ins(3)", &r);
+    try expect(&db, &r, "SELECT k FROM z ORDER BY k", "0;2;4");
+    // Still refused (0A000), never ignored.
+    try rejects(&db, &r, "WITH RECURSIVE c(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM c ORDER BY 1 LIMIT 3) SELECT count(*) FROM c", error.UnsupportedStatement);
+    try rejects(&db, &r, "WITH RECURSIVE c(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM c LIMIT 3) SEARCH DEPTH FIRST BY i SET o SELECT count(*) FROM c", error.UnsupportedStatement);
+    try rejects(&db, &r, "WITH RECURSIVE c(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM c LIMIT -1) SELECT count(*) FROM c", error.InvalidRowCountInLimit);
+    try rejects(&db, &r, "SELECT (WITH RECURSIVE c(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM c LIMIT t.id) SELECT count(*) FROM c) FROM t", error.UnsupportedStatement);
+    // A WITH RECURSIVE entry that never refers to itself, a plain CTE and a
+    // FROM subquery honour expression counts too.
+    try expect(&db, &r, "WITH RECURSIVE s(x) AS (SELECT 1 UNION ALL SELECT 2 LIMIT abs(1)) SELECT count(*) FROM s", "1");
+    try expect(&db, &r, "WITH s AS (SELECT id FROM t ORDER BY id LIMIT abs(2) OFFSET abs(1)) SELECT id FROM s ORDER BY id", "2;3");
+    try expect(&db, &r, "SELECT count(*) FROM (SELECT id FROM t LIMIT abs(2)) s", "2");
+}
+
 fn transactions() !void {
     var db: DB = .{};
     var r: DB.Result = .{};
@@ -418,6 +470,7 @@ pub fn main(init: std.process.Init) !void {
     try joins();
     try transactions();
     try capacity();
+    try recursiveLimits();
     var buffer: [200]u8 = undefined;
     const report = try std.fmt.bufPrint(&buffer, "{{\"suite\":\"sql-query\",\"pass\":true,\"assertions\":{d},\"database_bytes\":{d},\"big_bytes\":{d},\"work_rows\":{d}}}\n", .{ assertions, DB.storageBytes(), Big.storageBytes(), Big.work_rows });
     try std.Io.File.stdout().writeStreamingAll(init.io, report);
