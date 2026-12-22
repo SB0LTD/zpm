@@ -4636,6 +4636,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .xid8cmp => return builtinSignature(context, n, args[0..count], &[_]T{ .xid8, .xid8 }, .int4),
                 .gist_translate_cmptype_common => return builtinSignature(context, n, args[0..count], &[_]T{.int4}, .int2),
                 .textcat => return builtinSignature(context, n, args[0..count], &[_]T{ .text, .text }, .text),
+                .int4mul => return builtinSignature(context, n, args[0..count], &[_]T{ .int4, .int4 }, .int4),
                 // Extension functions (B11 wave 7).
                 .digest => {
                     if (count != 2) return error.UndefinedFunction;

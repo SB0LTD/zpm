@@ -131,6 +131,9 @@ pub const Fn = enum(u8) {
     // textcat(text, text) -> text (varlena.c; textcat is `||`'s
     // function, strict; near lane r13, create_index's functional index).
     textcat,
+    // int4mul(int4, int4) -> int4 (int.c; `*`'s function, strict; query
+    // lane r14, tsrf's int4mul(generate_series(1,2), 10)).
+    int4mul,
     // Types lane (functions_types.sig): bit strings, bytea bits and bytes,
     // float specials, bool and money support, parse_ident and the hash
     // functions (type_hash: the family in `integer` bits 16-24). Keep
@@ -230,6 +233,7 @@ const entries = [_]Entry{
     .{ .name = "pg_column_is_updatable", .f = .pg_column_is_updatable },
     .{ .name = "gist_translate_cmptype_common", .f = .gist_translate_cmptype_common },
     .{ .name = "textcat", .f = .textcat },
+    .{ .name = "int4mul", .f = .int4mul },
 };
 
 /// The built-in of an (unqualified or pg_catalog-qualified) call name.
@@ -1486,6 +1490,12 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                     text.out.add(textOf(&cells[0])) catch |err| return text.failure(err);
                     text.out.add(textOf(&cells[1])) catch |err| return text.failure(err);
                     return .{ .text = try text.finish(ctx.session) };
+                },
+                .int4mul => {
+                    // int4mul: "integer out of range" (22003) on overflow.
+                    const product = @as(i64, cells[0].integer) * @as(i64, cells[1].integer);
+                    if (product < -2147483648 or product > 2147483647) return error.IntegerOverflow;
+                    return .{ .integer = product };
                 },
                 .uuid_extract_version => return if (uuidVersion(&cells[0].uuid)) |version| .{ .integer = version } else .null_value,
                 .uuid_extract_timestamp => return if (uuidTimestamp(&cells[0].uuid)) |us| .{ .timestamptz = us } else .null_value,
