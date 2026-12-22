@@ -199,6 +199,11 @@ pub const DomainHook = struct {
     enum_keys: ?*const fn (ptr: *anyopaque, type_oid: u32, out: []u64) Error!usize = null,
     /// The pg_enum OID of an enum value (hashenum); null: unavailable.
     enum_oid: ?*const fn (ptr: *anyopaque, type_oid: u32, key: u64) Error!u32 = null,
+    /// A value of user base type `type_oid` read by its input function into
+    /// `out` (a Values(config).Cell of its representation); false: the
+    /// representation's own input reads it (test builds' regression-library
+    /// input functions only).
+    base_input: ?*const fn (ptr: *anyopaque, type_oid: u32, input: []const u8, out: *anyopaque) Error!bool = null,
 };
 
 /// A value becoming a value of user type `oid` (a domain or a domain's
@@ -2193,8 +2198,10 @@ pub fn Io(comptime config: types.Config) type {
         }
 
         pub fn parse(ty: Type, typmod: i32, input: []const u8, session: *const Session) Error!V.Cell {
-            // A user base type reads its representation (round 4, ddl lane).
-            if (types.userBaseType(ty)) return parse(types.userBaseReprType(ty), -1, input, session);
+            // A user base type reads its representation (round 4, ddl lane),
+            // or goes through its input function when the host has one
+            // (base_input; the typmod is the base type's OID).
+            if (types.userBaseType(ty)) return parseBase(ty, typmod, input, session);
             const cell: V.Cell = switch (ty) {
                 .int2, .int4, .int8 => .{ .integer = blk: {
                     const value = try expr.parseInteger(input, if (ty == .int2) .int4 else ty);
@@ -2429,7 +2436,7 @@ pub fn Io(comptime config: types.Config) type {
         /// -1 to the input function and then applies the explicit length
         /// coercion, so VARCHAR/CHAR truncate here instead of raising 22001.
         pub fn parseCast(ty: Type, typmod: i32, input: []const u8, session: *const Session) Error!V.Cell {
-            if (types.userBaseType(ty)) return parse(types.userBaseReprType(ty), -1, input, session);
+            if (types.userBaseType(ty)) return parseBase(ty, typmod, input, session);
             // An enum's typmod is its type (domains lane).
             if (types.enumType(ty)) return parse(ty, typmod, input, session);
             if (ty == .varchar or ty == .bpchar) {
@@ -2438,6 +2445,47 @@ pub fn Io(comptime config: types.Config) type {
             }
             // interval_in reads a bare number in the typmod's last field.
             return applyTypmodExplicitIn(try parse(ty, if (ty == .interval) typmod else -1, input, session), ty, typmod, spillRegion(session));
+        }
+
+        /// A user base value (or an array of them) of base type `typmod`:
+        /// the host's input function (DomainHook.base_input) when it has
+        /// one for that type, element by element for an array; else the
+        /// representation's input.
+        noinline fn parseBase(ty: Type, typmod: i32, input: []const u8, session: *const Session) Error!V.Cell {
+            const repr = types.userBaseReprType(ty);
+            const hook = session.domains orelse return parse(repr, -1, input, session);
+            const base_input = hook.base_input orelse return parse(repr, -1, input, session);
+            if (typmod <= 0) return parse(repr, -1, input, session);
+            const type_oid: u32 = @intCast(typmod);
+            if (!types.isArray(ty)) {
+                var cell: V.Cell = undefined;
+                if (try base_input(hook.ptr, type_oid, input, @ptrCast(&cell))) return cell;
+                return parse(repr, -1, input, session);
+            }
+            // array_in: every element through the element type's input.
+            const parsed = try parse(repr, -1, input, session);
+            if (parsed != .array) return parsed;
+            const bytes = parsed.array.slice();
+            const shape = V.Arrays.shape(bytes);
+            var out: V.Text = .{};
+            var writer = try arrayWriter(&out, &shape, session);
+            errdefer writer.discard();
+            var reader = V.Arrays.Reader.init(bytes);
+            var element: V.Cell = undefined;
+            while (reader.next(&element)) {
+                if (element == .null_value) {
+                    try writer.append(&element);
+                    continue;
+                }
+                var read: V.Cell = undefined;
+                if (!try base_input(hook.ptr, type_oid, element.text.slice(), @ptrCast(&read))) {
+                    writer.discard();
+                    return parsed;
+                }
+                try writer.append(&read);
+            }
+            try finishArray(&writer, session);
+            return .{ .array = out };
         }
 
         /// A cast to or from a user base type (round 4, ddl lane): the
@@ -2811,7 +2859,11 @@ pub fn Io(comptime config: types.Config) type {
         pub fn cast(cell: V.Cell, from: Type, to: Type, typmod: i32, session: *const Session) Error!V.Cell {
             if (cell == .null_value) return .null_value;
             if (from == to and typmod < 0) return cell;
-            if (types.userBaseType(from) or types.userBaseType(to)) return castBase(cell, from, to, session);
+            if (types.userBaseType(from) or types.userBaseType(to)) {
+                // A string to a user base type: its input function (CoerceViaIO).
+                if (!types.userBaseType(from) and stringType(from) and cell == .text) return parseBase(to, typmod, cell.text.slice(), session);
+                return castBase(cell, from, to, session);
+            }
             if (cell == .pg_internal_char) {
                 if (to == .int4) return .{ .integer = @as(i8, @bitCast(cell.pg_internal_char)) };
                 if (to == .bpchar) return characterCell(&.{cell.pg_internal_char}, .bpchar, typmod, .explicit, null);
