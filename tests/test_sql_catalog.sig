@@ -307,6 +307,41 @@ fn tablespaceObjects() !void {
     try run("RESET search_path");
 }
 
+/// CREATE / DROP ACCESS METHOD and CREATE ... USING (near lane, round
+/// 14): create_am.out's handler checks and messages, pg_am rows,
+/// pg_class.relam, the dependency check and change-record replay.
+fn accessMethodObjects() !void {
+    db = .{};
+    try failsAt("CREATE ACCESS METHOD bogus TYPE INDEX HANDLER int4in", error.UndefinedFunction, "function int4in(internal) does not exist", 0);
+    try failsAt("CREATE ACCESS METHOD bogus TYPE INDEX HANDLER heap_tableam_handler", error.WrongObjectType, "function heap_tableam_handler must return type index_am_handler", 0);
+    try failsAt("CREATE ACCESS METHOD bogus TYPE TABLE HANDLER bthandler", error.WrongObjectType, "function bthandler must return type table_am_handler", 0);
+    try run("CREATE ACCESS METHOD heap2 TYPE TABLE HANDLER heap_tableam_handler");
+    try failsAt("CREATE ACCESS METHOD heap2 TYPE TABLE HANDLER heap_tableam_handler", error.DuplicateObject, "access method \"heap2\" already exists", 0);
+    try expect("SELECT amname, amhandler, amtype FROM pg_am where amtype = 't' ORDER BY 1, 2", "heap|heap_tableam_handler|t;heap2|heap_tableam_handler|t");
+    try run("CREATE TABLE am_heap2(f1 int) USING heap2");
+    try run("INSERT INTO am_heap2 VALUES (1)");
+    try expect("SELECT f1 FROM am_heap2", "1");
+    try run("CREATE TABLE am_heap(f1 int) USING heap");
+    try expect("SELECT c.relname, a.amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE c.relname LIKE 'am_heap%' ORDER BY 1", "am_heap|heap;am_heap2|heap2");
+    try expect("SELECT reloptions FROM pg_class WHERE relname = 'am_heap2'", "NULL");
+    try failsAt("CREATE TABLE i_am_a_failure() USING i_do_not_exist_am", error.UndefinedObject, "access method \"i_do_not_exist_am\" does not exist", 0);
+    try failsAt("CREATE TABLE i_am_a_failure() USING \"btree\"", error.WrongObjectType, "access method \"btree\" is not of type TABLE", 0);
+    try failsAt("DROP ACCESS METHOD heap2", error.DependentObjects, "cannot drop access method heap2 because other objects depend on it", 0);
+    try failsAt("DROP ACCESS METHOD heap", error.DependentObjects, "cannot drop access method heap because it is required by the database system", 0);
+    try run("DROP TABLE am_heap2");
+    try run("DROP ACCESS METHOD heap2");
+    try run("DROP ACCESS METHOD IF EXISTS heap2");
+    try failsAt("DROP ACCESS METHOD heap2", error.UndefinedObject, "access method \"heap2\" does not exist", 0);
+    try expect("SELECT count(*) FROM pg_am WHERE amname = 'heap2'", "0");
+    // Replay keeps the method and the relation's relam.
+    primary = .{};
+    replica = .{};
+    try replicated("CREATE ACCESS METHOD heap3 TYPE TABLE HANDLER heap_tableam_handler");
+    try replicated("CREATE TABLE am_replayed(f1 int) USING heap3");
+    try expectOn(&replica, "SELECT a.amname, a.amtype FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE c.relname = 'am_replayed'", "heap3|t");
+    db = .{};
+}
+
 fn conversionDiscovery() !void {
     try expect("SELECT tableoid,oid,conname,connamespace,conowner FROM pg_conversion", "");
     try expect("SELECT 'pg_catalog.pg_conversion'::regclass::oid, count(*) FROM pg_catalog.pg_conversion", "2607|0");
@@ -607,6 +642,7 @@ pub fn main(init: std.process.Init) !void {
     try relationMetadata();
     try regprocInput();
     try collationMetadata();
+    try accessMethodObjects();
     var buffer: [160]u8 = undefined;
     const report = try std.fmt.bufPrint(&buffer, "{{\"suite\":\"sql-catalog\",\"pass\":true,\"assertions\":{d},\"database_bytes\":{d}}}\n", .{ assertions, DB.storageBytes() });
     try std.Io.File.stdout().writeStreamingAll(init.io, report);

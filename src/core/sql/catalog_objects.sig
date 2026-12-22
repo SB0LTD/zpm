@@ -203,6 +203,12 @@ pub const Kind = enum(u8) { role = 1, member = 2, acl = 3, relation = 4, policy 
     /// text (`name=value` entries). Only in-place tablespaces: a RAM
     /// database keeps no relation files, so placement changes nothing.
     tablespace = 160,
+    // Near lane (round 14): kind 161.
+    /// A user access method (pg_am row; CREATE ACCESS METHOD): oid, name,
+    /// amtype ('t' table, 'i' index) in `flags`, the handler function in
+    /// `grantee` (a built-in handler: heap_tableam_handler, bthandler ...).
+    /// pg_am has no owner and no namespace.
+    access_method = 161,
     _ };
 
 pub fn encodeMember(words: []const u32, out: []u8) usize {
@@ -1127,6 +1133,10 @@ pub const Tablespace = struct {
 /// DROP TABLESPACE [IF EXISTS] name (one name, no CASCADE).
 pub const DropTablespace = struct { name: Ident = .{}, if_exists: bool = false };
 
+/// CREATE ACCESS METHOD name TYPE {TABLE | INDEX} HANDLER function
+/// (CreateAmStmt).
+pub const AccessMethod = struct { name: Ident = .{}, table: bool = false, handler: Qualified = .{} };
+
 pub const Server = struct {
     name: Ident = .{},
     if_not_exists: bool = false,
@@ -1395,6 +1405,9 @@ pub const Statement = union(enum) {
     drop_fdw: Drop,
     create_tablespace: Tablespace,
     drop_tablespace: DropTablespace,
+    /// CREATE / DROP ACCESS METHOD (round 14, near lane).
+    create_access_method: AccessMethod,
+    drop_access_method: Drop,
     /// ALTER FOREIGN DATA WRAPPER / SERVER (round 6, catalog lane).
     alter_foreign: AlterForeign,
     /// CREATE / ALTER / DROP USER MAPPING (round 6, catalog lane).
@@ -1578,6 +1591,16 @@ fn parseStatement(p: *Parser, source: []const u8, dialect: types.Dialect) Error!
         }
         if (try p.take("server")) return .{ .create_server = try p.server() };
         if (dialect == .postgres and try p.take("tablespace")) return .{ .create_tablespace = try p.tablespace() };
+        if (dialect == .postgres and try p.take("access")) {
+            try p.expect("method");
+            var out: AccessMethod = .{ .name = try p.ident() };
+            try p.expect("type");
+            if (try p.take("table")) out.table = true else try p.expect("index");
+            try p.expect("handler");
+            out.handler = try p.qualified();
+            try p.finish();
+            return .{ .create_access_method = out };
+        }
         if (try p.take("publication")) return .{ .create_publication = try p.publication() };
         if (dialect == .postgres and try p.take("statistics")) return .{ .create_statistics = try p.statistics() };
         if (p.word("subscription")) return error.UnsupportedStatement;
@@ -1725,6 +1748,10 @@ fn parseStatement(p: *Parser, source: []const u8, dialect: types.Dialect) Error!
             out.name = try p.ident();
             try p.finish();
             return .{ .drop_tablespace = out };
+        }
+        if (dialect == .postgres and try p.take("access")) {
+            try p.expect("method");
+            return .{ .drop_access_method = try p.dropList() };
         }
         if (try p.take("publication")) return .{ .drop_publication = try p.dropList() };
         if (try p.take("extension")) return .{ .drop_extension = try p.dropList() };
@@ -4067,7 +4094,7 @@ pub fn Objects(comptime config: types.Config) type {
         pub fn sameKey(a: *const Object, b: *const Object) bool {
             if (a.kind != b.kind) return false;
             return switch (a.kind) {
-                .role, .policy, .fdw, .server, .publication, .statistics, .user_mapping, .tablespace => a.oid == b.oid,
+                .role, .policy, .fdw, .server, .publication, .statistics, .user_mapping, .tablespace, .access_method => a.oid == b.oid,
                 .publication_table, .publication_schema => a.oid == b.oid and a.target == b.target and a.grantee == b.grantee,
                 .index_inherits => a.target == b.target,
                 .domain, .enum_type, .composite_type, .collation, .domain_constraint, .range_type, .multirange_type, .base_type => a.oid == b.oid and a.target == b.target,
@@ -4661,6 +4688,7 @@ pub fn Objects(comptime config: types.Config) type {
                 raw == @intFromEnum(Kind.collation) or (raw >= first_domain_kind and raw <= last_domain_kind) or
                 raw == @intFromEnum(Kind.extension) or raw == @intFromEnum(Kind.range_type) or raw == @intFromEnum(Kind.multirange_type) or raw == @intFromEnum(Kind.base_type) or
                 raw == @intFromEnum(Kind.user_mapping) or raw == @intFromEnum(Kind.index_inherits) or
+                raw == @intFromEnum(Kind.tablespace) or raw == @intFromEnum(Kind.access_method) or
                 (raw >= first_ddl_kind and raw <= last_ddl_kind) or raw == @intFromEnum(Kind.event_trigger) or raw == @intFromEnum(Kind.operator) or raw == @intFromEnum(Kind.amop) or raw == @intFromEnum(Kind.amproc);
             if (!known) return error.InvalidChangeRecord;
             return @enumFromInt(raw);
@@ -4681,6 +4709,7 @@ pub fn Objects(comptime config: types.Config) type {
         fn checkKey(o: *const Object) Error!void {
             const ok = switch (o.kind) {
                 .role, .fdw, .publication, .tablespace => o.oid != 0 and o.target == 0 and o.grantee == 0 and o.sub == 0,
+                .access_method => o.oid != 0 and o.target == 0 and o.sub == 0,
                 .policy, .server => o.oid != 0 and o.grantee == 0 and o.sub == 0,
                 .user_mapping => o.oid >= first_oid and o.target != 0 and o.sub == 0,
                 .domain, .enum_type, .composite_type, .collation, .domain_constraint, .range_type, .multirange_type, .base_type => o.oid != 0 and o.target != 0 and o.grantee == 0 and o.sub == 0,
@@ -4825,6 +4854,7 @@ pub fn Objects(comptime config: types.Config) type {
                     settingEntriesValid(o.textSlice()),
                 .publication => has_name and o.flags & ~@as(u32, 63) == 0 and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0 and o.owner != 0,
                 .tablespace => has_name and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.split == 0 and o.owner != 0 and settingEntriesValid(o.textSlice()),
+                .access_method => has_name and (o.flags == 't' or o.flags == 'i') and o.grantee != 0 and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0 and o.owner == 0,
                 .statistics => has_name and o.flags != 0 and o.flags & ~all_statistics_kinds == 0 and o.grant_flags == 0 and o.role_count == 0 and
                     o.owner != 0 and o.split == o.text_len and o.text_len >= 2 and o.text_len <= statistics_columns,
                 // A table's column list (prattrs): two-byte attnums.

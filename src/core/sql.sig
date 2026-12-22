@@ -6447,21 +6447,6 @@ pub fn Database(comptime config: Config) type {
             return false;
         }
 
-        /// DROP ACCESS METHOD: the built-in methods are pinned (2BP01);
-        /// no other exists (42704, a NOTICE with IF EXISTS).
-        noinline fn dropAccessMethod(self: *Self, drop: P.DropAccessMethod, result: *Result) Error!void {
-            // Runs before statementHooks: the session's current role, not
-            // the previous statement's (SET SESSION AUTHORIZATION).
-            self.installRole();
-            const name = drop.name.slice();
-            for (catalog_module.access_methods) |am| if (types.same(am.name, name))
-                return self.raiseWith(error.DependentObjects).message("cannot drop access method {s} because it is required by the database system", .{am.name}).raise();
-            if (!drop.if_exists) return self.raiseWith(error.UndefinedObject).message("access method \"{s}\" does not exist", .{name}).raise();
-            self.notice(.notice).message("access method \"{s}\" does not exist, skipping", .{name}).send();
-            result.clear(0);
-            result.command = .drop_access_method;
-        }
-
         noinline fn databaseCommand(self: *Self, command: P.DatabaseCommand, result: *Result) Error!void {
             // Runs before statementHooks: check the session's current role,
             // not the previous statement's (create_role: CREATE DATABASE
@@ -6539,7 +6524,6 @@ pub fn Database(comptime config: Config) type {
             // store holds one database.
             if (options.mode == .standard and self.dialect == .postgres and !options.@"resume" and ddlLead(source)) {
                 if (P.parseDatabaseCommand(source, .{ .dialect = .postgres }) catch null) |command| return self.databaseCommand(command, result);
-                if (P.parseDropAccessMethod(source) catch null) |drop| return self.dropAccessMethod(drop, result);
             }
             // Routine statements (B11 wave 3) have their own grammar.
             const routine = options.mode == .standard and R.classify(source) != null;
@@ -7007,6 +6991,7 @@ pub fn Database(comptime config: Config) type {
                         };
                     }
                     try self.temporaryView(definition, snap);
+                    if (definition.extras.relkind == 'r' or definition.extras.relkind == 'p' or definition.extras.relkind == 'm') try self.tableAccessMethod(definition, snap);
                     const created = try self.createTable(slot, definition, snap, source);
                     if (definition.like_comments_from != 0) try self.copyLikeComments(slot, definition, snap);
                     // CREATE TABLE ... PARTITION OF: its indexes attach to
@@ -12085,6 +12070,14 @@ pub fn Database(comptime config: Config) type {
                 .drop_tablespace => |*spec| blk: {
                     try self.dropTablespace(slot, source, spec, snap);
                     break :blk .drop_tablespace;
+                },
+                .create_access_method => |*spec| blk: {
+                    try self.createAccessMethod(slot, source, spec, snap);
+                    break :blk .create_access_method;
+                },
+                .drop_access_method => |*spec| blk: {
+                    try self.dropAccessMethods(slot, source, spec, snap);
+                    break :blk .drop_access_method;
                 },
                 .alter_foreign => |*spec| blk: {
                     try self.alterForeign(slot, source, spec, snap);
@@ -21989,6 +21982,143 @@ pub fn Database(comptime config: Config) type {
             self.objectDelete(slot, index, snap);
         }
 
+        // ---- CREATE / DROP ACCESS METHOD (round 14, near lane) ---------
+
+        /// CREATE ACCESS METHOD (CreateAccessMethod, its order of checks):
+        /// a superuser names a built-in handler of the right type. The new
+        /// method works as the handler's built-in one.
+        fn createAccessMethod(self: *Self, slot: u16, source: []const u8, spec: *const CO.AccessMethod, snap: Snapshot) Error!void {
+            var object: O.Object = .{ .kind = .access_method, .flags = if (spec.table) 't' else 'i' };
+            try object.setName(objectName(source, spec.name).slice());
+            const name = object.name.slice();
+            if (!self.privilegedRole(snap)) return self.raiseWith(error.InsufficientPrivilege).message("permission denied to create access method \"{s}\"", .{name})
+                .hint("Must be superuser to create an access method.", .{}).raise();
+            var latest = snap;
+            latest.csn = self.csn;
+            if (self.accessMethodNamed(name, latest) != null) return self.raiseWith(error.DuplicateObject).message("access method \"{s}\" already exists", .{name}).raise();
+            // lookup_am_handler_func: a function (internal) returning the
+            // type's handler pseudo-type.
+            const handler_name = objectName(source, spec.handler.name);
+            const schema = if (spec.handler.has_schema) objectName(source, spec.handler.schema) else Name{};
+            const in_catalog = !spec.handler.has_schema or types.same(schema.slice(), "pg_catalog");
+            const handler = for (catalog_module.access_methods) |am| {
+                if (in_catalog and types.same(am.handler_name, handler_name.slice())) break am;
+            } else {
+                if (spec.handler.has_schema) return self.raiseWith(error.UndefinedFunction).message("function {s}.{s}(internal) does not exist", .{ schema.slice(), handler_name.slice() }).raise();
+                return self.raiseWith(error.UndefinedFunction).message("function {s}(internal) does not exist", .{handler_name.slice()}).raise();
+            };
+            const expected: u32 = if (spec.table) 269 else 325;
+            if (handler.result != expected)
+                return self.raiseWith(error.WrongObjectType).message("function {s} must return type {s}", .{ handler.handler_name, if (spec.table) "table_am_handler" else "index_am_handler" }).raise();
+            object.grantee = handler.handler;
+            if (self.catalog_objects.pendingConflict(&object, snap)) |other| return self.objectPark(slot, other);
+            try self.reserveWrites(slot, 1);
+            _ = try self.objectInsert(slot, &object, true, snap);
+        }
+
+        const AccessMethodFound = struct { oid: u32, kind: u8, user: ?usize = null };
+
+        /// An access method by name (pg_am's AMNAME): built-in or user.
+        fn accessMethodNamed(self: *const Self, name: []const u8, snap: Snapshot) ?AccessMethodFound {
+            for (catalog_module.access_methods) |am| if (types.same(am.name, name)) return .{ .oid = am.oid, .kind = am.kind };
+            const index = self.catalog_objects.byName(.access_method, 0, name, snap) orelse return null;
+            const o = &self.catalog_objects.items[index];
+            return .{ .oid = o.oid, .kind = @intCast(o.flags), .user = index };
+        }
+
+        /// pg_class.relam of a relation with a USING method other than
+        /// heap (0: the relkind's default).
+        fn relationAccessMethod(self: *const Self, oid: u32) u32 {
+            const text = self.relSetting(oid, rel_settings.access_method_key) orelse return 0;
+            return std.fmt.parseInt(u32, text, 10) catch 0;
+        }
+
+        /// get_table_am_oid for CREATE TABLE / MATERIALIZED VIEW ... USING:
+        /// the binder's name item becomes the method's OID item (none for a
+        /// plain relation's heap). A partition without USING takes its
+        /// parent's method (DefineRelation).
+        fn tableAccessMethod(self: *Self, create: *B.Create, snap: Snapshot) Error!void {
+            const list = create.extras.reloptions.slice();
+            var bytes: [S.reloptions_capacity]u8 = undefined;
+            var next: rel_settings.Builder = .{ .out = &bytes };
+            var digits: [16]u8 = undefined;
+            if (rel_settings.find(list, rel_settings.access_method_name_key)) |name| {
+                const found = self.accessMethodNamed(name, snap) orelse
+                    return self.raiseWith(error.UndefinedObject).message("access method \"{s}\" does not exist", .{name}).raise();
+                if (found.kind != 't') return self.raiseWith(error.WrongObjectType).message("access method \"{s}\" is not of type {s}", .{ name, "TABLE" }).raise();
+                var cleared: [S.reloptions_capacity]u8 = undefined;
+                var without: rel_settings.Builder = .{ .out = &cleared };
+                try rel_settings.put(list, rel_settings.access_method_name_key, null, &without);
+                const keep = found.oid != catalog_module.heap_access_method or create.extras.relkind == 'p';
+                try rel_settings.put(without.slice(), rel_settings.access_method_key, if (keep) std.fmt.bufPrint(&digits, "{d}", .{found.oid}) catch unreachable else null, &next);
+            } else {
+                if (create.extras.parent == 0 or create.extras.partition.bound == .none or rel_settings.find(list, rel_settings.access_method_key) != null) return;
+                const inherited = self.relationAccessMethod(create.extras.parent);
+                if (inherited == 0 or inherited == catalog_module.heap_access_method) return;
+                try rel_settings.put(list, rel_settings.access_method_key, std.fmt.bufPrint(&digits, "{d}", .{inherited}) catch unreachable, &next);
+            }
+            @memcpy(create.extras.reloptions.bytes[0..next.len], next.slice());
+            create.extras.reloptions.len = @intCast(next.len);
+        }
+
+        /// DROP ACCESS METHOD (RemoveObjects): a superuser; built-in methods
+        /// are pinned; relations using a table method depend on it.
+        fn dropAccessMethods(self: *Self, slot: u16, source: []const u8, drop: *const CO.Drop, snap: Snapshot) Error!void {
+            var latest = snap;
+            latest.csn = self.csn;
+            var victims: [CO.list_capacity]usize = undefined;
+            var count: usize = 0;
+            for (drop.names[0..drop.count]) |ident| {
+                const name = objectName(source, ident);
+                const found = self.accessMethodNamed(name.slice(), latest) orelse {
+                    if (!drop.if_exists) return self.raiseWith(error.UndefinedObject).message("access method \"{s}\" does not exist", .{name.slice()}).raise();
+                    self.notice(.notice).message("access method \"{s}\" does not exist, skipping", .{name.slice()}).send();
+                    continue;
+                };
+                if (!self.privilegedRole(snap)) return self.denied("must be superuser", .{});
+                const index = found.user orelse
+                    return self.raiseWith(error.DependentObjects).message("cannot drop access method {s} because it is required by the database system", .{name.slice()}).raise();
+                victims[count] = index;
+                count += 1;
+            }
+            for (victims[0..count]) |index| {
+                const o = &self.catalog_objects.items[index];
+                if (self.catalog_objects.pendingConflict(o, snap)) |other| return self.objectPark(slot, other);
+                // Relations created USING the method, in OID order.
+                var users: [64]u32 = undefined;
+                var used: usize = 0;
+                var more: usize = 0;
+                var relations: [K.relation_rows]K.Found = undefined;
+                const visible = self.catalog.visibleRelations(latest, &relations);
+                for (relations[0..visible]) |relation| {
+                    if (relation.kind == 'S') continue;
+                    const table = &self.tables[relation.slot];
+                    if (self.relationAccessMethod(table.oid) != o.oid) continue;
+                    if (used == users.len) {
+                        more += 1;
+                        continue;
+                    }
+                    var at = used;
+                    while (at > 0 and self.tables[users[at - 1]].oid > table.oid) : (at -= 1) users[at] = users[at - 1];
+                    users[at] = @intCast(relation.slot);
+                    used += 1;
+                }
+                if (used != 0) {
+                    if (drop.cascade) return error.UnsupportedStatement;
+                    const builder = self.raiseWith(error.DependentObjects).message("cannot drop access method {s} because other objects depend on it", .{o.name.slice()});
+                    var lines: usize = 0;
+                    for (users[0..used]) |table_slot| {
+                        const table = &self.tables[table_slot];
+                        self.dependentLine(&lines, "{s} {s} depends on access method {s}", .{ relationKindName(table.relkind), table.name.slice(), o.name.slice() });
+                    }
+                    if (more != 0) self.messages.appendPrint(.detail, "\nand {d} other objects (see server log for list)", .{more});
+                    return builder.hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
+                }
+            }
+            try self.reserveWrites(slot, count);
+            for (victims[0..count]) |index| self.objectDelete(slot, index, snap);
+        }
+
         /// CREATE SERVER (CreateForeignServer: USAGE on the wrapper, here
         /// its owner or a superuser; srvoptions checked by its validator).
         fn createServer(self: *Self, slot: u16, source: []const u8, spec: *const CO.Server, snap: Snapshot) Error!void {
@@ -28352,8 +28482,10 @@ pub fn Database(comptime config: Config) type {
 
         fn classRow(sink: *X.RowSink, oid: u32, name: []const u8, namespace: u32, kind: u8, columns: usize, properties: ClassProperties) Error!void {
             const access: u32 = switch (kind) {
-                'r', 'm', 't' => catalog_module.heap_access_method,
+                'r', 'm', 't' => if (properties.access != 0) properties.access else catalog_module.heap_access_method,
                 'i', 'I' => if (properties.access != 0) properties.access else catalog_module.btree_access_method,
+                // A partitioned table has a method only when given one.
+                'p' => properties.access,
                 else => 0,
             };
             const identity: u8 = if (properties.replica != 0) properties.replica else switch (kind) { 'r', 'p', 'm' => 'd', else => 'n' };
@@ -28462,6 +28594,7 @@ pub fn Database(comptime config: Config) type {
                 .replica = if (self.relSetting(table.oid, rel_settings.replica_key)) |value| value[0] else 0,
                 .of_type = self.typedTableType(table.oid),
                 .toast = if (toast.needsToast(table.relkind, table.columns[0..table.column_count])) toast.toastOf(table.oid) else 0,
+                .access = self.relationAccessMethod(table.oid),
             };
             if (properties.partition) properties.partition_bound = try self.partitionBoundText(table, snapshot, session_values);
             if (table.relkind == 'v') properties.reloptions = try viewOptionsCell(table) else if (self.rel_options.find(table.oid).len != 0) properties.reloptions = try self.tableOptionsCell(table);
@@ -29223,6 +29356,10 @@ pub fn Database(comptime config: Config) type {
                 for (catalog_module.access_methods) |am| {
                     try sink.add(&.{ intCell(am.oid), nameCell(am.name), .{ .regproc = am.handler }, .{ .pg_internal_char = am.kind } });
                 }
+                // CREATE ACCESS METHOD (round 14).
+                for (&self.catalog_objects.items) |*o| if (o.kind == .access_method and O.visible(o, snapshot)) {
+                    try sink.add(&.{ intCell(o.oid), nameCell(o.name.slice()), .{ .regproc = o.grantee }, .{ .pg_internal_char = @intCast(o.flags) } });
+                };
                 return true;
             }
             if (view == .pg_collation) {

@@ -2446,6 +2446,18 @@ pub fn Binder(comptime config: types.Config) type {
             return identName(context.source, ident);
         }
 
+        /// USING method of CREATE TABLE / MATERIALIZED VIEW: its name rides
+        /// in the hidden reloptions item RS.access_method_name_key; the
+        /// Database resolves it (get_table_am_oid) into RS.access_method_key.
+        fn accessMethodItem(context: *const Context, method: ast.Ident, reloptions: *S.RelOptions) Error!void {
+            const name = toName(context, method);
+            var bytes: [S.reloptions_capacity]u8 = undefined;
+            var next: RS.Builder = .{ .out = &bytes };
+            try RS.put(reloptions.slice(), RS.access_method_name_key, name.slice(), &next);
+            @memcpy(reloptions.bytes[0..next.len], next.slice());
+            reloptions.len = @intCast(next.len);
+        }
+
         // ---- storage parameters (reloptions.c, heap and toast kinds) -----
 
         const RelOptionKind = enum { boolean, integer, real, cleanup };
@@ -24422,6 +24434,7 @@ pub fn Binder(comptime config: types.Config) type {
                         reloptions.bytes[reloptions.len] = 0;
                         reloptions.len += 1;
                     }
+                    if (create.access_method) |method| try accessMethodItem(context, method, &reloptions);
                     if (create.unlogged) {
                         if (create.partition_by != .none) return fail(context, error.UnsupportedStatement).message("partitioned tables cannot be unlogged", .{}).raise();
                         if (namespace == context.temp_namespace and context.temp_namespace != 0) return failAt(context, error.InvalidTableDefinition, identStart(create.schema orelse create.name)).message("only temporary relations may be created in temporary schemas", .{}).raise();
@@ -29569,6 +29582,7 @@ pub fn Binder(comptime config: types.Config) type {
             try viewOptionsValid(context, &create.view_options);
             out.extras.view_flags = viewFlags(0, &create.view_options);
             out.extras.relkind = if (create.materialized) 'm' else 'v';
+            if (create.access_method) |method| try accessMethodItem(context, method, &out.extras.reloptions);
             if (create.recursive) {
                 out.extras.query.len = try recursiveViewText(context, create, &out.extras.query.bytes);
             } else if (context.view_qualifiers.len != 0) {

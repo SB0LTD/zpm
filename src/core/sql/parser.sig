@@ -1702,6 +1702,8 @@ pub fn Parser(comptime config: types.Config) type {
                 }
                 try self.expectSymbol(.rparen);
             }
+            // create_mv_target's table_access_method_clause.
+            if (materialized and try self.takeWord("USING")) out.access_method = try self.identifier();
             // WITH (check_option = local | cascaded) (B11 wave 5),
             // security_barrier and security_invoker (B11 wave 6).
             if (!materialized and try self.takeWord("WITH")) {
@@ -4780,9 +4782,11 @@ pub fn Parser(comptime config: types.Config) type {
             var out: Ast.CreateTable = .{ .schema = reference.schema, .name = reference.name, .if_not_exists = conditional, .unlogged = self.unlogged_prefix };
             self.table_ident = reference.name;
             if (self.mode == .standard) {
+                // create_as_target's table_access_method_clause.
+                if (self.tokens.dialect == .postgres and try self.takeWord("USING")) out.access_method = try self.identifier();
                 out.on_commit = try self.onCommit();
                 if (try self.takeWord("AS")) return self.createAs(out);
-                if (out.on_commit != null) return error.Syntax;
+                if (out.on_commit != null or out.access_method != null) return error.Syntax;
                 if (try self.takeRaw("partition")) {
                     if (!try self.takeRaw("of")) return error.Syntax;
                     out.partition_of = try self.qualifiedName();
@@ -4791,6 +4795,7 @@ pub fn Parser(comptime config: types.Config) type {
                     if (self.isSymbol(.lparen)) try self.typedElements(&out);
                     try self.partitionBound(&out.bound);
                     if (try self.takeRaw("partition")) try self.partitionSpec(&out);
+                    if (self.tokens.dialect == .postgres and try self.takeWord("USING")) out.access_method = try self.identifier();
                     if (self.tokens.dialect == .postgres) try self.tableOptions(&out);
                     out.on_commit = try self.onCommit();
                     try self.finish();
@@ -4839,6 +4844,7 @@ pub fn Parser(comptime config: types.Config) type {
                                 if (!try self.takeSymbol(.comma)) break;
                             }
                             try self.expectSymbol(.rparen);
+                            if (self.tokens.dialect == .postgres and try self.takeWord("USING")) out.access_method = try self.identifier();
                             out.on_commit = try self.onCommit();
                             try self.expectWord("AS");
                             return self.createAs(out);
@@ -4921,6 +4927,7 @@ pub fn Parser(comptime config: types.Config) type {
                 try self.expectSymbol(.rparen);
             }
             if (self.mode == .standard and try self.takeRaw("partition")) try self.partitionSpec(&out);
+            if (self.mode == .standard and self.tokens.dialect == .postgres and try self.takeWord("USING")) out.access_method = try self.identifier();
             if (self.mode == .standard and self.tokens.dialect == .postgres) try self.tableOptions(&out);
             if (self.mode == .standard) out.on_commit = try self.onCommit();
             try self.finish();
