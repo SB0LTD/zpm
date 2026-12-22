@@ -410,6 +410,7 @@ pub const functions = [_]Function{
     .{ .name = "character_length", .args = &.{TEXT}, .result = INT4 },
     .{ .name = "octet_length", .args = &.{TEXT}, .result = INT4 },
     .{ .name = "md5", .args = &.{TEXT}, .result = TEXT },
+    .{ .name = "textcat", .args = &.{ TEXT, TEXT }, .result = TEXT },
     .{ .name = "btrim", .args = &.{TEXT}, .result = TEXT },
     .{ .name = "ltrim", .args = &.{TEXT}, .result = TEXT },
     .{ .name = "rtrim", .args = &.{TEXT}, .result = TEXT },

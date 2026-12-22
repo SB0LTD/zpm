@@ -783,6 +783,22 @@ fn ftsOrder() void {
     report("fts-order",before);
 }
 
+// ---- textcat (round 13, near lane: create_index's functional index) --------
+
+fn textcatSection() void {
+    const before=begin("textcat");
+    row("SELECT textcat('ab','cd'), textcat(NULL,'x')",&.{"abcd",null});
+    setup(&.{
+        "CREATE TABLE fh(f1 text, f2 text)",
+        "CREATE UNIQUE INDEX fh_idx ON fh (textcat(f1,f2))",
+        "INSERT INTO fh VALUES ('ABC','DEF'), ('AB','CDEFG'), ('QWERTY',NULL)",
+    });
+    rejects("INSERT INTO fh VALUES ('ABCD','EF')",error.PrimaryKeyViolation,"duplicate key value violates unique constraint \"fh_idx\"");
+    value("SELECT indexdef FROM pg_indexes WHERE indexname = 'fh_idx'",25,"CREATE UNIQUE INDEX fh_idx ON public.fh USING btree (textcat(f1, f2))");
+    value("SELECT attname FROM pg_attribute WHERE attrelid = 'fh_idx'::regclass",19,"textcat");
+    report("textcat",before);
+}
+
 pub fn main(init:std.process.Init) !void {
     hashes();
     formats();
@@ -797,6 +813,7 @@ pub fn main(init:std.process.Init) !void {
     ftsRanking();
     ftsHeadline();
     ftsOrder();
+    textcatSection();
     var buffer:[160]u8=undefined;
     const line=try std.fmt.bufPrint(&buffer,"{{\"suite\":\"sql-functions\",\"pass\":{s},\"assertions\":{d},\"failures\":{d}}}\n",.{if(failures==0) "true" else "false",assertions,failures});
     try std.Io.File.stdout().writeStreamingAll(init.io,line);
