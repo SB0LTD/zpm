@@ -29370,18 +29370,18 @@ pub fn Binder(comptime config: types.Config) type {
                 if (indexNameTaken(context, entry.namespace, wanted)) {
                     // Another table's index, or a constraint's own index.
                     for (entry.constraints[0..entry.constraint_count]) |*constraint| if (types.same(constraint.name.slice(), wanted))
-                        return fail(context, error.ObjectNotInPrerequisiteState).message("index \"{s}\" is already associated with a constraint", .{wanted}).raise();
+                        return failAtConstraint(context, error.ObjectNotInPrerequisiteState, definition).message("index \"{s}\" is already associated with a constraint", .{wanted}).raise();
                     var slots: [K.relation_rows]usize = undefined;
                     const count = visibleTables(context, &slots);
                     for (slots[0..count]) |slot| {
                         const other = &context.tables[slot];
                         if (other.namespace != entry.namespace) continue;
                         for (other.indexes[0..other.index_count]) |*index| if (types.same(index.name.slice(), wanted))
-                            return fail(context, error.ObjectNotInPrerequisiteState).message("index \"{s}\" does not belong to table \"{s}\"", .{ wanted, out.name.slice() }).raise();
+                            return failAtConstraint(context, error.ObjectNotInPrerequisiteState, definition).message("index \"{s}\" does not belong to table \"{s}\"", .{ wanted, out.name.slice() }).raise();
                     }
-                    return fail(context, error.ObjectNotInPrerequisiteState).message("index \"{s}\" is already associated with a constraint", .{wanted}).raise();
+                    return failAtConstraint(context, error.ObjectNotInPrerequisiteState, definition).message("index \"{s}\" is already associated with a constraint", .{wanted}).raise();
                 }
-                return fail(context, error.UndefinedObject).message("index \"{s}\" does not exist", .{wanted}).raise();
+                return failAtConstraint(context, error.UndefinedObject, definition).message("index \"{s}\" does not exist", .{wanted}).raise();
             };
             const index = &out.extras.indexes[position];
             const detail = "Cannot create a primary key or unique constraint using such an index.";
@@ -29392,12 +29392,15 @@ pub fn Binder(comptime config: types.Config) type {
             if (index.expressions.len != 0) {
                 var parts = std.mem.splitScalar(u8, index.expressions.slice(), 0);
                 while (parts.next()) |part| if (!collatedColumnElement(context, part, entry.columns[0..entry.column_count]))
-                    return fail(context, error.WrongObjectType).message("index \"{s}\" contains expressions", .{wanted}).detail(detail, .{}).raise();
+                    return failAtConstraint(context, error.WrongObjectType, definition).message("index \"{s}\" contains expressions", .{wanted}).detail(detail, .{}).raise();
             }
-            if (index.predicate.len != 0) return fail(context, error.WrongObjectType).message("\"{s}\" is a partial index", .{wanted}).detail(detail, .{}).raise();
-            if (index.hash or index.method != 0) return fail(context, error.WrongObjectType).message("index \"{s}\" is not a btree", .{wanted}).raise();
+            if (index.predicate.len != 0) return failAtConstraint(context, error.WrongObjectType, definition).message("\"{s}\" is a partial index", .{wanted}).detail(detail, .{}).raise();
+            if (index.hash or index.method != 0) return failAtConstraint(context, error.WrongObjectType, definition).message("index \"{s}\" is not a btree", .{wanted}).raise();
             for (0..index.key_count) |element| if (index.options[element] != 0 or index.opclasses[element] != 0 or index.keys[element] == S.expression_key)
-                return fail(context, error.WrongObjectType).message("index \"{s}\" column number {d} does not have default sorting behavior", .{ wanted, element + 1 }).detail(detail, .{}).raise();
+                return failAtConstraint(context, error.WrongObjectType, definition).message("index \"{s}\" column number {d} does not have default sorting behavior", .{ wanted, element + 1 }).detail(detail, .{}).raise();
+            // ATExecAddIndexConstraint: partitioned tables punt (0A000).
+            if (entry.partition.strategy != .none)
+                return fail(context, error.UnsupportedStatement).message("ALTER TABLE / ADD CONSTRAINT USING INDEX is not supported on partitioned tables", .{}).raise();
             // index_check_primary_key (ATExecAddIndexConstraint), before
             // the rename.
             if (definition.kind == .primary and index.nulls_not_distinct)
@@ -29460,20 +29463,45 @@ pub fn Binder(comptime config: types.Config) type {
             return fail(context, error.InvalidTableDefinition).message("multiple primary keys for table \"{s}\" are not allowed", .{table}).raise();
         }
 
-        /// A named table constraint's location (Constraint.location): its
-        /// CONSTRAINT keyword, found before the name; null when the
-        /// constraint is unnamed or the text is not the statement's.
+        /// A table constraint's location (Constraint.location): the
+        /// CONSTRAINT keyword of a named one, else its UNIQUE / PRIMARY /
+        /// EXCLUDE keyword, found by walking back from its first key (or
+        /// USING INDEX) name; null when neither is found.
         fn constraintLocation(context: *const Context, definition: *const Ast.ConstraintDef) ?usize {
-            const name = definition.name orelse return null;
             const source = context.source;
-            var at = identStart(name);
+            const Word = struct {
+                fn char(byte: u8) bool {
+                    return std.ascii.isAlphanumeric(byte) or byte == '_' or byte >= 0x80;
+                }
+            };
+            if (definition.name) |name| {
+                var at = identStart(name);
+                if (at > source.len) return null;
+                while (at > 0 and std.ascii.isWhitespace(source[at - 1])) at -= 1;
+                const keyword = "constraint";
+                if (at < keyword.len or !std.ascii.eqlIgnoreCase(source[at - keyword.len .. at], keyword)) return null;
+                const start = at - keyword.len;
+                if (start > 0 and Word.char(source[start - 1])) return null;
+                return start;
+            }
+            const names = if (definition.columns.len != 0) context.pool.namesOf(definition.columns) else if (definition.includes.len != 0) context.pool.namesOf(definition.includes) else return null;
+            var at = identStart(names[0]);
             if (at > source.len) return null;
-            while (at > 0 and std.ascii.isWhitespace(source[at - 1])) at -= 1;
-            const keyword = "constraint";
-            if (at < keyword.len or !std.ascii.eqlIgnoreCase(source[at - keyword.len .. at], keyword)) return null;
-            const start = at - keyword.len;
-            if (start > 0 and (std.ascii.isAlphanumeric(source[start - 1]) or source[start - 1] == '_')) return null;
-            return start;
+            for (0..8) |_| {
+                while (at > 0 and std.ascii.isWhitespace(source[at - 1])) at -= 1;
+                if (at == 0) return null;
+                if (source[at - 1] == '(') {
+                    at -= 1;
+                    continue;
+                }
+                if (!Word.char(source[at - 1])) return null;
+                var start = at;
+                while (start > 0 and Word.char(source[start - 1])) start -= 1;
+                const word = source[start..at];
+                if (std.ascii.eqlIgnoreCase(word, "unique") or std.ascii.eqlIgnoreCase(word, "primary") or std.ascii.eqlIgnoreCase(word, "exclude")) return start;
+                at = start;
+            }
+            return null;
         }
 
         /// fail, positioned at the constraint (parser_errposition(pstate,

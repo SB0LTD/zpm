@@ -1198,8 +1198,17 @@ fn foreignKeyForms() !void {
     try rejectsSaying("ALTER TABLE cwi ADD UNIQUE USING INDEX cwi_b", error.WrongObjectType, "index \"cwi_b\" column number 1 does not have default sorting behavior", "Cannot create a primary key or unique constraint using such an index.", "SELECT count(*) FROM pg_constraint WHERE conrelid = 'cwi'::regclass", "0");
     try run("CREATE UNIQUE INDEX cwi_e ON cwi (lower(b))");
     try rejectsSaying("ALTER TABLE cwi ADD UNIQUE USING INDEX cwi_e", error.WrongObjectType, "index \"cwi_e\" contains expressions", "Cannot create a primary key or unique constraint using such an index.", "SELECT count(*) FROM pg_constraint WHERE conrelid = 'cwi'::regclass", "0");
+    // Positioned at the UNIQUE keyword (create_index.out LINE 1 pointer).
+    try rejectsAt("ALTER TABLE cwi ADD UNIQUE USING INDEX cwi_b", error.WrongObjectType, "ALTER TABLE cwi ADD ".len + 1);
+    try rejectsAt("ALTER TABLE cwi ADD CONSTRAINT cwi_k PRIMARY KEY USING INDEX cwi_e", error.WrongObjectType, "ALTER TABLE cwi ADD ".len + 1);
+    try rejectsAt("ALTER TABLE cwi ADD PRIMARY KEY USING INDEX cwi_e", error.WrongObjectType, "ALTER TABLE cwi ADD ".len + 1);
     try run("CREATE UNIQUE INDEX cwi_a ON cwi (a) NULLS NOT DISTINCT");
     try rejectsSaying("ALTER TABLE cwi ADD PRIMARY KEY USING INDEX cwi_a", error.InvalidTableDefinition, "primary keys cannot use NULLS NOT DISTINCT indexes", null, "SELECT count(*) FROM pg_constraint WHERE conrelid = 'cwi'::regclass", "0");
+    // ATExecAddIndexConstraint: not on partitioned tables (0A000).
+    try run("CREATE TABLE cwp (a int) PARTITION BY HASH (a)");
+    try run("CREATE UNIQUE INDEX ON cwp (a)");
+    try rejectsSaying("ALTER TABLE cwp ADD PRIMARY KEY USING INDEX cwp_a_idx", error.UnsupportedStatement, "ALTER TABLE / ADD CONSTRAINT USING INDEX is not supported on partitioned tables", null, "SELECT count(*) FROM pg_constraint WHERE conrelid = 'cwp'::regclass", "0");
+    try run("DROP TABLE cwp");
     // An anonymous record is no index column (CheckAttributeType, 42P16).
     try rejectsSaying("CREATE INDEX ON ipk ((id + 1), (row(id, id)))", error.InvalidTableDefinition, "column \"row\" has pseudo-type record", null, "SELECT count(*) FROM pg_class WHERE relname LIKE 'ipk_%' AND relkind = 'i'", "1");
     // A self reference finds the table's own PRIMARY KEY (columns).
