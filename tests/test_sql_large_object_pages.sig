@@ -324,7 +324,15 @@ fn sqlPageRecovery() !void {
     if (primary.execute("SELECT lo_from_bytea(55001,'full'::bytea)", &result)) |_| return error.FullPageArenaAccepted else |err| try expect(err == error.RowCapacity);
     try primary.execute("SELECT COUNT(*) FROM pg_largeobject_metadata WHERE oid=55001", &result);
     try expect(result.row(0)[0].integer == 0);
+    // largeobject.out: lo_get inside an expression reads an object longer
+    // than a cell out of line (lo_from_bytea(0, lo_get(loid))).
+    try primary.bindValueMemory(&value_heap, &value_scratch, value_heap.len);
+    try queryBytes(&primary, "SELECT substring(lo_get(55000) from " ++ std.fmt.comptimePrint("{d}", .{size}) ++ " for 4)", "ABCD");
 }
+
+var value_heap: [4 * size]u8 align(16) = undefined;
+var value_scratch: [4 * size]u8 align(16) = undefined;
+
 
 const ImageBuffer = struct {
     bytes: [16384]u8 = undefined,
