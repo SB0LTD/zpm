@@ -332,6 +332,9 @@ fn regressionLane() !void {
     try fails("SELECT JSON_VALUE(jsonb '\"a\"', '$' RETURNING jqnn DEFAULT NULL ON ERROR)", error.TypeMismatch, "could not coerce ON ERROR expression (DEFAULT) to the RETURNING type", "domain jqnn does not allow null values", null);
     try row("SELECT JSON_VALUE(jsonb '12', '$' RETURNING jqc2)::text AS value", null, .text);
     try fails("SELECT JSON_VALUE(jsonb '123', '$' RETURNING jqc2 ERROR ON ERROR)", error.StringDataRightTruncation, "value too long for type character(2)", null, null);
+    // JSON_SERIALIZE RETURNING a domain (sqljson.sql; round 14 close).
+    try fails("SELECT JSON_SERIALIZE('123' RETURNING jqc2)", error.StringDataRightTruncation, "value too long for type character(2)", null, null);
+    try fails("SELECT JSON_SERIALIZE('12' RETURNING jqc2)", error.CheckViolation, "value for domain jqc2 violates check constraint \"jqc2_check\"", null, null);
     try fails("SELECT JSON_VALUE(jsonb '[\"1\"]', '$[*]' RETURNING record)", error.UnsupportedStatement, "returning pseudo-types is not supported in SQL/JSON functions", null, null);
     // JSON_TABLE domain-typed columns.
     try db.execute("CREATE DOMAIN jqd0 AS int CHECK (VALUE <> 0)", &result);

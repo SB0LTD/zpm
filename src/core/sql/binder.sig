@@ -6448,7 +6448,8 @@ pub fn Binder(comptime config: types.Config) type {
             // An explicitly named schema never falls back to a built-in.
             // Resolve ordinary routines before name-based aggregate/window
             // classification (public.count, public.row_number, etc.).
-            if (n.qualifier.len != 0 and !types.same(toName(context, n.qualifier).slice(), "pg_catalog")) {
+            // (A JSON constructor's `qualifier` is its RETURNING domain.)
+            if (n.qualifier.len != 0 and n.func != .json_constructor and !types.same(toName(context, n.qualifier).slice(), "pg_catalog")) {
                 if (n.func == .routine) return;
                 if (n.window != none or n.within_group or n.order != none) return error.WrongObjectType;
                 if (n.distinct or n.c != none or n.star) return error.UndefinedFunction;
