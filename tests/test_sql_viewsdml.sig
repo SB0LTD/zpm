@@ -915,6 +915,14 @@ fn rulesRound16() !void {
     try expect("SELECT * FROM ruletest2 ORDER BY b", "1;4");
     try run("DROP TABLE ruletest1");
     try run("DROP TABLE ruletest2");
+    // INSERT ... SELECT NEW.* (rules' r5, as \\d+ rules_src prints it).
+    try run("CREATE TABLE r16_src (f1 int, f2 int)");
+    try run("CREATE TABLE r16_log (f1 int, f2 int, tag text)");
+    try run("create rule r16_r5 as on insert to r16_src do instead insert into r16_log AS trgt SELECT NEW.* RETURNING trgt.f1, trgt.f2");
+    try expect("SELECT pg_get_ruledef(oid, true) FROM pg_rewrite WHERE rulename = 'r16_r5'", "CREATE RULE r16_r5 AS\n    ON INSERT TO r16_src DO INSTEAD  INSERT INTO r16_log AS trgt (f1, f2)  SELECT new.f1,\n            new.f2\n  RETURNING trgt.f1,\n    trgt.f2;");
+    try expect("INSERT INTO r16_src VALUES (1, 2) RETURNING *", "1|2");
+    try expect("SELECT * FROM r16_log", "1|2|NULL");
+    try run("DROP TABLE r16_src, r16_log");
 }
 
 /// Round 16 (views lane): a whole-row reference to an updatable view in
