@@ -208,7 +208,10 @@ pub fn main(init: std.process.Init) !void {
     try rows("SELECT '{\"(1,2,3)\",NULL}'::widget[]", "{\"(1,2,3)\",NULL}");
     try exec("CREATE FUNCTION pt_in_widget(point, widget) RETURNS bool AS " ++ lib ++ " LANGUAGE C STRICT");
     try exec("CREATE OPERATOR <% (leftarg = point, rightarg = widget, procedure = pt_in_widget, commutator = >% , negator = >=%)");
-    try rows("SELECT point '(1,2)' <% '(0,0,3)'::widget AS t, point '(1,2)' <% '(0,0,1)'::widget AS f", "t|f");
+    // A user type's typed literal (AexprConst func_name Sconst).
+    try rows("SELECT point '(1,2)' <% widget '(0,0,3)' AS t,\n       point '(1,2)' <% widget '(0,0,1)' AS f", "t|f");
+    try rows("SELECT city_budget '1, 2'", "1,2,0,0");
+    try failsWith("SELECT nosuchtype 'x'", error.UndefinedObject, "type \"nosuchtype\" does not exist");
     try exec("CREATE TABLE city (name name, location box, budget city_budget)");
     try exec("INSERT INTO city VALUES ('Podunk', '(1,2),(3,4)', '100,127,1000'), ('Gotham', '(1000,34),(1100,334)', '123456,127,-1000,6789')");
     try rows("TABLE city", "Podunk|(3,4),(1,2)|100,127,1000,0;Gotham|(1100,334),(1000,34)|123456,127,-1000,6789");

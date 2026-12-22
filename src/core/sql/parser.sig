@@ -9392,6 +9392,22 @@ pub fn Parser(comptime config: types.Config) type {
                         return self.pool.add(.{ .kind = .cast, .cast_type = target.ty, .typmod = if (unrestricted) -1 else target.typmod, .a = inner });
                     }
                 }
+                // A typed literal of any other type name (gram.y AexprConst
+                // `func_name Sconst`): `widget '(0,0,3)'` is CAST('(0,0,3)'
+                // AS widget), the type resolved when bound.
+                if (self.mode == .standard and self.tokens.dialect == .postgres and token.keyword == .none and
+                    !reservedWord(token.raw(self.source)) and !wordIs(self.source, token, "escape") and !wordIs(self.source, token, "uescape"))
+                {
+                    const after = try self.peek();
+                    if (after.kind == .string) {
+                        const name = try self.identifier();
+                        if (self.current.kind != .string) return error.Syntax;
+                        const literal = self.current;
+                        try self.advance();
+                        const inner = try self.pool.add(.{ .kind = .text_literal, .text = literal.quoted() });
+                        return self.pool.add(.{ .kind = .cast, .cast_type = .unknown, .a = inner, .name = name });
+                    }
+                }
                 // XMLEXISTS(path PASSING [BY {REF|VALUE}] document [BY {REF|VALUE}])
                 // (B11 wave 5 xml lane): xml_call xmlexists(path, document).
                 if (self.mode == .standard and wordIs(self.source, token, "xmlexists") and lparenNext(try self.peek())) {
