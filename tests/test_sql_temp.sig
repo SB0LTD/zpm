@@ -530,6 +530,11 @@ const scenario = [_]Step{
         .{ 0, "CREATE TEMP TABLE tpart_temp PARTITION OF tpart_root FOR VALUES FROM (1) TO (10)", "C:CREATE TABLE" },
         .{ 0, "INSERT INTO tpart_root VALUES (3)", "C:INSERT 0 1" },
         .{ 0, "SELECT k FROM tpart_temp", "T:k;3 C:SELECT 1" },
+        // indexing.out: DROP INDEX CONCURRENTLY of a temporary partitioned
+        // index runs as a plain drop (RemoveRelations).
+        .{ 0, "CREATE INDEX ON tpart_root (k)", "C:CREATE INDEX" },
+        .{ 0, "DROP INDEX CONCURRENTLY tpart_root_k_idx", "C:DROP INDEX" },
+        .{ 0, "SELECT count(*) FROM pg_class WHERE relname = 'tpart_root_k_idx'", "T:count;0 C:SELECT 1" },
         // PREPARE TRANSACTION after touching a temporary object
         .{ 0, "BEGIN", "C:BEGIN" },
         .{ 0, "SELECT count(*) FROM tq", "T:count;2 C:SELECT 1" },

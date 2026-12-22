@@ -14004,8 +14004,9 @@ pub fn Binder(comptime config: types.Config) type {
                 for (entry.indexes[0..entry.index_count], 0..) |*index, position| {
                     if (!types.same(index.name.slice(), wanted.slice())) continue;
                     // RemoveRelations: a partitioned index is not dropped
-                    // concurrently (0A000).
-                    if (drop.concurrently and entry.relkind == 'p') return fail(context, error.UnsupportedStatement).message("cannot drop partitioned index \"{s}\" concurrently", .{wanted.slice()}).raise();
+                    // concurrently (0A000); a temporary one never is.
+                    const temporary = context.temp_namespace != 0 and entry.namespace == context.temp_namespace;
+                    if (drop.concurrently and entry.relkind == 'p' and !temporary) return fail(context, error.UnsupportedStatement).message("cannot drop partitioned index \"{s}\" concurrently", .{wanted.slice()}).raise();
                     bound.* = .{ .alter_table = try dropIndexAt(context, slot, position) };
                     return;
                 }
