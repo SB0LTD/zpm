@@ -925,6 +925,9 @@ fn section_r13() !void {
         .{ "SELECT r14_gf(0), current_setting('work_mem')", "T:r14_gf/25,current_setting/25;2MB|2MB C:SELECT 1" },
         .{ "SELECT current_setting('work_mem')", "T:current_setting/25;2MB C:SELECT 1" },
         .{ "RESET work_mem", "C:RESET" },
+        // guc.sql: check_output_plugin_libraries splits the value as a list.
+        .{ "SELECT set_config('output_plugin_libraries', 'pgoutput,', true)", "E:22023" },
+        .{ "SELECT set_config('output_plugin_libraries', 'pgoutput, \"a b\"', true)", "T:set_config/25;pgoutput, \"a b\" C:SELECT 1" },
         .{ "CREATE FUNCTION r13_rw() RETURNS event_trigger LANGUAGE plpgsql AS $$\nBEGIN\n  RAISE NOTICE 'rewriting % %', pg_event_trigger_table_rewrite_oid()::regclass, pg_event_trigger_table_rewrite_reason();\nEND $$", "C:CREATE FUNCTION" },
         .{ "CREATE EVENT TRIGGER r13_rw ON table_rewrite EXECUTE FUNCTION r13_rw()", "C:CREATE EVENT TRIGGER" },
         .{ "CREATE TABLE r13rw (a int)", "C:CREATE TABLE" },

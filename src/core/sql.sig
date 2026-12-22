@@ -39107,6 +39107,7 @@ pub fn Database(comptime config: Config) type {
                 error.UndefinedSetting => self.raiseWith(err).message("unrecognized configuration parameter \"{s}\"", .{name}).raise(),
                 error.InvalidSettingValue => invalid: {
                     const builder = self.raiseWith(err).message("invalid value for parameter \"{s}\": \"{s}\"", .{ name, value });
+                    if (guc_catalog.listParameter(name) and !guc_catalog.listSyntaxValid(value)) break :invalid builder.detail("List syntax is invalid.", .{}).raise();
                     // parse_and_validate_value's enum hint (config_enum_get_options).
                     var list: [256]u8 = undefined;
                     const options = enumOptions(name, &list) orelse break :invalid builder.raise();

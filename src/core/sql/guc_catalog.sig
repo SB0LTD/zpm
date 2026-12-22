@@ -425,6 +425,7 @@ pub fn canonical(guc: *const Guc, input: []const u8, out: *[96]u8) ValueError![]
     const text = trimmed(input);
     switch (guc.kind) {
         .string => {
+            if (listParameter(guc.name) and !listSyntaxValid(input)) return error.InvalidSettingValue;
             if (input.len > out.len) return error.InvalidSettingValue;
             @memcpy(out[0..input.len], input);
             return out[0..input.len];
@@ -454,6 +455,56 @@ pub fn canonical(guc: *const Guc, input: []const u8, out: *[96]u8) ValueError![]
 }
 
 const std = @import("std");
+
+/// Parameters whose check hook splits the value as a list (SplitGUCList:
+/// check_output_plugin_libraries), refusing bad syntax with the DETAIL
+/// "List syntax is invalid.".
+pub fn listParameter(name: []const u8) bool {
+    return equalInsensitive(name, "output_plugin_libraries");
+}
+
+/// SplitGUCList's syntax (varlena.c, separator ','): optional whitespace,
+/// then elements, each a double-quoted name ("" for a quote) or a run
+/// without whitespace and separators, separated by ',' with optional
+/// whitespace; an empty element (a trailing comma) is invalid. An empty
+/// value is an empty list.
+pub fn listSyntaxValid(text: []const u8) bool {
+    var at: usize = 0;
+    const space = struct {
+        fn is(byte: u8) bool {
+            return byte == ' ' or byte == '\t' or byte == '\n' or byte == '\r' or byte == 0x0b or byte == 0x0c;
+        }
+    };
+    while (at < text.len and space.is(text[at])) at += 1;
+    if (at == text.len) return true;
+    while (true) {
+        if (text[at] == '"') {
+            at += 1;
+            while (true) {
+                if (at == text.len) return false;
+                if (text[at] == '"') {
+                    if (at + 1 < text.len and text[at + 1] == '"') {
+                        at += 2;
+                        continue;
+                    }
+                    break;
+                }
+                at += 1;
+            }
+            at += 1;
+        } else {
+            const start = at;
+            while (at < text.len and text[at] != ',' and !space.is(text[at])) at += 1;
+            if (at == start) return false;
+        }
+        while (at < text.len and space.is(text[at])) at += 1;
+        if (at == text.len) return true;
+        if (text[at] != ',') return false;
+        at += 1;
+        while (at < text.len and space.is(text[at])) at += 1;
+        if (at == text.len) return false;
+    }
+}
 
 fn trimmed(text: []const u8) []const u8 {
     return std.mem.trim(u8, text, " \t\r\n\x0b\x0c");
