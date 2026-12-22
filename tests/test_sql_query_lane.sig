@@ -276,10 +276,13 @@ fn recursiveForms() !void {
     try db.execute("DROP TABLE zc", &result);
     // MERGE as a WITH entry (merge.sql, with.sql): read without RETURNING,
     // or reading its own name under RECURSIVE.
-    try fails("WITH foo AS (MERGE INTO g USING fd ON (true) WHEN MATCHED THEN DELETE) SELECT * FROM foo", "WITH query \"foo\" does not have a RETURNING clause", null, null);
-    try check(db.messages.position == "WITH foo AS (MERGE INTO g USING fd ON (true) WHEN MATCHED THEN DELETE) SELECT * FROM ".len + 1);
-    try fails("WITH RECURSIVE t(a) AS (MERGE INTO g USING (VALUES (11)) v(a) ON g.a = v.a WHEN NOT MATCHED THEN INSERT VALUES (v.a) RETURNING (SELECT a FROM t)) SELECT * FROM t", "recursive query \"t\" must not contain data-modifying statements", "t(a)", null);
-    try rows("SELECT count(*) FROM g", &.{"3"});
+    try db.execute("CREATE TABLE mt(a INTEGER)", &result);
+    try db.execute("INSERT INTO mt VALUES (1), (2), (3)", &result);
+    try fails("WITH foo AS (MERGE INTO mt USING mt s ON (true) WHEN MATCHED THEN DELETE) SELECT * FROM foo", "WITH query \"foo\" does not have a RETURNING clause", null, null);
+    try check(db.messages.position == "WITH foo AS (MERGE INTO mt USING mt s ON (true) WHEN MATCHED THEN DELETE) SELECT * FROM ".len + 1);
+    try fails("WITH RECURSIVE t(a) AS (MERGE INTO mt USING (VALUES (11)) v(a) ON mt.a = v.a WHEN NOT MATCHED THEN INSERT VALUES (v.a) RETURNING (SELECT a FROM t)) SELECT * FROM t", "recursive query \"t\" must not contain data-modifying statements", "t(a)", null);
+    try rows("SELECT count(*) FROM mt", &.{"3"});
+    try db.execute("DROP TABLE mt", &result);
 }
 
 fn havingAndIn() !void {
