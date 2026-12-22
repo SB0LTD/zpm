@@ -640,18 +640,25 @@ pub fn Binder(comptime config: types.Config) type {
                 var plain: usize = 0;
                 var exact = true;
                 var matched: [config.columns]bool = @splat(false);
+                // Each expression element's own text (keyElements' order):
+                // its string constants compare by value with the
+                // statement's (coalesce(col, '')).
+                var parts = std_split(index.expressions.slice());
                 for (elements[0..index.key_count]) |element| {
                     if (element.column != S.expression_key) {
                         plain += 1;
                         exact = exact and used[element.column];
                         continue;
                     }
+                    const part = parts.next() orelse "";
                     if (element.expr == none) {
                         exact = false;
                         continue;
                     }
                     var found = false;
-                    for (expressions, 0..) |id, position| if (!matched[position] and sameIndexExpr(context, id, element.expr, 0)) {
+                    for (expressions, 0..) |id, position| if (!matched[position] and (sameIndexExpr(context, id, element.expr, 0) or
+                        samePredicate(context, context.source, id, part, element.expr, 0)))
+                    {
                         matched[position] = true;
                         found = true;
                         break;
