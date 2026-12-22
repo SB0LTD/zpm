@@ -100,6 +100,10 @@ pub fn main() !void {
     // DISTINCT beyond count(DISTINCT column) uses the sorted grouping-set
     // path (types-ext lane, B11 wave 4); checked against native PostgreSQL 18.7.
     try fixture("SELECT k,COUNT(DISTINCT v+1) FROM fact GROUP BY ROLLUP(k) ORDER BY GROUPING(k),k NULLS LAST","1\x1f2\x1e2\x1f1\x1e<NULL>\x1f1\x1e<NULL>\x1f4");
+    // Output names of one expression stay separate keys (groupingsets.out:
+    // `group by alias1, rollup(alias2)` nulls alias2 alone).
+    try fixture("SELECT g AS alias1,g AS alias2 FROM generate_series(1,3) g GROUP BY alias1,ROLLUP(alias2) ORDER BY 1,2 NULLS LAST","1\x1f1\x1e1\x1f<NULL>\x1e2\x1f2\x1e2\x1f<NULL>\x1e3\x1f3\x1e3\x1f<NULL>");
+    try fixture("SELECT g AS alias1,g AS alias2 FROM generate_series(1,2) g GROUP BY ROLLUP(alias1,alias2) ORDER BY 1 NULLS LAST,2 NULLS LAST","1\x1f1\x1e1\x1f<NULL>\x1e2\x1f2\x1e2\x1f<NULL>\x1e<NULL>\x1f<NULL>");
     try reject("SELECT k,COUNT(*) FROM fact GROUP BY ROLLUP(k) HAVING 1/(COUNT(*)-COUNT(*))>0",error.DivisionByZero);
     // A volatile argument is evaluated once per input, shared across levels.
     try run("CREATE SEQUENCE s START 1");

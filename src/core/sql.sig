@@ -42393,6 +42393,51 @@ pub fn Database(comptime config: Config) type {
             return cursor.is("transaction");
         }
 
+        /// `EXPLAIN ...` (a routine statement SPI runs as a utility).
+        fn routineExplainText(text: []const u8) bool {
+            const cursor = R.Cursor.init(text, 0) catch return false;
+            return cursor.is("explain");
+        }
+
+        /// EXPLAIN as a routine statement (EXECUTE 'EXPLAIN ...', FOR ... IN
+        /// EXECUTE): the plan lines are its rows, taken like a query's
+        /// through the routine's result buffer; EXPLAIN ANALYZE runs the
+        /// statement (SELECT INTO / CREATE TABLE AS create their table).
+        /// Out of line: the parsed wrapper stays off routineStatement's frame.
+        noinline fn routineExplain(self: *Self, slot: u16, frame: *R.Frame, text: []const u8, snap: Snapshot, capture: ?*R.Capture, read_only: bool, staging: ?*RowStaging, portal: ?*PortalStaging) Error!usize {
+            const result = self.routine_result orelse return error.UnsupportedStatement;
+            var top: P.Parsed = undefined;
+            try P.parseTopInto(text, self.workspace.pool(), .{ .mode = .standard }, &top);
+            const options = top.explain orelse return error.UnsupportedStatement;
+            if (read_only) switch (top.command) {
+                .select, .query => if (options.analyze) return error.UnsupportedStatement,
+                else => return error.UnsupportedStatement,
+            };
+            frame.variables.node_low = 0;
+            frame.variables.node_high = self.workspace.pool().len;
+            try self.body(slot, text, &top.command, snap, result, .{ .mode = .standard, .explain = options });
+            defer result.clear(0);
+            const rows = result.row_count;
+            const columns = result.column_count;
+            if (columns > config.columns) return error.ColumnCapacity;
+            var tys: [config.columns]types.Type = undefined;
+            for (0..columns) |column| tys[column] = types.typeOfData(result.column_types[column]);
+            if (capture) |out| {
+                out.rows = rows;
+                out.count = columns;
+                if (rows != 0 and !out.rows_only) for (0..columns) |column| {
+                    out.cells[column] = try ownCell(result.row(0)[column]);
+                    out.tys[column] = tys[column];
+                    out.names[column] = result.column_names[column];
+                };
+            }
+            if (staging) |out| try self.stageRows(.{ .result = result }, columns, tys[0..columns], out);
+            if (portal) |out| try self.stagePortal(.{ .result = result }, columns, tys[0..columns], result.column_typmods[0..columns], result.column_names[0..columns], out, null);
+            try self.deferredCheck(slot, self.statement_start, true, true);
+            self.outcome = .{ .affected = 0, .command = .select };
+            return rows;
+        }
+
         /// SET TRANSACTION as a statement of a procedure or DO block: the
         /// transaction's modes with PostgreSQL's checks (25001 for a new
         /// isolation level, READ WRITE or DEFERRABLE once a query ran; the
@@ -42523,6 +42568,7 @@ pub fn Database(comptime config: Config) type {
                 }
                 return 0;
             }
+            if (routineExplainText(text)) return self.routineExplain(slot, frame, text, snap, capture, read_only, staging, portal);
             var parsed = try P.parse(text, self.workspace.pool(), .standard);
             // SET [LOCAL] runs in a volatile routine (the routine's own SET
             // clauses restore at exit); other transaction control is 0A000.
