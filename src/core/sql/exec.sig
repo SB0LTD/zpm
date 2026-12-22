@@ -18339,22 +18339,42 @@ pub fn Exec(comptime config: types.Config) type {
             for (self.handles(list)) |offset| {
                 try ctx.session.checkpoint();
                 const candidate = self.row(offset);
-                var unequal = false;
-                var row_unknown = false;
-                for (0..width) |column| {
-                    if (E.compareOp(.eq, &self.work.cells[left + column], &candidate[column])) |matched| {
-                        if (!matched) {
-                            unequal = true;
-                            break;
-                        }
-                    } else row_unknown = true;
-                }
-                if (unequal) continue;
-                if (!row_unknown) return .{ .boolean = !n.negated };
-                unknown = true;
+                const verdict = rowVerdict(n.op, self.work.cells[left..][0..width], candidate[0..width]) orelse {
+                    unknown = true;
+                    continue;
+                };
+                if (verdict) return .{ .boolean = !n.negated };
             }
             if (unknown) return .null_value;
             return .{ .boolean = n.negated };
+        }
+
+        /// One row comparison `left op right` (null: unknown). `=` is
+        /// the AND of the fields' equalities and `<>` their OR; the
+        /// ordering operators decide at the first pair that is not equal
+        /// (unknown at a NULL before it), as ExecEvalRowCompare.
+        fn rowVerdict(op: ast.Op, left: []const V.Cell, right: []const V.Cell) ?bool {
+            switch (op) {
+                .eq, .ne => {
+                    var unknown = false;
+                    for (left, right) |*a, *b| {
+                        const equal = E.compareOp(.eq, a, b) orelse {
+                            unknown = true;
+                            continue;
+                        };
+                        if (!equal) return op == .ne;
+                    }
+                    if (unknown) return null;
+                    return op == .eq;
+                },
+                else => {
+                    for (left, right) |*a, *b| {
+                        const equal = E.compareOp(.eq, a, b) orelse return null;
+                        if (!equal) return E.compareOp(op, a, b);
+                    }
+                    return op == .le or op == .ge;
+                },
+            }
         }
 
         /// Runs the plan `root` and writes its rows into `result`.

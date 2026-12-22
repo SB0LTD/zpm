@@ -250,6 +250,9 @@ fn rowTypes() !void {
     try fails("SELECT t FROM t t1, t t2", error.ColumnNotFound);
     try expect("SELECT t1 FROM t t1 ORDER BY t1", "(1,x);(2,)");
     try expect("SELECT t FROM t WHERE t = ROW(1,'x')::t", "(1,x)");
+    // An untyped literal in a whole row's IN list reads as the row type
+    // (rowtypes: `i8 in (row(123,456)::int8_tbl, '(...)')`).
+    try expect("SELECT t FROM t WHERE t IN (ROW(9,'q')::t, '(1,x)') ORDER BY 1", "(1,x)");
     try expect("SELECT count(*) FROM t GROUP BY t ORDER BY 1", "1;1");
     try expect("SELECT t FROM t ORDER BY t DESC", "(2,);(1,x)");
     try expect("SELECT s FROM (SELECT 1 AS x, 'q' AS y) s", "(1,q)");
@@ -408,6 +411,10 @@ fn compositeResults() !void {
     try fails("SELECT rc5d()", error.InvalidTextRepresentation);
     try run("CREATE FUNCTION rc5e() RETURNS TEXT LANGUAGE plpgsql AS $$DECLARE r rpt; BEGIN r := ROW(7,'w')::rpt; RETURN r::text; END$$");
     try expect("SELECT rc5e()", "(7,w)");
+    // sql_fn_post_column_ref: `function.parameter.*` (rowtypes' fcompos3).
+    try run("CREATE FUNCTION rf1(v rpt) RETURNS INT LANGUAGE SQL AS $$SELECT (v).x$$");
+    try run("CREATE FUNCTION rf3(v rpt) RETURNS INT LANGUAGE SQL AS $$SELECT rf1(rf3.v.*)$$");
+    try expect("SELECT rf3(ROW(4,'q'))", "4");
     try sameState(&.{ "SELECT * FROM rb1(3)", "SELECT rb2(2)", "SELECT * FROM rd2()", "SELECT * FROM rc3()" });
 }
 
@@ -426,6 +433,9 @@ fn nestedRecords() !void {
     try expect("SELECT ROW(ROW(1,NULL::int),3) = ROW(ROW(1,NULL::int),3)", "t");
     try expect("SELECT ROW(ROW(NULL,NULL)) IS NULL, ROW(ROW(NULL,NULL)) IS NOT NULL", "f|t");
     try expect("SELECT row_to_json(ROW(ROW(1,2),3))", "{\"f1\":{\"f1\":1,\"f2\":2},\"f2\":3}");
+    // The whole row of a VALUES item with an anonymous record column
+    // (rowtypes: `r is null` over (values (1,row(1,2)), ...) r(a,b)).
+    try expect("SELECT r, r IS NULL, r IS NOT NULL FROM (VALUES (1,ROW(1,2)),(NULL,ROW(NULL,NULL)),(NULL,NULL)) r(a,b)", "(1,\"(1,2)\")|f|t;(,\"(,)\")|f|f;(,)|t|f");
     try run("CREATE TYPE npt AS (x INT, y TEXT)");
     try run("CREATE TYPE nwrap AS (p npt, n INT)");
     try expect("SELECT ROW(ROW(1,'a'), 2)::nwrap", "(\"(1,a)\",2)");

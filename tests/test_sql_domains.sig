@@ -442,7 +442,18 @@ fn arrays() !void {
     try expect("SELECT '{1,2}'::posarr", "{1,2}");
     try rejects("SELECT '{0}'::posarr", error.CheckViolation);
     try rejects("SELECT '{1,2,3}'::posarr", error.CheckViolation);
-    try sameState(&.{"SELECT a, m FROM t"});
+    // An array of a domain over a composite type (domain.sql's dcomptable):
+    // a record[] column whose elements pass the domain's checks.
+    try run("CREATE TYPE cpair AS (cf1 INT, cf2 INT)");
+    try run("CREATE DOMAIN dcp AS cpair CHECK ((VALUE).cf1 > 0)");
+    try run("CREATE TABLE dct(f1 dcp[])");
+    try run("INSERT INTO dct VALUES (NULL)");
+    try run("UPDATE dct SET f1[1].cf2 = 5");
+    try expect("TABLE dct", "{\"(,5)\"}");
+    try rejects("UPDATE dct SET f1[1].cf1 = -1", error.CheckViolation);
+    try run("UPDATE dct SET f1[1].cf1 = 1");
+    try expect("TABLE dct", "{\"(1,5)\"}");
+    try sameState(&.{ "SELECT a, m FROM t", "TABLE dct" });
 }
 
 // ---- USAGE on column types ----------------------------------------------------

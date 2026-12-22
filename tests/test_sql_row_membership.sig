@@ -112,6 +112,19 @@ pub fn main(init:std.process.Init) !void {
     if(tiny.execute("SELECT (1,2) IN ((1,2),(2,1))",&output)) |_| return error.AstBudgetIgnored else |err|try check(err==error.StatementTooComplex);
     try check(output.row_count==1 and output.row(0)[0].integer==17);
     try longList();
+    // Row comparisons against a subquery's rows with ordering operators
+    // (rowtypes: `(unique1, unique2) < any (select ten, ten ...)`).
+    try db.execute("CREATE TABLE rq(x INT,y INT)",&r);
+    try db.execute("INSERT INTO rq VALUES(1,1),(2,NULL)",&r);
+    try truth("SELECT (0,9) < ANY (SELECT x,y FROM rq)",true);
+    try truth("SELECT (1,0) < ANY (SELECT x,y FROM rq WHERE y IS NOT NULL)",true);
+    try truth("SELECT (1,1) < ANY (SELECT x,y FROM rq WHERE y IS NOT NULL)",false);
+    try truth("SELECT (1,1) <= ANY (SELECT x,y FROM rq WHERE y IS NOT NULL)",true);
+    try truth("SELECT (2,5) > ANY (SELECT x,y FROM rq WHERE x=2)",null);
+    try truth("SELECT (3,0) > ALL (SELECT x,y FROM rq)",true);
+    try truth("SELECT (2,0) >= ALL (SELECT x,y FROM rq)",null);
+    try truth("SELECT (1,2) <> ANY (SELECT x,y FROM rq WHERE y IS NOT NULL)",true);
+    try scalar("SELECT COUNT(*) FROM mt WHERE (id,id) < ANY (SELECT x,x FROM rq)",1);
     var buffer:[192]u8=undefined;const report=try std.fmt.bufPrint(&buffer,"{{\"suite\":\"sql-row-membership\",\"pass\":true,\"assertions\":{d},\"matrix_queries\":2916,\"matrix_fnv64\":\"{x}\"}}\n",.{assertions,digest});
     try std.Io.File.stdout().writeStreamingAll(init.io,report);
 }

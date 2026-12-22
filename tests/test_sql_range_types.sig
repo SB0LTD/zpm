@@ -227,7 +227,8 @@ pub fn main() !void {
     try exec("create type textrange1 as range(subtype=text, multirange_type_name=multirange_of_text, collation=\"C\")");
     try exec("create type textrange2 as range(subtype=text, collation=\"C\")");
     try rows("select multirange_of_text(textrange1('a','b'), textrange1('d','e')), textrange2('a','z') @> 'b'::text", "{[a,b),[d,e)}|t");
-    try rejects("select multirange_of_text(textrange2('a','Z'))", error.UndefinedFunction, null, null, null);
+    // funcname_signature_string names the user range type (format_type_be).
+    try rejects("select multirange_of_text(textrange2('a','Z'))", error.UndefinedFunction, "function multirange_of_text(textrange2) does not exist", null, null);
     try exec("drop type textrange1, textrange2");
     try rejects("select '{}'::multirange_of_text", error.UndefinedObject, null, null, null);
 
@@ -253,6 +254,22 @@ pub fn main() !void {
     try exec("create type textrange2 as range(subtype=text, multirange_type_name=_textrange1, collation=\"C\")");
     try rows("select typname, typtype from pg_type where typname like '%textrange1' order by typname", "___textrange1|b;__textrange1|b;_multitextrange1|b;_textrange1|m;multitextrange1|m;textrange1|r");
     try exec("drop type textrange1, textrange2");
+
+    // The multirange's schema needs CREATE only (LookupCreationNamespace),
+    // not USAGE (multirangetypes: mr_sch.mr_type).
+    try exec("grant create on schema public to public");
+    try exec("create role regress_mr");
+    try exec("create schema mr_sch");
+    try exec("set role regress_mr");
+    try rejects("create type mytype as range (subtype=int4, multirange_type_name=mr_sch.mr_type)", error.InsufficientPrivilege, "permission denied for schema mr_sch", null, null);
+    try exec("reset role");
+    try exec("grant create on schema mr_sch to regress_mr");
+    try exec("set role regress_mr");
+    try exec("create type mytype as range (subtype=int4, multirange_type_name=mr_sch.mr_type)");
+    try exec("reset role");
+    try exec("drop type mytype");
+    try exec("drop schema mr_sch");
+    try exec("drop role regress_mr");
 
     // Durability: the types, a column of each and its values replay.
     try replay(&.{
