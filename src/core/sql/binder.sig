@@ -13464,7 +13464,10 @@ pub fn Binder(comptime config: types.Config) type {
             const id = try P.parseExpression(text, context.pool);
             const n = context.node(id);
             if (n.kind != .column or !n.collate_clause or n.qualifier.len != 0) return;
-            const column = findColumnIndex(entry, toName(context, n.name).slice()) orelse return;
+            // The node's spans refer to `text`.
+            var sub = context.*;
+            sub.source = text;
+            const column = findColumnIndex(entry, toName(&sub, n.name).slice()) orelse return;
             const ty = types.typeOfData(entry.columns[column].data_type);
             if (collation.collatable(ty)) return;
             var buffer: [64]u8 = undefined;

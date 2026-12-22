@@ -390,10 +390,18 @@ fn groupingSublinks() !void {
 
 /// Round 14 (close lane): a set operation over a hash-only type (xid:
 /// union.sql's HashAggregate), and nextval's untyped literal read by
-/// regclassin while parsing (truncate.sql: the literal's position).
+/// regclassin while parsing (truncate.sql: the literal's position),
+/// ALTER INDEX column options and XMLTABLE's reserved option name.
 fn closeLane() !void {
     try rows("SELECT '123'::xid UNION SELECT '123'::xid", &.{"123"});
     try fails("SELECT nextval('close_no_seq')", "relation \"close_no_seq\" does not exist", "'close_no_seq'", null);
+    // ALTER INDEX ... ALTER COLUMN ... SET (btree_index.sql).
+    try db.execute("CREATE INDEX close_g_idx ON g (a)", &result);
+    try fails("ALTER INDEX close_g_idx ALTER COLUMN a SET (n_distinct=100)", "ALTER action ALTER COLUMN ... SET cannot be performed on relation \"close_g_idx\"", null, null);
+    try check(std.mem.eql(u8, db.messages.text(.detail), "This operation is not supported for indexes."));
+    try db.execute("DROP INDEX close_g_idx", &result);
+    // XMLTABLE's reserved column option name (xml.sql).
+    try fails("SELECT * FROM XMLTABLE (ROW () PASSING null COLUMNS v1 timestamp __pg__is_not_null 1) AS f (v1)", "option name \"__pg__is_not_null\" cannot be used in XMLTABLE", "__pg__is_not_null", null);
 }
 
 pub fn main() !void {
