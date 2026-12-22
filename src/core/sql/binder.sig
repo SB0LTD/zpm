@@ -13729,7 +13729,10 @@ pub fn Binder(comptime config: types.Config) type {
         /// DefineIndex: nor in an index expression or predicate.
         fn indexSystemColumns(context: *const Context, text: []const u8, entry: *const S.Table) Error!void {
             const id = P.parseExpression(text, context.pool) catch return;
-            if (systemColumnsReferenced(context, id, entry.columns[0..entry.column_count]) & ((1 << system_column_count) - 1) != 0) return systemIndexColumn(context);
+            // The tree's names are spans of `text`.
+            var sub = context.*;
+            sub.source = text;
+            if (systemColumnsReferenced(&sub, id, entry.columns[0..entry.column_count]) & ((1 << system_column_count) - 1) != 0) return systemIndexColumn(context);
         }
 
         /// A unique index of a partitioned table must include every column
