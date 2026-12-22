@@ -1019,6 +1019,7 @@ pub fn main() !void {
     try reorderedReturning();
     try partitionTrees();
     try partitionIndexes();
+    try partitionPrimaryKeyOption();
     try truncateForeignKeys();
     std.debug.print("ddl-dml: {d} assertions, {d} records replayed\n", .{ assertions, records_applied });
 }
@@ -1489,6 +1490,17 @@ fn partitionIndexes() !void {
     try expect("SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_am a ON a.oid = c.relam WHERE a.amname = 'brin'", "5");
     try run("DROP INDEX ix_brin");
     try expect("SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_am a ON a.oid = c.relam WHERE a.amname = 'brin'", "0");
+}
+
+/// PARTITION OF's `column PRIMARY KEY` option (indexing.out): the
+/// partition's own key, or 42P16 under a parent that has one.
+fn partitionPrimaryKeyOption() !void {
+    reset();
+    try run("CREATE TABLE pkp (a INT PRIMARY KEY, b INT) PARTITION BY RANGE (a)");
+    try rejectsSaying("CREATE TABLE pkp1 PARTITION OF pkp (b PRIMARY KEY) FOR VALUES FROM (0) TO (100)", error.InvalidTableDefinition, "multiple primary keys for table \"pkp1\" are not allowed", null, "SELECT count(*) FROM pg_class WHERE relname = 'pkp1'", "0");
+    try run("CREATE TABLE pkq (a INT) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE pkq1 PARTITION OF pkq (a PRIMARY KEY) FOR VALUES FROM (0) TO (100)");
+    try expect("SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'pkq1'::regclass AND contype = 'p'", "pkq1_pkey|PRIMARY KEY (a)");
 }
 
 /// satisfies_hash_partition (partbounds.c): argument checks in

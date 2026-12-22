@@ -30837,6 +30837,13 @@ pub fn Binder(comptime config: types.Config) type {
                     column.not_null = true;
                     column.not_null_state.inherited_only = false;
                 }
+                // `column PRIMARY KEY`: the partition's own key, unless the
+                // parent's (cloned above) already is one (42P16).
+                if (definition.primary_key) {
+                    for (out.columns[0..out.count]) |*other| if (other.primary_key) return multiplePrimaryKeys(context, out.name.slice());
+                    for (out.constraints[0..out.constraint_count]) |*constraint| if (constraint.kind == .primary) return multiplePrimaryKeys(context, out.name.slice());
+                    column.primary_key = true;
+                }
                 if (definition.default_kind == .default) {
                     column.default_kind = .default;
                     const text = definition.expression.slice(context.source);
