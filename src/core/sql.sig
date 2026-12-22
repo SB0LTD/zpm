@@ -26226,13 +26226,29 @@ pub fn Database(comptime config: Config) type {
 
         /// The identity sequence of a table column visible to the statement.
         fn identitySequence(self: *const Self, table_index: usize, column: usize) Error!usize {
-            const oid = self.tables[table_index].oid;
-            for (&self.seqs, 0..) |*seq, index| {
-                if (!seq.live or seq.owner != oid or seq.owner_column != column or seq.dead_csn != 0) continue;
-                if (seq.pending_create and seq.creator != self.seq_slot) continue;
-                // This transaction replaced it (ALTER SEQUENCE) or dropped it.
-                if (seq.pending_drop and seq.creator == self.seq_slot) continue;
-                return index;
+            var current = table_index;
+            var position = column;
+            var guard: usize = 0;
+            ancestors: while (guard < config.tables) : (guard += 1) {
+                const table = &self.tables[current];
+                const oid = table.oid;
+                for (&self.seqs, 0..) |*seq, index| {
+                    if (!seq.live or seq.owner != oid or seq.owner_column != position or seq.dead_csn != 0) continue;
+                    if (seq.pending_create and seq.creator != self.seq_slot) continue;
+                    // This transaction replaced it (ALTER SEQUENCE) or dropped it.
+                    if (seq.pending_drop and seq.creator == self.seq_slot) continue;
+                    return index;
+                }
+                // A partition's identity column takes its partitioned
+                // table's sequence (getIdentitySequence; round 13, ddl).
+                if (table.parent == 0 or table.partition.bound == .none) break;
+                const parent_slot = self.visibleTableSlot(table.parent, self.seq_snap) orelse break;
+                const parent = &self.tables[parent_slot];
+                const name = table.columns[position].name.slice();
+                position = for (parent.columns[0..parent.column_count], 0..) |*candidate, at| {
+                    if (types.same(candidate.name.slice(), name)) break at;
+                } else break :ancestors;
+                current = parent_slot;
             }
             return error.TableNotFound;
         }

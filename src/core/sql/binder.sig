@@ -25130,6 +25130,17 @@ pub fn Binder(comptime config: types.Config) type {
             return false;
         }
 
+        /// ATExecAddIdentity / SetIdentity / DropIdentity: ONLY on a
+        /// partitioned table, or a partition outside the recursion, is
+        /// refused (42P16).
+        fn identityPartitionCheck(context: *const Context, only: bool, entry: *const S.Table, comptime what: []const u8) Error!void {
+            if (context.family_target != null) return;
+            if (entry.relkind == 'p' and only)
+                return fail(context, error.InvalidTableDefinition).message("cannot " ++ what ++ " only the partitioned table", .{}).hint("Do not specify the ONLY keyword.", .{}).raise();
+            if (entry.partition.bound != .none)
+                return fail(context, error.InvalidTableDefinition).message("cannot " ++ what ++ " a partition", .{}).raise();
+        }
+
         fn alterColumn(out: *const AlterTable, name: []const u8) ?usize {
             for (out.columns[0..out.count], 0..) |*column, index| if (types.same(column.name.slice(), name)) return index;
             return null;
@@ -26021,6 +26032,8 @@ pub fn Binder(comptime config: types.Config) type {
                 // NOT NULL constraints recurse like CHECK; a rename is the
                 // relation's own (RenameRelation).
                 .set_not_null, .drop_not_null, .add_not_null, .alter_inherit, .rename_table => true,
+                // Identity recurses into the partitions (round 13, ddl).
+                .add_identity, .drop_identity, .set_generated, .identity_options, .restart_identity => true,
                 .validate_constraint => |ident| blk: {
                     const keyed = &context.tables[index];
                     const name = toName(context, ident);
@@ -26435,11 +26448,10 @@ pub fn Binder(comptime config: types.Config) type {
                 .add_identity => |*definition| {
                     // ATExecAddIdentity: a partition is refused; identity on
                     // an inheritance parent or child stays local.
-                    if (entry.partition.bound != .none and context.family_target == null)
-                        return fail(context, error.InvalidTableDefinition).message("cannot add identity to a column of a partition", .{}).raise();
+                    try identityPartitionCheck(context, alter.only, entry, "add identity to a column of");
                     // One identity (its sequence) per statement, among any
                     // other actions (round 7, ddl lane).
-                    if (context.dialect != .postgres or out.identity != null or entry.relkind != 'r' or context.family_target != null) return error.UnsupportedStatement;
+                    if (context.dialect != .postgres or out.identity != null or (entry.relkind != 'r' and entry.relkind != 'p')) return error.UnsupportedStatement;
                     const position = try alterColumnNamed(context, out, definition.column);
                     const column = &out.columns[position];
                     if (!integerColumn(column.data_type)) return fail(context, error.InvalidParameterValue).message("identity column type must be smallint, integer, or bigint", .{}).raise();
@@ -26449,6 +26461,13 @@ pub fn Binder(comptime config: types.Config) type {
                         .none => {},
                         else => return fail(context, error.ObjectNotInPrerequisiteState).message("column \"{s}\" of relation \"{s}\" already has a default value", .{ column.name.slice(), out.name.slice() }).raise(),
                     }
+                    // A partition reached by the recursion shares the
+                    // partitioned table's sequence (round 13, ddl lane).
+                    if (context.family_target != null) {
+                        column.default_kind = if (definition.always) .identity_always else .identity_by_default;
+                        continue;
+                    }
+                    if (entry.relkind == 'p' and hasChildren(context, entry.oid)) out.family_type = true;
                     const name = if (definition.name) |reference| blk: {
                         if (reference.schema) |schema| {
                             if (try qualifierNamespace(context, schema) != entry.namespace) return error.InvalidTableDefinition;
@@ -26791,6 +26810,8 @@ pub fn Binder(comptime config: types.Config) type {
                 // ddl-dml (wave 4): identity and generated columns. A column
                 // of another kind is 55000 (IF EXISTS: nothing to do).
                 .set_generated => |*set| {
+                    try identityPartitionCheck(context, alter.only, entry, "change identity column of");
+                    if (entry.relkind == 'p' and context.family_target == null and hasChildren(context, entry.oid)) out.family_type = true;
                     const position = try alterColumnNamed(context, out, set.column);
                     const column = &out.columns[position];
                     switch (column.default_kind) {
@@ -26799,6 +26820,7 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                 },
                 .drop_identity => |*drop| {
+                    try identityPartitionCheck(context, alter.only, entry, "drop identity from a column of");
                     const position = try alterColumnNamed(context, out, drop.column);
                     const column = &out.columns[position];
                     switch (column.default_kind) {
@@ -26810,7 +26832,14 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     // Identity is not inherited (only partitions share it):
                     // an inheritance parent or child drops its own.
-                    if (out.drop_identity != null or entry.relkind != 'r' or entry.partition.bound != .none or context.family_target != null) return error.UnsupportedStatement;
+                    // A partition reached by the recursion has no sequence
+                    // of its own (round 13, ddl lane).
+                    if (context.family_target != null and entry.partition.bound != .none) {
+                        column.default_kind = .none;
+                        continue;
+                    }
+                    if (out.drop_identity != null or (entry.relkind != 'r' and entry.relkind != 'p') or entry.partition.bound != .none or context.family_target != null) return error.UnsupportedStatement;
+                    if (entry.relkind == 'p' and hasChildren(context, entry.oid)) out.family_type = true;
                     column.default_kind = .none;
                     out.drop_identity = @intCast(position);
                 },
@@ -26837,11 +26866,14 @@ pub fn Binder(comptime config: types.Config) type {
                     column.expression = .{};
                 },
                 .restart_identity => |*restart| {
+                    try identityPartitionCheck(context, alter.only, entry, "change identity column of");
                     const position = try alterColumnNamed(context, out, restart.column);
                     switch (out.columns[position].default_kind) {
                         .identity_always, .identity_by_default => {},
                         else => return notIdentity(context, out, &out.columns[position]),
                     }
+                    // The partitioned table's sequence changes once.
+                    if (context.family_target != null and entry.partition.bound != .none) continue;
                     if (out.restart_identity != null and out.restart_identity.? != position) return error.UnsupportedStatement;
                     out.restart_identity = @intCast(position);
                     out.restart_value = restart.value;
@@ -26893,11 +26925,13 @@ pub fn Binder(comptime config: types.Config) type {
                     column.* = target;
                 },
                 .identity_options => |*set| {
+                    try identityPartitionCheck(context, alter.only, entry, "change identity column of");
                     const position = try alterColumnNamed(context, out, set.column);
                     switch (out.columns[position].default_kind) {
                         .identity_always, .identity_by_default => {},
                         else => return notIdentity(context, out, &out.columns[position]),
                     }
+                    if (context.family_target != null and entry.partition.bound != .none) continue;
                     if (out.restart_identity != null and out.restart_identity.? != position) return error.UnsupportedStatement;
                     out.restart_identity = @intCast(position);
                     const restart = out.identity_options.restart;
@@ -27871,6 +27905,14 @@ pub fn Binder(comptime config: types.Config) type {
             const out = (try ddlSlot(context)).alter();
             result.* = .{ .alter_table = out };
             alterOfInto(context, index, .alter_table, out);
+            // The partitioned table's identity columns become the
+            // partition's (round 13, ddl lane).
+            for (parent.columns[0..parent.column_count]) |*column| switch (column.default_kind) {
+                .identity_always, .identity_by_default => if (alterColumn(out, column.name.slice())) |at| {
+                    out.columns[at].default_kind = column.default_kind;
+                },
+                else => {},
+            };
             // The parent's PRIMARY KEY / UNIQUE constraints: the partition
             // keeps an equivalent one or gets a copy checked over its rows.
             var keys: [config.table_constraints + 1]S.Constraint = undefined;
@@ -28345,6 +28387,14 @@ pub fn Binder(comptime config: types.Config) type {
             out.extras.parent = 0;
             out.extras.partition.clearBound();
             for (out.columns[0..out.count]) |*column| column.inherited = false;
+            // Detaching removes the identity property the partitioned
+            // table gave (ATExecDetachPartition; round 13, ddl lane).
+            for (out.columns[0..out.count]) |*column| switch (column.default_kind) {
+                .identity_always, .identity_by_default => if (findColumnIndex(parent, column.name.slice())) |at| {
+                    if (parent.columns[at].default_kind == .identity_always or parent.columns[at].default_kind == .identity_by_default) column.default_kind = .none;
+                },
+                else => {},
+            };
             // DetachPartitionFinalize: the clones of the parent's foreign
             // keys stay, as the table's own.
             // RemoveInheritance: inherited CHECKs become local again.
@@ -29920,6 +29970,13 @@ pub fn Binder(comptime config: types.Config) type {
             // the partitioned table's (ddl-dml, wave 4).
             const like: Ast.Like = .{ .table = parent, .position = 0, .defaults = true, .constraints = true, .generated = true, .indexes = true };
             try bindLike(context, &like, out);
+            // A partition's identity columns are its partitioned table's,
+            // drawing from that table's sequence (MergeAttributes,
+            // getIdentitySequence; round 13, ddl lane).
+            for (entry.columns[0..entry.column_count], 0..) |*column, position| switch (column.default_kind) {
+                .identity_always, .identity_by_default => out.columns[position].default_kind = column.default_kind,
+                else => {},
+            };
             // Partition columns and CHECK constraints are inherited
             // (attislocal / conislocal false).
             for (out.columns[0..out.count]) |*column| column.inherited = true;
