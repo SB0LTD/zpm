@@ -4503,7 +4503,7 @@ pub fn Routines(comptime config: types.Config) type {
                 /// ("(1, 'a')" or "ROW(1, 'a')") is a bare string literal.
                 fn rowItemIsLiteral(source: []const u8, position: usize) bool {
                     var text = std.mem.trim(u8, source, " \t\r\n");
-                    if (text.len >= 3 and std.ascii.eqlIgnoreCase(text[0..3], "row")) text = std.mem.trimLeft(u8, text[3..], " \t\r\n");
+                    if (text.len >= 3 and std.ascii.eqlIgnoreCase(text[0..3], "row")) text = std.mem.trimStart(u8, text[3..], " \t\r\n");
                     if (text.len < 2 or text[0] != '(' or text[text.len - 1] != ')') return false;
                     const inner = text[1 .. text.len - 1];
                     var depth: usize = 0;
