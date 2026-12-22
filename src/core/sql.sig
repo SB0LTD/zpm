@@ -7291,9 +7291,9 @@ pub fn Database(comptime config: Config) type {
                 return;
             }
             switch (bound.*) {
-                .insert => |*insert| if (insert.returning.count != 0) try self.returnRows(slot, source, &insert.returning, insert.table, insert.plan == ast.none, result.cells.len, snap, null),
-                .update => |*update| if (update.returning.count != 0) try self.returnRows(slot, source, &update.returning, update.table, true, result.cells.len, snap, .{ .root = update.from, .offsets = &update.offsets, .where = update.where }),
-                .delete => |*delete| if (delete.returning.count != 0) try self.returnRows(slot, source, &delete.returning, delete.table, true, result.cells.len, snap, .{ .root = delete.using, .offsets = &delete.offsets, .where = delete.where }),
+                .insert => |*insert| if (insert.returning.count != 0) try self.returnRows(slot, source, &insert.returning, insert.table, insert.plan == ast.none, result.cells.len, snap, null, if (insert.conflict.action == .update) .upsert else .insert),
+                .update => |*update| if (update.returning.count != 0) try self.returnRows(slot, source, &update.returning, update.table, true, result.cells.len, snap, .{ .root = update.from, .offsets = &update.offsets, .where = update.where }, .any),
+                .delete => |*delete| if (delete.returning.count != 0) try self.returnRows(slot, source, &delete.returning, delete.table, true, result.cells.len, snap, .{ .root = delete.using, .offsets = &delete.offsets, .where = delete.where }, .delete),
                 .merge => |*merge| if (merge.returning.count != 0) {
                     var returned: Returned = .{ .count = merge.returning.count, .rows = self.merge_rows, .base = self.merge_base };
                     @memcpy(returned.names[0..returned.count], merge.returning.names[0..returned.count]);
@@ -7682,8 +7682,8 @@ pub fn Database(comptime config: Config) type {
             self.family_returning = command;
             defer self.family_returning = .none;
             switch (bound) {
-                .update => |*update| try self.returnRows(slot, source, &update.returning, root, true, result.cells.len, snap, .{ .root = update.from, .offsets = &update.offsets, .where = update.where }),
-                .delete => |*delete| try self.returnRows(slot, source, &delete.returning, root, true, result.cells.len, snap, .{ .root = delete.using, .offsets = &delete.offsets, .where = delete.where }),
+                .update => |*update| try self.returnRows(slot, source, &update.returning, root, true, result.cells.len, snap, .{ .root = update.from, .offsets = &update.offsets, .where = update.where }, .any),
+                .delete => |*delete| try self.returnRows(slot, source, &delete.returning, root, true, result.cells.len, snap, .{ .root = delete.using, .offsets = &delete.offsets, .where = delete.where }, .delete),
                 else => return error.UnsupportedStatement,
             }
         }
@@ -8863,7 +8863,23 @@ pub fn Database(comptime config: Config) type {
         /// The statement's write slice survives a park, so a resumed
         /// statement emits every row exactly once. Every value is computed
         /// into the workspace first; a failure leaves the result untouched.
-        fn returnRows(self: *Self, slot: u16, source: []const u8, list: *const B.Returning, table_index: usize, fresh: bool, result_cells: usize, snap: Snapshot, sources: ?ReturningSources) Error!void {
+        /// The write kinds a statement's RETURNING reads: a data-modifying
+        /// WITH entry's writes to the same table share the statement's
+        /// slice and command id (with.sql: WITH t AS (DELETE FROM y ...)
+        /// INSERT INTO y ... RETURNING returns the inserted rows only).
+        const ReturnedKinds = enum { any, insert, upsert, delete };
+
+        fn returnedKind(self: *const Self, kind: anytype, kinds: ReturnedKinds) bool {
+            if (!self.returnedWrite(kind)) return false;
+            return switch (kinds) {
+                .any => true,
+                .insert => kind == .insert,
+                .upsert => kind == .insert or kind == .update,
+                .delete => kind == .delete,
+            };
+        }
+
+        fn returnRows(self: *Self, slot: u16, source: []const u8, list: *const B.Returning, table_index: usize, fresh: bool, result_cells: usize, snap: Snapshot, sources: ?ReturningSources, kinds: ReturnedKinds) Error!void {
             const cid = snap.cid;
             const tx = &self.txs[slot];
             // The statement's own writes (a routine's statement starts
@@ -8871,7 +8887,7 @@ pub fn Database(comptime config: Config) type {
             const start = self.statement_start;
             const writes = tx.writes[start..tx.write_len];
             var count: usize = 0;
-            for (writes) |entry| if (self.returnedWrite(entry.kind) and (entry.table == table_index or self.descends(entry.table, table_index)) and self.writeCid(entry) == cid) {
+            for (writes) |entry| if (self.returnedKind(entry.kind, kinds) and (entry.table == table_index or self.descends(entry.table, table_index)) and self.writeCid(entry) == cid) {
                 count += 1;
             };
             if (list.output and count != self.outcome.affected) return error.UnsupportedStatement;
@@ -8907,7 +8923,7 @@ pub fn Database(comptime config: Config) type {
             var layout_same = true;
             var row: usize = 0;
             for (writes, 0..) |entry, write_index| {
-                if (!self.returnedWrite(entry.kind) or (entry.table != table_index and !self.descends(entry.table, table_index))) continue;
+                if (!self.returnedKind(entry.kind, kinds) or (entry.table != table_index and !self.descends(entry.table, table_index))) continue;
                 if (self.writeCid(entry) != cid) continue;
                 const table = &self.tables[entry.table];
                 if (entry.table != layout_table) {

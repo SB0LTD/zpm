@@ -734,6 +734,13 @@ fn modifyingCtes() !void {
     // The same row twice in one statement: one modification takes place.
     try expect("WITH u1 AS (UPDATE m SET v=v+1 WHERE id=30 RETURNING v),u2 AS (UPDATE m SET v=v+10 WHERE id=30 RETURNING v) SELECT (SELECT COUNT(*) FROM u1)+(SELECT COUNT(*) FROM u2)", "1");
     try expect("WITH d AS (DELETE FROM m WHERE id<0 RETURNING id) SELECT COUNT(*) FROM d", "0");
+    // A main INSERT's RETURNING holds its own rows, not an entry's
+    // deletions from the same table (with.sql).
+    try run("CREATE TABLE wy(a INT)");
+    try run("INSERT INTO wy VALUES (1),(2),(3)");
+    try expectBag("WITH t AS (DELETE FROM wy WHERE a <= 2 RETURNING *) INSERT INTO wy SELECT -a FROM t RETURNING *", "-1;-2");
+    try expect("SELECT a FROM wy ORDER BY a", "-2;-1;3");
+    try run("DROP TABLE wy");
     try expect("SELECT id,v FROM m ORDER BY id", "1|11;2|21;21|11;22|21;30|1");
     // Atomicity: a failing main query or a failing entry undoes every entry.
     try rejects("WITH d AS (DELETE FROM m RETURNING id) SELECT 1/(SELECT COUNT(*)-COUNT(*) FROM d)", error.DivisionByZero);
