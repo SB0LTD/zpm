@@ -26250,6 +26250,8 @@ pub fn Binder(comptime config: types.Config) type {
                 .set_not_null, .drop_not_null, .add_not_null, .alter_inherit, .rename_table => true,
                 // Identity recurses into the partitions (round 13, ddl).
                 .add_identity, .drop_identity, .set_generated, .identity_options, .restart_identity => true,
+                // Column defaults recurse too (ATSimpleRecursion).
+                .set_default, .drop_default => true,
                 .validate_constraint => |ident| blk: {
                     const keyed = &context.tables[index];
                     const name = toName(context, ident);
@@ -26432,6 +26434,12 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                 },
                 .alter_inherit, .set_expression, .drop_expression => if (!alter.only and hasChildren(context, entry.oid)) {
+                    out.family_type = true;
+                },
+                // A partitioned table's column default reaches its
+                // partitions (ATSimpleRecursion; inheritance children keep
+                // theirs here).
+                .set_default, .drop_default => if (entry.relkind == 'p' and !alter.only and hasChildren(context, entry.oid)) {
                     out.family_type = true;
                 },
                 .drop_constraint => |*drop| {

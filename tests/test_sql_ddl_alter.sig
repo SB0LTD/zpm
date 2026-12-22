@@ -1494,6 +1494,15 @@ fn identityPartitions() !void {
     try expect("SELECT f1, f3 FROM pit3 ORDER BY f1", "1|1;2|2");
     try run("ALTER TABLE pit3 ALTER COLUMN f3 DROP IDENTITY");
     try rejects("INSERT INTO pit3_p1 (f1) VALUES (3)", error.NotNullViolation, "SELECT count(*) FROM pit3", "2");
+    // SET / DROP DEFAULT on a partitioned table (identity.out pitest1).
+    try rejectsSaying("ALTER TABLE pit ALTER COLUMN f3 SET DEFAULT 10000", error.Syntax, "column \"f3\" of relation \"pit\" is an identity column", null, "SELECT count(*) FROM pit", "2");
+    try run("ALTER TABLE pit ALTER COLUMN f2 SET DEFAULT 'dflt'");
+    try run("INSERT INTO pit_p1 (f1) VALUES (3)");
+    try run("INSERT INTO pit (f1) VALUES (4)");
+    try expect("SELECT f1, f2 FROM pit WHERE f1 > 2 ORDER BY f1", "3|dflt;4|dflt");
+    try run("ALTER TABLE pit ALTER COLUMN f2 DROP DEFAULT");
+    try run("INSERT INTO pit_p1 (f1) VALUES (5)");
+    try expect("SELECT f2 IS NULL FROM pit WHERE f1 = 5", "t");
     // EXCLUDE USING gist (c WITH &&) over a circle column (round 13).
     try run("CREATE TABLE exc_circle (c circle, EXCLUDE USING gist (c WITH &&))");
     try run("INSERT INTO exc_circle VALUES ('<(0,0),5>')");
