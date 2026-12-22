@@ -641,6 +641,16 @@ fn conflictCollated() !void {
     try run("DROP TABLE r13_hd");
 }
 
+/// A view reading a sequence depends on it (round 13, updatable_views'
+/// ro_view19): DROP SEQUENCE is 2BP01, CASCADE drops the view.
+fn sequenceViews() !void {
+    try run("CREATE SEQUENCE r13_seq");
+    try run("CREATE VIEW r13_sv AS SELECT * FROM r13_seq");
+    try fails("DROP SEQUENCE r13_seq", "cannot drop sequence r13_seq because other objects depend on it", "view r13_sv depends on sequence r13_seq", "Use DROP ... CASCADE to drop the dependent objects too.");
+    try run("DROP SEQUENCE r13_seq CASCADE");
+    try expect("SELECT count(*) FROM pg_class WHERE relname IN ('r13_sv', 'r13_seq')", "0");
+}
+
 pub fn main() !void {
     try deparseRound12();
     try deparseRound11();
@@ -658,5 +668,6 @@ pub fn main() !void {
     try columnUpdatable();
     try viewSubqueryChecks();
     try conflictCollated();
+    try sequenceViews();
     std.debug.print("{{\"suite\":\"sql-viewsdml\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }

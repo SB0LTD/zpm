@@ -6991,6 +6991,18 @@ pub fn Database(comptime config: Config) type {
                             definition.extras.depends[definition.extras.depend_count] = oid;
                             definition.extras.depend_count += 1;
                         }
+                        // And on the sequences they read (a FROM item).
+                        const plans = &self.workspace.plans;
+                        for (plans.items[0..plans.len]) |*item| for (item.sources[0..item.source_count]) |*source| {
+                            const sequence_slot = source.sequence orelse continue;
+                            const oid = self.seqs[sequence_slot].oid;
+                            var known = false;
+                            for (definition.extras.depends[0..definition.extras.depend_count]) |existing| known = known or existing == oid;
+                            if (known) continue;
+                            if (definition.extras.depend_count == S.depend_capacity) return error.TableCapacity;
+                            definition.extras.depends[definition.extras.depend_count] = oid;
+                            definition.extras.depend_count += 1;
+                        };
                     }
                     try self.temporaryView(definition, snap);
                     const created = try self.createTable(slot, definition, snap, source);
@@ -7023,6 +7035,7 @@ pub fn Database(comptime config: Config) type {
                     const index = drop.slot;
                     if (self.seqs[index].owner != 0) return self.ownedSequenceDrop(index, snap);
                     if (!drop.cascade) try self.sequenceDefaultDependents(index, snap);
+                    try self.dropSequenceViews(slot, index, drop.cascade, snap);
                     try self.dropSequence(slot, index, snap);
                     break :blk 0;
                 },
@@ -26190,6 +26203,25 @@ pub fn Database(comptime config: Config) type {
                         .detail("default value for column {s} of table {s} depends on sequence {s}", .{ column.name.slice(), table.name.slice(), seq.name.slice() })
                         .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
                 }
+            }
+        }
+
+        /// Views reading sequence `index` (their recorded dependency):
+        /// RESTRICT is 2BP01 naming the first, CASCADE drops them.
+        noinline fn dropSequenceViews(self: *Self, slot: u16, index: usize, cascade: bool, snap: Snapshot) Error!void {
+            const seq = &self.seqs[index];
+            var visible: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(snap, &visible);
+            for (visible[0..count]) |relation| {
+                if (relation.kind == 'S') continue;
+                const view = &self.tables[relation.slot];
+                if (view.pending_drop or (view.relkind != 'v' and view.relkind != 'm')) continue;
+                if (std.mem.indexOfScalar(u32, view.depends[0..view.depend_count], seq.oid) == null) continue;
+                if (!cascade) return self.raiseWith(error.DependentObjects).message("cannot drop sequence {s} because other objects depend on it", .{seq.name.slice()})
+                    .detail("{f} depends on sequence {s}", .{ self.relationLabel(view), seq.name.slice() })
+                    .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
+                self.noteCascade("{f}", .{self.relationLabel(view)});
+                _ = try self.dropTable(slot, relation.slot, true, snap);
             }
         }
 
