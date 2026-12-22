@@ -761,6 +761,12 @@ pub fn Exec(comptime config: types.Config) type {
             /// pulls the recursive union lazily): the iteration stops there.
             cte_demand_id: u8 = B.no_cte,
             cte_demand: u64 = 0,
+            /// The rows a UNION ALL recursive term's step still needs
+            /// (its WITH query's own demand less the rows it has): the
+            /// step's block passes it on to a recursive WITH query it
+            /// reads alone, as PostgreSQL's lazy CTE scan inside a lazy
+            /// recursive union (with.sql's nested recursion).
+            step_demand: u64 = 0xffffffffffffffff,
             /// The grouping keys (bit i: key i) the grouping set being
             /// aggregated omits: an ordered-set aggregate's direct argument
             /// naming one is NULL there, as in the set's output row.
@@ -16975,6 +16981,9 @@ pub fn Exec(comptime config: types.Config) type {
             /// elsewhere in the statement does not run while this block's
             /// operators do).
             fn core(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!List {
+                // A recursive term's step demand is for this block alone.
+                const step = self.step_demand;
+                self.step_demand = 0xffffffffffffffff;
                 const saved = self.repeat;
                 defer self.repeat = saved;
                 // A refusal recorded before this block started was
@@ -16990,7 +16999,7 @@ pub fn Exec(comptime config: types.Config) type {
                 // the class, so no operator that reads a table otherwise.
                 if (self.gate) |gate| if (gate.plan == p) return self.joinedRows(p, outer);
                 if (outer != null and p.correlated) _ = try self.memoReady(p, outer, true);
-                self.noteCteDemand(p);
+                self.noteCteDemand(p, step);
                 const rows = try self.coreBlock(p, outer);
                 // Nor does one the block recovered from by itself.
                 self.work.limit = .none;
@@ -17787,8 +17796,9 @@ pub fn Exec(comptime config: types.Config) type {
             /// unsorted, and stops at LIMIT: the query's first rows suffice
             /// when this block is its only reader (two references: this one
             /// and the recursive term's).
-            fn noteCteDemand(self: *Query, p: *const B.Plan) void {
-                if (p.source_count != 1 or p.limit == 0xffffffffffffffff or p.where != none or p.grouped or p.window_count != 0 or
+            fn noteCteDemand(self: *Query, p: *const B.Plan, step: u64) void {
+                const wanted = p.offset +| @min(p.limit, step);
+                if (p.source_count != 1 or wanted == 0xffffffffffffffff or p.where != none or p.grouped or p.window_count != 0 or
                     p.order_count != 0 or p.distinct != .none or p.unnest_column != none or p.having != none or p.general_join) return;
                 const id = p.sources[0].cte;
                 if (id == B.no_cte) return;
@@ -17796,7 +17806,7 @@ pub fn Exec(comptime config: types.Config) type {
                 if (!definition.recursive or definition.references != 2) return;
                 if (self.work.ctes[id].state != .idle) return;
                 self.cte_demand_id = id;
-                self.cte_demand = p.offset +| p.limit;
+                self.cte_demand = wanted;
             }
 
             fn resetNestedCtes(self: *Query, id: u8) void {
@@ -17847,7 +17857,14 @@ pub fn Exec(comptime config: types.Config) type {
                     state.working = working;
                     self.resetNestedCtes(id);
                     at = self.mark();
-                    var step = try self.run(p.right, outer);
+                    const right = &self.plans.items[p.right];
+                    if (demand != 0xffffffffffffffff and p.set_all and right.set_op == .none and right.values == none and right.function == none)
+                        self.step_demand = demand - result.count;
+                    var step = self.run(p.right, outer) catch |err| {
+                        self.step_demand = 0xffffffffffffffff;
+                        return err;
+                    };
+                    self.step_demand = 0xffffffffffffffff;
                     if (!p.set_all) step = try self.fresh(result, step, width);
                     if (step.count == 0) {
                         self.release(at);
