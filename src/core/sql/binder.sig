@@ -1236,6 +1236,10 @@ pub fn Binder(comptime config: types.Config) type {
             /// table (ddl-dml, wave 4): the member table this binding
             /// targets instead of the named one, which keeps naming it.
             family_target: ?usize = null,
+            /// MERGE through a family: false while a member other than the
+            /// root is bound (its matched pass; the root's binding runs the
+            /// inserts, in the root's column numbering).
+            merge_inserts: bool = true,
             /// Column privileges (privileges lane, B11 wave 5): the columns
             /// the statement reads from tables the role reads only through
             /// column grants. Stored view bodies and column expressions
@@ -30713,7 +30717,8 @@ pub fn Binder(comptime config: types.Config) type {
                         const needed = assignedDefaults(context, &bound.values);
                         try bindDefaults(context, index, entry, &needed, &bound.defaults, &bound.generated);
                     },
-                    .insert => {
+                    .insert => insert: {
+                        if (!context.merge_inserts) break :insert;
                         var mapping: [config.columns]usize = undefined;
                         var count: usize = 0;
                         if (when.columns.len != 0) {

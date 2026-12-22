@@ -7552,6 +7552,9 @@ pub fn Database(comptime config: Config) type {
             var context = self.bindContext(source, mode, snap);
             context.stored_source_start = original.len;
             context.family_target = member;
+            // A MERGE member's pass binds no inserts (only the root's runs
+            // them, and a member's column order may differ).
+            if (self.family_root) |root| context.merge_inserts = member == root;
             // The member's column reads decide its SELECT policies
             // (secureNewRows).
             if (!self.privilegedRole(snap)) context.column_reads = &self.workspace.column_reads;
@@ -25975,7 +25978,26 @@ pub fn Database(comptime config: Config) type {
             }
             var start: usize = 0;
             for (ends[0..count], 0..) |end, index| {
-                const root = P.parseQueryAt(source, start, end, pool) catch return null;
+                const root = P.parseQueryAt(source, start, end, pool) catch {
+                    // An INSERT (get_insert_query_def): the nested statement
+                    // parser ends at a closing parenthesis.
+                    var closed: [config.text_bytes + 1]u8 = undefined;
+                    if (end - start >= closed.len) return null;
+                    @memcpy(closed[0 .. end - start], source[start..end]);
+                    closed[end - start] = ')';
+                    const text_source = closed[0 .. end - start + 1];
+                    const parsed = P.parseNested(text_source, 0, pool) catch return null;
+                    switch (parsed) {
+                        .insert => |*insert| RU.functionInsert(&env, pool, text_source, insert, &body_fn, &text) catch |err| {
+                            if (err == error.TextCapacity) return err;
+                            return null;
+                        },
+                        else => return null,
+                    }
+                    try text.add(";\n");
+                    start = end + 1;
+                    continue;
+                };
                 const is_return = routine.sql_form == 3 and index + 1 == count;
                 RU.functionStatement(&env, pool, source, root, &body_fn, is_return, true, &text) catch |err| {
                     if (err == error.TextCapacity) return err;
@@ -28979,6 +29001,22 @@ pub fn Database(comptime config: Config) type {
                 if (trigger.live and trigger.table_oid == table.oid and trigger.stamp.visible(snapshot)) {
                     properties.has_trigger = true;
                     break;
+                }
+            }
+            // A partition with its ancestors' row triggers cloned
+            // (CloneRowTriggersToPartition sets relhastriggers).
+            if (!properties.has_trigger and table.parent != 0 and table.partition.bound != .none) {
+                var level = table;
+                var guard: usize = 0;
+                ancestors: while (guard < config.tables and level.parent != 0 and level.partition.bound != .none) : (guard += 1) {
+                    const ancestor = &self.tables[self.visibleTableSlot(level.parent, snapshot) orelse break];
+                    for (self.objects.triggers[0..self.objects.triggers_end]) |*trigger| {
+                        if (trigger.live and trigger.table_oid == ancestor.oid and trigger.tgtype & tg.tg_row != 0 and trigger.stamp.visible(snapshot)) {
+                            properties.has_trigger = true;
+                            break :ancestors;
+                        }
+                    }
+                    level = ancestor;
                 }
             }
             // relhassubclass: a visible inheritance child or partition.
@@ -35263,7 +35301,14 @@ pub fn Database(comptime config: Config) type {
                     if (!try self.beforeRow(table_index, routine_catalog.tg_insert, &leaf_row, null, null, snap)) return 0;
                     remapRow(&self.tables[table_index], &self.tables[insert.table], &leaf_row, &cells);
                 } else if (!try self.beforeRow(table_index, routine_catalog.tg_insert, &cells, null, null, snap)) return 0;
-                if (!secured_row) try D.finishRow(ctx, &self.tables[insert.table], derived, &cells);
+                // A row routed through a partitioned table meets the
+                // partition's constraints (ExecConstraints on the leaf).
+                if (!secured_row) {
+                    if (target_table.relkind == 'p' and table_index != insert.table)
+                        try self.routedConstraints(ctx, insert.table, table_index, derived, &cells, snap)
+                    else
+                        try D.finishRow(ctx, &self.tables[insert.table], derived, &cells);
+                }
                 // A partition (routed to, or named) still admits the row the
                 // triggers produced (ExecPartitionCheck).
                 if (table_index != insert.table or self.tables[table_index].partition.bound != .none) {
@@ -42886,7 +42931,17 @@ pub fn Database(comptime config: Config) type {
                 if (plpgsql) |item| try self.routineContextEnter(.{ .kind = .expression, .current = item.current, .source = item.source });
                 defer if (plpgsql != null) self.routineContextLeave();
                 _ = self.routineStatement(frame, buffer[0 .. prefix.len + expression.len], &capture) catch |err| {
-                    if (plpgsql != null) self.routineContextCapture(err);
+                    if (plpgsql != null) {
+                        // A parse-analysis position in `SELECT expr` is one
+                        // in the expression itself (SPI prepares the
+                        // expression's text: QUERY is the expression).
+                        const report = &self.messages;
+                        if (report.describes(err) and report.nested_position != 0 and report.nested_base == @intFromPtr(&buffer)) {
+                            const offset = report.nested_position - 1;
+                            if (offset >= prefix.len) report.nested_base = @intFromPtr(expression.ptr) -% prefix.len;
+                        }
+                        self.routineContextCapture(err);
+                    }
                     return err;
                 };
             }
@@ -46807,6 +46862,16 @@ pub fn Database(comptime config: Config) type {
                 },
                 // The whole body, and its context line stays.
                 .sql_inlining => query = item.source,
+                // A PL/pgSQL expression run as `SELECT expr`: its parse
+                // error is the expression's (QUERY), not a runtime one
+                // ('PL/pgSQL expression' context line dropped).
+                .expression => {
+                    const current = item.current orelse return false;
+                    if (current.expr_text.len != 0 or current.expr_end <= current.expr_start) return false;
+                    const end = @min(current.expr_end, item.source.len);
+                    query = std.mem.trim(u8, item.source[@min(current.expr_start, end)..end], " \t\r\n");
+                    from_statement = true;
+                },
                 .plpgsql => {
                     const current = item.current orelse return false;
                     if (current.outside or current.expr_end <= current.expr_start) return false;
