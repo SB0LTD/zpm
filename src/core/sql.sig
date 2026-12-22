@@ -31999,7 +31999,7 @@ pub fn Database(comptime config: Config) type {
                 const slot = self.visibleTableSlot(trigger.table_oid, snapshot) orelse return null;
                 const table = &self.tables[slot];
                 const on_table = if (clone) |found| &self.tables[found.table] else table;
-                const builtin_function = trigger.function_oid == tg.suppress_redundant_updates_oid;
+                const builtin_function = tg.builtinTrigger(trigger.function_oid);
                 const routine_slot = if (builtin_function) 0 else self.objects.routineByOid(trigger.function_oid, snapshot) orelse return null;
                 const routine = &self.objects.routines[routine_slot];
                 var text: CatalogTextWriter = .{ .out = out, .quote_all = scope.session.quote_all_identifiers };
@@ -32066,7 +32066,7 @@ pub fn Database(comptime config: Config) type {
                 }
                 text.add("EXECUTE FUNCTION ");
                 if (builtin_function) {
-                    text.ident("suppress_redundant_updates_trigger");
+                    text.ident(tg.builtinTriggerName(trigger.function_oid));
                 } else {
                     if (!scope.session.public_schema_on_path) {
                         text.ident(self.namespaceName(routine.namespace));
@@ -47894,6 +47894,7 @@ pub fn Database(comptime config: Config) type {
         fn callTrigger(self: *Self, trigger: *const RC.Trigger, table_index: usize, timing: u8, row: bool, event: u8, new: ?*E.Row, old: ?*E.Row, snap: Snapshot) Error!R.Record {
             try stack_guard.check();
             if (trigger.function_oid == tg.suppress_redundant_updates_oid) return self.suppressRedundantUpdates(table_index, timing, row, event, new, old);
+            if (tg.builtinTrigger(trigger.function_oid)) return self.tsvectorUpdateTrigger(trigger, table_index, timing, row, event, new, old);
             const function = self.objects.routineByOid(trigger.function_oid, snap) orelse return error.UndefinedFunction;
             const routine = &self.objects.routines[function];
             if (routine.language != 1 or routine.return_oid != tg.trigger_oid) return error.UnsupportedStatement;
@@ -47973,6 +47974,94 @@ pub fn Database(comptime config: Config) type {
                 if (!sameCell(&new_row[column], &old_row[column])) return .new;
             }
             return .null_row;
+        }
+
+        /// SPI_fnumber: the column of `name` (exact, case-sensitive).
+        fn tableColumnNamed(table: *const S.Table, name: []const u8) ?usize {
+            for (table.columns[0..table.column_count], 0..) |*column, index| {
+                if (std.mem.eql(u8, column.name.slice(), name)) return index;
+            }
+            return null;
+        }
+
+        /// tsvector_update_trigger[_column] (tsvector_op.c): a BEFORE ROW
+        /// INSERT or UPDATE trigger that sets the tsvector column named by
+        /// its first argument to the words of the text columns from its
+        /// third on, under the configuration its second argument names
+        /// (schema-qualified) or holds (the _column form: a regconfig
+        /// column). An UPDATE recomputes only when a text column changed.
+        noinline fn tsvectorUpdateTrigger(self: *Self, trigger: *const RC.Trigger, table_index: usize, timing: u8, row: bool, event: u8, new: ?*E.Row, old: ?*E.Row) Error!R.Record {
+            const TS = Io.TextSearch;
+            const config_column = trigger.function_oid == tg.tsvector_update_trigger_column_oid;
+            if (!row) return self.raiseWith(error.RaisedCondition).message("tsvector_update_trigger: must be fired for row", .{}).state("XX000").raise();
+            if (timing != tg.tg_before) return self.raiseWith(error.RaisedCondition).message("tsvector_update_trigger: must be fired BEFORE event", .{}).state("XX000").raise();
+            var update_needed = true;
+            if (event == tg.tg_update) {
+                update_needed = false;
+            } else if (event != tg.tg_insert) return self.raiseWith(error.RaisedCondition).message("tsvector_update_trigger: must be fired for INSERT or UPDATE", .{}).state("XX000").raise();
+            const new_row = new orelse return .new;
+            if (trigger.nargs < 3) return self.raiseWith(error.RaisedCondition).message("tsvector_update_trigger: arguments must be tsvector_field, ts_config, text_field1, ...)", .{}).state("XX000").raise();
+            const table = &self.tables[table_index];
+            const vector_name = trigger.argument(0);
+            const vector_column = tableColumnNamed(table, vector_name) orelse
+                return self.raiseWith(error.ColumnNotFound).message("tsvector column \"{s}\" does not exist", .{vector_name}).raise();
+            if (table.columns[vector_column].data_type != .tsvector)
+                return self.raiseWith(error.TypeMismatch).message("column \"{s}\" is not of tsvector type", .{vector_name}).raise();
+            const config_name = trigger.argument(1);
+            var config_oid: u32 = 0;
+            if (config_column) {
+                const column = tableColumnNamed(table, config_name) orelse
+                    return self.raiseWith(error.ColumnNotFound).message("configuration column \"{s}\" does not exist", .{config_name}).raise();
+                if (table.columns[column].data_type != .oid or table.columns[column].typmod != ast.regconfig_typmod)
+                    return self.raiseWith(error.TypeMismatch).message("column \"{s}\" is not of regconfig type", .{config_name}).raise();
+                switch (new_row[column]) {
+                    .integer => |oid| config_oid = @intCast(oid),
+                    else => return self.raiseWith(error.NotNullViolation).message("configuration column \"{s}\" must not be null", .{config_name}).state("22004").raise(),
+                }
+            } else {
+                const name = regQualifiedName(config_name) catch |err| {
+                    if (err == error.InvalidName) return self.raiseWith(error.InvalidName).message("invalid name syntax", .{}).raise();
+                    return err;
+                };
+                if (name.schema == null)
+                    return self.raiseWith(error.InvalidParameterValue).message("text search configuration name \"{s}\" must be schema-qualified", .{config_name}).raise();
+                config_oid = (try self.regTextSearchLookup(true, config_name, true)).?;
+            }
+            const builtin: ?text_search_module.Config = if (config_oid == text_search_module.configOid(.simple)) .simple else if (config_oid == text_search_module.configOid(.english)) .english else null;
+            var user: TSD.UserConfig = undefined;
+            if (builtin == null) {
+                const index = self.catalog_objects.byOid(.ts_config, config_oid, self.seq_snap) orelse
+                    return self.raiseWith(error.UndefinedObject).message("cache lookup failed for text search configuration {d}", .{config_oid}).state("XX000").raise();
+                const object = &self.catalog_objects.items[index];
+                user.mapping = TSD.Mapping.decode(object.text[0..object.text_len]);
+                user.registry = .{ .catalog = value_module.textSearchCatalog(&self.session) orelse return error.UnsupportedStatement };
+            }
+            var vector: TS.Vector = .{};
+            var position: usize = 0;
+            for (2..trigger.nargs) |argument| {
+                const column_name = trigger.argument(argument);
+                const column = tableColumnNamed(table, column_name) orelse
+                    return self.raiseWith(error.ColumnNotFound).message("column \"{s}\" does not exist", .{column_name}).raise();
+                const data_type = table.columns[column].data_type;
+                if (data_type != .text and data_type != .varchar)
+                    return self.raiseWith(error.TypeMismatch).message("column \"{s}\" is not of a character type", .{column_name}).raise();
+                if (old) |old_row| {
+                    if (!sameCell(&new_row[column], &old_row[column])) update_needed = true;
+                }
+                const text = switch (new_row[column]) {
+                    .text => |*cell| cell.slice(),
+                    else => continue,
+                };
+                if (builtin) |ts_config| {
+                    try TS.addText(text, &vector, self.session.control, ts_config, &position);
+                } else try TS.addTextUser(text, &user, &vector, self.session.control, &position);
+            }
+            if (update_needed) {
+                var out: TS.Out = .{};
+                try TS.finishVector(&vector, &out);
+                new_row[vector_column] = .{ .tsvector = try Io.textIn(out.slice(), &self.session) };
+            }
+            return .new;
         }
 
         /// The window of a firing trigger with transition tables: the
@@ -48477,10 +48566,13 @@ pub fn Database(comptime config: Config) type {
                 function = index;
             }
             // A built-in trigger function (pg_catalog, round 14):
-            // suppress_redundant_updates_trigger.
-            const builtin_function = function == null and types.same(definition.function.slice(), "suppress_redundant_updates_trigger") and
-                (!definition.has_function_schema or types.same(definition.function_schema.slice(), "pg_catalog"));
-            var function_oid: u32 = tg.suppress_redundant_updates_oid;
+            // suppress_redundant_updates_trigger, tsvector_update_trigger[_column].
+            const builtin_oid: ?u32 = if (function == null and (!definition.has_function_schema or types.same(definition.function_schema.slice(), "pg_catalog")))
+                tg.builtinTriggerByName(definition.function.slice())
+            else
+                null;
+            const builtin_function = builtin_oid != null;
+            var function_oid: u32 = builtin_oid orelse tg.suppress_redundant_updates_oid;
             if (!builtin_function) {
                 const routine_index = function orelse return error.UndefinedFunction;
                 const routine = &self.objects.routines[routine_index];

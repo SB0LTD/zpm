@@ -1168,6 +1168,9 @@ const foreign_key_trigger_callbacks = [_]BuiltinCallback{
     // trigfuncs.c (round 14, plpgsql lane): the engine runs it as a
     // trigger function (sql.sig builtinTrigger).
     .{ .oid = 1291, .name = "suppress_redundant_updates_trigger", .args = &.{}, .result = 2279, .volatility = 'v' },
+    // tsvector_op.c (round 16): run by sql.sig tsvectorUpdateTrigger.
+    .{ .oid = 3752, .name = "tsvector_update_trigger", .args = &.{}, .result = 2279, .volatility = 'v' },
+    .{ .oid = 3753, .name = "tsvector_update_trigger_column", .args = &.{}, .result = 2279, .volatility = 'v' },
 };
 
 /// pg_proc rows of built-ins psql's \df describes (round 7, psqlmisc

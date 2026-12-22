@@ -14004,11 +14004,26 @@ pub fn Binder(comptime config: types.Config) type {
             const type_name = typeNameText(ty, &type_name_buffer);
             if (element.opclass) |ident| {
                 const name = toName(context, ident);
+                // gist's tsvector_ops, the default class of tsvector, with
+                // its siglen option (tsgistidx.c, round 16).
+                if (method == .gist and !create.hash and ty == .tsvector and types.same(name.slice(), "tsvector_ops")) {
+                    if (element.opclass_options) {
+                        try opclassSiglen(context, ident, 2024);
+                        // A signature length of the index's own is not kept.
+                        return error.UnsupportedStatement;
+                    }
+                    return 0;
+                }
                 switch (IC.namedClass(method, create.hash, name.slice(), ty)) {
                     .class => |opclass| {
                         // pg_trgm's classes exist once the extension does.
                         if ((opclass == .gin_trgm or opclass == .gist_trgm) and !extensionInstalled(context, "pg_trgm"))
                             return fail(context, error.UndefinedObject).message("operator class \"{s}\" does not exist for access method \"{s}\"", .{ name.slice(), am }).raise();
+                        // gist_trgm_ops takes siglen (trgm_gist.c).
+                        if (element.opclass_options and opclass == .gist_trgm) {
+                            try opclassSiglen(context, ident, 2024);
+                            return error.UnsupportedStatement;
+                        }
                         // index_opclass_options: btree and hash classes
                         // have no options support function.
                         if (element.opclass_options) return fail(context, error.InvalidParameterValue).message("operator class {s} has no options", .{name.slice()}).raise();
@@ -14024,6 +14039,99 @@ pub fn Binder(comptime config: types.Config) type {
             if (method != .btree and IC.defaultClass(method, create.hash, ty) == 0)
                 return fail(context, error.UndefinedObject).message("data type {s} has no default operator class for access method \"{s}\"", .{ type_name, am }).hint("You must specify an operator class for the index or define a default operator class for the data type.", .{}).raise();
             return 0;
+        }
+
+        /// An operator class's options `(name = value, ...)` after `ident`
+        /// in the source, checked as parseLocalRelOptions checks a class
+        /// whose only option is the integer siglen (1 to `max`): in order,
+        /// an unknown name (22023 unrecognized parameter), a repeated
+        /// siglen, a value that is not an integer or out of bounds.
+        fn opclassSiglen(context: *const Context, ident: ast.Ident, max: i64) Error!void {
+            const source = context.source;
+            var at = ident.span.start + ident.span.len;
+            const skip = struct {
+                fn space(text: []const u8, from: usize) usize {
+                    var i = from;
+                    while (i < text.len and (text[i] == ' ' or text[i] == '\t' or text[i] == '\n' or text[i] == '\r')) i += 1;
+                    return i;
+                }
+            };
+            at = skip.space(source, at);
+            if (at >= source.len or source[at] != '(') return error.Syntax;
+            at += 1;
+            var seen = false;
+            while (true) {
+                at = skip.space(source, at);
+                var name_buffer: [64]u8 = undefined;
+                var name_len: usize = 0;
+                if (at < source.len and source[at] == '"') {
+                    at += 1;
+                    while (at < source.len) : (at += 1) {
+                        if (source[at] == '"') {
+                            if (at + 1 < source.len and source[at + 1] == '"') at += 1 else break;
+                        }
+                        if (name_len < name_buffer.len) name_buffer[name_len] = source[at];
+                        name_len += 1;
+                    }
+                    at += 1;
+                } else while (at < source.len and (std.ascii.isAlphanumeric(source[at]) or source[at] == '_' or source[at] == '$' or source[at] >= 0x80)) : (at += 1) {
+                    if (name_len < name_buffer.len) name_buffer[name_len] = types.lower(source[at]);
+                    name_len += 1;
+                }
+                const name = name_buffer[0..@min(name_len, name_buffer.len)];
+                at = skip.space(source, at);
+                var value_buffer: [64]u8 = undefined;
+                var value_len: usize = 0;
+                if (at < source.len and source[at] == '=') {
+                    at = skip.space(source, at + 1);
+                    if (at < source.len and source[at] == '\'') {
+                        at += 1;
+                        while (at < source.len) : (at += 1) {
+                            if (source[at] == '\'') {
+                                if (at + 1 < source.len and source[at + 1] == '\'') at += 1 else break;
+                            }
+                            if (value_len < value_buffer.len) value_buffer[value_len] = source[at];
+                            value_len += 1;
+                        }
+                        at += 1;
+                    } else while (at < source.len and source[at] != ',' and source[at] != ')' and source[at] != ' ' and source[at] != '\t' and source[at] != '\n' and source[at] != '\r') : (at += 1) {
+                        if (value_len < value_buffer.len) value_buffer[value_len] = types.lower(source[at]);
+                        value_len += 1;
+                    }
+                } else {
+                    @memcpy(value_buffer[0..4], "true");
+                    value_len = 4;
+                }
+                const value_text = value_buffer[0..@min(value_len, value_buffer.len)];
+                if (!std.mem.eql(u8, name, "siglen"))
+                    return fail(context, error.InvalidParameterValue).message("unrecognized parameter \"{s}\"", .{name}).raise();
+                if (seen) return fail(context, error.InvalidParameterValue).message("parameter \"siglen\" specified more than once", .{}).raise();
+                seen = true;
+                const parsed = reloptionInt(value_text) orelse
+                    return fail(context, error.InvalidParameterValue).message("invalid value for integer option \"siglen\": {s}", .{value_text}).raise();
+                if (parsed < 1 or parsed > max)
+                    return fail(context, error.InvalidParameterValue).message("value {s} out of bounds for option \"siglen\"", .{value_text}).detail("Valid values are between \"1\" and \"{d}\".", .{max}).raise();
+                at = skip.space(source, at);
+                if (at < source.len and source[at] == ',') {
+                    at += 1;
+                    continue;
+                }
+                break;
+            }
+        }
+
+        /// parse_int (guc.c) without units: an integer in base 10, 16
+        /// (0x) or 8 (leading 0), or a number with a fraction or exponent
+        /// rounded to the nearest integer; surrounding spaces are allowed.
+        fn reloptionInt(text: []const u8) ?i64 {
+            const trimmed = std.mem.trim(u8, text, " \t\n\r");
+            if (trimmed.len == 0) return null;
+            if (std.fmt.parseInt(i32, trimmed, 0)) |value| return value else |_| {}
+            const float = std.fmt.parseFloat(f64, trimmed) catch return null;
+            if (std.math.isNan(float)) return null;
+            const rounded = @round(float);
+            if (rounded < -2147483648.0 or rounded > 2147483647.0) return null;
+            return @intFromFloat(rounded);
         }
 
         /// checkWellFormedRecursion's type rule: the union of the terms must
