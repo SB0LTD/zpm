@@ -950,6 +950,18 @@ fn section_r14() !void {
         .{ "RESET check_function_bodies", "C:RESET" },
         .{ "CREATE FUNCTION r14_v5(a int) RETURNS SETOF void LANGUAGE sql AS $$ SELECT generate_series(1, a) $$ STABLE", "C:CREATE FUNCTION" },
         .{ "SELECT * FROM r14_v5(3)", "T:r14_v5/2278 C:SELECT 0" },
+        .{ "CREATE TABLE r14ev1 (id int PRIMARY KEY)", "C:CREATE TABLE" },
+        .{ "CREATE TABLE r14ev (a int, b text DEFAULT 'x', c int CHECK (c > 0) REFERENCES r14ev1 DEFAULT 42)", "C:CREATE TABLE" },
+        .{ "CREATE INDEX r14ev_idx ON r14ev (b)", "C:CREATE INDEX" },
+        .{ "CREATE TABLE r14evlog (n serial, line text)", "C:CREATE TABLE" },
+        .{ "CREATE FUNCTION r14_drop() RETURNS event_trigger LANGUAGE plpgsql AS $$\nDECLARE r record;\nBEGIN\n  FOR r IN SELECT * FROM pg_event_trigger_dropped_objects() LOOP\n    IF r.original OR r.normal THEN\n      INSERT INTO r14evlog (line) VALUES (r.object_type || ':' || r.object_identity || ':' || r.original || ':' || r.normal);\n    END IF;\n  END LOOP;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "CREATE EVENT TRIGGER r14_drop ON sql_drop EXECUTE FUNCTION r14_drop()", "C:CREATE EVENT TRIGGER" },
+        .{ "ALTER TABLE r14ev DROP COLUMN c", "C:ALTER TABLE" },
+        .{ "ALTER TABLE r14ev ALTER COLUMN b DROP DEFAULT", "C:ALTER TABLE" },
+        .{ "DROP INDEX r14ev_idx", "C:DROP INDEX" },
+        .{ "ALTER TABLE r14ev ADD COLUMN d int", "C:ALTER TABLE" },
+        .{ "DROP EVENT TRIGGER r14_drop", "C:DROP EVENT TRIGGER" },
+        .{ "SELECT string_agg(line, ';' ORDER BY n) FROM r14evlog", "T:string_agg/25;table column:public.r14ev.c:true:false;table constraint:r14ev_c_check on public.r14ev:false:true;default value:for public.r14ev.b:true:false;index:public.r14ev_idx:true:false C:SELECT 1" },
     });
 }
 

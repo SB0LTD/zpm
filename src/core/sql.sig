@@ -24582,7 +24582,10 @@ pub fn Database(comptime config: Config) type {
                     identityEnd(&w);
                     w.add(if (event) schema else self.namespaceName(identity.namespace));
                     identityEnd(&w);
-                    if (raw_name) w.add(identity.name) else w.ident(identity.name);
+                    // EventTriggerSQLDropAddObject names no column (NULL).
+                    if (!(event and column.len != 0)) {
+                        if (raw_name) w.add(identity.name) else w.ident(identity.name);
+                    }
                     identityEnd(&w);
                     w.ident(schema);
                     w.add(".");
@@ -24762,6 +24765,43 @@ pub fn Database(comptime config: Config) type {
                     identityEnd(&w);
                     identityEnd(&w);
                 },
+                // A column default (pg_attrdef) or a table constraint, as
+                // sql_drop reports them (round 14; pg_identify_object
+                // still answers NULL for them).
+                catalog_module.attrdef_catalog, CO.class_constraint => {
+                    if (!event) return null;
+                    const part = self.tablePart(classoid, oid, snap) orelse return null;
+                    const table = &self.tables[part.slot];
+                    const schema = self.namespaceNameOrTemp(table.namespace);
+                    const default_value = classoid == catalog_module.attrdef_catalog;
+                    w.add(if (default_value) "default value" else "table constraint");
+                    identityEnd(&w);
+                    w.add(schema);
+                    identityEnd(&w);
+                    identityEnd(&w);
+                    if (default_value) {
+                        w.add("for ");
+                        w.ident(schema);
+                        w.add(".");
+                        w.ident(table.name.slice());
+                        w.add(".");
+                        w.ident(part.name.slice());
+                    } else {
+                        w.ident(part.name.slice());
+                        w.add(" on ");
+                        w.ident(schema);
+                        w.add(".");
+                        w.ident(table.name.slice());
+                    }
+                    identityEnd(&w);
+                    w.add(schema);
+                    w.add("\x1f");
+                    w.add(table.name.slice());
+                    w.add("\x1f");
+                    w.add(part.name.slice());
+                    identityEnd(&w);
+                    identityEnd(&w);
+                },
                 CO.class_rewrite, 2620, CO.class_policy => {
                     var table_oid: u32 = 0;
                     var found_name: []const u8 = "";
@@ -24845,6 +24885,32 @@ pub fn Database(comptime config: Config) type {
             }
             if (w.shortened) return error.TextCapacity;
             return w.len;
+        }
+
+        const TablePart = struct { slot: usize, name: Name };
+
+        /// The table (visible to `snap`) holding a column default
+        /// (pg_attrdef OID; the column's name) or a constraint (its name).
+        fn tablePart(self: *const Self, classoid: u32, oid: u32, snap: Snapshot) ?TablePart {
+            if (oid == 0) return null;
+            var relations: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(snap, &relations);
+            for (relations[0..count]) |found| {
+                if (found.kind == 'S' or found.kind == 'n') continue;
+                const table = &self.tables[found.slot];
+                if (classoid == catalog_module.attrdef_catalog) {
+                    for (table.columns[0..table.column_count]) |*column| if (column.default_oid == oid) return .{ .slot = found.slot, .name = column.name };
+                    continue;
+                }
+                if (table.primary_constraint_oid == oid and S.keyed(table)) return .{ .slot = found.slot, .name = indexName(table) catch continue };
+                for (table.constraints[0..table.constraint_count]) |*constraint| {
+                    if (constraint.kind != .primary and constraint.oid == oid) return .{ .slot = found.slot, .name = constraint.name };
+                }
+                for (table.columns[0..table.column_count], 1..) |*column, attnum| {
+                    if (column.not_null and notNullOid(table, attnum) == oid) return .{ .slot = found.slot, .name = B.notNullName(table.name, column) };
+                }
+            }
+            return null;
         }
 
         /// The pieces of a pg_get_object_address call, decoded from the
@@ -35220,6 +35286,16 @@ pub fn Database(comptime config: Config) type {
                 if (found.kind != 'S' and self.tables[found.slot].oid == oid) return found.slot;
             }
             return null;
+        }
+
+        /// A sequence with this OID is visible to `snap`.
+        fn visibleSequenceOid(self: *const Self, oid: u32, snap: Snapshot) bool {
+            var relations: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(snap, &relations);
+            for (relations[0..count]) |found| {
+                if (found.kind == 'S' and self.seqs[found.slot].oid == oid) return true;
+            }
+            return false;
         }
 
         const KeyLookup = union(enum) { found: u32, missing, wait: u16 };
@@ -45985,6 +46061,9 @@ pub fn Database(comptime config: Config) type {
                 if (cursor.visit(.{ .classid = 1247, .objid = row_types.arrayTypeOf(relation.oid), .temporary = temporary })) return true;
             }
             if (found.kind != 'S') {
+                // Its column defaults and constraints (round 14: NOT NULL,
+                // then the others, the primary key's), then its indexes.
+                if (self.visitTableParts(&self.tables[found.slot], null, temporary, state.before, cursor)) return true;
                 var entries = IndexEntries.init(&self.tables[found.slot]);
                 while (entries.next()) |entry| {
                     if (cursor.visit(.{ .classid = CO.class_relation, .objid = entry.oid, .temporary = temporary })) return true;
@@ -45999,8 +46078,89 @@ pub fn Database(comptime config: Config) type {
                     cursor.visit(.{ .classid = CO.class_rewrite, .objid = item.oid, .temporary = temporary })) return true;
             }
             for (&self.catalog_objects.items) |*o| {
+                // A policy depends on its table normally (pg_depend 'n').
                 if (o.kind == .policy and o.target == relation.oid and O.visible(o, state.before) and !O.visible(o, state.after) and
-                    cursor.visit(.{ .classid = CO.class_policy, .objid = o.oid, .temporary = temporary })) return true;
+                    cursor.visit(.{ .classid = CO.class_policy, .objid = o.oid, .normal = true, .temporary = temporary })) return true;
+            }
+            return false;
+        }
+
+        /// A dropped table's column defaults, NOT NULL constraints, other
+        /// constraints and primary key constraint, as findDependentObjects
+        /// reaches them (auto dependents). With `after` (an ALTER TABLE):
+        /// only those the new version no longer has; a dropped column comes
+        /// first (the command's original object), its default and
+        /// constraints after it as normal dependents.
+        fn visitTableParts(self: *Self, before: *const S.Table, after: ?*const S.Table, temporary: bool, snap: Snapshot, cursor: *EventCursor) bool {
+            const Kept = struct {
+                fn column(table: ?*const S.Table, name: []const u8) ?*const V.Column {
+                    const other = table orelse return null;
+                    for (other.columns[0..other.column_count]) |*item| if (types.same(item.name.slice(), name)) return item;
+                    return null;
+                }
+                fn constraint(table: ?*const S.Table, oid: u32) bool {
+                    const other = table orelse return false;
+                    if (other.primary_constraint_oid == oid and S.keyed(other)) return true;
+                    for (other.constraints[0..other.constraint_count]) |*item| if (item.kind != .primary and item.oid == oid) return true;
+                    return false;
+                }
+            };
+            const altered = after != null;
+            var dropped_column = false;
+            if (altered) for (before.columns[0..before.column_count], 1..) |*column, attnum| {
+                if (Kept.column(after, column.name.slice()) != null) continue;
+                dropped_column = true;
+                if (cursor.visit(.{ .classid = CO.class_relation, .objid = before.oid, .sub = @intCast(attnum), .original = true, .temporary = temporary })) return true;
+                // Its default goes with it (auto); one reading its owned
+                // sequence is reached through that sequence (normal).
+                if (column.default_oid != 0 and cursor.visit(.{ .classid = catalog_module.attrdef_catalog, .objid = column.default_oid, .normal = self.defaultSequence(self.workspace.pool(), column, snap) != null, .temporary = temporary })) return true;
+            };
+            for (before.columns[0..before.column_count]) |*column| {
+                if (column.default_oid == 0) continue;
+                const kept = Kept.column(after, column.name.slice());
+                if (altered and (kept == null or kept.?.default_oid == column.default_oid)) continue;
+                if (cursor.visit(.{ .classid = catalog_module.attrdef_catalog, .objid = column.default_oid, .original = altered, .temporary = temporary })) return true;
+            }
+            for (before.columns[0..before.column_count], 1..) |*column, attnum| {
+                if (!column.not_null) continue;
+                const oid = notNullOid(before, attnum);
+                if (oid == 0) continue;
+                if (altered) {
+                    const kept = Kept.column(after, column.name.slice()) orelse continue;
+                    if (kept.not_null) continue;
+                }
+                if (cursor.visit(.{ .classid = CO.class_constraint, .objid = oid, .original = altered, .temporary = temporary })) return true;
+            }
+            for (before.constraints[0..before.constraint_count]) |*constraint| {
+                if (constraint.kind == .primary or constraint.oid == 0 or Kept.constraint(after, constraint.oid)) continue;
+                // With a dropped column: a CHECK's expression depends on
+                // it normally, other constraints automatically.
+                if (cursor.visit(.{ .classid = CO.class_constraint, .objid = constraint.oid, .original = altered and !dropped_column, .normal = altered and dropped_column and constraint.kind == .check, .temporary = temporary })) return true;
+            }
+            if (S.keyed(before) and before.primary_constraint_oid != 0 and !Kept.constraint(after, before.primary_constraint_oid)) {
+                if (cursor.visit(.{ .classid = CO.class_constraint, .objid = before.primary_constraint_oid, .original = altered and !dropped_column, .temporary = temporary })) return true;
+            }
+            return false;
+        }
+
+        /// ALTER TABLE's dropped parts of a table that remains (a new
+        /// version of it in `after_slot`): columns, defaults, constraints,
+        /// then indexes (DROP INDEX: the command's original object).
+        fn visitAlteredRelation(self: *Self, before_slot: usize, after_slot: usize, snap: Snapshot, cursor: *EventCursor) bool {
+            const before = &self.tables[before_slot];
+            const after = &self.tables[after_slot];
+            const temporary = self.temporaryNamespace(before.namespace);
+            if (self.visitTableParts(before, after, temporary, snap, cursor)) return true;
+            var entries = IndexEntries.init(before);
+            while (entries.next()) |entry| {
+                var kept = IndexEntries.init(after);
+                const still = while (kept.next()) |other| {
+                    if (other.oid == entry.oid) break true;
+                } else false;
+                if (still) continue;
+                // A constraint's index goes with it (internal).
+                const original = entry.constraint == null and !entry.primary;
+                if (cursor.visit(.{ .classid = CO.class_relation, .objid = entry.oid, .original = original, .temporary = temporary })) return true;
             }
             return false;
         }
@@ -46053,6 +46213,16 @@ pub fn Database(comptime config: Config) type {
             }.check;
             for (schemas) |found| {
                 if (found.kind == 'n' or inDropped(schemas, self.relationOfFound(found).namespace)) continue;
+                // A relation with a new version (ALTER TABLE, DROP INDEX,
+                // a sequence's ALTER) was not dropped: only its parts were
+                // (round 14).
+                const relation = self.relationOfFound(found);
+                if (found.kind == 'S') {
+                    if (self.visibleSequenceOid(relation.oid, state.after)) continue;
+                } else if (self.visibleTableSlot(relation.oid, state.after)) |after_slot| {
+                    if (self.visitAlteredRelation(found.slot, after_slot, state.before, cursor)) return;
+                    continue;
+                }
                 if (self.visitDroppedRelation(state, found, true, false, cursor)) return;
             }
             for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
@@ -46088,6 +46258,9 @@ pub fn Database(comptime config: Config) type {
         /// command wrote.
         noinline fn walkCommands(self: *Self, state: *const EventState, cursor: *EventCursor) Error!void {
             if (state.reindex) |spec| return self.walkReindexed(state, spec, cursor);
+            // A DROP collects no command (its objects go to sql_drop; a
+            // DROP INDEX's new table version is no command of its own).
+            if (state.tag.len > 5 and types.same(state.tag[0..5], "DROP ")) return;
             var changed: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.relationDiff(state.after, state.before, true, &changed);
             const creating = state.tag.len > 7 and types.same(state.tag[0..7], "CREATE ");
