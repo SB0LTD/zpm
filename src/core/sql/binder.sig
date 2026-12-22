@@ -25350,18 +25350,40 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// Column `column` of `entry` is referenced by another table's
         /// FOREIGN KEY.
-        fn referencedColumn(context: *const Context, entry: *const S.Table, column: usize) bool {
+        /// Other tables' foreign keys referencing `column` of `entry`
+        /// (reportDependentObjects): without CASCADE 2BP01 naming each; with
+        /// it the NOTICE of the constraints the engine drops.
+        fn referencingConstraints(context: *const Context, entry: *const S.Table, column: usize, dropped: []const u8, cascade: bool) Error!void {
             var slots: [K.relation_rows]usize = undefined;
             const count = visibleTables(context, &slots);
+            var lines: [1024]u8 = undefined;
+            var writer: std.Io.Writer = .fixed(&lines);
+            var found: usize = 0;
+            var first: struct { constraint: []const u8 = "", table: []const u8 = "" } = .{};
             for (slots[0..count]) |slot| {
                 const other = &context.tables[slot];
                 if (other.oid == entry.oid) continue;
                 for (other.constraints[0..other.constraint_count]) |*constraint| {
                     if (constraint.kind != .foreign or constraint.ref_oid != entry.oid) continue;
-                    for (constraint.refColumns()) |key| if (key == column) return true;
+                    const uses = for (constraint.refColumns()) |key| {
+                        if (key == column) break true;
+                    } else false;
+                    if (!uses) continue;
+                    if (found == 0) first = .{ .constraint = constraint.name.slice(), .table = other.name.slice() };
+                    if (cascade)
+                        writer.print("{s}drop cascades to constraint {s} on table {s}", .{ if (found != 0) "\n" else "", constraint.name.slice(), other.name.slice() }) catch {}
+                    else
+                        writer.print("{s}constraint {s} on table {s} depends on column {s} of table {s}", .{ if (found != 0) "\n" else "", constraint.name.slice(), other.name.slice(), dropped, entry.name.slice() }) catch {};
+                    found += 1;
                 }
             }
-            return false;
+            if (found == 0) return;
+            if (!cascade) return fail(context, error.DependentObjects).message("cannot drop column {s} of table {s} because other objects depend on it", .{ dropped, entry.name.slice() })
+                .detail("{s}", .{lines[0..writer.end]})
+                .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
+            if (found == 1) {
+                skipNotice(context, "00000", "drop cascades to constraint {s} on table {s}", .{ first.constraint, first.table });
+            } else skipNoticeDetail(context, "00000", "drop cascades to {d} other objects", .{found}, lines[0..writer.end]);
         }
 
         /// ATExecAddIdentity / SetIdentity / DropIdentity: ONLY on a
@@ -25783,7 +25805,7 @@ pub fn Binder(comptime config: types.Config) type {
             }
             // Other tables' foreign keys referencing it: 2BP01 (CASCADE:
             // the engine drops those constraints, ddl-alter).
-            if (!cascade and out.sources[position] != S.added_column and referencedColumn(context, entry, out.sources[position])) return error.DependentObjects;
+            if (out.sources[position] != S.added_column) try referencingConstraints(context, entry, out.sources[position], dropped.slice(), cascade);
             // Indexes over the column go with it (PostgreSQL drops them).
             var kept: usize = 0;
             for (out.extras.indexes[0..out.extras.index_count]) |*candidate| {

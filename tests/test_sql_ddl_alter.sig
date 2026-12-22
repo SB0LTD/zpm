@@ -587,7 +587,7 @@ fn dropColumnCascade() !void {
     // Foreign keys of other tables over it are dropped with CASCADE.
     try run("CREATE TABLE p(id INT PRIMARY KEY, k INT UNIQUE)");
     try run("CREATE TABLE f(x INT CONSTRAINT f_k REFERENCES p(k), y INT CONSTRAINT f_id REFERENCES p(id))");
-    try rejects("ALTER TABLE p DROP COLUMN k", error.DependentObjects, "SELECT conname FROM pg_constraint WHERE conrelid = 'f'::regclass AND contype = 'f' ORDER BY 1", "f_id;f_k");
+    try rejectsSaying("ALTER TABLE p DROP COLUMN k", error.DependentObjects, "cannot drop column k of table p because other objects depend on it", "constraint f_k on table f depends on column k of table p", "SELECT conname FROM pg_constraint WHERE conrelid = 'f'::regclass AND contype = 'f' ORDER BY 1", "f_id;f_k");
     try run("ALTER TABLE p DROP COLUMN k CASCADE");
     try expect("SELECT conname FROM pg_constraint WHERE conrelid = 'f'::regclass AND contype = 'f' ORDER BY 1", "f_id");
     try run("INSERT INTO f VALUES (99, NULL)");
