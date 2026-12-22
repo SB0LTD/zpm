@@ -673,6 +673,129 @@ pub fn describeFailure(text: []const u8, document: bool, namespaces: bool, out: 
     return out[0..writer.end];
 }
 
+/// libxml2's XML_WAR_NS_URI_RELATIVE warnings over a well-formed document
+/// (xmlParseStartTag2): a namespace declaration whose URI has no scheme,
+/// worded as xml_errorHandler reports it (`line N: xmlns: URI u is not
+/// absolute`, the line and a caret after the value). PostgreSQL sends
+/// them where it parses with PG_XML_STRICTNESS_ALL (xpath, XMLTABLE).
+pub const RelativeNamespaces = struct {
+    text: []const u8,
+    at: usize = 0,
+    /// `at` is inside a start tag, before its next attribute.
+    in_tag: bool = false,
+
+    /// The next warning's text in `out`, null after the last.
+    pub fn next(self: *RelativeNamespaces, out: []u8) ?[]const u8 {
+        const t = self.text;
+        while (self.at < t.len) {
+            if (!self.in_tag) {
+                self.skipToStartTag();
+                continue;
+            }
+            var i = self.at;
+            while (i < t.len and tagSpace(t[i])) i += 1;
+            if (i >= t.len or t[i] == '>' or t[i] == '/') {
+                self.in_tag = false;
+                self.at = i;
+                continue;
+            }
+            const name_start = i;
+            while (i < t.len and t[i] != '=' and !tagSpace(t[i])) i += 1;
+            const name = t[name_start..i];
+            while (i < t.len and tagSpace(t[i])) i += 1;
+            if (i < t.len and t[i] == '=') i += 1;
+            while (i < t.len and tagSpace(t[i])) i += 1;
+            if (i >= t.len or (t[i] != '"' and t[i] != '\'')) {
+                self.in_tag = false;
+                self.at = i;
+                continue;
+            }
+            const quote = t[i];
+            const value_start = i + 1;
+            const value_end = std.mem.indexOfScalarPos(u8, t, value_start, quote) orelse t.len;
+            self.at = @min(value_end + 1, t.len);
+            const value = t[value_start..value_end];
+            const prefix: ?[]const u8 = if (std.mem.eql(u8, name, "xmlns")) null else if (std.mem.startsWith(u8, name, "xmlns:")) name[6..] else continue;
+            if (value.len == 0 or !relativeUri(value)) continue;
+            var writer: std.Io.Writer = .fixed(out);
+            var line: usize = 1;
+            for (t[0..self.at]) |c| line += @intFromBool(c == '\n');
+            writer.print("line {d}: ", .{line}) catch return null;
+            if (prefix) |p| writer.print("xmlns:{s}: URI {s} is not absolute", .{ p, value }) catch return null else writer.print("xmlns: URI {s} is not absolute", .{value}) catch return null;
+            fileContext(&writer, t, 0, self.at) catch return null;
+            return out[0..writer.end];
+        }
+        return null;
+    }
+
+    /// Moves past the next start tag's name (in_tag), skipping comments,
+    /// CDATA sections, processing instructions, a DOCTYPE and end tags.
+    fn skipToStartTag(self: *RelativeNamespaces) void {
+        const t = self.text;
+        const lt = std.mem.indexOfScalarPos(u8, t, self.at, '<') orelse {
+            self.at = t.len;
+            return;
+        };
+        self.at = lt + 1;
+        if (std.mem.startsWith(u8, t[lt..], "<!--")) {
+            self.at = if (std.mem.indexOfPos(u8, t, lt + 4, "-->")) |end| end + 3 else t.len;
+            return;
+        }
+        if (std.mem.startsWith(u8, t[lt..], "<![CDATA[")) {
+            self.at = if (std.mem.indexOfPos(u8, t, lt + 9, "]]>")) |end| end + 3 else t.len;
+            return;
+        }
+        if (std.mem.startsWith(u8, t[lt..], "<?")) {
+            self.at = if (std.mem.indexOfPos(u8, t, lt + 2, "?>")) |end| end + 2 else t.len;
+            return;
+        }
+        if (std.mem.startsWith(u8, t[lt..], "<!")) {
+            // A DOCTYPE: its internal subset nests in brackets.
+            var depth: usize = 0;
+            var quote: u8 = 0;
+            var i = lt + 2;
+            while (i < t.len) : (i += 1) {
+                const c = t[i];
+                if (quote != 0) {
+                    if (c == quote) quote = 0;
+                } else if (c == '"' or c == '\'') {
+                    quote = c;
+                } else if (c == '[') {
+                    depth += 1;
+                } else if (c == ']') {
+                    depth -|= 1;
+                } else if (c == '>' and depth == 0) break;
+            }
+            self.at = @min(i + 1, t.len);
+            return;
+        }
+        if (lt + 1 < t.len and t[lt + 1] == '/') return;
+        var i = lt + 1;
+        while (i < t.len and !tagSpace(t[i]) and t[i] != '>' and t[i] != '/') i += 1;
+        self.at = i;
+        self.in_tag = true;
+    }
+
+    fn tagSpace(c: u8) bool {
+        return c == ' ' or c == '\t' or c == '\n' or c == '\r';
+    }
+
+    /// xmlParseURI accepts `uri` and finds no scheme in it: URI characters
+    /// only (no entity references), and no `scheme:` before any of / ? #.
+    fn relativeUri(uri: []const u8) bool {
+        for (uri) |c| {
+            const ok = std.ascii.isAlphanumeric(c) or std.mem.indexOfScalar(u8, "-._~:/?#[]@!$&'()*+,;=%", c) != null or c >= 0x80;
+            if (!ok or c == '&') return false;
+        }
+        if (!std.ascii.isAlphabetic(uri[0])) return true;
+        for (uri[1..]) |c| {
+            if (c == ':') return false;
+            if (!(std.ascii.isAlphanumeric(c) or c == '+' or c == '-' or c == '.')) return true;
+        }
+        return true;
+    }
+};
+
 /// xmlParserPrintFileContextInternal: the line around `at` (at most 80
 /// bytes) and a line of blanks (tabs kept) with `^` under `at`.
 fn fileContext(writer: *std.Io.Writer, text: []const u8, base: usize, at_given: usize) !void {
