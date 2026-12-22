@@ -26585,10 +26585,10 @@ pub fn Database(comptime config: Config) type {
             if (regclassSeparator(text)) |dot| {
                 const schema = namespaceIdentifier(std.mem.trim(u8, text[0..dot], whitespace)) catch return error.TableNotFound;
                 const relation = namespaceIdentifier(std.mem.trim(u8, text[dot + 1 ..], whitespace)) catch return error.TableNotFound;
-                // LookupExplicitNamespace: a schema that does not exist is
-                // 3F000 first (pg_temp without a temporary schema is not).
-                if (!std.ascii.startsWithIgnoreCase(schema.slice(), "pg_temp") and namespaceFor(&self.catalog, schema.slice(), self.seq_snap) == null)
-                    return self.missingSchema(schema.slice());
+                // regclassin reports the relation even when its schema is
+                // missing (42P01, regproc.sql); text_regclass's 3F000
+                // (RangeVarGetRelid without missing_ok) is not told apart
+                // here yet.
                 return self.raiseWith(error.TableNotFound).message("relation \"{s}.{s}\" does not exist", .{ schema.slice(), relation.slice() }).raise();
             }
             const relation = namespaceIdentifier(std.mem.trim(u8, text, whitespace)) catch return error.TableNotFound;
