@@ -40460,6 +40460,17 @@ pub fn Database(comptime config: Config) type {
                             if (spec.reindex == .table and found.index != null) return self.raiseWith(error.WrongObjectType).message("\"{s}\" is not a table or materialized view", .{identName(source, item.name).slice()}).raise();
                             if (!self.maintainPermitted(role, table, snap)) return self.raiseWith(error.InsufficientPrivilege).message("permission denied for {s} {s}", .{ if (found.index != null) "index" else "table", identName(source, item.name).slice() }).raise();
                             try self.lockTable(slot, found.table, if (spec.concurrently) .share_update_exclusive else .share);
+                            // ReindexPartitions: a partitioned table or index
+                            // rebuilds its partitions in transactions of their
+                            // own (25001, with the partitioned relation as
+                            // CONTEXT).
+                            if (table.relkind == 'p' and !spec.concurrently and !self.statement_outside_block) {
+                                const index_name = identName(source, item.name);
+                                const relation: []const u8 = if (found.index != null) index_name.slice() else table.name.slice();
+                                var context_text: [2 * @as(usize, config.name_bytes) + 48]u8 = undefined;
+                                const where = std.fmt.bufPrint(&context_text, "while reindexing partitioned {s} \"{s}.{s}\"", .{ if (found.index != null) "index" else "table", self.namespaceName(table.namespace), relation }) catch "";
+                                return self.raiseWith(error.ActiveSqlTransaction).message("{s} cannot run inside a transaction block", .{if (found.index != null) "REINDEX INDEX" else "REINDEX TABLE"}).field(.context, where).raise();
+                            }
                             // ReindexTable: a plain table without indexes
                             // (its TOAST table's index counts) is a NOTICE.
                             if (found.index == null and table.relkind != 'p') {

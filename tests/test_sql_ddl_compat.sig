@@ -303,6 +303,16 @@ fn maintenanceCommands() !void {
     const t = try db.begin();
     try failsOn(t, "VACUUM m1", error.ActiveSqlTransaction, "VACUUM cannot run inside a transaction block");
     db.abort(t);
+    // ReindexPartitions: a partitioned table or index refuses a block.
+    try exec("CREATE INDEX mp_b ON mp (b)");
+    const partitioned_index = try db.begin();
+    try failsOn(partitioned_index, "REINDEX INDEX mp_b", error.ActiveSqlTransaction, "REINDEX INDEX cannot run inside a transaction block");
+    try same(db.errorReport(error.ActiveSqlTransaction).?.text(.context), "while reindexing partitioned index \"public.mp_b\"");
+    db.abort(partitioned_index);
+    const partitioned_table = try db.begin();
+    try failsOn(partitioned_table, "REINDEX TABLE mp", error.ActiveSqlTransaction, "REINDEX TABLE cannot run inside a transaction block");
+    db.abort(partitioned_table);
+    try tagged("REINDEX INDEX mp_b", .reindex);
     const u = try db.begin();
     try failsOn(u, "REINDEX TABLE CONCURRENTLY m1", error.ActiveSqlTransaction, "REINDEX CONCURRENTLY cannot run inside a transaction block");
     db.abort(u);
