@@ -917,6 +917,26 @@ fn rulesRound16() !void {
     try run("DROP TABLE ruletest2");
 }
 
+/// Round 16 (views lane): a whole-row reference to an updatable view in
+/// UPDATE (updatable_views' rw_view1_aa(v)); `(r).column1` of a VALUES
+/// item's whole row through a derived table and a WITH query
+/// (create_view's tt24v). Values as PostgreSQL 18.7 computes them.
+fn wholeRowsRound16() !void {
+    try run("CREATE TABLE r16_base (a int PRIMARY KEY, b text DEFAULT 'Unspecified')");
+    try run("INSERT INTO r16_base SELECT i, 'Row ' || i FROM generate_series(-2, 2) g(i)");
+    try run("CREATE VIEW r16_view1 AS SELECT b AS bb, a AS aa FROM r16_base");
+    try run("CREATE FUNCTION r16_view1_aa(x r16_view1) RETURNS int AS $$ SELECT x.aa $$ LANGUAGE sql");
+    try expect("UPDATE r16_view1 v SET bb='Updated row 2' WHERE r16_view1_aa(v)=2 RETURNING r16_view1_aa(v), v.bb", "2|Updated row 2");
+    try expect("SELECT * FROM r16_base ORDER BY a", "-2|Row -2;-1|Row -1;0|Row 0;1|Row 1;2|Updated row 2");
+    try run("DROP FUNCTION r16_view1_aa(r16_view1)");
+    try run("DROP VIEW r16_view1");
+    try run("DROP TABLE r16_base");
+    try expect("select (r).column2 from (select r from (values(1,2),(3,4)) r limit 1) ss", "2");
+    try run("create view r16_tt24v as with cte as materialized (select r from (values(1,2),(3,4)) r) select (r).column2 as col_a, (rr).column2 as col_b from cte join (select rr from (values(1,7),(3,8)) rr limit 2) ss on (r).column1 = (rr).column1");
+    try expect("select * from r16_tt24v order by col_a", "2|7;4|8");
+    try run("drop view r16_tt24v");
+}
+
 pub fn main() !void {
     try viewBelowInstead();
     try deparseRound13();
@@ -940,5 +960,6 @@ pub fn main() !void {
     try ruleConflictDeparse();
     try excludedWholeRow();
     try rulesRound16();
+    try wholeRowsRound16();
     std.debug.print("{{\"suite\":\"sql-viewsdml\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }

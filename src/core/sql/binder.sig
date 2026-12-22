@@ -15646,6 +15646,10 @@ pub fn Binder(comptime config: types.Config) type {
             var depth: usize = 0;
             while (depth < 32) : (depth += 1) {
                 const n = context.node(node_id);
+                // A whole-row reference in the subquery's select list: its
+                // fields are the referenced item's columns, named as there
+                // (expandRecordVariable; `(r).column1` of a VALUES alias).
+                if (n.kind == .row_constructor and n.star) return wholeRowSourceField(context, &plansOf(context).items[plan_index], scope, n, name, want);
                 if (!(n.kind == .column and n.typmod <= 0)) return recordField(context, null, node_id, name, want);
                 var next_plan: u16 = none;
                 var next_scope: ?*const Scope = null;
@@ -15671,6 +15675,41 @@ pub fn Binder(comptime config: types.Config) type {
                 plan_index = next_plan;
                 node_id = inner.targets[n.column];
                 scope = next_scope;
+            }
+            return null;
+        }
+
+        /// A field of whole-row reference `row` (a row constructor over the
+        /// referenced item's columns) bound in `plan`: the columns keep
+        /// their names (a VALUES item's column1, ...).
+        fn wholeRowSourceField(context: *const Context, plan: *const Plan, outer: ?*const Scope, row: *const ast.Node, name: ?[]const u8, want: usize) ?RecordField {
+            var item = row.b;
+            var index: usize = 0;
+            while (item != none) : ({
+                item = context.node(item).next;
+                index += 1;
+            }) {
+                const field = context.node(item);
+                const column_name: ?[]const u8 = if (field.kind != .column) null else if (field.level == 0) blk: {
+                    if (field.relation >= plan.source_count) break :blk null;
+                    const source = &plan.sources[field.relation];
+                    if (source.view) |view| break :blk catalog.viewColumns(view)[field.column].name;
+                    if (source.table) |table| break :blk if (field.column < context.tables[table].column_count) context.tables[table].columns[field.column].name.slice() else null;
+                    if (source.sequence != null or source.plan == none) break :blk null;
+                    const inner = &plansOf(context).items[source.plan];
+                    break :blk if (field.column < inner.count) inner.names[field.column].slice() else null;
+                } else blk: {
+                    var owner = outer orelse break :blk null;
+                    var level = field.level - 1;
+                    while (level > 0) : (level -= 1) owner = owner.parent orelse break :blk null;
+                    if (field.relation >= owner.rel_count) break :blk null;
+                    const rel = &owner.rels[field.relation];
+                    if (field.column >= relationWidth(context, rel)) break :blk null;
+                    break :blk relationColumnName(context, rel, field.column);
+                };
+                const hit = if (name) |wanted| (if (column_name) |own| types.same(own, wanted) else false) else index == want;
+                if (!hit) continue;
+                return .{ .index = index, .ty = if (field.ty == .unknown) .text else field.ty, .typmod = if (field.kind == .cast or field.kind == .column) field.typmod else -1, .name = column_name orelse "" };
             }
             return null;
         }

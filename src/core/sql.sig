@@ -51008,6 +51008,21 @@ pub fn Database(comptime config: Config) type {
             return error.ColumnNotFound;
         }
 
+        /// A bare name that is the view's range name and none of its
+        /// columns: a whole-row reference to the view.
+        fn viewWholeRow(self: *const Self, text: []const u8, view: usize, n: *const ast.Node, names: []const ast.Ident) bool {
+            if (n.kind != .column or n.star or n.qualifier.len != 0 or n.name.len == 0) return false;
+            var mine = false;
+            for (names) |name| mine = mine or sameIdent(text, n.name, name);
+            if (!mine) return false;
+            const wanted = identName(text, n.name);
+            const table = &self.tables[view];
+            for (table.columns[0..table.column_count]) |*column| {
+                if (types.same(column.name.slice(), wanted.slice())) return false;
+            }
+            return true;
+        }
+
         /// Rewrites the view's column references under `id` to the base
         /// relation's columns or expressions. Inside a subquery only
         /// references qualified with the view's name are the view's (an
@@ -51022,6 +51037,29 @@ pub fn Database(comptime config: Config) type {
             const pool = self.workspace.pool();
             const n = &pool.nodes[id];
             const outer = !nested or (n.kind == .column and n.qualifier.len != 0);
+            // A whole-row reference to the view (`f(v)`): ROW() of the
+            // view's columns over the base relation (ReplaceVarsFromTargetList).
+            if (!nested and self.viewWholeRow(text, view, n, names)) {
+                const keep_next = n.next;
+                const qualifier = self.view_qualifier;
+                var head: u16 = ast.none;
+                var last: u16 = ast.none;
+                for (0..shape.count) |column| {
+                    const source_node = shape.columns[column];
+                    const item = if (shape.plain[column]) try pool.add(pool.nodes[source_node]) else try copyTree(pool, source_node);
+                    if (shape.plain[column]) {
+                        if (pool.nodes[item].qualifier.len == 0) if (qualifier) |q| {
+                            pool.nodes[item].qualifier = q;
+                        };
+                    } else if (qualifier) |q| qualifyBare(pool, item, q);
+                    pool.nodes[item].next = ast.none;
+                    if (last == ast.none) head = item else pool.nodes[last].next = item;
+                    last = item;
+                }
+                if (head == ast.none) return error.UnsupportedStatement;
+                pool.nodes[id] = .{ .kind = .row_constructor, .b = head, .next = keep_next };
+                return;
+            }
             if (outer) if (try self.viewColumnOf(text, view, n, names)) |column| {
                 const keep_next = n.next;
                 const source_node = shape.columns[column];
