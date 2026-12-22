@@ -25975,8 +25975,8 @@ pub fn Binder(comptime config: types.Config) type {
             const kind = if (context.family_target) |target| context.tables[target].relkind else found.kind;
             // ATTACH PARTITION's recursion into the attached table's
             // partitions (bindAttachMember).
-            if (alter.actions.len == 1) if (context.family_target) |member| switch (context.pool.actionsOf(alter.actions)[0]) {
-                .attach_partition => |*attach| return bindAttachMember(context, found.slot, try partitionNamed(context, attach.table), member, bound),
+            if (alter.actions.len == 1) if (context.family_target) |family_member| switch (context.pool.actionsOf(alter.actions)[0]) {
+                .attach_partition => |*attach| return bindAttachMember(context, found.slot, try partitionNamed(context, attach.table), family_member, bound),
                 else => {},
             };
             // ALTER INDEX naming a table (RangeVarCallbackForAlterRelation).
@@ -28422,13 +28422,13 @@ pub fn Binder(comptime config: types.Config) type {
         /// every foreign key of the partitioned table (`root`) the attached
         /// table did not have already (addFkRecurseReferencing recurses
         /// through CloneFkReferencing), checked over its rows.
-        fn bindAttachMember(context: *const Context, root_index: usize, attached_index: usize, member: usize, result: *Bound) Error!void {
+        fn bindAttachMember(context: *const Context, root_index: usize, attached_index: usize, member_index: usize, result: *Bound) Error!void {
             const root = &context.tables[root_index];
             const attached = &context.tables[attached_index];
-            const entry = &context.tables[member];
+            const entry = &context.tables[member_index];
             const out = (try ddlSlot(context)).alter();
             result.* = .{ .alter_table = out };
-            alterOfInto(context, member, .alter_table, out);
+            alterOfInto(context, member_index, .alter_table, out);
             for (root.constraints[0..root.constraint_count]) |*constraint| {
                 if (constraint.kind != .foreign) continue;
                 var present = false;
