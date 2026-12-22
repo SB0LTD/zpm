@@ -204,6 +204,16 @@ pub fn JsonBuild(comptime config: types.Config) type {
                     try escaped(out, @import("std").fmt.bufPrint(&label, "f{d}", .{reader.index}) catch return error.TextCapacity);
                 }
                 try out.byte(':');
+                // A reg type field (oid::regclass) is its output text
+                // (json_categorize_type: JSONTYPE_OTHER).
+                const reg = ast.regKind(item.typmod);
+                if (reg != .none and item.cell == .integer and item.cell.integer >= 0 and item.cell.integer <= 0xffffffff) {
+                    var buffer: [Io.format_bytes]u8 = undefined;
+                    if (try value_module.regOutput(session, reg, @intCast(item.cell.integer), &buffer)) |length| {
+                        try escaped(out, buffer[0..length]);
+                        continue;
+                    }
+                }
                 try append(out, &item.cell, types.typeOfData(item.data_type), false, jsonb, session);
             }
             try out.byte('}');

@@ -548,6 +548,26 @@ pub fn compositeLayout(session: *const Session, oid: u32) ?[]const u8 {
     return composites.layout(composites.ptr, oid);
 }
 
+/// regclassout / regnamespaceout / regprocedureout / regroleout / ...
+/// of OID `oid` (a record field or element that kept its reg typmod)
+/// through the session's catalog hooks; null when no hook names the
+/// object (the number prints, as those functions print it).
+pub fn regOutput(session: *const Session, reg: ast.Reg, oid: u32, out: []u8) Error!?usize {
+    if (reg == .none or reg == .regtype) return null;
+    if (oid == 0) {
+        if (out.len == 0) return error.TextCapacity;
+        out[0] = if (reg == .regoper or reg == .regoperator) '0' else '-';
+        return 1;
+    }
+    const hook = session.sequences orelse return null;
+    return switch (reg) {
+        .regclass => if (hook.relation_display_name) |name| try name(hook.ptr, oid, out) else if (out.len >= 64) hook.relation_name(hook.ptr, oid, out[0..64]) else null,
+        .regnamespace => if (hook.namespace_name) |name| try name(hook.ptr, oid, out) else null,
+        .regprocedure => if (hook.procedure_name) |name| try name(hook.ptr, oid, out) else null,
+        else => if (hook.reg_name) |name| try name(hook.ptr, @intFromEnum(reg), oid, out) else null,
+    };
+}
+
 /// Read-only composite layouts (Session.composites).
 pub const CompositeHook = struct {
     ptr: *anyopaque,
@@ -1249,6 +1269,8 @@ pub fn Io(comptime config: types.Config) type {
                     used += 1;
                     const inner = try formatRecord(item.cell.record.slice(), session, buffer[used..]);
                     used = try quoteInPlace(buffer, used, inner.len);
+                } else if (try regFieldText(&item, session, buffer, used)) |end| {
+                    used = end;
                 } else used = try appendFieldText(&item.cell, session, buffer, used);
             }
             // Fields the type gained after the value was stored print as
@@ -1268,6 +1290,19 @@ pub fn Io(comptime config: types.Config) type {
             buffer[used] = ')';
 
             return buffer[0 .. used + 1];
+        }
+
+        /// A field of a reg type (its typmod kept, e.g. oid::regclass):
+        /// the type's output text, quoted, after buffer[0..used]; null for
+        /// any other field.
+        noinline fn regFieldText(item: *const V.Records.Field, session: *const Session, buffer: []u8, used: usize) Error!?usize {
+            const reg = ast.regKind(item.typmod);
+            if (reg == .none or item.cell != .integer or item.cell.integer < 0 or item.cell.integer > 0xffffffff) return null;
+            var field_text: [format_bytes]u8 = undefined;
+            const length = (try regOutput(session, reg, @intCast(item.cell.integer), &field_text)) orelse return null;
+            var at = used;
+            try record_module.appendQuoted(buffer, &at, field_text[0..length]);
+            return at;
         }
 
         /// One non-record field's output text, quoted as record_out does,

@@ -247,6 +247,10 @@ fn rowTypes() !void {
     try expect("SELECT x.* FROM t x", "1|x;2|NULL");
     try expect("SELECT 't'::regtype::text, '_t'::regtype::text, 't[]'::regtype::text, format_type('t'::regtype, NULL), format_type('_t'::regtype, NULL)", "t|t[]|t[]|t|t[]");
     try expect("SELECT row_to_json(t) FROM t", "{\"a\":1,\"b\":\"x\"};{\"a\":2,\"b\":null}");
+    // A reg type field prints its object (regclassout), in JSON as in
+    // record_out (json.out: row_to_json of oid::regclass).
+    try expect("SELECT row_to_json(r) FROM (SELECT relkind, oid::regclass AS name FROM pg_class WHERE relname = 'pg_class') r", "{\"relkind\":\"r\",\"name\":\"pg_class\"}");
+    try expect("SELECT r FROM (SELECT oid::regclass AS name, 1 AS k FROM pg_class WHERE relname = 'pg_class') r", "(pg_class,1)");
     try fails("SELECT t FROM t t1, t t2", error.ColumnNotFound);
     try expect("SELECT t1 FROM t t1 ORDER BY t1", "(1,x);(2,)");
     try expect("SELECT t FROM t WHERE t = ROW(1,'x')::t", "(1,x)");
