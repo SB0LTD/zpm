@@ -2613,7 +2613,8 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             else
                 try TS.configByName(cells[0].text.slice());
             var out: TS.Out = .{};
-            try TS.webQuery(cells[if (default_config) 0 else 1].text.slice(), ts_config, &out);
+            const text = cells[if (default_config) 0 else 1].text.slice();
+            E.textSearchNotice(ctx, try TS.webQuery(text, ts_config, &out), text);
             return .{ .tsquery = try Io.textIn(out.slice(), ctx.session) };
         }
 

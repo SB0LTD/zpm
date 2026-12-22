@@ -563,7 +563,10 @@ pub const SessionCall = enum { current_setting, set_config, advisory_lock, advis
     // pg_current_snapshot (canonical text into `out`) and pg_xact_status
     // of id `x` (0 committed, 1 aborted, 2 in progress; null_value when
     // too old to tell; 22023 for an id in the future).
-    current_snapshot, xact_status };
+    current_snapshot, xact_status,
+    // A NOTICE an expression raises as it runs (`a`: its message), e.g.
+    // parse_tsquery's (round 15, near lane).
+    notice };
 
 /// regprocin (`strict`) / to_regproc: `-` and digits are an OID as
 /// parseDashOrOid reads them (oidin's errors; NULL for to_regproc), any

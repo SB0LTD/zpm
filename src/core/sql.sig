@@ -42102,6 +42102,10 @@ pub fn Database(comptime config: Config) type {
             const slot = self.seq_slot;
             switch (kind) {
                 .collation_name => return .{ .len = self.collationName(@intCast(x), out) orelse return .{ .null_value = true } },
+                .notice => {
+                    self.notice(.notice).message("{s}", .{a}).send();
+                    return .{};
+                },
                 .backend_pid => return .{ .integer = self.sessionState().pid },
                 .trigger_depth => return .{ .integer = self.trigger_depth },
                 .cancel_backend, .terminate_backend => return .{ .integer = @intFromBool(try self.signalBackend(x, if (kind == .cancel_backend) .cancel else .terminate)) },

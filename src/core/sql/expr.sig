@@ -1950,9 +1950,9 @@ pub fn Eval(comptime config: types.Config) type {
                         try TS.toVectorUser(text, &user, &out, ctx.session.control);
                         return .{ .tsvector = try Io.textIn(out.slice(), ctx.session) };
                     },
-                    .to_tsquery => try TS.toQueryUser(text, .to, &user, &out),
-                    .plainto_tsquery => try TS.toQueryUser(text, .plain, &user, &out),
-                    else => try TS.toQueryUser(text, .phrase, &user, &out),
+                    .to_tsquery => textSearchNotice(ctx, try TS.toQueryUser(text, .to, &user, &out), text),
+                    .plainto_tsquery => textSearchNotice(ctx, try TS.toQueryUser(text, .plain, &user, &out), text),
+                    else => textSearchNotice(ctx, try TS.toQueryUser(text, .phrase, &user, &out), text),
                 }
                 return .{ .tsquery = try Io.textIn(out.slice(), ctx.session) };
             };
@@ -1962,11 +1962,25 @@ pub fn Eval(comptime config: types.Config) type {
                     try TS.toVector(text, ts_config, &out, ctx.session.control);
                     return .{ .tsvector = try Io.textIn(out.slice(), ctx.session) };
                 },
-                .to_tsquery => try TS.toQuery(text, .to, ts_config, &out),
-                .plainto_tsquery => try TS.toQuery(text, .plain, ts_config, &out),
-                else => try TS.toQuery(text, .phrase, ts_config, &out),
+                .to_tsquery => textSearchNotice(ctx, try TS.toQuery(text, .to, ts_config, &out), text),
+                .plainto_tsquery => textSearchNotice(ctx, try TS.toQuery(text, .plain, ts_config, &out), text),
+                else => textSearchNotice(ctx, try TS.toQuery(text, .phrase, ts_config, &out), text),
             }
             return .{ .tsquery = try Io.textIn(out.slice(), ctx.session) };
+        }
+
+        /// parse_tsquery's nuisance NOTICEs (tsquery.c, tsquery_cleanup.c)
+        /// for a query built from `text`, sent through the engine.
+        pub fn textSearchNotice(ctx: *const Context, lexemes: Io.TextSearch.QueryLexemes, text: []const u8) void {
+            const hook = ctx.session.engine orelse return;
+            var buffer: [1024]u8 = undefined;
+            const message = switch (lexemes) {
+                .some => return,
+                .none => std.fmt.bufPrint(&buffer, "text-search query doesn't contain lexemes: \"{s}\"", .{text[0..@min(text.len, 960)]}) catch return,
+                .stop_words => "text-search query contains only stop words or doesn't contain lexemes, ignored",
+            };
+            var none: [0]u8 = undefined;
+            _ = hook.call(hook.ptr, .notice, message, "", 0, 0, 0, &none) catch {};
         }
 
         fn defaultTextSearch(ctx: *const Context) Io.TextSearch.Configuration {
@@ -1982,7 +1996,7 @@ pub fn Eval(comptime config: types.Config) type {
             try TS.toVector(left.text.slice(), ts_config, &vector, ctx.session.control);
             if (!plain) return TS.matches(vector.slice(), right.tsquery.slice(), ctx.session.control);
             var query: TS.Out = .{};
-            try TS.toQuery(right.text.slice(), .plain, ts_config, &query);
+            _ = try TS.toQuery(right.text.slice(), .plain, ts_config, &query);
             return TS.matches(vector.slice(), query.slice(), ctx.session.control);
         }
 
