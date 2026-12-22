@@ -1042,6 +1042,7 @@ pub fn main() !void {
     try partitionIndexes();
     try partitionPrimaryKeyOption();
     try truncateForeignKeys();
+    try failingRowColumns();
     std.debug.print("ddl-dml: {d} assertions, {d} records replayed\n", .{ assertions, records_applied });
 }
 
@@ -1692,4 +1693,36 @@ fn reorderedReturning() !void {
     try affects("MERGE INTO rr2 t USING (VALUES (15, 100)) s(a, b) ON t.a = s.a WHEN MATCHED THEN UPDATE SET b = s.b RETURNING *", 1, "15|100|x|100|15");
     try expect(probe, "rr1|2|201|y;rr2|15|100|x;rr2|16|5|w;rr2|17|7|v");
     try sameState(&.{probe});
+}
+
+// ---- the failing row a role may see (round 16, security lane) ---------------
+
+/// ExecBuildSlotValueDescription (privileges.sql): without SELECT on the
+/// table the DETAIL names the columns the role may read or the statement
+/// writes; a partition's row is described through its root.
+fn failingRowColumns() !void {
+    reset();
+    try run("CREATE ROLE frc");
+    try run("CREATE TABLE frt (c1 int, c2 int, c3 int CHECK (c3 < 5), PRIMARY KEY (c1, c2))");
+    try run("GRANT SELECT (c1) ON frt TO frc");
+    try run("GRANT INSERT (c1, c2, c3) ON frt TO frc");
+    try run("GRANT UPDATE (c1, c2, c3) ON frt TO frc");
+    try run("INSERT INTO frt VALUES (1, 1, 1)");
+    try run("CREATE TABLE errt (a text, b text NOT NULL, c text, s1 text, s2 text) PARTITION BY LIST (a)");
+    try run("CREATE TABLE errt_1 (s2 text, c text, a text, b text NOT NULL, s1 text)");
+    try run("ALTER TABLE errt ATTACH PARTITION errt_1 FOR VALUES IN ('aaa')");
+    try run("GRANT SELECT (a, b, c) ON TABLE errt TO frc");
+    try run("GRANT UPDATE (a, b, c) ON TABLE errt TO frc");
+    try run("GRANT INSERT (a, b, c) ON TABLE errt TO frc");
+    try run("INSERT INTO errt_1 (a, b, c, s1, s2) VALUES ('aaa', 'bbb', 'ccc', 'the body', 'is in the attic')");
+    // The superuser sees the whole row.
+    try rejectsSaying("INSERT INTO frt (c1) VALUES (5)", error.NotNullViolation, "null value in column \"c2\" of relation \"frt\" violates not-null constraint", "Failing row contains (5, null, null).", "SELECT c1 FROM frt", "1");
+    try run("SET ROLE frc");
+    try rejectsSaying("INSERT INTO frt (c1, c2) VALUES (null, null)", error.NotNullViolation, "null value in column \"c1\" of relation \"frt\" violates not-null constraint", "Failing row contains (c1, c2) = (null, null).", "SELECT c1 FROM frt", "1");
+    try rejectsSaying("INSERT INTO frt (c3) VALUES (null)", error.NotNullViolation, "null value in column \"c1\" of relation \"frt\" violates not-null constraint", "Failing row contains (c1, c3) = (null, null).", "SELECT c1 FROM frt", "1");
+    try rejectsSaying("INSERT INTO frt (c1) VALUES (5)", error.NotNullViolation, "null value in column \"c2\" of relation \"frt\" violates not-null constraint", "Failing row contains (c1) = (5).", "SELECT c1 FROM frt", "1");
+    try rejectsSaying("UPDATE frt SET c3 = 10", error.CheckViolation, "new row for relation \"frt\" violates check constraint \"frt_c3_check\"", "Failing row contains (c1, c3) = (1, 10).", "SELECT c1 FROM frt", "1");
+    try rejectsSaying("INSERT INTO errt (a, b) VALUES ('aaa', NULL)", error.NotNullViolation, "null value in column \"b\" of relation \"errt_1\" violates not-null constraint", "Failing row contains (a, b, c) = (aaa, null, null).", "SELECT a FROM errt", "aaa");
+    try rejectsSaying("UPDATE errt SET b = NULL", error.NotNullViolation, "null value in column \"b\" of relation \"errt_1\" violates not-null constraint", "Failing row contains (a, b, c) = (aaa, null, ccc).", "SELECT b FROM errt", "bbb");
+    try run("RESET ROLE");
 }

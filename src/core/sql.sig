@@ -13744,6 +13744,16 @@ pub fn Database(comptime config: Config) type {
             return cast.method == 'b' and cast.context == 'i';
         }
 
+        /// IsBinaryCoercibleWithCast: the same type, a domain whose base
+        /// type is `to`, or (from the base type) an implicit binary cast.
+        fn castCoercible(self: *const Self, from: u32, to: u32, snap: Snapshot) bool {
+            if (from == to) return true;
+            var base: [4]u8 = undefined;
+            const reduced = if ((self.domainBaseType(from, snap, &base) catch null) != null) std.mem.readInt(u32, &base, .little) else from;
+            if (reduced == to) return true;
+            return self.binaryCoercible(reduced, to, snap);
+        }
+
         /// CREATE CAST (PostgreSQL's CreateCast checks): types exist and
         /// differ (42P17), no pseudo-type (42809), the caller owns one of
         /// them (42501), no cast exists yet (42710); WITH FUNCTION names a
@@ -13759,6 +13769,14 @@ pub fn Database(comptime config: Config) type {
             // USAGE on both types (CreateCast, privileges lane).
             try self.needTypeUsage(source, snap);
             try self.needTypeUsage(destination, snap);
+            // CreateCast: a cast from or to a domain is accepted but never
+            // applied (find_coercion_pathway reduces domains to their base
+            // types; round 16, security lane).
+            if (self.catalog_objects.byOid(.domain, source, snap) != null) {
+                self.notice(.warning).message("cast will be ignored because the source data type is a domain", .{}).send();
+            } else if (self.catalog_objects.byOid(.domain, destination, snap) != null) {
+                self.notice(.warning).message("cast will be ignored because the target data type is a domain", .{}).send();
+            }
             var cast: RC.Cast = .{ .source = source, .target = destination, .context = definition.context, .method = definition.method };
             switch (definition.method) {
                 'f' => {
@@ -13766,12 +13784,13 @@ pub fn Database(comptime config: Config) type {
                     const routine = &self.objects.routines[index];
                     if (routine.kind != 'f') return error.InvalidObjectDefinition;
                     if (routine.arg_count < 1 or routine.arg_count > 3) return error.InvalidObjectDefinition;
-                    // Match or be binary-coercible (IsBinaryCoercible: an
-                    // implicit WITHOUT FUNCTION pg_cast entry; round 4).
-                    if (routine.arg_oids[0] != source and !self.binaryCoercible(source, routine.arg_oids[0], snap)) return error.InvalidObjectDefinition;
+                    // Match or be binary-coercible (IsBinaryCoercibleWithCast:
+                    // a domain counts as its base type, then an implicit
+                    // WITHOUT FUNCTION pg_cast entry; round 4).
+                    if (!self.castCoercible(source, routine.arg_oids[0], snap)) return error.InvalidObjectDefinition;
                     if (routine.arg_count > 1 and routine.arg_oids[1] != types.typeOid(.integer32)) return error.InvalidObjectDefinition;
                     if (routine.arg_count > 2 and routine.arg_oids[2] != types.typeOid(.boolean)) return error.InvalidObjectDefinition;
-                    if (routine.return_oid != destination and !self.binaryCoercible(routine.return_oid, destination, snap)) return error.InvalidObjectDefinition;
+                    if (!self.castCoercible(routine.return_oid, destination, snap)) return error.InvalidObjectDefinition;
                     if (routine.retset) return error.InvalidObjectDefinition;
                     cast.function = routine.oid;
                 },
@@ -13844,13 +13863,16 @@ pub fn Database(comptime config: Config) type {
         /// exact matches, null when it is no candidate. A polymorphic input
         /// matches only the same pseudo-type, and binds its family to
         /// itself (a concrete argument of the family then conflicts).
-        fn aggregateSupportMatch(params: []const u32, inputs: []const u32) ?usize {
+        /// A domain input counts as its base type (`bases`), a binary
+        /// coercion (round 16, security lane).
+        fn aggregateSupportMatch(params: []const u32, inputs: []const u32, bases: []const u32) ?usize {
             if (params.len != inputs.len) return null;
             var exact: usize = 0;
             var resolver: polymorphic.Resolver = .{};
             var self_bound = [2]bool{ false, false };
             var concrete_bound = [2]bool{ false, false };
-            for (params, inputs) |param, input| {
+            for (params, inputs, bases) |param, declared, base| {
+                const input = if (param == declared) declared else base;
                 const pseudo_input = polymorphic.isPolymorphic(input) or input == R.any_oid or input == R.internal_oid;
                 if (param == input) {
                     exact += 1;
@@ -13880,6 +13902,13 @@ pub fn Database(comptime config: Config) type {
         /// inputs when polymorphic.
         noinline fn aggregateSupport(self: *Self, func: *const R.AggregateFunc, inputs: []const u32, snap: Snapshot) Error!AggregateSupport {
             const name = func.name.slice();
+            // func_get_detail: a domain argument reaches its base type.
+            var base_buffer: [config.routine_args + 1]u32 = undefined;
+            for (inputs, 0..) |oid, position| {
+                var base: [4]u8 = undefined;
+                base_buffer[position] = if (self.catalog_objects.byOid(.domain, oid, snap) != null and (self.domainBaseType(oid, snap, &base) catch null) != null) std.mem.readInt(u32, &base, .little) else oid;
+            }
+            const bases = base_buffer[0..inputs.len];
             var best: AggregateSupport = .{};
             var best_params: [config.routine_args + 1]u32 = undefined;
             var best_count: usize = 0;
@@ -13889,7 +13918,7 @@ pub fn Database(comptime config: Config) type {
             if (catalog_visible) {
                 for (catalog_module.builtin_callbacks) |callback| {
                     if (!types.same(callback.name, name)) continue;
-                    const exact = aggregateSupportMatch(callback.args, inputs) orelse continue;
+                    const exact = aggregateSupportMatch(callback.args, inputs, bases) orelse continue;
                     if (found and exact <= best_exact) continue;
                     best = .{ .oid = callback.oid, .result = callback.result, .strict = callback.strict };
                     @memcpy(best_params[0..callback.args.len], callback.args);
@@ -13901,7 +13930,7 @@ pub fn Database(comptime config: Config) type {
                     if (!types.same(op.function_name, name)) continue;
                     const pair = [2]u32{ op.left, op.right };
                     const params: []const u32 = if (op.left == 0) pair[1..] else &pair;
-                    const exact = aggregateSupportMatch(params, inputs) orelse continue;
+                    const exact = aggregateSupportMatch(params, inputs, bases) orelse continue;
                     if (found and exact <= best_exact) continue;
                     best = .{ .oid = op.function_oid, .result = op.result, .strict = op.strict };
                     @memcpy(best_params[0..params.len], params);
@@ -13915,7 +13944,7 @@ pub fn Database(comptime config: Config) type {
             for (self.objects.routines[0..self.objects.routines_end], 0..) |*routine, index| {
                 if (!routine.live or routine.kind != 'f' or !routine.stamp.visible(snap) or !types.same(routine.name.slice(), name)) continue;
                 if (self.routineHidden(index, path[0..path_len], snap)) continue;
-                const exact = aggregateSupportMatch(routine.args(), inputs) orelse continue;
+                const exact = aggregateSupportMatch(routine.args(), inputs, bases) orelse continue;
                 if (found and exact <= best_exact) continue;
                 best = .{ .oid = routine.oid, .routine = index, .result = routine.return_oid, .strict = routine.strict, .retset = routine.retset };
                 @memcpy(best_params[0..routine.arg_count], routine.args());
@@ -13940,23 +13969,23 @@ pub fn Database(comptime config: Config) type {
             // enforce_generic_type_consistency: the candidate's polymorphic
             // parameters take the concrete inputs' types.
             var resolver: polymorphic.Resolver = .{};
-            for (best_params[0..best_count], inputs) |param, input| {
-                if (!polymorphic.isPolymorphic(param) or param == input) continue;
-                const data = types.typeFromOid(input) orelse continue;
+            for (best_params[0..best_count], inputs, bases) |param, declared, base| {
+                if (!polymorphic.isPolymorphic(param) or param == declared) continue;
+                const data = types.typeFromOid(base) orelse continue;
                 _ = resolver.add(param, polymorphic.known(types.typeOfData(data), -1));
             }
             _ = resolver.consistent();
             _ = resolver.enforce();
             var true_types: [config.routine_args + 1]u32 = undefined;
             var coerced = false;
-            for (best_params[0..best_count], inputs, 0..) |param, input, position| {
+            for (best_params[0..best_count], inputs, bases, 0..) |param, input, base, position| {
                 var actual = param;
                 var failure: polymorphic.Failure = .none;
                 if (polymorphic.isPolymorphic(param) and param != input) {
                     if (resolver.resolve(param, &failure)) |arg| actual = polymorphic.typeOidOf(arg);
                 }
                 true_types[position] = actual;
-                if (actual != input and actual != R.any_oid and ruleutils_types.implicitCast(input, actual) != .binary) coerced = true;
+                if (actual != input and actual != base and actual != R.any_oid and ruleutils_types.implicitCast(base, actual) != .binary) coerced = true;
             }
             if (coerced) {
                 _ = self.raiseWith(error.TypeMismatch);
@@ -15031,6 +15060,12 @@ pub fn Database(comptime config: Config) type {
                 }
             }
             if (definition.sortop_len != 0 and args.len != 1) return self.aggregateDefinitionError("sort operator can only be specified for single-argument aggregates");
+            // AggregateCreate's permission checks on the types it uses
+            // (after the support functions; round 16, security lane).
+            for (args) |oid| try self.needTypeUsage(oid, snap);
+            try self.needTypeUsage(transtype, snap);
+            if (definition.msfunc.named()) try self.needTypeUsage(def.mtranstype, snap);
+            try self.needTypeUsage(finaltype, snap);
             def.final_modify = if (definition.final_modify != 0) definition.final_modify else if (kind == 'n') 'r' else 'w';
             def.mfinal_modify = if (definition.mfinal_modify != 0) definition.mfinal_modify else if (kind == 'n') 'r' else 'w';
             def.transspace = definition.sspace;
@@ -23606,7 +23641,7 @@ pub fn Database(comptime config: Config) type {
                 if (verdict != .boolean or !verdict.boolean) {
                     const view = &self.tables[self.workspace.view_check_views[at]];
                     _ = self.raiseWith(error.WithCheckOptionViolation).message("new row violates check option for view \"{s}\"", .{view.name.slice()});
-                    D.failingRow(&self.messages, &self.session, &self.tables[table_slot], cells);
+                    D.failingRow(&self.messages, &self.session, &self.tables[table_slot], cells, sub.modified_columns);
                     return error.WithCheckOptionViolation;
                 }
             }
@@ -35166,7 +35201,7 @@ pub fn Database(comptime config: Config) type {
             const root = &self.tables[root_index];
             const leaf = &self.tables[leaf_index];
             try D.generatedRow(ctx, root, derived, cells);
-            try D.routedNotNull(&self.session, root, leaf, cells);
+            try D.routedNotNull(&self.session, root, leaf, cells, ctx.modified_columns);
             var failed: ?*const S.Constraint = if (derived.checks) |checks| try D.failedCheck(ctx, root, checks, cells, null) else null;
             var flags: [config.table_constraints]bool = @splat(false);
             var own = false;
@@ -35189,7 +35224,7 @@ pub fn Database(comptime config: Config) type {
                 if (!sameLayout(root, leaf)) remapRow(root, leaf, cells, &leaf_cells);
                 if (try D.failedCheck(ctx, leaf, &checks, &leaf_cells, failed)) |constraint| failed = constraint;
             }
-            if (failed) |constraint| return D.routedViolation(&self.session, error.CheckViolation, root, leaf, 0, constraint, cells);
+            if (failed) |constraint| return D.routedViolation(&self.session, error.CheckViolation, root, leaf, 0, constraint, cells, ctx.modified_columns);
         }
 
         fn insertOne(self: *Self, slot: u16, ctx: *E.Context, insert: *const B.Insert, values: *const [config.columns]u16, derived: D.Derived, snap: Snapshot) Error!usize {
@@ -36897,7 +36932,7 @@ pub fn Database(comptime config: Config) type {
         noinline fn partitionViolation(self: *Self, index: usize, cells: *const E.Row) Error {
             const table = &self.tables[index];
             _ = self.raiseWith(error.CheckViolation).message("new row for relation \"{s}\" violates partition constraint", .{table.name.slice()});
-            D.failingRow(&self.messages, &self.session, table, cells);
+            D.failingRow(&self.messages, &self.session, table, cells, null);
             _ = self.amendFailure(error.CheckViolation).schema(self.namespaceName(table.namespace)).table(table.name.slice());
             return error.CheckViolation;
         }
@@ -42597,7 +42632,45 @@ pub fn Database(comptime config: Config) type {
                     try self.notify.enqueue(slot, tx.epoch, tx.userSavepoints(), tx.cid, a, b, state.pid);
                     return .{};
                 },
+                .row_description => return self.rowDescription(@intCast(@max(x, 0)), a, out),
             }
+        }
+
+        /// ExecBuildSlotValueDescription's choices for a failing row of the
+        /// relation `oid` (see SessionCall.row_description): nothing under
+        /// row security; without SELECT on the table only the columns the
+        /// role may read or the statement writes (`modified`), by name; a
+        /// family member's row (an UPDATE through its root) in the root's
+        /// column order and under the root's privileges.
+        fn rowDescription(self: *Self, oid: u32, modified: []const u8, out: []u8) Error!value_module.SessionReply {
+            var snap = self.seq_snap;
+            snap.csn = self.csn;
+            const table_slot = self.visibleTableSlot(oid, self.seq_snap) orelse return .{};
+            const table = &self.tables[table_slot];
+            var root_slot = table_slot;
+            if (self.family_root) |root| if (root != table_slot and root < config.tables and self.tables[root].live and self.descendsFrom(table_slot, self.tables[root].oid)) {
+                root_slot = root;
+            };
+            const root = &self.tables[root_slot];
+            const role = self.session.role;
+            if (self.catalog_objects.rowSecurity(role, root.oid, snap) and self.session.row_security) return .{ .null_value = true };
+            const table_select = self.catalog_objects.tablePrivileges(role, root.oid, CO.priv_select, snap);
+            if (table_select and root_slot == table_slot) return .{};
+            var count: usize = 0;
+            columns: for (root.columns[0..root.column_count], 0..) |*column, root_column| {
+                const own: usize = if (root_slot == table_slot) root_column else for (table.columns[0..table.column_count], 0..) |*mine, position| {
+                    if (types.same(mine.name.slice(), column.name.slice())) break position;
+                } else continue :columns;
+                if (!table_select) {
+                    const written = own < modified.len and modified[own] != 0;
+                    if (!written and self.catalog_objects.columnGrantMask(role, root.oid, root_column, snap) & CO.priv_select == 0) continue;
+                }
+                if (2 * count + 2 > out.len) return .{};
+                std.mem.writeInt(u16, out[2 * count ..][0..2], @intCast(own), .little);
+                count += 1;
+            }
+            if (!table_select and count == 0) return .{ .null_value = true };
+            return .{ .integer = if (table_select) 2 else 1, .len = 2 * count };
         }
 
         // ---- routines, triggers and rules (B11 wave 3) ------------------

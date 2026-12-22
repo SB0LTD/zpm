@@ -114,7 +114,7 @@ pub fn Dml(comptime config: types.Config) type {
         /// PostgreSQL's relcache sorts the CHECKs (CheckConstraintFetch).
         fn checkConstraints(ctx: *const E.Context, table: *const S.Table, derived: Derived, cells: *const E.Row) Error!void {
             const checks = derived.checks orelse return;
-            if (try failedCheck(ctx, table, checks, cells, null)) |constraint| return checkViolation(ctx.session, table, constraint, cells);
+            if (try failedCheck(ctx, table, checks, cells, null)) |constraint| return checkViolation(ctx.session, table, constraint, cells, ctx.modified_columns);
         }
 
         /// The CHECK of `table` reported as failing, or null. PostgreSQL
@@ -144,25 +144,25 @@ pub fn Dml(comptime config: types.Config) type {
         /// NULL holds where the root or the partition declares it; the
         /// root's bound CHECKs, then `leaf_failed` (a failing CHECK of the
         /// partition's own) by name.
-        pub fn routedNotNull(session: *const value.Session, root: *const S.Table, leaf: *const S.Table, cells: *const E.Row) Error!void {
+        pub fn routedNotNull(session: *const value.Session, root: *const S.Table, leaf: *const S.Table, cells: *const E.Row, modified: ?*const [config.columns]u16) Error!void {
             for (root.columns[0..root.column_count], 0..) |*column, index| {
                 if (cells[index] != .null_value) continue;
                 var required = column.not_null;
                 if (!required) for (leaf.columns[0..leaf.column_count]) |*own| {
                     if (types.same(own.name.slice(), column.name.slice())) required = own.not_null;
                 };
-                if (required) return routedViolation(session, error.NotNullViolation, root, leaf, index, null, cells);
+                if (required) return routedViolation(session, error.NotNullViolation, root, leaf, index, null, cells, modified);
             }
         }
 
-        pub noinline fn routedViolation(session: *const value.Session, err: Error, root: *const S.Table, leaf: *const S.Table, column: usize, constraint: ?*const S.Constraint, cells: *const E.Row) Error {
+        pub noinline fn routedViolation(session: *const value.Session, err: Error, root: *const S.Table, leaf: *const S.Table, column: usize, constraint: ?*const S.Constraint, cells: *const E.Row, modified: ?*const [config.columns]u16) Error {
             const report = session.report orelse return err;
             if (constraint) |failed| {
                 _ = report.begin(err).message("new row for relation \"{s}\" violates check constraint \"{s}\"", .{ leaf.name.slice(), failed.name.slice() });
             } else {
                 _ = report.begin(err).message("null value in column \"{s}\" of relation \"{s}\" violates not-null constraint", .{ root.columns[column].name.slice(), leaf.name.slice() });
             }
-            failingRow(report, session, root, cells);
+            failingRow(report, session, root, cells, modified);
             report.put(.table, leaf.name.slice());
             if (constraint) |failed| report.put(.constraint, failed.name.slice()) else report.put(.column, root.columns[column].name.slice());
             report.namespace = leaf.namespace;
@@ -172,11 +172,11 @@ pub fn Dml(comptime config: types.Config) type {
         // ---- client messages (B11 wave 6) ------------------------------------
 
         /// ExecConstraints' 23502: the column, and the failing row.
-        pub noinline fn notNullViolation(session: *const value.Session, table: *const S.Table, column: usize, cells: *const E.Row) Error {
+        pub noinline fn notNullViolation(session: *const value.Session, table: *const S.Table, column: usize, cells: *const E.Row, modified: ?*const [config.columns]u16) Error {
             const report = session.report orelse return error.NotNullViolation;
             const name = table.columns[column].name.slice();
             _ = report.begin(error.NotNullViolation).message("null value in column \"{s}\" of relation \"{s}\" violates not-null constraint", .{ name, table.name.slice() });
-            failingRow(report, session, table, cells);
+            failingRow(report, session, table, cells, modified);
             report.put(.table, table.name.slice());
             report.put(.column, name);
             report.namespace = table.namespace;
@@ -184,10 +184,10 @@ pub fn Dml(comptime config: types.Config) type {
         }
 
         /// ExecConstraints' 23514 for a CHECK constraint.
-        pub noinline fn checkViolation(session: *const value.Session, table: *const S.Table, constraint: *const S.Constraint, cells: *const E.Row) Error {
+        pub noinline fn checkViolation(session: *const value.Session, table: *const S.Table, constraint: *const S.Constraint, cells: *const E.Row, modified: ?*const [config.columns]u16) Error {
             const report = session.report orelse return error.CheckViolation;
             _ = report.begin(error.CheckViolation).message("new row for relation \"{s}\" violates check constraint \"{s}\"", .{ table.name.slice(), constraint.name.slice() });
-            failingRow(report, session, table, cells);
+            failingRow(report, session, table, cells, modified);
             report.put(.table, table.name.slice());
             report.put(.constraint, constraint.name.slice());
             report.namespace = table.namespace;
@@ -195,8 +195,46 @@ pub fn Dml(comptime config: types.Config) type {
         }
 
         /// ExecBuildSlotValueDescription: `Failing row contains (1, null).`,
-        /// each value's text cut at 64 bytes (and `...` added).
-        pub fn failingRow(report: *messages.Report, session: *const value.Session, table: *const S.Table, cells: *const E.Row) void {
+        /// each value's text cut at 64 bytes (and `...` added). The
+        /// Database chooses what a role may see (SessionCall.row_description):
+        /// no DETAIL under row security, `(a, b) = (1, null)` for the
+        /// columns it may read or the statement writes (`modified`: the
+        /// row's value expressions, none for a column not written) when it
+        /// lacks SELECT on the table.
+        pub fn failingRow(report: *messages.Report, session: *const value.Session, table: *const S.Table, cells: *const E.Row, modified: ?*const [config.columns]u16) void {
+            var written: [config.columns]u8 = @splat(0);
+            if (modified) |values| for (0..table.column_count) |index| {
+                written[index] = @intFromBool(values[index] != none);
+            };
+            var order: [2 * config.columns]u8 = undefined;
+            const reply: ?value.SessionReply = if (session.engine) |hook| (hook.call(hook.ptr, .row_description, written[0..table.column_count], "", table.oid, 0, 0, &order) catch null) else null;
+            if (reply) |shown| {
+                if (shown.null_value) return;
+                if (shown.integer != 0) {
+                    const count = shown.len / 2;
+                    report.put(.detail, "Failing row contains (");
+                    if (shown.integer == 1) {
+                        for (0..count) |at| {
+                            if (at != 0) report.append(.detail, ", ");
+                            const index = std.mem.readInt(u16, order[2 * at ..][0..2], .little);
+                            if (index < table.column_count) report.append(.detail, table.columns[index].name.slice());
+                        }
+                        report.append(.detail, ") = (");
+                    }
+                    for (0..count) |at| {
+                        if (at != 0) report.append(.detail, ", ");
+                        const index = std.mem.readInt(u16, order[2 * at ..][0..2], .little);
+                        if (index >= table.column_count) continue;
+                        if (table.columns[index].virtual) {
+                            report.append(.detail, "virtual");
+                            continue;
+                        }
+                        appendValue(report, session, &cells[index], 64);
+                    }
+                    report.append(.detail, ").");
+                    return;
+                }
+            }
             report.put(.detail, "Failing row contains (");
             for (cells[0..table.column_count], 0..) |*cell, index| {
                 if (index != 0) report.append(.detail, ", ");
@@ -316,6 +354,7 @@ pub fn Dml(comptime config: types.Config) type {
         pub fn insertedRowWithValue(ctx: *E.Context, table: *const S.Table, values: *const [config.columns]u16, derived: Derived, replacement: anytype, cells: *E.Row) Error!void {
             cells.* = @splat(.null_value);
             ctx.row = null;
+            ctx.modified_columns = values;
             // Literal values first: PostgreSQL coerces them while planning
             // (eval_const_expressions), so an out-of-range one fails before
             // any column default (nextval) runs.
@@ -339,7 +378,7 @@ pub fn Dml(comptime config: types.Config) type {
                 cells[index] = try storeNullable(column, evaluated, ctx.session);
             }
             try computeGenerated(ctx, table, derived, cells);
-            try requireNotNull(ctx.session, table, cells);
+            try requireNotNull(ctx, table, cells);
             try checkConstraints(ctx, table, derived, cells);
         }
 
@@ -356,9 +395,9 @@ pub fn Dml(comptime config: types.Config) type {
         }
 
         /// ExecConstraints' NOT NULL pass over a built row (23502).
-        fn requireNotNull(session: *const value.Session, table: *const S.Table, cells: *const E.Row) Error!void {
+        fn requireNotNull(ctx: *const E.Context, table: *const S.Table, cells: *const E.Row) Error!void {
             for (table.columns[0..table.column_count], 0..) |*column, index| {
-                if (cells[index] == .null_value and column.not_null) return notNullViolation(session, table, index, cells);
+                if (cells[index] == .null_value and column.not_null) return notNullViolation(ctx.session, table, index, cells, ctx.modified_columns);
             }
         }
 
@@ -368,13 +407,14 @@ pub fn Dml(comptime config: types.Config) type {
         pub fn copiedRow(ctx: *E.Context, table: *const S.Table, provided: *const [config.columns]?V.Cell, derived: Derived, cells: *E.Row) Error!void {
             cells.* = @splat(.null_value);
             ctx.row = null;
+            ctx.modified_columns = null;
             for (table.columns[0..table.column_count], 0..) |*column, index| {
                 if (column.default_kind == .generated) continue;
                 const evaluated: V.Cell = if (provided[index]) |cell| cell else try defaultCell(ctx, table, derived, index);
                 cells[index] = try storeNullable(column, evaluated, ctx.session);
             }
             try computeGenerated(ctx, table, derived, cells);
-            try requireNotNull(ctx.session, table, cells);
+            try requireNotNull(ctx, table, cells);
             try checkConstraints(ctx, table, derived, cells);
         }
 
@@ -395,13 +435,14 @@ pub fn Dml(comptime config: types.Config) type {
         pub fn updatedRow(ctx: *E.Context, table: *const S.Table, values: *const [config.columns]u16, derived: Derived, old: *const E.Row, cells: *E.Row) Error!void {
             cells.* = old.*;
             ctx.row = old;
+            ctx.modified_columns = values;
             for (table.columns[0..table.column_count], 0..) |*column, index| {
                 if (values[index] == none or column.default_kind == .generated) continue;
                 const evaluated: V.Cell = if (isDefault(ctx, values[index])) try defaultCell(ctx, table, derived, index) else try E.eval(ctx, values[index]);
                 cells[index] = try storeNullable(column, evaluated, ctx.session);
             }
             try computeGenerated(ctx, table, derived, cells);
-            try requireNotNull(ctx.session, table, cells);
+            try requireNotNull(ctx, table, cells);
             try checkConstraints(ctx, table, derived, cells);
             ctx.row = old;
         }
@@ -421,6 +462,7 @@ pub fn Dml(comptime config: types.Config) type {
         pub fn insertedRowDeferred(ctx: *E.Context, table: *const S.Table, values: *const [config.columns]u16, derived: Derived, cells: *E.Row) Error!void {
             cells.* = @splat(.null_value);
             ctx.row = null;
+            ctx.modified_columns = values;
             for (table.columns[0..table.column_count], 0..) |*column, index| {
                 if (column.default_kind == .generated) continue;
                 const evaluated: V.Cell = if (isDefault(ctx, values[index])) try defaultCell(ctx, table, derived, index) else try E.eval(ctx, values[index]);
@@ -432,6 +474,7 @@ pub fn Dml(comptime config: types.Config) type {
         pub fn updatedRowDeferred(ctx: *E.Context, table: *const S.Table, values: *const [config.columns]u16, derived: Derived, old: *const E.Row, cells: *E.Row) Error!void {
             cells.* = old.*;
             ctx.row = old;
+            ctx.modified_columns = values;
             for (table.columns[0..table.column_count], 0..) |*column, index| {
                 if (values[index] == none or column.default_kind == .generated) continue;
                 const evaluated: V.Cell = if (isDefault(ctx, values[index])) try defaultCell(ctx, table, derived, index) else try E.eval(ctx, values[index]);
@@ -450,7 +493,7 @@ pub fn Dml(comptime config: types.Config) type {
 
         pub fn constrainRow(ctx: *const E.Context, table: *const S.Table, derived: Derived, cells: *const E.Row) Error!void {
             for (table.columns[0..table.column_count], 0..) |*column, index| {
-                if (cells[index] == .null_value and column.not_null) return notNullViolation(ctx.session, table, index, cells);
+                if (cells[index] == .null_value and column.not_null) return notNullViolation(ctx.session, table, index, cells, ctx.modified_columns);
             }
             try checkConstraints(ctx, table, derived, cells);
         }
@@ -460,12 +503,12 @@ pub fn Dml(comptime config: types.Config) type {
         pub fn finishRow(ctx: *const E.Context, table: *const S.Table, derived: Derived, cells: *E.Row) Error!void {
             for (table.columns[0..table.column_count], 0..) |*column, index| {
                 if (column.default_kind == .generated) continue;
-                if (cells[index] == .null_value and column.not_null) return notNullViolation(ctx.session, table, index, cells);
+                if (cells[index] == .null_value and column.not_null) return notNullViolation(ctx.session, table, index, cells, ctx.modified_columns);
             }
             try computeGenerated(ctx, table, derived, cells);
             for (table.columns[0..table.column_count], 0..) |*column, index| {
                 if (column.default_kind != .generated) continue;
-                if (cells[index] == .null_value and column.not_null) return notNullViolation(ctx.session, table, index, cells);
+                if (cells[index] == .null_value and column.not_null) return notNullViolation(ctx.session, table, index, cells, ctx.modified_columns);
             }
             try checkConstraints(ctx, table, derived, cells);
         }

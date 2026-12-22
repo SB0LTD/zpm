@@ -406,6 +406,19 @@ fn casts() !void {
     try run("DROP CAST (text AS pair)");
     try run("DROP CAST (pair AS varchar)");
     try expect("SELECT count(*) FROM pg_cast WHERE oid >= 16384", "0");
+    // CreateCast over a domain (privileges.sql's castfunc): the function
+    // takes the domain's base type (IsBinaryCoercibleWithCast), the cast
+    // is kept (with a WARNING that it is ignored) and replays.
+    try run("CREATE DOMAIN dsrc AS int");
+    try run("CREATE DOMAIN ddst AS int");
+    try run("CREATE FUNCTION dcast(int) RETURNS ddst LANGUAGE SQL AS $$ SELECT $1::ddst $$");
+    try run("CREATE CAST (dsrc AS ddst) WITH FUNCTION dcast(int)");
+    try sameState(&.{"SELECT count(*) FROM pg_cast WHERE oid >= 16384"});
+    try run("DROP CAST (dsrc AS ddst)");
+    try fails("DROP CAST (dsrc AS ddst)", error.UndefinedObject);
+    try run("DROP FUNCTION dcast(int)");
+    try run("DROP DOMAIN ddst");
+    try run("DROP DOMAIN dsrc");
 }
 
 // ---- change-log validation ---------------------------------------------------

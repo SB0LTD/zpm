@@ -331,6 +331,10 @@ pub fn Eval(comptime config: types.Config) type {
             /// RETURNING of a row an UPDATE moved to another partition: the
             /// partition its OLD image was in (relation 1); 0: row_tableoid.
             old_tableoid: u32 = 0,
+            /// The row an INSERT / UPDATE is building: its per-column value
+            /// expressions (none: not written), for the failing row's
+            /// description (round 16, security lane).
+            modified_columns: ?*const [config.columns]u16 = null,
             session: *const Session = &value_module.default_session,
             /// General engine: one row per FROM item plus the grouped row
             /// (ast.groupRelation); null is a NULL-extended row.

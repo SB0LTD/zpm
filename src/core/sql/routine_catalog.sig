@@ -257,6 +257,8 @@ const internal_routines = [_]Internal{
     .{ .symbol = "int4xor", .body = "SELECT $1 # $2" },         .{ .symbol = "int4not", .body = "SELECT ~$1" },
     .{ .symbol = "int4shl", .body = "SELECT $1 << $2" },        .{ .symbol = "int4shr", .body = "SELECT $1 >> $2" },
     .{ .symbol = "int4inc", .body = "SELECT $1 + 1" },          .{ .symbol = "int8inc", .body = "SELECT $1 + 1" },
+    // int4_sum: NULL state takes the value; a NULL value keeps the state.
+    .{ .symbol = "int4_sum", .body = "SELECT CASE WHEN $2 IS NULL THEN $1 ELSE coalesce($1, 0) + $2 END" },
     .{ .symbol = "numeric_sqrt", .body = "SELECT sqrt($1)" },   .{ .symbol = "dsqrt", .body = "SELECT sqrt($1)" },
     .{ .symbol = "numeric_power", .body = "SELECT power($1, $2)" }, .{ .symbol = "dpow", .body = "SELECT power($1, $2)" },
     .{ .symbol = "numeric_round", .body = "SELECT round($1, $2)" }, .{ .symbol = "dround", .body = "SELECT round($1)" },
@@ -1867,10 +1869,17 @@ pub fn Catalog(comptime config: types.Config) type {
                     var item: Cast = undefined;
                     try decodeCast(payload, &item);
                     if (item.oid < 16384 or item.oid == 0xffffffff or overlayHas(overlay, item.oid) or context.oidTaken(item.oid)) return error.ChangeRecordConflict;
-                    for ([_]u32{ item.source, item.target }) |oid| if (userTypeOid(oid) and !context.compositeLive(oid)) return error.ChangeRecordConflict;
+                    // Domains and enums too (a cast of a domain is kept,
+                    // though never applied; round 16, security lane).
+                    for ([_]u32{ item.source, item.target }) |oid| if (userTypeOid(oid) and !context.userTypeLive(oid)) return error.ChangeRecordConflict;
                     if (item.method == 'f') {
                         const function = overlayFind(overlay, .routine, item.function) orelse return error.ChangeRecordConflict;
-                        if (function.kind != 'f' or function.arg_count < 1 or function.arg_count > 3 or function.arg_oids[0] != item.source or function.return_oid != item.target) return error.ChangeRecordConflict;
+                        if (function.kind != 'f' or function.arg_count < 1 or function.arg_count > 3) return error.ChangeRecordConflict;
+                        // A user type may reach the function's own types
+                        // through a domain or binary coercion (CreateCast
+                        // checked it on the primary).
+                        if (function.arg_oids[0] != item.source and !userTypeOid(item.source)) return error.ChangeRecordConflict;
+                        if (function.return_oid != item.target and !userTypeOid(function.return_oid)) return error.ChangeRecordConflict;
                     }
                     for (&overlay.objects) |*object| {
                         if (object.live and object.class == .cast and object.arg_oids[0] == item.source and object.arg_oids[1] == item.target) return error.ChangeRecordConflict;

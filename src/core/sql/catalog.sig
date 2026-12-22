@@ -1240,6 +1240,9 @@ const operator_support_callbacks = [_]BuiltinCallback{
 const aggregate_support_callbacks = [_]BuiltinCallback{
     .{ .oid = 1219, .name = "int8inc", .args = &.{20}, .result = 20 },
     .{ .oid = 2804, .name = "int8inc_any", .args = &.{ 20, 2276 }, .result = 20 },
+    // sum(int4)'s transition (privileges.sql priv_testagg1, aggregates.sql
+    // balk; round 16, security lane): not strict.
+    .{ .oid = 1841, .name = "int4_sum", .args = &.{ 20, 23 }, .result = 20, .strict = false },
     .{ .oid = 1963, .name = "int4_avg_accum", .args = &.{ 1016, 23 }, .result = 1016 },
     .{ .oid = 1964, .name = "int8_avg", .args = &.{1016}, .result = 1700 },
     .{ .oid = 222, .name = "float8_accum", .args = &.{ 1022, 701 }, .result = 1022 },

@@ -587,7 +587,16 @@ pub const SessionCall = enum { current_setting, set_config, advisory_lock, advis
     listening_channel,
     // A NOTICE an expression raises as it runs (`a`: its message), e.g.
     // parse_tsquery's (round 15, near lane).
-    notice };
+    notice,
+    // ExecBuildSlotValueDescription's choice for a failing row of relation
+    // `x` (round 16, security lane): `a` holds one byte per column of it,
+    // nonzero for a column the statement inserts or updates. Replies:
+    // null_value: no DETAIL (row security, or no column visible);
+    // integer 0: every column as stored; 1: `(names) = (values)` of the
+    // columns listed in `out`; 2: values only of the columns listed in
+    // `out` (a family member described in its root's column order).
+    // `out` lists column numbers of `x` as u16 little-endian (`len` bytes).
+    row_description };
 
 /// regprocin (`strict`) / to_regproc: `-` and digits are an OID as
 /// parseDashOrOid reads them (oidin's errors; NULL for to_regproc), any
