@@ -948,6 +948,8 @@ fn section_r14() !void {
         .{ "CREATE FUNCTION r14_empty(anyelement) RETURNS anyarray LANGUAGE sql AS ''", "C:CREATE FUNCTION" },
         .{ "SELECT r14_empty(0)", "E:42P13" },
         .{ "RESET check_function_bodies", "C:RESET" },
+        .{ "CREATE FUNCTION r14_v5(a int) RETURNS SETOF void LANGUAGE sql AS $$ SELECT generate_series(1, a) $$ STABLE", "C:CREATE FUNCTION" },
+        .{ "SELECT * FROM r14_v5(3)", "T:r14_v5/2278 C:SELECT 0" },
     });
 }
 

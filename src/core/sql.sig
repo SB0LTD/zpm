@@ -45110,6 +45110,12 @@ pub fn Database(comptime config: Config) type {
                 _ = try self.sqlFunctionBody(&frame, text_body, &result_column, true, index);
                 return emit(sink, &row);
             }
+            // SETOF void: the statements run, no row comes back (fmgr_sql
+            // discards a void function's rows; round 14).
+            if (routine.return_oid == tg.void_oid) {
+                _ = try self.sqlFunctionBody(&frame, text_body, &result_column, true, index);
+                return;
+            }
             // SQL: one `SELECT expression, ...`; other bodies that are not
             // inlined run their statements nested (B11 wave 4).
             const columns: usize = if (routine.out_count != 0) routine.out_count else 1;
