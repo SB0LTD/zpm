@@ -45666,6 +45666,27 @@ pub fn Database(comptime config: Config) type {
             if (index >= config.routines) return error.UndefinedFunction;
             var poly_local: RC.Routine = undefined;
             const routine = self.hookRoutine(index, &poly_local);
+            // A select-list call of a routine with several OUT parameters
+            // takes each row as one record (round 15, plpgsql lane).
+            if (defaulted & value_module.routine_record_rows != 0) {
+                const inputs = defaulted & ~value_module.routine_record_rows;
+                if (routine.out_count <= 1) return routineHookRows(ptr, index, args_ptr, count, inputs, sink, emit);
+                const AsRecord = struct {
+                    host: *Self,
+                    routine: *const RC.Routine,
+                    sink: *anyopaque,
+                    emit: *const fn (sink: *anyopaque, cells: *const anyopaque) Error!void,
+                    fn row(raw: *anyopaque, cells_ptr: *const anyopaque) Error!void {
+                        const state: *@This() = @ptrCast(@alignCast(raw));
+                        const cells: [*]const V.Cell = @ptrCast(@alignCast(cells_ptr));
+                        var one: [config.routine_args]V.Cell = @splat(.null_value);
+                        one[0] = try state.host.outputRecord(state.routine, cells[0..state.routine.out_count], null);
+                        return state.emit(state.sink, &one);
+                    }
+                };
+                var wrapper: AsRecord = .{ .host = self, .routine = routine, .sink = sink, .emit = emit };
+                return routineHookRows(ptr, index, args_ptr, count, inputs, &wrapper, &AsRecord.row);
+            }
             if (!self.canExecuteRoutine(routine, self.routine_snap)) return self.routineDenied(routine);
             if (count != routine.arg_count) return error.UndefinedFunction;
             var args: [config.routine_args]V.Cell = undefined;

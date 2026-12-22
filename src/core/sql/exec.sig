@@ -2090,7 +2090,7 @@ pub fn Exec(comptime config: types.Config) type {
                 var defaulted: u64 = 0;
                 var item = call.b;
                 while (item != none) : (item = ctx.pool.nodes[item].next) {
-                    if (count == args.len or count == 64) return error.ColumnCapacity;
+                    if (count == args.len or count == 63) return error.ColumnCapacity;
                     if (ctx.pool.nodes[item].kind == .default_value) {
                         defaulted |= @as(u64, 1) << @intCast(count);
                         args[count] = .null_value;
@@ -2109,6 +2109,9 @@ pub fn Exec(comptime config: types.Config) type {
                     }
                 };
                 var adapter: Adapter = .{ .sink = sink };
+                // A record result: each row of several OUT columns comes as
+                // one record (round 15).
+                if (call.ty == .record) defaulted |= value_module.routine_record_rows;
                 try rows(hook.ptr, @intCast(call.integer), &args, count, defaulted, &adapter, &Adapter.emit);
             }
 

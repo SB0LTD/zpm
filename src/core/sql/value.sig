@@ -607,6 +607,12 @@ pub const SessionHook = struct {
 /// Room for `schema.name` with both parts quoted (pg_get_serial_sequence).
 pub const serial_name_bytes = 520;
 
+/// RoutineHook.rows' `defaulted` bit asking for each row of a routine
+/// with several OUT parameters as one record cell (a select-list
+/// set-returning call; round 15, plpgsql lane). Calls take fewer than 64
+/// arguments, so the bit is no argument's.
+pub const routine_record_rows: u64 = @as(u64, 1) << 63;
+
 /// A user function call: `routine` is the routine slot, `args` the
 /// evaluated argument cells (Values(config).Cell) and `out` receives the
 /// result cell. The Database runs the body (B11 wave 3).

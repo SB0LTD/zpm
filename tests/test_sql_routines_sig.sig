@@ -1043,6 +1043,20 @@ fn regTypeSignatures() !void {
     try run("DROP TABLE rt_tab");
 }
 
+/// A select-list call of a function with several OUT parameters
+/// (RETURNS TABLE): a set of records whose fields `(f()).*` and `(f()).y`
+/// select (round 15, plpgsql lane; polymorphism.sql dfunc), as in
+/// PostgreSQL 18.7.
+fn recordSetCalls() !void {
+    try run("CREATE FUNCTION rs_sql(a int, b int, c int = 0) RETURNS TABLE (x int, y int, z int) AS $$ SELECT $1, $2, $3 $$ LANGUAGE sql");
+    try expect("SELECT (rs_sql(1, 2)).*", "1|2|0");
+    try expect("SELECT (rs_sql(1, 2, 3)).y", "2");
+    try expect("SELECT rs_sql(4, 5)", "(4,5,0)");
+    try run("CREATE FUNCTION rs_pl(n int) RETURNS TABLE (i int, sq int) LANGUAGE plpgsql AS $$BEGIN FOR k IN 1..n LOOP i := k; sq := k * k; RETURN NEXT; END LOOP; END$$");
+    try expect("SELECT (rs_pl(3)).*", "1|1;2|4;3|9");
+    try run("DROP FUNCTION rs_sql(int, int, int), rs_pl(int)");
+}
+
 fn fixedClock() ?i64 {
     return 850735620123456;
 }
@@ -1060,6 +1074,7 @@ pub fn main() !void {
     try opFamilyMembers();
     try windowAggregates();
     try regTypeSignatures();
+    try recordSetCalls();
     // ROWS FROM with one function is that function in FROM (round 2).
     try expect("SELECT * FROM ROWS FROM (generate_series(1, 3)) WITH ORDINALITY AS t(v, o)", "1|1;2|2;3|3");
     // Several functions zip their rows, the shorter NULL-padded.
