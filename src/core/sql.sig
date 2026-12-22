@@ -43472,7 +43472,11 @@ pub fn Database(comptime config: Config) type {
             if (kind != null) {
                 const tag = self.eventTag(text, null);
                 var state: EventState = .{ .event = .ddl_command_start, .tag = tag orelse "" };
-                if (tag != null) state.before = self.routineSnapshot(slot, false);
+                // The statement's own snapshot reads the catalog before its
+                // writes (stamped with its command id); a later one would
+                // already see them and find nothing dropped (round 15).
+                if (tag != null) state.before = snap;
+                state.source = text;
                 if (tag) |name| try self.fireEventTriggers(slot, .ddl_command_start, name, snap, &state);
                 try self.routineBody(slot, text, snap, self.routine_result orelse return error.UnsupportedStatement);
                 if (tag) |name| {
@@ -43513,7 +43517,8 @@ pub fn Database(comptime config: Config) type {
             frame.variables.node_high = self.workspace.pool().len;
             const tag = self.eventTag(text, &parsed);
             var state: EventState = .{ .event = .ddl_command_start, .tag = tag orelse "" };
-            if (tag != null) state.before = self.routineSnapshot(slot, false);
+            if (tag != null) state.before = snap;
+            state.source = text;
             if (tag) |name| try self.fireEventTriggers(slot, .ddl_command_start, name, snap, &state);
             const rows = try self.subStatement(slot, text, &parsed, snap, capture, read_only, staging, portal);
             if (tag) |name| {
@@ -43902,7 +43907,8 @@ pub fn Database(comptime config: Config) type {
             const typed = self.signatureType(oid, typmod) orelse return .{ .data_type = types.typeFromOid(oid) orelse .text, .typmod = typmod };
             if (typed.ty == .record) return .{ .data_type = .record, .typmod = typed.typmod, .domain = typed.domain };
             // A user range type resolves as a built-in kind (its value type).
-            const data = if (typed.kind == .builtin) types.typeFromOid(oid) orelse types.dataTypeOf(typed.ty) else types.dataTypeOf(typed.ty);
+            // A reg type (regtype too) is an OID with its reg typmod (round 15).
+            const data = if (typed.kind == .builtin and ast.regKind(typed.typmod) == .none) types.typeFromOid(oid) orelse types.dataTypeOf(typed.ty) else types.dataTypeOf(typed.ty);
             return .{ .data_type = data, .typmod = typed.typmod, .domain = typed.domain };
         }
 
@@ -43934,7 +43940,7 @@ pub fn Database(comptime config: Config) type {
         /// Parameters (and FOUND for PL/pgSQL) of a routine frame.
         fn routineParameters(frame: *R.Frame, names: []const V.Name, oids: []const u32, typmods: []const i32, routine_name: V.Name, plpgsql: bool) Error!void {
             for (names, oids, typmods) |*name, oid, typmod| {
-                const typed = types.oidType(oid, typmod);
+                const typed = routine_types.regType(oid) orelse types.oidType(oid, typmod);
                 _ = try frame.declare(name.slice(), if (typed) |known| known.ty else .text, if (typed) |known| known.typmod else typmod);
             }
             frame.variables.parameters = names.len;
@@ -44951,6 +44957,7 @@ pub fn Database(comptime config: Config) type {
                 if (R.classify(text) != null) {
                     var routine: R.Statement = undefined;
                     try R.parse(text, self.workspace.pool(), &routine);
+                    if (routine == .call) try self.sqlCallOutputs(definition, &routine.call, snap);
                     continue;
                 }
                 var parsed = P.parse(text, self.workspace.pool(), .standard) catch |err| {
@@ -45093,6 +45100,31 @@ pub fn Database(comptime config: Config) type {
             const context = std.fmt.bufPrint(&context_text, "SQL function \"{s}\" during startup", .{definition.name.slice()}) catch "";
             return self.raiseWith(error.InvalidFunctionDefinition).message("return type mismatch in function declared to return {s}", .{shown})
                 .detail("Function's final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING.", .{}).field(.context, context).raise();
+        }
+
+        /// check_sql_fn_statements: a SQL body may not CALL a procedure
+        /// with output arguments (0A000). The procedures of that name the
+        /// call's argument count fits (every parameter, OUT ones too) are
+        /// the candidates; one without outputs leaves it to the call.
+        noinline fn sqlCallOutputs(self: *Self, definition: *const RC.Routine, call: *const R.Call, snap: Snapshot) Error!void {
+            var path: [routine_path_capacity]u32 = undefined;
+            const path_len = try self.routineSearch(call.has_schema, call.schema, snap, &path);
+            var params: [config.routine_args]RC.Param = undefined;
+            var outputs = false;
+            for (self.objects.routines[0..self.objects.routines_end], 0..) |*routine, index| {
+                if (!routine.live or routine.kind != 'p' or !routine.stamp.visible(snap)) continue;
+                if (!types.same(routine.name.slice(), call.name.slice())) continue;
+                if (self.routineHidden(index, path[0..path_len], snap)) continue;
+                const count = RC.callParams(routine, true, &params);
+                if (call.arg_count > count or call.arg_count + routine.default_count < count) continue;
+                if (routine.out_count == 0) return;
+                outputs = true;
+            }
+            if (!outputs) return;
+            // sql_function_parse_error_callback's CONTEXT line.
+            var context_text: [config.name_bytes + 16]u8 = undefined;
+            const context = std.fmt.bufPrint(&context_text, "SQL function \"{s}\"", .{definition.name.slice()}) catch "";
+            return self.raiseWith(error.UnsupportedStatement).message("calling procedures with output arguments is not supported in SQL functions", .{}).field(.context, context).raise();
         }
 
         /// check_sql_fn_retval's 42P13 (round 2, routines lane).
@@ -45885,7 +45917,7 @@ pub fn Database(comptime config: Config) type {
                     _ = try self.sqlFunctionStatement(&frame, text_body[span.start..span.end], if (wanted) &capture else null, chosen, number);
                     if (wanted) for (0..routine.out_count) |output| {
                         const value: V.Cell = if (capture.rows == 0 or output >= capture.count) .null_value else capture.cells[output];
-                        frame.cells[outputVariable(routine, output)] = try self.castCell(value, if (output < capture.count) capture.tys[output] else .unknown, routine.out_oids[output], routine.out_typmods[output]);
+                        frame.cells[outputVariable(routine, output)] = try self.sqlOutputValue(value, if (output < capture.count) capture.tys[output] else .unknown, routine.out_oids[output], routine.out_typmods[output]);
                     };
                 }
             }
@@ -45911,6 +45943,32 @@ pub fn Database(comptime config: Config) type {
                 returned.typmods[output] = if (column.data_type == .record) routine.out_typmods[output] else column.typmod;
                 self.workspace.query.cells[output] = frame.cells[outputVariable(routine, output)];
             }
+        }
+
+        /// A SQL procedure's output from its final query: an anonymous row
+        /// (`SELECT ROW(1, 2)`) for a composite output converts field by
+        /// field, as check_sql_fn_retval coerces the row expression to the
+        /// output's type (create_procedure ptest4c; round 15); anything
+        /// else by assignment.
+        fn sqlOutputValue(self: *Self, value: V.Cell, from: types.Type, oid: u32, typmod: i32) Error!V.Cell {
+            if (value == .record and V.Records.typeOf(value.record.slice()) == types.record_oid) {
+                const column = self.columnOfOid(oid, typmod);
+                if (column.data_type == .record and column.typmod > 0) {
+                    const room = 16;
+                    var cells: [room]V.Cell = undefined;
+                    var tys: [room]types.Type = undefined;
+                    var reader = V.Records.Reader.init(value.record.slice());
+                    var field: V.Records.Field = .{};
+                    var count: usize = 0;
+                    while (reader.next(&field)) : (count += 1) {
+                        if (count == room) return self.castCell(value, from, oid, typmod);
+                        cells[count] = field.cell;
+                        tys[count] = types.typeOfData(field.data_type);
+                    }
+                    return self.compositeOfColumns(column.typmod, cells[0..count], tys[0..count]);
+                }
+            }
+            return self.castCell(value, from, oid, typmod);
         }
 
         /// A value of type `from` converted to type OID `oid` (assignment).
@@ -46046,6 +46104,27 @@ pub fn Database(comptime config: Config) type {
             if (index >= config.routines) return error.UndefinedFunction;
             var poly_local: RC.Routine = undefined;
             const routine = self.hookRoutine(index, &poly_local);
+            // A select-list call of a routine with several OUT parameters
+            // takes each row as one record (round 15, plpgsql lane).
+            if (defaulted & value_module.routine_record_rows != 0) {
+                const inputs = defaulted & ~value_module.routine_record_rows;
+                if (routine.out_count <= 1) return routineHookRows(ptr, index, args_ptr, count, inputs, sink, emit);
+                const AsRecord = struct {
+                    host: *Self,
+                    routine: *const RC.Routine,
+                    sink: *anyopaque,
+                    emit: *const fn (sink: *anyopaque, cells: *const anyopaque) Error!void,
+                    fn row(raw: *anyopaque, cells_ptr: *const anyopaque) Error!void {
+                        const state: *@This() = @ptrCast(@alignCast(raw));
+                        const cells: [*]const V.Cell = @ptrCast(@alignCast(cells_ptr));
+                        var one: [config.routine_args]V.Cell = @splat(.null_value);
+                        one[0] = try state.host.outputRecord(state.routine, cells[0..state.routine.out_count], null);
+                        return state.emit(state.sink, &one);
+                    }
+                };
+                var wrapper: AsRecord = .{ .host = self, .routine = routine, .sink = sink, .emit = emit };
+                return routineHookRows(ptr, index, args_ptr, count, inputs, &wrapper, &AsRecord.row);
+            }
             if (!self.canExecuteRoutine(routine, self.routine_snap)) return self.routineDenied(routine);
             if (count != routine.arg_count) return error.UndefinedFunction;
             var args: [config.routine_args]V.Cell = undefined;
@@ -46814,6 +46893,8 @@ pub fn Database(comptime config: Config) type {
             var state: EventState = .{ .event = .ddl_command_start, .tag = tag orelse "" };
             // The statement's snapshot reads the catalog before its own writes.
             if (tag != null) state.before = options.event_before orelse snap;
+            // A DROP's text orders its schemas' objects (walkDropped).
+            state.source = source;
             // REINDEX reports the indexes it rebuilt (pg_event_trigger_ddl_commands).
             if (tag != null and !routine and parsed.* == .control and parsed.control == .maintenance) {
                 state.reindex = &parsed.control.maintenance;
@@ -47093,22 +47174,70 @@ pub fn Database(comptime config: Config) type {
             var dropped: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.relationDiff(state.before, state.after, false, &dropped);
             const schemas = dropped[0..count];
-            for (schemas) |schema| {
+            // PostgreSQL lists a DROP's objects in reverse deletion order
+            // (EventTriggerSQLDropAddObject pushes on the head): the
+            // schemas in reverse order of the statement's list, each before
+            // its members, the members in creation (OID) order, an owned
+            // sequence after its table (round 15).
+            var schema_order: [K.relation_rows]u16 = undefined;
+            var schema_count: usize = 0;
+            for (schemas, 0..) |schema, at| {
                 if (schema.kind != 'n') continue;
-                const namespace: u32 = @intCast(schema.slot);
+                const key = self.listedAt(state.source, @intCast(schema.slot));
+                var place = schema_count;
+                while (place > 0 and self.listedAt(state.source, @intCast(schemas[schema_order[place - 1]].slot)) < key) : (place -= 1) schema_order[place] = schema_order[place - 1];
+                schema_order[place] = @intCast(at);
+                schema_count += 1;
+            }
+            for (schema_order[0..schema_count]) |schema_at| {
+                const namespace: u32 = @intCast(schemas[schema_at].slot);
                 if (cursor.visit(.{ .classid = CO.class_namespace, .objid = namespace, .original = true, .temporary = self.temporaryNamespace(namespace) })) return;
-                for (schemas) |found| {
-                    if (found.kind == 'n' or self.relationOfFound(found).namespace != namespace) continue;
-                    if (self.visitDroppedRelation(state, found, false, true, cursor)) return;
-                }
-                for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
-                    if (routine.oid == 0 or routine.namespace != namespace or !routine.stamp.visible(state.before) or routine.stamp.visible(state.after)) continue;
-                    if (cursor.visit(.{ .classid = 1255, .objid = routine.oid, .normal = true })) return;
-                }
-                for (&self.catalog_objects.items) |*o| {
-                    if (!CO.userType(o.kind) or o.target != namespace or !O.visible(o, state.before) or O.visible(o, state.after)) continue;
-                    if (cursor.visit(.{ .classid = 1247, .objid = o.oid, .normal = true })) return;
-                    if (cursor.visit(.{ .classid = 1247, .objid = o.oid + 1 })) return;
+                var last: u32 = 0;
+                while (true) {
+                    // The member with the next OID: a relation, a routine
+                    // or a type.
+                    var next: u32 = std.math.maxInt(u32);
+                    var relation_at: ?usize = null;
+                    var routine_at: ?usize = null;
+                    var type_at: ?usize = null;
+                    for (schemas, 0..) |found, at| {
+                        if (found.kind == 'n') continue;
+                        const relation = self.relationOfFound(found);
+                        if (relation.namespace != namespace or relation.oid <= last or relation.oid >= next) continue;
+                        if (found.kind == 'S' and self.ownerDropped(schemas, self.seqs[found.slot].owner)) continue;
+                        next = relation.oid;
+                        relation_at = at;
+                    }
+                    for (self.objects.routines[0..self.objects.routines_end], 0..) |*routine, at| {
+                        if (routine.oid == 0 or routine.namespace != namespace or routine.oid <= last or routine.oid >= next) continue;
+                        if (!routine.stamp.visible(state.before) or routine.stamp.visible(state.after)) continue;
+                        next = routine.oid;
+                        relation_at = null;
+                        routine_at = at;
+                    }
+                    for (&self.catalog_objects.items, 0..) |*o, at| {
+                        if (!CO.userType(o.kind) or o.target != namespace or o.oid <= last or o.oid >= next) continue;
+                        if (!O.visible(o, state.before) or O.visible(o, state.after)) continue;
+                        next = o.oid;
+                        relation_at = null;
+                        routine_at = null;
+                        type_at = at;
+                    }
+                    if (next == std.math.maxInt(u32)) break;
+                    last = next;
+                    if (type_at != null) {
+                        if (cursor.visit(.{ .classid = 1247, .objid = next, .normal = true })) return;
+                        if (cursor.visit(.{ .classid = 1247, .objid = next + 1 })) return;
+                    } else if (routine_at != null) {
+                        if (cursor.visit(.{ .classid = 1255, .objid = next, .normal = true })) return;
+                    } else if (relation_at) |at| {
+                        if (self.visitDroppedRelation(state, schemas[at], false, true, cursor)) return;
+                        if (schemas[at].kind == 'S') continue;
+                        for (schemas) |found| {
+                            if (found.kind != 'S' or self.seqs[found.slot].owner != next) continue;
+                            if (self.visitDroppedRelation(state, found, false, true, cursor)) return;
+                        }
+                    }
                 }
             }
             const inDropped = struct {
@@ -47155,6 +47284,32 @@ pub fn Database(comptime config: Config) type {
                 if (item.oid == 0 or !item.stamp.visible(state.before) or item.stamp.visible(state.after) or self.visibleTableSlot(item.table_oid, state.after) == null) continue;
                 if (cursor.visit(.{ .classid = CO.class_rewrite, .objid = item.oid, .original = true })) return;
             }
+        }
+
+        /// Where schema `namespace` is named in a DROP's text (0 when it
+        /// is not: DROP OWNED), to list the schemas in reverse statement
+        /// order.
+        fn listedAt(self: *const Self, source: []const u8, namespace: u32) usize {
+            const name = self.namespaceName(namespace);
+            if (name.len == 0 or source.len < name.len) return 0;
+            var at: usize = 0;
+            while (at + name.len <= source.len) : (at += 1) {
+                if (!std.ascii.eqlIgnoreCase(source[at .. at + name.len], name)) continue;
+                const before_ok = at == 0 or !(types.letter(source[at - 1]) or types.digit(source[at - 1]) or source[at - 1] == '_');
+                const end = at + name.len;
+                const after_ok = end == source.len or !(types.letter(source[end]) or types.digit(source[end]) or source[end] == '_');
+                if (before_ok and after_ok) return at + 1;
+            }
+            return 0;
+        }
+
+        /// Whether the table of OID `owner` is among a DROP's relations.
+        fn ownerDropped(self: *const Self, list: []const K.Found, owner: u32) bool {
+            if (owner == 0) return false;
+            for (list) |found| {
+                if (found.kind != 'n' and found.kind != 'S' and self.tables[found.slot].oid == owner) return true;
+            }
+            return false;
         }
 
         /// The objects a command created or changed

@@ -1249,6 +1249,9 @@ const aggregate_support_callbacks = [_]BuiltinCallback{
     .{ .oid = 1236, .name = "int8larger", .args = &.{ 20, 20 }, .result = 20 },
     .{ .oid = 1237, .name = "int8smaller", .args = &.{ 20, 20 }, .result = 20 },
     .{ .oid = 378, .name = "array_append", .args = &.{ 5078, 5077 }, .result = 5078, .strict = false },
+    // array_larger / array_smaller (polymorphism.sql array_larger_accum).
+    .{ .oid = 515, .name = "array_larger", .args = &.{ 2277, 2277 }, .result = 2277 },
+    .{ .oid = 516, .name = "array_smaller", .args = &.{ 2277, 2277 }, .result = 2277 },
     .{ .oid = 1702, .name = "numeric_out", .args = &.{1700}, .result = 2275 },
     .{ .oid = 2858, .name = "numeric_avg_accum", .args = &.{ 2281, 1700 }, .result = 2281, .strict = false },
     .{ .oid = 1837, .name = "numeric_avg", .args = &.{2281}, .result = 1700, .strict = false },

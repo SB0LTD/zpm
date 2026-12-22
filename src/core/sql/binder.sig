@@ -17052,7 +17052,9 @@ pub fn Binder(comptime config: types.Config) type {
             // A record result in an expression (composite lane): several OUT
             // parameters make an anonymous record, a composite result type
             // a record of that type. Sets of records stay FROM items.
-            if (!from and routine.retset and (routine.out_count > 1 or routine.return_oid == routine_catalog.record_oid)) return error.UnsupportedStatement;
+            // Several OUT parameters (RETURNS TABLE) make a set of anonymous
+            // records whose fields `(f()).*` / `(f()).a` select (round 15).
+            if (!from and routine.retset and routine.out_count <= 1 and routine.return_oid == routine_catalog.record_oid) return error.UnsupportedStatement;
             // A domain or enum result (B11 wave 6, domain-routines lane):
             // the domain's value type and typmod (RowDescription reports
             // them; pg_typeof names the domain), an enum's own type.
@@ -17102,7 +17104,10 @@ pub fn Binder(comptime config: types.Config) type {
             const scalar_user = if (returned) |typed| typed.scalarUser() else false;
             const composite_result = (RC.userTypeOid(routine.return_oid) or (poly_returned != null and poly_returned.?.ty == .record)) and !scalar_user;
             const record_result = !from and (routine.return_oid == routine_catalog.record_oid or composite_result);
-            const result: types.DataType = if (routine.return_oid == routine_catalog.record_oid) (if (from) .text else .record) else if (composite_result) .record else if (scalar_user or poly_returned != null) types.dataTypeOf(returned.?.ty) else types.typeFromOid(routine.return_oid) orelse return error.UnsupportedStatement;
+            // A reg type result (regclass, ...; round 15) is an OID that
+            // prints as its object.
+            const reg_result: ast.Reg = if (poly_returned == null and routine_types.regType(routine.return_oid) != null) ast.regFromOid(routine.return_oid) else .none;
+            const result: types.DataType = if (routine.return_oid == routine_catalog.record_oid) (if (from) .text else .record) else if (composite_result) .record else if (scalar_user or poly_returned != null) types.dataTypeOf(returned.?.ty) else if (reg_result != .none) .oid else types.typeFromOid(routine.return_oid) orelse return error.UnsupportedStatement;
             // A void routine's value is the void type (B11 wave 5): NULL from
             // a SQL body, an empty value from PL/pgSQL, as in PostgreSQL.
             // One bound argument per input, in parameter order: converted
@@ -17134,7 +17139,9 @@ pub fn Binder(comptime config: types.Config) type {
                     // A domain array passes the domain, element by element.
                     if (typed.domain != 0) break :blk try domainCoercion(context, array, &typed);
                     break :blk array;
-                } else try convert(context, values[slot], to, if (to == .record) typed.typmod else -1, .implicit);
+                } else if (ast.regKind(typed.typmod) != .none)
+                    try regArgument(context, values[slot], ast.regKind(typed.typmod))
+                else try convert(context, values[slot], to, if (to == .record) typed.typmod else -1, .implicit);
                 context.node(bound).next = none;
                 if (tail == none) head = bound else context.node(tail).next = bound;
                 tail = bound;
@@ -17143,7 +17150,8 @@ pub fn Binder(comptime config: types.Config) type {
             n.func = .routine;
             n.integer = @intCast(chosen);
             n.ty = types.typeOfData(result);
-            n.typmod = if (poly_returned) |typed| typed.typmod else if (result == .record) (if (composite_result) @as(i32, @intCast(routine.return_oid)) else -1) else if (scalar_user) returned.?.typmod else routine.return_typmod;
+            n.typmod = if (poly_returned) |typed| typed.typmod else if (result == .record) (if (composite_result) @as(i32, @intCast(routine.return_oid)) else -1) else if (scalar_user) returned.?.typmod else if (reg_result != .none) -1 else routine.return_typmod;
+            if (reg_result != .none) n.reg = reg_result;
             // The routine hook binds a polymorphic body with the arguments'
             // types (Node.symmetric marks such a call; it is BETWEEN's flag
             // and unused by function nodes).
@@ -17187,6 +17195,21 @@ pub fn Binder(comptime config: types.Config) type {
             return polymorphic.known(n.ty, n.typmod);
         }
 
+        /// An argument for a reg type parameter (round 15, plpgsql lane):
+        /// a literal or text is read by the type's input function (as
+        /// `'name'::regclass`), anything else converts to an OID.
+        fn regArgument(context: *const Context, id: u16, reg: ast.Reg) Error!u16 {
+            const n = context.node(id);
+            if (n.ty != .unknown and n.ty != .text and n.ty != .name) return convert(context, id, .oid, -1, .implicit);
+            const text_value = n.ty == .text;
+            if (n.ty == .unknown) {
+                try regLiteralCheck(context, id, reg);
+                try coerce(context, id, .text);
+            }
+            context.node(id).next = none;
+            return context.pool.add(.{ .kind = .function, .func = ast.regInFunc(reg), .b = id, .ty = .oid, .typmod = -1, .reg = reg, .constant = false, .boolean = reg == .regclass and text_value });
+        }
+
         /// The concrete value type of polymorphic signature type `oid`
         /// (round 2, routines lane).
         fn polyValueType(context: *const Context, resolver: *const polymorphic.Resolver, oid: u32) Error!routine_types.ValueType {
@@ -17223,7 +17246,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// domain, an enum's own type, a composite type's record.
         fn routineValueType(context: *const Context, oid: u32, typmod: i32) ?routine_types.ValueType {
             if (compositeCatalog(context)) |objects| return routine_types.resolve(&objects.items, oid, typmod);
-            const typed = types.oidType(oid, typmod) orelse return null;
+            const typed = routine_types.regType(oid) orelse types.oidType(oid, typmod) orelse return null;
             return .{ .kind = if (typed.ty == .record and RC.userTypeOid(oid)) .composite else .builtin, .ty = typed.ty, .typmod = typed.typmod };
         }
 

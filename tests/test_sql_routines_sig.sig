@@ -1026,6 +1026,54 @@ fn windowAggregates() !void {
         "DROP FUNCTION wsum_final(int8)", "DROP FUNCTION wsum_s(int8, int4)", "DROP FUNCTION wnull_ms(int8, int4)", "DROP FUNCTION wnull_mi(int8, int4)" }) |text| try run(text);
 }
 
+/// Reg type parameters, OUT parameters and results (round 15, plpgsql
+/// lane; truncate.sql tp_chk_data, plpgsql.sql current_function): OIDs
+/// that print as their objects, as in PostgreSQL 18.7.
+fn regTypeSignatures() !void {
+    try run("CREATE TABLE rt_tab (a int)");
+    try run("INSERT INTO rt_tab VALUES (2), (1)");
+    try run("CREATE FUNCTION rt_chk(OUT tb regclass, OUT v int) RETURNS SETOF record LANGUAGE plpgsql AS $$BEGIN RETURN QUERY SELECT r.tableoid::regclass, r.a FROM rt_tab r ORDER BY 2; END$$");
+    try expect("SELECT tb::text, v FROM rt_chk()", "rt_tab|1;rt_tab|2");
+    try run("CREATE FUNCTION rt_cur(text) RETURNS regprocedure AS $$DECLARE f regprocedure; BEGIN GET DIAGNOSTICS f = pg_routine_oid; RETURN f; END$$ LANGUAGE plpgsql");
+    try expect("SELECT rt_cur('foo')::text", "rt_cur(text)");
+    try expect("SELECT prorettype::regtype::text FROM pg_proc WHERE proname = 'rt_cur'", "regprocedure");
+    try run("CREATE FUNCTION rt_rel(r regclass) RETURNS text LANGUAGE sql AS 'SELECT relname::text FROM pg_class WHERE oid = r'");
+    try expect("SELECT rt_rel('rt_tab')", "rt_tab");
+    try run("DROP FUNCTION rt_rel(regclass), rt_cur(text), rt_chk()");
+    try run("DROP TABLE rt_tab");
+}
+
+/// A select-list call of a function with several OUT parameters
+/// (RETURNS TABLE): a set of records whose fields `(f()).*` and `(f()).y`
+/// select (round 15, plpgsql lane; polymorphism.sql dfunc), as in
+/// PostgreSQL 18.7.
+fn recordSetCalls() !void {
+    try run("CREATE FUNCTION rs_sql(a int, b int, c int = 0) RETURNS TABLE (x int, y int, z int) AS $$ SELECT $1, $2, $3 $$ LANGUAGE sql");
+    try expect("SELECT (rs_sql(1, 2)).*", "1|2|0");
+    try expect("SELECT (rs_sql(1, 2, 3)).y", "2");
+    try expect("SELECT rs_sql(4, 5)", "(4,5,0)");
+    try run("CREATE FUNCTION rs_pl(n int) RETURNS TABLE (i int, sq int) LANGUAGE plpgsql AS $$BEGIN FOR k IN 1..n LOOP i := k; sq := k * k; RETURN NEXT; END LOOP; END$$");
+    try expect("SELECT (rs_pl(3)).*", "1|1;2|4;3|9");
+    try run("DROP FUNCTION rs_sql(int, int, int), rs_pl(int)");
+}
+
+/// SQL procedures' outputs (create_procedure.sql ptest4b / ptest4c) and
+/// array_larger as an aggregate's state function (polymorphism.sql
+/// array_larger_accum), as in PostgreSQL 18.7 (round 15, plpgsql lane).
+fn sqlProcedureOutputs() !void {
+    try run("CREATE PROCEDURE pt4a(INOUT a int, INOUT b int) LANGUAGE SQL AS $$SELECT 1, 2$$");
+    try runRows("CALL pt4a(NULL, NULL)", "1|2");
+    try failsWith("CREATE PROCEDURE pt4b(INOUT b int, INOUT a int) LANGUAGE SQL AS $$CALL pt4a(a, b)$$", error.UnsupportedStatement, "calling procedures with output arguments is not supported in SQL functions");
+    try run("CREATE TYPE pt4_pair AS (q1 int8, q2 int8)");
+    try run("CREATE PROCEDURE pt4c(INOUT comp pt4_pair) LANGUAGE SQL AS $$SELECT ROW(1, 2)$$");
+    try runRows("CALL pt4c(NULL)", "(1,2)");
+    try run("DROP PROCEDURE pt4a, pt4c");
+    try run("DROP TYPE pt4_pair");
+    try run("CREATE AGGREGATE al_accum(anyarray) (sfunc = array_larger, stype = anyarray, initcond = '{}')");
+    try expect("SELECT al_accum(i)::text FROM (VALUES (ARRAY[1, 2]), (ARRAY[3, 4])) AS t(i)", "{3,4}");
+    try run("DROP AGGREGATE al_accum(anyarray)");
+}
+
 fn fixedClock() ?i64 {
     return 850735620123456;
 }
@@ -1042,6 +1090,9 @@ pub fn main() !void {
     try operators();
     try opFamilyMembers();
     try windowAggregates();
+    try regTypeSignatures();
+    try recordSetCalls();
+    try sqlProcedureOutputs();
     // ROWS FROM with one function is that function in FROM (round 2).
     try expect("SELECT * FROM ROWS FROM (generate_series(1, 3)) WITH ORDINALITY AS t(v, o)", "1|1;2|2;3|3");
     // Several functions zip their rows, the shorter NULL-padded.
