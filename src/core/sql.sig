@@ -49244,33 +49244,73 @@ pub fn Database(comptime config: Config) type {
             return error.ColumnNotFound;
         }
 
-        /// Rewrites the view's column references under `id` (not inside
-        /// subqueries) to the base relation's columns or expressions.
+        /// Rewrites the view's column references under `id` to the base
+        /// relation's columns or expressions. Inside a subquery only
+        /// references qualified with the view's name are the view's (an
+        /// outer reference, e.g. a WITH CHECK OPTION condition's EXISTS);
+        /// they become references qualified with the base relation's.
         fn substituteView(self: *Self, text: []const u8, view: usize, shape: *const ViewShape, names: []const ast.Ident, id: u16) Error!void {
+            return self.substituteViewAt(text, view, shape, names, id, false);
+        }
+
+        fn substituteViewAt(self: *Self, text: []const u8, view: usize, shape: *const ViewShape, names: []const ast.Ident, id: u16, nested: bool) Error!void {
             if (id == ast.none) return;
             const pool = self.workspace.pool();
             const n = &pool.nodes[id];
-            if (try self.viewColumnOf(text, view, n, names)) |column| {
+            const outer = !nested or (n.kind == .column and n.qualifier.len != 0);
+            if (outer) if (try self.viewColumnOf(text, view, n, names)) |column| {
                 const keep_next = n.next;
                 const source_node = shape.columns[column];
+                const qualifier: ?ast.Ident = if (nested) self.view_qualifier orelse shape.item.alias orelse shape.item.name else self.view_qualifier;
                 if (shape.plain[column]) {
                     const base = pool.nodes[source_node];
                     n.name = base.name;
                     n.qualifier = base.qualifier;
-                    if (base.qualifier.len == 0) if (self.view_qualifier) |q| {
+                    if (base.qualifier.len == 0) if (qualifier) |q| {
                         n.qualifier = q;
                     };
                 } else {
                     const copy = try copyTree(pool, source_node);
-                    if (self.view_qualifier) |q| qualifyBare(pool, copy, q);
+                    if (qualifier) |q| qualifyBare(pool, copy, q);
                     pool.nodes[id] = pool.nodes[copy];
                 }
                 pool.nodes[id].next = keep_next;
                 return;
-            }
+            };
             for ([_]u16{ n.a, n.b, n.c }) |child| {
                 var item = child;
-                while (item != ast.none) : (item = pool.nodes[item].next) try self.substituteView(text, view, shape, names, item);
+                while (item != ast.none) : (item = pool.nodes[item].next) try self.substituteViewAt(text, view, shape, names, item, nested);
+            }
+            switch (n.kind) {
+                .scalar_subquery, .exists_subquery, .in_subquery => if (n.integer >= 0 and @as(u64, @intCast(n.integer)) < pool.query_len)
+                    try self.substituteViewBlock(text, view, shape, names, @intCast(n.integer), 0),
+                else => {},
+            }
+        }
+
+        /// The view's outer references in query block `root` (its select
+        /// list, FROM conditions and derived tables, WHERE, HAVING and
+        /// set-operation operands).
+        fn substituteViewBlock(self: *Self, text: []const u8, view: usize, shape: *const ViewShape, names: []const ast.Ident, root: u16, depth: usize) Error!void {
+            if (depth == config.subqueries) return error.StackDepthExceeded;
+            const pool = self.workspace.pool();
+            const q = &pool.queries[root];
+            // A FROM item of the same name hides the view's.
+            for (q.items[0..q.item_count]) |*item| {
+                const range = item.alias orelse item.name;
+                if (range.len == 0) continue;
+                for (names) |name| if (sameIdent(text, range, name)) return;
+            }
+            for (q.targets[0..q.count]) |target| try self.substituteViewAt(text, view, shape, names, target.expr, true);
+            for (q.items[0..q.item_count]) |*item| {
+                try self.substituteViewAt(text, view, shape, names, item.on, true);
+                if (item.query != ast.none and item.query < pool.query_len) try self.substituteViewBlock(text, view, shape, names, item.query, depth + 1);
+            }
+            try self.substituteViewAt(text, view, shape, names, q.where, true);
+            try self.substituteViewAt(text, view, shape, names, q.having, true);
+            if (q.set_op != .none) {
+                if (q.left != ast.none) try self.substituteViewBlock(text, view, shape, names, q.left, depth + 1);
+                if (q.right != ast.none) try self.substituteViewBlock(text, view, shape, names, q.right, depth + 1);
             }
         }
 
@@ -49621,7 +49661,11 @@ pub fn Database(comptime config: Config) type {
                         name_count = 1;
                         try self.rewriteMergeTarget(current, view, &shape, names[0..name_count], merge, snap);
                         merge.target_where = try self.andWhere(shape.where, merge.target_where);
-                        merge.table = .{ .schema = shape.item.schema, .name = shape.item.name, .alias = shape.item.alias };
+                        // The substituted references name the base relation
+                        // (its alias, else its name): that range name stays
+                        // the target's when a family binds each member as
+                        // the target.
+                        merge.table = .{ .schema = shape.item.schema, .name = shape.item.name, .alias = shape.item.alias orelse shape.item.name };
                         merge.only = shape.item.only;
                     },
                     else => return error.UnsupportedStatement,

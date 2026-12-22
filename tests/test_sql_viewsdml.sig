@@ -597,6 +597,36 @@ fn columnUpdatable() !void {
     try run("DROP TABLE r13_ub CASCADE");
 }
 
+/// WITH CHECK OPTION over a subquery's outer reference to the view
+/// below (round 13): `v1.c` inside EXISTS reads the base relation's row.
+/// MERGE through a view onto a partitioned table binds every member as
+/// the target under the base relation's name.
+fn viewSubqueryChecks() !void {
+    try run("CREATE TABLE r13_t1 (a int, b text, c int)");
+    try run("INSERT INTO r13_t1 VALUES (1, 'one', 10)");
+    try run("CREATE TABLE r13_t2 (cc int)");
+    try run("INSERT INTO r13_t2 VALUES (10), (20)");
+    try run("CREATE VIEW r13_v1 WITH (security_barrier = true) AS SELECT * FROM r13_t1 WHERE (a > 0) WITH CHECK OPTION");
+    try run("CREATE VIEW r13_v2 WITH (security_barrier = true) AS SELECT * FROM r13_v1 WHERE EXISTS (SELECT 1 FROM r13_t2 WHERE r13_t2.cc = r13_v1.c) WITH CHECK OPTION");
+    try run("INSERT INTO r13_v2 VALUES (2, 'two', 20)");
+    try fails("INSERT INTO r13_v2 VALUES (-2, 'minus two', 20)", "new row violates check option for view \"r13_v1\"", "Failing row contains (-2, minus two, 20).", null);
+    try fails("INSERT INTO r13_v2 VALUES (3, 'three', 30)", "new row violates check option for view \"r13_v2\"", "Failing row contains (3, three, 30).", null);
+    try run("UPDATE r13_v2 SET b = 'ONE' WHERE a = 1");
+    try fails("UPDATE r13_v2 SET c = 30 WHERE a = 1", "new row violates check option for view \"r13_v2\"", "Failing row contains (1, ONE, 30).", null);
+    try run("DELETE FROM r13_v2 WHERE a = 2");
+    try expect("SELECT * FROM r13_v2", "1|ONE|10");
+    try run("DROP VIEW r13_v2");
+    try run("DROP VIEW r13_v1");
+    try run("DROP TABLE r13_t1, r13_t2");
+    try run("CREATE TABLE r13_mp (a int) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE r13_mp1 PARTITION OF r13_mp FOR VALUES FROM (0) TO (100)");
+    try run("INSERT INTO r13_mp VALUES (10), (20)");
+    try run("CREATE VIEW r13_mv AS SELECT * FROM r13_mp");
+    try run("MERGE INTO r13_mv t USING (VALUES (10), (30)) AS v(a) ON t.a = v.a WHEN MATCHED THEN UPDATE SET a = t.a + 1");
+    try expect("SELECT a FROM r13_mp ORDER BY a", "11;20");
+    try run("DROP TABLE r13_mp CASCADE");
+}
+
 pub fn main() !void {
     try deparseRound12();
     try deparseRound11();
@@ -612,5 +642,6 @@ pub fn main() !void {
     try prepared();
     try explainViews();
     try columnUpdatable();
+    try viewSubqueryChecks();
     std.debug.print("{{\"suite\":\"sql-viewsdml\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }
