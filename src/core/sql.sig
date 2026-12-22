@@ -170,6 +170,13 @@ const mem_init_module = @import("mem_init.sig");
 pub const LargeObjectFiles = large_object_file.Access;
 /// Per-statement session values (TimeZone, zone resolver, clocks).
 pub const Session = value_module.Session;
+/// Functions an embedding program defines (docs/SQL_HOST_FUNCTIONS.md;
+/// Database.setHostFunctions).
+pub const HostFunctionHook = value_module.HostFunctionHook;
+pub const HostFunction = value_module.HostFunction;
+pub const HostValue = value_module.HostValue;
+pub const HostResult = value_module.HostResult;
+pub const host_function_args = value_module.host_function_args;
 pub const bootstrap_role_name = CO.bootstrap_name;
 pub const DatabaseCatalogRow = catalog_module.DatabaseCatalogRow;
 pub const DatabaseCatalogProvider = catalog_module.DatabaseCatalogProvider;
@@ -3522,6 +3529,9 @@ pub fn Database(comptime config: Config) type {
         /// routine nesting depth (54001 beyond Config.routine_depth) and
         /// expression / trigger nesting (no statement may run inside one).
         routine_hook: value_module.RoutineHook = undefined,
+        /// Functions the embedding program defines (setHostFunctions);
+        /// every statement's session carries them.
+        host_functions: ?*const value_module.HostFunctionHook = null,
         /// Domain coercion (domains lane, B11 wave 6) and how deeply domain
         /// checks nest (54001 beyond Config.routine_depth).
         domain_hook: value_module.DomainHook = undefined,
@@ -3797,6 +3807,14 @@ pub fn Database(comptime config: Config) type {
         /// installed for embedded or unauthenticated SQL by default.
         pub fn setLargeObjectFiles(self: *Self, files: ?LargeObjectFiles) void {
             self.large_object_files = files;
+        }
+
+        /// Install the embedding program's own SQL functions (null: none).
+        /// The hook must outlive its installation; statements bind and call
+        /// through it (docs/SQL_HOST_FUNCTIONS.md).
+        pub fn setHostFunctions(self: *Self, hook: ?*const value_module.HostFunctionHook) void {
+            self.host_functions = hook;
+            self.session.host_functions = hook;
         }
 
         /// current_setting / set_config of caller-owned parameters: `show`
@@ -25160,6 +25178,7 @@ pub fn Database(comptime config: Config) type {
             self.session.prng = &self.sessionState().prng;
             self.routine_hook = .{ .ptr = self, .call = &routineHookCall, .call_defaults = &routineHookDefaults, .prepare = &routineHookPrepare, .rows = &routineHookRows, .transition = &routineHookTransition };
             self.session.routines = &self.routine_hook;
+            self.session.host_functions = self.host_functions;
             self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook };
             self.session.domains = &self.domain_hook;
             self.domain_depth = 0;
@@ -35395,6 +35414,18 @@ pub fn Database(comptime config: Config) type {
         /// A parsed function call names a visible user function (bound
         /// later; built-in names a user function shadows count too).
         fn callsUserRoutine(self: *const Self, source: []const u8, snap: Snapshot) bool {
+            // Host functions (setHostFunctions) too: once per row, and a
+            // host aggregate the parser could not tell from a scalar.
+            if (self.host_functions) |hook| {
+                const pool = self.workspace.pool();
+                for (pool.nodes[0..pool.len]) |*n| {
+                    if (n.kind != .function or n.qualifier.len != 0 or n.name.span.len == 0 or n.name.span.start + n.name.span.len > source.len) continue;
+                    var count: usize = 0;
+                    var item = n.b;
+                    while (item != ast.none and count <= value_module.host_function_args) : (item = pool.nodes[item].next) count += 1;
+                    if (hook.resolve(hook.ptr, identName(source, n.name).slice(), count) != null) return true;
+                }
+            }
             var any = false;
             for (self.objects.routines[0..self.objects.routines_end]) |*routine| any = any or (routine.live and routine.kind == 'f');
             if (!any) return false;

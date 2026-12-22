@@ -109,6 +109,9 @@ pub const Session = struct {
     /// User function calls (B11 wave 3; set by the Database for each
     /// statement); null rejects them (0A000).
     routines: ?*const RoutineHook = null,
+    /// Functions the embedding program defines (HostFunctionHook): calls
+    /// whose name no built-in and no user routine takes; null: none.
+    host_functions: ?*const HostFunctionHook = null,
     /// The routine frame (Exec's ExprFrame) that routine variables of a
     /// statement run by a procedure or DO block read; null outside one.
     routine_frame: ?*const anyopaque = null,
@@ -388,6 +391,66 @@ pub const RoutineHook = struct {
     /// Rows of a REFERENCING transition table (B11 wave 5): `code` is the
     /// firing trigger's window * 2 + 1 for OLD TABLE (+ 0 for NEW TABLE).
     transition: ?*const fn (ptr: *anyopaque, code: u64, sink: *anyopaque, emit: *const fn (sink: *anyopaque, cells: *const anyopaque) Error!void) Error!void = null,
+};
+
+/// A value crossing the host-function boundary (HostFunctionHook). Slices
+/// stay valid only for the call they are passed to (arguments), or until
+/// the engine's next call into the hook (results: the engine copies a
+/// result at once).
+pub const HostValue = union(enum) {
+    null_value,
+    /// smallint, integer, bigint, oid and boolean (0 / 1) values.
+    integer: i64,
+    /// real and double precision.
+    float: f64,
+    /// text, varchar, char(n), and every other type as its text output.
+    text: []const u8,
+    /// bytea.
+    bytes: []const u8,
+    /// numeric, as its decimal text.
+    numeric: []const u8,
+};
+
+/// A host function a name resolved to: the hook's own `id` (passed back
+/// on every call), whether it is an aggregate, and its result type.
+/// A scalar's `.unknown` takes its type from context as an untyped
+/// literal or parameter does (a comparison, LIMIT, a cast, an INSERT
+/// column), text when nothing decides; an aggregate's `.unknown` is text.
+pub const HostFunction = struct {
+    /// The host's number for it, passed back on every call.
+    id: u16,
+    aggregate: bool = false,
+    result: Type = .unknown,
+};
+
+/// What a host call writes: its value, or (when the hook returns an
+/// error) the error's message, which the engine reports with that error.
+pub const HostResult = struct {
+    value: HostValue = .null_value,
+    message: []const u8 = "",
+};
+
+/// Most arguments one host function call takes (54000 beyond).
+pub const host_function_args = 32;
+
+/// Functions an embedding program defines (docs/SQL_HOST_FUNCTIONS.md).
+/// The binder offers an unqualified call whose name no built-in and no
+/// user routine takes to `resolve` (the name as the statement folds it,
+/// and the argument count); null keeps 42883. A scalar runs `call` at
+/// every evaluation (it is never folded as a constant) wherever an
+/// expression runs: plain statements, SQL and PL/pgSQL routine bodies
+/// (PERFORM included) and trigger functions. An aggregate folds one group
+/// at a time: `step` for each input row (NULL arguments included; after
+/// FILTER, DISTINCT and the call's ORDER BY), then `final` once, also for
+/// an empty group and after a failing step (its result then ignored).
+/// `state` is one word per fold, 0 at its first step, for the host to keep
+/// the group's state in. An error a hook returns fails the statement.
+pub const HostFunctionHook = struct {
+    ptr: *anyopaque,
+    resolve: *const fn (ptr: *anyopaque, name: []const u8, args: usize) ?HostFunction,
+    call: *const fn (ptr: *anyopaque, id: u16, args: []const HostValue, out: *HostResult) Error!void,
+    step: ?*const fn (ptr: *anyopaque, id: u16, state: *u64, args: []const HostValue, out: *HostResult) Error!void = null,
+    final: ?*const fn (ptr: *anyopaque, id: u16, state: *u64, out: *HostResult) Error!void = null,
 };
 
 pub const CatalogText = enum { description, shared_description, role_name, function_arguments, function_identity_arguments, function_result, function_sqlbody,
