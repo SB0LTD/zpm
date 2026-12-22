@@ -4408,6 +4408,51 @@ pub fn Routines(comptime config: types.Config) type {
                     return self.ownLong(stored);
                 }
 
+                /// A trigger's RETURN of a row value (plpgsql_exec_trigger):
+                /// NULL skips the row; a record's fields must be the
+                /// triggering table's column types in order
+                /// (convert_tuples_by_position), then they are NEW's
+                /// columns. Not a record: 42804.
+                noinline fn triggerRowResult(self: *Self, span: Span) Error!Record {
+                    self.noteExpression(span, false);
+                    const value = try self.host.routineEvaluate(self.frame, self.source, span.start, span.end, null);
+                    if (value == .null_value) return .null_row;
+                    if (value != .record) return self.runFailure(error.TypeMismatch, "42804", "cannot return non-composite value from function returning composite type", .{});
+                    const table = self.frame.variables.record_table orelse return error.UnsupportedStatement;
+                    const message = "returned row structure does not match the structure of the triggering table";
+                    const bytes = value.record.slice();
+                    const given = V.Records.count(bytes);
+                    if (given != table.column_count) {
+                        var detail: [160]u8 = undefined;
+                        return self.recordMismatch(message, std.fmt.bufPrint(&detail, "Number of returned columns ({d}) does not match expected column count ({d}).", .{ given, table.column_count }) catch "");
+                    }
+                    var reader = V.Records.Reader.init(bytes);
+                    var item: V.Records.Field = .{};
+                    var position: usize = 0;
+                    while (reader.next(&item)) : (position += 1) {
+                        const column = &table.columns[position];
+                        const given_oid = types.typeOid(item.data_type);
+                        const wanted_oid = types.typeOid(column.data_type);
+                        if (given_oid != wanted_oid) {
+                            var given_name: [96]u8 = undefined;
+                            var wanted_name: [96]u8 = undefined;
+                            var detail: [400]u8 = undefined;
+                            return self.recordMismatch(message, std.fmt.bufPrint(&detail, "Returned type {s} does not match expected type {s} in column \"{s}\" (position {d}).", .{
+                                typeText(given_oid, item.typmod, &given_name), typeText(wanted_oid, column.typmod, &wanted_name), column.name.slice(), position + 1,
+                            }) catch "");
+                        }
+                    }
+                    // DELETE has no NEW: a row only says the delete goes on.
+                    if (self.frame.new == null) return .old;
+                    reader = V.Records.Reader.init(bytes);
+                    position = 0;
+                    while (reader.next(&item)) : (position += 1) {
+                        const column = &table.columns[position];
+                        try self.storeCast(.{ .record = 1, .index = position, .ty = types.typeOfData(column.data_type), .typmod = column.typmod }, item.cell, types.typeOfData(item.data_type));
+                    }
+                    return .new;
+                }
+
                 /// build_attrmap_by_position: the record's fields have the
                 /// composite type's field types in order (a typmod where the
                 /// result's field has one) and their number; then the record
@@ -5634,7 +5679,23 @@ pub fn Routines(comptime config: types.Config) type {
                         // RETURN NEW / OLD / NULL.
                         var probe = c.*;
                         const row: u8 = if (c.is("new")) 1 else if (c.is("old")) 2 else if (probe.identifier()) |word| self.frame.variables.rowRecord(word.slice()) else |_| 0;
-                        const which: Record = if (row == 1) .new else if (row == 2) .old else if (c.is("null")) .null_row else return error.UnsupportedStatement;
+                        var after = c.*;
+                        try after.advance();
+                        const plain = after.symbol(.semicolon) and (row != 0 or c.is("null"));
+                        if (!plain) {
+                            // Any other row value (ROW(...)::type, a
+                            // composite variable) becomes the trigger's row.
+                            const span = try self.expression(.{});
+                            try c.expectSymbol(.semicolon);
+                            if (mode != .run) {
+                                _ = try self.evaluate(span, mode, null);
+                                return .normal;
+                            }
+                            self.record = try self.triggerRowResult(span);
+                            self.returned = true;
+                            return .returned;
+                        }
+                        const which: Record = if (row == 1) .new else if (row == 2) .old else .null_row;
                         try c.advance();
                         try c.expectSymbol(.semicolon);
                         if (mode == .run) {
