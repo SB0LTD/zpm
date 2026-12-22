@@ -18382,6 +18382,7 @@ pub fn Binder(comptime config: types.Config) type {
                 // own name (cterecursive) cannot be recursive.
                 if (q.recursive and try dmlReadsItself(context, cte, name.slice()))
                     return failAt(context, error.InvalidRecursion, identStart(cte.name)).message("recursive query \"{s}\" must not contain data-modifying statements", .{name.slice()}).raise();
+                if (cte.dml == .merge) return mergeCte(context, cte, name.slice());
                 try bindModifyingCte(context, cte, id, local);
                 local.ids[local.count] = id;
                 local.count += 1;
@@ -18520,6 +18521,24 @@ pub fn Binder(comptime config: types.Config) type {
             }
             local.ids[local.count] = id;
             local.count += 1;
+        }
+
+        /// A MERGE WITH entry: its RETURNING rows are not captured
+        /// (0A000). Without RETURNING, a FROM reference to it is
+        /// PostgreSQL's parse-time 0A000 at that reference (merge.sql).
+        fn mergeCte(context: *const Context, cte: *const Ast.Cte, name: []const u8) Error!void {
+            const first = context.pool.query_len;
+            const statement = try P.parseNestedWithDialect(context.source, cte.dml_start, context.pool, context.dialect);
+            const returns = switch (statement) {
+                .merge => |*merge| merge.returning.targets.len != 0,
+                else => true,
+            };
+            if (!returns) for (context.pool.queries[0..first]) |*block| for (block.items[0..block.item_count]) |*item| {
+                if (item.schema != null or item.query != none or item.name.span.start < cte.dml_start) continue;
+                if (!types.same(toName(context, item.name).slice(), name)) continue;
+                return failAt(context, error.UnsupportedStatement, identStart(item.name)).message("WITH query \"{s}\" does not have a RETURNING clause", .{name}).raise();
+            };
+            return error.UnsupportedStatement;
         }
 
         /// Whether a column type has a hash equality (pg_opclass.dat: bit,
