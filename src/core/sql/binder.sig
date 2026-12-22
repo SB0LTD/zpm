@@ -2747,6 +2747,14 @@ pub fn Binder(comptime config: types.Config) type {
             return if (ident.quoted and ident.span.start != 0) ident.span.start - 1 else ident.span.start;
         }
 
+        /// identStart counting a U&"..." identifier's prefix (its token
+        /// starts at the U).
+        fn sourceIdentStart(context: *const Context, ident: ast.Ident) usize {
+            const start = identStart(ident);
+            if (ident.quoted and start >= 2 and start <= context.source.len and context.source[start - 1] == '&' and (context.source[start - 2] == 'U' or context.source[start - 2] == 'u')) return start - 2;
+            return start;
+        }
+
         /// parserOpenTable's 42P01 for a relation name as written.
         noinline fn relationMissing(context: *const Context, schema: ?ast.Ident, name: ast.Ident) Error {
             const relation = toName(context, name);
@@ -2805,7 +2813,7 @@ pub fn Binder(comptime config: types.Config) type {
             const wanted = toName(context, n.name);
             const qualified = n.qualifier.len != 0;
             const qualifier = if (qualified) toName(context, n.qualifier) else V.Name{};
-            const builder = failAt(context, error.ColumnNotFound, identStart(if (qualified) n.qualifier else n.name));
+            const builder = failAt(context, error.ColumnNotFound, sourceIdentStart(context, if (qualified) n.qualifier else n.name));
             if (qualified) {
                 _ = builder.message("column {s}.{s} does not exist", .{ qualifier.slice(), wanted.slice() });
             } else _ = builder.message("column \"{s}\" does not exist", .{wanted.slice()});

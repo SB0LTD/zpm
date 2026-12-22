@@ -393,7 +393,11 @@ pub fn RegexEval(comptime config: types.Config, comptime E: type) type {
             return .{ .text = try result.finish(ctx.session) };
         }
 
-        fn replaceInto(ctx: *const E.Context, m: *M, subject: []const u8, replacement: []const u8, status: u2, start: i64, occurrence: i64, out: *Out) Error!void {
+        fn replaceInto(ctx: *const E.Context, m: *M, source: []const u8, replacement: []const u8, status: u2, start: i64, occurrence: i64, out: *Out) Error!void {
+            // replace_text_regexp matches the wide-character data; what
+            // follows the last match comes from the source text itself,
+            // unless the matches reached the data's end.
+            const subject = regex.wideData(source);
             var search = byteOffset(subject, start - 1);
             var copied: usize = 0;
             var matches: i64 = 0;
@@ -414,7 +418,7 @@ pub fn RegexEval(comptime config: types.Config, comptime E: type) type {
                 search = copied;
                 if (so == eo) search = if (eo < subject.len) eo + regex.decode(subject, eo).len else subject.len + 1;
             }
-            try out.append(subject[copied..]);
+            if (copied < subject.len) try out.append(source[copied..]);
         }
 
         /// The rows of regexp_matches (text[] each) and regexp_split_to_table

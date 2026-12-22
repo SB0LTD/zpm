@@ -178,7 +178,7 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
                 .octet_length => return .{ .integer = @intCast(textOf(&cells[0]).len) },
                 .bit_length => return .{ .integer = @as(i64, @intCast(textOf(&cells[0]).len)) * 8 },
                 .ascii => return .{ .integer = strings.ascii(textOf(&cells[0])) catch |err| return stringFailure(ctx, err, "invalid byte sequence for encoding \"UTF8\"", .{}) },
-                .substring => return textValue(ctx, try strings.substring(textOf(&cells[0]), cells[1].integer, if (count == 3) cells[2].integer else null, control)),
+                .substring => return textValue(ctx, strings.substring(textOf(&cells[0]), cells[1].integer, if (count == 3) cells[2].integer else null, control) catch |err| return invalidText(ctx, err, textOf(&cells[0]))),
                 .btrim, .ltrim, .rtrim => {
                     const set = if (count == 2) textOf(&cells[1]) else " ";
                     return textValue(ctx, try strings.trim(textOf(&cells[0]), set, n.func != .rtrim, n.func != .ltrim, control));
