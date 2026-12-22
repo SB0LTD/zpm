@@ -49832,6 +49832,68 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
+        /// viewDefaults for a MERGE's INSERT action (rewriteTargetListIU
+        /// over the action's target list): DEFAULT items of view columns
+        /// with a default become it, and such columns the action leaves
+        /// out get it. INSERT DEFAULT VALUES keeps the base's defaults.
+        fn viewMergeDefaults(self: *Self, text: *RewriteText, view: usize, when: *A.MergeWhen) Error!void {
+            const table = &self.tables[view];
+            var any = false;
+            for (table.columns[0..table.column_count]) |*column| any = any or column.default_kind == .default;
+            if (!any or when.action != .insert or when.values == ast.none) return;
+            const pool = self.workspace.pool();
+            var positions: [config.columns]?usize = @splat(null);
+            var listed: usize = 0;
+            if (when.columns.len != 0) {
+                for (pool.namesOf(when.columns), 0..) |ident, at| {
+                    const wanted = identName(text.bytes[0..text.len], ident);
+                    for (table.columns[0..table.column_count], 0..) |*column, index| {
+                        if (types.same(column.name.slice(), wanted.slice())) positions[at] = index;
+                    }
+                }
+                listed = when.columns.len;
+            } else {
+                listed = @intCast(@max(pool.nodes[when.values].integer, 0));
+                if (listed > table.column_count) listed = table.column_count;
+                when.columns = .{};
+                for (0..listed) |at| {
+                    positions[at] = at;
+                    try pool.pushName(&when.columns, try text.ident(table.columns[at].name.slice()), 0);
+                }
+            }
+            // DEFAULT items of listed columns.
+            var item = pool.nodes[when.values].b;
+            var at: usize = 0;
+            while (item != ast.none) : (item = pool.nodes[item].next) {
+                defer at += 1;
+                if (pool.nodes[item].kind != .default_value or at >= listed) continue;
+                const column = &table.columns[positions[at] orelse continue];
+                if (column.default_kind != .default) continue;
+                const id = try self.defaultNode(text, column.expression.slice());
+                var copy = pool.nodes[id];
+                copy.next = pool.nodes[item].next;
+                pool.nodes[item] = copy;
+            }
+            // Columns left out.
+            for (table.columns[0..table.column_count], 0..) |*column, index| {
+                if (column.default_kind != .default) continue;
+                var present = false;
+                for (positions[0..listed]) |position| present = present or position == index;
+                if (present) continue;
+                if (when.columns.len == config.columns) return error.ColumnCapacity;
+                try pool.pushName(&when.columns, try text.ident(column.name.slice()), 0);
+                const id = try self.defaultNode(text, column.expression.slice());
+                if (pool.nodes[when.values].b == ast.none) {
+                    pool.nodes[when.values].b = id;
+                } else {
+                    var last = pool.nodes[when.values].b;
+                    while (pool.nodes[last].next != ast.none) last = pool.nodes[last].next;
+                    pool.nodes[last].next = id;
+                }
+                pool.nodes[when.values].integer += 1;
+            }
+        }
+
         /// A view column default parsed in the rewritten statement's text.
         fn defaultNode(self: *Self, text: *RewriteText, expression: []const u8) Error!u16 {
             _ = try text.add(" ");
@@ -50000,6 +50062,7 @@ pub fn Database(comptime config: Config) type {
                 if (depth != 0) try self.lockTable(slot, view, .row_exclusive);
                 const shape = self.viewShape(view, &text, writes) catch |err| return self.viewNotUpdatable(err, view, action);
                 if (rewritten.* == .insert) try self.viewDefaults(&text, view, &rewritten.insert);
+                if (rewritten.* == .merge) for (rewritten.merge.whens[0..rewritten.merge.when_count]) |*when| try self.viewMergeDefaults(&text, view, when);
                 const current = text.bytes[0..text.len];
                 var names: [2]ast.Ident = undefined;
                 var name_count: usize = 0;

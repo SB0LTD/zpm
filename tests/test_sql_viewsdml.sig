@@ -773,6 +773,16 @@ fn viewBelowInstead() !void {
     try run("INSERT INTO r14_atv (b[1], b[2], c, b[5], b[4], a, b[3]) VALUES (1, 2, default, 5, 4, default, 3), (10, 11, 'C value', 14, 13, 100, 12)");
     try expect("SELECT * FROM r14_at ORDER BY a", "1|{1,2,3,4,5}|View default|Table default;100|{10,11,12,13,14}|C value|Table default");
     try run("DROP TABLE r14_at CASCADE");
+    // A MERGE INSERT through a view takes the view's column defaults.
+    try run("CREATE TABLE r14_dt (a int PRIMARY KEY, b text DEFAULT 'Unspecified', c serial)");
+    try run("INSERT INTO r14_dt VALUES (3)");
+    try run("CREATE VIEW r14_dv AS SELECT a AS aa, b AS bb FROM r14_dt");
+    try run("ALTER VIEW r14_dv ALTER COLUMN bb SET DEFAULT 'View default'");
+    try run("INSERT INTO r14_dv (aa) VALUES (5)");
+    try run("MERGE INTO r14_dv t USING (VALUES (6)) AS v(a) ON t.aa = v.a WHEN NOT MATCHED THEN INSERT (aa) VALUES (v.a)");
+    try run("MERGE INTO r14_dv t USING (VALUES (7)) AS v(a) ON t.aa = v.a WHEN NOT MATCHED THEN INSERT VALUES (v.a, DEFAULT)");
+    try expect("SELECT * FROM r14_dt ORDER BY a", "3|Unspecified|1;5|View default|2;6|View default|3;7|View default|4");
+    try run("DROP TABLE r14_dt CASCADE");
 }
 
 pub fn main() !void {
