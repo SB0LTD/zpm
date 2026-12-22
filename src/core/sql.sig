@@ -39458,6 +39458,10 @@ pub fn Database(comptime config: Config) type {
             if (settingKind(name) == null and !callerSetting(name) and std.mem.indexOfScalar(u8, name, '.') != null and !validCustomName(name))
                 return self.raiseWith(error.InvalidName).message("invalid configuration parameter name \"{s}\"", .{name})
                     .detail("Custom parameter names must be two or more simple identifiers separated by dots.", .{}).raise();
+            // ... nor one under a reserved prefix (LOAD 'plpgsql').
+            if (self.sessionState().plpgsql_loaded and settingKind(name) == .custom and reservedPlaceholder(name) and self.sessionState().values.findCustom(&self.sessionState().custom_text, name) == null)
+                return self.raiseWith(error.InvalidName).message("invalid configuration parameter name \"{s}\"", .{name})
+                    .detail("\"plpgsql\" is a reserved prefix.", .{}).raise();
             self.setSettingRaw(slot, local, name, kind, value) catch |err| return self.settingFailure(err, name, value);
         }
 
@@ -41098,7 +41102,60 @@ pub fn Database(comptime config: Config) type {
                     self.outcome = .{ .command = .notify };
                 },
                 .discard => |what| try self.discardSession(slot, what, snap),
+                .load => |file| try self.loadLibrary(source, file, snap),
             }
+        }
+
+        /// The custom parameters plpgsql defines itself (pl_handler.c's
+        /// _PG_init); other plpgsql.* names are placeholders.
+        fn plpgsqlParameter(name: []const u8) bool {
+            for ([_][]const u8{ "plpgsql.variable_conflict", "plpgsql.print_strict_params", "plpgsql.check_asserts", "plpgsql.extra_warnings", "plpgsql.extra_errors" }) |known| {
+                if (Sess.sameInsensitive(name, known)) return true;
+            }
+            return false;
+        }
+
+        /// A plpgsql.* placeholder name once plpgsql is loaded (find_option
+        /// / valid_custom_variable_name's reserved prefix).
+        fn reservedPlaceholder(name: []const u8) bool {
+            const prefix = "plpgsql.";
+            return name.len > prefix.len and Sess.sameInsensitive(name[0..prefix.len], prefix) and !plpgsqlParameter(name);
+        }
+
+        /// LOAD 'filename' (load_file): plpgsql is built in, so loading it
+        /// only runs its _PG_init's MarkGUCPrefixReserved("plpgsql") the
+        /// first time (placeholders under the prefix are removed with a
+        /// WARNING). A non-superuser may load only $libdir/plugins/
+        /// libraries (42501). Other libraries are not available here.
+        fn loadLibrary(self: *Self, source: []const u8, quoted: lexer.Quoted, snap: Snapshot) Error!void {
+            var file: Text = .{};
+            if (quoted.len > file.bytes.len) return error.TextCapacity;
+            lexer.decodeQuoted(source, quoted, &file.bytes);
+            file.len = quoted.len;
+            const name = file.slice();
+            if (!std.mem.eql(u8, name, "plpgsql") and !std.mem.eql(u8, name, "$libdir/plpgsql")) return error.UnsupportedStatement;
+            var latest = snap;
+            latest.csn = self.csn;
+            if (!self.privilegedRole(latest)) return self.denied("access to library \"{s}\" is not allowed", .{name});
+            const state = self.sessionState();
+            if (!state.plpgsql_loaded) {
+                state.plpgsql_loaded = true;
+                state.touch();
+                for (&state.values.custom) |*entry| {
+                    if (!entry.used or !reservedPlaceholder(state.customName(entry))) continue;
+                    self.notice(.warning).state("42602").message("invalid configuration parameter name \"{s}\", removing it", .{state.customName(entry)})
+                        .detail("\"plpgsql\" is now a reserved prefix.", .{}).send();
+                }
+                // RemoveGUCFromLists: every saved copy forgets them too.
+                const lists = [_]*Sess.Values{ &state.values, &state.base, &state.startup, &state.tx_start };
+                for (lists) |list| for (&list.custom) |*entry| {
+                    if (entry.used and reservedPlaceholder(state.customName(entry))) entry.used = false;
+                };
+                for (state.saved[0..state.saved_len]) |*saved| for ([_]*Sess.Values{ &saved.values, &saved.base }) |list| for (&list.custom) |*entry| {
+                    if (entry.used and reservedPlaceholder(state.customName(entry))) entry.used = false;
+                };
+            }
+            self.outcome = .{ .command = .load };
         }
 
         /// DISCARD (U-12, wave 7 wire lane; PostgreSQL's DiscardCommand).

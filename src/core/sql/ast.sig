@@ -2396,6 +2396,8 @@ pub fn Ast(comptime config: types.Config) type {
             notify: struct { channel: Ident, payload: ?lexer.Quoted = null },
             /// DISCARD { ALL | TEMP | PLANS | SEQUENCES } (U-12, wave 7 wire lane).
             discard: DiscardTarget,
+            /// LOAD 'filename' (load_file; r15 security).
+            load: lexer.Quoted,
         };
     };
 }

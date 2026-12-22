@@ -3486,6 +3486,13 @@ pub fn Parser(comptime config: types.Config) type {
                 try self.finish();
                 return .{ .deallocate = .{ .name = name } };
             }
+            if (try self.takeRaw("load")) {
+                if (self.current.kind != .string) return error.Syntax;
+                const file = self.current.quoted();
+                try self.advance();
+                try self.finish();
+                return .{ .load = file };
+            }
             if (try self.takeRaw("listen")) {
                 const name = try self.identifier();
                 try self.finish();

@@ -1293,6 +1293,39 @@ fn defaultPlacementSettings() !void {
     try expectTextRow("SHOW default_tablespace", &.{""});
 }
 
+// ---- pg_listening_channels and LOAD 'plpgsql' (round 15, security) -------
+
+fn listeningChannelsAndLoad() !void {
+    try fixture();
+    session_a = .{};
+    db.session_state = &session_a;
+    defer db.session_state = null;
+    var tx = try db.begin();
+    try expect(tx, "LISTEN tdd_first", "");
+    try expect(tx, "LISTEN tdd_second", "");
+    // async.c: listenChannels changes at commit (Exec_ListenCommit).
+    try expect(tx, "SELECT pg_listening_channels()", "");
+    try commit(tx);
+    tx = try db.begin();
+    try expectMeta(tx, "SELECT pg_listening_channels()", "tdd_first;tdd_second", "pg_listening_channels:25:-1");
+    try expect(tx, "UNLISTEN *", "");
+    try commit(tx);
+    tx = try db.begin();
+    try expect(tx, "SELECT pg_listening_channels()", "");
+    // guc.sql: a plpgsql.* placeholder set before LOAD 'plpgsql' is
+    // removed by it (MarkGUCPrefixReserved), and refused afterwards (42602);
+    // plpgsql's own parameters stay settable.
+    try expect(tx, "SET plpgsql.extra_foo_warnings = true", "");
+    try expect(tx, "SHOW plpgsql.extra_foo_warnings", "true");
+    try expect(tx, "LOAD 'plpgsql'", "");
+    try check(result.command == .load);
+    try fails(tx, "SHOW plpgsql.extra_foo_warnings", error.UndefinedSetting);
+    try fails(tx, "SET plpgsql.extra_foo_warnings = true", error.InvalidName);
+    try expect(tx, "SET plpgsql.extra_warnings = 'all'", "");
+    try expect(tx, "LOAD 'plpgsql'", "");
+    db.abort(tx);
+}
+
 pub fn main(init: std.process.Init) !void {
     try oraclePrograms();
     try transactionModes();
@@ -1306,6 +1339,7 @@ pub fn main(init: std.process.Init) !void {
     try recoveryStatus();
     try floatOutputSetting();
     try defaultPlacementSettings();
+    try listeningChannelsAndLoad();
     var buffer: [128]u8 = undefined;
     const line = try std.fmt.bufPrint(&buffer, "{{\"suite\":\"sql-tx-session\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
     try std.Io.File.stdout().writeStreamingAll(init.io, line);
