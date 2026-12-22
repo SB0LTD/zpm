@@ -23060,6 +23060,7 @@ pub fn Database(comptime config: Config) type {
         /// ones (rowsecurity.sql's cte1); other entries on such tables
         /// are 0A000.
         fn secureQueryRows(self: *Self, source: []const u8, snap: Snapshot) Error!void {
+            self.workspace.security_part_count = 0;
             const role = self.session.role;
             const plans = &self.workspace.plans;
             for (plans.dml[0..plans.dml_len]) |*dml| {
