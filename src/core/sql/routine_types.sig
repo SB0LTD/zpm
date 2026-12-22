@@ -60,7 +60,7 @@ pub fn resolve(items: anytype, oid: u32, typmod: i32) ?ValueType {
         if (oid > first_oid) {
             if (find(items, .domain, oid - 1)) |index| {
                 const info = &items[index].domain;
-                if (types.isArray(info.base) or info.base == .record) return null;
+                if (types.isArray(info.base)) return null;
                 const array = types.arrayType(info.base) orelse return null;
                 return .{ .kind = .domain_array, .ty = array, .typmod = info.typmod, .domain = oid };
             }

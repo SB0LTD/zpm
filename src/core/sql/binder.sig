@@ -11680,6 +11680,15 @@ pub fn Binder(comptime config: types.Config) type {
                             while (item != none) : (item = context.node(item).next) {
                                 if (context.node(item).kind == .row_constructor and context.node(item).typmod <= 0) try sameFieldTypes(context, item, @intCast(context.node(n.a).typmod), true);
                             }
+                            // Untyped literals read as the composite's type
+                            // (record_in with its tupdesc).
+                            if (listHasType(context, n.b, .unknown)) {
+                                const typmod = context.node(n.a).typmod;
+                                n.b = try convertListTyped(context, n.b, result, typmod);
+                                n.ty = .boolean;
+                                n.constant = isConstant(context, n.a) and listConstant(context, n.b);
+                                return;
+                            }
                         }
                         n.a = try convert(context, n.a, result, -1, .implicit);
                         n.b = try convertList(context, n.b, result);
@@ -15564,8 +15573,10 @@ pub fn Binder(comptime config: types.Config) type {
                 const object = &compositeCatalog(context).?.items[index];
                 const info = object.domain;
                 if (definition.user_array) {
-                    // Arrays of array or composite domains stay open.
-                    if (types.isArray(info.base) or info.base == .record) return error.UnsupportedStatement;
+                    // Arrays of array domains stay open (no arrays of
+                    // arrays); a composite domain's array is a record[]
+                    // whose typmod is the composite (as such a column).
+                    if (types.isArray(info.base)) return error.UnsupportedStatement;
                     column.data_type = types.arrayData(types.dataTypeOf(info.base)) orelse return error.UnsupportedStatement;
                     column.domain = object.oid + 1;
                 } else {
@@ -17774,7 +17785,8 @@ pub fn Binder(comptime config: types.Config) type {
                 const item = try context.pool.add(.{ .kind = .column });
                 bindColumn(context, scope, context.node(item), owner, level, index, column);
                 try deriveCollation(context, item);
-                if (context.node(item).ty == .record and context.node(item).typmod <= 0) return error.UnsupportedStatement;
+                // An anonymous record column (a VALUES or subquery item's
+                // ROW(...) column) nests as a row constructor's field does.
                 if (last == none) head = item else context.node(last).next = item;
                 last = item;
                 try context.pool.raise(id, item);
