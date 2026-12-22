@@ -328,6 +328,9 @@ pub fn Eval(comptime config: types.Config) type {
             /// RETURNING: the OID of the relation the row was written to
             /// (a partition through its root), for tableoid; 0: bound.
             row_tableoid: u32 = 0,
+            /// RETURNING of a row an UPDATE moved to another partition: the
+            /// partition its OLD image was in (relation 1); 0: row_tableoid.
+            old_tableoid: u32 = 0,
             session: *const Session = &value_module.default_session,
             /// General engine: one row per FROM item plus the grouped row
             /// (ast.groupRelation); null is a NULL-extended row.
@@ -3209,6 +3212,7 @@ pub fn Eval(comptime config: types.Config) type {
                     // A single-table row (columnRef) or a joined tuple.
                     const owner = columnOwner(ctx, n);
                     const present = (owner.row != null and n.relation == 0) or owner.tuple[n.relation] != null;
+                    if (present and n.level == 0 and n.relation == 1 and ctx.old_tableoid != 0) return .{ .integer = ctx.old_tableoid };
                     if (present and n.level == 0 and ctx.row_tableoid != 0) return .{ .integer = ctx.row_tableoid };
                     return if (present) .{ .integer = n.integer } else .null_value;
                 },

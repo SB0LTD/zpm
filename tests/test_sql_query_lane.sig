@@ -418,6 +418,20 @@ fn closeLane() !void {
     try fails("SELECT * FROM XMLTABLE (ROW () PASSING null COLUMNS v1 timestamp __pg__is_not_null 1) AS f (v1)", "option name \"__pg__is_not_null\" cannot be used in XMLTABLE", "__pg__is_not_null", null);
 }
 
+/// Round 15 (query lane): RETURNING OLD of a row an UPDATE moved to
+/// another partition names the partition it left and its ctid there
+/// (returning.sql foo_parted).
+fn queryLane15() !void {
+    try db.execute("DROP VIEW pkw", &result);
+    try db.execute("DROP TABLE fw", &result);
+    try db.execute("CREATE TABLE fp(a int, b text) PARTITION BY LIST (a)", &result);
+    try db.execute("CREATE TABLE fp1 PARTITION OF fp FOR VALUES IN (1)", &result);
+    try db.execute("CREATE TABLE fp2 PARTITION OF fp FOR VALUES IN (2)", &result);
+    try db.execute("INSERT INTO fp VALUES (1, 'x')", &result);
+    try rows("UPDATE fp SET a = 2 WHERE a = 1 RETURNING old.tableoid::regclass::text, old.ctid, old.a, new.tableoid::regclass::text, new.ctid, new.a", &.{"fp1|(0,1)|1|fp2|(0,1)|2"});
+    try db.execute("DROP TABLE fp", &result);
+}
+
 pub fn main() !void {
     db.session.clock = &fixedClock;
     try grouping();
@@ -436,5 +450,6 @@ pub fn main() !void {
     try returnedRows();
     try groupingSublinks();
     try closeLane();
+    try queryLane15();
     std.debug.print("{{\"suite\":\"query-lane\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }
