@@ -24552,7 +24552,7 @@ pub fn Binder(comptime config: types.Config) type {
                     try bindTableConstraints(context, create.constraints[0..create.constraint_count], &createDraft(out), false);
                     // A new table's NOT NULL constraints are valid (LIKE and
                     // inheritance copy NOT VALID ones as valid).
-                    for (out.columns[0..out.count]) |*column| column.not_null_invalid = false;
+                    for (out.columns[0..out.count]) |*column| column.not_null_state.invalid = false;
                     for (out.sequences[0..out.sequence_count]) |seq| {
                         const key = &out.columns[seq.column];
                         if (key.default_kind == .mysql_auto_increment and (!key.primary_key or out.sequence_count != 1))
@@ -25661,7 +25661,7 @@ pub fn Binder(comptime config: types.Config) type {
                 return fail(context, error.TypeMismatch).message("default for column \"{s}\" cannot be cast automatically to type {s}", .{ column_name, typeDisplayName(types.typeOfData(target.data_type)) }).raise();
             };
             column.* = target;
-            out.check_not_null[position] = target.not_null and !target.not_null_invalid;
+            out.check_not_null[position] = target.not_null and !target.not_null_state.invalid;
             // Constraints over the column are checked again.
             for (out.constraints[0..out.constraint_count], 0..) |*constraint, at| {
                 var uses = false;
@@ -26599,7 +26599,7 @@ pub fn Binder(comptime config: types.Config) type {
                             column.not_null_no_inherit = false;
                             column.not_null_name = .{};
                         } else {
-                            column.not_null_inherited_only = true;
+                            column.not_null_state.inherited_only = true;
                             const root_name = if (definition.not_null_name) |ident| toName(context, ident) else objectName(context.tables[found.slot].name.slice(), name.slice(), "not_null");
                             column.not_null_name = childNotNullName(out.name, name, root_name);
                         }
@@ -26708,7 +26708,7 @@ pub fn Binder(comptime config: types.Config) type {
                     const column = &out.columns[position];
                     if (!integerColumn(column.data_type)) return fail(context, error.InvalidParameterValue).message("identity column type must be smallint, integer, or bigint", .{}).raise();
                     if (!column.not_null) return fail(context, error.ObjectNotInPrerequisiteState).message("column \"{s}\" of relation \"{s}\" must be declared NOT NULL before identity can be added", .{ column.name.slice(), out.name.slice() }).raise();
-                    if (column.not_null_invalid) return incompatibleNotValid(context, notNullName(out.name, column).slice(), out.name.slice());
+                    if (column.not_null_state.invalid) return incompatibleNotValid(context, notNullName(out.name, column).slice(), out.name.slice());
                     switch (column.default_kind) {
                         .identity_always, .identity_by_default => return fail(context, error.ObjectNotInPrerequisiteState).message("column \"{s}\" of relation \"{s}\" is already an identity column", .{ column.name.slice(), out.name.slice() }).raise(),
                         .none => {},
@@ -26765,7 +26765,7 @@ pub fn Binder(comptime config: types.Config) type {
                             try setNotNull(context, false, root, out, position, name, false, false, .inherit);
                         } else if (S.inheritsFrom(entry, root.oid) and out.columns[position].not_null) {
                             // A direct child's copy becomes its own.
-                            out.columns[position].not_null_inherited_only = false;
+                            out.columns[position].not_null_state.inherited_only = false;
                         }
                         continue;
                     }
@@ -26919,7 +26919,7 @@ pub fn Binder(comptime config: types.Config) type {
                             if (column.not_null_no_inherit) return fail(context, error.ObjectNotInPrerequisiteState).message("cannot create primary key on column \"{s}\"", .{column.name.slice()})
                                 .detail("The constraint \"{s}\" on column \"{s}\" of table \"{s}\", marked {s}, is incompatible with a primary key.", .{ notNullName(out.name, column).slice(), column.name.slice(), out.name.slice(), "NO INHERIT" })
                                 .hint("You might need to make the existing constraint inheritable using {s}.", .{"ALTER TABLE ... ALTER CONSTRAINT ... INHERIT"}).raise();
-                            if (column.not_null_invalid) return fail(context, error.ObjectNotInPrerequisiteState).message("cannot create primary key on column \"{s}\"", .{column.name.slice()})
+                            if (column.not_null_state.invalid) return fail(context, error.ObjectNotInPrerequisiteState).message("cannot create primary key on column \"{s}\"", .{column.name.slice()})
                                 .detail("The constraint \"{s}\" on column \"{s}\" of table \"{s}\", marked {s}, is incompatible with a primary key.", .{ notNullName(out.name, column).slice(), column.name.slice(), out.name.slice(), "NOT VALID" })
                                 .hint("You might need to validate it using {s}.", .{"ALTER TABLE ... VALIDATE CONSTRAINT"}).raise();
                         }
@@ -27222,13 +27222,13 @@ pub fn Binder(comptime config: types.Config) type {
                         const root = &context.tables[found.slot];
                         if (notNullColumn(root.name, root.columns[0..root.column_count], toName(context, ident).slice())) |root_at| {
                             if (alterColumn(out, root.columns[root_at].name.slice())) |position| {
-                                if (out.columns[position].not_null and out.columns[position].not_null_invalid) validateNotNull(out, position);
+                                if (out.columns[position].not_null and out.columns[position].not_null_state.invalid) validateNotNull(out, position);
                             }
                             continue;
                         }
                     } else if (notNullColumn(out.name, out.columns[0..out.count], toName(context, ident).slice())) |position| {
                         const column = &out.columns[position];
-                        if (!column.not_null_invalid) continue;
+                        if (!column.not_null_state.invalid) continue;
                         if (!column.not_null_no_inherit and hasChildren(context, entry.oid)) {
                             if (alter.only) return fail(context, error.InvalidTableDefinition).message("constraint must be validated on child tables too", .{}).raise();
                             out.family_type = true;
@@ -27811,10 +27811,10 @@ pub fn Binder(comptime config: types.Config) type {
                     for (context.pool.namesOf(constraint.columns)) |ident| if (types.same(toName(context, ident).slice(), name.slice()))
                         return fail(context, error.Syntax).message("conflicting NO INHERIT declaration for not-null constraint on column \"{s}\"", .{name.slice()}).raise();
                 };
-                if (column.not_null and column.not_null_inherited_only) {
+                if (column.not_null and column.not_null_state.inherited_only) {
                     if (element.no_inherit) return fail(context, error.TypeMismatch).message("cannot define not-null constraint with NO INHERIT on column \"{s}\"", .{name.slice()})
                         .detail("The column has an inherited not-null constraint.", .{}).raise();
-                    column.not_null_inherited_only = false;
+                    column.not_null_state.inherited_only = false;
                 } else if (column.not_null) {
                     if (column.not_null_no_inherit != element.no_inherit)
                         return fail(context, error.Syntax).message("conflicting NO INHERIT declaration for not-null constraint on column \"{s}\"", .{name.slice()}).raise();
@@ -27834,20 +27834,20 @@ pub fn Binder(comptime config: types.Config) type {
             }
             // A name given to two columns' constraints (42710; round 6 ddl).
             for (out.columns[0..out.count], 0..) |*column, at| {
-                if (!column.not_null or column.not_null_inherited_only or column.not_null_name.len == 0) continue;
+                if (!column.not_null or column.not_null_state.inherited_only or column.not_null_name.len == 0) continue;
                 for (out.columns[0..at]) |*earlier| {
-                    if (earlier.not_null and !earlier.not_null_inherited_only and types.same(earlier.not_null_name.slice(), column.not_null_name.slice()))
+                    if (earlier.not_null and !earlier.not_null_state.inherited_only and types.same(earlier.not_null_name.slice(), column.not_null_name.slice()))
                         return fail(context, error.DuplicateObject).message("constraint \"{s}\" for relation \"{s}\" already exists", .{ column.not_null_name.slice(), out.name.slice() }).raise();
                 }
             }
             // Inherited NOT NULL names already taken by another column's
             // fall back to the child's own (ChooseConstraintName).
             for (out.columns[0..out.count], 0..) |*column, at| {
-                if (!column.not_null or !column.not_null_inherited_only) continue;
+                if (!column.not_null or !column.not_null_state.inherited_only) continue;
                 const name = notNullName(out.name, column);
                 for (out.columns[0..out.count], 0..) |*other, other_at| {
                     if (other_at == at or !other.not_null) continue;
-                    if (other.not_null_inherited_only and other_at > at) continue;
+                    if (other.not_null_state.inherited_only and other_at > at) continue;
                     if (types.same(notNullName(out.name, other).slice(), name.slice())) {
                         column.not_null_name = .{};
                         break;
@@ -27933,7 +27933,7 @@ pub fn Binder(comptime config: types.Config) type {
                 // A NOT NULL NO INHERIT constraint stays with the parent.
                 copy.not_null = column.not_null and !column.not_null_no_inherit;
                 copy.not_null_no_inherit = false;
-                copy.not_null_inherited_only = copy.not_null;
+                copy.not_null_state.inherited_only = copy.not_null;
                 if (copy.not_null) copy.not_null_name = childNotNullName(out.name, column.name, notNullName(parent.name, column));
                 switch (column.default_kind) {
                     .identity_always, .identity_by_default => copy.default_kind = .none,
@@ -27956,7 +27956,7 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     if (!target.not_null and column.not_null and !column.not_null_no_inherit) {
                         target.not_null = true;
-                        target.not_null_inherited_only = true;
+                        target.not_null_state.inherited_only = true;
                         target.not_null_name = childNotNullName(out.name, column.name, notNullName(parent.name, column));
                     }
                     // MergeInheritedAttribute: generated (and its kind) alike,
@@ -27997,7 +27997,7 @@ pub fn Binder(comptime config: types.Config) type {
                             .detail("The column has an inherited not-null constraint.", .{}).raise();
                     // A local constraint keeps its own name.
                     column.not_null_name = own.not_null_name;
-                    column.not_null_inherited_only = false;
+                    column.not_null_state.inherited_only = false;
                     column.not_null_no_inherit = own.not_null_no_inherit;
                 }
                 // MergeChildAttribute: the same collation (42P21).
@@ -28044,7 +28044,7 @@ pub fn Binder(comptime config: types.Config) type {
                     column.expression = own.expression;
                     if (!column.not_null) {
                         column.not_null = true;
-                        column.not_null_inherited_only = false;
+                        column.not_null_state.inherited_only = false;
                     }
                     conflict[at] = false;
                 }
@@ -28164,7 +28164,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (column.not_null and !own.not_null) return fail(context, error.TypeMismatch).message("column \"{s}\" in child table \"{s}\" must be marked NOT NULL", .{ column.name.slice(), entry.name.slice() }).raise();
                 // MergeConstraintsIntoExisting: a valid parent constraint
                 // does not merge into a NOT VALID one (42P17).
-                if (column.not_null and !column.not_null_invalid and own.not_null_invalid) return notValidChildConflict(context, entry.name, own);
+                if (column.not_null and !column.not_null_state.invalid and own.not_null_state.invalid) return notValidChildConflict(context, entry.name, own);
                 // MergeAttributesIntoExisting: generated if and only if the
                 // parent column is, of the same kind.
                 const parent_generated = column.default_kind == .generated;
@@ -28390,7 +28390,7 @@ pub fn Binder(comptime config: types.Config) type {
                             return fail(context, error.TypeMismatch).message("column \"{s}\" in child table \"{s}\" must be marked NOT NULL", .{ column.name.slice(), entry.name.slice() }).raise();
                         if (own.not_null_no_inherit)
                             return fail(context, error.InvalidObjectDefinition).message("constraint \"{s}\" conflicts with non-inherited constraint on child table \"{s}\"", .{ notNullName(entry.name, own).slice(), entry.name.slice() }).raise();
-                        if (!column.not_null_invalid and own.not_null_invalid) return notValidChildConflict(context, entry.name, own);
+                        if (!column.not_null_state.invalid and own.not_null_state.invalid) return notValidChildConflict(context, entry.name, own);
                     }
                     // MergeAttributesIntoExisting: generated if and only if
                     // the parent column is, of the same kind.
@@ -28440,7 +28440,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (constraint.kind == .check and constraint.inherited and !parentsHaveCheck(context, list[0..count], constraint.name.slice())) constraint.inherited = false;
                 }
                 for (out.columns[0..out.count]) |*column| {
-                    if (column.not_null_inherited_only and !parentsGiveNotNull(context, list[0..count], column.name.slice())) column.not_null_inherited_only = false;
+                    if (column.not_null_state.inherited_only and !parentsGiveNotNull(context, list[0..count], column.name.slice())) column.not_null_state.inherited_only = false;
                 }
             }
             out.extras.parent = if (count == 0) 0 else list[0];
@@ -28492,7 +28492,7 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 // AdjustNotNullInheritance: a valid constraint asked for
                 // over a NOT VALID one (55000).
-                if (form == .add and !not_valid and column.not_null_invalid) return incompatibleNotValid(context, name.slice(), out.name.slice());
+                if (form == .add and !not_valid and column.not_null_state.invalid) return incompatibleNotValid(context, name.slice(), out.name.slice());
                 // AdjustNotNullInheritance: a local constraint named other
                 // than the column's existing one (round 6 ddl).
                 if (!recursing and form == .add) if (given) |new_name| if (!types.same(new_name.slice(), name.slice()))
@@ -28501,8 +28501,8 @@ pub fn Binder(comptime config: types.Config) type {
                 // ATExecSetNotNull: a local NOT VALID constraint is validated
                 // (ATExecValidateConstraint), as are the descendants' ones
                 // the recursion reaches.
-                if (form == .set and column.not_null_invalid and (recursing or !column.not_null_inherited_only)) validateNotNull(out, position);
-                if (!recursing) column.not_null_inherited_only = false;
+                if (form == .set and column.not_null_state.invalid and (recursing or !column.not_null_state.inherited_only)) validateNotNull(out, position);
+                if (!recursing) column.not_null_state.inherited_only = false;
                 return;
             }
             // ONLY with children: ATExecSetNotNull refuses it for a
@@ -28515,10 +28515,10 @@ pub fn Binder(comptime config: types.Config) type {
             }
             column.not_null = true;
             // NOT VALID: the rows already there are not checked.
-            column.not_null_invalid = not_valid;
+            column.not_null_state.invalid = not_valid;
             out.check_not_null[position] = !not_valid;
             if (recursing) {
-                column.not_null_inherited_only = true;
+                column.not_null_state.inherited_only = true;
                 column.not_null_no_inherit = false;
                 const root_name = given orelse blk: {
                     const at = findColumnIndex(root, column.name.slice()) orelse break :blk objectName(root.name.slice(), column.name.slice(), "not_null");
@@ -28528,7 +28528,7 @@ pub fn Binder(comptime config: types.Config) type {
                 column.not_null_name = childNotNullName(out.name, column.name, root_name);
                 return;
             }
-            column.not_null_inherited_only = false;
+            column.not_null_state.inherited_only = false;
             column.not_null_no_inherit = no_inherit;
             column.not_null_name = if (given) |name| childNotNullName(out.name, column.name, name) else .{};
         }
@@ -28548,16 +28548,16 @@ pub fn Binder(comptime config: types.Config) type {
             const column = &out.columns[position];
             column.not_null = false;
             column.not_null_name = .{};
-            column.not_null_inherited_only = false;
+            column.not_null_state.inherited_only = false;
             column.not_null_no_inherit = false;
-            column.not_null_invalid = false;
+            column.not_null_state.invalid = false;
             out.check_not_null[position] = false;
         }
 
         /// A NOT VALID not-null constraint becomes valid: the table's rows
         /// are checked (QueueNNConstraintValidation).
         fn validateNotNull(out: *AlterTable, position: usize) void {
-            out.columns[position].not_null_invalid = false;
+            out.columns[position].not_null_state.invalid = false;
             out.check_not_null[position] = true;
         }
 
@@ -28633,7 +28633,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// goes when no parent keeps giving it.
         fn dropMemberNotNull(context: *const Context, entry: *const S.Table, root_oid: u32, out: *AlterTable, position: usize) void {
             const column = &out.columns[position];
-            if (!column.not_null or !column.not_null_inherited_only) return;
+            if (!column.not_null or !column.not_null_state.inherited_only) return;
             var oids: [1 + S.more_parent_capacity]u32 = undefined;
             for (S.parentsOf(entry, &oids)) |oid| {
                 const slot = visibleOid(context, oid) orelse continue;
@@ -28651,7 +28651,7 @@ pub fn Binder(comptime config: types.Config) type {
             const at = findColumnIndex(table, name) orelse return false;
             const column = &table.columns[at];
             if (!column.not_null or column.not_null_no_inherit) return false;
-            if (!column.not_null_inherited_only or !ancestorOf(context, table, root_oid, 0)) return true;
+            if (!column.not_null_state.inherited_only or !ancestorOf(context, table, root_oid, 0)) return true;
             var oids: [1 + S.more_parent_capacity]u32 = undefined;
             for (S.parentsOf(table, &oids)) |oid| {
                 const slot = visibleOid(context, oid) orelse continue;
@@ -29955,7 +29955,7 @@ pub fn Binder(comptime config: types.Config) type {
                 var copy = column;
                 copy.primary_key = column.primary_key and like.indexes;
                 copy.inherited = false;
-                copy.not_null_inherited_only = false;
+                copy.not_null_state.inherited_only = false;
                 // A copied NOT NULL constraint keeps its name (PostgreSQL 18:
                 // `<parent>_<column>_not_null` in a child, ddl-alter).
                 copy.not_null_name = .{};
@@ -30364,7 +30364,7 @@ pub fn Binder(comptime config: types.Config) type {
             try bindTableConstraints(context, create.constraints[0..create.constraint_count], &createDraft(out), false);
             // A new table's NOT NULL constraints are valid (LIKE and
             // inheritance copy NOT VALID ones as valid).
-            for (out.columns[0..out.count]) |*column| column.not_null_invalid = false;
+            for (out.columns[0..out.count]) |*column| column.not_null_state.invalid = false;
             out.extras.parent = entry.oid;
             out.extras.partition = try partitionBoundOf(context, entry, &create.bound, name.slice());
             try checkPartitionOverlap(context, entry, &out.extras.partition, &create.bound, name.slice(), null);
@@ -30436,7 +30436,7 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 if (definition.not_null) {
                     column.not_null = true;
-                    column.not_null_inherited_only = false;
+                    column.not_null_state.inherited_only = false;
                 }
                 if (definition.default_kind == .default) {
                     column.default_kind = .default;

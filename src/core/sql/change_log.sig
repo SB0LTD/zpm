@@ -1022,8 +1022,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
         /// 2 NOT NULL constraint inherited only (conislocal false), 4 NOT
         /// NULL constraint NO INHERIT, 8 NOT NULL constraint NOT VALID.
         fn columnInheritanceFlags(column: *const V.Column) u8 {
-            return @as(u8, @intFromBool(column.inherited)) | (@as(u8, @intFromBool(column.not_null_inherited_only)) << 1) | (@as(u8, @intFromBool(column.not_null_no_inherit)) << 2) |
-                (@as(u8, @intFromBool(column.not_null_invalid)) << 3);
+            return @as(u8, @intFromBool(column.inherited)) | (@as(u8, @intFromBool(column.not_null_state.inherited_only)) << 1) | (@as(u8, @intFromBool(column.not_null_no_inherit)) << 2) |
+                (@as(u8, @intFromBool(column.not_null_state.invalid)) << 3);
         }
 
         /// Whether a definition needs format 11 (inheritance metadata).
@@ -3005,9 +3005,9 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     const flag = try reader.int(u8);
                     if (flag > 15 or (flag & 14 != 0 and !column.not_null) or flag & 6 == 6) return error.InvalidChangeRecord;
                     column.inherited = flag & 1 != 0;
-                    column.not_null_inherited_only = flag & 2 != 0;
+                    column.not_null_state.inherited_only = flag & 2 != 0;
                     column.not_null_no_inherit = flag & 4 != 0;
-                    column.not_null_invalid = flag & 8 != 0;
+                    column.not_null_state.invalid = flag & 8 != 0;
                 }
                 for (out.constraints[0..out.constraint_count]) |*constraint| {
                     const flags = try reader.int(u8);

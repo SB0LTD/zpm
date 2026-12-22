@@ -29524,7 +29524,7 @@ pub fn Database(comptime config: Config) type {
                             try self.constraintRow(sink, table, constraint.oid, constraint.name.slice(), constraint, constraint.kind, snapshot, pool);
                         }
                         if (table.relkind == 'r' or table.relkind == 'p') for (table.columns[0..table.column_count], 1..) |*column, attnum| {
-                            if (column.not_null) try notNullRow(sink, table, B.notNullName(table.name, column).slice(), attnum, notNullIsLocal(table, column), self.inheritedNotNullCount(table, column.name.slice(), snapshot), column.not_null_no_inherit, !column.not_null_invalid);
+                            if (column.not_null) try notNullRow(sink, table, B.notNullName(table.name, column).slice(), attnum, notNullIsLocal(table, column), self.inheritedNotNullCount(table, column.name.slice(), snapshot), column.not_null_no_inherit, !column.not_null_state.invalid);
                         };
                     },
                     .pg_indexes => {
@@ -30403,7 +30403,7 @@ pub fn Database(comptime config: Config) type {
         /// inherited.
         fn notNullIsLocal(table: *const S.Table, column: *const V.Column) bool {
             if (table.parent != 0 and table.partition.bound != .none) return false;
-            return !column.not_null_inherited_only;
+            return !column.not_null_state.inherited_only;
         }
 
         fn notNullRow(sink: *X.RowSink, table: *const S.Table, name: []const u8, attnum: usize, local: bool, inherited_count: u16, no_inherit: bool, valid: bool) Error!void {
@@ -33739,7 +33739,7 @@ pub fn Database(comptime config: Config) type {
                         // is NULL (23502, the column and the relation); a
                         // NOT VALID constraint is not checked.
                         const stored = &copy.columns[column];
-                        if (value == .null_value and stored.not_null and !stored.not_null_invalid and stored.domain == 0)
+                        if (value == .null_value and stored.not_null and !stored.not_null_state.invalid and stored.domain == 0)
                             return self.raiseWith(error.NotNullViolation).message("column \"{s}\" of relation \"{s}\" contains null values", .{ stored.name.slice(), source.name.slice() })
                                 .schema(self.namespaceName(source.namespace)).table(source.name.slice()).column(stored.name.slice()).raise();
                         S.setVersionCell(copy, version, column, try VS.ownedCell(self, try D.storeValue(stored, value, &self.session)));
