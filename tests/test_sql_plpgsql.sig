@@ -925,6 +925,28 @@ fn section_r13() !void {
     });
 }
 
+/// Round 14 (plpgsql lane): standard_conforming_strings off inside
+/// PL/pgSQL (plpgsql.sql strtest), a user concat(text, VARIADIC anyarray)
+/// before the built-in, a polymorphic DEFAULT's type (polymorphism.sql).
+fn section_r14() !void {
+    try reset();
+    try steps(0, &.{
+        .{ "SET standard_conforming_strings = off", "C:SET" },
+        .{ "CREATE FUNCTION r14_str() RETURNS text AS $$\nbegin\n  raise notice 'foo\\\\bar\\041baz';\n  return 'foo\\\\bar\\041baz';\nend\n$$ LANGUAGE plpgsql", "C:CREATE FUNCTION" },
+        .{ "SELECT r14_str()", "T:r14_str/25;foo\\bar!baz C:SELECT 1" },
+        .{ "SET standard_conforming_strings = on", "C:SET" },
+        .{ "CREATE FUNCTION concat(text, VARIADIC anyarray) RETURNS text AS $$ select array_to_string($2, $1); $$ LANGUAGE sql IMMUTABLE STRICT", "C:CREATE FUNCTION" },
+        .{ "SELECT concat('%', 1, 2, 3, 4, 5)", "T:concat/25;1%2%3%4%5 C:SELECT 1" },
+        .{ "SELECT concat('|', 'a'::text, 'b', 'c')", "T:concat/25;a|b|c C:SELECT 1" },
+        .{ "SELECT concat('|', VARIADIC array[1,2,33])", "T:concat/25;1|2|33 C:SELECT 1" },
+        .{ "DROP FUNCTION concat(text, anyarray)", "C:DROP FUNCTION" },
+        .{ "SELECT concat('|', 'a', 'b')", "T:concat/25;|ab C:SELECT 1" },
+        .{ "CREATE FUNCTION r14_dfunc(anyelement = 'World'::text) RETURNS text AS $$ select 'Hello, ' || $1::text; $$ LANGUAGE sql", "C:CREATE FUNCTION" },
+        .{ "SELECT r14_dfunc()", "T:r14_dfunc/25;Hello, World C:SELECT 1" },
+        .{ "SELECT r14_dfunc(0)", "T:r14_dfunc/25;Hello, 0 C:SELECT 1" },
+    });
+}
+
 pub fn main() !void {
     try section_cursors();
     try section_refcursor();
@@ -943,6 +965,7 @@ pub fn main() !void {
     try section_portal_setup();
     try section_r11_records();
     try section_r13();
+    try section_r14();
     try check(replayed != 0);
     std.debug.print("plpgsql contract: {d} assertions, {d} records replayed\n", .{ assertions, replayed });
 }

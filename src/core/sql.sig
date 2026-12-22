@@ -41782,11 +41782,18 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// Syntax of a routine expression (CREATE FUNCTION / DO validation).
+        /// A PL/pgSQL expression's parse: literals as long as the value
+        /// heap allows, '...' as standard_conforming_strings says (SPI
+        /// parses the expression's query; round 14).
+        fn routineParse(self: *const Self, source: []const u8, start: usize, end: usize, pool: *A.Pool) Error!u16 {
+            return P.parseExpressionAtWith(source, start, end, pool, .{ .literal_limit = self.literalLimit(), .standard_strings = !self.session.nonstandard_strings });
+        }
+
         pub fn routineCheck(self: *Self, source: []const u8, start: usize, end: usize) Error!void {
             const pool = self.workspace.pool();
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
-            _ = P.parseExpressionAt(source, start, end, pool) catch |err| {
+            _ = self.routineParse(source, start, end, pool) catch |err| {
                 // PL/pgSQL expressions are `SELECT expr`: FROM, WHERE and
                 // the rest of a query may follow (round 2).
                 if (err != error.Syntax) return err;
@@ -41854,7 +41861,7 @@ pub fn Database(comptime config: Config) type {
             const pool = self.workspace.pool();
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
-            const id = P.parseExpressionAt(source, start, end, pool) catch |err| {
+            const id = self.routineParse(source, start, end, pool) catch |err| {
                 // `expr FROM ... WHERE ...`: the expression is a query
                 // (exec_eval_expr runs `SELECT expr`; round 2).
                 if (err != error.Syntax) return err;
@@ -41884,7 +41891,7 @@ pub fn Database(comptime config: Config) type {
             const pool = self.workspace.pool();
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
-            const id = P.parseExpressionAt(source, start, end, pool) catch |err| {
+            const id = self.routineParse(source, start, end, pool) catch |err| {
                 if (err == error.Syntax) return null;
                 return err;
             };
@@ -41996,8 +42003,8 @@ pub fn Database(comptime config: Config) type {
             const pool = self.workspace.pool();
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
-            const tree = try P.parseExpressionAt(source, place.start, place.end, pool);
-            const assigned = try P.parseExpressionAt(source, value.start, value.end, pool);
+            const tree = try self.routineParse(source, place.start, place.end, pool);
+            const assigned = try self.routineParse(source, value.start, value.end, pool);
             for (pool.nodes[mark.len..pool.len]) |*n| {
                 const reads = switch (n.kind) {
                     .scalar_subquery, .exists_subquery, .in_subquery => true,
@@ -42022,8 +42029,8 @@ pub fn Database(comptime config: Config) type {
             const pool = self.workspace.pool();
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
-            const a = try P.parseExpressionAt(source, left.start, left.end, pool);
-            const b = try P.parseExpressionAt(source, right.start, right.end, pool);
+            const a = try self.routineParse(source, left.start, left.end, pool);
+            const b = try self.routineParse(source, right.start, right.end, pool);
             const id = try pool.add(.{ .kind = .binary, .op = .eq, .a = a, .b = b });
             const column: V.Column = .{ .data_type = .boolean };
             const cell = try self.routineValue(frame, source, id, mark.len, &column, null);
@@ -43919,6 +43926,7 @@ pub fn Database(comptime config: Config) type {
                 var interpreter: Interp = .{ .host = self, .source = definition.body.slice(), .frame = &frame, .purpose = purpose, .void_result = definition.return_oid == tg.void_oid or event or definition.out_count != 0 or definition.retset, .retset = definition.retset };
                 interpreter.output_count = definition.out_count;
                 interpreter.body_at = body_at;
+                if (self.session.nonstandard_strings and body_at != 0) self.routineStringWarnings(definition.body.slice(), body_at - 1);
                 return interpreter.execute(.check) catch |err| {
                     if (interpreter.compile_line != 0 and self.messages.describes(err)) {
                         var line: [config.name_bytes + 80]u8 = undefined;
@@ -48831,20 +48839,69 @@ pub fn Database(comptime config: Config) type {
         /// scan.l's WARNING for each '...' holding a backslash, from its
         /// first escape, at the literal (before the statement runs).
         noinline fn nonstandardStringWarnings(self: *Self, slot: u16, source: []const u8) void {
-            var setting: [16]u8 = undefined;
-            const length = self.settingText(slot, "escape_string_warning", &setting) catch return;
-            const value = setting[0..length];
-            if (value.len == 0 or value[0] == 'f' or value[0] == 'F' or value[0] == 'n' or value[0] == 'N' or value[0] == '0' or
-                (value.len >= 2 and (value[0] == 'o' or value[0] == 'O') and (value[1] == 'f' or value[1] == 'F'))) return;
+            if (!self.escapeStringWarning(slot)) return;
             var tokens: lexer.Tokenizer = .{ .source = source, .text_limit = std.math.maxInt(usize), .dialect = self.dialect, .standard_strings = false };
             while (true) {
                 const token = tokens.next() catch return;
                 if (token.kind == .end) return;
                 if (token.kind != .string or token.form != .backslash) continue;
+                self.nonstandardStringWarning(source, token, 0, true);
+            }
+        }
+
+        /// escape_string_warning is on.
+        fn escapeStringWarning(self: *Self, slot: ?u16) bool {
+            var setting: [16]u8 = undefined;
+            const length = self.settingText(slot, "escape_string_warning", &setting) catch return false;
+            const value = setting[0..length];
+            if (value.len == 0 or value[0] == 'f' or value[0] == 'F' or value[0] == 'n' or value[0] == 'N' or value[0] == '0' or
+                (value.len >= 2 and (value[0] == 'o' or value[0] == 'O') and (value[1] == 'f' or value[1] == 'F'))) return false;
+            return true;
+        }
+
+        /// CREATE FUNCTION ... LANGUAGE plpgsql with standard_conforming_strings
+        /// off: the validator's compile scans the body with the core
+        /// scanner (one WARNING per '...' holding a backslash) and parses
+        /// each SQL expression or statement once more (check_sql_expr: a
+        /// second one); a RAISE format or SQLSTATE literal is read by the
+        /// scanner only. Positions in the CREATE statement (round 14).
+        noinline fn routineStringWarnings(self: *Self, body: []const u8, shift: usize) void {
+            if (!self.escapeStringWarning(null)) return;
+            var tokens: lexer.Tokenizer = .{ .source = body, .text_limit = std.math.maxInt(usize), .dialect = self.dialect, .standard_strings = false };
+            var last: lexer.Token = .{};
+            var before_last: lexer.Token = .{};
+            while (true) {
+                const token = tokens.next() catch return;
+                if (token.kind == .end) return;
+                defer {
+                    before_last = last;
+                    last = token;
+                }
+                if (token.kind != .string or token.form != .backslash) continue;
+                const Words = struct {
+                    fn is(source: []const u8, word: lexer.Token, comptime wanted: []const u8) bool {
+                        return word.kind == .word and types.keyword(word.raw(source), wanted);
+                    }
+                };
+                var level = false;
+                inline for (.{ "debug", "log", "info", "notice", "warning", "exception" }) |name| {
+                    if (Words.is(body, last, name)) level = true;
+                }
+                const scanner_only = Words.is(body, last, "raise") or Words.is(body, last, "sqlstate") or (level and Words.is(body, before_last, "raise"));
+                self.nonstandardStringWarning(body, token, shift, false);
+                if (!scanner_only) self.nonstandardStringWarning(body, token, shift, false);
+            }
+        }
+
+        /// scan.l's WARNING for one backslash '...' literal of `source`
+        /// (which stands at `shift` in the statement).
+        fn nonstandardStringWarning(self: *Self, source: []const u8, token: lexer.Token, shift: usize, parse_time: bool) void {
+            {
                 const literal_body = source[token.start..token.end];
-                const escape = std.mem.indexOfScalar(u8, literal_body, '\\') orelse continue;
+                const escape = std.mem.indexOfScalar(u8, literal_body, '\\') orelse return;
                 const after: u8 = if (escape + 1 < literal_body.len) literal_body[escape + 1] else 0;
-                const builder = self.notice(.warning).state("22P06").parseTime().at(token.start - 1);
+                const at = self.notice(.warning).state("22P06").at(shift + token.start - 1);
+                const builder = if (parse_time) at.parseTime() else at;
                 switch (after) {
                     '\\' => builder.message("nonstandard use of \\\\ in a string literal", .{}).hint("Use the escape string syntax for backslashes, e.g., E'\\\\'.", .{}).send(),
                     '\'' => builder.message("nonstandard use of \\' in a string literal", .{}).hint("Use '' to write quotes in strings, or use the escape string syntax (E'...').", .{}).send(),

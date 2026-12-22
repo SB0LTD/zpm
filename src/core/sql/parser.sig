@@ -995,6 +995,17 @@ pub fn Parser(comptime config: types.Config) type {
             return id;
         }
 
+        /// parseExpressionAt with the session's literal bound and
+        /// standard_conforming_strings (a PL/pgSQL expression is parsed as
+        /// SPI parses its query; round 14).
+        pub fn parseExpressionAtWith(source: []const u8, start: usize, end: usize, pool: *Ast.Pool, options: Options) Error!u16 {
+            var self = Self{ .tokens = .{ .source = source[0..end], .position = start, .text_limit = @max(config.text_bytes, options.literal_limit), .standard_strings = options.standard_strings }, .pool = pool, .source = source[0..end], .mode = .standard };
+            try self.advance();
+            const id = try self.expression();
+            if (self.current.kind != .end) return error.Syntax;
+            return id;
+        }
+
         pub const TypeAt = struct { spec: TypeSpec, end: usize,
             /// A PL/pgSQL declaration's domain (or domain array type) OID
             /// (B11 wave 6, domain-routines lane); 0 for others.

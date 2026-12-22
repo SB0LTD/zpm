@@ -5904,6 +5904,15 @@ pub fn Routines(comptime config: types.Config) type {
                     var format_given = false;
                     var condition_text: ?[]const u8 = null;
                     if (c.current.kind == .string) {
+                        // standard_conforming_strings off: the format
+                        // '...' reads backslash escapes (plpgsql's scanner
+                        // is the core one; round 14).
+                        if (self.host.routineSession().nonstandard_strings and c.current.form == .standard) {
+                            c.tokens.position = c.start();
+                            c.tokens.standard_strings = false;
+                            defer c.tokens.standard_strings = true;
+                            try c.advance();
+                        }
                         var buffer: [config.text_bytes]u8 = undefined;
                         const len = try c.string(&buffer);
                         var placeholders: usize = 0;
