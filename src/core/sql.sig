@@ -42118,6 +42118,16 @@ pub fn Database(comptime config: Config) type {
                 },
                 .current_snapshot => return .{ .len = try self.currentSnapshotText(out) },
                 .xact_status => return self.xactStatus(@bitCast(x)),
+                .listening_channel => {
+                    // Async_Notify's listenChannels: the committed LISTENs.
+                    const index = self.notify.findListener(self.sessionState().id) orelse return .{ .null_value = true };
+                    const listener = &self.notify.listeners[index];
+                    if (x < 0 or @as(u64, @intCast(x)) >= listener.count) return .{ .null_value = true };
+                    const name = listener.channels[@intCast(x)].slice();
+                    if (name.len > out.len) return error.TextCapacity;
+                    @memcpy(out[0..name.len], name);
+                    return .{ .len = name.len };
+                },
                 .current_setting => {
                     const length = self.settingText(slot, a, out) catch |err| {
                         if (err == error.UndefinedSetting and flags & 1 != 0) return .{ .null_value = true };
@@ -52116,6 +52126,25 @@ pub fn Database(comptime config: Config) type {
                 self.catalog_objects.memberOf(viewer, role, true, snap);
         }
 
+        /// pg_stat_activity.query_id: the running session's own statement
+        /// identifier while compute_query_id is on (or regress) and
+        /// track_activities reports it (pgstat_report_query_id); NULL for
+        /// other sessions, whose settings this engine does not see. The
+        /// identifier is a 64-bit FNV-1a hash of the statement text (this
+        /// engine keeps no jumbled parse tree; PostgreSQL's values differ).
+        fn activityQueryId(self: *Self, session: *const activity.Session) Cell {
+            if (session.pid != self.sessionState().pid or session.query.len == 0) return .null_value;
+            var buffer: [16]u8 = undefined;
+            const compute_length = self.settingText(self.seq_slot, "compute_query_id", &buffer) catch return .null_value;
+            const compute = buffer[0..compute_length];
+            if (!types.same(compute, "on") and !types.same(compute, "regress")) return .null_value;
+            const track_length = self.settingText(self.seq_slot, "track_activities", &buffer) catch return .null_value;
+            if (!types.same(buffer[0..track_length], "on")) return .null_value;
+            var hash: u64 = 0xcbf29ce484222325;
+            for (session.query) |byte| hash = (hash ^ byte) *% 0x100000001b3;
+            return intCell(@as(i64, @bitCast(hash)));
+        }
+
         noinline fn activityRow(self: *Self, session: *const activity.Session, sink: *X.RowSink) Error!void {
             const snap = self.seq_snap;
             const role_name = self.catalog_objects.roleName(session.role, snap);
@@ -52153,7 +52182,7 @@ pub fn Database(comptime config: Config) type {
                 if (visible) stamp(session.state_change_us) else .null_value,
                 wait_type, wait_event,
                 if (visible) try objectTextCell(activity.stateText(session.state)) else .null_value,
-                .null_value, .null_value, .null_value,
+                .null_value, .null_value, if (visible) self.activityQueryId(session) else .null_value,
                 if (visible) activityQueryCell(session.query, sink) else nameCell("<insufficient privilege>"),
                 try objectTextCell(session.backend_type),
             });

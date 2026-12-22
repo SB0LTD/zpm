@@ -563,7 +563,10 @@ pub const SessionCall = enum { current_setting, set_config, advisory_lock, advis
     // pg_current_snapshot (canonical text into `out`) and pg_xact_status
     // of id `x` (0 committed, 1 aborted, 2 in progress; null_value when
     // too old to tell; 22023 for an id in the future).
-    current_snapshot, xact_status };
+    current_snapshot, xact_status,
+    // pg_listening_channels: the session's committed LISTEN channel `x`
+    // (0-based) into `out`; null_value past the last one (r15 security).
+    listening_channel };
 
 /// regprocin (`strict`) / to_regproc: `-` and digits are an OID as
 /// parseDashOrOid reads them (oidin's errors; NULL for to_regproc), any

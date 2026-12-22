@@ -134,6 +134,10 @@ pub const Fn = enum(u8) {
     // int4mul(int4, int4) -> int4 (int.c; `*`'s function, strict; query
     // lane r14, tsrf's int4mul(generate_series(1,2), 10)).
     int4mul,
+    // The session's committed LISTEN channels as text[] (async.c's
+    // pg_listening_channels, setof text): no name entry; the select list
+    // unnests it (binder selectSetBuiltin; r15 security).
+    pg_listening_channels,
     // Types lane (functions_types.sig): bit strings, bytea bits and bytes,
     // float specials, bool and money support, parse_ident and the hash
     // functions (type_hash: the family in `integer` bits 16-24). Keep
@@ -275,7 +279,7 @@ pub fn volatility(f: Fn) u8 {
         .pg_get_sequence_data => 'v',
         .pg_input_is_valid, .pg_input_error_info, .getdatabaseencoding, .pg_column_size => 's',
         .ts_rewrite => 'v',
-        .pg_notification_queue_usage, .pg_table_size, .pg_relation_size, .pg_total_relation_size, .pg_indexes_size => 'v',
+        .pg_notification_queue_usage, .pg_listening_channels, .pg_table_size, .pg_relation_size, .pg_total_relation_size, .pg_indexes_size => 'v',
         .pg_opfamily_is_visible, .pg_opclass_is_visible, .pg_operator_is_visible, .pg_conversion_is_visible,
         .pg_ts_config_is_visible, .pg_ts_dict_is_visible, .pg_ts_parser_is_visible, .pg_ts_template_is_visible,
         .pg_statistics_obj_is_visible, .pg_collation_is_visible, .pg_char_to_encoding, .pg_basetype => 's',
@@ -1394,6 +1398,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .json_object, .jsonb_object => return jsonObject(ctx, n, f == .jsonb_object),
                 .getdatabaseencoding => return E.textCell("UTF8"),
                 .pg_notification_queue_usage => return .{ .float8 = 0 },
+                .pg_listening_channels => return listeningChannels(ctx),
                 .pg_char_to_encoding, .pg_size_pretty, .pg_table_size, .pg_relation_size, .pg_total_relation_size, .pg_indexes_size,
                 .pg_opfamily_is_visible, .pg_opclass_is_visible, .pg_operator_is_visible, .pg_conversion_is_visible,
                 .pg_ts_config_is_visible, .pg_ts_dict_is_visible, .pg_ts_parser_is_visible, .pg_ts_template_is_visible,
@@ -2680,6 +2685,27 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 },
                 else => unreachable,
             }
+        }
+
+        /// pg_listening_channels' channels (Exec_ListenCommit order) as a
+        /// text[]; the select list unnests it.
+        noinline fn listeningChannels(ctx: *const E.Context) Error!V.Cell {
+            const hook = ctx.session.engine orelse return error.UnsupportedStatement;
+            var name: [config.name_bytes]u8 = undefined;
+            var count: usize = 0;
+            while (!(try hook.call(hook.ptr, .listening_channel, "", "", @intCast(count), 0, 0, &name)).null_value) count += 1;
+            var shape: array_module.Shape = .{ .element = .text, .ndim = if (count == 0) 0 else 1 };
+            shape.dims[0] = @intCast(count);
+            var out: V.Text = .{};
+            var writer = try Io.arrayWriter(&out, &shape, ctx.session);
+            for (0..count) |index| {
+                const reply = try hook.call(hook.ptr, .listening_channel, "", "", @intCast(index), 0, 0, &name);
+                if (reply.null_value) return error.UnsupportedStatement;
+                const element = try E.textCell(name[0..reply.len]);
+                try writer.append(&element);
+            }
+            try Io.finishArray(&writer, ctx.session);
+            return .{ .array = out };
         }
 
         noinline fn xactCall(ctx: *const E.Context, n: *const ast.Node, f: Fn) Error!V.Cell {
