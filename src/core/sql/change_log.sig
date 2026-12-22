@@ -1577,10 +1577,11 @@ pub fn ChangeLog(comptime config: types.Config) type {
             };
         }
 
-        /// A live domain or enum type, or an array type of one (domain-routines lane).
+        /// A live domain or enum type, or an array type of one (domain-routines lane);
+        /// a live base or shell type or a base type's array type (round 16).
         fn scalarTypeLive(scratch: *const Scratch, oid: u32) bool {
             const overlay = &scratch.object_overlay;
-            return overlay.domainTypeLive(oid) or overlay.enumLive(oid) or (oid > first_oid and overlay.enumLive(oid - 1));
+            return overlay.domainTypeLive(oid) or overlay.enumLive(oid) or (oid > first_oid and overlay.enumLive(oid - 1)) or overlay.baseTypeLive(oid);
         }
 
         /// A composite column's type (its typmod) is a live composite type

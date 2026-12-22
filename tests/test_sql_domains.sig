@@ -840,49 +840,53 @@ fn wireContracts() !void {
 
 // ---- domains over user base types (create_type.sql) ----------------------
 
-/// Autocommit on the primary only (no replay).
-fn local(source: []const u8) !void {
-    var result: DB.Result = .{};
-    db.execute(source, &result) catch |err| {
-        std.debug.print("{s}: {s}\n", .{ source, @errorName(err) });
-        return err;
-    };
-}
-
-/// The primary answers `wanted`.
-fn expectLocal(source: []const u8, wanted: []const u8) !void {
-    try same(try query(&db, source), wanted);
-}
-
 fn baseTypeDomains() !void {
     reset();
-    // Primary only: base type DDL (shell types, cstring I/O functions) has
-    // no change-record replay yet (round 15, types lane report).
-    try local("CREATE TYPE myvarchar");
-    try local("CREATE FUNCTION myvarcharin(cstring, oid, integer) RETURNS myvarchar LANGUAGE internal IMMUTABLE STRICT AS 'varcharin'");
-    try local("CREATE FUNCTION myvarcharout(myvarchar) RETURNS cstring LANGUAGE internal IMMUTABLE STRICT AS 'varcharout'");
-    try local("CREATE FUNCTION myvarcharsend(myvarchar) RETURNS bytea LANGUAGE internal STABLE STRICT AS 'varcharsend'");
+    // Base type DDL replays (round 16): the shell type (split 0, no array
+    // type yet), routines over cstring, the defined type and ALTER TYPE.
+    try run("CREATE TYPE myvarchar");
+    try run("CREATE FUNCTION myvarcharin(cstring, oid, integer) RETURNS myvarchar LANGUAGE internal IMMUTABLE STRICT AS 'varcharin'");
+    try run("CREATE FUNCTION myvarcharout(myvarchar) RETURNS cstring LANGUAGE internal IMMUTABLE STRICT AS 'varcharout'");
+    try run("CREATE FUNCTION myvarcharsend(myvarchar) RETURNS bytea LANGUAGE internal STABLE STRICT AS 'varcharsend'");
+    // A second shell in the same schema (its empty array name is no clash),
+    // made by a C-style function's unknown result type (compute_return_type).
+    try run("CREATE FUNCTION int42_in(cstring) RETURNS int42 LANGUAGE internal IMMUTABLE STRICT AS 'int4in'");
+    try sameState(&.{
+        "SELECT typname, typtype, typinput FROM pg_type WHERE typname IN ('myvarchar', 'int42', '_myvarchar', '_int42') ORDER BY 1",
+        "SELECT proname, pronargs, prorettype FROM pg_proc WHERE proname IN ('myvarcharin', 'myvarcharout', 'myvarcharsend', 'int42_in') ORDER BY 1",
+    });
+    // Shell types (create_type.out): typtype p, shell_in, no array type.
+    try expect("SELECT typname, typtype, typinput FROM pg_type WHERE typname IN ('myvarchar', 'int42', '_myvarchar', '_int42') ORDER BY 1",
+        "int42|p|shell_in;myvarchar|p|shell_in");
     // A shell type: typenameType's 42704.
     try rejects("CREATE DOMAIN shelldom AS myvarchar", error.UndefinedObject);
     try check(std.mem.eql(u8, db.messages.text(.message), "type \"myvarchar\" is only a shell"));
-    try local("CREATE TYPE myvarchar (input = myvarcharin, output = myvarcharout, alignment = integer, storage = main)");
-    try local("CREATE DOMAIN myvarchardom AS myvarchar");
-    try local("ALTER TYPE myvarchar SET (storage = extended)");
-    try local("ALTER TYPE myvarchar SET (send = myvarcharsend)");
+    try run("CREATE TYPE myvarchar (input = myvarcharin, output = myvarcharout, alignment = integer, storage = main)");
+    try run("CREATE DOMAIN myvarchardom AS myvarchar");
+    try run("ALTER TYPE myvarchar SET (storage = extended)");
+    try run("ALTER TYPE myvarchar SET (send = myvarcharsend)");
     // The domain shows the base's output, send and storage (create_type.out).
-    try expectLocal("SELECT typinput, typoutput, typreceive, typsend, typmodin, typmodout, typstorage FROM pg_type WHERE typname = 'myvarchardom'",
+    try expect("SELECT typinput, typoutput, typreceive, typsend, typmodin, typmodout, typstorage FROM pg_type WHERE typname = 'myvarchardom'",
         "domain_in|myvarcharout|domain_recv|myvarcharsend|-|-|x");
-    try expectLocal("SELECT typtype, typbasetype = (SELECT oid FROM pg_type WHERE typname = 'myvarchar') FROM pg_type WHERE typname = 'myvarchardom'", "d|t");
-    try expectLocal("SELECT typinput, typoutput, typreceive, typsend, typmodin, typmodout, typstorage FROM pg_type WHERE typname = '_myvarchardom'",
+    try expect("SELECT typtype, typbasetype = (SELECT oid FROM pg_type WHERE typname = 'myvarchar') FROM pg_type WHERE typname = 'myvarchardom'", "d|t");
+    try expect("SELECT typinput, typoutput, typreceive, typsend, typmodin, typmodout, typstorage FROM pg_type WHERE typname = '_myvarchardom'",
         "array_in|array_out|array_recv|array_send|-|-|x");
+    try expect("SELECT typname, typtype FROM pg_type WHERE typname IN ('myvarchar', '_myvarchar') ORDER BY 1", "_myvarchar|b;myvarchar|b");
+    try sameState(&.{
+        "SELECT typname, typtype, typinput, typoutput, typsend, typstorage, typalign FROM pg_type WHERE typname IN ('myvarchar', '_myvarchar', 'myvarchardom', '_myvarchardom', 'int42') ORDER BY 1",
+    });
     try rejects("DROP FUNCTION myvarcharsend(myvarchar)", error.DependentObjects);
     const function_detail = db.messages.text(.detail);
     try check(std.mem.startsWith(u8, function_detail, "type myvarchar depends on function myvarcharsend(myvarchar)\n"));
     try check(std.mem.endsWith(u8, function_detail, "\ntype myvarchardom depends on function myvarcharsend(myvarchar)"));
     try rejects("DROP TYPE myvarchar", error.DependentObjects);
     try check(std.mem.indexOf(u8, db.messages.text(.detail), "\ntype myvarchardom depends on type myvarchar") != null);
-    try local("DROP TYPE myvarchar CASCADE");
-    try expectLocal("SELECT count(*) FROM pg_type WHERE typname IN ('myvarchar', 'myvarchardom', '_myvarchardom')", "0");
+    try run("DROP TYPE myvarchar CASCADE");
+    try expect("SELECT count(*) FROM pg_type WHERE typname IN ('myvarchar', 'myvarchardom', '_myvarchardom')", "0");
+    try sameState(&.{
+        "SELECT typname FROM pg_type WHERE typname IN ('myvarchar', 'myvarchardom', 'int42') ORDER BY 1",
+        "SELECT proname FROM pg_proc WHERE proname LIKE 'myvarchar%' OR proname = 'int42_in' ORDER BY 1",
+    });
 }
 
 pub fn main(init: std.process.Init) !void {

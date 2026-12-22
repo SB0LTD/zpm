@@ -205,6 +205,8 @@ pub const aggregate_language: u8 = 4;
 /// The "any" and internal pseudo-types (aggregate signatures).
 pub const any_oid: u32 = 2276;
 pub const internal_oid: u32 = 2281;
+/// cstring: a type input function's argument, an output function's result.
+pub const cstring_oid: u32 = 2275;
 
 /// LANGUAGE internal symbols (PostgreSQL's fmgr_builtins names, as
 /// pg_proc.prosrc spells them) and the SQL body each runs as here:
@@ -1381,6 +1383,17 @@ pub fn Catalog(comptime config: types.Config) type {
             return oid == any_oid or oid == internal_oid;
         }
 
+        /// LANGUAGE internal (and the regression helpers') routines may
+        /// take or return cstring and take internal, as CREATE FUNCTION
+        /// lets them (type I/O and support functions; round 16).
+        fn nativeLanguage(language: u8) bool {
+            return language == internal_language or (config.regress_helpers and language == regress_language);
+        }
+
+        fn nativePseudoType(oid: u32) bool {
+            return oid == cstring_oid or oid == internal_oid;
+        }
+
         fn knownType(oid: u32) bool {
             return types.typeFromOid(oid) != null or routine_types.regType(oid) != null or polymorphic.isPolymorphic(oid) or (oid >= 16384 and oid != 0xffffffff);
         }
@@ -1449,12 +1462,14 @@ pub fn Catalog(comptime config: types.Config) type {
                 } else try readName(&reader, &out.arg_names[index]);
                 out.arg_oids[index] = try reader.int(u32);
                 out.arg_typmods[index] = try reader.int(i32);
-                if (!knownType(out.arg_oids[index]) and !(out.kind == 'a' and pseudoAggregateType(out.arg_oids[index]))) return error.InvalidChangeRecord;
+                if (!knownType(out.arg_oids[index]) and !(out.kind == 'a' and pseudoAggregateType(out.arg_oids[index])) and
+                    !(nativeLanguage(out.language) and nativePseudoType(out.arg_oids[index]))) return error.InvalidChangeRecord;
             }
             out.return_oid = try reader.int(u32);
             out.return_typmod = try reader.int(i32);
             // record needs the extension (several OUT parameters).
-            if (out.return_oid != void_oid and out.return_oid != trigger_oid and out.return_oid != event_trigger_oid and out.return_oid != record_oid and !knownType(out.return_oid) and !(out.kind == 'a' and pseudoAggregateType(out.return_oid))) return error.InvalidChangeRecord;
+            if (out.return_oid != void_oid and out.return_oid != trigger_oid and out.return_oid != event_trigger_oid and out.return_oid != record_oid and !knownType(out.return_oid) and !(out.kind == 'a' and pseudoAggregateType(out.return_oid)) and
+                !(nativeLanguage(out.language) and nativePseudoType(out.return_oid))) return error.InvalidChangeRecord;
             if (out.kind == 'p' and out.return_oid != void_oid and out.return_oid != record_oid) return error.InvalidChangeRecord;
             out.body.len = try readText(&reader, &out.body.bytes);
             // LANGUAGE internal (B11 wave 6): a known built-in symbol.
