@@ -6509,7 +6509,13 @@ pub fn Database(comptime config: Config) type {
         fn statementBody(self: *Self, slot: u16, source: []const u8, result: *Result, options: StatementOptions) Error!void {
             if (options.mode == .standard and self.dialect == .postgres and !options.@"resume") {
                 var list: DropList = .{};
-                if (try splitDropList(source, &list)) return self.dropList(slot, source, &list, result, options);
+                if (try splitDropList(source, &list)) {
+                    if (list.concurrently) {
+                        self.clearMessages();
+                        return self.raiseWith(error.UnsupportedStatement).message("DROP INDEX CONCURRENTLY does not support dropping multiple objects", .{}).raise();
+                    }
+                    return self.dropList(slot, source, &list, result, options);
+                }
             }
             if (!options.@"resume") self.clearMessages();
             self.activity_query = source;
@@ -9268,6 +9274,8 @@ pub fn Database(comptime config: Config) type {
             tail_start: usize = 0,
             items: [config.drop_list_items][2]usize = undefined,
             count: usize = 0,
+            /// DROP INDEX CONCURRENTLY with several names (refused).
+            concurrently: bool = false,
         };
 
         /// Two DROP list items naming the same object: equal text, with
@@ -9358,8 +9366,8 @@ pub fn Database(comptime config: Config) type {
             list.items[list.count] = .{ item_start, last_end };
             list.count += 1;
             // PostgreSQL: "DROP INDEX CONCURRENTLY does not support dropping
-            // multiple objects" (0A000).
-            if (concurrently) return error.UnsupportedStatement;
+            // multiple objects" (0A000; RemoveObjects).
+            list.concurrently = concurrently;
             return true;
         }
 

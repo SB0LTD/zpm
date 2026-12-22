@@ -608,7 +608,7 @@ fn dropLists() !void {
     try fails("SELECT g1()", error.UndefinedFunction, null);
     try exec("CREATE INDEX dc_i ON dc (id)");
     try exec("CREATE INDEX dc_j ON dc (p)");
-    try fails("DROP INDEX CONCURRENTLY dc_i, dc_j", error.UnsupportedStatement, null);
+    try fails("DROP INDEX CONCURRENTLY dc_i, dc_j", error.UnsupportedStatement, "DROP INDEX CONCURRENTLY does not support dropping multiple objects");
     try exec("DROP INDEX dc_i, dc_j");
     try exec("CREATE VIEW v1 AS SELECT * FROM dc");
     try exec("CREATE VIEW v2 AS SELECT * FROM v1");
