@@ -1585,7 +1585,21 @@ fn partitionedKeysAdded() !void {
     try run("CREATE TABLE pkq1 (a int NOT NULL, b int, UNIQUE (a, b)) PARTITION BY RANGE (a, b)");
     try rejectsSaying("ALTER TABLE pkq ATTACH PARTITION pkq1 FOR VALUES FROM (1) TO (1000)", error.UnsupportedStatement, "unique constraint on partitioned table must include all partitioning columns",
         "UNIQUE constraint on table \"pkq1\" lacks column \"b\" which is part of the partition key.", "SELECT count(*) FROM pg_inherits WHERE inhrelid = 'pkq1'::regclass", "0");
-    try sameState(&.{ keys, "SELECT conname FROM pg_constraint WHERE conrelid = 'pku'::regclass ORDER BY 1" });
+    // With partitions: each gets the key (an equal one it has is kept);
+    // their rows are checked (constraints.out cnn2_parted).
+    try run("CREATE TABLE pkr (a int) PARTITION BY LIST (a)");
+    try run("CREATE TABLE pkr1 PARTITION OF pkr FOR VALUES IN (1, NULL)");
+    try run("INSERT INTO pkr1 VALUES (NULL)");
+    try rejectsSaying("ALTER TABLE pkr ADD PRIMARY KEY (a)", error.NotNullViolation, "column \"a\" of relation \"pkr1\" contains null values", null,
+        "SELECT count(*) FROM pg_constraint WHERE contype = 'p' AND conrelid::regclass::text LIKE 'pkr%'", "0");
+    try run("DELETE FROM pkr1");
+    try run("CREATE TABLE pkr2 PARTITION OF pkr FOR VALUES IN (2)");
+    try run("ALTER TABLE pkr2 ADD PRIMARY KEY (a)");
+    try run("ALTER TABLE pkr ADD PRIMARY KEY (a)");
+    try expect("SELECT conrelid::regclass::text, conname FROM pg_constraint WHERE contype = 'p' AND conrelid::regclass::text LIKE 'pkr%' ORDER BY 1", "pkr|pkr_pkey;pkr1|pkr1_pkey;pkr2|pkr2_pkey");
+    try run("INSERT INTO pkr VALUES (1)");
+    try rejects("INSERT INTO pkr VALUES (1)", error.PrimaryKeyViolation, "SELECT count(*) FROM pkr", "1");
+    try sameState(&.{ keys, "SELECT conname FROM pg_constraint WHERE conrelid = 'pku'::regclass ORDER BY 1", "SELECT conrelid::regclass::text, conname FROM pg_constraint WHERE contype = 'p' ORDER BY 1, 2" });
 }
 
 pub fn main() !void {

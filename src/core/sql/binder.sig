@@ -26256,7 +26256,8 @@ pub fn Binder(comptime config: types.Config) type {
                 // partitioned table without partitions (DefineIndex).
                 .add_constraint => |constraint_index| switch (alter.constraints[constraint_index].kind) {
                     .check, .foreign => true,
-                    .primary, .unique, .exclusion => !hasChildren(context, context.tables[index].oid),
+                    .primary, .unique => !alter.only or !hasChildren(context, context.tables[index].oid),
+                    .exclusion => !hasChildren(context, context.tables[index].oid),
                 },
                 // Foreign keys only (42809 for other kinds when bound).
                 .alter_enforced, .alter_deferrable => true,
@@ -26387,8 +26388,10 @@ pub fn Binder(comptime config: types.Config) type {
                 .add_constraint => |constraint_index| {
                     const definition = &alter.constraints[constraint_index];
                     if (definition.kind == .check and !definition.no_inherit and !alter.only and hasChildren(context, entry.oid)) out.family_type = true;
-                    // A PRIMARY KEY's NOT NULL reaches the children.
+                    // A PRIMARY KEY's NOT NULL reaches the children; a
+                    // partitioned table's key reaches its partitions.
                     if (definition.kind == .primary and entry.relkind == 'r' and !alter.only and hasChildren(context, entry.oid)) out.family_type = true;
+                    if ((definition.kind == .primary or definition.kind == .unique) and entry.relkind == 'p' and !alter.only and hasChildren(context, entry.oid)) out.family_type = true;
                     // A partitioned table's foreign key goes to every
                     // partition (ONLY is refused when bound).
                     if (definition.kind == .foreign and entry.relkind == 'p' and !alter.only and hasChildren(context, entry.oid)) out.family_type = true;
@@ -26811,8 +26814,15 @@ pub fn Binder(comptime config: types.Config) type {
                                 const position = alterColumn(out, toName(context, ident).slice()) orelse continue;
                                 try setNotNull(context, false, &context.tables[found.slot], out, position, null, false, false, .set);
                             }
+                        }
+                        // A partitioned table's key: each partition attaches
+                        // an equal key of its own or gets one named after it
+                        // (DefineIndex recursing), checked over its rows.
+                        if ((definition.kind == .primary or definition.kind == .unique) and context.tables[found.slot].relkind == 'p') {
+                            try addMemberKey(context, definition, entry, out);
                             continue;
                         }
+                        if (definition.kind == .primary) continue;
                         if (definition.kind != .check or definition.no_inherit) continue;
                         const text = definition.expression.slice(context.source);
                         const root = &context.tables[found.slot];
@@ -26876,7 +26886,7 @@ pub fn Binder(comptime config: types.Config) type {
                         var retyped = false;
                         for (context.pool.actionsOf(alter.actions)) |*other| retyped = retyped or other.* == .alter_type;
                         if (context.dialect != .postgres or retyped or
-                            (entry.relkind == 'p' and hasChildren(context, entry.oid))) return error.UnsupportedStatement;
+                            (entry.relkind == 'p' and alter.only and hasChildren(context, entry.oid))) return error.UnsupportedStatement;
                         if (definition.usingIndex(context.pool) == null) if (definition.name) |ident| if (indexNameTaken(context, entry.namespace, toName(context, ident).slice())) return error.TableExists;
                         // index_check_primary_key (42P16).
                         for (out.columns[0..out.count]) |*column| if (column.primary_key) return fail(context, error.InvalidTableDefinition).message("multiple primary keys for table \"{s}\" are not allowed", .{out.name.slice()}).raise();
@@ -28533,6 +28543,42 @@ pub fn Binder(comptime config: types.Config) type {
         fn validateNotNull(out: *AlterTable, position: usize) void {
             out.columns[position].not_null_invalid = false;
             out.check_not_null[position] = true;
+        }
+
+        /// A partition's copy of the PRIMARY KEY / UNIQUE constraint its
+        /// partitioned table adds: an equal key it has already is kept
+        /// (attached), else one named after the partition is added and
+        /// checked over its rows; a partitioned partition's own key must
+        /// be covered too.
+        fn addMemberKey(context: *const Context, definition: *const Ast.ConstraintDef, entry: *const S.Table, out: *AlterTable) Error!void {
+            if (definition.without_overlaps or definition.usingIndex(context.pool) != null) return error.UnsupportedStatement;
+            var wanted: [S.key_capacity]S.ColumnNumber = undefined;
+            var count: usize = 0;
+            for (context.pool.namesOf(definition.columns)) |ident| {
+                if (count == wanted.len) return error.ColumnCapacity;
+                wanted[count] = @intCast(alterColumn(out, toName(context, ident).slice()) orelse return error.ColumnNotFound);
+                count += 1;
+            }
+            if (definition.includes.len == 0) {
+                if (definition.kind == .primary and count == 1 and out.columns[wanted[0]].primary_key) return;
+                for (out.constraints[0..out.constraint_count]) |*own| {
+                    if ((own.kind == .primary or own.kind == .unique) and own.nulls_not_distinct == definition.nulls_not_distinct and
+                        std_eql(S.ColumnNumber, own.keyColumns(), wanted[0..count])) return;
+                }
+            }
+            var copy = definition.*;
+            copy.name = null;
+            const added = out.constraint_count;
+            var was_not_null: std.StaticBitSet(config.columns) = .empty;
+            for (out.columns[0..out.count], 0..) |*column, position| if (column.not_null) was_not_null.set(position);
+            const draft: TableDraft = .{ .name = out.name, .namespace = entry.namespace, .columns = out.columns[0..out.count], .constraints = &out.constraints, .constraint_count = &out.constraint_count };
+            try bindTableConstraints(context, (&copy)[0..1], &draft, true);
+            if (out.constraint_count != added + 1) return error.UnsupportedStatement;
+            if (entry.relkind == 'p') try partitionedConstraints(context, out.name.slice(), out.columns[0..out.count], out.constraints[added .. added + 1], &entry.partition);
+            for (out.columns[0..out.count], 0..) |*after, column| {
+                if (after.not_null and !was_not_null.isSet(column)) out.check_not_null[column] = true;
+            }
+            out.check_constraint[added] = true;
         }
 
         /// MergeConstraintsIntoExisting: a child's NOT VALID not-null
