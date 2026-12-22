@@ -1494,7 +1494,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .int4mul => {
                     // int4mul: "integer out of range" (22003) on overflow.
                     const product = @as(i64, cells[0].integer) * @as(i64, cells[1].integer);
-                    if (product < -2147483648 or product > 2147483647) return error.IntegerOverflow;
+                    if (product < -2147483648 or product > 2147483647) return describe(ctx, error.IntegerOverflow, "integer out of range", .{});
                     return .{ .integer = product };
                 },
                 .uuid_extract_version => return if (uuidVersion(&cells[0].uuid)) |version| .{ .integer = version } else .null_value,
