@@ -28809,10 +28809,76 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn dependencyRow(sink: *X.RowSink, class: u32, object: u32, referenced_class: u32, referenced_object: u32, referenced_subobject: i64, kind: u8) Error!void {
+            return dependencyRowSub(sink, class, object, 0, referenced_class, referenced_object, referenced_subobject, kind);
+        }
+
+        /// A pg_depend row whose dependent is a sub-object (a column).
+        fn dependencyRowSub(sink: *X.RowSink, class: u32, object: u32, subobject: i64, referenced_class: u32, referenced_object: u32, referenced_subobject: i64, kind: u8) Error!void {
             try sink.add(&.{
-                intCell(class), intCell(object), intCell(0), intCell(referenced_class),
+                intCell(class), intCell(object), intCell(subobject), intCell(referenced_class),
                 intCell(referenced_object), intCell(referenced_subobject), .{ .pg_internal_char = kind },
             });
+        }
+
+        /// pg_depend rows of a table's partitioning, inheritance and
+        /// secondary indexes: StorePartitionKey (key columns internal to
+        /// the table), StoreCatalogInheritance1 (a partition 'a' on its
+        /// parent, an inheritance child 'n') and index_create (an index
+        /// 'a' on its simply referenced columns, or the whole table
+        /// without one, then on the columns its expressions and its
+        /// predicate read; an index partition 'P' on its parent index and
+        /// 'S' on its table).
+        noinline fn relationStructureDependencies(self: *const Self, session_values: *const value_module.Session, snapshot: Snapshot, pool: *A.Pool, slot: usize, sink: *X.RowSink) Error!void {
+            const relation = CO.class_relation;
+            const table = &self.tables[slot];
+            if (table.relkind == 'p') for (table.partition.keyColumns()) |column| {
+                if (column == S.expression_key or column >= table.column_count) continue;
+                try dependencyRowSub(sink, relation, table.oid, @as(i64, column) + 1, relation, table.oid, 0, 'i');
+            };
+            var parents: [1 + S.more_parent_capacity]u32 = undefined;
+            for (S.parentsOf(table, &parents)) |parent| {
+                if (self.visibleTableSlot(parent, snapshot) == null) continue;
+                try dependencyRow(sink, relation, table.oid, relation, parent, 0, if (table.partition.bound != .none) 'a' else 'n');
+            }
+            for (table.indexes[0..table.index_count]) |*index| {
+                if (index.oid == 0) continue;
+                var simple: [config.columns]bool = @splat(false);
+                var any_simple = false;
+                for (index.keyColumns()) |column| if (column != S.expression_key and column < table.column_count) {
+                    simple[column] = true;
+                    any_simple = true;
+                };
+                for (index.includes[0..index.include_count]) |column| if (column < table.column_count) {
+                    simple[column] = true;
+                    any_simple = true;
+                };
+                if (any_simple) {
+                    for (simple[0..table.column_count], 1..) |yes, number| if (yes)
+                        try dependencyRow(sink, relation, index.oid, relation, table.oid, @intCast(number), 'a');
+                } else try dependencyRow(sink, relation, index.oid, relation, table.oid, 0, 'a');
+                if (self.indexParent(index.oid, snapshot)) |parent| {
+                    try dependencyRow(sink, relation, index.oid, relation, parent, 0, 'P');
+                    try dependencyRow(sink, relation, index.oid, relation, table.oid, 0, 'S');
+                }
+                // recordDependencyOnSingleRelExpr: the expressions, then
+                // the predicate, each its own set of columns.
+                for ([_][]const u8{ index.expressions.slice(), index.predicate.slice() }) |text| {
+                    if (text.len == 0) continue;
+                    var read: [config.columns]bool = @splat(false);
+                    var parts = std.mem.splitScalar(u8, text, 0);
+                    while (parts.next()) |part| {
+                        const mark = pool.len;
+                        defer pool.len = mark;
+                        const context: B.Context = .{ .source = part, .tables = self.tables[0..],
+                            .catalog = &self.catalog, .snapshot = snapshot, .pool = pool, .legacy = false,
+                            .dialect = .postgres, .session = session_values, .routines = &self.objects };
+                        const seen = B.generatedColumnDependencies(&context, slot) catch continue;
+                        for (seen[0..table.column_count], read[0..table.column_count]) |yes, *column| column.* = column.* or yes;
+                    }
+                    for (read[0..table.column_count], 1..) |yes, number| if (yes)
+                        try dependencyRow(sink, relation, index.oid, relation, table.oid, @intCast(number), 'a');
+                }
+            }
         }
 
         fn singleCatalogArray(data_type: DataType, value: i64) Error!V.Cell {
@@ -28923,6 +28989,17 @@ pub fn Database(comptime config: Config) type {
                         try dependencyRow(sink, constraint_class, table.primary_constraint_oid, relation, table.oid, @as(i64, column) + 1, 'a');
                     }
                 }
+                // index_constraint_create: a UNIQUE or EXCLUDE constraint's
+                // index is internal to it, the constraint 'a' on its key
+                // columns.
+                for (table.constraints[0..table.constraint_count]) |*item| {
+                    if ((item.kind != .unique and item.kind != .exclusion) or item.oid == 0) continue;
+                    const index = index_catalog.uniqueIndexOid(item.oid);
+                    if (index == 0) continue;
+                    try dependencyRow(sink, relation, index, constraint_class, item.oid, 0, 'i');
+                    for (item.keyColumns()) |column| if (column < table.column_count)
+                        try dependencyRow(sink, constraint_class, item.oid, relation, table.oid, @as(i64, column) + 1, 'a');
+                }
                 for (table.constraints[0..table.constraint_count]) |*item| {
                     if (item.kind != .foreign or item.oid == 0) continue;
                     if (self.visibleTableSlot(item.ref_oid, snapshot) == null) continue;
@@ -28935,6 +29012,7 @@ pub fn Database(comptime config: Config) type {
                     const index = self.referencedConstraintIndex(item, snapshot);
                     if (index != 0) try dependencyRow(sink, constraint_class, item.oid, relation, index, 0, 'n');
                 }
+                try self.relationStructureDependencies(session_values, snapshot, pool, found.slot, sink);
             }
             // makeOperatorDependencies: the namespace, the argument and
             // result types and the functions, except pinned (built-in)

@@ -644,6 +644,7 @@ pub fn main(init: std.process.Init) !void {
     try collationMetadata();
     try accessMethodObjects();
     try builtinLeakproof();
+    try indexDependencies();
     var buffer: [160]u8 = undefined;
     const report = try std.fmt.bufPrint(&buffer, "{{\"suite\":\"sql-catalog\",\"pass\":true,\"assertions\":{d},\"database_bytes\":{d}}}\n", .{ assertions, DB.storageBytes() });
     try std.Io.File.stdout().writeStreamingAll(init.io, report);
@@ -654,4 +655,24 @@ pub fn main(init: std.process.Init) !void {
 fn builtinLeakproof() !void {
     try expect("SELECT proname, proleakproof FROM pg_proc WHERE oid IN (65, 177, 295) ORDER BY oid", "int4eq|t;int4pl|f;float8lt|t");
     try expect("SELECT count(*) FROM pg_proc WHERE proleakproof AND pronargs = 0", "0");
+}
+
+/// pg_depend rows of secondary indexes, UNIQUE constraint indexes,
+/// partition keys, partitions and index partitions (index_create,
+/// StorePartitionKey, StoreCatalogInheritance1; create_index.out).
+fn indexDependencies() !void {
+    try run("CREATE TABLE dep_t (c1 int, c2 int, CONSTRAINT dep_u UNIQUE (c2))");
+    try run("CREATE INDEX dep_i2 ON dep_t (c2)");
+    try run("CREATE INDEX dep_i3 ON dep_t (abs(c1))");
+    try run("CREATE INDEX dep_i4 ON dep_t (c1, c1, c2) WHERE c2 > 0");
+    try expect("SELECT objid::regclass, refobjsubid, deptype FROM pg_depend WHERE classid = 'pg_class'::regclass AND objid IN ('dep_i2'::regclass, 'dep_i3'::regclass, 'dep_i4'::regclass) ORDER BY objid::regclass::text, refobjsubid",
+        "dep_i2|2|a;dep_i3|0|a;dep_i3|1|a;dep_i4|1|a;dep_i4|2|a;dep_i4|2|a");
+    try expect("SELECT deptype FROM pg_depend WHERE objid = 'dep_u'::regclass AND refclassid = 'pg_constraint'::regclass", "i");
+    try run("CREATE TABLE dep_p (a int, b int) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE dep_p1 PARTITION OF dep_p FOR VALUES FROM (0) TO (10)");
+    try run("CREATE INDEX dep_pi ON dep_p (b)");
+    try expect("SELECT objsubid, refobjid::regclass, deptype FROM pg_depend WHERE classid = 'pg_class'::regclass AND objid = 'dep_p'::regclass AND refclassid = 'pg_class'::regclass", "1|dep_p|i");
+    try expect("SELECT objsubid, refobjid::regclass, deptype FROM pg_depend WHERE classid = 'pg_class'::regclass AND objid = 'dep_p1'::regclass AND refclassid = 'pg_class'::regclass", "0|dep_p|a");
+    try expect("SELECT refobjid::regclass, refobjsubid, deptype FROM pg_depend WHERE objid = 'dep_p1_b_idx'::regclass ORDER BY deptype, refobjid::regclass::text",
+        "dep_pi|0|P;dep_p1|0|S;dep_p1|2|a");
 }
