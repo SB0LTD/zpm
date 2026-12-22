@@ -26504,7 +26504,16 @@ pub fn Binder(comptime config: types.Config) type {
                         .mysql_auto_increment => return error.UnsupportedStatement,
                         else => {},
                     }
-                    if (definition.primary_key) return error.UnsupportedStatement;
+                    // ADD COLUMN ... PRIMARY KEY (transformColumnDefinition's
+                    // index): a key of the table's own, outside families.
+                    if (definition.primary_key) {
+                        if (context.dialect != .postgres or context.family_target != null or entry.relkind != 'r' or entry.parent != 0 or hasChildren(context, entry.oid))
+                            return error.UnsupportedStatement;
+                        for (out.columns[0..out.count]) |*other| if (other.primary_key) return multiplePrimaryKeys(context, out.name.slice());
+                        for (out.constraints[0..out.constraint_count]) |*constraint| if (constraint.kind == .primary or (constraint.kind == .exclusion and constraint.period == 'p'))
+                            return multiplePrimaryKeys(context, out.name.slice());
+                        if (out.constraint_count == config.table_constraints) return over(context, .table_constraints, error.ColumnCapacity);
+                    }
                     const text = definition.expression.slice(context.source);
                     if (text.len > config.text_bytes) return error.TextCapacity;
                     column.expression.len = text.len;
@@ -26567,6 +26576,17 @@ pub fn Binder(comptime config: types.Config) type {
                             const root_name = if (definition.not_null_name) |ident| toName(context, ident) else objectName(context.tables[found.slot].name.slice(), name.slice(), "not_null");
                             column.not_null_name = childNotNullName(out.name, name, root_name);
                         }
+                    }
+                    if (definition.primary_key) {
+                        // The key's column is NOT NULL; the index is named
+                        // `<table>_pkey` (ChooseRelationName).
+                        column.not_null = true;
+                        column.primary_key = true;
+                        var key: S.Constraint = .{ .kind = .primary, .name = objectName(out.name.slice(), "", "pkey"), .column_count = 1 };
+                        key.columns[0] = @intCast(out.count);
+                        out.constraints[out.constraint_count] = key;
+                        out.check_constraint[out.constraint_count] = true;
+                        out.constraint_count += 1;
                     }
                     out.sources[out.count] = S.added_column;
                     out.check_not_null[out.count] = column.not_null;
@@ -26841,8 +26861,12 @@ pub fn Binder(comptime config: types.Config) type {
                     if (definition.kind == .primary) {
                         // An inheritance parent or child, or a partition,
                         // takes a key of its own; a partitioned table with
-                        // partitions would need one in each.
-                        if (context.dialect != .postgres or alter.actions.len != 1 or
+                        // partitions would need one in each. Other actions
+                        // of the statement apply in order (ATController),
+                        // a column type change aside.
+                        var retyped = false;
+                        for (context.pool.actionsOf(alter.actions)) |*other| retyped = retyped or other.* == .alter_type;
+                        if (context.dialect != .postgres or retyped or
                             (entry.relkind == 'p' and hasChildren(context, entry.oid))) return error.UnsupportedStatement;
                         if (definition.usingIndex(context.pool) == null) if (definition.name) |ident| if (indexNameTaken(context, entry.namespace, toName(context, ident).slice())) return error.TableExists;
                         // index_check_primary_key (42P16).
