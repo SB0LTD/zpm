@@ -1238,6 +1238,16 @@ const collation_scenario = [_]Step{
         .{ 1, "SELECT count(*) FROM pg_description WHERE description = 'temp comment'", "T:count;0 C:SELECT 1" },
         .{ 0, "\\unchanged", "" },
         .{ 1, "DROP COLLATION ucoll", "C:DROP COLLATION" },
+        // temp.sql: pg_temp first in the path makes current_schema()
+        // create the temporary schema (fetch_search_path), and PREPARE
+        // TRANSACTION then refuses (XACT_FLAGS_ACCESSEDTEMPNAMESPACE).
+        .{ 2, "\\disconnect", "" },
+        .{ 2, "\\connect", "" },
+        .{ 2, "SET search_path TO 'pg_temp'", "C:SET" },
+        .{ 2, "BEGIN", "C:BEGIN" },
+        .{ 2, "SELECT current_schema() ~ 'pg_temp' AS is_temp_schema", "T:is_temp_schema;t C:SELECT 1" },
+        .{ 2, "PREPARE TRANSACTION 'twophase_search'", "E:0A000" },
+        .{ 2, "RESET search_path", "C:RESET" },
 };
 
 /// Collations in pg_temp (checked against native PostgreSQL 18.7): made

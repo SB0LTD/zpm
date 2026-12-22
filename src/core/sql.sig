@@ -5726,6 +5726,7 @@ pub fn Database(comptime config: Config) type {
                 tx.statement_checks = false;
                 tx.constraints_all = null;
                 tx.xid_assigned = false;
+                tx.temp_namespace_accessed = false;
                 tx.structural = false;
                 tx.constraint_mode_count = 0;
                 tx.trigger_handled = @splat(0);
@@ -25679,13 +25680,22 @@ pub fn Database(comptime config: Config) type {
             var items = std.mem.splitSequence(u8, path, ", ");
             var count: usize = 0;
             var catalog_seen = false;
+            var temp_seen = false;
             // Listed schemas that exist, in order (ddl-dml: user schemas too).
             while (items.next()) |raw| {
                 var item = raw;
                 if (item.len >= 2 and item[0] == '"' and item[item.len - 1] == '"') item = item[1 .. item.len - 1];
-                if (count == names.len - 1) break;
+                if (count == names.len - 2) break;
                 const name: []const u8 = if (types.same(item, "pg_catalog")) "pg_catalog" else if (types.same(item, "public")) "public" else blk: {
-                    if (item.len == 0 or types.same(item, "pg_temp")) continue;
+                    if (item.len == 0) continue;
+                    if (types.same(item, "pg_temp")) {
+                        // The session's temporary schema where listed; as
+                        // the first (creation) schema fetch_search_path
+                        // creates it (AccessTempTableNamespace).
+                        const temp = self.pathTempSchema(count == 0) orelse continue;
+                        temp_seen = true;
+                        break :blk temp;
+                    }
                     const wanted = if (types.same(item, "$user")) (self.catalog_objects.roleName(self.session.role, self.seq_snap) orelse continue) else item;
                     const found = self.catalog.findSchema(wanted, self.seq_snap) orelse continue;
                     for (&self.schemas) |*schema| if (schema.live and schema.oid == found.oid) break :blk schema.name.slice();
@@ -25704,7 +25714,28 @@ pub fn Database(comptime config: Config) type {
                 names[0] = "pg_catalog";
                 count += 1;
             }
+            // An existing temporary schema not listed is searched first
+            // (recomputeNamespacePath).
+            if (implicit and !temp_seen) if (self.pathTempSchema(false)) |temp| {
+                var position = count;
+                while (position != 0) : (position -= 1) names[position] = names[position - 1];
+                names[0] = temp;
+                count += 1;
+            };
             return count;
+        }
+
+        /// The session's temporary schema's name for a search path; with
+        /// `create` (pg_temp is the creation schema) it is claimed first.
+        fn pathTempSchema(self: *Self, create: bool) ?[]const u8 {
+            var own = self.ownTempNamespace();
+            if (own == 0 and create) {
+                own = self.claimTempNamespace(self.seq_snap, true) catch return null;
+                if (self.seq_snap.epoch != 0 and self.active(self.seq_snap.slot)) self.txs[self.seq_snap.slot].temp_namespace_accessed = true;
+            }
+            const index = self.tempSpaceOf(own) orelse return null;
+            if (own == 0) return null;
+            return self.temp_spaces[index].slice();
         }
 
         /// Rows of the catalog-object system views.
@@ -39881,7 +39912,7 @@ pub fn Database(comptime config: Config) type {
         /// PREPARE TRANSACTION fails (0A000) after the transaction touched
         /// a temporary object.
         pub fn touchedTemporaryObjects(self: *const Self, slot: u16) bool {
-            return self.active(slot) and (self.touchedTemporary(slot) or self.temporaryCollationUse(slot, self.ownTempNamespace()));
+            return self.active(slot) and (self.txs[slot].temp_namespace_accessed or self.touchedTemporary(slot) or self.temporaryCollationUse(slot, self.ownTempNamespace()));
         }
 
         /// The transaction read or wrote a temporary relation (PostgreSQL's
