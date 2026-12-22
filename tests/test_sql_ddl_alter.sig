@@ -1246,7 +1246,13 @@ fn likeComments() !void {
     try expect("SELECT col_description('lall'::regclass, 1), col_description('lall'::regclass, 2), col_description('lall'::regclass, 3)", "NULL|A|B");
     try expect("SELECT col_description('lcom'::regclass, 1), col_description('lcom'::regclass, 2)", "A|B");
     try expect("SELECT count(*) FROM pg_description WHERE objoid = 'lnone'::regclass", "0");
-    try sameState(&.{"SELECT objsubid, description FROM pg_description WHERE objoid IN ('lall'::regclass, 'lcom'::regclass) ORDER BY objoid, objsubid"});
+    // Two LIKE ... INCLUDING COMMENTS: each source's column comments
+    // (create_table_like.out ctlt12_comments).
+    try run("CREATE TABLE lsrc2 (c text)");
+    try run("COMMENT ON COLUMN lsrc2.c IS 'C'");
+    try run("CREATE TABLE lboth (LIKE lsrc INCLUDING COMMENTS, LIKE lsrc2 INCLUDING COMMENTS)");
+    try expect("SELECT col_description('lboth'::regclass, 1), col_description('lboth'::regclass, 2), col_description('lboth'::regclass, 3)", "A|B|C");
+    try sameState(&.{"SELECT objsubid, description FROM pg_description WHERE objoid IN ('lall'::regclass, 'lcom'::regclass, 'lboth'::regclass) ORDER BY objoid, objsubid"});
 }
 
 /// varchar(n)[] messages: the element type's typmod.

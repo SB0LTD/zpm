@@ -386,6 +386,10 @@ pub fn Binder(comptime config: types.Config) type {
             like_index_first: u8 = 0,
             like_index_count: u8 = 0,
             like_indexes: bool = false,
+            /// A second LIKE ... INCLUDING COMMENTS source (0: none).
+            like_more_comments_from: u32 = 0,
+            like_more_index_first: u8 = 0,
+            like_more_indexes: bool = false,
             name: V.Name,
             columns: [config.columns]V.Column,
             count: usize,
@@ -24523,14 +24527,18 @@ pub fn Binder(comptime config: types.Config) type {
                         const before = out.count;
                         try bindLike(context, like, out);
                         // A second LIKE: its place counts the first's columns;
-                        // one source's comments are copied.
+                        // each source's comments are copied.
                         if (create.like_more) |*more| {
                             var second = more.*;
                             second.position += out.count - before;
                             const kept = .{ out.like_comments_from, out.like_index_first, out.like_index_count, out.like_indexes };
-                            if (second.comments and kept[0] != 0) return error.UnsupportedStatement;
                             try bindLike(context, &second, out);
-                            if (!second.comments) {
+                            if (second.comments and kept[0] != 0) {
+                                out.like_more_comments_from = out.like_comments_from;
+                                out.like_more_index_first = out.like_index_first;
+                                out.like_more_indexes = out.like_indexes;
+                            }
+                            if (!second.comments or kept[0] != 0) {
                                 out.like_comments_from = kept[0];
                                 out.like_index_first = kept[1];
                                 out.like_index_count = kept[2];

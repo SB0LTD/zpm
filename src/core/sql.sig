@@ -7008,7 +7008,8 @@ pub fn Database(comptime config: Config) type {
                     }
                     try self.temporaryView(definition, snap);
                     const created = try self.createTable(slot, definition, snap, source);
-                    if (definition.like_comments_from != 0) try self.copyLikeComments(slot, definition, snap);
+                    if (definition.like_comments_from != 0) try self.copyLikeComments(slot, definition, definition.like_comments_from, definition.like_index_first, definition.like_indexes, snap);
+                    if (definition.like_more_comments_from != 0) try self.copyLikeComments(slot, definition, definition.like_more_comments_from, definition.like_more_index_first, definition.like_more_indexes, snap);
                     // CREATE TABLE ... PARTITION OF: its indexes attach to
                     // the partitioned table's.
                     if (definition.extras.parent != 0 and definition.extras.partition.bound != .none) {
@@ -21680,12 +21681,12 @@ pub fn Database(comptime config: Config) type {
         /// LIKE ... INCLUDING COMMENTS: the source's column comments (by
         /// column name) and its primary key's and copied indexes' comments
         /// go to the new table (transformTableLikeClause).
-        fn copyLikeComments(self: *Self, slot: u16, create: *const B.Create, snap: Snapshot) Error!void {
+        fn copyLikeComments(self: *Self, slot: u16, create: *const B.Create, from: u32, index_first: u8, like_indexes: bool, snap: Snapshot) Error!void {
             const tx = &self.txs[slot];
             const after: Snapshot = .{ .csn = snap.csn, .slot = slot, .epoch = tx.epoch, .cid = tx.cid +% 1 };
             const found = self.catalog.findIn(create.namespace, create.name.slice(), after) orelse return;
             const table = &self.tables[found.slot];
-            const source_slot = self.visibleTableSlot(create.like_comments_from, snap) orelse return;
+            const source_slot = self.visibleTableSlot(from, snap) orelse return;
             const source = &self.tables[source_slot];
             for (0..self.catalog_objects.items.len) |index| {
                 const object = &self.catalog_objects.items[index];
@@ -21702,7 +21703,7 @@ pub fn Database(comptime config: Config) type {
                     } else continue;
                     key.target = table.oid;
                     key.sub = @intCast(position + 1);
-                } else if (object.sub != 0 or !create.like_indexes) {
+                } else if (object.sub != 0 or !like_indexes) {
                     continue;
                 } else if (S.keyed(source) and object.target == S.primaryIndexOid(source)) {
                     if (!S.keyed(table)) continue;
@@ -21711,7 +21712,7 @@ pub fn Database(comptime config: Config) type {
                     const position = for (source.indexes[0..source.index_count], 0..) |*entry, at| {
                         if (entry.oid == object.target) break at;
                     } else continue;
-                    const copied = create.like_index_first + position;
+                    const copied = index_first + position;
                     if (copied >= table.index_count) continue;
                     key.target = table.indexes[copied].oid;
                 }
