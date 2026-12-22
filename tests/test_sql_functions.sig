@@ -799,6 +799,17 @@ fn textcatSection() void {
     report("textcat",before);
 }
 
+// ---- int4mul (round 14, query lane: tsrf's int4mul(generate_series(1,2), 10)) --
+
+fn int4mulSection() void {
+    const before=begin("int4mul");
+    value("SELECT int4mul(6, 7)",23,"42");
+    row("SELECT int4mul(NULL, 2)",&.{null});
+    rows("SELECT int4mul(generate_series(1,2), 10)",&.{"10","20"});
+    rejects("SELECT int4mul(2147483647, 2)",error.IntegerOverflow,"integer out of range");
+    report("int4mul",before);
+}
+
 pub fn main(init:std.process.Init) !void {
     hashes();
     formats();
@@ -814,6 +825,7 @@ pub fn main(init:std.process.Init) !void {
     ftsHeadline();
     ftsOrder();
     textcatSection();
+    int4mulSection();
     var buffer:[160]u8=undefined;
     const line=try std.fmt.bufPrint(&buffer,"{{\"suite\":\"sql-functions\",\"pass\":{s},\"assertions\":{d},\"failures\":{d}}}\n",.{if(failures==0) "true" else "false",assertions,failures});
     try std.Io.File.stdout().writeStreamingAll(init.io,line);

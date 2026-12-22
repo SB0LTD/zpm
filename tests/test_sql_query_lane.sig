@@ -170,6 +170,15 @@ fn withQueries() !void {
     try fails("WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM x LIMIT 10 OFFSET 1) SELECT * FROM x", "OFFSET in a recursive query is not implemented", null, null);
     try fails("WITH t AS (INSERT INTO graph VALUES (9, 9, 'z')) SELECT * FROM t", "WITH query \"t\" does not have a RETURNING clause", null, null);
     try rows(head ++ "CYCLE f, t SET c USING p SELECT f, c FROM sg WHERE c ORDER BY f", &.{ "1|t", "2|t", "3|t" });
+    // The recursive term may read the cycle mark (with.sql: "redundant,
+    // but legal").
+    try rows("WITH RECURSIVE t AS (SELECT 0 AS x UNION ALL SELECT (x + 1) % 4 FROM t WHERE NOT is_cycle) CYCLE x SET is_cycle USING path SELECT * FROM t",
+        &.{ "0|f|{(0)}", "1|f|{(0),(1)}", "2|f|{(0),(1),(2)}", "3|f|{(0),(1),(2),(3)}", "0|t|{(0),(1),(2),(3),(0)}" });
+    // A recursive term reading an endless nested recursive WITH query: the
+    // outer LIMIT bounds both (with.sql's sub-WITH corner case; PostgreSQL
+    // pulls each recursive union lazily).
+    try rows("WITH RECURSIVE q AS (SELECT f FROM graph UNION ALL (WITH RECURSIVE x AS (SELECT f FROM graph UNION ALL (SELECT * FROM q UNION ALL SELECT * FROM x)) SELECT * FROM x)) SELECT * FROM q LIMIT 12",
+        &.{ "1", "2", "3", "1", "2", "3", "1", "2", "3", "1", "2", "3" });
 }
 
 fn exponents() !void {

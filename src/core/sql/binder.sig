@@ -540,6 +540,9 @@ pub fn Binder(comptime config: types.Config) type {
                 if (source.table) |table| rel.name = context.tables[table].name;
                 if (source.view) |view| rel.name = literalName(@tagName(view));
                 if (source.cte != no_cte) rel.name = plans.ctes[source.cte].name;
+                // A function in FROM / USING is named by its function
+                // (returning.sql: UPDATE foo ... FROM foo_f() WHERE foo_f.f1 = ...).
+                if (item.function != none) rel.name = toName(context, item.name);
                 if (item.alias) |alias| rel.name = toName(context, alias);
                 scope.rels[position + 1] = rel;
                 // The star output lists each item's columns in order; a
@@ -4636,6 +4639,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .xid8cmp => return builtinSignature(context, n, args[0..count], &[_]T{ .xid8, .xid8 }, .int4),
                 .gist_translate_cmptype_common => return builtinSignature(context, n, args[0..count], &[_]T{.int4}, .int2),
                 .textcat => return builtinSignature(context, n, args[0..count], &[_]T{ .text, .text }, .text),
+                .int4mul => return builtinSignature(context, n, args[0..count], &[_]T{ .int4, .int4 }, .int4),
                 // Extension functions (B11 wave 7).
                 .digest => {
                     if (count != 2) return error.UndefinedFunction;
@@ -16599,6 +16603,11 @@ pub fn Binder(comptime config: types.Config) type {
                 const def = &plansOf(context).ctes[rel.cte];
                 if (column == def.ord_column) def.ord_used = true;
                 if (column == def.path_column) def.path_used = true;
+                // The recursive term reading a pending sequence or path.
+                if (def.extras_pending and column >= def.user_columns) {
+                    def.ord_used = true;
+                    def.path_used = true;
+                }
             }
         }
 
@@ -18019,7 +18028,7 @@ pub fn Binder(comptime config: types.Config) type {
             _ = scope;
             if (rel.cte == no_cte) return;
             const def = &plansOf(context).ctes[rel.cte];
-            if (def.extras_pending) for (def.extras[0..def.extra_count]) |*extra| {
+            if (def.extras_pending and column < def.user_columns) for (def.extras[0..def.extra_count]) |*extra| {
                 if (types.same(extra.slice(), relationColumnName(context, rel, column))) return error.AmbiguousColumn;
             };
             if (!def.search and !def.cycle) return;
@@ -18642,6 +18651,26 @@ pub fn Binder(comptime config: types.Config) type {
                         def.extra_count += 2;
                     }
                     def.extras_pending = def.extra_count != 0;
+                    def.user_columns = p.count;
+                    // PostgreSQL's analyzeCTE adds the sequence, mark and
+                    // path columns before the recursive term is analyzed,
+                    // so the term may read them (`where not is_cycle`).
+                    // Their final positions and types (bindSearchCycle);
+                    // a mark typed by TO / DEFAULT stays unreadable here.
+                    if (def.extras_pending and cte.cycle.mark_value == none and p.count + def.extra_count <= config.columns) {
+                        try roomColumns(context, p, p.count + def.extra_count);
+                        var extra: usize = 0;
+                        if (cte.search.present) {
+                            pendingColumn(p, p.count, def.extras[extra], if (cte.search.breadth) types.record_type else types.arrayType(.record).?);
+                            extra += 1;
+                        }
+                        if (cte.cycle.present) {
+                            pendingColumn(p, p.count + extra, def.extras[extra], .boolean);
+                            pendingColumn(p, p.count + extra + 1, def.extras[extra + 1], types.record_array_type);
+                        }
+                        p.count += def.extra_count;
+                        p.width = p.count;
+                    }
                 }
                 plans.ctes[id].binding = .recursive;
                 plans.ctes[id].sublink_base = plans.sublink_depth;
@@ -18664,6 +18693,8 @@ pub fn Binder(comptime config: types.Config) type {
                     return builder.message("aggregate functions are not allowed in a recursive query's recursive term", .{}).raise();
                 }
                 plans.ctes[id].extras_pending = false;
+                p.count = plans.ctes[id].user_columns;
+                p.width = p.count;
                 const r = &plans.items[right];
                 if (r.count != p.count) return error.Syntax;
                 p.right = right;
@@ -19034,6 +19065,15 @@ pub fn Binder(comptime config: types.Config) type {
                 const link = if (column == def.link_column) try context.pool.add(.{ .kind = .column, .relation = @intCast(working), .column = def.self_column, .ty = .int8 }) else try context.pool.add(.{ .kind = .null_literal, .ty = extra.ty, .constant = true });
                 try appendColumn(context, right, link, extra.name, extra.ty);
             }
+        }
+
+        /// A SEARCH / CYCLE column the recursive term may read before
+        /// bindSearchCycle appends it for good.
+        fn pendingColumn(p: *Plan, column: usize, name: V.Name, ty: ast.Type) void {
+            p.targets[column] = none;
+            p.names[column] = name;
+            p.tys[column] = ty;
+            p.typmods[column] = -1;
         }
 
         fn hiddenName(comptime text: []const u8) V.Name {
