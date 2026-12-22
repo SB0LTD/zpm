@@ -44571,6 +44571,7 @@ pub fn Database(comptime config: Config) type {
                 if (R.classify(text) != null) {
                     var routine: R.Statement = undefined;
                     try R.parse(text, self.workspace.pool(), &routine);
+                    if (routine == .call) try self.sqlCallOutputs(definition, &routine.call, snap);
                     continue;
                 }
                 var parsed = P.parse(text, self.workspace.pool(), .standard) catch |err| {
@@ -44713,6 +44714,31 @@ pub fn Database(comptime config: Config) type {
             const context = std.fmt.bufPrint(&context_text, "SQL function \"{s}\" during startup", .{definition.name.slice()}) catch "";
             return self.raiseWith(error.InvalidFunctionDefinition).message("return type mismatch in function declared to return {s}", .{shown})
                 .detail("Function's final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING.", .{}).field(.context, context).raise();
+        }
+
+        /// check_sql_fn_statements: a SQL body may not CALL a procedure
+        /// with output arguments (0A000). The procedures of that name the
+        /// call's argument count fits (every parameter, OUT ones too) are
+        /// the candidates; one without outputs leaves it to the call.
+        noinline fn sqlCallOutputs(self: *Self, definition: *const RC.Routine, call: *const R.Call, snap: Snapshot) Error!void {
+            var path: [routine_path_capacity]u32 = undefined;
+            const path_len = try self.routineSearch(call.has_schema, call.schema, snap, &path);
+            var params: [config.routine_args]RC.Param = undefined;
+            var outputs = false;
+            for (self.objects.routines[0..self.objects.routines_end], 0..) |*routine, index| {
+                if (!routine.live or routine.kind != 'p' or !routine.stamp.visible(snap)) continue;
+                if (!types.same(routine.name.slice(), call.name.slice())) continue;
+                if (self.routineHidden(index, path[0..path_len], snap)) continue;
+                const count = RC.callParams(routine, true, &params);
+                if (call.arg_count > count or call.arg_count + routine.default_count < count) continue;
+                if (routine.out_count == 0) return;
+                outputs = true;
+            }
+            if (!outputs) return;
+            // sql_function_parse_error_callback's CONTEXT line.
+            var context_text: [config.name_bytes + 16]u8 = undefined;
+            const context = std.fmt.bufPrint(&context_text, "SQL function \"{s}\"", .{definition.name.slice()}) catch "";
+            return self.raiseWith(error.UnsupportedStatement).message("calling procedures with output arguments is not supported in SQL functions", .{}).field(.context, context).raise();
         }
 
         /// check_sql_fn_retval's 42P13 (round 2, routines lane).
@@ -45505,7 +45531,7 @@ pub fn Database(comptime config: Config) type {
                     _ = try self.sqlFunctionStatement(&frame, text_body[span.start..span.end], if (wanted) &capture else null, chosen, number);
                     if (wanted) for (0..routine.out_count) |output| {
                         const value: V.Cell = if (capture.rows == 0 or output >= capture.count) .null_value else capture.cells[output];
-                        frame.cells[outputVariable(routine, output)] = try self.castCell(value, if (output < capture.count) capture.tys[output] else .unknown, routine.out_oids[output], routine.out_typmods[output]);
+                        frame.cells[outputVariable(routine, output)] = try self.sqlOutputValue(value, if (output < capture.count) capture.tys[output] else .unknown, routine.out_oids[output], routine.out_typmods[output]);
                     };
                 }
             }
@@ -45531,6 +45557,32 @@ pub fn Database(comptime config: Config) type {
                 returned.typmods[output] = if (column.data_type == .record) routine.out_typmods[output] else column.typmod;
                 self.workspace.query.cells[output] = frame.cells[outputVariable(routine, output)];
             }
+        }
+
+        /// A SQL procedure's output from its final query: an anonymous row
+        /// (`SELECT ROW(1, 2)`) for a composite output converts field by
+        /// field, as check_sql_fn_retval coerces the row expression to the
+        /// output's type (create_procedure ptest4c; round 15); anything
+        /// else by assignment.
+        fn sqlOutputValue(self: *Self, value: V.Cell, from: types.Type, oid: u32, typmod: i32) Error!V.Cell {
+            if (value == .record and V.Records.typeOf(value.record.slice()) == types.record_oid) {
+                const column = self.columnOfOid(oid, typmod);
+                if (column.data_type == .record and column.typmod > 0) {
+                    const room = 16;
+                    var cells: [room]V.Cell = undefined;
+                    var tys: [room]types.Type = undefined;
+                    var reader = V.Records.Reader.init(value.record.slice());
+                    var field: V.Records.Field = .{};
+                    var count: usize = 0;
+                    while (reader.next(&field)) : (count += 1) {
+                        if (count == room) return self.castCell(value, from, oid, typmod);
+                        cells[count] = field.cell;
+                        tys[count] = types.typeOfData(field.data_type);
+                    }
+                    return self.compositeOfColumns(column.typmod, cells[0..count], tys[0..count]);
+                }
+            }
+            return self.castCell(value, from, oid, typmod);
         }
 
         /// A value of type `from` converted to type OID `oid` (assignment).

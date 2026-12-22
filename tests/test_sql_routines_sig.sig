@@ -1057,6 +1057,23 @@ fn recordSetCalls() !void {
     try run("DROP FUNCTION rs_sql(int, int, int), rs_pl(int)");
 }
 
+/// SQL procedures' outputs (create_procedure.sql ptest4b / ptest4c) and
+/// array_larger as an aggregate's state function (polymorphism.sql
+/// array_larger_accum), as in PostgreSQL 18.7 (round 15, plpgsql lane).
+fn sqlProcedureOutputs() !void {
+    try run("CREATE PROCEDURE pt4a(INOUT a int, INOUT b int) LANGUAGE SQL AS $$SELECT 1, 2$$");
+    try runRows("CALL pt4a(NULL, NULL)", "1|2");
+    try failsWith("CREATE PROCEDURE pt4b(INOUT b int, INOUT a int) LANGUAGE SQL AS $$CALL pt4a(a, b)$$", error.UnsupportedStatement, "calling procedures with output arguments is not supported in SQL functions");
+    try run("CREATE TYPE pt4_pair AS (q1 int8, q2 int8)");
+    try run("CREATE PROCEDURE pt4c(INOUT comp pt4_pair) LANGUAGE SQL AS $$SELECT ROW(1, 2)$$");
+    try runRows("CALL pt4c(NULL)", "(1,2)");
+    try run("DROP PROCEDURE pt4a, pt4c");
+    try run("DROP TYPE pt4_pair");
+    try run("CREATE AGGREGATE al_accum(anyarray) (sfunc = array_larger, stype = anyarray, initcond = '{}')");
+    try expect("SELECT al_accum(i)::text FROM (VALUES (ARRAY[1, 2]), (ARRAY[3, 4])) AS t(i)", "{3,4}");
+    try run("DROP AGGREGATE al_accum(anyarray)");
+}
+
 fn fixedClock() ?i64 {
     return 850735620123456;
 }
@@ -1075,6 +1092,7 @@ pub fn main() !void {
     try windowAggregates();
     try regTypeSignatures();
     try recordSetCalls();
+    try sqlProcedureOutputs();
     // ROWS FROM with one function is that function in FROM (round 2).
     try expect("SELECT * FROM ROWS FROM (generate_series(1, 3)) WITH ORDINALITY AS t(v, o)", "1|1;2|2;3|3");
     // Several functions zip their rows, the shorter NULL-padded.

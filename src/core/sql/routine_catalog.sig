@@ -308,6 +308,9 @@ const internal_routines = [_]Internal{
     .{ .symbol = "float8_accum", .body = "SELECT ARRAY[$1[1] + 1, $1[2] + $2, CASE WHEN $1[1] > 0 THEN $1[3] + ($2 * ($1[1] + 1) - ($1[2] + $2)) * ($2 * ($1[1] + 1) - ($1[2] + $2)) / ($1[1] * ($1[1] + 1)) ELSE 0 END]::float8[]" },
     .{ .symbol = "float8_avg", .body = "SELECT CASE WHEN $1[1] = 0 THEN NULL ELSE $1[2] / $1[1] END" },
     .{ .symbol = "array_append", .body = "SELECT array_append($1, $2)" },
+    // array_cmp's order: the larger / smaller whole array.
+    .{ .symbol = "array_larger", .body = "SELECT greatest($1, $2)" },
+    .{ .symbol = "array_smaller", .body = "SELECT least($1, $2)" },
 };
 
 /// The SQL body a LANGUAGE internal symbol runs as (null: unknown).
