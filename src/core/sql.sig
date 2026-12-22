@@ -48640,8 +48640,10 @@ pub fn Database(comptime config: Config) type {
                 const parsed_action = P.parse(text, self.workspace.pool(), .standard) catch continue;
                 if (parsed_action != .insert or parsed_action.insert.source != .values) continue;
                 const pool = self.workspace.pool();
-                // The RETURNING list reads the action's target.
-                const values_end = returningStart(text) orelse text.len;
+                // The RETURNING list and the ON CONFLICT clause read the
+                // action's target.
+                var values_end = returningStart(text) orelse text.len;
+                if (parsed_action.insert.conflict) |conflict| values_end = @min(values_end, conflict.at);
                 for (pool.nodes[0..pool.len]) |*n| {
                     if (n.kind != .column or n.qualifier.len != 0 or n.star or n.name.len == 0) continue;
                     if (n.name.span.start >= values_end) continue;
@@ -48691,9 +48693,20 @@ pub fn Database(comptime config: Config) type {
                     if (found.kind == 'S') break :blk 0;
                     break :blk self.tables[found.slot].column_count;
                 };
-                var width: usize = 0;
-                for (pool.returningOf(list.targets)) |item| width += if (item.star) target_width else 1;
                 const wanted = self.tables[table_index].column_count;
+                var width: usize = 0;
+                for (pool.returningOf(list.targets)) |item| {
+                    if (!item.star) {
+                        width += 1;
+                        continue;
+                    }
+                    // `old.*` / `new.*` stand for the rule relation's columns.
+                    const rule_row = item.expr != ast.none and pool.nodes[item.expr].qualifier.len != 0 and blk: {
+                        const qualifier = identName(text, pool.nodes[item.expr].qualifier);
+                        break :blk types.same(qualifier.slice(), "old") or types.same(qualifier.slice(), "new");
+                    };
+                    width += if (rule_row) wanted else target_width;
+                }
                 if (width > wanted) return self.raiseWith(error.InvalidObjectDefinition).message("RETURNING list has too many entries", .{}).raise();
                 if (width < wanted) return self.raiseWith(error.InvalidObjectDefinition).message("RETURNING list has too few entries", .{}).raise();
             }
