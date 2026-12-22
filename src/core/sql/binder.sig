@@ -13657,7 +13657,19 @@ pub fn Binder(comptime config: types.Config) type {
                     @memcpy(expressions.bytes[expressions.len..][0..text.len], text);
                     expressions.len += text.len;
                     try indexSystemColumns(context, text, entry);
-                    key_type = context.node(try bindIndexText(context, text, index, false)).ty;
+                    const root = try bindIndexText(context, text, index, false);
+                    key_type = context.node(root).ty;
+                    // ConstructTupleDescriptor's CheckAttributeType: an
+                    // anonymous record is no index column (42P16), named as
+                    // FigureIndexColname does.
+                    if (types.pseudoColumn(key_type, outputTypmod(context, root))) {
+                        var sub = context.*;
+                        sub.source = text;
+                        var buffer: V.Name = .{};
+                        const named = figure(&sub, root, &buffer);
+                        const label = if (named.strength == 0) "expr" else named.name;
+                        return fail(context, error.InvalidTableDefinition).message("column \"{s}\" has pseudo-type {s}", .{ label, if (key_type == .record) "record" else "record[]" }).raise();
+                    }
                 }
                 if (definition.key_count == S.key_capacity) return error.ColumnCapacity;
                 definition.opclasses[definition.key_count] = try resolveOpclass(context, create, element, key_type);

@@ -1155,6 +1155,8 @@ fn foreignKeyForms() !void {
     // create_index.out: system columns in index expressions and predicates.
     try rejectsSaying("CREATE INDEX ON ipk ((ctid >= '(1000,0)'))", error.UnsupportedStatement, "index creation on system columns is not supported", null, "SELECT count(*) FROM pg_class WHERE relname LIKE 'ipk_%' AND relkind = 'i'", "1");
     try rejectsSaying("CREATE INDEX ON ipk (id) WHERE ctid >= '(1000,0)'", error.UnsupportedStatement, "index creation on system columns is not supported", null, "SELECT count(*) FROM pg_class WHERE relname LIKE 'ipk_%' AND relkind = 'i'", "1");
+    // An anonymous record is no index column (CheckAttributeType, 42P16).
+    try rejectsSaying("CREATE INDEX ON ipk ((id + 1), (row(id, id)))", error.InvalidTableDefinition, "column \"row\" has pseudo-type record", null, "SELECT count(*) FROM pg_class WHERE relname LIKE 'ipk_%' AND relkind = 'i'", "1");
     // A self reference finds the table's own PRIMARY KEY (columns).
     try rejectsSaying("CREATE TABLE self (a int, b inet, c int, d inet, PRIMARY KEY (a, b), FOREIGN KEY (d, c) REFERENCES self)", error.TypeMismatch, "foreign key constraint \"self_d_c_fkey\" cannot be implemented", "Key columns \"d\" of the referencing table and \"a\" of the referenced table are of incompatible types: inet and integer.", "SELECT count(*) FROM pg_class WHERE relname = 'self'", "0");
     try run("CREATE TABLE self (a int, b int, c int, d int, PRIMARY KEY (a, b), FOREIGN KEY (c, d) REFERENCES self)");
