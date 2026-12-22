@@ -43800,11 +43800,36 @@ pub fn Database(comptime config: Config) type {
         fn leaveScope(self: *Self, scope: *const RoutineScope) void {
             if (!scope.active) return;
             if (scope.settings) {
-                self.sessionState().values = self.routine_saved[scope.level];
+                const state = self.sessionState();
+                var restored = self.routine_saved[scope.level];
+                keepPlainSets(state, &restored);
+                state.values = restored;
                 self.routine_configured -= 1;
             }
             self.routine_definer = scope.definer;
             self.installRole();
+        }
+
+        /// guc.c's AtEOXact_GUC at the exit of a routine with SET clauses:
+        /// a plain SET inside the call (GUC_SET over the clause's GUC_SAVE)
+        /// survives it, while the clauses and SET LOCAL are undone (guc.sql's
+        /// myfunc). A plain SET wrote the setting into `base` as well, so a
+        /// setting whose current value is base's is kept.
+        fn keepPlainSets(state: *Sess.State, restored: *Sess.Values) void {
+            const current = &state.values;
+            const base = &state.base;
+            inline for (.{ .search_path, .check_function_bodies, .row_security, .synchronize_seqscans, .restrict_nonsystem_relation_kind, .default_transaction_isolation, .default_transaction_read_only, .default_transaction_deferrable, .quote_all_identifiers, .default_text_search_config, .createrole_self_grant }) |which| {
+                var probe = base.*;
+                copySetting(state, &probe, current, which, "") catch unreachable;
+                if (std.meta.eql(probe, base.*)) copySetting(state, restored, current, which, "") catch unreachable;
+            }
+            for (&current.custom) |*entry| {
+                if (!entry.used) continue;
+                const name = state.customName(entry);
+                const index = base.findCustom(&state.custom_text, name) orelse continue;
+                if (!std.meta.eql(base.custom[index], entry.*)) continue;
+                copySetting(state, restored, current, .custom, name) catch {};
+            }
         }
 
         /// A routine's DEFAULT for input `input`, evaluated for a call.

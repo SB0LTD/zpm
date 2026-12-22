@@ -916,6 +916,15 @@ fn section_r13() !void {
         .{ "SELECT 'public.r13_nonexistent'::text::regclass", "E:42P01" },
         .{ "CREATE FUNCTION r14_error1(text) RETURNS text LANGUAGE sql AS $$ SELECT relname::text FROM pg_class c WHERE c.oid = $1::regclass $$", "C:CREATE FUNCTION" },
         .{ "SELECT r14_error1('r13_nonexistent.stuffs')", "E:3F000" },
+        // guc.sql's myfunc: a routine's SET clause and SET LOCAL end with
+        // the call; a plain SET inside it survives (AtEOXact_GUC).
+        .{ "SET work_mem = '3MB'", "C:SET" },
+        .{ "CREATE FUNCTION r14_gf(int) RETURNS text LANGUAGE plpgsql SET work_mem = '1MB' AS $$\nBEGIN\n  SET LOCAL work_mem = '2MB';\n  RETURN current_setting('work_mem');\nEND $$", "C:CREATE FUNCTION" },
+        .{ "SELECT r14_gf(0), current_setting('work_mem')", "T:r14_gf/25,current_setting/25;2MB|3MB C:SELECT 1" },
+        .{ "CREATE OR REPLACE FUNCTION r14_gf(int) RETURNS text LANGUAGE plpgsql SET work_mem = '1MB' AS $$\nBEGIN\n  SET work_mem = '2MB';\n  RETURN current_setting('work_mem');\nEND $$", "C:CREATE FUNCTION" },
+        .{ "SELECT r14_gf(0), current_setting('work_mem')", "T:r14_gf/25,current_setting/25;2MB|2MB C:SELECT 1" },
+        .{ "SELECT current_setting('work_mem')", "T:current_setting/25;2MB C:SELECT 1" },
+        .{ "RESET work_mem", "C:RESET" },
         .{ "CREATE FUNCTION r13_rw() RETURNS event_trigger LANGUAGE plpgsql AS $$\nBEGIN\n  RAISE NOTICE 'rewriting % %', pg_event_trigger_table_rewrite_oid()::regclass, pg_event_trigger_table_rewrite_reason();\nEND $$", "C:CREATE FUNCTION" },
         .{ "CREATE EVENT TRIGGER r13_rw ON table_rewrite EXECUTE FUNCTION r13_rw()", "C:CREATE EVENT TRIGGER" },
         .{ "CREATE TABLE r13rw (a int)", "C:CREATE TABLE" },
