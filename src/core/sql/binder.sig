@@ -20550,6 +20550,13 @@ pub fn Binder(comptime config: types.Config) type {
                 // the record-typed sequence and path columns are opaque.
                 const column_name = relationColumnName(context, rel, column);
                 if (column_name.len != 0 and column_name[0] == 0) continue;
+                // addRangeTableEntryForCTE: a reference from inside the
+                // query's own definition does not expand its SEARCH / CYCLE
+                // columns (p_dontexpand).
+                if (rel.cte != no_cte) {
+                    const def = &plansOf(context).ctes[rel.cte];
+                    if (def.extras_pending and column >= def.user_columns) continue;
+                }
                 try opaqueColumn(context, scope, rel, column);
                 if (skip_merged) for (scope.using[0..scope.using_count]) |*entry| {
                     if ((entry.left == index and entry.left_column == column) or (entry.right == index and entry.right_column == column)) continue :columns;

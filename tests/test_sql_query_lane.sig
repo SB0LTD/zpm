@@ -174,6 +174,11 @@ fn withQueries() !void {
     // but legal").
     try rows("WITH RECURSIVE t AS (SELECT 0 AS x UNION ALL SELECT (x + 1) % 4 FROM t WHERE NOT is_cycle) CYCLE x SET is_cycle USING path SELECT * FROM t",
         &.{ "0|f|{(0)}", "1|f|{(0),(1)}", "2|f|{(0),(1),(2)}", "3|f|{(0),(1),(2),(3)}", "0|t|{(0),(1),(2),(3),(0)}" });
+    // `*` over the query's own reference leaves its SEARCH / CYCLE
+    // columns out (with.sql "star expansion"; p_dontexpand).
+    try rows("with recursive a as (select 1 as b union all select * from a) cycle b set c using p select * from a", &.{ "1|f|{(1)}", "1|t|{(1),(1)}" });
+    try fails("with recursive x(col) as (select 1 union (with x as (select * from x) select * from x)) search depth first by col set seq select * from x",
+        "with a SEARCH or CYCLE clause, the recursive reference to WITH query \"x\" must be at the top level of its right-hand SELECT", null, null);
     // A recursive term reading an endless nested recursive WITH query: the
     // outer LIMIT bounds both (with.sql's sub-WITH corner case; PostgreSQL
     // pulls each recursive union lazily).
