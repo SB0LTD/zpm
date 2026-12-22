@@ -2309,12 +2309,22 @@ pub fn Values(comptime config: Config) type {
             /// because a parent has it (pg_attribute.attislocal false).
             /// attinhcount is derived from the current parents.
             inherited: bool = false,
+            /// NOT NULL ... NO INHERIT (pg_constraint.connoinherit).
+            not_null_no_inherit: bool = false,
+            /// conislocal / convalidated of the NOT NULL constraint, packed
+            /// into one byte (the column keeps its 128-byte size).
+            not_null_state: NotNullState = .{},
+        };
+
+        pub const NotNullState = packed struct(u8) {
             /// The NOT NULL constraint exists only because a parent's is
             /// inherited (pg_constraint.conislocal false; coninhcount is
             /// derived from the current parents).
-            not_null_inherited_only: bool = false,
-            /// NOT NULL ... NO INHERIT (pg_constraint.connoinherit).
-            not_null_no_inherit: bool = false,
+            inherited_only: bool = false,
+            /// NOT NULL ... NOT VALID (pg_constraint.convalidated false):
+            /// new rows are checked, existing ones not yet.
+            invalid: bool = false,
+            _: u6 = 0,
         };
 
         pub fn cellTag(data_type: DataType) CellTag {

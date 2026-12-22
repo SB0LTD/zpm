@@ -1020,9 +1020,10 @@ pub fn ChangeLog(comptime config: types.Config) type {
 
         /// A column's format-11 byte: 1 inherited only (attislocal false),
         /// 2 NOT NULL constraint inherited only (conislocal false), 4 NOT
-        /// NULL constraint NO INHERIT.
+        /// NULL constraint NO INHERIT, 8 NOT NULL constraint NOT VALID.
         fn columnInheritanceFlags(column: *const V.Column) u8 {
-            return @as(u8, @intFromBool(column.inherited)) | (@as(u8, @intFromBool(column.not_null_inherited_only)) << 1) | (@as(u8, @intFromBool(column.not_null_no_inherit)) << 2);
+            return @as(u8, @intFromBool(column.inherited)) | (@as(u8, @intFromBool(column.not_null_state.inherited_only)) << 1) | (@as(u8, @intFromBool(column.not_null_no_inherit)) << 2) |
+                (@as(u8, @intFromBool(column.not_null_state.invalid)) << 3);
         }
 
         /// Whether a definition needs format 11 (inheritance metadata).
@@ -3002,10 +3003,11 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 for (out.extras.parent_seqnos[0 .. @as(usize, count) + 1]) |*seqno| seqno.* = try reader.int(u8);
                 for (out.columns[0..out.count]) |*column| {
                     const flag = try reader.int(u8);
-                    if (flag > 7 or (flag & 6 != 0 and !column.not_null) or flag & 6 == 6) return error.InvalidChangeRecord;
+                    if (flag > 15 or (flag & 14 != 0 and !column.not_null) or flag & 6 == 6) return error.InvalidChangeRecord;
                     column.inherited = flag & 1 != 0;
-                    column.not_null_inherited_only = flag & 2 != 0;
+                    column.not_null_state.inherited_only = flag & 2 != 0;
                     column.not_null_no_inherit = flag & 4 != 0;
+                    column.not_null_state.invalid = flag & 8 != 0;
                 }
                 for (out.constraints[0..out.constraint_count]) |*constraint| {
                     const flags = try reader.int(u8);
@@ -3513,8 +3515,9 @@ pub fn ChangeLog(comptime config: types.Config) type {
                             const base = &db.tables[index];
                             if (vt.mutated or !vt.base or definition.primary_index_oid == 0 or
                                 // ATTACH PARTITION may give a plain table its parent's key (ddl-dml);
-                                // a child or partition keeping its parent may take one (round 7).
-                                base.relkind != 'r' or (base.parent != 0 and base.parent != definition.extras.parent) or
+                                // a child or partition keeping its parent may take one (round 7);
+                                // so may a partitioned table (DefineIndex; round 14).
+                                (base.relkind != 'r' and base.relkind != 'p') or (base.parent != 0 and base.parent != definition.extras.parent) or
                                 definition.constraint_count != base.constraint_count + 1 or definition.extras.index_count != vt.index_count or
                                 definition.count != vt.column_count or !types.same(definition.name.slice(), vt.name.slice()) or
                                 oidTaken(db, scratch, definition.primary_index_oid, 1)) return error.ChangeRecordConflict;

@@ -29633,7 +29633,7 @@ pub fn Database(comptime config: Config) type {
                             try self.constraintRow(sink, table, constraint.oid, constraint.name.slice(), constraint, constraint.kind, snapshot, pool);
                         }
                         if (table.relkind == 'r' or table.relkind == 'p') for (table.columns[0..table.column_count], 1..) |*column, attnum| {
-                            if (column.not_null) try notNullRow(sink, table, B.notNullName(table.name, column).slice(), attnum, notNullIsLocal(table, column), self.inheritedNotNullCount(table, column.name.slice(), snapshot), column.not_null_no_inherit);
+                            if (column.not_null) try notNullRow(sink, table, B.notNullName(table.name, column).slice(), attnum, notNullIsLocal(table, column), self.inheritedNotNullCount(table, column.name.slice(), snapshot), column.not_null_no_inherit, !column.not_null_state.invalid);
                         };
                     },
                     .pg_indexes => {
@@ -30512,13 +30512,13 @@ pub fn Database(comptime config: Config) type {
         /// inherited.
         fn notNullIsLocal(table: *const S.Table, column: *const V.Column) bool {
             if (table.parent != 0 and table.partition.bound != .none) return false;
-            return !column.not_null_inherited_only;
+            return !column.not_null_state.inherited_only;
         }
 
-        fn notNullRow(sink: *X.RowSink, table: *const S.Table, name: []const u8, attnum: usize, local: bool, inherited_count: u16, no_inherit: bool) Error!void {
+        fn notNullRow(sink: *X.RowSink, table: *const S.Table, name: []const u8, attnum: usize, local: bool, inherited_count: u16, no_inherit: bool, valid: bool) Error!void {
             try sink.add(&.{
                 intCell(notNullOid(table, attnum)), nameCell(name), intCell(table.namespace), .{ .pg_internal_char = 'n' },
-                boolCell(false), boolCell(false), boolCell(true), boolCell(true),
+                boolCell(false), boolCell(false), boolCell(true), boolCell(valid),
                 intCell(table.oid), intCell(0), intCell(0), intCell(0), intCell(0),
                 .{ .pg_internal_char = ' ' }, .{ .pg_internal_char = ' ' }, .{ .pg_internal_char = ' ' },
                 boolCell(local), intCell(inherited_count), boolCell(no_inherit), boolCell(false),
@@ -33845,9 +33845,10 @@ pub fn Database(comptime config: Config) type {
                         sub.row = old_cells;
                         const value = try E.eval(&sub, id);
                         // ATRewriteTable: a NOT NULL column whose new value
-                        // is NULL (23502, the column and the relation).
+                        // is NULL (23502, the column and the relation); a
+                        // NOT VALID constraint is not checked.
                         const stored = &copy.columns[column];
-                        if (value == .null_value and stored.not_null and stored.domain == 0)
+                        if (value == .null_value and stored.not_null and !stored.not_null_state.invalid and stored.domain == 0)
                             return self.raiseWith(error.NotNullViolation).message("column \"{s}\" of relation \"{s}\" contains null values", .{ stored.name.slice(), source.name.slice() })
                                 .schema(self.namespaceName(source.namespace)).table(source.name.slice()).column(stored.name.slice()).raise();
                         S.setVersionCell(copy, version, column, try VS.ownedCell(self, try D.storeValue(stored, value, &self.session)));
@@ -41625,7 +41626,16 @@ pub fn Database(comptime config: Config) type {
             if (count != prepared.count) return self.raiseWith(error.Syntax).message("wrong number of parameters for prepared statement \"{s}\"", .{name.slice()})
                 .detail("Expected {d} parameters but got {d}.", .{ prepared.count, count }).raise();
             params.* = .{ .count = prepared.count };
-            for (0..prepared.count) |position| params.types[position] = prepared.types[position];
+            // A regclass[] parameter (an oid[] marked regclass) takes its
+            // argument as text[], each element through regclassin.
+            var reg_arrays: [config.statement_parameters]bool = @splat(false);
+            for (0..prepared.count) |position| {
+                params.types[position] = prepared.types[position];
+                if (prepared.typmods[position] == ast.regclass_typmod and types.isArray(prepared.types[position])) {
+                    reg_arrays[position] = true;
+                    params.types[position] = types.arrayType(.text).?;
+                }
+            }
             if (prepared.count != 0) {
                 var context = self.bindContext(source, mode, snap);
                 context.plans = null;
@@ -41636,10 +41646,51 @@ pub fn Database(comptime config: Config) type {
                     var cell = try E.eval(&eval_context, ids[position]);
                     const ty = self.workspace.pool().nodes[ids[position]].ty;
                     if (cell != .null_value and ty != params.types[position]) cell = try Io.cast(cell, ty, params.types[position], -1, &self.session);
+                    if (reg_arrays[position]) {
+                        params.types[position] = prepared.types[position];
+                        if (cell != .null_value) cell = try self.regclassArray(cell, prepared.types[position]);
+                    }
                     self.param_values[position] = cell;
                 }
             }
             return prepared;
+        }
+
+        /// A text[] value read as regclass[] (array_in over regclassin):
+        /// each name becomes its relation's OID (42P01 when missing).
+        fn regclassArray(self: *Self, cell: Cell, oid_array: types.Type) Error!Cell {
+            if (cell != .array) return error.TypeMismatch;
+            var text: [config.text_bytes]u8 = undefined;
+            var len: usize = 0;
+            text[len] = '{';
+            len += 1;
+            var reader = V.Arrays.Reader.init(cell.array.slice());
+            var element: Cell = undefined;
+            var first = true;
+            while (reader.next(&element)) {
+                if (!first) {
+                    if (len + 1 > text.len) return error.TextCapacity;
+                    text[len] = ',';
+                    len += 1;
+                }
+                first = false;
+                var digits: [16]u8 = undefined;
+                const shown = if (element == .null_value) "NULL" else blk: {
+                    if (element != .text) return error.TypeMismatch;
+                    const name = element.text.slice();
+                    const oid = self.regclassOid(name, true) catch |err| {
+                        if (err != error.TableNotFound) return err;
+                        return self.raiseWith(error.TableNotFound).message("relation \"{s}\" does not exist", .{name}).raise();
+                    };
+                    break :blk std.fmt.bufPrint(&digits, "{d}", .{oid}) catch return error.TextCapacity;
+                };
+                if (len + shown.len + 1 > text.len) return error.TextCapacity;
+                @memcpy(text[len..][0..shown.len], shown);
+                len += shown.len;
+            }
+            text[len] = '}';
+            len += 1;
+            return Io.cast(nameCell(text[0..len]), .text, oid_array, -1, &self.session);
         }
 
         /// CREATE TABLE ... AS EXECUTE name(args) (ExecCreateTableAs over

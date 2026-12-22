@@ -662,7 +662,20 @@ fn multiActionKeys() !void {
     try expect("SELECT attnotnull FROM pg_attribute WHERE attrelid = 'pk_parent'::regclass AND attname = 'b'", "t");
     try expect("SELECT attnotnull FROM pg_attribute WHERE attrelid = 'pk_child'::regclass AND attname = 'b'", "t");
     try rejects("INSERT INTO pk_parent VALUES (2, 1)", error.PrimaryKeyViolation, "SELECT count(*) FROM pk_parent", "1");
-    try sameState(&.{ "SELECT f1, f2, f4 FROM ma ORDER BY f1", "SELECT * FROM pk_parent ORDER BY b" });
+    // ADD COLUMN ... PRIMARY KEY on a keyed table (alter_table.out).
+    try run("CREATE TABLE apk (test int)");
+    try run("INSERT INTO apk (test) VALUES (0)");
+    try run("ALTER TABLE apk ADD PRIMARY KEY (test)");
+    try rejectsSaying("ALTER TABLE apk ADD COLUMN test3 int PRIMARY KEY", error.InvalidTableDefinition, "multiple primary keys for table \"apk\" are not allowed", null,
+        "SELECT count(*) FROM pg_attribute WHERE attrelid = 'apk'::regclass AND attname = 'test3'", "0");
+    // ADD PRIMARY KEY with NOT NULL changes (alter_table.out atacc1).
+    try run("CREATE TABLE apk3 (a int NOT NULL, CHECK (a IS NOT NULL))");
+    try run("ALTER TABLE apk3 ALTER a DROP NOT NULL, ADD CONSTRAINT apk3_pk PRIMARY KEY (a)");
+    try expect("SELECT string_agg(attname || ':' || attnotnull::text, ',' ORDER BY attnum) FROM pg_attribute WHERE attrelid = 'apk3'::regclass AND attnum > 0", "a:true");
+    try run("CREATE TABLE apk4 (id int CONSTRAINT apk4_id_nn NOT NULL)");
+    try run("ALTER TABLE apk4 DROP CONSTRAINT apk4_id_nn, ADD PRIMARY KEY (id)");
+    try expect("SELECT conname, contype FROM pg_constraint WHERE conrelid = 'apk4'::regclass ORDER BY 1", "apk4_id_not_null|n;apk4_pkey|p");
+    try sameState(&.{ "SELECT f1, f2, f4 FROM ma ORDER BY f1", "SELECT * FROM pk_parent ORDER BY b", "SELECT * FROM apk", "SELECT conname FROM pg_constraint WHERE conrelid = 'apk3'::regclass ORDER BY 1" });
 }
 
 // ---- CREATE TABLE odds and ends (round 7) ------------------------------------
@@ -1471,11 +1484,127 @@ fn identityPartitions() !void {
     try expect("SELECT f1, f3 FROM pit3 ORDER BY f1", "1|1;2|2");
     try run("ALTER TABLE pit3 ALTER COLUMN f3 DROP IDENTITY");
     try rejects("INSERT INTO pit3_p1 (f1) VALUES (3)", error.NotNullViolation, "SELECT count(*) FROM pit3", "2");
+    // SET / DROP DEFAULT on a partitioned table (identity.out pitest1).
+    try rejectsSaying("ALTER TABLE pit ALTER COLUMN f3 SET DEFAULT 10000", error.Syntax, "column \"f3\" of relation \"pit\" is an identity column", null, "SELECT count(*) FROM pit", "2");
+    try run("ALTER TABLE pit ALTER COLUMN f2 SET DEFAULT 'dflt'");
+    try run("INSERT INTO pit_p1 (f1) VALUES (3)");
+    try run("INSERT INTO pit (f1) VALUES (4)");
+    try expect("SELECT f1, f2 FROM pit WHERE f1 > 2 ORDER BY f1", "3|dflt;4|dflt");
+    try run("ALTER TABLE pit ALTER COLUMN f2 DROP DEFAULT");
+    try run("INSERT INTO pit_p1 (f1) VALUES (5)");
+    try expect("SELECT f2 IS NULL FROM pit WHERE f1 = 5", "t");
     // EXCLUDE USING gist (c WITH &&) over a circle column (round 13).
     try run("CREATE TABLE exc_circle (c circle, EXCLUDE USING gist (c WITH &&))");
     try run("INSERT INTO exc_circle VALUES ('<(0,0),5>')");
     try rejects("INSERT INTO exc_circle VALUES ('<(3,0),1>')", error.ExclusionViolation, "SELECT count(*) FROM exc_circle", "1");
     try run("INSERT INTO exc_circle VALUES ('<(20,0),1>')");
+}
+
+// ---- NOT NULL ... NOT VALID (PostgreSQL 18.7 constraints.out, round 14) ----
+
+fn notNullNotValid() !void {
+    reset();
+    const info = "SELECT conrelid::regclass::text, conname, convalidated, conislocal, coninhcount FROM pg_constraint WHERE contype = 'n' AND conrelid::regclass::text LIKE 'nnv%' ORDER BY 1, 2";
+    try run("CREATE TABLE nnv (a int, b int)");
+    try run("INSERT INTO nnv VALUES (NULL, 1), (300, 3)");
+    try rejectsSaying("ALTER TABLE nnv ADD CONSTRAINT nn NOT NULL a", error.NotNullViolation, "column \"a\" of relation \"nnv\" contains null values", null, info, "");
+    try run("ALTER TABLE nnv ADD CONSTRAINT nn NOT NULL a NOT VALID");
+    try expect(info, "nnv|nn|f|t|0");
+    try expect("SELECT attnotnull FROM pg_attribute WHERE attrelid = 'nnv'::regclass AND attname = 'a'", "t");
+    // Even an invalid not-null forbids new nulls.
+    try rejects("INSERT INTO nnv VALUES (NULL, 4)", error.NotNullViolation, "SELECT count(*) FROM nnv", "2");
+    try rejectsSaying("ALTER TABLE nnv ADD CONSTRAINT nn1 NOT NULL a NOT VALID NO INHERIT", error.ObjectNotInPrerequisiteState, "cannot change NO INHERIT status of NOT NULL constraint \"nn\" on relation \"nnv\"",
+        "You might need to make the existing constraint inheritable using ALTER TABLE ... ALTER CONSTRAINT ... INHERIT.", info, "nnv|nn|f|t|0");
+    try rejectsSaying("ALTER TABLE nnv ADD CONSTRAINT nn NOT NULL a", error.ObjectNotInPrerequisiteState, "incompatible NOT VALID constraint \"nn\" on relation \"nnv\"",
+        "You might need to validate it using ALTER TABLE ... VALIDATE CONSTRAINT.", info, "nnv|nn|f|t|0");
+    try rejectsSaying("ALTER TABLE nnv ADD PRIMARY KEY (a)", error.ObjectNotInPrerequisiteState, "cannot create primary key on column \"a\"",
+        "The constraint \"nn\" on column \"a\" of table \"nnv\", marked NOT VALID, is incompatible with a primary key.", info, "nnv|nn|f|t|0");
+    try rejectsSaying("ALTER TABLE nnv ALTER COLUMN a ADD GENERATED ALWAYS AS IDENTITY", error.ObjectNotInPrerequisiteState, "incompatible NOT VALID constraint \"nn\" on relation \"nnv\"",
+        "You might need to validate it using ALTER TABLE ... VALIDATE CONSTRAINT.", info, "nnv|nn|f|t|0");
+    // SET NOT NULL and VALIDATE CONSTRAINT scan the rows.
+    try rejectsSaying("ALTER TABLE nnv ALTER a SET NOT NULL", error.NotNullViolation, "column \"a\" of relation \"nnv\" contains null values", null, info, "nnv|nn|f|t|0");
+    try rejectsSaying("ALTER TABLE nnv VALIDATE CONSTRAINT nn", error.NotNullViolation, "column \"a\" of relation \"nnv\" contains null values", null, info, "nnv|nn|f|t|0");
+    // LIKE and inheritance children get the constraint valid.
+    try run("CREATE TABLE nnv_copy (LIKE nnv)");
+    try run("CREATE TABLE nnv_child (a int, b int) INHERITS (nnv)");
+    try expect(info, "nnv|nn|f|t|0;nnv_child|nn|t|f|1;nnv_copy|nn|t|t|0");
+    // A child added later needs a not-null of its own; NOT VALID merges.
+    try run("CREATE TABLE nnv_child2 (c int, b int, a int)");
+    try rejectsSaying("ALTER TABLE nnv_child2 INHERIT nnv", error.TypeMismatch, "column \"a\" in child table \"nnv_child2\" must be marked NOT NULL", null, "SELECT count(*) FROM pg_inherits WHERE inhrelid = 'nnv_child2'::regclass", "0");
+    try run("ALTER TABLE nnv_child2 ADD NOT NULL a NOT VALID");
+    try run("ALTER TABLE nnv_child2 INHERIT nnv");
+    try expect("SELECT conname, convalidated, conislocal, coninhcount FROM pg_constraint WHERE contype = 'n' AND conrelid = 'nnv_child2'::regclass", "nnv_child2_a_not_null|f|t|1");
+    try sameState(&.{info});
+    try run("UPDATE nnv SET a = 100 WHERE b = 1");
+    try run("ALTER TABLE nnv VALIDATE CONSTRAINT nn");
+    try expect(info, "nnv|nn|t|t|0;nnv_child|nn|t|f|1;nnv_child2|nnv_child2_a_not_null|t|t|1;nnv_copy|nn|t|t|0");
+    try run("ALTER TABLE nnv ADD PRIMARY KEY (a)");
+    // PREPARE ... (regclass[]): EXECUTE reads its argument through regclassin.
+    _ = try query(&db, "PREPARE nninfo(regclass[]) AS SELECT conrelid::regclass::text AS tabname, conname, convalidated FROM pg_constraint WHERE conrelid = ANY($1) AND contype = 'n' ORDER BY conrelid::regclass::text COLLATE \"C\", conname");
+    try expect("EXECUTE nninfo('{nnv_copy, nnv}')", "nnv|nn|t;nnv_copy|nn|t");
+    // A valid parent constraint does not merge into a NOT VALID one.
+    try run("CREATE TABLE nnv_pp (a int, b int, NOT NULL a) PARTITION BY LIST (a)");
+    try run("CREATE TABLE nnv_pp1 (a int, b int)");
+    try run("ALTER TABLE nnv_pp1 ADD CONSTRAINT nn1 NOT NULL a NOT VALID");
+    try rejectsSaying("ALTER TABLE nnv_pp ATTACH PARTITION nnv_pp1 FOR VALUES IN (NULL, 5)", error.InvalidObjectDefinition, "constraint \"nn1\" conflicts with NOT VALID constraint on child table \"nnv_pp1\"", null,
+        "SELECT count(*) FROM pg_inherits WHERE inhrelid = 'nnv_pp1'::regclass", "0");
+    try run("ALTER TABLE nnv_pp1 VALIDATE CONSTRAINT nn1");
+    try run("ALTER TABLE nnv_pp ATTACH PARTITION nnv_pp1 FOR VALUES IN (NULL, 5)");
+    // A NOT VALID constraint added to a parent reaches its descendants
+    // NOT VALID; SET NOT NULL validates them all.
+    try run("CREATE TABLE nnv_ip (i int)");
+    try run("CREATE TABLE nnv_ic (i int) INHERITS (nnv_ip)");
+    try run("ALTER TABLE nnv_ip ADD CONSTRAINT nn NOT NULL i NOT VALID");
+    try expect("SELECT conrelid::regclass::text, convalidated, conislocal, coninhcount FROM pg_constraint WHERE contype = 'n' AND conrelid IN ('nnv_ip'::regclass, 'nnv_ic'::regclass) ORDER BY 1", "nnv_ic|f|f|1;nnv_ip|f|t|0");
+    try rejectsSaying("ALTER TABLE nnv_ic ADD CONSTRAINT nn1 NOT NULL i", error.ObjectNotInPrerequisiteState, "incompatible NOT VALID constraint \"nn\" on relation \"nnv_ic\"",
+        "You might need to validate it using ALTER TABLE ... VALIDATE CONSTRAINT.", "SELECT count(*) FROM nnv_ic", "0");
+    try sameState(&.{"SELECT conrelid::regclass::text, conname, convalidated FROM pg_constraint WHERE contype = 'n' ORDER BY 1, 2"});
+    try run("ALTER TABLE nnv_ip ALTER i SET NOT NULL");
+    try expect("SELECT conrelid::regclass::text, convalidated FROM pg_constraint WHERE contype = 'n' AND conrelid IN ('nnv_ip'::regclass, 'nnv_ic'::regclass) ORDER BY 1", "nnv_ic|t;nnv_ip|t");
+    try sameState(&.{"SELECT conrelid::regclass::text, conname, convalidated FROM pg_constraint WHERE contype = 'n' ORDER BY 1, 2"});
+}
+
+// ---- Keys added to partitioned tables (PostgreSQL 18.7 indexing.out, round 14)
+
+fn partitionedKeysAdded() !void {
+    reset();
+    const keys = "SELECT conname, contype FROM pg_constraint WHERE conrelid = 'pka'::regclass AND contype IN ('p', 'u', 'x') ORDER BY 1";
+    try run("CREATE TABLE pka (a int, b int, c text) PARTITION BY RANGE (a, b)");
+    try rejectsSaying("ALTER TABLE pka ADD PRIMARY KEY (a)", error.UnsupportedStatement, "unique constraint on partitioned table must include all partitioning columns",
+        "PRIMARY KEY constraint on table \"pka\" lacks column \"b\" which is part of the partition key.", keys, "");
+    try run("ALTER TABLE pka ADD PRIMARY KEY (a, b)");
+    try expect(keys, "pka_pkey|p");
+    try expect("SELECT string_agg(attname || ':' || attnotnull::text, ',' ORDER BY attnum) FROM pg_attribute WHERE attrelid = 'pka'::regclass AND attnum > 0", "a:true,b:true,c:false");
+    try run("CREATE TABLE pka1 PARTITION OF pka FOR VALUES FROM (0, 0) TO (1000, 1000)");
+    try expect("SELECT conname FROM pg_constraint WHERE conrelid = 'pka1'::regclass AND contype = 'p'", "pka1_pkey");
+    try run("CREATE TABLE pku (a int, b int) PARTITION BY RANGE (a, b)");
+    try rejectsSaying("ALTER TABLE pku ADD UNIQUE (a)", error.UnsupportedStatement, "unique constraint on partitioned table must include all partitioning columns",
+        "UNIQUE constraint on table \"pku\" lacks column \"b\" which is part of the partition key.", "SELECT count(*) FROM pg_constraint WHERE conrelid = 'pku'::regclass", "0");
+    try run("ALTER TABLE pku ADD UNIQUE (b, a)");
+    try expect("SELECT conname FROM pg_constraint WHERE conrelid = 'pku'::regclass AND contype = 'u'", "pku_b_a_key");
+    // A partitioned partition's own key must be covered by the clone.
+    try run("CREATE TABLE pkp (a int, b int, PRIMARY KEY (a)) PARTITION BY RANGE (a)");
+    try rejectsSaying("CREATE TABLE pkp2 PARTITION OF pkp FOR VALUES FROM (0) TO (1000) PARTITION BY RANGE (b)", error.UnsupportedStatement, "unique constraint on partitioned table must include all partitioning columns",
+        "PRIMARY KEY constraint on table \"pkp2\" lacks column \"b\" which is part of the partition key.", "SELECT count(*) FROM pg_class WHERE relname = 'pkp2'", "0");
+    try run("CREATE TABLE pkq (a int UNIQUE, b int) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE pkq1 (a int NOT NULL, b int, UNIQUE (a, b)) PARTITION BY RANGE (a, b)");
+    try rejectsSaying("ALTER TABLE pkq ATTACH PARTITION pkq1 FOR VALUES FROM (1) TO (1000)", error.UnsupportedStatement, "unique constraint on partitioned table must include all partitioning columns",
+        "UNIQUE constraint on table \"pkq1\" lacks column \"b\" which is part of the partition key.", "SELECT count(*) FROM pg_inherits WHERE inhrelid = 'pkq1'::regclass", "0");
+    // With partitions: each gets the key (an equal one it has is kept);
+    // their rows are checked (constraints.out cnn2_parted).
+    try run("CREATE TABLE pkr (a int) PARTITION BY LIST (a)");
+    try run("CREATE TABLE pkr1 PARTITION OF pkr FOR VALUES IN (1, NULL)");
+    try run("INSERT INTO pkr1 VALUES (NULL)");
+    try rejectsSaying("ALTER TABLE pkr ADD PRIMARY KEY (a)", error.NotNullViolation, "column \"a\" of relation \"pkr1\" contains null values", null,
+        "SELECT count(*) FROM pg_constraint WHERE contype = 'p' AND conrelid::regclass::text LIKE 'pkr%'", "0");
+    try run("DELETE FROM pkr1");
+    try run("CREATE TABLE pkr2 PARTITION OF pkr FOR VALUES IN (2)");
+    try run("ALTER TABLE pkr2 ADD PRIMARY KEY (a)");
+    try run("ALTER TABLE pkr ADD PRIMARY KEY (a)");
+    try expect("SELECT conrelid::regclass::text, conname FROM pg_constraint WHERE contype = 'p' AND conrelid::regclass::text LIKE 'pkr%' ORDER BY 1", "pkr|pkr_pkey;pkr1|pkr1_pkey;pkr2|pkr2_pkey");
+    try run("INSERT INTO pkr VALUES (1)");
+    try rejects("INSERT INTO pkr VALUES (1)", error.PrimaryKeyViolation, "SELECT count(*) FROM pkr", "1");
+    try sameState(&.{ keys, "SELECT conname FROM pg_constraint WHERE conrelid = 'pku'::regclass ORDER BY 1", "SELECT conrelid::regclass::text, conname FROM pg_constraint WHERE contype = 'p' ORDER BY 1, 2" });
 }
 
 pub fn main() !void {
@@ -1505,5 +1634,7 @@ pub fn main() !void {
     try schemaElements();
     try constraintsAndCollations();
     try identityPartitions();
+    try notNullNotValid();
+    try partitionedKeysAdded();
     std.debug.print("contract-sql-ddl-alter: {d} assertions, {d} records replayed\n", .{ assertions, records_applied });
 }

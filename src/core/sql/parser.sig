@@ -2126,7 +2126,7 @@ pub fn Parser(comptime config: types.Config) type {
                 if (try self.takeRaw("add")) {
                     if (try self.tableConstraint()) |constraint| {
                         if (constraint.not_null_column) |column| {
-                            try self.pushAction(&out, .{ .add_not_null = .{ .name = constraint.name, .column = column, .no_inherit = constraint.no_inherit } });
+                            try self.pushAction(&out, .{ .add_not_null = .{ .name = constraint.name, .column = column, .no_inherit = constraint.no_inherit, .not_valid = constraint.not_valid } });
                         } else try self.pushAlterConstraint(&out, constraint);
                     } else {
                         _ = try self.takeRaw("column");
@@ -3634,6 +3634,23 @@ pub fn Parser(comptime config: types.Config) type {
                             prepare.types[prepare.count] = .unknown;
                             prepare.typmods[prepare.count] = if (unknown) -1 else -2 - @as(i32, @intCast(self.current.start));
                             try self.advance();
+                            prepare.count += 1;
+                            if (!try self.takeSymbol(.comma)) break;
+                            continue;
+                        }
+                    }
+                    // regclass[]: an oid[] the engine reads through
+                    // regclassin (EXECUTE's arguments).
+                    if (self.current.kind == .word and self.current.keyword == .regclass) {
+                        const next = try self.peek();
+                        if (next.kind == .symbol and next.symbol == .lbracket) {
+                            try self.advance();
+                            while (try self.takeSymbol(.lbracket)) {
+                                if (self.current.kind == .integer) try self.advance();
+                                try self.expectSymbol(.rbracket);
+                            }
+                            prepare.types[prepare.count] = types.arrayType(.oid).?;
+                            prepare.typmods[prepare.count] = ast.regclass_typmod;
                             prepare.count += 1;
                             if (!try self.takeSymbol(.comma)) break;
                             continue;
