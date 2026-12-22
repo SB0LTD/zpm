@@ -723,7 +723,52 @@ fn deparseRound13() !void {
     for ([_][]const u8{ "DROP VIEW r13_jt8", "DROP VIEW r13_jt9", "DROP VIEW r13_jtn", "DROP VIEW r13_jtn2", "DROP VIEW r13_jto", "DROP VIEW r13_jto2", "DROP TABLE r13_s CASCADE", "DROP TABLE r13_c", "DROP VIEW r13_xt", "DROP VIEW r13_xt2", "DROP VIEW r13_xv1", "DROP VIEW r13_xv2" }) |statement| try run(statement);
 }
 
+/// A statement on an automatically updatable view rewritten onto a view
+/// with INSTEAD OF triggers or INSTEAD rules (round 14, updatable_views):
+/// the triggers carry it out and the WITH CHECK OPTION of the view above
+/// applies to the row they return; the view below's own condition does
+/// not cascade; INSTEAD rules replace the query and every check with it;
+/// MERGE stops at a view with rules (matchLocks).
+fn viewBelowInstead() !void {
+    try run("CREATE TABLE r14_b (a int, b int)");
+    try run("CREATE VIEW r14_v1 AS SELECT a FROM r14_b WHERE a < b");
+    try run("CREATE FUNCTION r14_v1_fn() RETURNS trigger AS $$ BEGIN IF TG_OP = 'INSERT' THEN INSERT INTO r14_b VALUES (NEW.a, 10); RETURN NEW; " ++
+        "ELSIF TG_OP = 'UPDATE' THEN UPDATE r14_b SET a = NEW.a WHERE a = OLD.a; RETURN NEW; ELSIF TG_OP = 'DELETE' THEN DELETE FROM r14_b WHERE a = OLD.a; RETURN OLD; END IF; END; $$ LANGUAGE plpgsql");
+    try run("CREATE TRIGGER r14_v1_trig INSTEAD OF INSERT OR UPDATE OR DELETE ON r14_v1 FOR EACH ROW EXECUTE PROCEDURE r14_v1_fn()");
+    try run("CREATE VIEW r14_v2 AS SELECT * FROM r14_v1 WHERE a > 0 WITH LOCAL CHECK OPTION");
+    try fails("INSERT INTO r14_v2 VALUES (-5)", "new row violates check option for view \"r14_v2\"", "Failing row contains (-5).", null);
+    try run("INSERT INTO r14_v2 VALUES (5)");
+    try run("INSERT INTO r14_v2 VALUES (50)");
+    try fails("UPDATE r14_v2 SET a = a - 10", "new row violates check option for view \"r14_v2\"", "Failing row contains (-5).", null);
+    try expect("SELECT * FROM r14_b ORDER BY a", "5|10;50|10");
+    try run("ALTER VIEW r14_v2 SET (check_option=cascaded)");
+    try run("INSERT INTO r14_v2 VALUES (100)");
+    try run("UPDATE r14_v2 SET a = 200 WHERE a = 5");
+    try expect("SELECT * FROM r14_b ORDER BY a", "50|10;100|10;200|10");
+    try run("DROP TRIGGER r14_v1_trig ON r14_v1");
+    try run("CREATE RULE r14_v1_ins AS ON INSERT TO r14_v1 DO INSTEAD INSERT INTO r14_b VALUES (NEW.a, 10)");
+    try run("CREATE RULE r14_v1_upd AS ON UPDATE TO r14_v1 DO INSTEAD UPDATE r14_b SET a = NEW.a WHERE a = OLD.a");
+    try run("INSERT INTO r14_v2 VALUES (-10)");
+    try run("INSERT INTO r14_v2 VALUES (5)");
+    try run("INSERT INTO r14_v2 VALUES (20)");
+    try run("UPDATE r14_v2 SET a = 30 WHERE a = 5");
+    try run("INSERT INTO r14_v2 VALUES (5)");
+    try run("UPDATE r14_v2 SET a = -5 WHERE a = 5");
+    try expect("SELECT * FROM r14_b ORDER BY a", "-10|10;-5|10;20|10;30|10;50|10;100|10;200|10");
+    try fails("MERGE INTO r14_v2 t USING (VALUES (3)) AS v(a) ON t.a = v.a WHEN NOT MATCHED THEN INSERT VALUES (v.a)", "cannot execute MERGE on relation \"r14_v1\"", "MERGE is not supported for relations with rules.", null);
+    try run("DROP TABLE r14_b CASCADE");
+    try run("DROP FUNCTION r14_v1_fn()");
+    try run("CREATE TABLE r14_b (a int)");
+    try run("CREATE VIEW r14_v1 AS SELECT a, 10 AS b FROM r14_b");
+    try run("CREATE RULE r14_v1_ins AS ON INSERT TO r14_v1 DO INSTEAD INSERT INTO r14_b VALUES (NEW.a)");
+    try run("CREATE VIEW r14_v2 AS SELECT * FROM r14_v1 WHERE a > b WITH LOCAL CHECK OPTION");
+    try run("INSERT INTO r14_v2 VALUES (2, 3)");
+    try expect("SELECT * FROM r14_b", "2");
+    try run("DROP TABLE r14_b CASCADE");
+}
+
 pub fn main() !void {
+    try viewBelowInstead();
     try deparseRound13();
     try deparseRound12();
     try deparseRound11();

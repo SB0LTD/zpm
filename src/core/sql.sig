@@ -6856,8 +6856,25 @@ pub fn Database(comptime config: Config) type {
                     }
                 }
                 var base_role: ?u32 = null;
-                text = try self.rewriteViewTarget(slot, original, &statement_copy, view, snap, &base_role);
+                var below: ?usize = null;
+                text = try self.rewriteViewTarget(slot, original, &statement_copy, view, snap, &base_role, &below);
                 view_owner = base_role orelse self.session.role;
+                // Rewritten onto a view whose INSTEAD OF triggers or INSTEAD
+                // rules carry it out (RewriteQuery recursing into it).
+                if (below) |inner| {
+                    if (explain) |options| {
+                        // INSTEAD rules replace it with their actions (not planned here).
+                        if (self.ruleKind(inner, ruleEventOf(eventOf(parsed)), snap) != .none) return error.UnsupportedStatement;
+                        return self.explainViewTarget(slot, inner, &statement_copy, result, options);
+                    }
+                    try self.viewModifyBelow(slot, original, parsed, snap, mode, .{ .view = view, .inner = inner, .role = view_owner.? });
+                    if (also_after) |top_view| {
+                        const outcome = self.outcome;
+                        try self.viewModify(slot, original, parsed, snap, mode, top_view, true);
+                        self.outcome = outcome;
+                    }
+                    return;
+                }
             }
             // UPDATE / DELETE through an inheritance parent or a partitioned table (ddl-dml, wave 4).
             // EXPLAIN ANALYZE runs one bound statement: a family's members
@@ -7490,7 +7507,7 @@ pub fn Database(comptime config: Config) type {
                 // member's statement has finished with it).
                 self.workspace.query.top_cells = view.top_cells;
                 var role: ?u32 = null;
-                text = try self.rewriteViewTarget(view.slot, original, &statement_copy, view.view, snap, &role);
+                text = try self.rewriteViewTarget(view.slot, original, &statement_copy, view.view, snap, &role, null);
             }
             const expanded = try expandRelations(self, &self.workspace, text, snap, &statement_copy, self.session.role, &self.session);
             const source = try self.secureTarget(&statement_copy, expanded, text, snap);
@@ -48237,6 +48254,16 @@ pub fn Database(comptime config: Config) type {
             };
         }
 
+        /// pg_rewrite's ev_type of a trigger event ('3' INSERT, '2'
+        /// UPDATE, '4' DELETE).
+        fn ruleEventOf(event: u8) u8 {
+            return switch (event) {
+                tg.tg_insert => '3',
+                tg.tg_update => '2',
+                else => '4',
+            };
+        }
+
         fn insteadTriggers(self: *const Self, view: usize, event: u8, snap: Snapshot) bool {
             var list: [config.triggers]RC.TriggerIndex = undefined;
             const count = self.objects.tableTriggers(self.tables[view].oid, snap, &list);
@@ -48272,6 +48299,25 @@ pub fn Database(comptime config: Config) type {
         /// A view without a trigger for the event is not updatable here
         /// (55000).
         fn viewModify(self: *Self, slot: u16, original: []const u8, parsed: *const A.Statement, snap: Snapshot, mode: ParseMode, view: usize, also_only: bool) Error!void {
+            return self.viewModifyAt(slot, original, parsed, snap, mode, view, also_only, null);
+        }
+
+        /// A statement on automatically updatable view `view` rewritten
+        /// onto view `inner` below it, whose INSTEAD OF triggers or INSTEAD
+        /// rules carry it out; `role` checks the inner view's privileges
+        /// (the owner of the view above, rewriteTargetView's checkAsUser).
+        const ViewBelow = struct { view: usize, inner: usize, role: u32 };
+
+        /// viewModify of the statement rewritten onto `below.inner`: the
+        /// WITH CHECK OPTION conditions of the views above apply to the
+        /// row an INSTEAD OF trigger returned (ExecWithCheckOptions after
+        /// the trigger); an unconditional INSTEAD rule replaces the query
+        /// that carries them, so none applies (RewriteQuery).
+        fn viewModifyBelow(self: *Self, slot: u16, original: []const u8, parsed: *const A.Statement, snap: Snapshot, mode: ParseMode, below: ViewBelow) Error!void {
+            return self.viewModifyAt(slot, original, parsed, snap, mode, below.inner, false, below);
+        }
+
+        fn viewModifyAt(self: *Self, slot: u16, original: []const u8, parsed: *const A.Statement, snap: Snapshot, mode: ParseMode, view: usize, also_only: bool, below: ?ViewBelow) Error!void {
             const event = eventOf(parsed);
             try self.lockTable(slot, view, .row_exclusive);
             const rule_event: u8 = switch (event) {
@@ -48316,7 +48362,16 @@ pub fn Database(comptime config: Config) type {
             // The statement itself binds over the view's columns.
             const top = try P.parseTopWithOptions(original, self.workspace.pool(), .{ .mode = mode, .dialect = self.dialect });
             var statement_copy = top.command;
-            const source = try expandRelations(self, &self.workspace, original, snap, &statement_copy, self.session.role, &self.session);
+            var text = original;
+            if (below) |path| {
+                // Rewritten again onto the inner view (the row list parsed
+                // over the pool); its view checks with it.
+                var role: ?u32 = null;
+                var stop: ?usize = null;
+                text = try self.rewriteViewTarget(slot, original, &statement_copy, path.view, snap, &role, &stop);
+                if (stop != path.inner) return error.UnsupportedStatement;
+            }
+            const source = try expandRelations(self, &self.workspace, text, snap, &statement_copy, self.session.role, &self.session);
             var context = self.bindContext(source, mode, snap);
             context.stored_source_start = original.len;
             context.view_target = true;
@@ -48324,8 +48379,16 @@ pub fn Database(comptime config: Config) type {
             defer self.ddl.len = ddl_mark;
             var bound: B.Bound = undefined;
             try B.bindInto(&context, &statement_copy, &bound);
+            if (below != null and self.workspace.view_check_count != 0) {
+                if (plan.rules == .everything) self.workspace.view_check_count = 0 else try self.bindViewChecks(&context, &bound);
+            }
             if (self.txs[slot].read_only) try readOnlyCheck(&bound, &self.workspace.plans);
-            try self.checkPrivileges(&bound, snap);
+            if (below) |path| {
+                const invoker = self.session.role;
+                defer self.session.role = invoker;
+                self.session.role = path.role;
+                try self.checkPrivileges(&bound, snap);
+            } else try self.checkPrivileges(&bound, snap);
             try self.lockSources(slot);
             var staged: ViewStaging = .{};
             var count: RuleCount = .{};
@@ -48486,6 +48549,7 @@ pub fn Database(comptime config: Config) type {
                     var cells: E.Row = undefined;
                     try D.insertedRow(&ctx, table, &insert.values, derived, &cells);
                     if (!try self.viewRow(view, tg.tg_insert, &cells, null, plan, count, snap, ruleReturn(source, &insert.returning, staged, capacity, plan))) continue;
+                    try self.viewChecks(&ctx, view, &cells);
                     affected += 1;
                     try self.stageReturning(source, &insert.returning, &cells, staged, capacity);
                 }
@@ -48493,6 +48557,7 @@ pub fn Database(comptime config: Config) type {
                 var cells: E.Row = undefined;
                 try D.insertedRow(&ctx, table, &insert.values, derived, &cells);
                 if (try self.viewRow(view, tg.tg_insert, &cells, null, plan, count, snap, ruleReturn(source, &insert.returning, staged, capacity, plan))) {
+                    try self.viewChecks(&ctx, view, &cells);
                     affected += 1;
                     try self.stageReturning(source, &insert.returning, &cells, staged, capacity);
                 }
@@ -48511,6 +48576,7 @@ pub fn Database(comptime config: Config) type {
                     var cells: E.Row = undefined;
                     try D.insertedRow(&ctx, table, &values, derived, &cells);
                     if (!try self.viewRow(view, tg.tg_insert, &cells, null, plan, count, snap, ruleReturn(source, &insert.returning, staged, capacity, plan))) continue;
+                    try self.viewChecks(&ctx, view, &cells);
                     affected += 1;
                     try self.stageReturning(source, &insert.returning, &cells, staged, capacity);
                 }
@@ -48534,6 +48600,7 @@ pub fn Database(comptime config: Config) type {
                 var new: E.Row = undefined;
                 try D.updatedRow(&ctx, table, &update.values, derived, &old, &new);
                 if (!try self.viewRow(view, tg.tg_update, &new, &old, plan, count, snap, ruleReturn(source, &update.returning, staged, capacity, plan))) continue;
+                try self.viewChecks(&ctx, view, &new);
                 affected += 1;
                 try self.stageReturning(source, &update.returning, &new, staged, capacity);
             }
@@ -49819,7 +49886,10 @@ pub fn Database(comptime config: Config) type {
         /// of view columns to their expressions, and UPDATE / DELETE keep
         /// only rows of the view (its WHERE). Views over views repeat it.
         /// Returns the statement text the rewritten statement reads.
-        fn rewriteViewTarget(self: *Self, slot: u16, original: []const u8, rewritten: *A.Statement, first_view: usize, snap: Snapshot, base_role: *?u32) Error![]const u8 {
+        /// `below`: set to a view the statement reaches whose INSTEAD OF
+        /// triggers or INSTEAD rules carry out the statement rewritten onto
+        /// it (null: such a view is outside the subset).
+        fn rewriteViewTarget(self: *Self, slot: u16, original: []const u8, rewritten: *A.Statement, first_view: usize, snap: Snapshot, base_role: *?u32, below: ?*?usize) Error![]const u8 {
             const work = &self.workspace.query;
             const limit = @min(config.expansion_bytes, (work.cells.len - work.top_cells - work.pinned_cells - work.floor_cells) * @sizeOf(Cell) / 2);
             const need = nested_module.cellsFor(Cell, limit);
@@ -50019,12 +50089,23 @@ pub fn Database(comptime config: Config) type {
                 checker = if (self.tables[view].view_flags & S.view_invoker_on != 0) null else self.catalog_objects.owner(self.tables[view].oid, snap);
                 base_role.* = checker;
                 if (self.tables[base].relkind != 'v') break;
-                // A view under an INSTEAD OF trigger view is outside the subset.
                 if (rewritten.* == .merge) {
+                    // RewriteQuery on the view below: matchLocks refuses
+                    // MERGE on a relation with rules (0A000).
+                    if (self.anyRule(base, snap)) return self.mergeRules(base);
+                    // A MERGE onto an INSTEAD OF trigger view is outside the subset.
                     for (rewritten.merge.whens[0..rewritten.merge.when_count]) |*when| {
                         if (mergeEvent(when.action)) |action_event| if (self.insteadTriggers(base, action_event, snap)) return error.UnsupportedStatement;
                     }
-                } else if (self.insteadTriggers(base, event, snap)) return error.UnsupportedStatement;
+                } else if (self.insteadTriggers(base, event, snap) or self.ruleKind(base, ruleEventOf(event), snap) != .none) {
+                    // RewriteQuery on the view below: its INSTEAD OF
+                    // triggers or INSTEAD rules carry out the rewritten
+                    // statement (viewModify over it, `below`).
+                    const out = below orelse return error.UnsupportedStatement;
+                    try self.restrictedView(base);
+                    out.* = base;
+                    break;
+                }
                 view = base;
             }
             return text.bytes[0..text.len];
