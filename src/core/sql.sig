@@ -43093,7 +43093,11 @@ pub fn Database(comptime config: Config) type {
             if (kind != null) {
                 const tag = self.eventTag(text, null);
                 var state: EventState = .{ .event = .ddl_command_start, .tag = tag orelse "" };
-                if (tag != null) state.before = self.routineSnapshot(slot, false);
+                // The statement's own snapshot reads the catalog before its
+                // writes (stamped with its command id); a later one would
+                // already see them and find nothing dropped (round 15).
+                if (tag != null) state.before = snap;
+                state.source = text;
                 if (tag) |name| try self.fireEventTriggers(slot, .ddl_command_start, name, snap, &state);
                 try self.routineBody(slot, text, snap, self.routine_result orelse return error.UnsupportedStatement);
                 if (tag) |name| {
@@ -43134,7 +43138,8 @@ pub fn Database(comptime config: Config) type {
             frame.variables.node_high = self.workspace.pool().len;
             const tag = self.eventTag(text, &parsed);
             var state: EventState = .{ .event = .ddl_command_start, .tag = tag orelse "" };
-            if (tag != null) state.before = self.routineSnapshot(slot, false);
+            if (tag != null) state.before = snap;
+            state.source = text;
             if (tag) |name| try self.fireEventTriggers(slot, .ddl_command_start, name, snap, &state);
             const rows = try self.subStatement(slot, text, &parsed, snap, capture, read_only, staging, portal);
             if (tag) |name| {
@@ -46507,6 +46512,8 @@ pub fn Database(comptime config: Config) type {
             var state: EventState = .{ .event = .ddl_command_start, .tag = tag orelse "" };
             // The statement's snapshot reads the catalog before its own writes.
             if (tag != null) state.before = options.event_before orelse snap;
+            // A DROP's text orders its schemas' objects (walkDropped).
+            state.source = source;
             // REINDEX reports the indexes it rebuilt (pg_event_trigger_ddl_commands).
             if (tag != null and !routine and parsed.* == .control and parsed.control == .maintenance) {
                 state.reindex = &parsed.control.maintenance;
@@ -46786,22 +46793,70 @@ pub fn Database(comptime config: Config) type {
             var dropped: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.relationDiff(state.before, state.after, false, &dropped);
             const schemas = dropped[0..count];
-            for (schemas) |schema| {
+            // PostgreSQL lists a DROP's objects in reverse deletion order
+            // (EventTriggerSQLDropAddObject pushes on the head): the
+            // schemas in reverse order of the statement's list, each before
+            // its members, the members in creation (OID) order, an owned
+            // sequence after its table (round 15).
+            var schema_order: [K.relation_rows]u16 = undefined;
+            var schema_count: usize = 0;
+            for (schemas, 0..) |schema, at| {
                 if (schema.kind != 'n') continue;
-                const namespace: u32 = @intCast(schema.slot);
+                const key = self.listedAt(state.source, @intCast(schema.slot));
+                var place = schema_count;
+                while (place > 0 and self.listedAt(state.source, @intCast(schemas[schema_order[place - 1]].slot)) < key) : (place -= 1) schema_order[place] = schema_order[place - 1];
+                schema_order[place] = @intCast(at);
+                schema_count += 1;
+            }
+            for (schema_order[0..schema_count]) |schema_at| {
+                const namespace: u32 = @intCast(schemas[schema_at].slot);
                 if (cursor.visit(.{ .classid = CO.class_namespace, .objid = namespace, .original = true, .temporary = self.temporaryNamespace(namespace) })) return;
-                for (schemas) |found| {
-                    if (found.kind == 'n' or self.relationOfFound(found).namespace != namespace) continue;
-                    if (self.visitDroppedRelation(state, found, false, true, cursor)) return;
-                }
-                for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
-                    if (routine.oid == 0 or routine.namespace != namespace or !routine.stamp.visible(state.before) or routine.stamp.visible(state.after)) continue;
-                    if (cursor.visit(.{ .classid = 1255, .objid = routine.oid, .normal = true })) return;
-                }
-                for (&self.catalog_objects.items) |*o| {
-                    if (!CO.userType(o.kind) or o.target != namespace or !O.visible(o, state.before) or O.visible(o, state.after)) continue;
-                    if (cursor.visit(.{ .classid = 1247, .objid = o.oid, .normal = true })) return;
-                    if (cursor.visit(.{ .classid = 1247, .objid = o.oid + 1 })) return;
+                var last: u32 = 0;
+                while (true) {
+                    // The member with the next OID: a relation, a routine
+                    // or a type.
+                    var next: u32 = std.math.maxInt(u32);
+                    var relation_at: ?usize = null;
+                    var routine_at: ?usize = null;
+                    var type_at: ?usize = null;
+                    for (schemas, 0..) |found, at| {
+                        if (found.kind == 'n') continue;
+                        const relation = self.relationOfFound(found);
+                        if (relation.namespace != namespace or relation.oid <= last or relation.oid >= next) continue;
+                        if (found.kind == 'S' and self.ownerDropped(schemas, self.seqs[found.slot].owner)) continue;
+                        next = relation.oid;
+                        relation_at = at;
+                    }
+                    for (self.objects.routines[0..self.objects.routines_end], 0..) |*routine, at| {
+                        if (routine.oid == 0 or routine.namespace != namespace or routine.oid <= last or routine.oid >= next) continue;
+                        if (!routine.stamp.visible(state.before) or routine.stamp.visible(state.after)) continue;
+                        next = routine.oid;
+                        relation_at = null;
+                        routine_at = at;
+                    }
+                    for (&self.catalog_objects.items, 0..) |*o, at| {
+                        if (!CO.userType(o.kind) or o.target != namespace or o.oid <= last or o.oid >= next) continue;
+                        if (!O.visible(o, state.before) or O.visible(o, state.after)) continue;
+                        next = o.oid;
+                        relation_at = null;
+                        routine_at = null;
+                        type_at = at;
+                    }
+                    if (next == std.math.maxInt(u32)) break;
+                    last = next;
+                    if (type_at != null) {
+                        if (cursor.visit(.{ .classid = 1247, .objid = next, .normal = true })) return;
+                        if (cursor.visit(.{ .classid = 1247, .objid = next + 1 })) return;
+                    } else if (routine_at != null) {
+                        if (cursor.visit(.{ .classid = 1255, .objid = next, .normal = true })) return;
+                    } else if (relation_at) |at| {
+                        if (self.visitDroppedRelation(state, schemas[at], false, true, cursor)) return;
+                        if (schemas[at].kind == 'S') continue;
+                        for (schemas) |found| {
+                            if (found.kind != 'S' or self.seqs[found.slot].owner != next) continue;
+                            if (self.visitDroppedRelation(state, found, false, true, cursor)) return;
+                        }
+                    }
                 }
             }
             const inDropped = struct {
@@ -46848,6 +46903,32 @@ pub fn Database(comptime config: Config) type {
                 if (item.oid == 0 or !item.stamp.visible(state.before) or item.stamp.visible(state.after) or self.visibleTableSlot(item.table_oid, state.after) == null) continue;
                 if (cursor.visit(.{ .classid = CO.class_rewrite, .objid = item.oid, .original = true })) return;
             }
+        }
+
+        /// Where schema `namespace` is named in a DROP's text (0 when it
+        /// is not: DROP OWNED), to list the schemas in reverse statement
+        /// order.
+        fn listedAt(self: *const Self, source: []const u8, namespace: u32) usize {
+            const name = self.namespaceName(namespace);
+            if (name.len == 0 or source.len < name.len) return 0;
+            var at: usize = 0;
+            while (at + name.len <= source.len) : (at += 1) {
+                if (!std.ascii.eqlIgnoreCase(source[at .. at + name.len], name)) continue;
+                const before_ok = at == 0 or !(types.letter(source[at - 1]) or types.digit(source[at - 1]) or source[at - 1] == '_');
+                const end = at + name.len;
+                const after_ok = end == source.len or !(types.letter(source[end]) or types.digit(source[end]) or source[end] == '_');
+                if (before_ok and after_ok) return at + 1;
+            }
+            return 0;
+        }
+
+        /// Whether the table of OID `owner` is among a DROP's relations.
+        fn ownerDropped(self: *const Self, list: []const K.Found, owner: u32) bool {
+            if (owner == 0) return false;
+            for (list) |found| {
+                if (found.kind != 'n' and found.kind != 'S' and self.tables[found.slot].oid == owner) return true;
+            }
+            return false;
         }
 
         /// The objects a command created or changed

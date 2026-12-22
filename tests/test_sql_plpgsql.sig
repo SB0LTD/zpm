@@ -995,6 +995,32 @@ fn section_r14() !void {
     });
 }
 
+/// Round 15 (plpgsql lane): a DROP run inside an sql_drop event trigger
+/// fires the event triggers again (event_trigger.sql's 2nd-level
+/// recursive invocation), and DROP SCHEMA a, b lists the schemas in
+/// reverse statement order, each before its members in creation order,
+/// as PostgreSQL 18.7.
+fn section_r15() !void {
+    try reset();
+    try steps(0, &.{
+        .{ "CREATE SCHEMA r15a", "C:CREATE SCHEMA" },
+        .{ "CREATE SCHEMA r15b", "C:CREATE SCHEMA" },
+        .{ "CREATE SCHEMA r15aud", "C:CREATE SCHEMA" },
+        .{ "CREATE TABLE r15a.t1 (a int)", "C:CREATE TABLE" },
+        .{ "CREATE TABLE r15a.t2 (a int)", "C:CREATE TABLE" },
+        .{ "CREATE TABLE r15b.t3 (a int)", "C:CREATE TABLE" },
+        .{ "CREATE TABLE r15aud.r15b_t3 (v text)", "C:CREATE TABLE" },
+        .{ "ALTER TABLE r15a.t1 ADD COLUMN b int", "C:ALTER TABLE" },
+        .{ "CREATE TABLE r15log (n serial, line text)", "C:CREATE TABLE" },
+        .{ "CREATE FUNCTION r15_drop() RETURNS event_trigger LANGUAGE plpgsql AS $$\nDECLARE r record;\nBEGIN\n  FOR r IN SELECT * FROM pg_event_trigger_dropped_objects() LOOP\n    IF r.object_type = 'table' THEN\n      EXECUTE format('DROP TABLE IF EXISTS r15aud.%I', r.schema_name || '_' || r.object_name);\n    END IF;\n    IF r.object_type IN ('schema', 'table') THEN\n      INSERT INTO r15log (line) VALUES (r.object_type || ':' || r.object_identity);\n    END IF;\n  END LOOP;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "CREATE EVENT TRIGGER r15_drop ON sql_drop WHEN TAG IN ('DROP SCHEMA', 'DROP TABLE') EXECUTE FUNCTION r15_drop()", "C:CREATE EVENT TRIGGER" },
+        .{ "DROP SCHEMA r15a, r15b CASCADE", "C:DROP SCHEMA" },
+        .{ "DROP EVENT TRIGGER r15_drop", "C:DROP EVENT TRIGGER" },
+        .{ "SELECT string_agg(line, ';' ORDER BY n) FROM r15log", "T:string_agg/25;schema:r15b;table:r15aud.r15b_t3;table:r15b.t3;schema:r15a;table:r15a.t1;table:r15a.t2 C:SELECT 1" },
+        .{ "SELECT count(*) FROM pg_tables WHERE schemaname = 'r15aud'", "T:count/20;0 C:SELECT 1" },
+    });
+}
+
 pub fn main() !void {
     try section_cursors();
     try section_refcursor();
@@ -1014,6 +1040,7 @@ pub fn main() !void {
     try section_r11_records();
     try section_r13();
     try section_r14();
+    try section_r15();
     try check(replayed != 0);
     std.debug.print("plpgsql contract: {d} assertions, {d} records replayed\n", .{ assertions, replayed });
 }
