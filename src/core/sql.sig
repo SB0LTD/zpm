@@ -12939,15 +12939,21 @@ pub fn Database(comptime config: Config) type {
                 if (base.xmax.epoch != 0 and !snap.own(base.xmax)) return error.SerializationFailure;
                 // USAGE on the subtype (DefineRange's aclcheck, 42501).
                 if (!self.typeUsable(base.oid, self.session.role, snap)) return self.denied("permission denied for type {s}", .{base.name.slice()});
-                // Arrays of user types, enums and composites stay open.
-                if (field.spec.ty != .record or base.kind != .domain) return error.UnsupportedStatement;
-                subtype = base.domain.base;
+                // A composite type (round 15, types lane): record bounds of
+                // that type (the subtype OID gives their typmod). Arrays of
+                // user types and enums stay open.
+                if (field.spec.ty != .record) return error.UnsupportedStatement;
+                if (base.kind == .composite_type) {
+                    subtype = .record;
+                } else if (base.kind == .domain) {
+                    subtype = base.domain.base;
+                } else return error.UnsupportedStatement;
                 info.subtype_oid = base.oid;
             } else {
                 info.subtype_oid = types.typeOid(types.dataTypeOf(subtype));
                 subtype_name.len = 0;
             }
-            if (types.isArray(subtype)) return error.UnsupportedStatement;
+            // Arrays: the ones user_range_extra_subtypes holds (int4[]).
             info.value = types.userRangeData(types.dataTypeOf(subtype), false) orelse return error.UnsupportedStatement;
             if (create.canonical != null) return error.UnsupportedStatement;
             // COLLATION: a collatable subtype's (42809 otherwise); the
@@ -13281,6 +13287,7 @@ pub fn Database(comptime config: Config) type {
                         if (count == entries.len) return error.ColumnCapacity;
                         const end = action.type_span.start + action.type_span.len;
                         const field = (try P.parseCompositeFieldAt(source[0..end], action.type_span.start, pool)) orelse return error.Syntax;
+                        try self.rangeSelfContainment(source[0..end], field.user_name, field.user_schema, object.oid, snap);
                         const typed = try self.compositeFieldType(source[0..end], &field, snap);
                         try self.noSelfContainment(typed, object.oid, snap);
                         entries[count] = .{ .name = name, .oid = typed.oid, .typmod = typed.typmod };
@@ -13314,6 +13321,7 @@ pub fn Database(comptime config: Config) type {
                             return self.raiseWith(error.UnsupportedStatement).message("cannot alter type \"{s}\" because column \"{s}.{s}\" uses it", .{ object.name.slice(), user.table.name.slice(), user.table.columns[user.column].name.slice() }).raise();
                         const end = action.type_span.start + action.type_span.len;
                         const field = try P.parseFieldTypeAt(source[0..end], action.type_span.start, pool);
+                        try self.rangeSelfContainment(source[0..end], field.user_name, field.user_schema, object.oid, snap);
                         const typed = try self.compositeFieldType(source[0..end], &field, snap);
                         try self.noSelfContainment(typed, object.oid, snap);
                         entries[position].oid = typed.oid;
@@ -13373,10 +13381,23 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// A composite field may not contain the type it is added to (42P16).
-        fn noSelfContainment(self: *const Self, field: CO.CompositeField, oid: u32, snap: Snapshot) Error!void {
+        /// An attribute of a user range type over composite type `oid` (or
+        /// one containing it) is 42P16 too (round 15, types lane).
+        fn rangeSelfContainment(self: *Self, source: []const u8, name: ast.Ident, schema: ast.Ident, oid: u32, snap: Snapshot) Error!void {
+            if (name.len == 0) return;
+            const index = (try self.userTypeIndex(source, name, schema, snap)) orelse return;
+            const object = &self.catalog_objects.items[index];
+            if (object.kind != .range_type) return;
+            return self.noSelfContainment(.{ .name = "", .oid = object.oid, .typmod = -1 }, oid, snap);
+        }
+
+        fn noSelfContainment(self: *Self, field: CO.CompositeField, oid: u32, snap: Snapshot) Error!void {
             const nested: u32 = if (field.oid == types.record_array_oid) @intCast(@max(field.typmod, 0)) else if (types.typeFromOid(field.oid) == null) field.oid else return;
             if (nested == 0) return;
-            if (try self.rowTypeReaches(nested, oid, snap)) return error.InvalidTableDefinition;
+            if (!try self.rowTypeReaches(nested, oid, snap)) return;
+            // CheckAttributeType's 42P16 (rangetypes.sql: through a range).
+            const index = self.catalog_objects.byOid(.composite_type, oid, snap) orelse return error.InvalidTableDefinition;
+            return self.raiseWith(error.InvalidTableDefinition).message("composite type {s} cannot be made a member of itself", .{self.catalog_objects.items[index].name.slice()}).raise();
         }
 
         /// Whether a table column stores composite type `oid`, directly, in
@@ -15147,6 +15168,15 @@ pub fn Database(comptime config: Config) type {
                     fields = .ofColumns(table.columns[0..table.column_count]);
                 } else if (self.catalog_objects.byOid(.composite_type, oid, snap)) |index| {
                     fields = .ofBytes(self.catalog_objects.items[index].compositeFields().bytes);
+                } else if (self.catalog_objects.byOid(.range_type, oid, snap)) |index| {
+                    // A range leads to its subtype (round 15, types lane:
+                    // ranges over composites; CheckAttributeType).
+                    const subtype = self.catalog_objects.items[index].rangeInfo().subtype_oid;
+                    if (types.typeFromOid(subtype) != null or std.mem.indexOfScalar(u32, queue[0..count], subtype) != null) continue;
+                    if (count == queue.len) return error.StatementTooComplex;
+                    queue[count] = subtype;
+                    count += 1;
+                    continue;
                 } else continue;
                 while (fields.next()) |field| {
                     // A record[] field leads to its element type (records lane).
@@ -29539,7 +29569,7 @@ pub fn Database(comptime config: Config) type {
                 for (&self.catalog_objects.items) |*object| {
                     if (object.kind != .range_type or !O.visible(object, snapshot)) continue;
                     const info = object.rangeInfo();
-                    const subtype = types.user_range_subtypes[types.userRangeIndex(info.value).?];
+                    const subtype = types.userRangeSubtype(types.userRangeIndex(info.value).?);
                     const opclass = if (info.opclass != 0) info.opclass else @import("sql/index_operator_catalog.sig").lookupDefaultBtreeOid(subtype) orelse 0;
                     try sink.add(&.{ intCell(object.oid), intCell(info.subtype_oid), intCell(object.oid + 2),
                         intCell(info.collation), intCell(opclass), .{ .regproc = 0 }, .{ .regproc = info.diff } });

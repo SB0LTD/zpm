@@ -7570,6 +7570,7 @@ pub fn Binder(comptime config: types.Config) type {
                         .lower, .upper => types.rangeSubtype(rangeOfMultirange(ty)).?,
                         else => .boolean,
                     };
+                    if (which == .lower or which == .upper) n.typmod = rangeBoundTypmod(context, rangeOfMultirange(ty), outputTypmod(context, n.b));
                 },
                 else => unreachable,
             }
@@ -7778,8 +7779,9 @@ pub fn Binder(comptime config: types.Config) type {
                 var first = n.b;
                 var second = context.node(first).next;
                 var third = context.node(second).next;
-                first = try convert(context, first, subtype, -1, .implicit);
-                second = try convert(context, second, subtype, -1, .implicit);
+                const bound_typmod = rangeBoundTypmod(context, range_type, typmod);
+                first = try convert(context, first, subtype, bound_typmod, .implicit);
+                second = try convert(context, second, subtype, bound_typmod, .implicit);
                 if (third != none) third = try convert(context, third, .text, -1, .implicit);
                 if (third != none and !value.stringType(context.node(third).ty)) return error.UndefinedFunction;
                 context.node(first).next = second;
@@ -7799,7 +7801,20 @@ pub fn Binder(comptime config: types.Config) type {
                 .range_lower, .range_upper => subtype,
                 else => .boolean,
             };
+            if (n.func == .range_lower or n.func == .range_upper) n.typmod = rangeBoundTypmod(context, ty, outputTypmod(context, n.b));
             n.constant = isConstant(context, n.b);
+        }
+
+        /// The typmod of a user range type's bounds (round 15, types lane):
+        /// for a range over a composite type (or a domain over one), that
+        /// type's OID from the range type `range_oid`; else -1.
+        fn rangeBoundTypmod(context: *const Context, range_ty: ast.Type, range_oid: i32) i32 {
+            if (types.rangeSubtype(range_ty) != .record or range_oid <= 0) return -1;
+            const user_types = compositeCatalog(context) orelse return -1;
+            const index = user_types.byOid(.range_type, @intCast(range_oid), context.snapshot) orelse return -1;
+            const subtype_oid = user_types.items[index].rangeInfo().subtype_oid;
+            if (user_types.byOid(.domain, subtype_oid, context.snapshot)) |domain| return user_types.items[domain].domain.typmod;
+            return @intCast(subtype_oid);
         }
 
         /// Range operators: both operands one range type (an untyped side

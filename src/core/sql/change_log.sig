@@ -2359,9 +2359,13 @@ pub fn ChangeLog(comptime config: types.Config) type {
             const empty = flags & range.empty_flag != 0;
             for ([_]*R.Bound{ &lower, &upper }, [_]u8{ range.lower_infinite_flag, range.upper_infinite_flag }) |bound, infinite| {
                 if (empty or flags & infinite != 0) continue;
-                if (reader.position < reader.bytes.len and (reader.bytes[reader.position] == 21 or reader.bytes[reader.position] == 22)) return error.InvalidChangeRecord;
+                // An array bound (tag 21) only for an array subtype (round
+                // 15, types lane: a range over int4[]), of its element type.
+                const array_subtype = types.elementData(subtype) != null;
+                if (reader.position < reader.bytes.len and ((reader.bytes[reader.position] == 21 and !array_subtype) or reader.bytes[reader.position] == 22)) return error.InvalidChangeRecord;
                 const cell = (try decodeValue(reader)).cell;
                 if (@as(V.CellTag, cell) != V.cellTag(subtype)) return error.InvalidChangeRecord;
+                if (array_subtype and V.Arrays.shape(cell.array.slice()).element != types.elementData(subtype).?) return error.InvalidChangeRecord;
                 bound.value = cell;
                 bound.infinite = false;
             }
