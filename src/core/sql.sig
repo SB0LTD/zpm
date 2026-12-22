@@ -49934,9 +49934,9 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// The ON CONFLICT DO UPDATE clause of an INSERT, if it has one.
-        fn upsertOf(statement: *const A.Statement) ?*const A.OnConflict {
-            if (statement.* != .insert) return null;
-            if (statement.insert.conflict) |*conflict| if (conflict.action == .update) return conflict;
+        fn upsertOf(parsed: *const A.Statement) ?*const A.OnConflict {
+            if (parsed.* != .insert) return null;
+            if (parsed.insert.conflict) |*conflict| if (conflict.action == .update) return conflict;
             return null;
         }
 
@@ -49944,14 +49944,14 @@ pub fn Database(comptime config: Config) type {
         /// WHERE reads: unqualified, through the target's name or alias,
         /// or through EXCLUDED (`.*` reads them all). True when it marked
         /// any. Subqueries are not entered.
-        fn conflictReads(self: *const Self, text: []const u8, view: usize, target: ast.Ident, id: u16, read: *[config.columns]bool) bool {
+        fn conflictReads(self: *const Self, text: []const u8, view: usize, named: ast.Ident, id: u16, read: *[config.columns]bool) bool {
             if (id == ast.none) return false;
             const pool = self.workspace.pool();
             const n = &pool.nodes[id];
             var any = false;
             if (n.kind == .column) {
                 const qualifier = identName(text, n.qualifier);
-                const mine = n.qualifier.len == 0 or types.same(qualifier.slice(), "excluded") or sameIdent(text, n.qualifier, target);
+                const mine = n.qualifier.len == 0 or types.same(qualifier.slice(), "excluded") or sameIdent(text, n.qualifier, named);
                 if (!mine) return false;
                 const table = &self.tables[view];
                 if (n.star) {
@@ -49968,7 +49968,7 @@ pub fn Database(comptime config: Config) type {
             }
             for ([_]u16{ n.a, n.b, n.c }) |child| {
                 var item = child;
-                while (item != ast.none) : (item = pool.nodes[item].next) any = self.conflictReads(text, view, target, item, read) or any;
+                while (item != ast.none) : (item = pool.nodes[item].next) any = self.conflictReads(text, view, named, item, read) or any;
             }
             return any;
         }
@@ -50136,11 +50136,11 @@ pub fn Database(comptime config: Config) type {
                         var set: [config.columns]bool = @splat(false);
                         self.viewAssigned(text.bytes[0..text.len], view, conflict_pool.assignmentsOf(conflict.assignments), &set);
                         try self.needColumns(view, CO.priv_update, &set, snap);
-                        const target = rewritten.insert.alias orelse rewritten.insert.table;
+                        const named = rewritten.insert.alias orelse rewritten.insert.table;
                         var read: [config.columns]bool = @splat(false);
                         var any_read = false;
-                        for (conflict_pool.assignmentsOf(conflict.assignments)) |*item| any_read = self.conflictReads(text.bytes[0..text.len], view, target, item.value, &read) or any_read;
-                        any_read = self.conflictReads(text.bytes[0..text.len], view, target, conflict.where, &read) or any_read;
+                        for (conflict_pool.assignmentsOf(conflict.assignments)) |*item| any_read = self.conflictReads(text.bytes[0..text.len], view, named, item.value, &read) or any_read;
+                        any_read = self.conflictReads(text.bytes[0..text.len], view, named, conflict.where, &read) or any_read;
                         if (any_read) try self.needColumns(view, CO.priv_select, &read, snap);
                     };
                 }
@@ -50258,8 +50258,8 @@ pub fn Database(comptime config: Config) type {
                     const qualifier = shape.item.alias orelse shape.item.name;
                     for (shape.columns[0..shape.count]) |column| _ = self.definitionReads(text.bytes[0..text.len], base, qualifier, column, &read);
                     _ = self.definitionReads(text.bytes[0..text.len], base, qualifier, shape.where, &read);
-                    const invoker = self.session.role;
-                    defer self.session.role = invoker;
+                    const caller = self.session.role;
+                    defer self.session.role = caller;
                     if (checker) |role| self.session.role = role;
                     if (!self.privilegedRole(snap)) try self.needColumns(base, CO.priv_select, &read, snap);
                 }

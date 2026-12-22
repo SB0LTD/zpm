@@ -788,6 +788,7 @@ fn viewBelowInstead() !void {
     // definition read whole as its owner (its EXCLUDED entry expanded).
     try run("CREATE USER r14_u1");
     try run("CREATE USER r14_u2");
+    try run("GRANT CREATE ON SCHEMA public TO r14_u1, r14_u2");
     try run("SET SESSION AUTHORIZATION r14_u1");
     try run("CREATE TABLE r14_pt (a int UNIQUE, b text, c float)");
     try run("INSERT INTO r14_pt VALUES (1, 'xxx', 1.0)");
@@ -818,7 +819,7 @@ fn viewBelowInstead() !void {
     try run("INSERT INTO r14_pv5 (aa, bb) VALUES (1, 'yyy') ON CONFLICT (aa) DO UPDATE SET bb = excluded.bb");
     try run("RESET SESSION AUTHORIZATION");
     try expect("SELECT * FROM r14_pt", "1|yyy|1");
-    for ([_][]const u8{ "DROP VIEW r14_pv5", "DROP VIEW r14_pv4", "DROP VIEW r14_pv3", "DROP VIEW r14_pv2", "DROP VIEW r14_pv1", "DROP TABLE r14_pt", "DROP USER r14_u1", "DROP USER r14_u2" }) |statement| try run(statement);
+    for ([_][]const u8{ "DROP VIEW r14_pv5", "DROP VIEW r14_pv4", "DROP VIEW r14_pv3", "DROP VIEW r14_pv2", "DROP VIEW r14_pv1", "DROP TABLE r14_pt", "REVOKE CREATE ON SCHEMA public FROM r14_u1, r14_u2", "DROP USER r14_u1", "DROP USER r14_u2" }) |statement| try run(statement);
 }
 
 pub fn main() !void {
