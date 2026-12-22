@@ -333,6 +333,15 @@ fn longValues() !void {
     try longRejects(&long_db,"SELECT repeat('9',131072)::numeric*10",error.NumericValueOutOfRange);
     try longText(&long_db,"SELECT round(('0.'||repeat('0',16382)||'1')::numeric*('0.'||repeat('0',10)||'1')::numeric,5)","0.00000");
     try check(try longInteger(&long_db,"SELECT scale(('0.'||repeat('0',16382)||'1')::numeric*('0.'||repeat('0',10)||'1')::numeric)")==16383);
+    // do_numeric_accum keeps X*X at twice the input scale and beyond the
+    // stored weight limit (numeric.sql num_variance, PostgreSQL 18.7).
+    try longRun(&long_db,"CREATE TABLE num_variance(a numeric)");
+    try longRun(&long_db,"INSERT INTO num_variance VALUES (0),(3e-500),(-3e-500),(4e-500 - 1e-16383),(-4e-500 + 1e-16383)");
+    try longText(&long_db,"SELECT trim_scale(variance(a) * 1e1000) FROM num_variance","12");
+    try longRun(&long_db,"DELETE FROM num_variance");
+    try longRun(&long_db,"INSERT INTO num_variance SELECT 9e131071 + x FROM generate_series(1, 5) x");
+    try longText(&long_db,"SELECT variance(a) FROM num_variance","2.5000000000000000");
+    try longRun(&long_db,"DROP TABLE num_variance");
     // Casts to and from text and integers; typmod precision up to 1000.
     try longText(&long_db,"SELECT (repeat('9',1000)::numeric-repeat('9',1000)::numeric+5)::int, length((repeat('9',999)::numeric)::text)","5");
     try longRejects(&long_db,"SELECT repeat('9',100)::numeric::bigint",error.IntegerOverflow);

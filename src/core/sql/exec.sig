@@ -15087,8 +15087,9 @@ pub fn Exec(comptime config: types.Config) type {
                                 var sums = numericSums(acc);
                                 const region = Io.spillRegion(self.session);
                                 sums[0] = try Io.Numerics.addIn(&sums[0], x, region);
-                                const squared = try Io.Numerics.mulIn(x, x, region);
-                                sums[1] = try Io.Numerics.addIn(&sums[1], &squared, region);
+                                // do_numeric_accum: X*X at X.dscale * 2, never rounded.
+                                const squared = try Io.Numerics.mulExactIn(x, x, region);
+                                sums[1] = try Io.Numerics.addExactIn(&sums[1], &squared, region);
                                 storeNumericSums(acc, &sums);
                             }
                         },

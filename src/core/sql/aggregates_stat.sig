@@ -113,10 +113,11 @@ pub fn varianceNumeric(comptime digits: usize, kind: Variance, count: i64, sum: 
     if (count == 0 or (sample and count <= 1)) return null;
     if (special) return numeric.nan();
     const n = N.fromInt(count);
-    // rscale = 2 * dscale(sumX) keeps both products exact.
-    const sum_squared = try N.mulIn(sum, sum, region);
-    const scaled_square = try N.mulIn(&n, square, region);
-    const numerator = try N.subIn(&scaled_square, &sum_squared, region);
+    // rscale = 2 * dscale(sumX) keeps both products exact (mul_var, not
+    // numeric_mul: no rounding at NUMERIC_DSCALE_MAX).
+    const sum_squared = try N.mulExactIn(sum, sum, region);
+    const scaled_square = try N.mulExactIn(&n, square, region);
+    const numerator = try N.subExactIn(&scaled_square, &sum_squared, region);
     if (numerator.isZero() or numerator.negative) return N.fromInt(0);
     const denominator = if (sample) try N.mulIn(&n, &N.fromInt(count - 1), region) else try N.mulIn(&n, &n, region);
     const variance = try N.divIn(&numerator, &denominator, region);
