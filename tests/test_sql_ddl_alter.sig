@@ -1559,6 +1559,35 @@ fn notNullNotValid() !void {
     try sameState(&.{"SELECT conrelid::regclass::text, conname, convalidated FROM pg_constraint WHERE contype = 'n' ORDER BY 1, 2"});
 }
 
+// ---- Keys added to partitioned tables (PostgreSQL 18.7 indexing.out, round 14)
+
+fn partitionedKeysAdded() !void {
+    reset();
+    const keys = "SELECT conname, contype FROM pg_constraint WHERE conrelid = 'pka'::regclass AND contype IN ('p', 'u', 'x') ORDER BY 1";
+    try run("CREATE TABLE pka (a int, b int, c text) PARTITION BY RANGE (a, b)");
+    try rejectsSaying("ALTER TABLE pka ADD PRIMARY KEY (a)", error.UnsupportedStatement, "unique constraint on partitioned table must include all partitioning columns",
+        "PRIMARY KEY constraint on table \"pka\" lacks column \"b\" which is part of the partition key.", keys, "");
+    try run("ALTER TABLE pka ADD PRIMARY KEY (a, b)");
+    try expect(keys, "pka_pkey|p");
+    try expect("SELECT string_agg(attname || ':' || attnotnull::text, ',' ORDER BY attnum) FROM pg_attribute WHERE attrelid = 'pka'::regclass AND attnum > 0", "a:true,b:true,c:false");
+    try run("CREATE TABLE pka1 PARTITION OF pka FOR VALUES FROM (0, 0) TO (1000, 1000)");
+    try expect("SELECT conname FROM pg_constraint WHERE conrelid = 'pka1'::regclass AND contype = 'p'", "pka1_pkey");
+    try run("CREATE TABLE pku (a int, b int) PARTITION BY RANGE (a, b)");
+    try rejectsSaying("ALTER TABLE pku ADD UNIQUE (a)", error.UnsupportedStatement, "unique constraint on partitioned table must include all partitioning columns",
+        "UNIQUE constraint on table \"pku\" lacks column \"b\" which is part of the partition key.", "SELECT count(*) FROM pg_constraint WHERE conrelid = 'pku'::regclass", "0");
+    try run("ALTER TABLE pku ADD UNIQUE (b, a)");
+    try expect("SELECT conname FROM pg_constraint WHERE conrelid = 'pku'::regclass AND contype = 'u'", "pku_b_a_key");
+    // A partitioned partition's own key must be covered by the clone.
+    try run("CREATE TABLE pkp (a int, b int, PRIMARY KEY (a)) PARTITION BY RANGE (a)");
+    try rejectsSaying("CREATE TABLE pkp2 PARTITION OF pkp FOR VALUES FROM (0) TO (1000) PARTITION BY RANGE (b)", error.UnsupportedStatement, "unique constraint on partitioned table must include all partitioning columns",
+        "PRIMARY KEY constraint on table \"pkp2\" lacks column \"b\" which is part of the partition key.", "SELECT count(*) FROM pg_class WHERE relname = 'pkp2'", "0");
+    try run("CREATE TABLE pkq (a int UNIQUE, b int) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE pkq1 (a int NOT NULL, b int, UNIQUE (a, b)) PARTITION BY RANGE (a, b)");
+    try rejectsSaying("ALTER TABLE pkq ATTACH PARTITION pkq1 FOR VALUES FROM (1) TO (1000)", error.UnsupportedStatement, "unique constraint on partitioned table must include all partitioning columns",
+        "UNIQUE constraint on table \"pkq1\" lacks column \"b\" which is part of the partition key.", "SELECT count(*) FROM pg_inherits WHERE inhrelid = 'pkq1'::regclass", "0");
+    try sameState(&.{ keys, "SELECT conname FROM pg_constraint WHERE conrelid = 'pku'::regclass ORDER BY 1" });
+}
+
 pub fn main() !void {
     try generatedAndRouting();
     try addComputedColumns();
@@ -1587,5 +1616,6 @@ pub fn main() !void {
     try constraintsAndCollations();
     try identityPartitions();
     try notNullNotValid();
+    try partitionedKeysAdded();
     std.debug.print("contract-sql-ddl-alter: {d} assertions, {d} records replayed\n", .{ assertions, records_applied });
 }

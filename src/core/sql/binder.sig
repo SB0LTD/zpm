@@ -26252,8 +26252,12 @@ pub fn Binder(comptime config: types.Config) type {
                     break :blk notNullColumn(keyed.name, keyed.columns[0..keyed.column_count], name.slice()) != null;
                 },
                 // CHECK constraints and foreign keys recurse into the
-                // partitions (addFkRecurseReferencing).
-                .add_constraint => |constraint_index| alter.constraints[constraint_index].kind == .check or alter.constraints[constraint_index].kind == .foreign,
+                // partitions (addFkRecurseReferencing); a key goes to a
+                // partitioned table without partitions (DefineIndex).
+                .add_constraint => |constraint_index| switch (alter.constraints[constraint_index].kind) {
+                    .check, .foreign => true,
+                    .primary, .unique, .exclusion => !hasChildren(context, context.tables[index].oid),
+                },
                 // Foreign keys only (42809 for other kinds when bound).
                 .alter_enforced, .alter_deferrable => true,
                 .drop_constraint => |*drop| blk: {
@@ -26940,6 +26944,12 @@ pub fn Binder(comptime config: types.Config) type {
                     const draft: TableDraft = .{ .name = out.name, .namespace = entry.namespace, .columns = out.columns[0..out.count], .constraints = &out.constraints, .constraint_count = &out.constraint_count };
                     try bindTableConstraints(context, (definition)[0..1], &draft, true);
                     if (out.constraint_count != added + 1) return error.UnsupportedStatement;
+                    // DefineIndex on a partitioned table: the key covers the
+                    // partition key, compared with `=` (42P16 / 0A000).
+                    if (entry.relkind == 'p') switch (definition.kind) {
+                        .primary, .unique, .exclusion => try partitionedConstraints(context, out.name.slice(), out.columns[0..out.count], out.constraints[added .. added + 1], &entry.partition),
+                        .check, .foreign => {},
+                    };
                     for (out.columns[0..out.count], 0..) |*after, column| {
                         if (after.not_null and !was_not_null.isSet(column)) out.check_not_null[column] = true;
                     }
@@ -28195,6 +28205,9 @@ pub fn Binder(comptime config: types.Config) type {
                     column.* = @intCast(definitionColumn(out.columns[0..out.count], parent.columns[column.*].name.slice()) orelse column.*);
                 }
                 mapIncludes(constraint, parent.columns[0..parent.column_count], out.columns[0..out.count], 0);
+                // A partitioned table attached: the key covers its own
+                // partition key (DefineIndex on the clone, 42P16).
+                if (entry.relkind == 'p') try partitionedKeyCovers(context, entry.name.slice(), if (constraint.kind == .primary) "PRIMARY KEY" else "UNIQUE", out.columns[0..out.count], constraint.keyColumns(), &entry.partition);
             }
             for (keys[0..key_count]) |*constraint| {
                 var present = constraint.column_count == 1 and out.columns[constraint.columns[0]].primary_key;
@@ -30298,6 +30311,9 @@ pub fn Binder(comptime config: types.Config) type {
                 try bindPartitionBy(context, create, out.columns[0..out.count], &out.extras.partition);
                 out.extras.partition.setBound(&bound_part);
                 out.extras.relkind = 'p';
+                // The parent's keys, cloned (DefineIndex), cover the new
+                // partitioned table's own partition key too (42P16).
+                try partitionedConstraints(context, name.slice(), out.columns[0..out.count], out.constraints[0..out.constraint_count], &out.extras.partition);
             }
             return;
         }
