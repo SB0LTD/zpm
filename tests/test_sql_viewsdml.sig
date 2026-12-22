@@ -723,7 +723,107 @@ fn deparseRound13() !void {
     for ([_][]const u8{ "DROP VIEW r13_jt8", "DROP VIEW r13_jt9", "DROP VIEW r13_jtn", "DROP VIEW r13_jtn2", "DROP VIEW r13_jto", "DROP VIEW r13_jto2", "DROP TABLE r13_s CASCADE", "DROP TABLE r13_c", "DROP VIEW r13_xt", "DROP VIEW r13_xt2", "DROP VIEW r13_xv1", "DROP VIEW r13_xv2" }) |statement| try run(statement);
 }
 
+/// A statement on an automatically updatable view rewritten onto a view
+/// with INSTEAD OF triggers or INSTEAD rules (round 14, updatable_views):
+/// the triggers carry it out and the WITH CHECK OPTION of the view above
+/// applies to the row they return; the view below's own condition does
+/// not cascade; INSTEAD rules replace the query and every check with it;
+/// MERGE stops at a view with rules (matchLocks).
+fn viewBelowInstead() !void {
+    try run("CREATE TABLE r14_b (a int, b int)");
+    try run("CREATE VIEW r14_v1 AS SELECT a FROM r14_b WHERE a < b");
+    try run("CREATE FUNCTION r14_v1_fn() RETURNS trigger AS $$ BEGIN IF TG_OP = 'INSERT' THEN INSERT INTO r14_b VALUES (NEW.a, 10); RETURN NEW; " ++
+        "ELSIF TG_OP = 'UPDATE' THEN UPDATE r14_b SET a = NEW.a WHERE a = OLD.a; RETURN NEW; ELSIF TG_OP = 'DELETE' THEN DELETE FROM r14_b WHERE a = OLD.a; RETURN OLD; END IF; END; $$ LANGUAGE plpgsql");
+    try run("CREATE TRIGGER r14_v1_trig INSTEAD OF INSERT OR UPDATE OR DELETE ON r14_v1 FOR EACH ROW EXECUTE PROCEDURE r14_v1_fn()");
+    try run("CREATE VIEW r14_v2 AS SELECT * FROM r14_v1 WHERE a > 0 WITH LOCAL CHECK OPTION");
+    try fails("INSERT INTO r14_v2 VALUES (-5)", "new row violates check option for view \"r14_v2\"", "Failing row contains (-5).", null);
+    try run("INSERT INTO r14_v2 VALUES (5)");
+    try run("INSERT INTO r14_v2 VALUES (50)");
+    try fails("UPDATE r14_v2 SET a = a - 10", "new row violates check option for view \"r14_v2\"", "Failing row contains (-5).", null);
+    try expect("SELECT * FROM r14_b ORDER BY a", "5|10;50|10");
+    try run("ALTER VIEW r14_v2 SET (check_option=cascaded)");
+    try run("INSERT INTO r14_v2 VALUES (100)");
+    try run("UPDATE r14_v2 SET a = 200 WHERE a = 5");
+    try expect("SELECT * FROM r14_b ORDER BY a", "50|10;100|10;200|10");
+    try run("DROP TRIGGER r14_v1_trig ON r14_v1");
+    try run("CREATE RULE r14_v1_ins AS ON INSERT TO r14_v1 DO INSTEAD INSERT INTO r14_b VALUES (NEW.a, 10)");
+    try run("CREATE RULE r14_v1_upd AS ON UPDATE TO r14_v1 DO INSTEAD UPDATE r14_b SET a = NEW.a WHERE a = OLD.a");
+    try run("INSERT INTO r14_v2 VALUES (-10)");
+    try run("INSERT INTO r14_v2 VALUES (5)");
+    try run("INSERT INTO r14_v2 VALUES (20)");
+    try run("UPDATE r14_v2 SET a = 30 WHERE a = 5");
+    try run("INSERT INTO r14_v2 VALUES (5)");
+    try run("UPDATE r14_v2 SET a = -5 WHERE a = 5");
+    try expect("SELECT * FROM r14_b ORDER BY a", "-10|10;-5|10;20|10;30|10;50|10;100|10;200|10");
+    try fails("MERGE INTO r14_v2 t USING (VALUES (3)) AS v(a) ON t.a = v.a WHEN NOT MATCHED THEN INSERT VALUES (v.a)", "cannot execute MERGE on relation \"r14_v1\"", "MERGE is not supported for relations with rules.", null);
+    try run("DROP TABLE r14_b CASCADE");
+    try run("DROP FUNCTION r14_v1_fn()");
+    try run("CREATE TABLE r14_b (a int)");
+    try run("CREATE VIEW r14_v1 AS SELECT a, 10 AS b FROM r14_b");
+    try run("CREATE RULE r14_v1_ins AS ON INSERT TO r14_v1 DO INSTEAD INSERT INTO r14_b VALUES (NEW.a)");
+    try run("CREATE VIEW r14_v2 AS SELECT * FROM r14_v1 WHERE a > b WITH LOCAL CHECK OPTION");
+    try run("INSERT INTO r14_v2 VALUES (2, 3)");
+    try expect("SELECT * FROM r14_b", "2");
+    try run("DROP TABLE r14_b CASCADE");
+    // Subscripted targets of one column through a view (array
+    // assignments with view defaults).
+    try run("CREATE TABLE r14_at (a serial, b int[], c text, d text DEFAULT 'Table default')");
+    try run("CREATE VIEW r14_atv AS SELECT c, a, b FROM r14_at");
+    try run("ALTER VIEW r14_atv ALTER COLUMN c SET DEFAULT 'View default'");
+    try run("INSERT INTO r14_atv (b[1], b[2], c, b[5], b[4], a, b[3]) VALUES (1, 2, default, 5, 4, default, 3), (10, 11, 'C value', 14, 13, 100, 12)");
+    try expect("SELECT * FROM r14_at ORDER BY a", "1|{1,2,3,4,5}|View default|Table default;100|{10,11,12,13,14}|C value|Table default");
+    try run("DROP TABLE r14_at CASCADE");
+    // A MERGE INSERT through a view takes the view's column defaults.
+    try run("CREATE TABLE r14_dt (a int PRIMARY KEY, b text DEFAULT 'Unspecified', c serial)");
+    try run("INSERT INTO r14_dt VALUES (3)");
+    try run("CREATE VIEW r14_dv AS SELECT a AS aa, b AS bb FROM r14_dt");
+    try run("ALTER VIEW r14_dv ALTER COLUMN bb SET DEFAULT 'View default'");
+    try run("INSERT INTO r14_dv (aa) VALUES (5)");
+    try run("MERGE INTO r14_dv t USING (VALUES (6)) AS v(a) ON t.aa = v.a WHEN NOT MATCHED THEN INSERT (aa) VALUES (v.a)");
+    try run("MERGE INTO r14_dv t USING (VALUES (7)) AS v(a) ON t.aa = v.a WHEN NOT MATCHED THEN INSERT VALUES (v.a, DEFAULT)");
+    try expect("SELECT * FROM r14_dt ORDER BY a", "3|Unspecified|1;5|View default|2;6|View default|3;7|View default|4");
+    try run("DROP TABLE r14_dt CASCADE");
+    // ON CONFLICT DO UPDATE through views: UPDATE on the SET columns,
+    // SELECT on what SET and EXCLUDED read, and the named view's
+    // definition read whole as its owner (its EXCLUDED entry expanded).
+    try run("CREATE USER r14_u1");
+    try run("CREATE USER r14_u2");
+    try run("GRANT CREATE ON SCHEMA public TO r14_u1, r14_u2");
+    try run("SET SESSION AUTHORIZATION r14_u1");
+    try run("CREATE TABLE r14_pt (a int UNIQUE, b text, c float)");
+    try run("INSERT INTO r14_pt VALUES (1, 'xxx', 1.0)");
+    try run("CREATE VIEW r14_pv1 AS SELECT b AS bb, c AS cc, a AS aa FROM r14_pt");
+    try run("GRANT SELECT (aa, bb) ON r14_pv1 TO r14_u2");
+    try run("GRANT INSERT ON r14_pv1 TO r14_u2");
+    try run("GRANT UPDATE (bb) ON r14_pv1 TO r14_u2");
+    try run("SET SESSION AUTHORIZATION r14_u2");
+    try fails("INSERT INTO r14_pv1 VALUES ('yyy', 2.0, 1) ON CONFLICT (aa) DO UPDATE SET bb = excluded.cc", "permission denied for view r14_pv1", null, null);
+    try fails("INSERT INTO r14_pv1 VALUES ('yyy', 2.0, 1) ON CONFLICT (aa) DO UPDATE SET bb = r14_pv1.cc", "permission denied for view r14_pv1", null, null);
+    try run("INSERT INTO r14_pv1 VALUES ('yyy', 2.0, 1) ON CONFLICT (aa) DO UPDATE SET bb = excluded.bb");
+    try run("INSERT INTO r14_pv1 VALUES ('zzz', 2.0, 1) ON CONFLICT (aa) DO UPDATE SET bb = r14_pv1.bb || 'xxx'");
+    try fails("INSERT INTO r14_pv1 VALUES ('zzz', 2.0, 1) ON CONFLICT (aa) DO UPDATE SET cc = 3.0", "permission denied for view r14_pv1", null, null);
+    try run("RESET SESSION AUTHORIZATION");
+    try expect("SELECT * FROM r14_pt", "1|yyyxxx|1");
+    try run("SET SESSION AUTHORIZATION r14_u1");
+    try run("GRANT SELECT (a, b) ON r14_pt TO r14_u2");
+    try run("GRANT INSERT (a, b) ON r14_pt TO r14_u2");
+    try run("GRANT UPDATE (a, b) ON r14_pt TO r14_u2");
+    try run("SET SESSION AUTHORIZATION r14_u2");
+    try run("CREATE VIEW r14_pv2 AS SELECT b AS bb, c AS cc, a AS aa FROM r14_pt");
+    try fails("INSERT INTO r14_pv2 (aa, bb) VALUES (1, 'xxx') ON CONFLICT (aa) DO UPDATE SET bb = excluded.bb", "permission denied for table r14_pt", null, null);
+    try run("CREATE VIEW r14_pv3 AS SELECT b AS bb, a AS aa FROM r14_pt");
+    try run("INSERT INTO r14_pv3 (aa, bb) VALUES (1, 'xxx') ON CONFLICT (aa) DO UPDATE SET bb = excluded.bb");
+    try run("CREATE VIEW r14_pv4 AS SELECT aa, bb, cc FROM r14_pv1");
+    try fails("INSERT INTO r14_pv4 (aa, bb) VALUES (1, 'yyy') ON CONFLICT (aa) DO UPDATE SET bb = excluded.bb", "permission denied for view r14_pv1", null, null);
+    try run("CREATE VIEW r14_pv5 AS SELECT aa, bb FROM r14_pv1");
+    try run("INSERT INTO r14_pv5 (aa, bb) VALUES (1, 'yyy') ON CONFLICT (aa) DO UPDATE SET bb = excluded.bb");
+    try run("RESET SESSION AUTHORIZATION");
+    try expect("SELECT * FROM r14_pt", "1|yyy|1");
+    for ([_][]const u8{ "DROP VIEW r14_pv5", "DROP VIEW r14_pv4", "DROP VIEW r14_pv3", "DROP VIEW r14_pv2", "DROP VIEW r14_pv1", "DROP TABLE r14_pt", "REVOKE CREATE ON SCHEMA public FROM r14_u1, r14_u2", "DROP USER r14_u1", "DROP USER r14_u2" }) |statement| try run(statement);
+}
+
 pub fn main() !void {
+    try viewBelowInstead();
     try deparseRound13();
     try deparseRound12();
     try deparseRound11();
