@@ -627,6 +627,20 @@ fn viewSubqueryChecks() !void {
     try run("DROP TABLE r13_mp CASCADE");
 }
 
+/// ON CONFLICT inference (round 13, rules' hats): a column without
+/// COLLATE matches a unique index on `col COLLATE "C" opclass`; an
+/// inference WHERE beside expression elements binds over the table.
+fn conflictCollated() !void {
+    try run("CREATE TABLE r13_hd (n char(10), c char(10))");
+    try run("CREATE UNIQUE INDEX r13_hd_idx ON r13_hd (n COLLATE \"C\" bpchar_pattern_ops)");
+    try run("INSERT INTO r13_hd VALUES ('h8', 'black') ON CONFLICT (n) DO UPDATE SET c = excluded.c");
+    try run("INSERT INTO r13_hd VALUES ('h8', 'white') ON CONFLICT (n) DO UPDATE SET c = excluded.c");
+    try expect("SELECT n, c FROM r13_hd", "h8        |white     ");
+    try run("INSERT INTO r13_hd VALUES ('h8', 'green') ON CONFLICT (n COLLATE \"C\" bpchar_pattern_ops) WHERE c = 'green' DO NOTHING");
+    try expect("SELECT count(*) FROM r13_hd", "1");
+    try run("DROP TABLE r13_hd");
+}
+
 pub fn main() !void {
     try deparseRound12();
     try deparseRound11();
@@ -643,5 +657,6 @@ pub fn main() !void {
     try explainViews();
     try columnUpdatable();
     try viewSubqueryChecks();
+    try conflictCollated();
     std.debug.print("{{\"suite\":\"sql-viewsdml\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }
