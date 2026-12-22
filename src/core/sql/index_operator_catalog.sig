@@ -24,9 +24,11 @@ pub const btree_families = [_]Family{
         .{ .oid = 10012, .name = "float4_ops", .input = .real },
     } },
     .{ .oid = 1974, .name = "network_ops", .classes = &.{.{ .oid = 10015, .name = "inet_ops", .input = .inet }} },
+    // pg_opclass.dat's order (string_agg over the family's classes in
+    // psql's \dAf lists smallint, integer, bigint).
     .{ .oid = 1976, .name = "integer_ops", .classes = &.{
-        .{ .oid = 1978, .name = "int4_ops", .input = .integer32 },
         .{ .oid = 1979, .name = "int2_ops", .input = .smallint },
+        .{ .oid = 1978, .name = "int4_ops", .input = .integer32 },
         .{ .oid = 3124, .name = "int8_ops", .input = .integer },
     } },
     .{ .oid = 1982, .name = "interval_ops", .classes = &.{.{ .oid = 10022, .name = "interval_ops", .input = .interval }} },

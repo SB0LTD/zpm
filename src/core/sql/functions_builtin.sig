@@ -128,6 +128,9 @@ pub const Fn = enum(u8) {
     // gist_translate_cmptype_common(int4) -> int2 (gistutil.c; query lane
     // r11, misc_functions).
     gist_translate_cmptype_common,
+    // textcat(text, text) -> text (varlena.c; textcat is `||`'s
+    // function, strict; near lane r13, create_index's functional index).
+    textcat,
     // Types lane (functions_types.sig): bit strings, bytea bits and bytes,
     // float specials, bool and money support, parse_ident and the hash
     // functions (type_hash: the family in `integer` bits 16-24). Keep
@@ -226,6 +229,7 @@ const entries = [_]Entry{
     .{ .name = "pg_relation_is_updatable", .f = .pg_relation_is_updatable },
     .{ .name = "pg_column_is_updatable", .f = .pg_column_is_updatable },
     .{ .name = "gist_translate_cmptype_common", .f = .gist_translate_cmptype_common },
+    .{ .name = "textcat", .f = .textcat },
 };
 
 /// The built-in of an (unqualified or pg_catalog-qualified) call name.
@@ -1474,6 +1478,14 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                     const length = (try J.jsonArrayLength(cells[0].text.slice(), control, &scalar_root)) orelse
                         return describe(ctx, error.InvalidParameterValue, "cannot get array length of a {s}", .{if (scalar_root) "scalar" else "non-array"});
                     return .{ .integer = length };
+                },
+                .textcat => {
+                    // Text longer than a cell is out of line (Io.Growing).
+                    var text: Io.Growing = undefined;
+                    text.init(ctx.session);
+                    text.out.add(textOf(&cells[0])) catch |err| return text.failure(err);
+                    text.out.add(textOf(&cells[1])) catch |err| return text.failure(err);
+                    return .{ .text = try text.finish(ctx.session) };
                 },
                 .uuid_extract_version => return if (uuidVersion(&cells[0].uuid)) |version| .{ .integer = version } else .null_value,
                 .uuid_extract_timestamp => return if (uuidTimestamp(&cells[0].uuid)) |us| .{ .timestamptz = us } else .null_value,

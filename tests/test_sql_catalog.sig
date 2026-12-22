@@ -194,6 +194,8 @@ fn indexOperatorDiscovery() !void {
         "2616|1978|btree|int4|integer_ops|t|0");
     try expect("SELECT tableoid,oid,opfmethod,opfnamespace,opfowner FROM pg_opfamily WHERE opfname='integer_ops'",
         "2753|1976|403|11|10");
+    // Physical order as pg_opclass.dat lists the family (psql \dAf).
+    try expect("SELECT string_agg(format_type(opcintype, NULL), ', ') FROM pg_opclass WHERE opcfamily = 1976", "smallint, integer, bigint");
 }
 
 fn textParserDiscovery() !void {

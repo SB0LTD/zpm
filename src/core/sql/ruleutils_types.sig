@@ -50,6 +50,7 @@ pub const ANYARRAY: u32 = 2277;
 pub const ANYELEMENT: u32 = 2283;
 pub const UUID: u32 = 2950;
 pub const JSONB: u32 = 3802;
+pub const JSONPATH: u32 = 4072;
 pub const REGNAMESPACE: u32 = 4089;
 pub const REGPROCEDURE: u32 = 2202;
 pub const REGROLE: u32 = 4096;
@@ -410,6 +411,9 @@ pub const functions = [_]Function{
     .{ .name = "character_length", .args = &.{TEXT}, .result = INT4 },
     .{ .name = "octet_length", .args = &.{TEXT}, .result = INT4 },
     .{ .name = "md5", .args = &.{TEXT}, .result = TEXT },
+    .{ .name = "xmlcomment", .args = &.{TEXT}, .result = XML },
+    .{ .name = "xmltext", .args = &.{TEXT}, .result = XML },
+    .{ .name = "textcat", .args = &.{ TEXT, TEXT }, .result = TEXT },
     .{ .name = "btrim", .args = &.{TEXT}, .result = TEXT },
     .{ .name = "ltrim", .args = &.{TEXT}, .result = TEXT },
     .{ .name = "rtrim", .args = &.{TEXT}, .result = TEXT },

@@ -674,7 +674,57 @@ fn sequenceViews() !void {
     try expect("SELECT count(*) FROM pg_class WHERE relname IN ('r13_sv', 'r13_seq')", "0");
 }
 
+fn deparseRound13() !void {
+    // JSON_TABLE in FROM (get_json_table): the paths in jsonpath_out's
+    // form, unnamed paths json_table_path_N (root first, then the NESTED
+    // levels depth first), a level's columns before its NESTED levels,
+    // the default path $."name", options printed when not the default.
+    try run("CREATE VIEW r13_jt8 AS SELECT * from JSON_TABLE('\"a\"', '$' COLUMNS (a text PATH '$'))");
+    try expect("SELECT pg_get_viewdef('r13_jt8'::regclass, true)", " SELECT a\n   FROM JSON_TABLE(\n            '\"a\"'::text, '$' AS json_table_path_0\n            COLUMNS (\n                a text PATH '$'\n            )\n        );");
+    try run("CREATE VIEW r13_jt9 AS SELECT * from JSON_TABLE('\"a\"', '$' COLUMNS (a text PATH '$') ERROR ON ERROR)");
+    try expect("SELECT pg_get_viewdef('r13_jt9'::regclass)", " SELECT a\n   FROM JSON_TABLE(\n            '\"a\"'::text, '$' AS json_table_path_0\n            COLUMNS (\n                a text PATH '$'\n            ) ERROR ON ERROR\n        );");
+    // Generated path names (root first, then nested depth first) and
+    // PASSING; then regular columns before nested levels, a quoted path
+    // name (two views: the contract's text_bytes is 512).
+    try run("CREATE VIEW r13_jtn AS SELECT * FROM JSON_TABLE(jsonb 'null', 'lax $[*]' PASSING 1 + 2 AS a COLUMNS (NESTED PATH '$[2]' COLUMNS (NESTED PATH '$[*]' COLUMNS (a21 text))))");
+    try expect("SELECT pg_get_viewdef('r13_jtn'::regclass, true)", " SELECT a21\n   FROM JSON_TABLE(\n            'null'::jsonb, '$[*]' AS json_table_path_0\n            PASSING\n                1 + 2 AS a\n            COLUMNS (\n                NESTED PATH '$[2]' AS json_table_path_1\n                COLUMNS (\n                    NESTED PATH '$[*]' AS json_table_path_2\n                    COLUMNS (\n                        a21 text PATH '$.\"a21\"'\n                    )\n                )\n            )\n        );");
+    try run("CREATE VIEW r13_jtn2 AS SELECT * FROM JSON_TABLE(jsonb 'null', '$' COLUMNS (NESTED PATH '$[1]' AS \"p1 1\" COLUMNS (a11 text), b1 text))");
+    try expect("SELECT pg_get_viewdef('r13_jtn2'::regclass, true)", " SELECT b1,\n    a11\n   FROM JSON_TABLE(\n            'null'::jsonb, '$' AS json_table_path_0\n            COLUMNS (\n                b1 text PATH '$.\"b1\"',\n                NESTED PATH '$[1]' AS \"p1 1\"\n                COLUMNS (\n                    a11 text PATH '$.\"a11\"'\n                )\n            )\n        );");
+    try run("CREATE VIEW r13_jto AS SELECT * FROM JSON_TABLE(jsonb 'null', '$' COLUMNS (e1 int EXISTS PATH '$.aaa' TRUE ON ERROR, e2 text EXISTS PATH 'strict $.aaa' UNKNOWN ON ERROR, w jsonb PATH '$' WITH WRAPPER))");
+    try expect("SELECT pg_get_viewdef('r13_jto'::regclass)", " SELECT e1,\n    e2,\n    w\n   FROM JSON_TABLE(\n            'null'::jsonb, '$' AS json_table_path_0\n            COLUMNS (\n                e1 integer EXISTS PATH '$.\"aaa\"' TRUE ON ERROR,\n                e2 text EXISTS PATH 'strict $.\"aaa\"' UNKNOWN ON ERROR,\n                w jsonb PATH '$' WITH UNCONDITIONAL WRAPPER KEEP QUOTES\n            )\n        );");
+    try run("CREATE VIEW r13_jto2 AS SELECT * FROM JSON_TABLE(jsonb 'null', '$' COLUMNS (q jsonb PATH '$' OMIT QUOTES, f text FORMAT JSON PATH '$', ia int[] PATH '$', d int PATH '$' DEFAULT 0 ON EMPTY))");
+    try expect("SELECT pg_get_viewdef('r13_jto2'::regclass)", " SELECT q,\n    f,\n    ia,\n    d\n   FROM JSON_TABLE(\n            'null'::jsonb, '$' AS json_table_path_0\n            COLUMNS (\n                q jsonb PATH '$' WITHOUT WRAPPER OMIT QUOTES,\n                f text FORMAT JSON PATH '$' WITHOUT WRAPPER KEEP QUOTES,\n                ia integer[] PATH '$' WITHOUT WRAPPER KEEP QUOTES,\n                d integer PATH '$' DEFAULT 0 ON EMPTY\n            )\n        );");
+    // Reading an earlier FROM item makes it LATERAL; its alias prints.
+    try run("CREATE TABLE r13_s (js jsonb)");
+    try run("INSERT INTO r13_s VALUES ('[1, 5]')");
+    try run("CREATE VIEW r13_jtl AS SELECT jt.* FROM r13_s, JSON_TABLE(js, '$[*]' PASSING 1 AS x COLUMNS (a int PATH '$ ? (@ > $x)')) jt");
+    try expect("SELECT pg_get_viewdef('r13_jtl'::regclass, true)", " SELECT jt.a\n   FROM r13_s,\n    LATERAL JSON_TABLE(\n            r13_s.js, '$[*]' AS json_table_path_0\n            PASSING\n                1 AS x\n            COLUMNS (\n                a integer PATH '$?(@ > $\"x\")'\n            )\n        ) jt;");
+    try expect("SELECT * FROM r13_jtl", "NULL;5");
+    // JSON_EXISTS / JSON_VALUE / JSON_QUERY in a CHECK and a DEFAULT
+    // (get_rule_expr's JsonExpr: RETURNING but for EXISTS's boolean,
+    // QUERY's wrapper and quotes, behaviors when not the default).
+    try run("CREATE TABLE r13_c (js text, i int, x jsonb DEFAULT JSON_QUERY(jsonb '[1,2]', '$[*]' WITH WRAPPER), CONSTRAINT r13_c2 CHECK (JSON_EXISTS(js::jsonb, '$.a' PASSING i + 5 AS int, i::text AS \"TXT\", array[1,2,3] as arr)), CONSTRAINT r13_c3 CHECK (JSON_VALUE(js::jsonb, '$.a' RETURNING int DEFAULT '12' ON EMPTY ERROR ON ERROR) > i), CONSTRAINT r13_c4 CHECK (JSON_QUERY(js::jsonb, '$.a' WITH CONDITIONAL WRAPPER EMPTY OBJECT ON ERROR) = jsonb '[10]'))");
+    try expect("SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conname LIKE 'r13_c_' ORDER BY 1", "r13_c2|CHECK (JSON_EXISTS((js)::jsonb, '$.\"a\"' PASSING (i + 5) AS \"int\", (i)::text AS \"TXT\", ARRAY[1, 2, 3] AS arr));r13_c3|CHECK ((JSON_VALUE((js)::jsonb, '$.\"a\"' RETURNING integer DEFAULT 12 ON EMPTY ERROR ON ERROR) > i));r13_c4|CHECK ((JSON_QUERY((js)::jsonb, '$.\"a\"' RETURNING jsonb WITH CONDITIONAL WRAPPER KEEP QUOTES EMPTY OBJECT ON ERROR) = '[10]'::jsonb))");
+    try expect("SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'r13_c'::regclass", "JSON_QUERY('[1, 2]'::jsonb, '$[*]' RETURNING jsonb WITH UNCONDITIONAL WRAPPER KEEP QUOTES)");
+    // XMLTABLE (get_xmltable): parenthesized operands, namespaces,
+    // DEFAULT before PATH, NOT NULL.
+    try run("CREATE VIEW r13_xt AS SELECT * FROM XMLTABLE(XMLNAMESPACES('http://x.y' AS \"Zz\"), '/Zz:rows/Zz:row' PASSING '<rows xmlns=\"http://x.y\"><row><a>10</a></row></rows>' COLUMNS a int PATH 'Zz:a')");
+    try expect("SELECT pg_get_viewdef('r13_xt'::regclass, true)", " SELECT a\n   FROM XMLTABLE(XMLNAMESPACES ('http://x.y'::text AS \"Zz\"), ('/Zz:rows/Zz:row'::text) PASSING ('<rows xmlns=\"http://x.y\"><row><a>10</a></row></rows>'::xml) COLUMNS a integer PATH ('Zz:a'::text));");
+    try run("CREATE VIEW r13_xt2 AS SELECT * FROM XMLTABLE('/r/w' PASSING '<r><w x=\"1\"/></r>' COLUMNS n FOR ORDINALITY, x int PATH '@x' NOT NULL, y text DEFAULT 'none' PATH 'y')");
+    try expect("SELECT pg_get_viewdef('r13_xt2'::regclass, true)", " SELECT n,\n    x,\n    y\n   FROM XMLTABLE(('/r/w'::text) PASSING ('<r><w x=\"1\"/></r>'::xml) COLUMNS n FOR ORDINALITY, x integer PATH ('@x'::text) NOT NULL, y text DEFAULT ('none'::text) PATH ('y'::text));");
+    try expect("SELECT * FROM r13_xt2", "1|1|none");
+    // XmlExpr forms (get_rule_expr): uppercase keywords, the operands
+    // coerced as transformXmlExpr does, XMLSERIALIZE's implicit length
+    // coercion shown at the top of a target.
+    try run("CREATE VIEW r13_xv1 AS SELECT xmlcomment('test'), xmlconcat('hello', 'you'), xmlelement(name element, xmlattributes (1 as \":one:\", 'deuce' as two), 'content&')");
+    try expect("SELECT pg_get_viewdef('r13_xv1'::regclass)", " SELECT xmlcomment('test'::text) AS xmlcomment,\n    XMLCONCAT('hello'::xml, 'you'::xml) AS \"xmlconcat\",\n    XMLELEMENT(NAME element, XMLATTRIBUTES(1 AS \":one:\", 'deuce' AS two), 'content&') AS \"xmlelement\";");
+    try run("CREATE VIEW r13_xv2 AS SELECT xmlparse(content '<abc>x</abc>'), xmlpi(name foo, 'bar'), xmlroot(xml '<foo/>', version no value, standalone yes), xmlserialize(content 'good' as char(10))");
+    try expect("SELECT pg_get_viewdef('r13_xv2'::regclass)", " SELECT XMLPARSE(CONTENT '<abc>x</abc>'::text STRIP WHITESPACE) AS \"xmlparse\",\n    XMLPI(NAME foo, 'bar'::text) AS \"xmlpi\",\n    XMLROOT('<foo/>'::xml, VERSION NO VALUE, STANDALONE YES) AS \"xmlroot\",\n    (XMLSERIALIZE(CONTENT 'good'::xml AS character(10) NO INDENT))::character(10) AS \"xmlserialize\";");
+    for ([_][]const u8{ "DROP VIEW r13_jt8", "DROP VIEW r13_jt9", "DROP VIEW r13_jtn", "DROP VIEW r13_jtn2", "DROP VIEW r13_jto", "DROP VIEW r13_jto2", "DROP TABLE r13_s CASCADE", "DROP TABLE r13_c", "DROP VIEW r13_xt", "DROP VIEW r13_xt2", "DROP VIEW r13_xv1", "DROP VIEW r13_xv2" }) |statement| try run(statement);
+}
+
 pub fn main() !void {
+    try deparseRound13();
     try deparseRound12();
     try deparseRound11();
     try ruleReturning();

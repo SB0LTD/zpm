@@ -679,6 +679,20 @@ pub fn Keys(comptime config: types.Config) type {
                             },
                             else => {},
                         }
+                        // textcat(text, text): the `||` program (both strict).
+                        if (n.func == .builtin_immutable and functions_builtin.of(n) == .textcat) {
+                            const left = n.b;
+                            if (left == none) return false;
+                            const right = pool.nodes[left].next;
+                            if (right == none or pool.nodes[right].next != none) return false;
+                            for ([_]u16{ left, right }) |side| switch (pool.nodes[side].ty) {
+                                .text, .varchar, .bpchar => {},
+                                else => return false,
+                            };
+                            if (!self.emit(pool, source, left, depth, nesting + 1) or !self.emit(pool, source, right, depth, nesting + 1)) return false;
+                            depth.* -= 1;
+                            return self.push(.{ .tag = .concat, .ty = .text });
+                        }
                         // B11 wave 7: btrim / ltrim / rtrim of one argument
                         // and md5(text).
                         if (n.func == .btrim or n.func == .ltrim or n.func == .rtrim or

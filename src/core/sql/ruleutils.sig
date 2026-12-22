@@ -265,6 +265,10 @@ pub fn Ruleutils(comptime config: types.Config) type {
             out_name: []const u8 = "",
         };
 
+        /// A domain a JSON_TABLE column is typed with: its base type
+        /// (the column reads as it; near lane r13).
+        pub const Domain = struct { oid: u32 = 0, typmod: i32 = -1 };
+
         /// The engine side of a deparse: catalog lookups under the
         /// statement snapshot.
         pub const Env = struct {
@@ -276,6 +280,9 @@ pub fn Ruleutils(comptime config: types.Config) type {
             function: ?*const fn (ptr: *const anyopaque, schema: ?[]const u8, name: []const u8, args: []const u32, out: *FromFunction) bool = null,
             /// OUT column `index` of a `.columns` function.
             function_column: ?*const fn (ptr: *const anyopaque, function: *const FromFunction, index: usize) Column = null,
+            /// The domain an unqualified type name finds on the path
+            /// (none: a domain-typed JSON_TABLE column stays outside).
+            domain: ?*const fn (ptr: *const anyopaque, name: []const u8, out: *Domain) bool = null,
             session: *const value_module.Session,
             quote_all: bool = false,
             /// The text is a stored definition (not shown): an alias
@@ -288,7 +295,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
         /// as PostgreSQL does (`/*rtname a2*/`).
         pub const generated_alias = "/*rtname";
 
-        const RteKind = enum { relation, query, values, cte, old, new, join, function };
+        const RteKind = enum { relation, query, values, cte, old, new, join, function, table_func };
 
         /// A range table entry of one query level.
         const Rte = struct {
@@ -598,6 +605,24 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 // addRangeTableEntryForFunction: named by its alias, else
                 // by its first function.
                 const call = self.node(item.function);
+                if (call.kind == .function and (call.func == .json_table or call.func == .xmltable)) {
+                    // addRangeTableEntryForTableFunc: eref "json_table" /
+                    // "xmltable".
+                    if (item.column_aliases != none or item.ordinality) return error.UnsupportedStatement;
+                    rte.kind = .table_func;
+                    rte.call = item.function;
+                    const eref: []const u8 = if (call.func == .json_table) "json_table" else "xmltable";
+                    rte.refname = .{ .len = eref.len };
+                    @memcpy(rte.refname.bytes[0..eref.len], eref);
+                    if (item.alias) |alias| rte.refname = self.ident(alias);
+                    rte.display = uniqueName(scope, rte.refname);
+                    rte.width = try self.rteWidth(&rte);
+                    const at: u8 = @intCast(scope.count);
+                    try addRte(scope, rte);
+                    scope.item_rte[index] = at;
+                    scope.rtable += 1;
+                    return at;
+                }
                 if (call.kind != .function or call.func != .none) return error.UnsupportedStatement;
                 rte.kind = .function;
                 rte.call = item.function;
@@ -957,6 +982,12 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     break :blk block.count;
                 },
                 .function => try self.functionWidth(rte),
+                .table_func => blk: {
+                    var ids: [json_table_columns]u16 = undefined;
+                    var count: usize = 0;
+                    try self.tableFuncColumns(rte.call, &ids, &count);
+                    break :blk count;
+                },
                 .values => blk: {
                     const first = self.pool.queries[rte.query].values;
                     var width: usize = 0;
@@ -1013,6 +1044,16 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 // columnOf resolves a JOIN entry's columns.
                 .join => return .{},
                 .function => return self.functionColumn(rte, index, name) catch .{},
+                .table_func => {
+                    var ids: [json_table_columns]u16 = undefined;
+                    var count: usize = 0;
+                    self.tableFuncColumns(rte.call, &ids, &count) catch return .{};
+                    if (index >= count) return .{};
+                    const n = self.node(ids[index]);
+                    name.* = self.ident(n.name);
+                    const column_type = self.jsonColumnType(n) catch return .{ .name = name.slice() };
+                    return .{ .name = name.slice(), .oid = column_type.oid, .typmod = column_type.typmod };
+                },
                 .query, .cte, .values => {
                     var out: Column = .{};
                     // Column aliases win over the block's output names.
@@ -1160,6 +1201,61 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     break :blk width;
                 },
             };
+        }
+
+        /// The most columns of a JSON_TABLE the deparser takes.
+        const json_table_columns = 128;
+
+        /// The column nodes of a table function (TableFunc's colnames):
+        /// XMLTABLE's in order, JSON_TABLE's as jsonTableColumns.
+        fn tableFuncColumns(self: *const Self, call: u16, out: []u16, count: *usize) Error!void {
+            const table = self.node(call);
+            if (table.func != .xmltable) return self.jsonTableColumns(table.b, out, count);
+            var entry = table.b;
+            while (entry != none) : (entry = self.node(entry).next) {
+                if (self.node(entry).func != .xmltable_column) continue;
+                if (count.* == out.len) return error.UnsupportedStatement;
+                out[count.*] = entry;
+                count.* += 1;
+            }
+        }
+
+        /// The column nodes of a JSON_TABLE level in TableFunc order
+        /// (transformJsonTableColumns): the level's own columns, then each
+        /// NESTED level's, depth first.
+        fn jsonTableColumns(self: *const Self, first: u16, out: []u16, count: *usize) Error!void {
+            var entry = first;
+            while (entry != none) : (entry = self.node(entry).next) {
+                if (self.node(entry).func != .json_table_column) continue;
+                if (count.* == out.len) return error.UnsupportedStatement;
+                out[count.*] = entry;
+                count.* += 1;
+            }
+            entry = first;
+            while (entry != none) : (entry = self.node(entry).next) {
+                if (self.node(entry).func == .json_table_nested) try self.jsonTableColumns(self.node(entry).b, out, count);
+            }
+        }
+
+        const JsonColumnType = struct { oid: u32, typmod: i32, domain: bool = false };
+
+        /// A JSON_TABLE column's type: FOR ORDINALITY integer, the written
+        /// type, or a domain's base type (`domain`: printed by its name).
+        fn jsonColumnType(self: *const Self, n: *const ast.Node) Error!JsonColumnType {
+            if (n.func == .xmltable_column) {
+                if (ast.XmlTableColumn.decode(n.integer).ordinality) return .{ .oid = R.INT4, .typmod = -1 };
+                return .{ .oid = try castTarget(n), .typmod = castTypmod(n) };
+            }
+            const spec = ast.JsonTableColumn.decode(n.integer);
+            if (spec.kind == .ordinality) return .{ .oid = R.INT4, .typmod = -1 };
+            if (n.star) {
+                const lookup = self.env.domain orelse return error.UnsupportedStatement;
+                var found: Domain = .{};
+                const type_name = self.ident(n.qualifier);
+                if (!lookup(self.env.ptr, type_name.slice(), &found)) return error.UnsupportedStatement;
+                return .{ .oid = found.oid, .typmod = found.typmod, .domain = true };
+            }
+            return .{ .oid = try castTarget(n), .typmod = castTypmod(n) };
         }
 
         fn functionWidth(self: *const Self, rte: *const Rte) Error!usize {
@@ -1910,7 +2006,13 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 return setType(n, oid, -1);
             }
             switch (n.func) {
-                .none => {},
+                .none => if (n.qualifier.len == 0 and !n.name.quoted and !n.star and !n.distinct and n.c == none and n.window == none and
+                    types.same(self.ident(n.name).slice(), "xmlconcat"))
+                {
+                    // transformXmlExpr's IS_XMLCONCAT: the arguments as xml.
+                    n.func = .xmlconcat;
+                    return self.xmlExpr(scope, id);
+                },
                 .greatest, .least => return self.commonArgs(scope, id, n.b),
                 .array_constructor => {
                     var inputs: [32]u32 = undefined;
@@ -1944,6 +2046,8 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     try self.coerce(&n.b, signature.args[0], -1);
                     return setType(n, R.BOOL, -1);
                 },
+                .json_query_function => return self.jsonFunction(scope, id),
+                .xmlelement, .xmlforest, .xmlpi, .xmlroot, .xmlparse, .xmlserialize => return self.xmlExpr(scope, id),
                 else => return error.UnsupportedStatement,
             }
             if (n.distinct or n.c != none) return error.UnsupportedStatement;
@@ -2069,6 +2173,8 @@ pub fn Ruleutils(comptime config: types.Config) type {
         /// built-in's as func_select_candidate picks); arguments reading
         /// this level's items make it LATERAL.
         fn fromFunction(self: *Self, item: *Ast.FromItem, scope: *const Scope) Error!void {
+            if (self.node(item.function).kind == .function and self.node(item.function).func == .json_table) return self.jsonTableAnalysis(item, scope);
+            if (self.node(item.function).kind == .function and self.node(item.function).func == .xmltable) return self.xmlTableAnalysis(item, scope);
             const refs = self.level_refs;
             var call = item.function;
             while (call != none) : (call = self.node(call).next) {
@@ -2102,6 +2208,175 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 }
             }
             if (self.level_refs != refs) item.lateral = true;
+        }
+
+        /// transformXmlExpr / transformXmlSerialize: XMLCONCAT's and
+        /// XMLROOT's xml argument as xml, XMLPI's and XMLPARSE's as text,
+        /// XMLROOT's version as text, XMLELEMENT's content and the named
+        /// arguments as they are; XMLSERIALIZE is text (its argument xml)
+        /// coerced to the target type.
+        fn xmlExpr(self: *Self, scope: *const Scope, id: u16) Error!void {
+            const n = self.node(id);
+            var slot: *u16 = &n.b;
+            var position: usize = 0;
+            while (slot.* != none) : (position += 1) {
+                const arg = self.node(slot.*);
+                if (arg.kind == .function and arg.func == .xml_name) {} else if (arg.kind == .function and arg.func == .xml_attribute) {
+                    try self.expr(scope, arg.b);
+                    // The name of an attribute without AS: its column's.
+                    if (arg.name.len == 0 and self.node(arg.b).kind != .column) return error.UnsupportedStatement;
+                } else {
+                    try self.expr(scope, slot.*);
+                    const target: u32 = switch (n.func) {
+                        .xmlconcat, .xmlserialize => R.XML,
+                        .xmlroot => if (position == 0) R.XML else R.TEXT,
+                        .xmlpi, .xmlparse => R.TEXT,
+                        else => 0,
+                    };
+                    if (target != 0) {
+                        const source = typeOf(self.node(slot.*));
+                        if (source != target and source != R.UNKNOWN) return error.UnsupportedStatement;
+                        try self.coerce(slot, target, -1);
+                    }
+                }
+                slot = &self.node(slot.*).next;
+            }
+            if (n.func != .xmlserialize) return setType(n, R.XML, -1);
+            // The XmlExpr is text; a coercion to the target type above it
+            // (an implicit cast, shown at the top of a target).
+            const target = try castTarget(n);
+            const typmod = castTypmod(n);
+            try setType(n, R.TEXT, -1);
+            if (target == R.TEXT and typmod < 0) return;
+            const inner = try self.pool.add(n.*);
+            self.node(inner).next = none;
+            // The XmlExpr's own `AS type` keeps the written typmod (text
+            // ignores one).
+            self.node(inner).typmod = typmod;
+            const next = n.next;
+            const relabel = R.castMethod(R.TEXT, target) != .function;
+            n.* = .{ .kind = .cast, .a = inner, .distinct = true, .symmetric = relabel, .next = next };
+            try setType(n, target, typmod);
+            n.cast_type = n.ty;
+            n.typmod = typmod;
+        }
+
+        /// transformJsonFuncExpr (JSON_EXISTS / JSON_VALUE / JSON_QUERY):
+        /// the context item (jsonb; an unknown literal taken as jsonb), the
+        /// path (a string constant), the PASSING values and the DEFAULT
+        /// behaviors of the RETURNING type, which the call returns.
+        fn jsonFunction(self: *Self, scope: *const Scope, id: u16) Error!void {
+            const n = self.node(id);
+            try self.expr(scope, n.a);
+            switch (typeOf(self.node(n.a))) {
+                R.JSONB => {},
+                R.UNKNOWN => try self.coerce(&n.a, R.JSONB, -1),
+                else => return error.UnsupportedStatement,
+            }
+            const column = self.node(n.c);
+            if (column.a == none or self.node(column.a).kind != .text_literal) return error.UnsupportedStatement;
+            var item = n.b;
+            while (item != none) : (item = self.node(item).next) {
+                const passing = self.node(item);
+                if (passing.func != .json_table_passing) return error.UnsupportedStatement;
+                try self.expr(scope, passing.b);
+                if (typeOf(self.node(passing.b)) == R.UNKNOWN) try self.coerce(&passing.b, R.TEXT, -1);
+            }
+            const returning = try self.jsonColumnType(column);
+            try self.jsonBehaviorDefault(scope, &column.b, returning.oid);
+            try self.jsonBehaviorDefault(scope, &column.c, returning.oid);
+            return setType(n, returning.oid, returning.typmod);
+        }
+
+        /// transformRangeTableFunc (XMLTABLE): the row expression and the
+        /// PATHs as text, the document as xml, DEFAULTs as the column's
+        /// type, namespace URIs as text (unknown literals take the type);
+        /// reading this level's items makes the entry LATERAL.
+        fn xmlTableAnalysis(self: *Self, item: *Ast.FromItem, scope: *const Scope) Error!void {
+            const refs = self.level_refs;
+            const table = self.node(item.function);
+            try self.xmlOperand(scope, &table.c, R.TEXT);
+            try self.xmlOperand(scope, &table.a, R.XML);
+            var entry = table.b;
+            while (entry != none) : (entry = self.node(entry).next) {
+                const n = self.node(entry);
+                switch (n.func) {
+                    .xmltable_namespace => try self.xmlOperand(scope, &n.b, R.TEXT),
+                    .xmltable_column => {
+                        if (n.a != none) try self.xmlOperand(scope, &n.a, R.TEXT);
+                        if (n.b != none) {
+                            const column_type = try self.jsonColumnType(n);
+                            try self.jsonBehaviorDefault(scope, &n.b, column_type.oid);
+                        }
+                    },
+                    else => return error.UnsupportedStatement,
+                }
+            }
+            if (self.level_refs != refs) item.lateral = true;
+        }
+
+        /// coerce_to_specific_type: the expression of `target` (an unknown
+        /// literal taken as one; others stay outside).
+        fn xmlOperand(self: *Self, scope: *const Scope, slot: *u16, target: u32) Error!void {
+            try self.expr(scope, slot.*);
+            const source = typeOf(self.node(slot.*));
+            if (source == target) return;
+            if (source != R.UNKNOWN) return error.UnsupportedStatement;
+            try self.coerce(slot, target, -1);
+        }
+
+        /// transformJsonTable's expressions: the context item (an unknown
+        /// literal as text), the PASSING values and the columns' DEFAULT
+        /// behaviors (an unknown literal as the column's type); one
+        /// reading this level's items makes the entry LATERAL.
+        fn jsonTableAnalysis(self: *Self, item: *Ast.FromItem, scope: *const Scope) Error!void {
+            const refs = self.level_refs;
+            const table = self.node(item.function);
+            try self.expr(scope, table.a);
+            switch (typeOf(self.node(table.a))) {
+                R.UNKNOWN => try self.coerce(&table.a, R.TEXT, -1),
+                R.JSONB, R.JSON, R.TEXT, R.VARCHAR, R.BPCHAR, R.NAME => {},
+                else => return error.UnsupportedStatement,
+            }
+            if (self.node(table.c).kind != .text_literal) return error.UnsupportedStatement;
+            try self.jsonTableLevel(table.b, scope);
+            if (self.level_refs != refs) item.lateral = true;
+        }
+
+        fn jsonTableLevel(self: *Self, first: u16, scope: *const Scope) Error!void {
+            var entry = first;
+            while (entry != none) : (entry = self.node(entry).next) {
+                const n = self.node(entry);
+                switch (n.func) {
+                    .json_table_path_name => {},
+                    .json_table_passing => {
+                        try self.expr(scope, n.b);
+                        if (typeOf(self.node(n.b)) == R.UNKNOWN) try self.coerce(&n.b, R.TEXT, -1);
+                    },
+                    .json_table_nested => {
+                        if (self.node(n.c).kind != .text_literal) return error.UnsupportedStatement;
+                        try self.jsonTableLevel(n.b, scope);
+                    },
+                    .json_table_column => {
+                        if (n.a != none and self.node(n.a).kind != .text_literal) return error.UnsupportedStatement;
+                        const column_type = try self.jsonColumnType(n);
+                        try self.jsonBehaviorDefault(scope, &n.b, column_type.oid);
+                        try self.jsonBehaviorDefault(scope, &n.c, column_type.oid);
+                    },
+                    else => return error.UnsupportedStatement,
+                }
+            }
+        }
+
+        /// transformJsonBehavior's DEFAULT expression: of the target type,
+        /// or an unknown literal taken as one (a Const of the type).
+        fn jsonBehaviorDefault(self: *Self, scope: *const Scope, slot: *u16, target: u32) Error!void {
+            if (slot.* == none) return;
+            try self.expr(scope, slot.*);
+            const source = typeOf(self.node(slot.*));
+            if (source == target) return;
+            if (source != R.UNKNOWN) return error.UnsupportedStatement;
+            try self.coerce(slot, target, -1);
         }
 
         /// generate_series' candidates: (int4 | int8 | numeric) with an
@@ -2305,6 +2580,11 @@ pub fn Ruleutils(comptime config: types.Config) type {
 
             fn quote(self: *Printer, name: []const u8) Error!void {
                 return self.out.ident(name, self.rules.env.quote_all);
+            }
+
+            /// `context->indentLevel += delta` under PRETTY_INDENT.
+            fn shift(self: *Printer, delta: i32) void {
+                if (self.flags.indent) self.indent += delta;
             }
 
             /// appendContextKeyword.
@@ -2609,6 +2889,11 @@ pub fn Ruleutils(comptime config: types.Config) type {
 
             fn function(self: *Printer, id: u16) Error!void {
                 const n = self.node(id);
+                if (n.func == .json_query_function) return self.jsonFunctionText(id);
+                switch (n.func) {
+                    .xmlconcat, .xmlelement, .xmlforest, .xmlpi, .xmlroot, .xmlparse, .xmlserialize => return self.xmlExprText(id),
+                    else => {},
+                }
                 if (n.integer == 1 and n.b == none) {
                     // SQLValueFunction.
                     try self.add(switch (n.func) {
@@ -2693,6 +2978,133 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     try self.add(" OVER ");
                     try self.windowSpec(&self.rules.pool.windows[n.window]);
                 }
+            }
+
+            /// get_rule_expr's XmlExpr: XMLCONCAT / XMLELEMENT / XMLFOREST /
+            /// XMLPARSE / XMLPI / XMLROOT / XMLSERIALIZE.
+            fn xmlExprText(self: *Printer, id: u16) Error!void {
+                const n = self.node(id);
+                try self.add(switch (n.func) {
+                    .xmlconcat => "XMLCONCAT(",
+                    .xmlelement => "XMLELEMENT(",
+                    .xmlforest => "XMLFOREST(",
+                    .xmlparse => "XMLPARSE(",
+                    .xmlpi => "XMLPI(",
+                    .xmlroot => "XMLROOT(",
+                    else => "XMLSERIALIZE(",
+                });
+                if (n.func == .xmlparse or n.func == .xmlserialize) try self.add(if (n.integer & 1 != 0) "DOCUMENT " else "CONTENT ");
+                var comma = false;
+                var attributes = false;
+                var item = n.b;
+                var position: usize = 0;
+                while (item != none) : ({
+                    item = self.node(item).next;
+                    position += 1;
+                }) {
+                    const arg = self.node(item);
+                    if (arg.kind == .function and arg.func == .xml_name) {
+                        try self.add("NAME ");
+                        const name = self.rules.ident(arg.name);
+                        try self.quote(name.slice());
+                        comma = true;
+                        continue;
+                    }
+                    if (arg.kind == .function and arg.func == .xml_attribute) {
+                        if (n.func != .xmlforest and !attributes) {
+                            if (comma) try self.add(", ");
+                            try self.add("XMLATTRIBUTES(");
+                            comma = false;
+                            attributes = true;
+                        }
+                        if (comma) try self.add(", ");
+                        try self.expr(arg.b, true);
+                        try self.add(" AS ");
+                        const name = if (arg.name.len != 0) self.rules.ident(arg.name) else self.rules.ident(self.node(arg.b).name);
+                        try self.quote(name.slice());
+                        comma = true;
+                        continue;
+                    }
+                    if (attributes) {
+                        try self.out.byte(')');
+                        attributes = false;
+                    }
+                    if (comma) try self.add(", ");
+                    if (n.func == .xmlroot and position == 1) {
+                        try self.add("VERSION ");
+                        try self.expr(item, false);
+                    } else try self.expr(item, true);
+                    comma = true;
+                }
+                if (attributes) try self.out.byte(')');
+                switch (n.func) {
+                    .xmlparse => try self.add(if (n.integer & 4 != 0) " PRESERVE WHITESPACE" else " STRIP WHITESPACE"),
+                    .xmlroot => {
+                        if (n.integer & 1 == 0) try self.add(", VERSION NO VALUE");
+                        try self.add(switch ((n.integer >> 1) & 3) {
+                            1 => ", STANDALONE YES",
+                            2 => ", STANDALONE NO",
+                            3 => ", STANDALONE NO VALUE",
+                            else => "",
+                        });
+                    },
+                    .xmlserialize => {
+                        try self.add(" AS ");
+                        try formatType(try castTarget(n), castTypmod(n), self.out);
+                        try self.add(if (n.integer & 2 != 0) " INDENT" else " NO INDENT");
+                    },
+                    else => {},
+                }
+                try self.out.byte(')');
+            }
+
+            /// get_rule_expr's JsonExpr: JSON_EXISTS / JSON_VALUE /
+            /// JSON_QUERY(context, path [PASSING value AS name, ...]
+            /// [RETURNING type] options) (get_json_returning prints no
+            /// FORMAT for the default formats).
+            fn jsonFunctionText(self: *Printer, id: u16) Error!void {
+                const n = self.node(id);
+                const column = self.node(n.c);
+                const spec = ast.JsonTableColumn.decode(column.integer);
+                try self.add(switch (n.integer) {
+                    0 => "JSON_EXISTS(",
+                    1 => "JSON_VALUE(",
+                    else => "JSON_QUERY(",
+                });
+                try self.expr(n.a, false);
+                try self.add(", ");
+                try self.rules.jsonPathText(self, column.a);
+                var item = n.b;
+                var first = true;
+                while (item != none) : (item = self.node(item).next) {
+                    const passing = self.node(item);
+                    try self.add(if (first) " PASSING " else ", ");
+                    first = false;
+                    try self.expr(passing.b, false);
+                    try self.add(" AS ");
+                    const name = self.rules.ident(passing.name);
+                    try self.quote(name.slice());
+                }
+                const returning = try self.rules.jsonColumnType(column);
+                if (n.integer != 0 or returning.oid != R.BOOL) {
+                    try self.add(" RETURNING ");
+                    if (returning.domain) {
+                        const type_name = self.rules.ident(column.qualifier);
+                        try self.quote(type_name.slice());
+                    } else try formatType(returning.oid, returning.typmod, self.out);
+                }
+                if (n.integer == 2) {
+                    try self.add(switch (spec.wrapper) {
+                        .conditional => " WITH CONDITIONAL WRAPPER",
+                        .unconditional => " WITH UNCONDITIONAL WRAPPER",
+                        else => " WITHOUT WRAPPER",
+                    });
+                    try self.add(if (spec.quotes == .omit) " OMIT QUOTES" else " KEEP QUOTES");
+                }
+                const default_behavior: ast.JsonTableColumn.Behavior = if (n.integer == 0) .false_value else .null_value;
+                try Self.jsonBehaviorText(self, spec.on_empty, column.b, default_behavior, " ON EMPTY");
+                try Self.jsonBehaviorText(self, spec.on_error, column.c, default_behavior, " ON ERROR");
+                try self.out.byte(')');
             }
 
             /// get_rule_windowspec of an inline window: PARTITION BY,
@@ -3476,6 +3888,10 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     // get_rte_alias: a function entry always prints it.
                     print_alias = true;
                 },
+                .table_func => {
+                    if (item.lateral) try printer.add("LATERAL ");
+                    if (self.node(rte.call).func == .xmltable) try self.xmlTableText(printer, rte) else try self.jsonTableText(printer, rte);
+                },
                 .join => unreachable,
             }
             if (print_alias) {
@@ -3562,6 +3978,253 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 }
             }
             if (rte.ordinality) try printer.add(" WITH ORDINALITY");
+        }
+
+        /// get_xmltable: XMLTABLE([XMLNAMESPACES (uri AS name | DEFAULT
+        /// uri, ...), ](row) PASSING (document) COLUMNS name type
+        /// [DEFAULT (expr)] [PATH (expr)] [NOT NULL], ...).
+        fn xmlTableText(self: *const Self, printer: *Printer, rte: *const Rte) Error!void {
+            const table = self.node(rte.call);
+            try printer.add("XMLTABLE(");
+            var first = true;
+            var entry = table.b;
+            while (entry != none) : (entry = self.node(entry).next) {
+                const n = self.node(entry);
+                if (n.func != .xmltable_namespace) continue;
+                try printer.add(if (first) "XMLNAMESPACES (" else ", ");
+                first = false;
+                if (n.integer == 1) {
+                    try printer.add("DEFAULT ");
+                    try printer.expr(n.b, true);
+                } else {
+                    try printer.expr(n.b, true);
+                    try printer.add(" AS ");
+                    const name = self.ident(n.name);
+                    try printer.quote(name.slice());
+                }
+            }
+            if (!first) try printer.add("), ");
+            try printer.out.byte('(');
+            try printer.expr(table.c, true);
+            try printer.add(") PASSING (");
+            try printer.expr(table.a, true);
+            try printer.out.byte(')');
+            first = true;
+            entry = table.b;
+            while (entry != none) : (entry = self.node(entry).next) {
+                const n = self.node(entry);
+                if (n.func != .xmltable_column) continue;
+                try printer.add(if (first) " COLUMNS " else ", ");
+                first = false;
+                const name = self.ident(n.name);
+                try printer.quote(name.slice());
+                try printer.out.byte(' ');
+                const spec = ast.XmlTableColumn.decode(n.integer);
+                if (spec.ordinality) {
+                    try printer.add("FOR ORDINALITY");
+                    continue;
+                }
+                try formatType(try castTarget(n), castTypmod(n), printer.out);
+                if (n.b != none) {
+                    try printer.add(" DEFAULT (");
+                    try printer.expr(n.b, true);
+                    try printer.out.byte(')');
+                }
+                if (n.a != none) {
+                    try printer.add(" PATH (");
+                    try printer.expr(n.a, true);
+                    try printer.out.byte(')');
+                }
+                if (spec.not_null) try printer.add(" NOT NULL");
+            }
+            try printer.out.byte(')');
+        }
+
+        /// get_json_table: JSON_TABLE(context, path AS name [PASSING
+        /// value AS name, ...] COLUMNS (...) [ERROR ON ERROR]); unnamed
+        /// paths take json_table_path_N (generateJsonTablePathName: the
+        /// root first, then the NESTED levels depth first).
+        fn jsonTableText(self: *const Self, printer: *Printer, rte: *const Rte) Error!void {
+            const table = self.node(rte.call);
+            try printer.add("JSON_TABLE(");
+            printer.shift(indent_var);
+            try printer.keyword("", 0, 0, 0);
+            try printer.expr(table.a, true);
+            try printer.add(", ");
+            try self.jsonPathText(printer, table.c);
+            try printer.add(" AS ");
+            var generated: usize = 0;
+            var root: ?Name = null;
+            var entry = table.b;
+            while (entry != none) : (entry = self.node(entry).next) {
+                if (self.node(entry).func == .json_table_path_name) root = self.ident(self.node(entry).name);
+            }
+            const root_name = root orelse try jsonPathName(&generated);
+            try printer.quote(root_name.slice());
+            var passing = false;
+            entry = table.b;
+            while (entry != none) : (entry = self.node(entry).next) {
+                const n = self.node(entry);
+                if (n.func != .json_table_passing) continue;
+                if (passing) try printer.add(", ") else {
+                    try printer.out.byte(' ');
+                    try printer.keyword("PASSING ", 0, 0, 0);
+                    printer.shift(indent_var);
+                }
+                passing = true;
+                try printer.keyword("", 0, 0, 0);
+                try printer.expr(n.b, false);
+                try printer.add(" AS ");
+                const name = self.ident(n.name);
+                try printer.quote(name.slice());
+            }
+            if (passing) printer.shift(-indent_var);
+            try self.jsonTableColumnsText(printer, table.b, &generated);
+            // The top-level ON ERROR prints unless EMPTY [ARRAY].
+            if (table.integer & 1 != 0) try printer.add(" ERROR ON ERROR");
+            printer.shift(-indent_var);
+            try printer.keyword(")", 0, 0, 0);
+        }
+
+        fn jsonPathName(generated: *usize) Error!Name {
+            var out: Name = .{};
+            const text = std.fmt.bufPrint(&out.bytes, "json_table_path_{d}", .{generated.*}) catch return error.UnsupportedStatement;
+            out.len = text.len;
+            generated.* += 1;
+            return out;
+        }
+
+        /// get_json_table_columns: a level's columns, then its NESTED
+        /// levels (get_json_table_nested_columns).
+        fn jsonTableColumnsText(self: *const Self, printer: *Printer, first: u16, generated: *usize) Error!void {
+            try printer.out.byte(' ');
+            try printer.keyword("COLUMNS (", 0, 0, 0);
+            printer.shift(indent_var);
+            var comma = false;
+            var entry = first;
+            while (entry != none) : (entry = self.node(entry).next) {
+                const n = self.node(entry);
+                if (n.func != .json_table_column) continue;
+                if (comma) try printer.add(", ");
+                comma = true;
+                try printer.keyword("", 0, 0, 0);
+                try self.jsonColumnText(printer, n);
+            }
+            entry = first;
+            while (entry != none) : (entry = self.node(entry).next) {
+                const n = self.node(entry);
+                if (n.func != .json_table_nested) continue;
+                if (comma) try printer.out.byte(',');
+                comma = true;
+                try printer.out.byte(' ');
+                try printer.keyword("NESTED PATH ", 0, 0, 0);
+                try self.jsonPathText(printer, n.c);
+                try printer.add(" AS ");
+                const name = if (n.name.len != 0) self.ident(n.name) else try jsonPathName(generated);
+                try printer.quote(name.slice());
+                try self.jsonTableColumnsText(printer, n.b, generated);
+            }
+            printer.shift(-indent_var);
+            try printer.keyword(")", 0, 0, 0);
+        }
+
+        /// One JSON_TABLE column: `name FOR ORDINALITY`, or its type,
+        /// EXISTS or (JSON_QUERY of a string type) FORMAT JSON, its path
+        /// (`$."name"` when none is written) and get_json_expr_options.
+        fn jsonColumnText(self: *const Self, printer: *Printer, n: *const ast.Node) Error!void {
+            const name = self.ident(n.name);
+            try printer.quote(name.slice());
+            try printer.out.byte(' ');
+            const spec = ast.JsonTableColumn.decode(n.integer);
+            if (spec.kind == .ordinality) return printer.add("FOR ORDINALITY");
+            const column_type = try self.jsonColumnType(n);
+            if (column_type.domain) {
+                const type_name = self.ident(n.qualifier);
+                try printer.quote(type_name.slice());
+            } else try formatType(column_type.oid, column_type.typmod, printer.out);
+            var default_behavior: ast.JsonTableColumn.Behavior = .null_value;
+            var json_query = false;
+            if (spec.kind == .exists) {
+                try printer.add(" EXISTS");
+                default_behavior = .false_value;
+            } else {
+                // isCompositeType or a FORMAT / WRAPPER / QUOTES clause:
+                // JSON_QUERY (parse_jsontable.c).
+                const oid = column_type.oid;
+                json_query = spec.format_json or spec.wrapper != .unspecified or spec.quotes != .unspecified or
+                    oid == R.JSON or oid == R.JSONB or oid == R.RECORD or R.arrayElement(oid) != null;
+                if (json_query and (oid == R.TEXT or oid == R.VARCHAR or oid == R.BPCHAR or oid == R.NAME)) try printer.add(" FORMAT JSON");
+            }
+            try printer.add(" PATH ");
+            if (n.a != none) try self.jsonPathText(printer, n.a) else {
+                // transformJsonTableColumn's default path: $."name".
+                var path: [2 + 2 * @as(usize, config.name_bytes) + 2]u8 = undefined;
+                var len: usize = 0;
+                for ("$.\"") |c| {
+                    path[len] = c;
+                    len += 1;
+                }
+                for (name.slice()) |c| {
+                    if (c < 0x20) return error.UnsupportedStatement;
+                    if (c == '"' or c == '\\') {
+                        path[len] = '\\';
+                        len += 1;
+                    }
+                    path[len] = c;
+                    len += 1;
+                }
+                path[len] = '"';
+                len += 1;
+                try jsonPathCanonical(printer, path[0..len]);
+            }
+            if (json_query) {
+                try printer.add(switch (spec.wrapper) {
+                    .conditional => " WITH CONDITIONAL WRAPPER",
+                    .unconditional => " WITH UNCONDITIONAL WRAPPER",
+                    else => " WITHOUT WRAPPER",
+                });
+                try printer.add(if (spec.quotes == .omit) " OMIT QUOTES" else " KEEP QUOTES");
+            }
+            try jsonBehaviorText(printer, spec.on_empty, n.b, default_behavior, " ON EMPTY");
+            try jsonBehaviorText(printer, spec.on_error, n.c, default_behavior, " ON ERROR");
+        }
+
+        /// get_json_behavior, when the behavior is not the default.
+        fn jsonBehaviorText(printer: *Printer, written: ast.JsonTableColumn.Behavior, behavior_expr: u16, default_behavior: ast.JsonTableColumn.Behavior, on: []const u8) Error!void {
+            const behavior = if (written == .unspecified) default_behavior else written;
+            if (behavior == default_behavior) return;
+            try printer.add(switch (behavior) {
+                .null_value, .unspecified => " NULL",
+                .error_value => " ERROR",
+                .empty_array => " EMPTY ARRAY",
+                .empty_object => " EMPTY OBJECT",
+                .default_value => " DEFAULT ",
+                .true_value => " TRUE",
+                .false_value => " FALSE",
+                .unknown => " UNKNOWN",
+            });
+            if (behavior == .default_value) {
+                if (behavior_expr == none) return error.UnsupportedStatement;
+                try printer.expr(behavior_expr, false);
+            }
+            try printer.add(on);
+        }
+
+        /// A jsonpath constant (get_const_expr, no label): its canonical
+        /// text (jsonpath_out of jsonpath_in).
+        fn jsonPathText(self: *const Self, printer: *Printer, id: u16) Error!void {
+            const n = self.node(id);
+            if (n.kind != .text_literal) return error.UnsupportedStatement;
+            var text_buffer: [256]u8 = undefined;
+            if (n.text.len > text_buffer.len) return error.UnsupportedStatement;
+            lexer.decodeQuoted(self.source, n.text, &text_buffer);
+            return jsonPathCanonical(printer, text_buffer[0..n.text.len]);
+        }
+
+        fn jsonPathCanonical(printer: *Printer, text: []const u8) Error!void {
+            var value_buffer: [Io.format_bytes]u8 = undefined;
+            const output = try printer.typedText(R.JSONPATH, text, &value_buffer);
+            try printer.out.literal(output);
         }
 
         /// get_func_expr's call in FROM: a user function qualified when

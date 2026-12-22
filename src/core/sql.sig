@@ -30793,7 +30793,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn deparseEnv(scope: *const CatalogScope) RU.Env {
-            return .{ .ptr = scope, .relation = &deparseRelation, .column = &deparseColumn, .function = &deparseFunction, .function_column = &deparseFunctionColumn, .session = scope.session, .quote_all = scope.session.quote_all_identifiers, .stored_form = scope.stored_form };
+            return .{ .ptr = scope, .relation = &deparseRelation, .column = &deparseColumn, .function = &deparseFunction, .function_column = &deparseFunctionColumn, .domain = &deparseDomain, .session = scope.session, .quote_all = scope.session.quote_all_identifiers, .stored_form = scope.stored_form };
         }
 
         fn deparseRelationOf(self: *const Self, scope: *const CatalogScope, table: *const S.Table) RU.Relation {
@@ -30924,6 +30924,24 @@ pub fn Database(comptime config: Config) type {
             _ = ptr;
             const routine: *const RC.Routine = @ptrFromInt(function.handle);
             return .{ .name = routine.out_names[index].slice(), .oid = routine.out_oids[index], .typmod = routine.out_typmods[index] };
+        }
+
+        /// The domain an unqualified type name finds on the scope's path
+        /// (a deparsed JSON_TABLE column's type): its base type.
+        fn deparseDomain(ptr: *const anyopaque, name: []const u8, out: *RU.Domain) bool {
+            const scope: *const CatalogScope = @ptrCast(@alignCast(ptr));
+            const self = scope.db;
+            var path: [routine_path_capacity]u32 = undefined;
+            const count = self.scopePath(scope, false, &path);
+            for (path[0..count]) |namespace| {
+                if (!self.catalog_objects.userTypeNameTaken(namespace, name, scope.snap)) continue;
+                const index = self.catalog_objects.byName(.domain, namespace, name, scope.snap) orelse return false;
+                const info = self.catalog_objects.items[index].domain;
+                if (info.base == .unknown or info.base == .record) return false;
+                out.* = .{ .oid = types.typeOid(types.dataTypeOf(info.base)), .typmod = info.typmod };
+                return true;
+            }
+            return false;
         }
 
         const DeparseMark = struct { len: usize, query_len: usize, window_len: usize, complex: bool, lists: A.Pool.ListMark };
