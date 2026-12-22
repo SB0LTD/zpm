@@ -307,6 +307,15 @@ fn computed() !void {
     // One value beyond the bound per-value limit (2 MB here) is 54000.
     try expectError(error.ProgramLimitExceeded, db.execute("SELECT repeat('x', 3000000)", &result), @src());
     try run(&db, "SELECT 1");
+    // A SQL transition function's state longer than a cell stays out of
+    // line like a built-in's (create_aggregate's aggfns).
+    try run(&db, "CREATE FUNCTION grow(anyarray, anyelement) RETURNS anyarray AS 'SELECT array_append($1, $2)' LANGUAGE sql");
+    try run(&db, "CREATE AGGREGATE grown (anyelement) (sfunc = grow, stype = anyarray, initcond = '{}')");
+    try run(&db, "SELECT grown(id ORDER BY id), length(grown(id ORDER BY id)::text) FROM items");
+    try check(std.mem.startsWith(u8, try text(&result.row(0)[0]), "{0,1,2,3,4,5,6,7,8,9,10,11,"), @src());
+    try check(result.row(0)[1].integer == 171, @src());
+    try run(&db, "DROP AGGREGATE grown(anyelement)");
+    try run(&db, "DROP FUNCTION grow(anyarray, anyelement)");
 }
 
 fn reclamation() !void {

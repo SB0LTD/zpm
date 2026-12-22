@@ -758,10 +758,6 @@ fn aggregates() !void {
     try expect("SELECT collect(b) FILTER (WHERE b > 10) FROM (VALUES (1, 10::int8, 1.5::float8), (2, 20, 2.5), (3, NULL, NULL), (NULL, 40, 4.0)) aggt(a, b, f)", "{20,40}");
     try run("CREATE AGGREGATE collectn (anyelement) (sfunc = aggtf, stype = anyarray, finalfunc = aggff, initcond = '{}')");
     try expect("SELECT collectn(f) FROM (VALUES (1, 10::int8, 1.5::float8), (2, 20, 2.5), (3, NULL, NULL), (NULL, 40, 4.0)) aggt(a, b, f)", "4");
-    // A state longer than a cell (create_aggregate's aggfns): the SQL
-    // support function's result stays out of line like a built-in's.
-    try expect("SELECT collect(g) FROM generate_series(1, 60) g", "{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60}");
-    try expect("SELECT collectn(g) FROM generate_series(1, 60) g", "60");
     // A VARIADIC aggregate called with VARIADIC array (aggregates.sql's
     // least_agg / cleast_agg): the array is its variadic argument.
     try run("CREATE FUNCTION vleast_accum(anyelement, VARIADIC anyarray) RETURNS anyelement LANGUAGE sql AS 'SELECT least($1, min($2[i])) FROM generate_subscripts($2, 1) g(i)'");
