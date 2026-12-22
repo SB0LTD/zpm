@@ -13,8 +13,9 @@
 //! - column references of the indexed table (with a COLLATE clause too:
 //!   every supported collation orders by code point, collation.sig);
 //! - integer, boolean, NULL and text constants;
-//! - casts among int2, int4, int8, numeric, text, varchar and bpchar
-//!   (Io.cast; none of them reads a session setting);
+//! - casts among int2, int4, int8, numeric, text, varchar and bpchar, and
+//!   boolean to text or varchar (Io.cast; none of them reads a session
+//!   setting);
 //! - unary minus and + - * / % over integers and numeric (expr.arithmetic,
 //!   Io.arithmetic, Io.negate);
 //! - `||` of text with text or integers (Io.appendCell);
@@ -563,7 +564,9 @@ pub fn Keys(comptime config: types.Config) type {
                     },
                     .cast => {
                         const from = pool.nodes[n.a].ty;
-                        if (n.typmod == ast.mysql_integer_cast_typmod or !keyType(from) or !keyType(n.cast_type)) return false;
+                        // boolean to text is booltext's 'true' / 'false'.
+                        const boolean_text = from == .boolean and (n.cast_type == .text or n.cast_type == .varchar);
+                        if (n.typmod == ast.mysql_integer_cast_typmod or !(keyType(from) or boolean_text) or !keyType(n.cast_type)) return false;
                         if (!self.emit(pool, source, n.a, depth, nesting + 1)) return false;
                         return self.push(.{ .tag = .cast, .from = from, .ty = n.cast_type, .typmod = n.typmod });
                     },

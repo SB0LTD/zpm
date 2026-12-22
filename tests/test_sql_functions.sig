@@ -443,6 +443,11 @@ fn uniquePartial() void {
     rejects("INSERT INTO pm VALUES (2,'x')",error.PrimaryKeyViolation,"duplicate key value violates unique constraint \"pm_md5\"");
     setup(&.{"INSERT INTO pm VALUES (3,'y')"});
     value("SELECT count(*) FROM pm",20,"2");
+    // create_index.out (concur_exprs_tab): boolean to text in a unique
+    // index's predicate.
+    setup(&.{"CREATE TABLE pb(c1 int, c2 boolean)","INSERT INTO pb VALUES (5, false), (7, true)","CREATE UNIQUE INDEX pb_pg ON pb ((1 / c1)) WHERE ('-H') >= (c2::TEXT) COLLATE \"C\"","CREATE UNIQUE INDEX pb_pred ON pb ((1 / c1)) WHERE ('g') >= (c2::TEXT) COLLATE \"C\""});
+    rejects("INSERT INTO pb VALUES (6, false)",error.PrimaryKeyViolation,"duplicate key value violates unique constraint \"pb_pred\"");
+    setup(&.{"INSERT INTO pb VALUES (6, true)"});
     // Durability: the change log carries a unique partial index; a
     // replica rebuilt from it enforces the same predicate.
     replica=.{};
