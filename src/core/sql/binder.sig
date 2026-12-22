@@ -11235,6 +11235,7 @@ pub fn Binder(comptime config: types.Config) type {
                     try into.add(node.collation, node.collation_state);
                 }
             };
+            var row_conflict = false;
             switch (n.kind) {
                 .case_expr => {
                     var arm = n.b;
@@ -11265,6 +11266,24 @@ pub fn Binder(comptime config: types.Config) type {
                             const oid = planColumnCollation(context, plan, 0, plan.tys[0]);
                             if (oid != collation.none_oid) try merged.add(oid, .implicit);
                         }
+                        // `(a, b) IN (SELECT x, y ...)`: each field pair is
+                        // a comparison of its own (make_row_comparison_op);
+                        // one without a collation leaves the test none.
+                        if (n.a != none and context.node(n.a).kind == .row_constructor) {
+                            var field = context.node(n.a).b;
+                            var column: usize = 0;
+                            while (field != none and column < plan.count) : ({
+                                field = context.node(field).next;
+                                column += 1;
+                            }) {
+                                if (!collation.collatable(plan.tys[column])) continue;
+                                var pair: collation.Merge = .{};
+                                try Collations.add(context, field, &pair);
+                                const oid = planColumnCollation(context, plan, column, plan.tys[column]);
+                                if (oid != collation.none_oid) try pair.add(oid, .implicit);
+                                if (pair.state == .conflict) row_conflict = true;
+                            }
+                        }
                     };
                 },
                 // An Aggref merges its arguments' collations, not its ORDER BY
@@ -11291,7 +11310,7 @@ pub fn Binder(comptime config: types.Config) type {
                     try Collations.add(context, n.c, &merged);
                 },
             }
-            n.input_ctype = mergedCtype(context, merged);
+            n.input_ctype = if (row_conflict) .indeterminate else mergedCtype(context, merged);
             if (n.collate_clause) return;
             if (!collation.collatable(n.ty)) {
                 n.collation = collation.none_oid;
@@ -13415,6 +13434,31 @@ pub fn Binder(comptime config: types.Config) type {
             return used;
         }
 
+        /// An index expression bound in place in the statement (its
+        /// positions are the statement's).
+        fn bindIndexSpan(context: *const Context, span: ast.Span, table: usize) Error!u16 {
+            const id = try P.parseExpressionAt(context.source, span.start, span.start + span.len, context.pool);
+            try generatedSubqueries(context, id);
+            const scope = tableScope(context, table);
+            try typeExpr(context, &scope, id);
+            if (!immutableExpression(context, id, false)) return fail(context, error.InvalidObjectDefinition)
+                .message("functions in index expression must be marked IMMUTABLE", .{}).raise();
+            return id;
+        }
+
+        /// ComputeIndexAttrs: a COLLATE on an index column of a type
+        /// without collations (42804, no position).
+        fn indexColumnCollation(context: *const Context, entry: *const S.Table, text: []const u8) Error!void {
+            const id = try P.parseExpression(text, context.pool);
+            const n = context.node(id);
+            if (n.kind != .column or !n.collate_clause or n.qualifier.len != 0) return;
+            const column = findColumnIndex(entry, toName(context, n.name).slice()) orelse return;
+            const ty = types.typeOfData(entry.columns[column].data_type);
+            if (collation.collatable(ty)) return;
+            var buffer: [64]u8 = undefined;
+            return fail(context, error.TypeMismatch).message("collations are not supported by type {s}", .{typeNameText(ty, &buffer)}).raise();
+        }
+
         fn bindIndexText(context: *const Context, text: []const u8, table: usize, predicate: bool) Error!u16 {
             var sub = context.*;
             sub.source = text;
@@ -13645,7 +13689,11 @@ pub fn Binder(comptime config: types.Config) type {
                     @memcpy(expressions.bytes[expressions.len..][0..text.len], text);
                     expressions.len += text.len;
                     try indexSystemColumns(context, text, entry);
-                    key_type = context.node(try bindIndexText(context, text, index, false)).ty;
+                    // `column COLLATE name` (no node of its own) is an index
+                    // column (ComputeIndexAttrs: no position); an expression
+                    // reports positions in the statement.
+                    if (element.node == none) try indexColumnCollation(context, entry, text);
+                    key_type = context.node(try (if (element.node == none) bindIndexText(context, text, index, false) else bindIndexSpan(context, element.expression, index))).ty;
                 }
                 if (definition.key_count == S.key_capacity) return error.ColumnCapacity;
                 definition.opclasses[definition.key_count] = try resolveOpclass(context, create, element, key_type);
@@ -26219,6 +26267,12 @@ pub fn Binder(comptime config: types.Config) type {
                     },
                     .detach_partition => if (secondaryIndexNamed(context, namespace, wanted.slice())) |at| {
                         return fail(context, error.WrongObjectType).message("ALTER action DETACH PARTITION cannot be performed on relation \"{s}\"", .{wanted.slice()})
+                            .detail("This operation is not supported for {s}.", .{if (context.tables[at.slot].relkind == 'p') "partitioned indexes" else "indexes"}).raise();
+                    },
+                    // AT_SetOptions / AT_ResetOptions: tables, materialized
+                    // views and foreign tables only (ATSimplePermissions).
+                    .column_settings => |settings| if (secondaryIndexNamed(context, namespace, wanted.slice())) |at| {
+                        return fail(context, error.WrongObjectType).message("ALTER action ALTER COLUMN ... {s} cannot be performed on relation \"{s}\"", .{ if (settings.reset) "RESET" else "SET", wanted.slice() })
                             .detail("This operation is not supported for {s}.", .{if (context.tables[at.slot].relkind == 'p') "partitioned indexes" else "indexes"}).raise();
                     },
                     else => {},

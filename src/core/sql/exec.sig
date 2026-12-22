@@ -18335,10 +18335,23 @@ pub fn Exec(comptime config: types.Config) type {
                 self.work.cells[left + field] = try E.eval(ctx, item);
                 item = self.pool.nodes[item].next;
             }
+            // A field pair without a collation (B11 wave 6): an
+            // uncorrelated `=` test hashes the subquery's rows (hashed
+            // SubPlan), any other compares them.
+            const indeterminate = n.input_ctype == .indeterminate;
+            const hashed = indeterminate and n.op == .eq and blk: {
+                const p = &self.plans.items[@intCast(n.integer)];
+                break :blk !p.correlated and p.decor.count == 0;
+            };
             var unknown = false;
             for (self.handles(list)) |offset| {
                 try ctx.session.checkpoint();
                 const candidate = self.row(offset);
+                if (indeterminate) for (candidate[0..width]) |*cell| if (cell.* != .null_value) {
+                    if (ctx.session.report) |report| _ = report.begin(error.IndeterminateCollation).message("could not determine which collation to use for string {s}", .{if (hashed) "hashing" else "comparison"})
+                        .hint("Use the COLLATE clause to set the collation explicitly.", .{});
+                    return error.IndeterminateCollation;
+                };
                 const verdict = rowVerdict(n.op, self.work.cells[left..][0..width], candidate[0..width]) orelse {
                     unknown = true;
                     continue;

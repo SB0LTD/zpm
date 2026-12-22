@@ -1083,6 +1083,8 @@ pub const builtin_callbacks = [_]BuiltinCallback{
     // regproc / regprocedure names of two built-ins (regproc.sql).
     .{ .oid = 1299, .name = "now", .args = &.{}, .result = 1184, .volatility = 's' },
     .{ .oid = 1705, .name = "abs", .args = &.{1700}, .result = 1700, .source = "numeric_abs" },
+    // btree_index.sql orders the abs rows of pg_proc by proargtypes.
+    .{ .oid = 1396, .name = "abs", .args = &.{20}, .result = 20, .source = "int8abs" },
     .{ .oid = 2162, .name = "pg_get_function_arguments", .args = &.{26}, .result = 25, .volatility = 's' },
     .{ .oid = 2165, .name = "pg_get_function_result", .args = &.{26}, .result = 25, .volatility = 's' },
     .{ .oid = 2232, .name = "pg_get_function_identity_arguments", .args = &.{26}, .result = 25, .volatility = 's' },
