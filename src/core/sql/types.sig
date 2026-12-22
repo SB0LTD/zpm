@@ -2315,6 +2315,9 @@ pub fn Values(comptime config: Config) type {
             not_null_inherited_only: bool = false,
             /// NOT NULL ... NO INHERIT (pg_constraint.connoinherit).
             not_null_no_inherit: bool = false,
+            /// NOT NULL ... NOT VALID (pg_constraint.convalidated false):
+            /// new rows are checked, existing ones not yet.
+            not_null_invalid: bool = false,
         };
 
         pub fn cellTag(data_type: DataType) CellTag {

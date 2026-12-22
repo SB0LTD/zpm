@@ -1495,6 +1495,8 @@ pub fn Ast(comptime config: types.Config) type {
             name: ?Ident = null,
             column: Ident = .{},
             no_inherit: bool = false,
+            /// NOT VALID: existing rows are not checked (PostgreSQL 18).
+            not_valid: bool = false,
         };
 
         /// ALTER SEQUENCE [IF EXISTS] name options (RESTART included).

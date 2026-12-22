@@ -1495,6 +1495,70 @@ fn identityPartitions() !void {
     try run("INSERT INTO exc_circle VALUES ('<(20,0),1>')");
 }
 
+// ---- NOT NULL ... NOT VALID (PostgreSQL 18.7 constraints.out, round 14) ----
+
+fn notNullNotValid() !void {
+    reset();
+    const info = "SELECT conrelid::regclass::text, conname, convalidated, conislocal, coninhcount FROM pg_constraint WHERE contype = 'n' AND conrelid::regclass::text LIKE 'nnv%' ORDER BY 1, 2";
+    try run("CREATE TABLE nnv (a int, b int)");
+    try run("INSERT INTO nnv VALUES (NULL, 1), (300, 3)");
+    try rejectsSaying("ALTER TABLE nnv ADD CONSTRAINT nn NOT NULL a", error.NotNullViolation, "column \"a\" of relation \"nnv\" contains null values", null, info, "");
+    try run("ALTER TABLE nnv ADD CONSTRAINT nn NOT NULL a NOT VALID");
+    try expect(info, "nnv|nn|f|t|0");
+    try expect("SELECT attnotnull FROM pg_attribute WHERE attrelid = 'nnv'::regclass AND attname = 'a'", "t");
+    // Even an invalid not-null forbids new nulls.
+    try rejects("INSERT INTO nnv VALUES (NULL, 4)", error.NotNullViolation, "SELECT count(*) FROM nnv", "2");
+    try rejectsSaying("ALTER TABLE nnv ADD CONSTRAINT nn1 NOT NULL a NOT VALID NO INHERIT", error.ObjectNotInPrerequisiteState, "cannot change NO INHERIT status of NOT NULL constraint \"nn\" on relation \"nnv\"",
+        "You might need to make the existing constraint inheritable using ALTER TABLE ... ALTER CONSTRAINT ... INHERIT.", info, "nnv|nn|f|t|0");
+    try rejectsSaying("ALTER TABLE nnv ADD CONSTRAINT nn NOT NULL a", error.ObjectNotInPrerequisiteState, "incompatible NOT VALID constraint \"nn\" on relation \"nnv\"",
+        "You might need to validate it using ALTER TABLE ... VALIDATE CONSTRAINT.", info, "nnv|nn|f|t|0");
+    try rejectsSaying("ALTER TABLE nnv ADD PRIMARY KEY (a)", error.ObjectNotInPrerequisiteState, "cannot create primary key on column \"a\"",
+        "The constraint \"nn\" on column \"a\" of table \"nnv\", marked NOT VALID, is incompatible with a primary key.", info, "nnv|nn|f|t|0");
+    try rejectsSaying("ALTER TABLE nnv ALTER COLUMN a ADD GENERATED ALWAYS AS IDENTITY", error.ObjectNotInPrerequisiteState, "incompatible NOT VALID constraint \"nn\" on relation \"nnv\"",
+        "You might need to validate it using ALTER TABLE ... VALIDATE CONSTRAINT.", info, "nnv|nn|f|t|0");
+    // SET NOT NULL and VALIDATE CONSTRAINT scan the rows.
+    try rejectsSaying("ALTER TABLE nnv ALTER a SET NOT NULL", error.NotNullViolation, "column \"a\" of relation \"nnv\" contains null values", null, info, "nnv|nn|f|t|0");
+    try rejectsSaying("ALTER TABLE nnv VALIDATE CONSTRAINT nn", error.NotNullViolation, "column \"a\" of relation \"nnv\" contains null values", null, info, "nnv|nn|f|t|0");
+    // LIKE and inheritance children get the constraint valid.
+    try run("CREATE TABLE nnv_copy (LIKE nnv)");
+    try run("CREATE TABLE nnv_child (a int, b int) INHERITS (nnv)");
+    try expect(info, "nnv|nn|f|t|0;nnv_child|nn|t|f|1;nnv_copy|nn|t|t|0");
+    // A child added later needs a not-null of its own; NOT VALID merges.
+    try run("CREATE TABLE nnv_child2 (c int, b int, a int)");
+    try rejectsSaying("ALTER TABLE nnv_child2 INHERIT nnv", error.TypeMismatch, "column \"a\" in child table \"nnv_child2\" must be marked NOT NULL", null, "SELECT count(*) FROM pg_inherits WHERE inhrelid = 'nnv_child2'::regclass", "0");
+    try run("ALTER TABLE nnv_child2 ADD NOT NULL a NOT VALID");
+    try run("ALTER TABLE nnv_child2 INHERIT nnv");
+    try expect("SELECT conname, convalidated, conislocal, coninhcount FROM pg_constraint WHERE contype = 'n' AND conrelid = 'nnv_child2'::regclass", "nnv_child2_a_not_null|f|t|1");
+    try sameState(&.{info});
+    try run("UPDATE nnv SET a = 100 WHERE b = 1");
+    try run("ALTER TABLE nnv VALIDATE CONSTRAINT nn");
+    try expect(info, "nnv|nn|t|t|0;nnv_child|nn|t|f|1;nnv_child2|nnv_child2_a_not_null|t|t|1;nnv_copy|nn|t|t|0");
+    try run("ALTER TABLE nnv ADD PRIMARY KEY (a)");
+    // PREPARE ... (regclass[]): EXECUTE reads its argument through regclassin.
+    _ = try query(&db, "PREPARE nninfo(regclass[]) AS SELECT conrelid::regclass::text AS tabname, conname, convalidated FROM pg_constraint WHERE conrelid = ANY($1) AND contype = 'n' ORDER BY conrelid::regclass::text COLLATE \"C\", conname");
+    try expect("EXECUTE nninfo('{nnv_copy, nnv}')", "nnv|nn|t;nnv_copy|nn|t");
+    // A valid parent constraint does not merge into a NOT VALID one.
+    try run("CREATE TABLE nnv_pp (a int, b int, NOT NULL a) PARTITION BY LIST (a)");
+    try run("CREATE TABLE nnv_pp1 (a int, b int)");
+    try run("ALTER TABLE nnv_pp1 ADD CONSTRAINT nn1 NOT NULL a NOT VALID");
+    try rejectsSaying("ALTER TABLE nnv_pp ATTACH PARTITION nnv_pp1 FOR VALUES IN (NULL, 5)", error.InvalidObjectDefinition, "constraint \"nn1\" conflicts with NOT VALID constraint on child table \"nnv_pp1\"", null,
+        "SELECT count(*) FROM pg_inherits WHERE inhrelid = 'nnv_pp1'::regclass", "0");
+    try run("ALTER TABLE nnv_pp1 VALIDATE CONSTRAINT nn1");
+    try run("ALTER TABLE nnv_pp ATTACH PARTITION nnv_pp1 FOR VALUES IN (NULL, 5)");
+    // A NOT VALID constraint added to a parent reaches its descendants
+    // NOT VALID; SET NOT NULL validates them all.
+    try run("CREATE TABLE nnv_ip (i int)");
+    try run("CREATE TABLE nnv_ic (i int) INHERITS (nnv_ip)");
+    try run("ALTER TABLE nnv_ip ADD CONSTRAINT nn NOT NULL i NOT VALID");
+    try expect("SELECT conrelid::regclass::text, convalidated, conislocal, coninhcount FROM pg_constraint WHERE contype = 'n' AND conrelid IN ('nnv_ip'::regclass, 'nnv_ic'::regclass) ORDER BY 1", "nnv_ic|f|f|1;nnv_ip|f|t|0");
+    try rejectsSaying("ALTER TABLE nnv_ic ADD CONSTRAINT nn1 NOT NULL i", error.ObjectNotInPrerequisiteState, "incompatible NOT VALID constraint \"nn\" on relation \"nnv_ic\"",
+        "You might need to validate it using ALTER TABLE ... VALIDATE CONSTRAINT.", "SELECT count(*) FROM nnv_ic", "0");
+    try sameState(&.{"SELECT conrelid::regclass::text, conname, convalidated FROM pg_constraint WHERE contype = 'n' ORDER BY 1, 2"});
+    try run("ALTER TABLE nnv_ip ALTER i SET NOT NULL");
+    try expect("SELECT conrelid::regclass::text, convalidated FROM pg_constraint WHERE contype = 'n' AND conrelid IN ('nnv_ip'::regclass, 'nnv_ic'::regclass) ORDER BY 1", "nnv_ic|t;nnv_ip|t");
+    try sameState(&.{"SELECT conrelid::regclass::text, conname, convalidated FROM pg_constraint WHERE contype = 'n' ORDER BY 1, 2"});
+}
+
 pub fn main() !void {
     try generatedAndRouting();
     try addComputedColumns();
@@ -1522,5 +1586,6 @@ pub fn main() !void {
     try schemaElements();
     try constraintsAndCollations();
     try identityPartitions();
+    try notNullNotValid();
     std.debug.print("contract-sql-ddl-alter: {d} assertions, {d} records replayed\n", .{ assertions, records_applied });
 }
