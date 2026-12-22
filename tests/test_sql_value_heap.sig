@@ -316,6 +316,11 @@ fn computed() !void {
     try check(result.row(0)[1].integer == 171, @src());
     try run(&db, "DROP AGGREGATE grown(anyelement)");
     try run(&db, "DROP FUNCTION grow(anyarray, anyelement)");
+    // SEARCH DEPTH FIRST's sequence (a record[]) longer than a cell stays
+    // out of line across the recursion (with.sql's search + cycle graph).
+    try run(&db, "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3) SEARCH DEPTH FIRST BY n SET seq SELECT seq FROM t WHERE n = 3");
+    try check(result.row_count == 1, @src());
+    try check(std.mem.eql(u8, try text(&result.row(0)[0]), "{(1),(2),(3)}"), @src());
 }
 
 fn reclamation() !void {

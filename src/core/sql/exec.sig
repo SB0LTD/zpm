@@ -18024,14 +18024,19 @@ pub fn Exec(comptime config: types.Config) type {
                 var layout: array_module.Shape = .{ .element = .record, .ndim = 1 };
                 if (count > 0xffff_ffff) return error.TextCapacity;
                 layout.dims[0] = @intCast(count);
+                // A path longer than a cell is kept out of line in the
+                // statement value region (value-heap lane), which outlives
+                // the recursion's work rows.
                 var path: V.Text = .{};
-                var writer = try V.Arrays.Writer.begin(&path, &layout);
+                var writer = try Io.arrayWriter(&path, &layout, self.session);
+                errdefer writer.discard();
                 if (above) |cell| {
                     var reader = V.Arrays.Reader.init(cell.array.slice());
                     var item: V.Cell = .null_value;
                     while (reader.next(&item)) try writer.append(&item);
                 }
                 try writer.append(&.{ .record = element });
+                try Io.finishArray(&writer, self.session);
                 row_cells[definition.ord_column] = .{ .array = path };
             }
 
