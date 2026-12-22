@@ -33771,6 +33771,11 @@ pub fn Database(comptime config: Config) type {
             const late_primary = primary and !S.keyed(source);
             var fold_created_primary = false;
             if (late_primary) {
+                // The late key's replay validates rows in place: a rewrite
+                // (identity, SERIAL or generated fill, a new type) cannot
+                // go with it.
+                if (alter.identity_fill != null) return error.UnsupportedStatement;
+                for (alter.rewrites[0..alter.count]) |id| if (id != ast.none) return error.UnsupportedStatement;
                 const tx = &self.txs[slot];
                 var fresh_definition: ?usize = null;
                 for (tx.writes[0..tx.write_len]) |entry| switch (entry.kind) {
@@ -34007,7 +34012,9 @@ pub fn Database(comptime config: Config) type {
                     if (self.seqs[sequence_index].spec.type_oid != type_oid) try self.alterSequence(slot, sequence_index, .{ .type_oid = type_oid }, null, snap);
                 }
             }
-            if (alter.identity) |identity| try self.createSequence(slot, copy.namespace, identity.name, identity.spec, copy.oid, identity.column, false, null, snap);
+            // ADD COLUMN ... SERIAL's sequence is a serial one (its column
+            // has a nextval DEFAULT, not identity).
+            if (alter.identity) |identity| try self.createSequence(slot, copy.namespace, identity.name, identity.spec, copy.oid, identity.column, copy.columns[identity.column].default_kind == .default, null, snap);
             // ADD COLUMN ... AS IDENTITY: the sequence continues after the
             // values the rows took.
             if (alter.identity_fill) |column| if (identity_fill.count != 0) {

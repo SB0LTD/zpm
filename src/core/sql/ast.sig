@@ -2222,7 +2222,9 @@ pub fn Ast(comptime config: types.Config) type {
         /// One ALTER TABLE action. Column-level CHECK / UNIQUE of an ADD
         /// COLUMN follow it as add_constraint actions.
         pub const AlterAction = union(enum) {
-            add_column: struct { column: ColumnDef, if_not_exists: bool = false },
+            /// constraints: how many add_constraint actions (the column's
+            /// own CHECK / UNIQUE / REFERENCES) follow it.
+            add_column: struct { column: ColumnDef, if_not_exists: bool = false, constraints: u16 = 0 },
             drop_column: struct { name: Ident, if_exists: bool = false, cascade: bool = false },
             rename_column: struct { from: Ident, to: Ident },
             set_default: struct { column: Ident, expression: Span },

@@ -26779,6 +26779,9 @@ pub fn Binder(comptime config: types.Config) type {
                 else => {},
             };
             out.rewrite_source = context.source;
+            // ATExecAddColumn: a column skipped by IF NOT EXISTS skips its
+            // own constraints too (the add_constraint actions after it).
+            var skipped_constraints: usize = 0;
             for (context.pool.actionsOf(alter.actions)) |*action| switch (action.*) {
                 .add_column => |*add| {
                     const definition = &add.column;
@@ -26807,6 +26810,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (alterColumn(out, name.slice()) != null) {
                         if (add.if_not_exists) {
                             skipNotice(context, "42701", "column \"{s}\" of relation \"{s}\" already exists, skipping", .{ name.slice(), out.name.slice() });
+                            skipped_constraints = add.constraints;
                             continue;
                         }
                         return fail(context, error.DuplicateColumn).message("column \"{s}\" of relation \"{s}\" already exists", .{ name.slice(), out.name.slice() }).raise();
@@ -26848,15 +26852,33 @@ pub fn Binder(comptime config: types.Config) type {
                         for (out.constraints[0..out.constraint_count]) |*constraint| if (constraint.kind == .primary or (constraint.kind == .exclusion and constraint.period == 'p'))
                             return multiplePrimaryKeys(context, out.name.slice());
                         // A keyless table's first key is the late primary-key
-                        // rewrite, which keeps the columns as they are (the
-                        // change-record replay validates it in place).
-                        if (!S.keyed(entry)) return error.UnsupportedStatement;
+                        // rewrite: the change-record replay validates it in
+                        // place, the new column's key value being its fill.
                         if (out.constraint_count == config.table_constraints) return over(context, .table_constraints, error.ColumnCapacity);
                     }
                     const text = definition.expression.slice(context.source);
                     if (text.len > config.text_bytes) return error.TextCapacity;
                     column.expression.len = text.len;
                     @memcpy(column.expression.bytes[0..text.len], text);
+                    // ADD COLUMN ... SERIAL (transformColumnDefinition): an
+                    // owned sequence `<table>_<column>_seq`, NOT NULL and a
+                    // nextval DEFAULT; existing rows take the sequence's
+                    // values one by one (the identity fill's rewrite).
+                    if (definition.serial != 0) {
+                        if (context.dialect != .postgres or context.family_target != null or entry.parent != 0 or hasChildren(context, entry.oid) or out.identity != null)
+                            return error.UnsupportedStatement;
+                        const sequence_name = try chooseIdentityName(context, entry.namespace, entry.name, column.name);
+                        var schema: V.Name = .{};
+                        if (entry.namespace != catalog.public_namespace and entry.namespace != context.temp_namespace) {
+                            const found_name = context.catalog.schemaName(entry.namespace, context.snapshot, &schema.bytes) orelse return error.UndefinedSchema;
+                            schema.len = @intCast(found_name.len);
+                        }
+                        column.expression = try serialDefault(if (schema.len != 0) schema.slice() else null, sequence_name);
+                        column.default_kind = .default;
+                        column.not_null = true;
+                        out.identity = .{ .column = @intCast(out.count), .name = sequence_name, .spec = try sequence.resolve(.{ .type_oid = definition.serial }) };
+                        out.identity_fill = @intCast(out.count);
+                    }
                     switch (column.default_kind) {
                         .identity_always, .identity_by_default => {
                             // One identity column per statement (its sequence).
@@ -26891,7 +26913,7 @@ pub fn Binder(comptime config: types.Config) type {
                         },
                         else => {},
                     }
-                    if (column.default_kind == .default) {
+                    if (column.default_kind == .default and definition.serial == 0) {
                         const id = try bindExpressionText(context, &column, null, -1);
                         if (volatileDefault(context, id)) return error.UnsupportedStatement;
                         // A default (not a NULL constant) gives the rows a
@@ -27127,6 +27149,10 @@ pub fn Binder(comptime config: types.Config) type {
                 // Relation settings: bindSettings after the column changes.
                 .set_persistence, .table_options, .cluster_on, .without_cluster, .replica_identity, .without_oids, .column_settings, .of_type, .not_of => {},
                 .add_constraint => |constraint_index| {
+                    if (skipped_constraints != 0) {
+                        skipped_constraints -= 1;
+                        continue;
+                    }
                     const definition = &alter.constraints[constraint_index];
                     // A family member gets an inheritable CHECK added to the
                     // root under the root's name, merged with its own.
@@ -27212,13 +27238,15 @@ pub fn Binder(comptime config: types.Config) type {
                         // of the statement apply in order (ATController),
                         // a column type change aside.
                         // A keyless table's first key (the late primary-key
-                        // rewrite) keeps its columns and other constraints:
-                        // only NOT NULL and default changes go with it.
+                        // rewrite) keeps its other constraints but CHECK and
+                        // FOREIGN KEY: NOT NULL, default and column changes
+                        // go with it (the replay maps the key's columns).
                         var retyped = false;
                         for (context.pool.actionsOf(alter.actions)) |*other| retyped = retyped or switch (other.*) {
                             .alter_type => true,
-                            .add_constraint => |other_index| other_index != constraint_index and !S.keyed(entry),
-                            .set_not_null, .drop_not_null, .add_not_null, .set_default, .drop_default => false,
+                            .add_constraint => |other_index| other_index != constraint_index and !S.keyed(entry) and
+                                alter.constraints[other_index].kind != .check and alter.constraints[other_index].kind != .foreign,
+                            .set_not_null, .drop_not_null, .add_not_null, .set_default, .drop_default, .add_column, .drop_column => false,
                             // DROP CONSTRAINT of a NOT NULL (column-level).
                             .drop_constraint => |*drop| !S.keyed(entry) and notNullColumn(entry.name, entry.columns[0..entry.column_count], toName(context, drop.name).slice()) == null,
                             else => !S.keyed(entry),
