@@ -4799,6 +4799,10 @@ pub fn Binder(comptime config: types.Config) type {
             // A reg type's cast became its input function (regCast): the
             // value is that call's argument.
             if (cast.kind == .function) cast.b = input else cast.a = input;
+            // The value is read by the type's input function (regclassin:
+            // 42P01 for a missing schema), not as a text value cast
+            // (text_regclass's 3F000, regCast).
+            if (cast.kind == .function and cast.func == .regclass_in) cast.boolean = false;
             cast.constant = false;
             cast.next = none;
             const depth = @max(cast.depth, context.node(input).depth) + 2;
