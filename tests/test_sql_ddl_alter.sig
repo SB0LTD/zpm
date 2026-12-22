@@ -812,6 +812,22 @@ fn columnOptionsAndTiming() !void {
     try run("ALTER TABLE usq SET SCHEMA public");
     try run("INSERT INTO usq DEFAULT VALUES");
     try expect("SELECT n.nspname, u.id FROM usq u, pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relname = 'usq'", "public|1");
+    // AlterTableNamespace moves the owned sequence too (AlterSeqNamespaces;
+    // op 167 replays it), and the default names it there.
+    const usq_place = "SELECT c.relname, n.nspname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relname IN ('usq', 'usq_id_seq') ORDER BY 1";
+    try run("CREATE SCHEMA usqs");
+    try run("ALTER TABLE usq SET SCHEMA usqs");
+    try expect(usq_place, "usq|usqs;usq_id_seq|usqs");
+    try run("INSERT INTO usqs.usq DEFAULT VALUES");
+    try expect("SELECT id FROM usqs.usq ORDER BY id", "1;2");
+    try expect("SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'usqs.usq'::regclass", "nextval('usqs.usq_id_seq'::regclass)");
+    try sameState(&.{ usq_place, "SELECT id FROM usqs.usq ORDER BY id" });
+    try run("ALTER TABLE usqs.usq SET SCHEMA public");
+    try expect(usq_place, "usq|public;usq_id_seq|public");
+    try run("INSERT INTO usq DEFAULT VALUES");
+    try expect("SELECT id FROM usq ORDER BY id", "1;2;3");
+    try run("DROP SCHEMA usqs");
+    try sameState(&.{ usq_place, "SELECT id FROM usq ORDER BY id" });
     // CheckAttributeType: a composite type's pseudo-type attribute.
     try rejectsSaying("CREATE TYPE upt AS (u unknown)", error.InvalidTableDefinition, "column \"u\" has pseudo-type unknown", null, "SELECT count(*) FROM pg_type WHERE typname = 'upt'", "0");
     try run("ALTER TABLE ul ALTER COLUMN b TYPE varchar");

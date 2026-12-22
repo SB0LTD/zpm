@@ -26887,8 +26887,61 @@ pub fn Database(comptime config: Config) type {
         /// new name; a relation or composite type of that name in the
         /// sequence's schema is 42P07.
         fn alterSequenceNamed(self: *Self, slot: u16, index: usize, options: sequence_module.Options, ownership: ?sequence_module.Ownership, rename: ?Name, snap: Snapshot) Error!void {
+            return self.alterSequenceIn(slot, index, options, ownership, rename, null, snap);
+        }
+
+        /// AlterTableNamespace / AlterSeqNamespaces: the sequences a table
+        /// owns move to its new schema with it (round 16, ddl lane; logged
+        /// as op 167 after each sequence's op 14).
+        fn moveOwnedSequences(self: *Self, slot: u16, table_oid: u32, namespace: u32, snap: Snapshot) Error!void {
+            for (0..self.seqs.len) |index| {
+                const seq = &self.seqs[index];
+                if (!seq.live or seq.owner != table_oid or seq.dead_csn != 0 or seq.namespace == namespace) continue;
+                if (seq.pending_create and seq.creator != slot) continue;
+                if (seq.pending_drop and seq.creator == slot) continue;
+                try self.alterSequenceIn(slot, index, .{}, null, null, namespace, snap);
+            }
+        }
+
+        /// SET SCHEMA: a column default nextval('old_schema.seq'::regclass)
+        /// of a sequence the table owns names the sequence's new schema
+        /// (PostgreSQL's default holds the sequence OID; here its text).
+        fn requalifySerialDefaults(self: *Self, table: *S.Table, old_namespace: u32) Error!void {
+            for (&self.seqs) |*seq| {
+                if (!seq.live or seq.owner != table.oid or seq.dead_csn != 0 or seq.namespace != table.namespace) continue;
+                if (seq.owner_column >= table.column_count) continue;
+                const column = &table.columns[seq.owner_column];
+                if (column.default_kind != .default) continue;
+                const old_text = try B.serialDefault(self.serialQualifier(old_namespace), seq.name);
+                if (!std.mem.eql(u8, column.expression.slice(), old_text.slice())) continue;
+                column.expression = try B.serialDefault(self.serialQualifier(table.namespace), seq.name);
+            }
+        }
+
+        /// The schema a serial default spells (none for public).
+        fn serialQualifier(self: *const Self, namespace: u32) ?[]const u8 {
+            if (namespace == catalog_module.public_namespace or self.temporaryNamespace(namespace)) return null;
+            return self.namespaceName(namespace);
+        }
+
+        /// alterSequenceNamed, optionally into another schema (`namespace`):
+        /// a relation or composite type of its name there is 42P07.
+        fn alterSequenceIn(self: *Self, slot: u16, index: usize, options: sequence_module.Options, ownership: ?sequence_module.Ownership, rename: ?Name, namespace: ?u32, snap: Snapshot) Error!void {
             const tx = &self.txs[slot];
             const seq = &self.seqs[index];
+            if (namespace) |target| {
+                if (self.catalog.creatorIn(target, seq.name.slice(), snap)) |other| {
+                    var waits: L.Set = .{};
+                    waits.add(other);
+                    tx.fresh = tx.write_len == tx.subs[tx.sub_len - 1].write_start;
+                    return self.park(slot, waits);
+                }
+                var latest = snap;
+                latest.csn = self.csn;
+                latest.cid +%= 1;
+                if (self.catalog.findIn(target, seq.name.slice(), latest) != null or self.catalog_objects.byName(.composite_type, target, seq.name.slice(), latest) != null)
+                    return self.raiseWith(error.TableExists).message("relation \"{s}\" already exists in schema \"{s}\"", .{ seq.name.slice(), self.namespaceName(target) }).raise();
+            }
             if (seq.pending_drop and seq.creator != slot) {
                 var waits: L.Set = .{};
                 waits.add(seq.creator);
@@ -26959,6 +27012,7 @@ pub fn Database(comptime config: Config) type {
             copy.* = seq.*;
             copy.spec = altered.spec;
             if (rename) |name| copy.name = name;
+            if (namespace) |target| copy.namespace = target;
             if (ownership) |dependency| {
                 copy.owner = dependency.table;
                 copy.owner_column = @intCast(dependency.column);
@@ -30992,7 +31046,16 @@ pub fn Database(comptime config: Config) type {
         /// coninhcount of a NOT NULL constraint: parents with the column
         /// NOT NULL (inheritably).
         fn inheritedNotNullCount(self: *const Self, table: *const S.Table, name: []const u8, snapshot: Snapshot) u16 {
-            if (table.partition.bound != .none) return @intFromBool(table.parent != 0);
+            // A partition's comes from its one parent, while that
+            // column is NOT NULL there (ONLY DROP NOT NULL leaves it local).
+            if (table.partition.bound != .none) {
+                const slot = self.visibleTableSlot(table.parent, snapshot) orelse return 0;
+                const parent = &self.tables[slot];
+                for (parent.columns[0..parent.column_count]) |*column| {
+                    if (types.same(column.name.slice(), name)) return @intFromBool(column.not_null);
+                }
+                return 0;
+            }
             var parents: [1 + S.more_parent_capacity]u32 = undefined;
             var count: u16 = 0;
             for (S.parentsOf(table, &parents)) |oid| {
@@ -33999,6 +34062,8 @@ pub fn Database(comptime config: Config) type {
             if (alter.partition_parent) |parent| try self.lockTable(slot, parent, if (alter.attach) .share_update_exclusive else .access_exclusive);
             try self.lockTable(slot, alter.table, .access_exclusive);
             if (alter.partition_default) |default| try self.lockTable(slot, default, .access_exclusive);
+            // AlterTableNamespace: owned sequences go along (AlterSeqNamespaces).
+            if (alter.namespace) |target| if (target != source.namespace) try self.moveOwnedSequences(slot, source.oid, target, snap);
             // Views using a dropped or retyped column, and foreign keys of
             // other tables referencing a dropped column (ddl-alter, wave 5).
             try self.alterTriggerColumns(slot, alter, snap);
@@ -34075,6 +34140,7 @@ pub fn Database(comptime config: Config) type {
             try S.prepareTypedRows(copy, alter.columns[0..alter.count], alter.extras.query.len);
             S.reset(copy, source.oid, alter.name, alter.columns[0..alter.count]);
             copy.namespace = alter.namespace orelse source.namespace;
+            if (copy.namespace != source.namespace) try self.requalifySerialDefaults(copy, source.namespace);
             S.setConstraints(copy, alter.constraints[0..alter.constraint_count]);
             // Foreign keys reference tables of the same persistence (42P16, F531).
             try self.checkReferencePersistence(copy.constraints[0..copy.constraint_count], copy.oid, self.temporaryNamespace(copy.namespace));
@@ -38916,6 +38982,7 @@ pub fn Database(comptime config: Config) type {
                         const ownership_changed = seq.owner != previous.owner or seq.owner_column != previous.owner_column;
                         try C.encodeAlterSequence(writer, seq, ownership_changed);
                         if (!std.mem.eql(u8, seq.name.slice(), previous.name.slice())) try C.encodeRenameSequence(writer, seq.oid, seq.name.slice());
+                        if (seq.namespace != previous.namespace) try C.encodeSequenceSchema(writer, seq.oid, seq.namespace);
                     },
                     .create_schema => try C.encodeCreateSchema(writer, &self.schemas[entry.table]),
                     .drop_schema => try C.encodeDropSchema(writer, self.schemas[entry.table].oid),

@@ -110,6 +110,11 @@
 //!                     record of a sequence renamed (ALTER SEQUENCE / ALTER
 //!                     TABLE ... RENAME TO); the name must be free in the
 //!                     sequence's schema.
+//!    167 sequence_schema (round 16, ddl lane): oid u32 and namespace u32,
+//!                     written after the op 14 record of a sequence that
+//!                     moved to another schema with the table owning it
+//!                     (ALTER TABLE ... SET SCHEMA); its name must be free
+//!                     in that live schema. Strictly additive.
 //!    85 create_rule_action (B11 wave 4): a rule with INSERT / UPDATE /
 //!                     DELETE actions, payload_len u32 + payload: the op 64
 //!                     payload, flags u8 (1: parenthesized actions) and the
@@ -307,7 +312,9 @@ pub const Op = enum(u8) { create_table = 1, drop_table = 2, insert = 3, update =
     // Regression dml lane: a table's storage parameters (reloptions).
     table_options = 157,
     // Regression security lane (round 12): RENAME of a sequence (oid, name).
-    rename_sequence = 166 };
+    rename_sequence = 166,
+    // Round 16 (ddl lane): a sequence moved to another schema (oid, namespace).
+    sequence_schema = 167 };
 
 fn Unsigned(comptime T: type) type {
     return switch (T) {
@@ -1113,6 +1120,14 @@ pub fn ChangeLog(comptime config: types.Config) type {
             try writer.op(.rename_sequence);
             try writer.int(u32, oid);
             try writer.name(new_name);
+        }
+
+        /// ALTER TABLE ... SET SCHEMA moving an owned sequence, written
+        /// after the alter_sequence record of the same oid.
+        pub fn encodeSequenceSchema(writer: *Writer, oid: u32, namespace: u32) Error!void {
+            try writer.op(.sequence_schema);
+            try writer.int(u32, oid);
+            try writer.int(u32, namespace);
         }
 
         pub fn encodeDropSequence(writer: *Writer, oid: u32) Error!void {
@@ -3833,6 +3848,16 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         seq.name.len = new_name.len;
                         @memcpy(seq.name.bytes[0..new_name.len], new_name);
                     },
+                    @intFromEnum(Op.sequence_schema) => {
+                        const index = try findVSeq(scratch, try reader.int(u32));
+                        const namespace = try reader.int(u32);
+                        const seq = &scratch.seqs[index];
+                        if (namespace == seq.namespace) return error.InvalidChangeRecord;
+                        if (!knownNamespace(scratch, namespace)) return error.ChangeRecordConflict;
+                        if (relationNameTaken(scratch, seq.name.slice(), namespace) or
+                            scratch.object_overlay.compositeRelationNameTaken(namespace, seq.name.slice())) return error.ChangeRecordConflict;
+                        seq.namespace = namespace;
+                    },
                     @intFromEnum(Op.sequence) => {
                         const oid = try reader.int(u32);
                         _ = try findVSeq(scratch, oid);
@@ -4332,6 +4357,13 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         const seq = &db.seqs[index];
                         seq.name.len = new_name.len;
                         @memcpy(seq.name.bytes[0..new_name.len], new_name);
+                        try db.replayCreateSequence(index, csn);
+                    },
+                    @intFromEnum(Op.sequence_schema) => {
+                        const index = try seqByOid(db, try reader.int(u32));
+                        const namespace = try reader.int(u32);
+                        db.replayDropSequence(index, csn);
+                        db.seqs[index].namespace = namespace;
                         try db.replayCreateSequence(index, csn);
                     },
                     @intFromEnum(Op.sequence) => {
