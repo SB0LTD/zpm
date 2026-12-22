@@ -2895,6 +2895,10 @@ pub fn Routines(comptime config: types.Config) type {
             cursor_decl: [config.routine_variables]u32 = @splat(0),
             new: ?*E.Row = null,
             old: ?*E.Row = null,
+            /// A DELETE row trigger's room for NEW: assigning a field of
+            /// the NULL NEW makes it a row of NULLs first, as plpgsql's
+            /// instantiate_empty_record_variable (round 14).
+            new_spare: ?*E.Row = null,
             /// FOUND's variable index.
             found: usize = 0,
             row_count: usize = 0,
@@ -4218,6 +4222,15 @@ pub fn Routines(comptime config: types.Config) type {
                     return .{ .record = out };
                 }
 
+                /// NEW of a DELETE trigger as a row of NULLs (a field of it
+                /// is being assigned).
+                fn materializeNew(self: *Self) Error!*E.Row {
+                    const spare = self.frame.new_spare orelse return error.ObjectNotInPrerequisiteState;
+                    spare.* = @splat(.null_value);
+                    self.frame.new = spare;
+                    return spare;
+                }
+
                 /// Stores a value already converted to the target's type.
                 fn store(self: *Self, place: Target, value: V.Cell, initializing: bool) Error!void {
                     _ = initializing;
@@ -4244,7 +4257,7 @@ pub fn Routines(comptime config: types.Config) type {
                     const stored = try D.store(&column, value, self.host.routineSession());
                     switch (place.record) {
                         0 => unreachable,
-                        1 => (self.frame.new orelse return error.ObjectNotInPrerequisiteState)[place.index] = stored,
+                        1 => (self.frame.new orelse try self.materializeNew())[place.index] = stored,
                         else => (self.frame.old orelse return error.ObjectNotInPrerequisiteState)[place.index] = stored,
                     }
                 }
@@ -5695,7 +5708,10 @@ pub fn Routines(comptime config: types.Config) type {
                             self.returned = true;
                             return .returned;
                         }
-                        const which: Record = if (row == 1) .new else if (row == 2) .old else .null_row;
+                        var which: Record = if (row == 1) .new else if (row == 2) .old else .null_row;
+                        // DELETE has no NEW: an assigned one (a row) only
+                        // says the delete goes on.
+                        if (which == .new and self.frame.new != null and self.frame.new == self.frame.new_spare) which = .old;
                         try c.advance();
                         try c.expectSymbol(.semicolon);
                         if (mode == .run) {

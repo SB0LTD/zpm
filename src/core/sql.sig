@@ -46645,6 +46645,8 @@ pub fn Database(comptime config: Config) type {
             frame.variables.record_table = table;
             frame.new = new;
             frame.old = old;
+            var new_spare: E.Row = undefined;
+            if (row and event == tg.tg_delete and new == null) frame.new_spare = &new_spare;
             const first = frame.found + 1;
             frame.cells[first] = textValue(trigger.name.slice());
             frame.cells[first + 1] = textValue(if (timing == tg.tg_before) "BEFORE" else if (timing == tg.tg_instead) "INSTEAD OF" else "AFTER");

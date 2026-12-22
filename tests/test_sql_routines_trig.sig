@@ -973,6 +973,18 @@ fn roundFourteen() !void {
     try run("DROP TRIGGER r14_after ON r14_min");
     try run("DROP TRIGGER z_min_update ON r14_min");
     try run("DROP TABLE r14_min");
+    // A DELETE trigger assigning a field of NEW (triggers.sql
+    // parted_trigfunc): NEW becomes a row, RETURN NEW lets the delete go on.
+    try run("CREATE TABLE r14_del (a int, c text)");
+    try run("INSERT INTO r14_del VALUES (1, 'x'), (2, 'y')");
+    try run("CREATE FUNCTION r14_keep() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN new; END $$");
+    try run("CREATE TRIGGER r14_keep BEFORE DELETE ON r14_del FOR EACH ROW EXECUTE FUNCTION r14_keep()");
+    try completes("DELETE FROM r14_del WHERE a = 1", .delete, 0);
+    try run("CREATE OR REPLACE FUNCTION r14_keep() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN new.c = new.c || ' did ' || TG_OP; RETURN new; END $$");
+    try completes("DELETE FROM r14_del WHERE a = 1", .delete, 1);
+    try returns("SELECT a FROM r14_del", "2");
+    try run("DROP TABLE r14_del");
+    try run("DROP FUNCTION r14_keep()");
 }
 
 pub fn main() !void {
