@@ -1286,7 +1286,7 @@ fn temporalPartitioned() !void {
     try run("CREATE TABLE tfk (id int4range, valid_at daterange, parent_id int4range, CONSTRAINT tfk_fk FOREIGN KEY (parent_id, PERIOD valid_at) REFERENCES tpr (id, PERIOD valid_at))");
     try run("INSERT INTO tfk VALUES ('[1,2)', daterange('2000-01-05', '2000-02-15'), '[1,2)')");
     try rejectsSaying("INSERT INTO tfk VALUES ('[2,3)', daterange('2000-01-05', '2000-04-15'), '[1,2)')", error.ForeignKeyViolation, "insert or update on table \"tfk\" violates foreign key constraint \"tfk_fk\"", "Key (parent_id, valid_at)=([1,2), [2000-01-05,2000-04-15)) is not present in table \"tpr\".", "SELECT count(*) FROM tfk", "1");
-    try rejectsSaying("DELETE FROM tpr WHERE id = '[1,2)' AND valid_at = daterange('2000-02-01', '2000-03-01')", error.ForeignKeyViolation, "update or delete on table \"tpr\" violates foreign key constraint \"tfk_fk\" on table \"tfk\"", "Key (id, valid_at)=([1,2), [2000-02-01,2000-03-01)) is still referenced from table \"tfk\".", "SELECT count(*) FROM tpr", "3");
+    try rejectsSaying("DELETE FROM tpr WHERE id = '[1,2)' AND valid_at = daterange('2000-02-01', '2000-03-01')", error.ForeignKeyViolation, "update or delete on table \"tp1\" violates foreign key constraint \"tfk_fk_1\" on table \"tfk\"", "Key (id, valid_at)=([1,2), [2000-02-01,2000-03-01)) is still referenced from table \"tfk\".", "SELECT count(*) FROM tpr", "3");
     try run("DELETE FROM tpr WHERE id = '[3,4)'");
     try expect("SELECT count(*) FROM tp2", "0");
 }
