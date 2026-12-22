@@ -477,6 +477,11 @@ fn queryLane16() !void {
     try db.execute("SELECT * FROM unnest(ARRAY[]::ct16[]) u", &result);
     try check(result.row_count == 0 and result.column_count == 2);
     try db.execute("DROP TYPE ct16", &result);
+    // resolve_unique_index_expr: a misspelled inference column is a
+    // ColumnRef at the clause's `(`, seen with EXCLUDED (insert_conflict.sql).
+    try db.execute("CREATE TABLE ic16 (key int PRIMARY KEY, fruit text)", &result);
+    try fails("INSERT INTO ic16 VALUES (1, 'Apple') ON CONFLICT (keyy) DO UPDATE SET fruit = excluded.fruit", "column \"keyy\" does not exist", "(keyy)", "Perhaps you meant to reference the column \"ic16.key\" or the column \"excluded.key\".");
+    try db.execute("DROP TABLE ic16", &result);
 }
 
 pub fn main() !void {

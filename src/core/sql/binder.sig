@@ -2840,10 +2840,16 @@ pub fn Binder(comptime config: types.Config) type {
         /// scope (Levenshtein distance at most 3 and at most half the
         /// name's length, a qualifier's distance to the item's name added).
         noinline fn missingColumn(context: *const Context, scope: *const Scope, n: *const ast.Node) Error {
+            return missingColumnAt(context, scope, n, null);
+        }
+
+        /// missingColumn at `at` when given (a ColumnRef whose location is
+        /// not its name's).
+        noinline fn missingColumnAt(context: *const Context, scope: *const Scope, n: *const ast.Node, at: ?usize) Error {
             const wanted = toName(context, n.name);
             const qualified = n.qualifier.len != 0;
             const qualifier = if (qualified) toName(context, n.qualifier) else V.Name{};
-            const builder = failAt(context, error.ColumnNotFound, sourceIdentStart(context, if (qualified) n.qualifier else n.name));
+            const builder = failAt(context, error.ColumnNotFound, at orelse sourceIdentStart(context, if (qualified) n.qualifier else n.name));
             if (qualified) {
                 _ = builder.message("column {s}.{s} does not exist", .{ qualifier.slice(), wanted.slice() });
             } else _ = builder.message("column \"{s}\" does not exist", .{wanted.slice()});
@@ -10043,7 +10049,22 @@ pub fn Binder(comptime config: types.Config) type {
                     // table: PostgreSQL's plain "does not exist" (42703).
                     const column = columnIndex(context, entry, ident) catch |err| {
                         if (err != error.ColumnNotFound) return err;
-                        return fail(context, err).message("column \"{s}\" does not exist", .{toName(context, ident).slice()}).position(identStart(ident)).raise();
+                        // resolve_unique_index_expr: a ColumnRef at the
+                        // inference clause's `(`, over the target and (DO
+                        // UPDATE) EXCLUDED, which errorMissingColumn's HINT
+                        // reads.
+                        var scope = tableScope(context, index);
+                        if (table_alias) |name| {
+                            scope.rels[0].name = toName(context, name);
+                            scope.rels[0].aliased = true;
+                        }
+                        if (conflict.action == .update) {
+                            scope.rels[1] = .{ .table = index, .name = literalName("excluded") };
+                            scope.rel_count = 2;
+                        }
+                        const reference = try context.pool.add(.{ .kind = .column, .name = ident });
+                        const open = if (std.mem.indexOfScalarPos(u8, context.source, conflict.at, '(')) |found| found else identStart(ident);
+                        return missingColumnAt(context, &scope, context.node(reference), open);
                     };
                     used[column] = true;
                     // An inference element reads its column (SELECT).
