@@ -1203,6 +1203,15 @@ pub fn Exec(comptime config: types.Config) type {
                                 if (ty == .int4 and (next[0] > 2147483647 or next[0] < -2147483648)) break;
                                 current = .{ .integer = next[0] };
                             },
+                            // generate_series_numeric steps in a NumericVar: a
+                            // step past the numeric limits is past stop too.
+                            .numeric => current = Io.arithmetic(.add, &current, &step, ty, self.session) catch |err| {
+                                if (err == error.NumericValueOutOfRange) {
+                                    if (self.session.report) |report| if (report.active) report.reset();
+                                    break;
+                                }
+                                return err;
+                            },
                             else => current = if (count == 4) .{ .timestamptz = try temporal.timestamptzPlus(current.timestamptz, step.interval, &named_zone) } else try Io.arithmetic(.add, &current, &step, ty, self.session),
                         }
                         continue;
@@ -1218,6 +1227,15 @@ pub fn Exec(comptime config: types.Config) type {
                             if (next[1] != 0) break;
                             if (ty == .int4 and (next[0] > 2147483647 or next[0] < -2147483648)) break;
                             current = .{ .integer = next[0] };
+                        },
+                        // generate_series_numeric steps in a NumericVar: a
+                        // step past the numeric limits is past stop too.
+                        .numeric => current = Io.arithmetic(.add, &current, &step, ty, self.session) catch |err| {
+                            if (err == error.NumericValueOutOfRange) {
+                                if (self.session.report) |report| if (report.active) report.reset();
+                                break;
+                            }
+                            return err;
                         },
                         else => current = if (count == 4) .{ .timestamptz = try temporal.timestamptzPlus(current.timestamptz, step.interval, &named_zone) } else try Io.arithmetic(.add, &current, &step, ty, self.session),
                     }
@@ -1919,6 +1937,13 @@ pub fn Exec(comptime config: types.Config) type {
                             if (next[1] != 0) break;
                             if (call.ty == .int4 and (next[0] > 2147483647 or next[0] < -2147483648)) break;
                             current = .{ .integer = next[0] };
+                        },
+                        .numeric => current = Io.arithmetic(.add, &current, &step, call.ty, ctx.session) catch |err| {
+                            if (err == error.NumericValueOutOfRange) {
+                                if (ctx.session.report) |report| if (report.active) report.reset();
+                                break;
+                            }
+                            return err;
                         },
                         else => current = if (count == 4) .{ .timestamptz = try temporal.timestamptzPlus(current.timestamptz, step.interval, &named_zone) } else try Io.arithmetic(.add, &current, &step, call.ty, ctx.session),
                     }

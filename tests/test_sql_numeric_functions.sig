@@ -342,6 +342,9 @@ fn longValues() !void {
     try longRun(&long_db,"INSERT INTO num_variance SELECT 9e131071 + x FROM generate_series(1, 5) x");
     try longText(&long_db,"SELECT variance(a) FROM num_variance","2.5000000000000000");
     try longRun(&long_db,"DROP TABLE num_variance");
+    // generate_series(numeric) ends when a step passes the numeric
+    // limits (numeric.sql: 6..9 * 10^131071).
+    try longText(&long_db,"SELECT (i / (10::numeric ^ 131071))::numeric(1,0) FROM generate_series(6 * (10::numeric ^ 131071), 9 * (10::numeric ^ 131071), 10::numeric ^ 131071) AS a(i)","6,7,8,9");
     // Casts to and from text and integers; typmod precision up to 1000.
     try longText(&long_db,"SELECT (repeat('9',1000)::numeric-repeat('9',1000)::numeric+5)::int, length((repeat('9',999)::numeric)::text)","5");
     try longRejects(&long_db,"SELECT repeat('9',100)::numeric::bigint",error.IntegerOverflow);
