@@ -857,31 +857,11 @@ pub fn Rows(comptime config: types.Config) type {
                     return false;
                 }
 
-                /// pg_relation_is_updatable(oid, false): a view's events are
-                /// those of its unconditional DO INSTEAD rules, plus, when it
-                /// is automatically updatable (view_query_is_auto_updatable),
-                /// the events its base relation supports (INSERT and UPDATE
-                /// need an updatable column). E(v) = R(v) | (A(v) & E(base)),
-                /// folded down the chain of base views without recursion.
+                /// pg_relation_is_updatable(oid, false): relation_is_updatable
+                /// over every column, the columns a view passes down to its
+                /// base view decide that level's INSERT and UPDATE.
                 fn updatableEvents(self: *Self, table: *const S.Table) u8 {
-                    if (table.relkind == 'r' or table.relkind == 'p') return all_events;
-                    if (table.relkind != 'v') return 0;
-                    var events: u8 = 0;
-                    var mask: u8 = all_events;
-                    var current = table;
-                    for (0..config.tables) |_| {
-                        events |= mask & self.ruleEvents(current);
-                        const shape = self.autoUpdatable(current) orelse break;
-                        if (!shape.columns) mask &= event_delete;
-                        const base = self.visibleTable(shape.base) orelse break;
-                        if (base.relkind == 'r' or base.relkind == 'p') {
-                            events |= mask;
-                            break;
-                        }
-                        if (base.relkind != 'v') break;
-                        current = base;
-                    }
-                    return events;
+                    return self.relationUpdatable(table.oid, false, 0);
                 }
 
                 /// relation_is_updatable (rewriteHandler.c) of relation `oid`:
@@ -1000,7 +980,6 @@ pub fn Rows(comptime config: types.Config) type {
                         const node = &pool.nodes[target.expr];
                         const plain = node.kind == .column and !node.star;
                         if (count < config.columns) {
-                            shape.plain[count] = plain;
                             if (plain) {
                                 var column_buffer: [256]u8 = undefined;
                                 const wanted = identifier(source, node.name, &column_buffer);
@@ -1008,6 +987,9 @@ pub fn Rows(comptime config: types.Config) type {
                                     if (types.same(column.name.slice(), wanted)) shape.source[count] = @intCast(position);
                                 }
                             }
+                            // view_cols_are_auto_updatable: a Var of a user
+                            // column (a system column such as ctid is not).
+                            shape.plain[count] = plain and shape.source[count] != no_source;
                         }
                         count += 1;
                     }
@@ -1125,17 +1107,10 @@ pub fn Rows(comptime config: types.Config) type {
                             else => continue,
                         }
                         if (!self.seesColumns(table)) continue;
-                        // pg_column_is_updatable: an INSTEAD UPDATE rule, or a
-                        // plain column of an automatically updatable view
-                        // whose base supports UPDATE.
-                        var shape: ?AutoShape = null;
-                        var view_update = false;
-                        var rule_update = false;
-                        if (table.relkind == 'v') {
-                            shape = self.autoUpdatable(table);
-                            rule_update = self.ruleEvents(table) & event_update != 0;
-                            view_update = self.updatableEvents(table) & event_update != 0;
-                        }
+                        // pg_column_is_updatable(oid, attnum, false): the
+                        // column's relation supports UPDATE and DELETE
+                        // (REQ_EVENTS), through rules or automatic updating
+                        // down the chain of base views.
                         var keys: [config.columns]S.ColumnNumber = undefined;
                         const primary = primaryColumns(table, &keys);
                         const schema = self.namespaceName(table.namespace);
@@ -1163,7 +1138,7 @@ pub fn Rows(comptime config: types.Config) type {
                                 .seq_index = if (identity != 0) self.identitySequence(table.oid, index) else null,
                                 .is_generated = kind == .generated,
                                 .generated = if (kind == .generated) try self.db.columnExpressionText(&self.scope, table, column) else .null_value,
-                                .updatable = if (table.relkind == 'v') rule_update or (view_update and if (shape) |known| known.plain[index] else false) else true,
+                                .updatable = table.relkind != 'v' or self.relationUpdatable(table.oid, false, index + 1) & (event_update | event_delete) == event_update | event_delete,
                             });
                         }
                     }

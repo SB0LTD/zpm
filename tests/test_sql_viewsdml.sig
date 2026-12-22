@@ -575,6 +575,28 @@ fn explainViews() !void {
     try run("DROP TABLE r13_eb");
 }
 
+/// pg_column_is_updatable / information_schema.columns.is_updatable
+/// (round 13): a system column is not updatable, a column passed down to
+/// a base view is decided there, and rules must cover UPDATE and DELETE.
+fn columnUpdatable() !void {
+    try run("CREATE TABLE r13_ub (a int PRIMARY KEY, b text)");
+    try run("CREATE VIEW r13_u1 AS SELECT ctid, a, b, 'k' AS k FROM r13_ub");
+    try run("CREATE VIEW r13_u2 AS SELECT a, k FROM r13_u1");
+    try run("CREATE VIEW r13_u3 AS SELECT ctid, k FROM r13_u1");
+    try expect("SELECT table_name, column_name, is_updatable FROM information_schema.columns WHERE table_name LIKE 'r13\\_u_' ORDER BY table_name, ordinal_position",
+        "r13_u1|ctid|NO;r13_u1|a|YES;r13_u1|b|YES;r13_u1|k|NO;r13_u2|a|YES;r13_u2|k|NO;r13_u3|ctid|NO;r13_u3|k|NO");
+    try expect("SELECT table_name, is_updatable, is_insertable_into FROM information_schema.views WHERE table_name LIKE 'r13\\_u_' ORDER BY table_name",
+        "r13_u1|YES|YES;r13_u2|YES|YES;r13_u3|NO|NO");
+    try expect("SELECT pg_relation_is_updatable('r13_u3'::regclass, false)", "16");
+    try run("CREATE VIEW r13_uo AS SELECT * FROM r13_ub OFFSET 0");
+    try run("CREATE RULE r13_ui AS ON INSERT TO r13_uo DO INSTEAD INSERT INTO r13_ub VALUES (NEW.a, NEW.b)");
+    try run("CREATE RULE r13_uu AS ON UPDATE TO r13_uo DO INSTEAD UPDATE r13_ub SET b = NEW.b WHERE a = OLD.a");
+    try expect("SELECT column_name, is_updatable FROM information_schema.columns WHERE table_name = 'r13_uo' ORDER BY ordinal_position", "a|NO;b|NO");
+    try run("CREATE RULE r13_ud AS ON DELETE TO r13_uo DO INSTEAD DELETE FROM r13_ub WHERE a = OLD.a");
+    try expect("SELECT column_name, is_updatable FROM information_schema.columns WHERE table_name = 'r13_uo' ORDER BY ordinal_position", "a|YES;b|YES");
+    try run("DROP TABLE r13_ub CASCADE");
+}
+
 pub fn main() !void {
     try deparseRound12();
     try deparseRound11();
@@ -589,5 +611,6 @@ pub fn main() !void {
     try selectInto();
     try prepared();
     try explainViews();
+    try columnUpdatable();
     std.debug.print("{{\"suite\":\"sql-viewsdml\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }
