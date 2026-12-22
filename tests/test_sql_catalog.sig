@@ -643,7 +643,15 @@ pub fn main(init: std.process.Init) !void {
     try regprocInput();
     try collationMetadata();
     try accessMethodObjects();
+    try builtinLeakproof();
     var buffer: [160]u8 = undefined;
     const report = try std.fmt.bufPrint(&buffer, "{{\"suite\":\"sql-catalog\",\"pass\":true,\"assertions\":{d},\"database_bytes\":{d}}}\n", .{ assertions, DB.storageBytes() });
     try std.Io.File.stdout().writeStreamingAll(init.io, report);
+}
+
+/// pg_proc.proleakproof of built-in functions is pg_proc.dat's (psql
+/// \dAo+ Leakproof?, opr_sanity's list); others stay false.
+fn builtinLeakproof() !void {
+    try expect("SELECT proname, proleakproof FROM pg_proc WHERE oid IN (65, 177, 295) ORDER BY oid", "int4eq|t;int4pl|f;float8lt|t");
+    try expect("SELECT count(*) FROM pg_proc WHERE proleakproof AND pronargs = 0", "0");
 }
