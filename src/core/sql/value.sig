@@ -586,7 +586,9 @@ pub const SessionCall = enum { current_setting, set_config, advisory_lock, advis
     // (0-based) into `out`; null_value past the last one (r15 security).
     listening_channel,
     // A NOTICE an expression raises as it runs (`a`: its message), e.g.
-    // parse_tsquery's (round 15, near lane).
+    // parse_tsquery's (round 15, near lane); flags 1 sends a WARNING
+    // instead, with SQLSTATE `b` when it has 5 bytes (jsonpath's
+    // precision warnings, round 16).
     notice };
 
 /// regprocin (`strict`) / to_regproc: `-` and digits are an OID as

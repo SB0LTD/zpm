@@ -42479,7 +42479,10 @@ pub fn Database(comptime config: Config) type {
             switch (kind) {
                 .collation_name => return .{ .len = self.collationName(@intCast(x), out) orelse return .{ .null_value = true } },
                 .notice => {
-                    self.notice(.notice).message("{s}", .{a}).send();
+                    // flags 1: a WARNING (anytime_typmod_check's) with
+                    // SQLSTATE `b` when it has one.
+                    const builder = self.notice(if (flags & 1 != 0) .warning else .notice).message("{s}", .{a});
+                    (if (b.len == 5) builder.state(b[0..5]) else builder).send();
                     return .{};
                 },
                 .backend_pid => return .{ .integer = self.sessionState().pid },
