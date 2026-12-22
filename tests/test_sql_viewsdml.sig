@@ -237,6 +237,14 @@ fn cursors() !void {
     tx = try db.begin();
     try txFails("DECLARE c9 SCROLL CURSOR FOR SELECT * FROM uc FOR UPDATE", "DECLARE SCROLL CURSOR ... FOR UPDATE is not supported", null);
     db.abort(tx);
+    // A FOR UPDATE cursor is NO SCROLL by default (portals.sql: FETCH
+    // RELATIVE 0 re-reads by scanning backward).
+    tx = try db.begin();
+    try txRun("DECLARE c10 CURSOR FOR SELECT * FROM uc FOR UPDATE");
+    try txExpect("SELECT is_scrollable FROM pg_cursors WHERE name = 'c10'", "f");
+    try txExpect("FETCH 1 FROM c10", "1|one");
+    try txFails("FETCH RELATIVE 0 FROM c10", "cursor can only scan forward", "Declare it with SCROLL option to enable backward scan.");
+    db.abort(tx);
     tx = try db.begin();
     try txFails("DECLARE c9 CURSOR FOR SELECT 1 INTO uc_into", "SELECT ... INTO is not allowed here", null);
     db.abort(tx);

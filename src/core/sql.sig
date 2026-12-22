@@ -40806,8 +40806,9 @@ pub fn Database(comptime config: Config) type {
             // Without SCROLL / NO SCROLL a cursor scrolls when its plan can
             // run backward (ExecSupportsBackwardScan): a scan of one
             // relation or function, not a join, an aggregate or a FROM-less
-            // Result.
-            const default_scroll = switch (inner) {
+            // Result; and not with row marks (PerformCursorOpen: a FOR
+            // UPDATE / SHARE cursor is NO SCROLL).
+            const default_scroll = !locking and switch (inner) {
                 .select => |query| self.workspace.pool().queries[query].from != null,
                 // A general query block scanning one relation with only
                 // LIMIT / OFFSET / ORDER BY above it (Limit, Sort and the
