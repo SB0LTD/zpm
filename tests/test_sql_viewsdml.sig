@@ -887,6 +887,36 @@ fn excludedWholeRow() !void {
     try run("drop table uv_iocu_tab");
 }
 
+/// Round 16 (views lane): a rule action longer than a value's inline
+/// text deparses (its text holds routine_bytes); ENABLE / DISABLE /
+/// ENABLE REPLICA RULE under session_replication_role (matchLocks).
+/// Expected values from PostgreSQL 18.7's rules.out.
+fn rulesRound16() !void {
+    try run("CREATE TABLE r16_hats (hat_name char(10) PRIMARY KEY, hat_color char(10))");
+    try run("CREATE TABLE r16_hat_data (hat_name char(10), hat_color char(10))");
+    // Padding whitespace takes the action text past text_bytes (512).
+    try run("CREATE RULE r16_nosert AS ON INSERT TO r16_hats DO INSTEAD INSERT INTO r16_hat_data VALUES (" ++ (" " ** 300) ++ "NEW.hat_name," ++ (" " ** 300) ++ "NEW.hat_color) ON CONFLICT DO NOTHING RETURNING *");
+    try expect("SELECT definition FROM pg_rules WHERE tablename = 'r16_hats'", "CREATE RULE r16_nosert AS\n    ON INSERT TO public.r16_hats DO INSTEAD  INSERT INTO r16_hat_data (hat_name, hat_color)\n  VALUES (new.hat_name, new.hat_color) ON CONFLICT DO NOTHING\n  RETURNING r16_hat_data.hat_name,\n    r16_hat_data.hat_color;");
+    try run("DROP TABLE r16_hats, r16_hat_data");
+    try run("CREATE TABLE ruletest1 (a int)");
+    try run("CREATE TABLE ruletest2 (b int)");
+    try run("CREATE RULE rule1 AS ON INSERT TO ruletest1 DO INSTEAD INSERT INTO ruletest2 VALUES (NEW.*)");
+    try run("INSERT INTO ruletest1 VALUES (1)");
+    try run("ALTER TABLE ruletest1 DISABLE RULE rule1");
+    try run("INSERT INTO ruletest1 VALUES (2)");
+    try run("ALTER TABLE ruletest1 ENABLE RULE rule1");
+    try run("SET session_replication_role = replica");
+    try run("INSERT INTO ruletest1 VALUES (3)");
+    try run("ALTER TABLE ruletest1 ENABLE REPLICA RULE rule1");
+    try run("INSERT INTO ruletest1 VALUES (4)");
+    try run("RESET session_replication_role");
+    try run("INSERT INTO ruletest1 VALUES (5)");
+    try expect("SELECT * FROM ruletest1 ORDER BY a", "2;3;5");
+    try expect("SELECT * FROM ruletest2 ORDER BY b", "1;4");
+    try run("DROP TABLE ruletest1");
+    try run("DROP TABLE ruletest2");
+}
+
 pub fn main() !void {
     try viewBelowInstead();
     try deparseRound13();
@@ -909,5 +939,6 @@ pub fn main() !void {
     try sequenceViews();
     try ruleConflictDeparse();
     try excludedWholeRow();
+    try rulesRound16();
     std.debug.print("{{\"suite\":\"sql-viewsdml\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }

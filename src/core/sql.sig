@@ -31619,7 +31619,7 @@ pub fn Database(comptime config: Config) type {
             defer resetPool(pool, mark);
             // The nested statement parser (which keeps the running
             // statement's nodes) ends at a closing parenthesis.
-            var closed: [config.text_bytes + 1]u8 = undefined;
+            var closed: [@max(config.text_bytes, config.routine_bytes) + 1]u8 = undefined;
             if (source.len >= closed.len) return null;
             @memcpy(closed[0..source.len], source);
             closed[source.len] = ')';
@@ -37557,7 +37557,7 @@ pub fn Database(comptime config: Config) type {
             const namespace = (self.relationNamespace(self.session.role, if (qualifier) |q| q.slice() else null, name.slice(), snap) catch return) orelse return;
             const found = self.catalog.findIn(namespace, name.slice(), snap) orelse return;
             var list: [config.rules]RC.RuleIndex = undefined;
-            const count = self.objects.tableRules(self.tables[found.slot].oid, event, snap, &list);
+            const count = self.objects.tableRules(self.tables[found.slot].oid, event, snap, self.replicaSession(), &list);
             var replaced = false;
             var conditional = false;
             var also = false;
@@ -47838,14 +47838,19 @@ pub fn Database(comptime config: Config) type {
             return count;
         }
 
-        fn triggerMatches(self: *const Self, trigger: *const RC.Trigger, timing: u8, row: bool, event: u8) bool {
-            // ALTER TABLE ... DISABLE TRIGGER; session_replication_role
-            // (read once per statement; the cache is statement state).
+        /// session_replication_role is `replica` (read once per
+        /// statement; the cache is statement state).
+        fn replicaSession(self: *const Self) bool {
             if (self.replica_role == 0) {
                 const mutable = @constCast(self);
                 mutable.replica_role = if (types.same(mutable.knownSettingText("session_replication_role"), "replica")) 2 else 1;
             }
-            if (!trigger.fires(self.replica_role == 2)) return false;
+            return self.replica_role == 2;
+        }
+
+        fn triggerMatches(self: *const Self, trigger: *const RC.Trigger, timing: u8, row: bool, event: u8) bool {
+            // ALTER TABLE ... DISABLE TRIGGER; session_replication_role.
+            if (!trigger.fires(self.replicaSession())) return false;
             const kind = trigger.tgtype;
             if ((kind & tg.tg_row != 0) != row) return false;
             if (kind & event == 0) return false;
@@ -48673,7 +48678,7 @@ pub fn Database(comptime config: Config) type {
         /// unconditional one (the statement does nothing).
         fn ruleKind(self: *const Self, table_index: usize, event: u8, snap: Snapshot) RuleKind {
             var list: [config.rules]RC.RuleIndex = undefined;
-            const count = self.objects.tableRules(self.tables[table_index].oid, event, snap, &list);
+            const count = self.objects.tableRules(self.tables[table_index].oid, event, snap, self.replicaSession(), &list);
             var out: RuleKind = .none;
             for (list[0..count]) |position| {
                 const rule = &self.objects.rules[position];
@@ -48698,7 +48703,7 @@ pub fn Database(comptime config: Config) type {
         /// qualification are outside the subset.
         fn modifyingCteRules(self: *Self, table_index: usize, event: u8, snap: Snapshot) Error!void {
             var list: [config.rules]RC.RuleIndex = undefined;
-            const count = self.objects.tableRules(self.tables[table_index].oid, event, snap, &list);
+            const count = self.objects.tableRules(self.tables[table_index].oid, event, snap, self.replicaSession(), &list);
             if (count == 0) return;
             var queries: usize = 0;
             var instead = false;
@@ -48789,7 +48794,7 @@ pub fn Database(comptime config: Config) type {
         fn anyRule(self: *const Self, table_index: usize, snap: Snapshot) bool {
             for ([_]u8{ '2', '3', '4' }) |event| {
                 var list: [config.rules]RC.RuleIndex = undefined;
-                if (self.objects.tableRules(self.tables[table_index].oid, event, snap, &list) != 0) return true;
+                if (self.objects.tableRules(self.tables[table_index].oid, event, snap, self.replicaSession(), &list) != 0) return true;
             }
             return false;
         }
@@ -48798,7 +48803,7 @@ pub fn Database(comptime config: Config) type {
         /// for this row (PostgreSQL adds `qual IS NOT TRUE` to the query).
         fn ruleSkips(self: *Self, table_index: usize, event: u8, new: ?*E.Row, old: ?*const E.Row, snap: Snapshot) Error!bool {
             var list: [config.rules]RC.RuleIndex = undefined;
-            const count = self.objects.tableRules(self.tables[table_index].oid, event, snap, &list);
+            const count = self.objects.tableRules(self.tables[table_index].oid, event, snap, self.replicaSession(), &list);
             for (list[0..count]) |position| {
                 const rule = &self.objects.rules[position];
                 if (!rule.instead or rule.where.len == 0) continue;
@@ -48856,7 +48861,7 @@ pub fn Database(comptime config: Config) type {
         /// Whether an INSTEAD rule action of the event has a RETURNING list.
         fn ruleReturns(self: *const Self, table_index: usize, event: u8, snap: Snapshot) bool {
             var list: [config.rules]RC.RuleIndex = undefined;
-            const count = self.objects.tableRules(self.tables[table_index].oid, event, snap, &list);
+            const count = self.objects.tableRules(self.tables[table_index].oid, event, snap, self.replicaSession(), &list);
             for (list[0..count]) |position| {
                 const rule = &self.objects.rules[position];
                 if (!rule.instead) continue;
@@ -49269,7 +49274,7 @@ pub fn Database(comptime config: Config) type {
         /// The rules with actions of a relation for an event, in name order.
         fn ruleActionList(self: *const Self, table_index: usize, event: u8, snap: Snapshot, out: *[config.rules]RC.RuleIndex) usize {
             var list: [config.rules]RC.RuleIndex = undefined;
-            const count = self.objects.tableRules(self.tables[table_index].oid, event, snap, &list);
+            const count = self.objects.tableRules(self.tables[table_index].oid, event, snap, self.replicaSession(), &list);
             var used: usize = 0;
             for (list[0..count]) |position| {
                 if (self.objects.rules[position].action.len == 0) continue;
@@ -49806,7 +49811,7 @@ pub fn Database(comptime config: Config) type {
                 else => '4',
             };
             var list: [config.rules]RC.RuleIndex = undefined;
-            return self.objects.tableRules(self.tables[view].oid, rule_event, snap, &list) != 0;
+            return self.objects.tableRules(self.tables[view].oid, rule_event, snap, self.replicaSession(), &list) != 0;
         }
 
         /// One row of a view statement: rule actions (after the row for

@@ -648,9 +648,16 @@ pub fn Catalog(comptime config: types.Config) type {
             enabled: u8 = 'O',
 
             /// Whether the rule fires under session_replication_role
-            /// origin / local (fireRules' RULE_FIRES_ON_ORIGIN rules).
-            pub fn firesOnOrigin(self: *const Rule) bool {
-                return self.enabled == 'O' or self.enabled == 'A';
+            /// `replica` (false: origin / local), as matchLocks: replica
+            /// skips ORIGIN and disabled rules, origin REPLICA and
+            /// disabled ones.
+            pub fn fires(self: *const Rule, replica: bool) bool {
+                return switch (self.enabled) {
+                    'D' => false,
+                    'R' => replica,
+                    'A' => true,
+                    else => !replica,
+                };
             }
         };
 
@@ -804,11 +811,12 @@ pub fn Catalog(comptime config: types.Config) type {
                 return null;
             }
 
-            /// Visible rules of a table for one event, in name order.
-            pub fn tableRules(self: *const Set, table_oid: u32, event: u8, snap: storage.Snapshot, out: *[config.rules]RuleIndex) usize {
+            /// Visible rules of a table for one event that fire under the
+            /// session's replication role, in name order.
+            pub fn tableRules(self: *const Set, table_oid: u32, event: u8, snap: storage.Snapshot, replica: bool, out: *[config.rules]RuleIndex) usize {
                 var count: usize = 0;
                 for (self.rules[0..self.rules_end], 0..) |*item, index| {
-                    if (!item.live or item.table_oid != table_oid or item.event != event or !item.stamp.visible(snap) or !item.firesOnOrigin()) continue;
+                    if (!item.live or item.table_oid != table_oid or item.event != event or !item.stamp.visible(snap) or !item.fires(replica)) continue;
                     var at = count;
                     while (at > 0 and types.bytesOrder(self.rules[out[at - 1]].name.slice(), item.name.slice()) > 0) : (at -= 1) out[at] = out[at - 1];
                     out[at] = @intCast(index);
