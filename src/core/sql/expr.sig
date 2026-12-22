@@ -2566,9 +2566,18 @@ pub fn Eval(comptime config: types.Config) type {
                         if (length.integer < 0) return error.InvalidParameterValue;
                         requested = @intCast(length.integer);
                     }
-                    var result: V.Cell = .{ .bytea = .{} };
-                    result.bytea.len = try call(hook.ptr, .read, oid, offset, &.{}, &result.bytea.bytes, requested);
-                    return result;
+                    // A large object longer than a cell is out of line
+                    // (Io.Growing): lo_from_bytea(0, lo_get(loid)).
+                    var result: Io.Growing = undefined;
+                    result.init(ctx.session);
+                    result.out.len = call(hook.ptr, .read, oid, offset, &.{}, result.out.bytes, requested) catch |err| {
+                        // No room left: inline a full cell, else a full region.
+                        if (err == error.TextCapacity) result.out.full = true;
+                        return result.failure(err);
+                    };
+
+                    return .{ .bytea = try result.finish(ctx.session) };
+
                 },
                 .lo_create, .lo_creat, .lo_unlink => {
                     const arg = try eval(ctx, n.b);

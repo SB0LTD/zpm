@@ -4610,6 +4610,11 @@ pub fn Binder(comptime config: types.Config) type {
                     try builtinSignature(context, n, args[0..count], &[_]T{if (f == .pg_split_walfile_name) .text else .pg_lsn}, .record);
                     n.typmod = -1;
                 },
+                .pg_sequence_parameters => {
+                    try builtinSignature(context, n, args[0..count], &[_]T{.oid}, .record);
+                    n.typmod = -1;
+                },
+
                 .json_strip_nulls => {
                     if (count == 1) return builtinSignature(context, n, args[0..1], &[_]T{.json}, .json);
                     return builtinSignature(context, n, args[0..count], &[_]T{ .json, .boolean }, .json);
@@ -14004,6 +14009,12 @@ pub fn Binder(comptime config: types.Config) type {
                         // pg_trgm's classes exist once the extension does.
                         if ((opclass == .gin_trgm or opclass == .gist_trgm) and !extensionInstalled(context, "pg_trgm"))
                             return fail(context, error.UndefinedObject).message("operator class \"{s}\" does not exist for access method \"{s}\"", .{ name.slice(), am }).raise();
+                        // index_opclass_options: btree and hash classes
+                        // have no options support function.
+                        if (element.opclass_options) return fail(context, error.InvalidParameterValue).message("operator class {s} has no options", .{name.slice()}).raise();
+                        // bpchar_ops over text keeps text's byte equality
+                        // here; a unique key would need bpchar's.
+                        if (opclass == .bpchar and create.unique) return error.UnsupportedStatement;
                         return @intFromEnum(opclass);
                     },
                     .mismatch => return fail(context, error.TypeMismatch).message("operator class \"{s}\" does not accept data type {s}", .{ name.slice(), type_name }).raise(),

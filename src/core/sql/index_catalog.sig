@@ -68,9 +68,11 @@ pub fn methodOid(method: Method, hash: bool) u32 {
 }
 
 /// Index.opclasses: a key element's non-default operator class.
-pub const Opclass = enum(u8) { default = 0, text_pattern = 1, varchar_pattern = 2, bpchar_pattern = 3, jsonb_path = 4, gin_trgm = 5, gist_trgm = 6, inet = 7, _ };
-pub const opclass_count: u8 = 8;
-const opclass_names = [_][]const u8{ "", "text_pattern_ops", "varchar_pattern_ops", "bpchar_pattern_ops", "jsonb_path_ops", "gin_trgm_ops", "gist_trgm_ops", "inet_ops" };
+pub const Opclass = enum(u8) { default = 0, text_pattern = 1, varchar_pattern = 2, bpchar_pattern = 3, jsonb_path = 4, gin_trgm = 5, gist_trgm = 6, inet = 7, bpchar = 8, _ };
+pub const opclass_count: u8 = 9;
+/// `bpchar`: bpchar_ops over text or varchar (binary coercible to bpchar,
+/// ResolveOpClass); over bpchar itself it is the default class.
+const opclass_names = [_][]const u8{ "", "text_pattern_ops", "varchar_pattern_ops", "bpchar_pattern_ops", "jsonb_path_ops", "gin_trgm_ops", "gist_trgm_ops", "inet_ops", "bpchar_ops" };
 
 pub fn opclassName(opclass: Opclass) []const u8 {
     const index = @intFromEnum(opclass);
@@ -85,7 +87,7 @@ fn textual(ty: types.Type) bool {
 pub fn opclassMethod(opclass: Opclass, method: Method, hash: bool) bool {
     return switch (opclass) {
         .default => true,
-        .text_pattern, .varchar_pattern, .bpchar_pattern => method == .btree,
+        .text_pattern, .varchar_pattern, .bpchar_pattern, .bpchar => method == .btree,
         .jsonb_path, .gin_trgm => method == .gin and !hash,
         .gist_trgm, .inet => method == .gist and !hash,
         _ => false,
@@ -96,7 +98,7 @@ pub fn opclassMethod(opclass: Opclass, method: Method, hash: bool) bool {
 pub fn opclassAccepts(opclass: Opclass, ty: types.Type) bool {
     return switch (opclass) {
         .default => true,
-        .text_pattern, .varchar_pattern, .gin_trgm, .gist_trgm => textual(ty),
+        .text_pattern, .varchar_pattern, .gin_trgm, .gist_trgm, .bpchar => textual(ty),
         .bpchar_pattern => ty == .bpchar,
         .jsonb_path => ty == .jsonb,
         .inet => ty == .inet or ty == .cidr,
@@ -174,6 +176,7 @@ pub fn classOid(method: Method, hash: bool, opclass: Opclass, ty: types.Type, ex
         .text_pattern => if (hash) 10056 else 4217,
         .varchar_pattern => if (hash) 10057 else 4218,
         .bpchar_pattern => if (hash) 10058 else 4219,
+        .bpchar => if (hash) 10005 else 10004,
         .jsonb_path => 10091,
         .inet => 10017,
         .gin_trgm, .gist_trgm => extension_class,
@@ -226,6 +229,8 @@ pub fn namedClass(method: Method, hash: bool, name: []const u8, ty: types.Type) 
         if (!types.same(name, known)) continue;
         const opclass: Opclass = @enumFromInt(index);
         if (!opclassMethod(opclass, method, hash)) break;
+        // bpchar_ops over bpchar is its default class (below).
+        if (opclass == .bpchar and !textual(ty)) break;
         return if (opclassAccepts(opclass, ty)) .{ .class = opclass } else .mismatch;
     }
     const wanted = defaultClass(method, hash, ty);

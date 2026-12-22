@@ -1312,6 +1312,9 @@ const wave7_callbacks = [_]BuiltinCallback{
     .{ .oid = 5060, .name = "pg_current_xact_id_if_assigned", .args = &.{}, .result = 5069, .volatility = 's' },
     // PostgreSQL 18 (sequence_data.sig): regclass -> record (OUT int8, OUT bool).
     .{ .oid = 6427, .name = "pg_get_sequence_data", .args = &.{2205}, .outs = &.{ 20, 16 }, .names = &.{ "sequence_oid", "last_value", "is_called" }, .result = 2249, .volatility = 'v' },
+    // sequence.c (sequence_data.sig): oid -> record of pg_sequence's row.
+    .{ .oid = 3078, .name = "pg_sequence_parameters", .args = &.{26}, .outs = &.{ 20, 20, 20, 20, 16, 20, 26 }, .names = &.{ "sequence_oid", "start_value", "minimum_value", "maximum_value", "increment", "cycle_option", "cache_size", "data_type" }, .result = 2249, .volatility = 's' },
+
     // PostgreSQL 16 soft input checks (expr.sig inputCheck).
     .{ .oid = 6210, .name = "pg_input_is_valid", .args = &.{ 25, 25 }, .result = 16, .volatility = 's' },
     .{ .oid = 6211, .name = "pg_input_error_info", .args = &.{ 25, 25 }, .outs = &.{ 25, 25, 25, 25 }, .names = &.{ "value", "type_name", "message", "detail", "hint", "sql_error_code" }, .result = 2249, .volatility = 's' },

@@ -1672,12 +1672,29 @@ pub fn Parser(comptime config: types.Config) type {
                     }
                 }
                 // An operator class name (B11 wave 7): `[schema.]name`;
-                // opclass parameters are 0A000.
+                // opclass parameters are 0A000, except under btree and
+                // hash, whose classes take none (22023 at bind time,
+                // index_opclass_options, after the class resolves).
                 if (!self.isSymbol(.comma) and !self.isSymbol(.rparen) and !self.isWord("ASC") and !self.isWord("DESC") and !self.isWord("NULLS")) {
                     var name = try self.identifier();
                     if (try self.takeSymbol(.dot)) name = try self.identifier();
                     element.opclass = name;
-                    if (self.isSymbol(.lparen)) return error.UnsupportedStatement;
+                    if (self.isSymbol(.lparen)) {
+                        if (out.method != 0) return error.UnsupportedStatement;
+                        try self.advance();
+                        var depth: usize = 1;
+                        while (true) {
+                            if (self.current.kind == .end) return error.Syntax;
+                            if (self.isSymbol(.lparen)) depth += 1;
+                            if (self.isSymbol(.rparen)) {
+                                depth -= 1;
+                                if (depth == 0) break;
+                            }
+                            try self.advance();
+                        }
+                        try self.advance();
+                        element.opclass_options = true;
+                    }
                 }
                 if (try self.takeWord("DESC")) element.descending = true else _ = try self.takeWord("ASC");
                 if (try self.takeWord("NULLS")) {

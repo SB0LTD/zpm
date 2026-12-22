@@ -523,6 +523,13 @@ fn indexKinds() void {
     setup(&.{"CREATE TABLE hn (n name)","CREATE INDEX hn_n ON hn USING hash (n name_ops) WITH (fillfactor = 10)"});
     rows("SELECT i.indclass::text FROM pg_index i WHERE i.indexrelid = 'hn_n'::regclass",&.{"10029"});
     rejects("CREATE INDEX hn_e ON hn USING hash (n int4_ops)",error.TypeMismatch,"operator class \"int4_ops\" does not accept data type name");
+    // btree_index.out: bpchar_ops over text (binary coercible to bpchar);
+    // btree classes take no options (index_opclass_options, 22023).
+    setup(&.{"CREATE INDEX iz_bp ON iz(slug bpchar_ops)"});
+    rows("SELECT pg_get_indexdef('iz_bp'::regclass), (SELECT indclass::text FROM pg_index WHERE indexrelid = 'iz_bp'::regclass)",&.{"CREATE INDEX iz_bp ON public.iz USING btree (slug bpchar_ops)|10004"});
+    rejects("CREATE INDEX iz_e13 ON iz(id bpchar_ops)",error.TypeMismatch,"operator class \"bpchar_ops\" does not accept data type bigint");
+    rejects("CREATE INDEX iz_e14 ON iz(id int8_ops(foo=1))",error.InvalidParameterValue,"operator class int8_ops has no options");
+    rejects("CREATE INDEX iz_e15 ON iz(id foo_ops(foo=1))",error.UndefinedObject,"operator class \"foo_ops\" does not exist for access method \"btree\"");
     // Queries stay exact over catalog-only indexes (they are never used).
     setup(&.{"INSERT INTO ix(id, username, slug, tags, doc) VALUES (1,'abc','x','{a,b}','{\"k\":1}'),(2,'abd','y','{c}','{\"k\":2}'),(3,'b','z','{a}',NULL)"});
     rows("SELECT id FROM ix WHERE tags @> '{a}' ORDER BY id",&.{"1","3"});
