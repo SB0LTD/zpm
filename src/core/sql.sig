@@ -45168,7 +45168,11 @@ pub fn Database(comptime config: Config) type {
                 else => {},
             };
             const value = try self.routineValue(frame, text_body, q.targets[0].expr, mark.len, result_column, null);
-            return try D.store(result_column, value, &self.session);
+            // The expression ran in the caller's statement, so a result
+            // longer than a cell stays out of line in its statement value
+            // region, as a built-in's would (an aggregate's growing array
+            // state, create_aggregate's aggfns).
+            return try D.storeValue(result_column, value, &self.session);
         }
 
         /// The statements of a SQL-language function called from an
