@@ -23053,9 +23053,13 @@ pub fn Database(comptime config: Config) type {
         /// INSERT / UPDATE new rows under row security: the WITH CHECK
         /// expressions (USING where a policy has none) bound over the
         /// table's row, checked for every new row (42501 unless true).
-        /// secureNewRows of a query: its data-modifying WITH entries' tables
-        /// have no row security (the security check is reset by the caller).
-        fn secureQueryRows(self: *Self, snap: Snapshot) Error!void {
+        /// secureNewRows of a query (the security check is reset by the
+        /// caller). A query's only data-modifying WITH entry may be an INSERT into a
+        /// table under row security (no ON CONFLICT): its new rows meet the
+        /// INSERT WITH CHECK expressions, and with RETURNING the SELECT
+        /// ones (rowsecurity.sql's cte1); other entries on such tables
+        /// are 0A000.
+        fn secureQueryRows(self: *Self, source: []const u8, snap: Snapshot) Error!void {
             const role = self.session.role;
             const plans = &self.workspace.plans;
             for (plans.dml[0..plans.dml_len]) |*dml| {
@@ -23064,7 +23068,21 @@ pub fn Database(comptime config: Config) type {
                     .update => |*update| update.table,
                     .delete => |*delete| delete.table,
                 };
-                if (try self.checkRowSecurity(role, self.tables[table_slot].oid, self.session.row_security, snap)) return error.UnsupportedStatement;
+                const oid = self.tables[table_slot].oid;
+                if (!try self.checkRowSecurity(role, oid, self.session.row_security, snap)) continue;
+                const insert = switch (dml.*) {
+                    .insert => |*insert| insert,
+                    else => return error.UnsupportedStatement,
+                };
+                if (plans.dml_len != 1 or insert.conflict.action != .none) return error.UnsupportedStatement;
+                var length: usize = 0;
+                try self.securedSource(source, source, &length);
+                try self.securityParts(oid, table_slot, .insert, .insert, false, &length, snap);
+                if (insert.returning.count != 0) try self.securityParts(oid, table_slot, .select, .insert, true, &length, snap);
+                self.workspace.expansion_used = @max(self.workspace.expansion_used, length);
+                self.workspace.security_relation = table_slot;
+                self.workspace.security_table = table_slot;
+                self.workspace.security_check = self.workspace.security_parts[0].id;
             }
         }
 
@@ -23082,7 +23100,7 @@ pub fn Database(comptime config: Config) type {
                 .insert => |*insert| .{ .table = insert.table, .command = .insert, .reads = insert.returning.count != 0 or insert.conflict.action == .update },
                 .update => |*update| .{ .table = update.table, .command = .update, .reads = update.returning.count != 0 or self.workspace.column_reads.columns[update.table].count() != 0 },
                 .merge => |*merge| return self.secureMerge(merge, source, snap),
-                .query => return self.secureQueryRows(snap),
+                .query => return self.secureQueryRows(source, snap),
                 else => return,
             };
             // A family member's new rows meet the named root's policies.
@@ -42744,7 +42762,7 @@ pub fn Database(comptime config: Config) type {
             if (plans.dml_len != 0) {
                 if (read_only) return error.UnsupportedStatement;
                 self.workspace.security_check = ast.none;
-                if (!self.privilegedRole(snap)) try self.secureQueryRows(snap);
+                if (!self.privilegedRole(snap)) try self.secureQueryRows(source, snap);
                 try self.queryModifyingCtes(slot, source, snap);
             }
             const work = &self.workspace.query;
