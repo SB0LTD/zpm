@@ -31389,7 +31389,8 @@ pub fn Database(comptime config: Config) type {
                 const slot = self.visibleTableSlot(trigger.table_oid, snapshot) orelse return null;
                 const table = &self.tables[slot];
                 const on_table = if (clone) |found| &self.tables[found.table] else table;
-                const routine_slot = self.objects.routineByOid(trigger.function_oid, snapshot) orelse return null;
+                const builtin_function = trigger.function_oid == tg.suppress_redundant_updates_oid;
+                const routine_slot = if (builtin_function) 0 else self.objects.routineByOid(trigger.function_oid, snapshot) orelse return null;
                 const routine = &self.objects.routines[routine_slot];
                 var text: CatalogTextWriter = .{ .out = out, .quote_all = scope.session.quote_all_identifiers };
                 text.add(if (trigger.constraint) "CREATE CONSTRAINT TRIGGER " else "CREATE TRIGGER ");
@@ -31454,11 +31455,15 @@ pub fn Database(comptime config: Config) type {
                     text.add(") ");
                 }
                 text.add("EXECUTE FUNCTION ");
-                if (!scope.session.public_schema_on_path) {
-                    text.ident(self.namespaceName(routine.namespace));
-                    text.add(".");
+                if (builtin_function) {
+                    text.ident("suppress_redundant_updates_trigger");
+                } else {
+                    if (!scope.session.public_schema_on_path) {
+                        text.ident(self.namespaceName(routine.namespace));
+                        text.add(".");
+                    }
+                    text.ident(routine.name.slice());
                 }
-                text.ident(routine.name.slice());
                 text.add("(");
                 for (0..trigger.nargs) |index| {
                     if (index != 0) text.add(", ");
@@ -46608,6 +46613,7 @@ pub fn Database(comptime config: Config) type {
         /// variables; returns what it RETURNed.
         fn callTrigger(self: *Self, trigger: *const RC.Trigger, table_index: usize, timing: u8, row: bool, event: u8, new: ?*E.Row, old: ?*E.Row, snap: Snapshot) Error!R.Record {
             try stack_guard.check();
+            if (trigger.function_oid == tg.suppress_redundant_updates_oid) return self.suppressRedundantUpdates(table_index, timing, row, event, new, old);
             const function = self.objects.routineByOid(trigger.function_oid, snap) orelse return error.UndefinedFunction;
             const routine = &self.objects.routines[function];
             if (routine.language != 1 or routine.return_oid != tg.trigger_oid) return error.UnsupportedStatement;
@@ -46665,6 +46671,26 @@ pub fn Database(comptime config: Config) type {
             var interpreter: Interp = .{ .host = self, .source = routine.body.slice(), .frame = &frame, .purpose = .trigger, .routine_index = function, .routine_oid = routine.oid };
             try interpreter.execute(.run);
             return interpreter.record;
+        }
+
+        /// suppress_redundant_updates_trigger (trigfuncs.c): a BEFORE ROW
+        /// UPDATE trigger that skips the update when NEW is OLD; its
+        /// checks in PostgreSQL's order and words (39P01).
+        fn suppressRedundantUpdates(self: *Self, table_index: usize, timing: u8, row: bool, event: u8, new: ?*E.Row, old: ?*E.Row) Error!R.Record {
+            const name = "suppress_redundant_updates_trigger";
+            if (event != tg.tg_update)
+                return self.raiseWith(error.RaisedCondition).message("{s}: must be called on update", .{name}).state("39P01").raise();
+            if (timing != tg.tg_before)
+                return self.raiseWith(error.RaisedCondition).message("{s}: must be called before update", .{name}).state("39P01").raise();
+            if (!row)
+                return self.raiseWith(error.RaisedCondition).message("{s}: must be called for each row", .{name}).state("39P01").raise();
+            const new_row = new orelse return .new;
+            const old_row = old orelse return .new;
+            const table = &self.tables[table_index];
+            for (0..table.column_count) |column| {
+                if (!sameCell(&new_row[column], &old_row[column])) return .new;
+            }
+            return .null_row;
         }
 
         /// The window of a firing trigger with transition tables: the
@@ -47168,11 +47194,19 @@ pub fn Database(comptime config: Config) type {
                 if (!types.same(routine.name.slice(), definition.function.slice()) or self.routineHidden(index, path[0..path_len], snap)) continue;
                 function = index;
             }
-            const routine_index = function orelse return error.UndefinedFunction;
-            const routine = &self.objects.routines[routine_index];
-            if (routine.return_oid != tg.trigger_oid or routine.kind != 'f')
-                return self.raiseWith(error.InvalidObjectDefinition).message("function {s} must return type trigger", .{routine.name.slice()}).raise();
-            if (!self.canExecuteRoutine(routine, snap)) return self.routineDenied(routine);
+            // A built-in trigger function (pg_catalog, round 14):
+            // suppress_redundant_updates_trigger.
+            const builtin_function = function == null and types.same(definition.function.slice(), "suppress_redundant_updates_trigger") and
+                (!definition.has_function_schema or types.same(definition.function_schema.slice(), "pg_catalog"));
+            var function_oid: u32 = tg.suppress_redundant_updates_oid;
+            if (!builtin_function) {
+                const routine_index = function orelse return error.UndefinedFunction;
+                const routine = &self.objects.routines[routine_index];
+                if (routine.return_oid != tg.trigger_oid or routine.kind != 'f')
+                    return self.raiseWith(error.InvalidObjectDefinition).message("function {s} must return type trigger", .{routine.name.slice()}).raise();
+                if (!self.canExecuteRoutine(routine, snap)) return self.routineDenied(routine);
+                function_oid = routine.oid;
+            }
             const when = source[definition.when.start..definition.when.end];
             if (when.len > config.routine_bytes) return error.TextCapacity;
             if (when.len != 0) try self.validateRecordCondition(table_index, when, definition.when.start, kind, row, true);
@@ -47209,7 +47243,7 @@ pub fn Database(comptime config: Config) type {
             const constraint_oid = if (definition.constraint) try self.takeOid() else 0;
             if (existing) |old| try self.dropObject(slot, .trigger, old, snap);
             const item = &self.objects.triggers[index];
-            item.* = .{ .oid = oid, .name = definition.name, .table_oid = table.oid, .function_oid = routine.oid, .tgtype = kind, .column_count = definition.column_count, .nargs = definition.nargs, .args_len = definition.args_len,
+            item.* = .{ .oid = oid, .name = definition.name, .table_oid = table.oid, .function_oid = function_oid, .tgtype = kind, .column_count = definition.column_count, .nargs = definition.nargs, .args_len = definition.args_len,
                 .old_table = definition.old_table, .new_table = definition.new_table, .constraint = definition.constraint, .deferrable = definition.deferrable,
                 .initially_deferred = definition.initially_deferred, .constraint_oid = constraint_oid, .constraint_relid = constraint_relid };
             @memcpy(item.columns[0..definition.column_count], columns[0..definition.column_count]);

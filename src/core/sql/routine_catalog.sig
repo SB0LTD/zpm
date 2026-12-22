@@ -71,6 +71,9 @@ pub const void_oid: u32 = 2278;
 pub const trigger_oid: u32 = 2279;
 /// RETURNS event_trigger (event_trigger.c).
 pub const event_trigger_oid: u32 = 3838;
+/// suppress_redundant_updates_trigger (trigfuncs.c): a built-in trigger
+/// function triggers may name (round 14).
+pub const suppress_redundant_updates_oid: u32 = 1291;
 /// pg_proc.prorettype of a routine with several OUT parameters.
 pub const record_oid: u32 = 2249;
 /// The extended creation op (B11 wave 4, routines-sig lane: ops 80-84).

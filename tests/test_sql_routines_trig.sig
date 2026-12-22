@@ -957,6 +957,24 @@ fn roundTwelve() !void {
     try run("DROP FUNCTION r12_ret()");
 }
 
+/// Round 14 (plpgsql lane): suppress_redundant_updates_trigger
+/// (triggers.sql min_updates_test, drop_if_exists.sql).
+fn roundFourteen() !void {
+    try run("CREATE TABLE r14_min (f1 text, f2 int, f3 int)");
+    try run("INSERT INTO r14_min VALUES ('a', 1, 2), ('b', '2', null)");
+    try run("CREATE TRIGGER z_min_update BEFORE UPDATE ON r14_min FOR EACH ROW EXECUTE PROCEDURE suppress_redundant_updates_trigger()");
+    try completes("UPDATE r14_min SET f1 = f1", .update, 0);
+    try completes("UPDATE r14_min SET f2 = f2 + 1", .update, 2);
+    try completes("UPDATE r14_min SET f3 = 2 WHERE f3 is null", .update, 1);
+    try returns("SELECT * FROM r14_min ORDER BY f1", "a|2|2;b|3|2");
+    try expect("SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'z_min_update'", "CREATE TRIGGER z_min_update BEFORE UPDATE ON public.r14_min FOR EACH ROW EXECUTE FUNCTION suppress_redundant_updates_trigger()");
+    try run("CREATE TRIGGER r14_after AFTER UPDATE ON r14_min FOR EACH ROW EXECUTE FUNCTION suppress_redundant_updates_trigger()");
+    try failsWith("UPDATE r14_min SET f2 = f2 + 1", error.RaisedCondition, "suppress_redundant_updates_trigger: must be called before update");
+    try run("DROP TRIGGER r14_after ON r14_min");
+    try run("DROP TRIGGER z_min_update ON r14_min");
+    try run("DROP TABLE r14_min");
+}
+
 pub fn main() !void {
     try schemaStatements();
     try dynamicStatements();
@@ -972,5 +990,6 @@ pub fn main() !void {
     try roundTwoTriggers();
     try roundTwoLeftovers();
     try roundTwelve();
+    try roundFourteen();
     std.debug.print("routines-trig: {d} assertions, {d} records replayed\n", .{ assertions, records_applied });
 }
