@@ -4122,7 +4122,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 try printer.quote(type_name.slice());
             } else try formatType(column_type.oid, column_type.typmod, printer.out);
             var default_behavior: ast.JsonTableColumn.Behavior = .null_value;
-            var query = false;
+            var json_query = false;
             if (spec.kind == .exists) {
                 try printer.add(" EXISTS");
                 default_behavior = .false_value;
@@ -4130,9 +4130,9 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 // isCompositeType or a FORMAT / WRAPPER / QUOTES clause:
                 // JSON_QUERY (parse_jsontable.c).
                 const oid = column_type.oid;
-                query = spec.format_json or spec.wrapper != .unspecified or spec.quotes != .unspecified or
+                json_query = spec.format_json or spec.wrapper != .unspecified or spec.quotes != .unspecified or
                     oid == R.JSON or oid == R.JSONB or oid == R.RECORD or R.arrayElement(oid) != null;
-                if (query and (oid == R.TEXT or oid == R.VARCHAR or oid == R.BPCHAR or oid == R.NAME)) try printer.add(" FORMAT JSON");
+                if (json_query and (oid == R.TEXT or oid == R.VARCHAR or oid == R.BPCHAR or oid == R.NAME)) try printer.add(" FORMAT JSON");
             }
             try printer.add(" PATH ");
             if (n.a != none) try self.jsonPathText(printer, n.a) else {
@@ -4156,7 +4156,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 len += 1;
                 try jsonPathCanonical(printer, path[0..len]);
             }
-            if (query) {
+            if (json_query) {
                 try printer.add(switch (spec.wrapper) {
                     .conditional => " WITH CONDITIONAL WRAPPER",
                     .unconditional => " WITH UNCONDITIONAL WRAPPER",
@@ -4169,7 +4169,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
         }
 
         /// get_json_behavior, when the behavior is not the default.
-        fn jsonBehaviorText(printer: *Printer, written: ast.JsonTableColumn.Behavior, expression: u16, default_behavior: ast.JsonTableColumn.Behavior, on: []const u8) Error!void {
+        fn jsonBehaviorText(printer: *Printer, written: ast.JsonTableColumn.Behavior, behavior_expr: u16, default_behavior: ast.JsonTableColumn.Behavior, on: []const u8) Error!void {
             const behavior = if (written == .unspecified) default_behavior else written;
             if (behavior == default_behavior) return;
             try printer.add(switch (behavior) {
@@ -4183,8 +4183,8 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 .unknown => " UNKNOWN",
             });
             if (behavior == .default_value) {
-                if (expression == none) return error.UnsupportedStatement;
-                try printer.expr(expression, false);
+                if (behavior_expr == none) return error.UnsupportedStatement;
+                try printer.expr(behavior_expr, false);
             }
             try printer.add(on);
         }
