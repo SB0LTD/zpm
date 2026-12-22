@@ -7247,7 +7247,7 @@ pub fn Database(comptime config: Config) type {
                         const role = self.session.role;
                         defer self.session.role = role;
                         self.session.role = owner;
-                        try self.schemaElements(slot, create.name, create.elements, result);
+                        try self.schemaElements(slot, create.name, create.elements, source, result);
                     }
                     break :blk 0;
                 },
@@ -9679,7 +9679,7 @@ pub fn Database(comptime config: Config) type {
         /// its objects are created there; naming another schema is 42P15
         /// and any other element is 42601. GRANT runs as the privilege
         /// statements run (that lane's hook).
-        noinline fn schemaElements(self: *Self, slot: u16, schema: Name, text: []const u8, result: *Result) Error!void {
+        noinline fn schemaElements(self: *Self, slot: u16, schema: Name, text: []const u8, statement: []const u8, result: *Result) Error!void {
             var starts: [config.schema_elements]usize = undefined;
             var kinds: [config.schema_elements]u8 = undefined;
             var count: usize = 0;
@@ -9746,7 +9746,17 @@ pub fn Database(comptime config: Config) type {
             for (0..6) |kind| for (0..count) |index| {
                 if (kinds[index] != kind) continue;
                 const end = if (index + 1 < count) starts[index + 1] else text.len;
-                try self.schemaElement(slot, schema, std.mem.trim(u8, text[starts[index]..end], " \t\r\n"), result);
+                const element = std.mem.trim(u8, text[starts[index]..end], " \t\r\n");
+                self.schemaElement(slot, schema, element, result) catch |err| {
+                    // An element is bound as its own text: its error
+                    // position names the CREATE SCHEMA statement's bytes.
+                    const report = &self.messages;
+                    const base = @intFromPtr(statement.ptr);
+                    const at = @intFromPtr(element.ptr);
+                    if (report.describes(err) and report.positions and report.position != 0 and at >= base and at + element.len <= base + statement.len)
+                        report.position +|= @intCast(at - base);
+                    return err;
+                };
             };
         }
 
