@@ -344,6 +344,9 @@ pub fn Eval(comptime config: types.Config) type {
             /// The value a chain has reached, read by the chain_carry leaf
             /// its next run starts from (evalChain).
             carry: ?*const V.Cell = null,
+            /// A planning-time probe (binder planningEvalContext): what it
+            /// computes may be thrown away, so it sends no NOTICE.
+            planning: bool = false,
         };
 
         /// A set-returning call node and its value for the current row.
@@ -1972,6 +1975,7 @@ pub fn Eval(comptime config: types.Config) type {
         /// parse_tsquery's nuisance NOTICEs (tsquery.c, tsquery_cleanup.c)
         /// for a query built from `text`, sent through the engine.
         pub fn textSearchNotice(ctx: *const Context, lexemes: Io.TextSearch.QueryLexemes, text: []const u8) void {
+            if (ctx.planning) return;
             const hook = ctx.session.engine orelse return;
             var buffer: [1024]u8 = undefined;
             const message = switch (lexemes) {
@@ -1979,8 +1983,8 @@ pub fn Eval(comptime config: types.Config) type {
                 .none => std.fmt.bufPrint(&buffer, "text-search query doesn't contain lexemes: \"{s}\"", .{text[0..@min(text.len, 960)]}) catch return,
                 .stop_words => "text-search query contains only stop words or doesn't contain lexemes, ignored",
             };
-            var none: [0]u8 = undefined;
-            _ = hook.call(hook.ptr, .notice, message, "", 0, 0, 0, &none) catch {};
+            var empty: [0]u8 = undefined;
+            _ = hook.call(hook.ptr, .notice, message, "", 0, 0, 0, &empty) catch {};
         }
 
         fn defaultTextSearch(ctx: *const Context) Io.TextSearch.Configuration {

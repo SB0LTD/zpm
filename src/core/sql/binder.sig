@@ -9468,7 +9468,7 @@ pub fn Binder(comptime config: types.Config) type {
             return true;
         }
         fn planningEvalContext(context:*const Context) E.Context {
-            var out:E.Context=.{.source=context.source,.pool=context.pool,.session=context.session};
+            var out:E.Context=.{.source=context.source,.pool=context.pool,.session=context.session,.planning=true};
             if(context.planning_plan) |p| for(p.sources[0..p.source_count],0..) |source,index| {
                 if(source.plan!=none) {const child=&plansOf(context).items[source.plan];if(child.constant_at!=none) out.tuple[index]=@ptrCast(&plansOf(context).constant_cells[child.constant_at]);}
             };
