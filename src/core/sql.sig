@@ -13269,6 +13269,13 @@ pub fn Database(comptime config: Config) type {
                             }
                             return self.raiseWith(error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ name.slice(), object.name.slice() }).raise();
                         };
+                        // A domain CHECK constraint reading the attribute
+                        // depends on it (recordDependencyOnExpr): RESTRICT
+                        // refuses the drop (2BP01, domain.sql).
+                        if (!action.cascade) if (try self.domainFieldDependent(object.oid, position, snap)) |constraint|
+                            return self.raiseWith(error.DependentObjects).message("cannot drop column {s} of composite type {s} because other objects depend on it", .{ name.slice(), object.name.slice() })
+                                .detail("constraint {s} depends on column {s} of composite type {s}", .{ self.catalog_objects.items[constraint].name.slice(), name.slice(), object.name.slice() })
+                                .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
                         for (position..count - 1) |at| entries[at] = entries[at + 1];
                         count -= 1;
                         reshaped = true;
@@ -13303,6 +13310,30 @@ pub fn Database(comptime config: Config) type {
             for (entries[0..count]) |*entry| try CO.appendCompositeField(object.text[object.split..], &used, .{ .name = entry.name.slice(), .oid = entry.oid, .typmod = entry.typmod });
             object.text_len = @intCast(@as(usize, object.split) + used);
             object.composite_field_count = @intCast(count);
+        }
+
+        /// The CHECK constraint (catalog index) of a domain over composite
+        /// type `oid` whose expression reads field `position` of VALUE, if
+        /// any: the constraint's pg_depend entry on that column.
+        noinline fn domainFieldDependent(self: *Self, oid: u32, position: usize, snap: Snapshot) Error!?usize {
+            const pool = self.workspace.pool();
+            for (&self.catalog_objects.items) |*domain| {
+                if (domain.kind != .domain or !O.visible(domain, snap) or domain.domain.version != 2) continue;
+                if (domain.domain.base != .record or domain.domain.typmod != @as(i32, @intCast(oid))) continue;
+                for (&self.catalog_objects.items, 0..) |*constraint, index| {
+                    if (constraint.kind != .domain_constraint or constraint.target != domain.oid or !O.visible(constraint, snap)) continue;
+                    if (constraint.flags & CO.domain_constraint_not_null != 0) continue;
+                    const mark = poolMark(pool);
+                    defer poolRestore(pool, mark);
+                    _ = self.domainCheckNode(constraint.textSlice(), &domain.domain, domain.oid, snap) catch continue;
+                    for (pool.nodes[mark.len..pool.len]) |*n| {
+                        if (n.kind != .field_select or n.integer != @as(i64, @intCast(position)) or n.a == ast.none) continue;
+                        const base = &pool.nodes[n.a];
+                        if (base.ty == .record and base.typmod == @as(i32, @intCast(oid))) return index;
+                    }
+                }
+            }
+            return null;
         }
 
         /// Whether a live table is a typed table of composite type `oid`
@@ -42046,7 +42077,8 @@ pub fn Database(comptime config: Config) type {
             var bound = blk: {
                 if (inlining) |index| try self.routineContextEnter(.{ .kind = .sql_inlining, .routine = index, .source = source });
                 defer if (inlining != null) self.routineContextLeave();
-                break :blk B.bindRoutineExpression(&context, id, goal) catch |err| {
+                const binding = if (inlining != null and goal != null) B.bindRoutineResult(&context, id, goal.?) else B.bindRoutineExpression(&context, id, goal);
+                break :blk binding catch |err| {
                     if (inlining != null) self.routineContextCapture(err);
                     return err;
                 };
