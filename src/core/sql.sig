@@ -49060,9 +49060,9 @@ pub fn Database(comptime config: Config) type {
         /// each SQL expression or statement once more (check_sql_expr: a
         /// second one); a RAISE format or SQLSTATE literal is read by the
         /// scanner only. Positions in the CREATE statement (round 14).
-        noinline fn routineStringWarnings(self: *Self, body: []const u8, shift: usize) void {
+        noinline fn routineStringWarnings(self: *Self, routine_text: []const u8, shift: usize) void {
             if (!self.escapeStringWarning(null)) return;
-            var tokens: lexer.Tokenizer = .{ .source = body, .text_limit = std.math.maxInt(usize), .dialect = self.dialect, .standard_strings = false };
+            var tokens: lexer.Tokenizer = .{ .source = routine_text, .text_limit = std.math.maxInt(usize), .dialect = self.dialect, .standard_strings = false };
             var last: lexer.Token = .{};
             var before_last: lexer.Token = .{};
             while (true) {
@@ -49080,11 +49080,11 @@ pub fn Database(comptime config: Config) type {
                 };
                 var level = false;
                 inline for (.{ "debug", "log", "info", "notice", "warning", "exception" }) |name| {
-                    if (Words.is(body, last, name)) level = true;
+                    if (Words.is(routine_text, last, name)) level = true;
                 }
-                const scanner_only = Words.is(body, last, "raise") or Words.is(body, last, "sqlstate") or (level and Words.is(body, before_last, "raise"));
-                self.nonstandardStringWarning(body, token, shift, false);
-                if (!scanner_only) self.nonstandardStringWarning(body, token, shift, false);
+                const scanner_only = Words.is(routine_text, last, "raise") or Words.is(routine_text, last, "sqlstate") or (level and Words.is(routine_text, before_last, "raise"));
+                self.nonstandardStringWarning(routine_text, token, shift, false);
+                if (!scanner_only) self.nonstandardStringWarning(routine_text, token, shift, false);
             }
         }
 
