@@ -1716,6 +1716,57 @@ fn partitionedKeysAdded() !void {
     try sameState(&.{ keys, "SELECT conname FROM pg_constraint WHERE conrelid = 'pku'::regclass ORDER BY 1", "SELECT conrelid::regclass::text, conname FROM pg_constraint WHERE contype = 'p' ORDER BY 1, 2" });
 }
 
+// ---- round 16 (ddl lane): partition keys, NOT NULL inheritance ------------
+
+fn round16Partitions() !void {
+    reset();
+    // create_table.sql: a SQL function inlines to an immutable expression
+    // (contain_mutable_functions_after_planning); the key depends on it.
+    try run("CREATE FUNCTION plusone(a int) RETURNS int AS $$ SELECT a+1; $$ LANGUAGE SQL");
+    try run("CREATE TABLE partitioned (a int) PARTITION BY RANGE (plusone(a))");
+    try rejectsSaying("DROP FUNCTION plusone(int)", error.DependentObjects, "cannot drop function plusone(integer) because other objects depend on it",
+        "table partitioned depends on function plusone(integer)", "SELECT count(*) FROM pg_proc WHERE proname = 'plusone'", "1");
+    try run("DROP TABLE partitioned");
+    try run("DROP FUNCTION plusone(int)");
+    try run("CREATE FUNCTION retset(a int) RETURNS SETOF int AS $$ SELECT 1; $$ LANGUAGE SQL IMMUTABLE");
+    try rejectsSaying("CREATE TABLE partitioned (a int) PARTITION BY RANGE (retset(a))", error.UnsupportedStatement,
+        "set-returning functions are not allowed in partition key expressions", null, "SELECT count(*) FROM pg_class WHERE relname = 'partitioned'", "0");
+    // A domain over a key column: the table depends on it as a whole.
+    try run("CREATE DOMAIN intdom1 AS int");
+    try run("CREATE TABLE partitioned (a intdom1, b text) PARTITION BY RANGE (a)");
+    try rejectsSaying("DROP DOMAIN intdom1", error.DependentObjects, "cannot drop type intdom1 because other objects depend on it",
+        "table partitioned depends on type intdom1", "SELECT count(*) FROM pg_class WHERE relname = 'partitioned'", "1");
+    try run("DROP DOMAIN intdom1 CASCADE");
+    try expect("SELECT count(*) FROM pg_class WHERE relname = 'partitioned'", "0");
+    // Partition NOT NULLs: attached ones are inherited only (conislocal
+    // false), detached ones local again.
+    const nn = "SELECT conislocal, coninhcount FROM pg_constraint WHERE conrelid = 'pnn_1'::regclass AND contype = 'n'";
+    try run("CREATE TABLE pnn (a int NOT NULL) PARTITION BY LIST (a)");
+    try run("CREATE TABLE pnn_1 (a int NOT NULL)");
+    try run("ALTER TABLE pnn ATTACH PARTITION pnn_1 FOR VALUES IN (1)");
+    try expect(nn, "f|1");
+    try run("ALTER TABLE pnn DETACH PARTITION pnn_1");
+    try expect(nn, "t|0");
+    // constraints.sql: ONLY ... ADD PRIMARY KEY checks the partitions'
+    // NOT NULLs (verifyNotNullPKCompatible).
+    try run("CREATE TABLE pp_nn (a int) PARTITION BY HASH (a)");
+    try run("CREATE TABLE pp_nn_1 PARTITION OF pp_nn FOR VALUES WITH (MODULUS 2, REMAINDER 0)");
+    try run("ALTER TABLE pp_nn_1 ADD CONSTRAINT nn NOT NULL a NOT VALID");
+    try rejectsSaying("ALTER TABLE ONLY pp_nn ADD PRIMARY KEY (a)", error.ObjectNotInPrerequisiteState, "cannot create primary key on column \"a\"",
+        "The constraint \"nn\" on column \"a\" of table \"pp_nn_1\", marked NOT VALID, is incompatible with a primary key.",
+        "SELECT count(*) FROM pg_constraint WHERE contype = 'p'", "0");
+    try run("DROP TABLE pp_nn");
+    // identity.sql: an identity sequence of an unlogged table is unlogged.
+    try run("CREATE UNLOGGED TABLE iu (a int GENERATED ALWAYS AS IDENTITY)");
+    try expect("SELECT relname, relpersistence FROM pg_class WHERE relname LIKE 'iu%' ORDER BY 1", "iu|u;iu_a_seq|u");
+    // MERGE ... INSERT OVERRIDING SYSTEM | USER VALUE (identity.sql).
+    try run("CREATE TABLE im (a int GENERATED ALWAYS AS IDENTITY, b text)");
+    try run("MERGE INTO im t USING (SELECT 30 AS s_a, 'm' AS s_b) s ON t.a = s.s_a WHEN NOT MATCHED THEN INSERT (a, b) OVERRIDING USER VALUE VALUES (s.s_a, s.s_b)");
+    try run("MERGE INTO im t USING (SELECT 30 AS s_a, 'm' AS s_b) s ON t.a = s.s_a WHEN NOT MATCHED THEN INSERT (a, b) OVERRIDING SYSTEM VALUE VALUES (s.s_a, s.s_b)");
+    try expect("SELECT a, b FROM im ORDER BY a", "1|m;30|m");
+    try sameState(&.{ nn, "SELECT a, b FROM im ORDER BY a", "SELECT relname FROM pg_class WHERE relname LIKE 'p%' ORDER BY 1", "SELECT proname FROM pg_proc WHERE proname = 'retset'" });
+}
+
 pub fn main() !void {
     try generatedAndRouting();
     try addComputedColumns();
@@ -1746,5 +1797,6 @@ pub fn main() !void {
     try notNullNotValid();
     try partitionedKeysAdded();
     try addColumnSerialAndKeys();
+    try round16Partitions();
     std.debug.print("contract-sql-ddl-alter: {d} assertions, {d} records replayed\n", .{ assertions, records_applied });
 }
