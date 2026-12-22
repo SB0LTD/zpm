@@ -15653,6 +15653,22 @@ pub fn Database(comptime config: Config) type {
                     },
                     .table => {
                         const table = &self.tables[at];
+                        // A partition key column's dependency is the table's
+                        // (StorePartitionKey's internal dependency).
+                        const keyed = for (table.columns[0..table.column_count], 0..) |*column, position| {
+                            if (columnTypeOid(column) == oid and partitionKeyColumn(table, position)) break true;
+                        } else false;
+                        if (keyed) {
+                            switch (mode) {
+                                .cascade => self.noteCascade("{f}", .{self.relationLabel(table)}),
+                                .restrict => {
+                                    if (lines.* != 0) self.messages.append(.detail, "\n");
+                                    self.messages.appendPrint(.detail, "{f} depends on type {s}", .{ self.relationLabel(table), type_name });
+                                },
+                            }
+                            lines.* += 1;
+                            continue;
+                        }
                         var position = table.column_count;
                         while (position > 0) {
                             position -= 1;
@@ -15822,6 +15838,23 @@ pub fn Database(comptime config: Config) type {
             return count;
         }
 
+        /// Whether column `position` of a partitioned table is a partition
+        /// key column or is read by a key expression.
+        fn partitionKeyColumn(table: *const S.Table, position: usize) bool {
+            if (table.relkind != 'p') return false;
+            for (table.partition.keyColumns()) |key| if (key == position) return true;
+            const name = table.columns[position].name.slice();
+            const text = table.partition.expressions.slice();
+            var at: usize = 0;
+            while (std.ascii.indexOfIgnoreCasePos(text, at, name)) |found| : (at = found + 1) {
+                const before = found == 0 or !(std.ascii.isAlphanumeric(text[found - 1]) or text[found - 1] == '_');
+                const end = found + name.len;
+                const after = end >= text.len or !(std.ascii.isAlphanumeric(text[end]) or text[end] == '_' or text[end] == '(');
+                if (before and after) return true;
+            }
+            return false;
+        }
+
         /// Whether the table has a row visible to the latest snapshot.
         fn tableHasRows(self: *const Self, table: *const S.Table, snap: Snapshot) bool {
             var latest = snap;
@@ -15911,12 +15944,17 @@ pub fn Database(comptime config: Config) type {
                 var text: [3 * 2 * (config.name_bytes + 1) + 64]u8 = undefined;
                 var len: usize = 0;
                 var writer: CO.Appender = .{ .out = &text, .len = &len };
-                try writer.add("ALTER TABLE ");
+                // A partition key column is internal to its partitioned
+                // table (StorePartitionKey): the table goes.
+                const whole = partitionKeyColumn(table, found.column);
+                try writer.add(if (whole) "DROP TABLE " else "ALTER TABLE ");
                 try writer.quoted(self.namespaceName(table.namespace));
                 try writer.add(".");
                 try writer.quoted(table.name.slice());
-                try writer.add(" DROP COLUMN ");
-                try writer.quoted(table.columns[found.column].name.slice());
+                if (!whole) {
+                    try writer.add(" DROP COLUMN ");
+                    try writer.quoted(table.columns[found.column].name.slice());
+                }
                 try writer.add(" CASCADE");
                 const statement_snap = self.routineSnapshot(slot, true);
                 var parsed = try P.parse(text[0..len], self.workspace.pool(), .standard);
@@ -45742,6 +45780,13 @@ pub fn Database(comptime config: Config) type {
                 return self.raiseWith(error.WrongObjectType).message("{s} is an aggregate function", .{self.procedureTextSpaced(routine, &text)}).hint("Use DROP AGGREGATE to drop aggregate functions.", .{}).raise();
             }
             if (!self.ownsRoutine(routine, snap)) return self.routineOwnerDenied(routine);
+            // A partitioned table whose key calls it (the key expression's
+            // 'n' dependency; round 16): RESTRICT only.
+            if (!drop.cascade) if (self.partitionKeyCaller(routine, snap)) |table| {
+                var text: [2 * type_text_bytes]u8 = undefined;
+                return self.raiseWith(error.DependentObjects).message("cannot drop function {s} because other objects depend on it", .{self.procedureText(routine, &text)})
+                    .detail("table {s} depends on function {s}", .{ table, self.procedureText(routine, &text) }).hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
+            };
             try self.dropRoutineOperators(slot, routine, drop.cascade, snap);
             try self.routineBaseTypes(routine, drop.cascade, snap);
             for (self.objects.triggers[0..self.objects.triggers_end], 0..) |*trigger, position| {
@@ -45779,6 +45824,28 @@ pub fn Database(comptime config: Config) type {
                 try self.dropObjectGone(slot, .routine, position, snap);
             }
             try self.dropObjectGone(slot, .routine, index, snap);
+        }
+
+        /// The name of a visible partitioned table whose partition key
+        /// expressions call `routine` by name, or null.
+        fn partitionKeyCaller(self: *const Self, routine: *const RC.Routine, snap: Snapshot) ?[]const u8 {
+            const name = routine.name.slice();
+            var visible: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(snap, &visible);
+            for (visible[0..count]) |relation| {
+                if (relation.kind == 'S') continue;
+                const table = &self.tables[relation.slot];
+                if (table.relkind != 'p') continue;
+                const text = table.partition.expressions.slice();
+                var at: usize = 0;
+                while (std.ascii.indexOfIgnoreCasePos(text, at, name)) |found| : (at = found + 1) {
+                    const before_ok = found == 0 or !(std.ascii.isAlphanumeric(text[found - 1]) or text[found - 1] == '_' or text[found - 1] == '.' or text[found - 1] == '"');
+                    var after = found + name.len;
+                    while (after < text.len and text[after] == ' ') after += 1;
+                    if (before_ok and after < text.len and text[after] == '(') return table.name.slice();
+                }
+            }
+            return null;
         }
 
         /// A routine argument value and its type (an untyped literal stays

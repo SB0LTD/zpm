@@ -1232,6 +1232,10 @@ pub fn Binder(comptime config: types.Config) type {
             /// Variables of the running routine (parameters, PL/pgSQL
             /// variables, NEW/OLD): names that no column binds read them.
             variables: ?*const RoutineVariables = null,
+            /// contain_mutable_functions_after_planning (partition keys,
+            /// round 16): a call of an inlinable SQL function counts by its
+            /// inlined body (immutableExpression).
+            inline_mutability: bool = false,
             /// UPDATE / DELETE through an inheritance parent or partitioned
             /// table (ddl-dml, wave 4): the member table this binding
             /// targets instead of the named one, which keeps naming it.
@@ -5961,6 +5965,43 @@ pub fn Binder(comptime config: types.Config) type {
             return routine.live and routine.stamp.visible(context.snapshot) and routine.volatility == 'i';
         }
 
+        /// inline_function then contain_mutable_functions: a SQL function
+        /// (not SECURITY DEFINER, STRICT or set-returning) whose body is a
+        /// single `SELECT expression` counts as immutable when that
+        /// expression is, its parameters standing for the arguments.
+        fn inlinedImmutable(context: *const Context, n: *const ast.Node) bool {
+            if (n.func != .routine) return false;
+            const routines = context.routines orelse return false;
+            if (n.integer < 0 or n.integer >= routines.routines.len) return false;
+            const routine = &routines.routines[@intCast(n.integer)];
+            if (!routine.live or !routine.stamp.visible(context.snapshot)) return false;
+            if (routine.language != 0 or routine.sql_form != 0 or routine.retset or routine.security_definer or routine.strict or routine.out_count != 0) return false;
+            const body = routine.body.slice();
+            var start: usize = 0;
+            while (start < body.len and std.ascii.isWhitespace(body[start])) start += 1;
+            if (body.len - start < 7 or !std.ascii.eqlIgnoreCase(body[start..][0..6], "select") or !std.ascii.isWhitespace(body[start + 6])) return false;
+            start += 6;
+            var end = body.len;
+            while (end > start and (std.ascii.isWhitespace(body[end - 1]) or body[end - 1] == ';')) end -= 1;
+            if (end <= start) return false;
+            const id = P.parseExpressionAt(body, start, end, context.pool) catch return false;
+            var variables: RoutineVariables = .{};
+            for (0..routine.arg_count) |input| {
+                if (variables.count == variables.items.len) return false;
+                const typed = routineValueType(context, routine.arg_oids[input], routine.arg_typmods[input]) orelse return false;
+                variables.items[variables.count] = .{ .name = routine.arg_names[input], .ty = typed.ty, .typmod = typed.typmod, .domain = typed.domain };
+                variables.count += 1;
+            }
+            variables.parameters = variables.count;
+            variables.routine_name = routine.name;
+            var inner = context.*;
+            inner.source = body;
+            inner.variables = &variables;
+            const empty: Scope = .{};
+            typeExpr(&inner, &empty, id) catch return false;
+            return immutableExpression(&inner, id, false);
+        }
+
         fn framePlanRepeatable(context:*const Context,id:u16,seen:*[config.subqueries]bool) bool {
             if(id==none) return true;
             const plans=plansOf(context);if(id>=plans.len) return false;
@@ -9434,7 +9475,8 @@ pub fn Binder(comptime config: types.Config) type {
                     .json_table_passing, .json_table_column => {},
                     // A user routine counts when declared IMMUTABLE
                     // (contain_mutable_functions reads provolatile).
-                    else => if (!ast.immutableFunction(n.func) and !immutableRoutine(context, n)) return false,
+                    else => if (!ast.immutableFunction(n.func) and !immutableRoutine(context, n) and
+                        !(context.inline_mutability and inlinedImmutable(context, n))) return false,
                 },
                 .text_literal => if (n.ty == .regproc) return false,
                 .cast => {
@@ -13567,6 +13609,7 @@ pub fn Binder(comptime config: types.Config) type {
                 try generatedSubqueries(&sub, id);
                 const scope = tableScope(&sub, table);
                 try typeExpr(&sub, &scope, id);
+                sub.inline_mutability = true;
                 if (!immutableExpression(&sub, id, false)) return fail(context, error.InvalidObjectDefinition)
                     .message("functions in partition key expression must be marked IMMUTABLE", .{}).raise();
                 sources[count] = part;
@@ -31307,7 +31350,9 @@ pub fn Binder(comptime config: types.Config) type {
             // that folds to a constant.
             const empty: Scope = .{};
             typeExpr(context, &empty, id) catch {};
-            if (!immutableExpression(context, id, false)) return fail(context, error.InvalidObjectDefinition)
+            var after_planning = context.*;
+            after_planning.inline_mutability = true;
+            if (!immutableExpression(&after_planning, id, false)) return fail(context, error.InvalidObjectDefinition)
                 .message("functions in partition key expression must be marked IMMUTABLE", .{}).raise();
             return fail(context, error.InvalidObjectDefinition).message("cannot use constant expression as partition key", .{}).raise();
         }
@@ -31334,7 +31379,7 @@ pub fn Binder(comptime config: types.Config) type {
             // A built-in aggregate parses as a call (bound later).
             if (n.kind == .function and n.name.len != 0 and P.builtinAggregateName(toName(context, n.name).slice()))
                 return fail(context, error.GroupingError).message("aggregate functions are not allowed in partition key expressions", .{}).raise();
-            if (n.kind == .function and n.name.len != 0 and setReturningName(toName(context, n.name).slice()))
+            if (n.kind == .function and n.name.len != 0 and (setReturningName(toName(context, n.name).slice()) or userSetReturning(context, toName(context, n.name).slice())))
                 return fail(context, error.UnsupportedStatement).message("set-returning functions are not allowed in partition key expressions", .{}).raise();
             var reads = try partitionExpressionWalk(context, n.a, start);
             reads = (try partitionExpressionWalk(context, n.c, start)) or reads;
@@ -31343,6 +31388,19 @@ pub fn Binder(comptime config: types.Config) type {
                 while (item != none) : (item = context.node(item).next) reads = (try partitionExpressionWalk(context, item, start)) or reads;
             } else reads = (try partitionExpressionWalk(context, n.b, start)) or reads;
             return reads;
+        }
+
+        /// A visible user function of that name returning SETOF (every
+        /// candidate of the name does: a call of it is set-returning).
+        fn userSetReturning(context: *const Context, name: []const u8) bool {
+            const routines = context.routines orelse return false;
+            var found = false;
+            for (&routines.routines) |*routine| {
+                if (!routine.live or !routine.stamp.visible(context.snapshot) or !types.same(routine.name.slice(), name)) continue;
+                if (!routine.retset) return false;
+                found = true;
+            }
+            return found;
         }
 
         fn setReturningName(name: []const u8) bool {
