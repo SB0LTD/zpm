@@ -15111,7 +15111,9 @@ pub fn Exec(comptime config: types.Config) type {
                             } else {
                                 var sums = numericSums(acc);
                                 const region = Io.spillRegion(self.session);
-                                sums[0] = try Io.Numerics.addIn(&sums[0], x, region);
+                                // do_numeric_accum: sumX and X*X are NumericVars
+                                // (no stored weight cap, X*X at X.dscale * 2).
+                                sums[0] = try Io.Numerics.addExactIn(&sums[0], x, region);
                                 // do_numeric_accum: X*X at X.dscale * 2, never rounded.
                                 const squared = try Io.Numerics.mulExactIn(x, x, region);
                                 sums[1] = try Io.Numerics.addExactIn(&sums[1], &squared, region);
