@@ -5746,6 +5746,12 @@ pub fn Binder(comptime config: types.Config) type {
                 break :blk keys_level;
             } else @min(minimumLevel(context, n.a), minimumLevel(context, n.c));
             if (level == no_level) level = 0;
+            // check_agg_arguments: a WITH query of a level below the
+            // aggregate's, read by a sub-select of its arguments (0A000).
+            if (level != 0) if (nestedCteBelow(context, scope, n.a, level) orelse nestedCteBelow(context, scope, n.c, level)) |cte_id| {
+                return failAt(context, error.UnsupportedStatement, identStart(n.name)).message("outer-level aggregate cannot use a nested CTE", .{})
+                    .detail("CTE \"{s}\" is below the aggregate's semantic level.", .{plansOf(context).ctes[cte_id].name.slice()}).raise();
+            };
             if (direct != none) {
                 var item = direct;
                 for (0..direct_count) |_| {
@@ -5784,6 +5790,47 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         const no_level: u8 = 0xff;
+
+        /// check_agg_arguments_walker's RTE_CTE test: a WITH query a
+        /// sub-select in `id` reads that the aggregate's own block (or one
+        /// below `level`) holds; local WITH queries of the sub-select do
+        /// not count.
+        fn nestedCteBelow(context: *const Context, scope: *const Scope, id: u16, level: u8) ?u8 {
+            if (id == none) return null;
+            const n = context.node(id);
+            switch (n.kind) {
+                .scalar_subquery, .exists_subquery, .in_subquery => {
+                    const plan_id: u16 = @intCast(n.integer);
+                    const plans = plansOf(context);
+                    if (plan_id < plans.len) {
+                        const sub = &plans.items[plan_id];
+                        for (sub.sources[0..sub.source_count]) |*source| {
+                            if (source.cte == no_cte or !cteVisible(scope.ctes, source.cte)) continue;
+                            if (cteLevelsUp(scope.ctes, source.cte, scope) < level) return source.cte;
+                        }
+                    }
+                    if (n.kind == .in_subquery) return nestedCteBelow(context, scope, n.a, level);
+                    return null;
+                },
+                else => {},
+            }
+            if (nestedCteBelow(context, scope, n.a, level)) |found| return found;
+            if (nestedCteBelow(context, scope, n.c, level)) |found| return found;
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = context.node(item).next) if (nestedCteBelow(context, scope, item, level)) |found| return found;
+                return null;
+            }
+            return nestedCteBelow(context, scope, n.b, level);
+        }
+
+        fn cteVisible(env: ?*const CteEnv, id: u8) bool {
+            var current = env;
+            while (current) |e| : (current = e.parent) {
+                for (e.ids[0..e.count]) |other| if (other == id) return true;
+            }
+            return false;
+        }
 
         /// locate_var_of_level: the first column of `id` at query `level`.
         fn columnOfLevel(context: *const Context, id: u16, level: u8) ?u16 {

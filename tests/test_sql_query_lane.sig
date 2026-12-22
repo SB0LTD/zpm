@@ -448,6 +448,12 @@ fn queryLane16() !void {
     try rows("SELECT a2s16(ARRAY['one', 'two'])", &.{ "(1,one)", "(2,two)" });
     try rows("SELECT * FROM a2s16(ARRAY['one', 'two']) AS t(f1 int, f2 text)", &.{ "1|one", "2|two" });
     try db.execute("DROP FUNCTION a2s16(anyarray)", &result);
+    // check_agg_arguments: an outer-level aggregate reading a WITH query
+    // of its own block through a sub-select (with.sql cte1; 0A000).
+    try fails("SELECT a, (WITH c16(x) AS (SELECT 1) SELECT count((SELECT g.a FROM c16))) FROM g", "outer-level aggregate cannot use a nested CTE", "count((", null);
+    try check(std.mem.eql(u8, db.messages.text(.detail), "CTE \"c16\" is below the aggregate's semantic level."));
+    // A WITH query of the sub-select itself is its own.
+    try rows("SELECT (SELECT count((WITH c16(x) AS (SELECT 1) SELECT x FROM c16)) FROM g) AS n", &.{"3"});
 }
 
 pub fn main() !void {
