@@ -858,7 +858,9 @@ fn regularExpressions() !void {
     // A program beyond Config.regex_states instructions is 54000 (the
     // first one PostgreSQL also refuses, as too complex: 2201B).
     try rejects("SELECT 'aaa' ~ '(a{255}){255}'", error.ProgramLimitExceeded);
-    try rejects("SELECT 'a' ~ 'a{255}a{255}a{255}'", error.ProgramLimitExceeded);
+    try rejects("SELECT 'a' ~ 'a{255}a{255}a{255}a{255}a{255}'", error.ProgramLimitExceeded);
+    // Nested capturing iterations fit (regex.sql: CVE-2007-4772 tests).
+    try single("SELECT 'a' ~ '^abcd*(((((^(a c(e?d)a+|)+|)+|)+|)+|a)+|)'", "f");
     try sqlstate(error.ProgramLimitExceeded, "54000");
 
     // Columns, NULLs and every operator form over a table.

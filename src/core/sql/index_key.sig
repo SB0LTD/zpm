@@ -464,6 +464,24 @@ pub fn Keys(comptime config: types.Config) type {
             };
         }
 
+        /// The wider of two numeric operand types (int2 < int4 < int8 <
+        /// numeric), or null when either is not numeric.
+        fn numericRank(a: ast.Type, b: ast.Type) ?ast.Type {
+            const ra = rank(a) orelse return null;
+            const rb = rank(b) orelse return null;
+            return if (ra >= rb) a else b;
+        }
+
+        fn rank(ty: ast.Type) ?u2 {
+            return switch (ty) {
+                .int2 => 0,
+                .int4 => 1,
+                .int8 => 2,
+                .numeric => 3,
+                else => null,
+            };
+        }
+
         fn arithmeticType(ty: ast.Type) bool {
             return switch (ty) {
                 .int2, .int4, .int8, .numeric => true,
@@ -568,12 +586,20 @@ pub fn Keys(comptime config: types.Config) type {
                             depth.* -= 1;
                             return self.push(.{ .tag = .concat, .ty = .text });
                         },
-                        // Comparisons in a predicate (B11 wave 7): operands of
-                        // one type whose order V.compare gives.
+                        // Comparisons in a predicate (B11 wave 7), and as a
+                        // boolean key element (`((total > 0))`, matview.sql):
+                        // operands of one type whose order V.compare gives.
                         .eq, .ne, .lt, .le, .gt, .ge => {
                             const left_ty = pool.nodes[n.a].ty;
-                            if (!self.predicate or left_ty != pool.nodes[n.b].ty or !comparableType(left_ty)) return false;
-                            if (!self.emit(pool, source, n.a, depth, nesting + 1) or !self.emit(pool, source, n.b, depth, nesting + 1)) return false;
+                            const right_ty = pool.nodes[n.b].ty;
+                            // Mixed numeric operands meet at the wider type
+                            // (the binder leaves `bigint > 0` uncast).
+                            const ty = if (left_ty == right_ty) left_ty else numericRank(left_ty, right_ty) orelse return false;
+                            if (!comparableType(ty)) return false;
+                            if (!self.emit(pool, source, n.a, depth, nesting + 1)) return false;
+                            if (left_ty != ty and !self.push(.{ .tag = .cast, .from = left_ty, .ty = ty, .typmod = -1 })) return false;
+                            if (!self.emit(pool, source, n.b, depth, nesting + 1)) return false;
+                            if (right_ty != ty and !self.push(.{ .tag = .cast, .from = right_ty, .ty = ty, .typmod = -1 })) return false;
                             depth.* -= 1;
                             return self.push(.{ .tag = .compare, .op = n.op, .ty = .boolean });
                         },

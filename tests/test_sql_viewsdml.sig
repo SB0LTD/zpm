@@ -463,6 +463,19 @@ fn deparseRound11() !void {
     try run("CREATE VIEW r11_tzv AS SELECT f1 AS dat, timezone(f1) AS dat_func, f1 AT LOCAL AS dat_at_local, f1 AT TIME ZONE current_setting('TimeZone') AS dat_at_tz FROM r11_tz ORDER BY f1");
     try expect("SELECT pg_get_viewdef('r11_tzv'::regclass, true)", " SELECT f1 AS dat,\n    timezone(f1) AS dat_func,\n    (f1 AT LOCAL) AS dat_at_local,\n    (f1 AT TIME ZONE current_setting('TimeZone'::text)) AS dat_at_tz\n   FROM r11_tz\n  ORDER BY f1;");
     try run("DROP TABLE r11_tz CASCADE");
+    // FETCH FIRST ... WITH TIES keeps its parenthesized count; count
+    // expressions print with their implicit bigint cast hidden, a NULL
+    // count is LIMIT ALL (limit.sql).
+    try run("CREATE TABLE r13_l (k int)");
+    try run("CREATE VIEW r13_lv1 AS SELECT k FROM r13_l WHERE k < 995 ORDER BY k OFFSET 10 FETCH FIRST 5 ROWS WITH TIES");
+    try expect("SELECT pg_get_viewdef('r13_lv1'::regclass, true)", " SELECT k\n   FROM r13_l\n  WHERE k < 995\n  ORDER BY k\n OFFSET 10\n FETCH FIRST (5) ROWS WITH TIES;");
+    try run("CREATE VIEW r13_lv2 AS SELECT k FROM r13_l ORDER BY k FETCH FIRST (NULL+1) ROWS WITH TIES");
+    try expect("SELECT pg_get_viewdef('r13_lv2'::regclass, true)", " SELECT k\n   FROM r13_l\n  ORDER BY k\n FETCH FIRST ((NULL::integer + 1)) ROWS WITH TIES;");
+    try run("CREATE VIEW r13_lv3 AS SELECT k FROM r13_l ORDER BY k FETCH FIRST (5::bigint) ROWS WITH TIES");
+    try expect("SELECT pg_get_viewdef('r13_lv3'::regclass, true)", " SELECT k\n   FROM r13_l\n  ORDER BY k\n FETCH FIRST (5::bigint) ROWS WITH TIES;");
+    try run("CREATE VIEW r13_lv4 AS SELECT k FROM r13_l ORDER BY k FETCH FIRST NULL ROWS ONLY");
+    try expect("SELECT pg_get_viewdef('r13_lv4'::regclass, true)", " SELECT k\n   FROM r13_l\n  ORDER BY k\n LIMIT ALL;");
+    try run("DROP TABLE r13_l CASCADE");
     // Rule actions: multi-row VALUES with OLD.* / NEW.* and DEFAULT
     // (get_values_def), UPDATE (get_update_query_def), NOTIFY.
     try run("CREATE TABLE r11_src (f1 int, f2 int DEFAULT 0)");

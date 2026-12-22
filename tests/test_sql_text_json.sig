@@ -372,6 +372,11 @@ fn textSearchEnglish() !void {
     try meta(0, "to_tsvector", 3614, -1);
     try meta(1, "plainto_tsquery", 3615, -1);
     try meta(2, "?column?", 16, -1);
+    // The I/O functions by name (tstypes): out gives the text, in reads it.
+    try rows("SELECT tsvectorin(tsvectorout($$'\\\\as' ab\\c ab\\\\c AB\\\\\\c ab\\\\\\\\c$$::tsvector))", "'AB\\\\c' '\\\\as' 'ab\\\\\\\\c' 'ab\\\\c' 'abc'");
+    try meta(0, "tsvectorin", 3614, -1);
+    try rows("SELECT tsqueryout('a & b'::tsquery), tsqueryin('a | b')", "'a' & 'b'|'a' | 'b'");
+    try meta(1, "tsqueryin", 3615, -1);
     try rows("SHOW default_text_search_config", "pg_catalog.english");
     try meta(0, "default_text_search_config", 25, -1);
     try rows("SELECT setting, vartype FROM pg_settings WHERE name = 'default_text_search_config'", "pg_catalog.english|string");

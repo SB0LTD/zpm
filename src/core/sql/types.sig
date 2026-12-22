@@ -446,8 +446,9 @@ pub const Config = struct {
     /// Instructions of one compiled regular expression (regex.sig, B11
     /// text): bounds expand into copies; a larger program is
     /// ProgramLimitExceeded (54000). Bracket sets and their non-ASCII
-    /// ranges are sized from it.
-    regex_states: usize = 512,
+    /// ranges are sized from it. 1024 holds PostgreSQL's regex test of
+    /// five nested capturing `(...)+` (each copies its atom once).
+    regex_states: usize = 1024,
     /// Statements running inside an executing statement at once (B11 wave
     /// 4, nested.sig): the SQL of trigger functions and of functions called
     /// from expressions, and rule actions. Deeper is StackDepthExceeded

@@ -1984,8 +1984,10 @@ pub fn Ruleutils(comptime config: types.Config) type {
         /// subquery or CTE body).
         fn query(self: *Self, index: u16, parent: ?*const Scope, sealed: bool) Error!void {
             const block = &self.pool.queries[index];
-            if (block.lock.strength != .none or block.grouping_sets != none or block.window_defs != none or block.distinct_on_count != 0 or
-                block.with_ties or block.rollup or block.limit_expr != none or block.offset_expr != none)
+            if (block.lock.strength != .none or block.grouping_sets != none or block.window_defs != none or block.distinct_on_count != 0 or block.rollup)
+                return error.UnsupportedStatement;
+            // Count expressions are analyzed below for a plain SELECT only.
+            if ((block.limit_expr != none or block.offset_expr != none) and (block.set_op != .none or block.values != none))
                 return error.UnsupportedStatement;
             var scope: Scope = .{};
             try self.blockScope(block, parent, sealed, &scope);
@@ -2054,6 +2056,12 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 try self.coerceBool(@constCast(&block.having));
             }
             for (block.order[0..block.order_count]) |*key| try self.sortKey(block, &scope, &key.expr);
+            // transformLimitClause: the counts to bigint (implicit casts).
+            for ([_]*u16{ @constCast(&block.offset_expr), @constCast(&block.limit_expr) }) |count| {
+                if (count.* == none) continue;
+                try self.expr(&scope, count.*);
+                try self.coerce(count, R.INT8, -1);
+            }
         }
 
         /// transformRangeFunction: a FROM item's calls, their arguments
@@ -3002,11 +3010,24 @@ pub fn Ruleutils(comptime config: types.Config) type {
             }
             if (block.offset_present) {
                 try printer.keyword(" OFFSET ", -indent_std, indent_std, 0);
-                try countText(&printer, block.offset);
+                if (block.offset_expr != none) try printer.expr(block.offset_expr, false) else try countText(&printer, block.offset);
             }
             if (block.limit_present) {
-                try printer.keyword(" LIMIT ", -indent_std, indent_std, 0);
-                if (block.limit == 0xffffffffffffffff) try printer.add("ALL") else try countText(&printer, block.limit);
+                if (block.with_ties) {
+                    // The count is a c_expr: always parenthesized.
+                    try printer.keyword(" FETCH FIRST ", -indent_std, indent_std, 0);
+                    try printer.out.byte('(');
+                    if (block.limit_expr != none) try printer.expr(block.limit_expr, false) else try countText(&printer, block.limit);
+                    try printer.add(") ROWS WITH TIES");
+                } else {
+                    try printer.keyword(" LIMIT ", -indent_std, indent_std, 0);
+                    // A NULL count (a null Const) is LIMIT ALL.
+                    if (block.limit_expr != none and self.node(block.limit_expr).kind == .null_literal) {
+                        try printer.add("ALL");
+                    } else if (block.limit_expr != none) {
+                        try printer.expr(block.limit_expr, false);
+                    } else if (block.limit == 0xffffffffffffffff) try printer.add("ALL") else try countText(&printer, block.limit);
+                }
             }
         }
 

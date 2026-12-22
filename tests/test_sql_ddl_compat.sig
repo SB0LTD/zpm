@@ -510,6 +510,16 @@ fn smallForms() !void {
     try exec("CREATE MATERIALIZED VIEW mv2 AS SELECT a FROM t1 WITH NO DATA");
     try exec("CREATE UNIQUE INDEX mv2_a ON mv2 (a)");
     try fails("REFRESH MATERIALIZED VIEW CONCURRENTLY mv2", error.UnsupportedStatement, "CONCURRENTLY cannot be used when the materialized view is not populated");
+    // The unique index is looked for after the query ran (matview.sql:
+    // the view's own query drops it).
+    try exec("CREATE FUNCTION mv3_drop() RETURNS bool AS $$ BEGIN EXECUTE 'DROP INDEX IF EXISTS mv3_i'; RETURN true; END; $$ LANGUAGE plpgsql");
+    try exec("CREATE MATERIALIZED VIEW mv3 AS SELECT 1 AS i WHERE mv3_drop()");
+    try exec("CREATE UNIQUE INDEX mv3_i ON mv3 (i)");
+    try fails("REFRESH MATERIALIZED VIEW CONCURRENTLY mv3", error.UnsupportedStatement, "could not find suitable unique index on materialized view \"mv3\"");
+    // A comparison is an index key element (a boolean).
+    try exec("CREATE MATERIALIZED VIEW mv4 AS SELECT sum(a) AS total FROM t1");
+    try exec("CREATE UNIQUE INDEX mv4_e ON mv4 ((total > 0))");
+    try expect("SELECT count(*) FROM pg_indexes WHERE indexname = 'mv4_e'", "1");
     // UPDATE ... SET (a, b) = (SELECT ...): uncorrelated and correlated.
     try exec("UPDATE t1 SET (a, b) = (SELECT 10, 20) WHERE a = 1");
     try exec("UPDATE t1 SET (a, b) = (SELECT x.a + 1, x.b + 1 FROM t1 x WHERE x.a = t1.a) WHERE a = 3");

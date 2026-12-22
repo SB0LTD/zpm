@@ -32784,14 +32784,7 @@ pub fn Database(comptime config: Config) type {
                 // the refresh commits.
                 const view = &self.tables[refresh.slot];
                 if (!view.populated) return self.raiseWith(error.UnsupportedStatement).message("CONCURRENTLY cannot be used when the materialized view is not populated", .{}).raise();
-                var unique = false;
-                for (view.indexes[0..view.index_count]) |*index| {
-                    if (!index.unique or index.predicate.len != 0) continue;
-                    var plain = true;
-                    for (index.keyColumns()) |key| plain = plain and key != S.expression_key;
-                    unique = unique or plain;
-                }
-                if (!unique) return self.raiseWith(error.ObjectNotInPrerequisiteState).message("cannot refresh materialized view \"{s}.{s}\" concurrently", .{ self.namespaceName(view.namespace), view.name.slice() })
+                if (!usableUniqueIndex(view)) return self.raiseWith(error.ObjectNotInPrerequisiteState).message("cannot refresh materialized view \"{s}.{s}\" concurrently", .{ self.namespaceName(view.namespace), view.name.slice() })
                     .hint("Create a unique index with no WHERE clause on one or more columns of the materialized view.", .{}).raise();
             }
             try self.lockTable(slot, refresh.slot, if (refresh.concurrently) .exclusive else .access_exclusive);
@@ -32808,8 +32801,28 @@ pub fn Database(comptime config: Config) type {
             try self.truncateSlot(slot, index, snap, .refresh_rows);
             if (!refresh.with_data) return 0;
             const count = try self.fillFromPlan(slot, index, source, refresh.plan, snap);
+            if (refresh.concurrently) {
+                // refresh_by_match_merge looks for the unique index after
+                // the query ran: a function in it may have dropped it.
+                const now: Snapshot = .{ .csn = snap.csn, .slot = snap.slot, .epoch = snap.epoch, .cid = self.txs[slot].cid +% 1 };
+                const current = self.visibleTableSlot(self.tables[index].oid, now) orelse index;
+                if (!usableUniqueIndex(&self.tables[current]))
+                    return self.raiseWith(error.UnsupportedStatement).message("could not find suitable unique index on materialized view \"{s}\"", .{self.tables[current].name.slice()}).raise();
+            }
             try self.refreshUnique(index, refresh.concurrently, snap);
             return count;
+        }
+
+        /// is_usable_unique_index (matview.c): a unique index over plain
+        /// columns, without a WHERE clause.
+        fn usableUniqueIndex(view: *const S.Table) bool {
+            for (view.indexes[0..view.index_count]) |*index| {
+                if (!index.unique or index.predicate.len != 0) continue;
+                var plain = true;
+                for (index.keyColumns()) |key| plain = plain and key != S.expression_key;
+                if (plain) return true;
+            }
+            return false;
         }
 
         /// The new rows of a refreshed materialized view against its

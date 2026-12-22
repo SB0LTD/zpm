@@ -6624,6 +6624,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .none => return bindRoutineCall(context, n, count) catch |err| {
                     if (err == error.UndefinedFunction and try typeNameCallCast(context, n, count)) return;
                     if (err == error.UndefinedFunction and try rangeOperatorFunction(context, n, count)) return;
+                    if (err == error.UndefinedFunction and try textSearchIoCall(context, n, count)) return;
                     return err;
                 },
                 .aggregate_input => return,
@@ -8811,6 +8812,40 @@ pub fn Binder(comptime config: types.Config) type {
             if (context.report) |report| if (report.active and report.err == error.UndefinedFunction) report.reset();
             const converted = if (from == target) arg else try convert(context, arg, target, -1, .explicit);
             // The call becomes the identity built-in over the cast value.
+            n.integer = @intFromEnum(FB.Fn.type_cast);
+            n.func = .builtin_immutable;
+            finishBuiltin(context, n, &.{converted}, target, true);
+            n.typmod = -1;
+            return true;
+        }
+
+        /// The text search types' I/O functions called by name (tsvector.c,
+        /// tsquery.c): tsvectorout(tsvector) / tsqueryout(tsquery) give the
+        /// value's text (cstring, shown as text) and tsvectorin(cstring) /
+        /// tsqueryin(cstring) read it back. The call keeps its name (its
+        /// column's), over the identity type_cast of the converted value.
+        noinline fn textSearchIoCall(context: *const Context, n: *ast.Node, count: usize) Error!bool {
+            if (count != 1 or n.distinct or n.star or n.c != none or n.window != none or n.order != none) return false;
+            if (n.qualifier.len != 0 and !types.same(toName(context, n.qualifier).slice(), "pg_catalog")) return false;
+            const arg = n.b;
+            if (context.node(arg).kind == .named_argument) return false;
+            const name = toName(context, n.name);
+            const IoFunction = struct { name: []const u8, ty: ast.Type, output: bool };
+            const functions = [_]IoFunction{
+                .{ .name = "tsvectorin", .ty = .tsvector, .output = false }, .{ .name = "tsvectorout", .ty = .tsvector, .output = true },
+                .{ .name = "tsqueryin", .ty = .tsquery, .output = false },   .{ .name = "tsqueryout", .ty = .tsquery, .output = true },
+            };
+            const io = for (functions) |item| {
+                if (types.same(name.slice(), item.name)) break item;
+            } else return false;
+            const from = context.node(arg).ty;
+            // The output function takes its own type; the input function
+            // a cstring (text-like or an untyped literal).
+            if (io.output and from != io.ty) return false;
+            if (!io.output and from != .unknown and !value.stringType(from)) return false;
+            if (context.report) |report| if (report.active and report.err == error.UndefinedFunction) report.reset();
+            const target: ast.Type = if (io.output) .text else io.ty;
+            const converted = try convert(context, arg, target, -1, .explicit);
             n.integer = @intFromEnum(FB.Fn.type_cast);
             n.func = .builtin_immutable;
             finishBuiltin(context, n, &.{converted}, target, true);
