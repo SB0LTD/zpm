@@ -965,6 +965,10 @@ pub fn Parser(comptime config: types.Config) type {
             if (try self.takeWord("INSERT")) return .{ .insert = try self.insert() };
             if (try self.takeWord("UPDATE")) return .{ .update = try self.update() };
             if (try self.takeWord("DELETE")) return .{ .delete = try self.delete() };
+            if (self.rawWord("merge")) {
+                try self.advance();
+                return .{ .merge = try self.merge() };
+            }
             return error.Syntax;
         }
 
