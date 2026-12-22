@@ -11656,14 +11656,21 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
-        /// PostgreSQL's NOTICE 42622 for the first identifier the lexer
-        /// clipped: `identifier "x" will be truncated to "y"` (unquoted names
-        /// downcased), through the session's notice queue (messages lane).
+        /// PostgreSQL's NOTICE 42622 for each identifier the lexer clipped,
+        /// from the first one on (scan.l warns per token): `identifier "x"
+        /// will be truncated to "y"` (unquoted names downcased), through the
+        /// session's notice queue (messages lane).
         fn truncationNotice(self: *Self, source: []const u8) void {
             const span = self.workspace.pool().truncated orelse return;
             var tokens: lexer.Tokenizer = .{ .source = source, .position = span.start, .text_limit = source.len };
-            const token = tokens.next() catch return;
-            if (!token.truncated) return;
+            while (true) {
+                const token = tokens.next() catch return;
+                if (token.kind == .end) return;
+                if (token.truncated) self.truncationNoticeOf(source, token);
+            }
+        }
+
+        fn truncationNoticeOf(self: *Self, source: []const u8, token: lexer.Token) void {
             const quoted = token.kind == .quoted_word;
             const written_end = token.end + token.suffix - (if (quoted) @as(usize, 1) else 0);
             const builder = self.notice(.notice).state("42622").parseTime();
