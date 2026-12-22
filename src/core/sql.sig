@@ -5726,7 +5726,6 @@ pub fn Database(comptime config: Config) type {
                 tx.statement_checks = false;
                 tx.constraints_all = null;
                 tx.xid_assigned = false;
-                tx.temp_namespace_accessed = false;
                 tx.structural = false;
                 tx.constraint_mode_count = 0;
                 tx.trigger_handled = @splat(0);
@@ -25731,10 +25730,10 @@ pub fn Database(comptime config: Config) type {
             var own = self.ownTempNamespace();
             if (own == 0 and create) {
                 own = self.claimTempNamespace(self.seq_snap, true) catch return null;
-                if (self.seq_snap.epoch != 0 and self.active(self.seq_snap.slot)) self.txs[self.seq_snap.slot].temp_namespace_accessed = true;
+                const index = self.tempSpaceOf(own) orelse return null;
+                if (self.seq_snap.epoch != 0) self.temp_spaces[index].accessed_epoch = self.seq_snap.epoch;
             }
             const index = self.tempSpaceOf(own) orelse return null;
-            if (own == 0) return null;
             return self.temp_spaces[index].slice();
         }
 
@@ -39568,6 +39567,9 @@ pub fn Database(comptime config: Config) type {
             /// relation in it was dropped: no session may claim it until a
             /// cleanup transaction empties it.
             orphaned: bool = false,
+            /// The transaction (epoch) whose search path created it
+            /// (claimedTempNamespace).
+            accessed_epoch: u32 = 0,
             name: [32]u8 = @splat(0),
             name_len: u8 = 0,
             /// pg_toast_temp_N, made with pg_temp_N (InitTempTableNamespace),
@@ -39909,10 +39911,19 @@ pub fn Database(comptime config: Config) type {
             };
         }
 
+        /// The transaction created the session's temporary schema through
+        /// the search path (fetch_search_path's AccessTempTableNamespace:
+        /// XACT_FLAGS_ACCESSEDTEMPNAMESPACE).
+        fn claimedTempNamespace(self: *const Self, slot: u16) bool {
+            const index = self.tempSpaceOf(self.ownTempNamespace()) orelse return false;
+            const epoch = self.temp_spaces[index].accessed_epoch;
+            return epoch != 0 and epoch == self.txs[slot].epoch;
+        }
+
         /// PREPARE TRANSACTION fails (0A000) after the transaction touched
         /// a temporary object.
         pub fn touchedTemporaryObjects(self: *const Self, slot: u16) bool {
-            return self.active(slot) and (self.txs[slot].temp_namespace_accessed or self.touchedTemporary(slot) or self.temporaryCollationUse(slot, self.ownTempNamespace()));
+            return self.active(slot) and (self.claimedTempNamespace(slot) or self.touchedTemporary(slot) or self.temporaryCollationUse(slot, self.ownTempNamespace()));
         }
 
         /// The transaction read or wrote a temporary relation (PostgreSQL's

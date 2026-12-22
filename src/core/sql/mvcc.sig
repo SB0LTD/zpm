@@ -219,10 +219,6 @@ pub fn Mvcc(comptime config: types.Config) type {
             /// (B11 wave 7, functions lane): PostgreSQL then has assigned
             /// it an id, which the *_if_assigned forms report.
             xid_assigned: bool = false,
-            /// current_schema() / current_schemas() created the temporary
-            /// schema (fetch_search_path's AccessTempTableNamespace:
-            /// XACT_FLAGS_ACCESSEDTEMPNAMESPACE), refused by PREPARE.
-            temp_namespace_accessed: bool = false,
             /// A write other than a row insert, update or delete (DDL,
             /// TRUNCATE, catalog objects, large-object pages) since begin.
             /// A checkpoint image pinned at a snapshot reads the catalog in
