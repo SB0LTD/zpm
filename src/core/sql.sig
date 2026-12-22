@@ -6992,15 +6992,15 @@ pub fn Database(comptime config: Config) type {
                             definition.extras.depend_count += 1;
                         }
                         // And on the sequences they read (a FROM item).
-                        const plans = &self.workspace.plans;
-                        for (plans.items[0..plans.len]) |*item| for (item.sources[0..item.source_count]) |*source| {
-                            const sequence_slot = source.sequence orelse continue;
-                            const oid = self.seqs[sequence_slot].oid;
+                        const read_plans = &self.workspace.plans;
+                        for (read_plans.items[0..read_plans.len]) |*read_plan| for (read_plan.sources[0..read_plan.source_count]) |*read| {
+                            const sequence_slot = read.sequence orelse continue;
+                            const sequence_oid = self.seqs[sequence_slot].oid;
                             var known = false;
-                            for (definition.extras.depends[0..definition.extras.depend_count]) |existing| known = known or existing == oid;
+                            for (definition.extras.depends[0..definition.extras.depend_count]) |existing| known = known or existing == sequence_oid;
                             if (known) continue;
                             if (definition.extras.depend_count == S.depend_capacity) return error.TableCapacity;
-                            definition.extras.depends[definition.extras.depend_count] = oid;
+                            definition.extras.depends[definition.extras.depend_count] = sequence_oid;
                             definition.extras.depend_count += 1;
                         };
                     }
@@ -49340,7 +49340,7 @@ pub fn Database(comptime config: Config) type {
                 if (range.len == 0) continue;
                 for (names) |name| if (sameIdent(text, range, name)) return;
             }
-            for (q.targets[0..q.count]) |target| try self.substituteViewAt(text, view, shape, names, target.expr, true);
+            for (q.targets[0..q.count]) |item_target| try self.substituteViewAt(text, view, shape, names, item_target.expr, true);
             for (q.items[0..q.item_count]) |*item| {
                 try self.substituteViewAt(text, view, shape, names, item.on, true);
                 if (item.query != ast.none and item.query < pool.query_len) try self.substituteViewBlock(text, view, shape, names, item.query, depth + 1);

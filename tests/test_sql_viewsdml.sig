@@ -579,8 +579,8 @@ fn explainViews() !void {
 /// (round 13): a system column is not updatable, a column passed down to
 /// a base view is decided there, and rules must cover UPDATE and DELETE.
 fn columnUpdatable() !void {
-    try run("CREATE TABLE r13_ub (a int PRIMARY KEY, b text)");
-    try run("CREATE VIEW r13_u1 AS SELECT ctid, a, b, 'k' AS k FROM r13_ub");
+    try run("CREATE TABLE r13_base (a int PRIMARY KEY, b text)");
+    try run("CREATE VIEW r13_u1 AS SELECT ctid, a, b, 'k' AS k FROM r13_base");
     try run("CREATE VIEW r13_u2 AS SELECT a, k FROM r13_u1");
     try run("CREATE VIEW r13_u3 AS SELECT ctid, k FROM r13_u1");
     try expect("SELECT table_name, column_name, is_updatable FROM information_schema.columns WHERE table_name LIKE 'r13\\_u_' ORDER BY table_name, ordinal_position",
@@ -588,13 +588,13 @@ fn columnUpdatable() !void {
     try expect("SELECT table_name, is_updatable, is_insertable_into FROM information_schema.views WHERE table_name LIKE 'r13\\_u_' ORDER BY table_name",
         "r13_u1|YES|YES;r13_u2|YES|YES;r13_u3|NO|NO");
     try expect("SELECT pg_relation_is_updatable('r13_u3'::regclass, false)", "16");
-    try run("CREATE VIEW r13_uo AS SELECT * FROM r13_ub OFFSET 0");
-    try run("CREATE RULE r13_ui AS ON INSERT TO r13_uo DO INSTEAD INSERT INTO r13_ub VALUES (NEW.a, NEW.b)");
-    try run("CREATE RULE r13_uu AS ON UPDATE TO r13_uo DO INSTEAD UPDATE r13_ub SET b = NEW.b WHERE a = OLD.a");
+    try run("CREATE VIEW r13_uo AS SELECT * FROM r13_base OFFSET 0");
+    try run("CREATE RULE r13_ui AS ON INSERT TO r13_uo DO INSTEAD INSERT INTO r13_base VALUES (NEW.a, NEW.b)");
+    try run("CREATE RULE r13_uu AS ON UPDATE TO r13_uo DO INSTEAD UPDATE r13_base SET b = NEW.b WHERE a = OLD.a");
     try expect("SELECT column_name, is_updatable FROM information_schema.columns WHERE table_name = 'r13_uo' ORDER BY ordinal_position", "a|NO;b|NO");
-    try run("CREATE RULE r13_ud AS ON DELETE TO r13_uo DO INSTEAD DELETE FROM r13_ub WHERE a = OLD.a");
+    try run("CREATE RULE r13_ud AS ON DELETE TO r13_uo DO INSTEAD DELETE FROM r13_base WHERE a = OLD.a");
     try expect("SELECT column_name, is_updatable FROM information_schema.columns WHERE table_name = 'r13_uo' ORDER BY ordinal_position", "a|YES;b|YES");
-    try run("DROP TABLE r13_ub CASCADE");
+    try run("DROP TABLE r13_base CASCADE");
 }
 
 /// WITH CHECK OPTION over a subquery's outer reference to the view
