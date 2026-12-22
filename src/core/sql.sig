@@ -28515,9 +28515,11 @@ pub fn Database(comptime config: Config) type {
         /// statement's snapshot (a sequence this transaction created or
         /// ALTERed is its own copy). Null, a record of NULLs, as PostgreSQL
         /// 18.7: no visible sequence of that OID (a table, view, index,
-        /// catalog or nothing), no SELECT on it for the current user
-        /// (USAGE is not enough), or another session's temporary sequence.
+        /// catalog or nothing) or another session's temporary sequence;
+        /// `readable` false without SELECT for the current user (USAGE is
+        /// not enough). pg_sequence_parameters reads the parameters.
         /// The catalog check is a hashed row probe per candidate slot, so
+
         /// pg_dump's query over pg_sequence stays linear.
         noinline fn sequenceData(ptr: *anyopaque, oid: u32) ?value_module.SequenceState {
             const self: *const Self = @ptrCast(@alignCast(ptr));
@@ -28526,8 +28528,13 @@ pub fn Database(comptime config: Config) type {
                 if (!seq.live or seq.oid != oid) continue;
                 if (!self.catalog.sequenceVisible(slot, self.seq_snap)) continue;
                 if (self.otherTempNamespace(seq.namespace)) return null;
-                if (self.sequencePrivileges(slot, self.session.role, self.seq_snap) & CO.priv_select == 0) return null;
-                return .{ .last_value = seq.last_value, .is_called = seq.is_called };
+                const held = self.sequencePrivileges(slot, self.session.role, self.seq_snap);
+                const spec = seq.spec;
+                return .{ .last_value = seq.last_value, .is_called = seq.is_called, .readable = held & CO.priv_select != 0,
+                    .usable = held & (CO.priv_select | CO.priv_update | CO.priv_usage) != 0, .name = seq.name.slice(),
+                    .start = spec.start, .min = spec.min, .max = spec.max, .increment = spec.increment, .cycle = spec.cycle,
+                    .cache = spec.cache, .type_oid = if (spec.type_oid == 0) 20 else spec.type_oid };
+
             }
             return null;
         }

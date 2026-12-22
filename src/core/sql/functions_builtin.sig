@@ -122,6 +122,8 @@ pub const Fn = enum(u8) {
     pg_event_trigger_table_rewrite_oid, pg_event_trigger_table_rewrite_reason,
     // WAL file names (xlogfuncs.c): records.
     pg_split_walfile_name, pg_walfile_name_offset,
+    // pg_sequence_parameters(oid) -> record (sequence.c; sequence_data.sig).
+    pg_sequence_parameters,
     // pg_relation_is_updatable(regclass, boolean) -> int4 and
     // pg_column_is_updatable(regclass, int2, boolean) -> boolean (misc.c).
     pg_relation_is_updatable, pg_column_is_updatable,
@@ -229,6 +231,7 @@ const entries = [_]Entry{
     .{ .name = "pg_event_trigger_table_rewrite_reason", .f = .pg_event_trigger_table_rewrite_reason },
     .{ .name = "pg_split_walfile_name", .f = .pg_split_walfile_name },
     .{ .name = "pg_walfile_name_offset", .f = .pg_walfile_name_offset },
+    .{ .name = "pg_sequence_parameters", .f = .pg_sequence_parameters },
     .{ .name = "pg_relation_is_updatable", .f = .pg_relation_is_updatable },
     .{ .name = "pg_column_is_updatable", .f = .pg_column_is_updatable },
     .{ .name = "gist_translate_cmptype_common", .f = .gist_translate_cmptype_common },
@@ -243,7 +246,8 @@ pub fn lookup(name: []const u8) ?Fn {
 }
 
 /// A field of a built-in's record result (its pg_proc OUT parameters).
-pub const RecordField = struct { name: []const u8, ty: ast.Type };
+pub const RecordField = sequence_data.ParameterField;
+
 
 /// The OUT parameters of the built-ins returning a record whose fields
 /// bind by name ((f()).*, f().field) and become the columns in FROM.
@@ -255,6 +259,7 @@ pub fn recordFields(f: Fn) ?[]const RecordField {
         .pg_get_object_address => &.{ .{ .name = "classid", .ty = .oid }, .{ .name = "objid", .ty = .oid }, .{ .name = "objsubid", .ty = .int4 } },
         .pg_split_walfile_name => &.{ .{ .name = "segment_number", .ty = .numeric }, .{ .name = "timeline_id", .ty = .int8 } },
         .pg_walfile_name_offset => &.{ .{ .name = "file_name", .ty = .text }, .{ .name = "file_offset", .ty = .int4 } },
+        .pg_sequence_parameters => &sequence_data.parameter_fields,
         else => null,
     };
 }
@@ -284,7 +289,7 @@ pub fn volatility(f: Fn) u8 {
         .pg_walfile_name_offset => 'v',
         // pg_proc.dat: provolatile 's'; recordFields' FROM expansion and
         // field selection read stable or volatile calls.
-        .pg_split_walfile_name => 's',
+        .pg_split_walfile_name, .pg_sequence_parameters => 's',
         .pg_relation_is_updatable, .pg_column_is_updatable => 's',
         .pg_settings_get_flags, .pg_describe_object, .pg_get_acl, .pg_identify_object, .pg_identify_object_as_address, .pg_get_object_address, .pg_event_trigger_table_rewrite_oid, .pg_event_trigger_table_rewrite_reason => 's',
         else => 'i',
@@ -1407,6 +1412,12 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .pg_get_object_address => return objectAddress(ctx, n),
                 .pg_split_walfile_name => return splitWalfileName(ctx, n),
                 .pg_walfile_name_offset => return walfileNameOffset(ctx, n),
+                .pg_sequence_parameters => {
+                    var cells: [1]V.Cell = undefined;
+                    const args = try arguments(ctx, n, &cells);
+                    return sequence_data.Eval(config, E).parameters(ctx, n, cells[0..args.count]);
+                },
+
                 .pg_relation_is_updatable, .pg_column_is_updatable => return relationUpdatable(ctx, n, f),
                 .gist_translate_cmptype_common => return gistStrategy(ctx, n),
                 .pg_event_trigger_table_rewrite_oid, .pg_event_trigger_table_rewrite_reason => {

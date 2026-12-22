@@ -324,9 +324,10 @@ pub const SequenceHook = struct {
     /// A role's OID by name (aclexplode reads aclitem text), null when
     /// there is no such role.
     role_oid: ?*const fn (ptr: *anyopaque, name: []const u8) ?u32 = null,
-    /// pg_get_sequence_data (PostgreSQL 18, sequence_data.sig): the state
-    /// of sequence `oid`, null when it reads as NULLs (no such visible
-    /// sequence, no SELECT on it, another session's temporary sequence).
+    /// pg_get_sequence_data and pg_sequence_parameters (sequence_data.sig):
+    /// the state and parameters of sequence `oid`, null when there is no
+    /// such visible sequence or it is another session's temporary one; the
+    /// state says which privileges the current user holds on it.
     sequence_data: ?*const fn (ptr: *anyopaque, oid: u32) ?SequenceState = null,
 };
 
@@ -345,8 +346,25 @@ pub fn textSearchCatalog(session: *const Session) ?text_search_dict.Catalog {
 }
 
 /// A sequence's current state as `SELECT last_value, is_called FROM seq`
-/// reads it (pg_get_sequence_data).
-pub const SequenceState = struct { last_value: i64, is_called: bool };
+/// reads it (pg_get_sequence_data), and its pg_sequence parameters
+/// (pg_sequence_parameters).
+pub const SequenceState = struct {
+    last_value: i64,
+    is_called: bool,
+    /// SELECT (pg_get_sequence_data reads NULLs without it).
+    readable: bool = true,
+    /// SELECT, UPDATE or USAGE (pg_sequence_parameters is 42501 without).
+    usable: bool = true,
+    name: []const u8 = "",
+    start: i64 = 1,
+    min: i64 = 1,
+    max: i64 = 0x7fffffffffffffff,
+    increment: i64 = 1,
+    cycle: bool = false,
+    cache: i64 = 1,
+    type_oid: u32 = 20,
+};
+
 
 /// The fields of composite type `oid` through the session's catalog hook.
 const TypeToken = struct { at: usize, len: usize, kind: enum { word, quoted, number, symbol, end } };

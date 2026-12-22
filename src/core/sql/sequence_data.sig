@@ -73,7 +73,10 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             if (argument != .integer) return error.TypeMismatch;
             const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
             const read = hook.sequence_data orelse return error.UnsupportedStatement;
-            const state: ?value_module.SequenceState = if (relationOid(argument.integer)) |oid| read(hook.ptr, oid) else null;
+            var state: ?value_module.SequenceState = if (relationOid(argument.integer)) |oid| read(hook.ptr, oid) else null;
+            if (state) |found| if (!found.readable) {
+                state = null;
+            };
             const last_value: V.Cell = if (state) |found| .{ .integer = found.last_value } else .null_value;
             const is_called: V.Cell = if (state) |found| .{ .boolean = found.is_called } else .null_value;
             var out: V.Text = .{};
@@ -82,5 +85,53 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             try builder.append(types.dataTypeOf(fieldType(1)), -1, &is_called);
             return .{ .record = out };
         }
+
+        /// pg_sequence_parameters(sequence_oid oid): the record (start_value,
+        /// minimum_value, maximum_value, increment, cycle_option, cache_size,
+        /// data_type) of the sequence's pg_sequence row (sequence.c). The
+        /// user needs SELECT, UPDATE or USAGE on it (42501); an OID naming
+        /// no visible sequence is the cache lookup failure (XX000).
+        pub noinline fn parameters(ctx: *const E.Context, n: *const ast.Node, cells: []const V.Cell) Error!V.Cell {
+            _ = n;
+            if (cells.len != 1) return error.UndefinedFunction;
+            if (cells[0] == .null_value) return .null_value;
+            const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+            const read = hook.sequence_data orelse return error.UnsupportedStatement;
+            const oid = relationOid(cells[0].integer) orelse 0;
+            const state = read(hook.ptr, oid) orelse {
+                // pg_class_aclcheck first: no relation of that OID is 42P01.
+                var name: [64]u8 = undefined;
+                if (hook.relation_name(hook.ptr, oid, &name) == null) {
+                    if (ctx.session.report) |report| _ = report.begin(error.TableNotFound).message("relation with OID {d} does not exist", .{oid});
+                    return error.TableNotFound;
+                }
+                if (ctx.session.report) |report| _ = report.begin(error.InternalError).message("cache lookup failed for sequence {d}", .{oid});
+                return error.InternalError;
+            };
+
+            if (!state.usable) {
+                if (ctx.session.report) |report| _ = report.begin(error.InsufficientPrivilege).message("permission denied for sequence {s}", .{state.name});
+                return error.InsufficientPrivilege;
+            }
+            const fields = [_]V.Cell{
+                .{ .integer = state.start }, .{ .integer = state.min },     .{ .integer = state.max },
+                .{ .integer = state.increment }, .{ .boolean = state.cycle }, .{ .integer = state.cache },
+                .{ .integer = state.type_oid },
+            };
+            var out: V.Text = .{};
+            var builder = try V.Records.Builder.begin(&out, types.record_oid);
+            for (fields, parameter_fields) |*cell, field| try builder.append(types.dataTypeOf(field.ty), -1, cell);
+            return .{ .record = out };
+        }
     };
 }
+
+/// A field of a built-in's record result (functions_builtin.RecordField):
+/// here pg_sequence_parameters' OUT parameters (pg_proc proargnames).
+pub const ParameterField = struct { name: []const u8, ty: ast.Type };
+
+pub const parameter_fields = [_]ParameterField{
+    .{ .name = "start_value", .ty = .int8 },   .{ .name = "minimum_value", .ty = .int8 }, .{ .name = "maximum_value", .ty = .int8 },
+    .{ .name = "increment", .ty = .int8 },     .{ .name = "cycle_option", .ty = .boolean }, .{ .name = "cache_size", .ty = .int8 },
+    .{ .name = "data_type", .ty = .oid },
+};
