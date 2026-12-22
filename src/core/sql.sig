@@ -41952,7 +41952,8 @@ pub fn Database(comptime config: Config) type {
             var bound = blk: {
                 if (inlining) |index| try self.routineContextEnter(.{ .kind = .sql_inlining, .routine = index, .source = source });
                 defer if (inlining != null) self.routineContextLeave();
-                break :blk B.bindRoutineExpression(&context, id, goal) catch |err| {
+                const binding = if (inlining != null and goal != null) B.bindRoutineResult(&context, id, goal.?) else B.bindRoutineExpression(&context, id, goal);
+                break :blk binding catch |err| {
                     if (inlining != null) self.routineContextCapture(err);
                     return err;
                 };

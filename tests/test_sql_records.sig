@@ -385,6 +385,17 @@ fn compositeResults() !void {
     try fails("CREATE FUNCTION rb9() RETURNS rpt LANGUAGE SQL AS $$SELECT 1$$", error.InvalidFunctionDefinition);
     try fails("CREATE FUNCTION rb10() RETURNS rpt LANGUAGE SQL AS $$SELECT 1, 2, 3$$", error.InvalidFunctionDefinition);
     try fails("CREATE FUNCTION rb11() RETURNS rpt LANGUAGE SQL AS $$SELECT 'a', 1$$", error.InvalidFunctionDefinition);
+    // One scalar column is the first field of a one-field composite result
+    // (check_sql_fn_retval; rowtypes.sql bug #5716 price_key).
+    try run("CREATE TYPE pk1 AS (id INT)");
+    try run("CREATE FUNCTION rb12(rpt) RETURNS pk1 LANGUAGE SQL AS $$SELECT $1.x$$");
+    try expect("SELECT rb12(ROW(3,'q')::rpt), (rb12(ROW(4,'r')::rpt)).id", "(3)|4");
+    try expect("SELECT rb12(r) = ROW(2)::pk1 FROM rb1(2) r", "f;t");
+    // A PREPARE body's composite literal casts as a plain SELECT's
+    // (rowtypes_alter.sql rta_const, PostgreSQL 18.7).
+    try run("PREPARE rpt_const AS SELECT '(5,five)'::rpt");
+    try expect("EXECUTE rpt_const", "(5,five)");
+    try run("DEALLOCATE rpt_const");
     try run("CREATE TABLE rt(a INT, b TEXT)");
     try run("INSERT INTO rt VALUES (1,'x'),(2,'y')");
     try run("CREATE FUNCTION rc3() RETURNS rt LANGUAGE plpgsql AS $$DECLARE r rt; BEGIN SELECT * INTO r FROM rt WHERE a = 1; RETURN r; END$$");

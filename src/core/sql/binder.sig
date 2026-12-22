@@ -16091,7 +16091,11 @@ pub fn Binder(comptime config: types.Config) type {
             if (context.dialect != .postgres) return error.UnsupportedStatement;
             // `::name[]` binds in the expression (records lane).
             if (n.star) return null;
-            const user_types = context.user_type_catalog orelse return error.UnsupportedStatement;
+            // Any statement that resolves composite types (a PREPARE body, a
+            // routine's query) resolves the cast too: PostgreSQL's
+            // typenameType does not depend on where the query is bound
+            // (rowtypes_alter PREPARE rta_const AS SELECT '(...)'::rta_tab).
+            const user_types = compositeCatalog(context) orelse return error.UnsupportedStatement;
             const name = toName(context, n.name);
             // `record` binds as an expression cast (composite lane).
             if (n.qualifier.len == 0 and types.keyword(name.slice(), "record")) return null;
@@ -17487,6 +17491,26 @@ pub fn Binder(comptime config: types.Config) type {
             const bound = try assignment(context, id, column);
             if (column.data_type == .boolean and context.node(bound).ty != .boolean) return error.TypeMismatch;
             return bound;
+        }
+
+        /// The one-expression body of a SQL function (check_sql_fn_retval):
+        /// a composite result takes a composite (or untyped) expression as
+        /// the whole row; any other single column is the row's first field,
+        /// ROW(expr) converted to the type ('SELECT $1.id' returning
+        /// price_key, rowtypes.sql bug #5716).
+        pub fn bindRoutineResult(context: *const Context, id: u16, target: *const V.Column) Error!u16 {
+            if (target.data_type != .record or target.typmod <= 0) return bindRoutineExpression(context, id, target);
+            const scope: Scope = .{};
+            try typeExpr(context, &scope, id);
+            const n = context.node(id);
+            if (n.kind == .aggregate) return error.GroupingError;
+            if (n.kind == .function and n.window != none) return error.WindowingError;
+            if (n.ty == .record or n.ty == .unknown) return assignment(context, id, target);
+            n.next = none;
+            const row = try context.pool.add(.{ .kind = .row_constructor, .b = id, .ty = .record, .typmod = -1 });
+            context.node(row).constant = isConstant(context, id);
+            try context.pool.raise(row, id);
+            return assignment(context, row, target);
         }
 
         /// `schema.table.column` (B11 wave 5): the relation must be an
