@@ -1698,6 +1698,8 @@ pub fn Ast(comptime config: types.Config) type {
             /// The composite type OID a typed table is created OF (set by
             /// the Database for the expanded statement; pg_class.reloftype).
             of_type_oid: u32 = 0,
+            /// USING method (table_access_method_clause; round 14, near).
+            access_method: ?Ident = null,
         };
 
         /// One storage parameter of CREATE TABLE ... WITH (...): an optional
@@ -1775,6 +1777,8 @@ pub fn Ast(comptime config: types.Config) type {
             recursive: bool = false,
             /// WITH (security_barrier, security_invoker ...) (B11 wave 6).
             view_options: ViewOptions = .{},
+            /// CREATE MATERIALIZED VIEW ... USING method (round 14, near).
+            access_method: ?Ident = null,
         };
 
         /// MERGE INTO target [AS alias] USING source ON condition WHEN ...

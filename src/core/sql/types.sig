@@ -2001,7 +2001,7 @@ pub const CommandTag = enum { none, select, insert, update, delete, create_table
     // Round 2 (routines lane).
     alter_trigger, create_aggregate, drop_aggregate, alter_aggregate, create_operator, drop_operator, alter_operator,
     // Round 5 (errors lane): DROP DATABASE outside a cluster.
-    drop_database, drop_access_method,
+    drop_database, drop_access_method, create_access_method,
     // Round 6 (catalog lane).
     alter_foreign_data_wrapper, alter_server, alter_publication, create_user_mapping, alter_user_mapping, drop_user_mapping,
     create_subscription, alter_subscription, drop_subscription,

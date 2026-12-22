@@ -200,6 +200,14 @@ const default_names = [_]struct { name: []const u8, oid: u32 }{
     .{ .name = "box_ops", .oid = 10083 },       .{ .name = "poly_ops", .oid = 10087 },
     // hash defaults.
     .{ .name = "text_ops", .oid = 10037 },      .{ .name = "int4_ops", .oid = 10020 },    .{ .name = "int8_ops", .oid = 10021 },
+    .{ .name = "bpchar_ops", .oid = 10005 },    .{ .name = "char_ops", .oid = 10008 },    .{ .name = "date_ops", .oid = 10011 },
+    .{ .name = "float4_ops", .oid = 10013 },    .{ .name = "float8_ops", .oid = 10014 },  .{ .name = "inet_ops", .oid = 10016 },
+    .{ .name = "int2_ops", .oid = 10019 },      .{ .name = "interval_ops", .oid = 10023 }, .{ .name = "macaddr_ops", .oid = 10025 },
+    .{ .name = "macaddr8_ops", .oid = 10027 },  .{ .name = "name_ops", .oid = 10029 },    .{ .name = "numeric_ops", .oid = 10030 },
+    .{ .name = "oid_ops", .oid = 10031 },       .{ .name = "time_ops", .oid = 10039 },    .{ .name = "timestamptz_ops", .oid = 10040 },
+    .{ .name = "timetz_ops", .oid = 10042 },    .{ .name = "timestamp_ops", .oid = 10046 }, .{ .name = "bool_ops", .oid = 10048 },
+    .{ .name = "bytea_ops", .oid = 10049 },     .{ .name = "xid_ops", .oid = 10051 },     .{ .name = "xid8_ops", .oid = 10052 },
+    .{ .name = "uuid_ops", .oid = 10066 },      .{ .name = "pg_lsn_ops", .oid = 10068 },  .{ .name = "jsonb_ops", .oid = 10089 },
 };
 
 pub const Named = union(enum) { class: Opclass, mismatch, unknown };

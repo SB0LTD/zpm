@@ -2449,6 +2449,18 @@ pub fn Binder(comptime config: types.Config) type {
             return identName(context.source, ident);
         }
 
+        /// USING method of CREATE TABLE / MATERIALIZED VIEW: its name rides
+        /// in the hidden reloptions item RS.access_method_name_key; the
+        /// Database resolves it (get_table_am_oid) into RS.access_method_key.
+        fn accessMethodItem(context: *const Context, method: ast.Ident, reloptions: *S.RelOptions) Error!void {
+            const name = toName(context, method);
+            var bytes: [S.reloptions_capacity]u8 = undefined;
+            var next: RS.Builder = .{ .out = &bytes };
+            try RS.put(reloptions.slice(), RS.access_method_name_key, name.slice(), &next);
+            @memcpy(reloptions.bytes[0..next.len], next.slice());
+            reloptions.len = @intCast(next.len);
+        }
+
         // ---- storage parameters (reloptions.c, heap and toast kinds) -----
 
         const RelOptionKind = enum { boolean, integer, real, cleanup };
@@ -13752,7 +13764,19 @@ pub fn Binder(comptime config: types.Config) type {
                     // column (ComputeIndexAttrs: no position); an expression
                     // reports positions in the statement.
                     if (element.node == none) try indexColumnCollation(context, entry, text);
-                    key_type = context.node(try (if (element.node == none) bindIndexText(context, text, index, false) else bindIndexSpan(context, element.expression, index))).ty;
+                    const root = try (if (element.node == none) bindIndexText(context, text, index, false) else bindIndexSpan(context, element.expression, index));
+                    key_type = context.node(root).ty;
+                    // ConstructTupleDescriptor's CheckAttributeType: an
+                    // anonymous record is no index column (42P16), named as
+                    // FigureIndexColname does.
+                    if (types.pseudoColumn(key_type, outputTypmod(context, root))) {
+                        var sub = context.*;
+                        if (element.node == none) sub.source = text;
+                        var buffer: V.Name = .{};
+                        const named = figure(&sub, root, &buffer);
+                        const label = if (named.strength == 0) "expr" else named.name;
+                        return fail(context, error.InvalidTableDefinition).message("column \"{s}\" has pseudo-type {s}", .{ label, if (key_type == .record) "record" else "record[]" }).raise();
+                    }
                 }
                 if (definition.key_count == S.key_capacity) return error.ColumnCapacity;
                 definition.opclasses[definition.key_count] = try resolveOpclass(context, create, element, key_type);
@@ -13824,7 +13848,10 @@ pub fn Binder(comptime config: types.Config) type {
         /// DefineIndex: nor in an index expression or predicate.
         fn indexSystemColumns(context: *const Context, text: []const u8, entry: *const S.Table) Error!void {
             const id = P.parseExpression(text, context.pool) catch return;
-            if (systemColumnsReferenced(context, id, entry.columns[0..entry.column_count]) & ((1 << system_column_count) - 1) != 0) return systemIndexColumn(context);
+            // The tree's names are spans of `text`.
+            var sub = context.*;
+            sub.source = text;
+            if (systemColumnsReferenced(&sub, id, entry.columns[0..entry.column_count]) & ((1 << system_column_count) - 1) != 0) return systemIndexColumn(context);
         }
 
         /// A unique index of a partitioned table must include every column
@@ -14096,8 +14123,9 @@ pub fn Binder(comptime config: types.Config) type {
                 for (entry.indexes[0..entry.index_count], 0..) |*index, position| {
                     if (!types.same(index.name.slice(), wanted.slice())) continue;
                     // RemoveRelations: a partitioned index is not dropped
-                    // concurrently (0A000).
-                    if (drop.concurrently and entry.relkind == 'p') return fail(context, error.UnsupportedStatement).message("cannot drop partitioned index \"{s}\" concurrently", .{wanted.slice()}).raise();
+                    // concurrently (0A000); a temporary one never is.
+                    const temporary = context.temp_namespace != 0 and entry.namespace == context.temp_namespace;
+                    if (drop.concurrently and entry.relkind == 'p' and !temporary) return fail(context, error.UnsupportedStatement).message("cannot drop partitioned index \"{s}\" concurrently", .{wanted.slice()}).raise();
                     bound.* = .{ .alter_table = try dropIndexAt(context, slot, position) };
                     return;
                 }
@@ -24675,6 +24703,7 @@ pub fn Binder(comptime config: types.Config) type {
                         reloptions.bytes[reloptions.len] = 0;
                         reloptions.len += 1;
                     }
+                    if (create.access_method) |method| try accessMethodItem(context, method, &reloptions);
                     if (create.unlogged) {
                         if (create.partition_by != .none) return fail(context, error.UnsupportedStatement).message("partitioned tables cannot be unlogged", .{}).raise();
                         if (namespace == context.temp_namespace and context.temp_namespace != 0) return failAt(context, error.InvalidTableDefinition, identStart(create.schema orelse create.name)).message("only temporary relations may be created in temporary schemas", .{}).raise();
@@ -25577,18 +25606,42 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// Column `column` of `entry` is referenced by another table's
         /// FOREIGN KEY.
-        fn referencedColumn(context: *const Context, entry: *const S.Table, column: usize) bool {
+        /// Other tables' foreign keys referencing `column` of `entry`
+        /// (reportDependentObjects): without CASCADE 2BP01 naming each; with
+        /// it the NOTICE of the constraints the engine drops.
+        fn referencingConstraints(context: *const Context, entry: *const S.Table, column: usize, dropped: []const u8, cascade: bool) Error!void {
             var slots: [K.relation_rows]usize = undefined;
             const count = visibleTables(context, &slots);
+            var lines: [1024]u8 = undefined;
+            var writer: std.Io.Writer = .fixed(&lines);
+            var found: usize = 0;
+            var first: struct { constraint: []const u8 = "", table: []const u8 = "" } = .{};
             for (slots[0..count]) |slot| {
                 const other = &context.tables[slot];
                 if (other.oid == entry.oid) continue;
                 for (other.constraints[0..other.constraint_count]) |*constraint| {
                     if (constraint.kind != .foreign or constraint.ref_oid != entry.oid) continue;
-                    for (constraint.refColumns()) |key| if (key == column) return true;
+                    const uses = for (constraint.refColumns()) |key| {
+                        if (key == column) break true;
+                    } else false;
+                    if (!uses) continue;
+                    if (found == 0) first = .{ .constraint = constraint.name.slice(), .table = other.name.slice() };
+                    const separator: []const u8 = if (found != 0) "\n" else "";
+                    if (cascade) {
+                        writer.print("{s}drop cascades to constraint {s} on table {s}", .{ separator, constraint.name.slice(), other.name.slice() }) catch {};
+                    } else {
+                        writer.print("{s}constraint {s} on table {s} depends on column {s} of table {s}", .{ separator, constraint.name.slice(), other.name.slice(), dropped, entry.name.slice() }) catch {};
+                    }
+                    found += 1;
                 }
             }
-            return false;
+            if (found == 0) return;
+            if (!cascade) return fail(context, error.DependentObjects).message("cannot drop column {s} of table {s} because other objects depend on it", .{ dropped, entry.name.slice() })
+                .detail("{s}", .{lines[0..writer.end]})
+                .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
+            if (found == 1) {
+                skipNotice(context, "00000", "drop cascades to constraint {s} on table {s}", .{ first.constraint, first.table });
+            } else skipNoticeDetail(context, "00000", "drop cascades to {d} other objects", .{found}, lines[0..writer.end]);
         }
 
         /// ATExecAddIdentity / SetIdentity / DropIdentity: ONLY on a
@@ -26010,7 +26063,7 @@ pub fn Binder(comptime config: types.Config) type {
             }
             // Other tables' foreign keys referencing it: 2BP01 (CASCADE:
             // the engine drops those constraints, ddl-alter).
-            if (!cascade and out.sources[position] != S.added_column and referencedColumn(context, entry, out.sources[position])) return error.DependentObjects;
+            if (out.sources[position] != S.added_column) try referencingConstraints(context, entry, out.sources[position], dropped.slice(), cascade);
             // Indexes over the column go with it (PostgreSQL drops them).
             var kept: usize = 0;
             for (out.extras.indexes[0..out.extras.index_count]) |*candidate| {
@@ -29329,11 +29382,22 @@ pub fn Binder(comptime config: types.Config) type {
             const index = &out.extras.indexes[position];
             const detail = "Cannot create a primary key or unique constraint using such an index.";
             if (!index.unique) return fail(context, error.WrongObjectType).message("\"{s}\" is not a unique index", .{wanted}).detail(detail, .{}).raise();
-            if (index.expressions.len != 0) return fail(context, error.WrongObjectType).message("index \"{s}\" contains expressions", .{wanted}).detail(detail, .{}).raise();
+            // A column with a COLLATE clause is kept as an expression
+            // element; PostgreSQL's is a plain column with a collation of
+            // its own (refused below, as non-default sorting).
+            if (index.expressions.len != 0) {
+                var parts = std.mem.splitScalar(u8, index.expressions.slice(), 0);
+                while (parts.next()) |part| if (!collatedColumnElement(context, part, entry.columns[0..entry.column_count]))
+                    return fail(context, error.WrongObjectType).message("index \"{s}\" contains expressions", .{wanted}).detail(detail, .{}).raise();
+            }
             if (index.predicate.len != 0) return fail(context, error.WrongObjectType).message("\"{s}\" is a partial index", .{wanted}).detail(detail, .{}).raise();
             if (index.hash or index.method != 0) return fail(context, error.WrongObjectType).message("index \"{s}\" is not a btree", .{wanted}).raise();
-            for (0..index.key_count) |element| if (index.options[element] != 0 or index.opclasses[element] != 0)
+            for (0..index.key_count) |element| if (index.options[element] != 0 or index.opclasses[element] != 0 or index.keys[element] == S.expression_key)
                 return fail(context, error.WrongObjectType).message("index \"{s}\" column number {d} does not have default sorting behavior", .{ wanted, element + 1 }).detail(detail, .{}).raise();
+            // index_check_primary_key (ATExecAddIndexConstraint), before
+            // the rename.
+            if (definition.kind == .primary and index.nulls_not_distinct)
+                return fail(context, error.InvalidTableDefinition).message("primary keys cannot use NULLS NOT DISTINCT indexes", .{}).raise();
             const name = if (definition.name) |ident| toName(context, ident) else index_name;
             if (!types.same(name.slice(), wanted)) {
                 if (indexNameTaken(context, entry.namespace, name.slice()) or context.catalog.findIn(entry.namespace, name.slice(), context.snapshot) != null)
@@ -29367,6 +29431,17 @@ pub fn Binder(comptime config: types.Config) type {
             var at = position;
             while (at + 1 < out.extras.index_count) : (at += 1) out.extras.indexes[at] = out.extras.indexes[at + 1];
             out.extras.index_count -= 1;
+        }
+
+        /// An index expression element that is only a column of the table
+        /// with a COLLATE clause (`b COLLATE "POSIX"`).
+        fn collatedColumnElement(context: *const Context, text: []const u8, columns: []const V.Column) bool {
+            const id = P.parseExpression(text, context.pool) catch return false;
+            const n = context.node(id);
+            if (n.kind != .column or !n.collate_clause or n.star or n.qualifier.len != 0 or n.name.len == 0) return false;
+            var sub = context.*;
+            sub.source = text;
+            return definitionColumn(columns, toName(&sub, n.name).slice()) != null;
         }
 
         /// heap_create without allow_system_table_mods (42501).
@@ -29995,6 +30070,7 @@ pub fn Binder(comptime config: types.Config) type {
             try viewOptionsValid(context, &create.view_options);
             out.extras.view_flags = viewFlags(0, &create.view_options);
             out.extras.relkind = if (create.materialized) 'm' else 'v';
+            if (create.access_method) |method| try accessMethodItem(context, method, &out.extras.reloptions);
             if (create.recursive) {
                 out.extras.query.len = try recursiveViewText(context, create, &out.extras.query.bytes);
             } else if (context.view_qualifiers.len != 0) {

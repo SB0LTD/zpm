@@ -9,6 +9,7 @@
 //!   "\x01r=f"           relreplident (d default when absent, f, n, i)
 //!   "\x01i=<oid>"       the REPLICA IDENTITY USING INDEX index
 //!   "\x01c=<oid>"       the CLUSTER ON index (indisclustered)
+//!   "\x01a=<oid>"       the table access method (pg_class.relam)
 //!   "\x02<n>:<option>"  attoptions item "<option>" of column number n
 //!   "\x03<n>:s=<c>"     attstorage of column n (p, e, m, x)
 //!   "\x03<n>:c=<c>"     attcompression of column n (p pglz, l lz4)
@@ -25,6 +26,13 @@ pub const replica_index_key = "\x01i";
 pub const cluster_key = "\x01c";
 /// "\x01o=<oid>": the composite type of a typed table (pg_class.reloftype).
 pub const of_type_key = "\x01o";
+/// "\x01a=<oid>": a table's or materialized view's access method other
+/// than heap (pg_class.relam; CREATE ... USING, round 14). The binder puts
+/// the method's name there; the Database replaces it with the OID.
+pub const access_method_key = "\x01a";
+/// "\x01A=<name>": the USING name from the binder, until the Database
+/// resolves it into access_method_key (never stored).
+pub const access_method_name_key = "\x01A";
 
 /// An internal item (not part of reloptions).
 pub fn internal(item: []const u8) bool {

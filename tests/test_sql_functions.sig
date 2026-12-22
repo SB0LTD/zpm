@@ -443,6 +443,11 @@ fn uniquePartial() void {
     rejects("INSERT INTO pm VALUES (2,'x')",error.PrimaryKeyViolation,"duplicate key value violates unique constraint \"pm_md5\"");
     setup(&.{"INSERT INTO pm VALUES (3,'y')"});
     value("SELECT count(*) FROM pm",20,"2");
+    // create_index.out (concur_exprs_tab): boolean to text in a unique
+    // index's predicate.
+    setup(&.{"CREATE TABLE pb(c1 int, c2 boolean)","INSERT INTO pb VALUES (5, false), (7, true)","CREATE UNIQUE INDEX pb_pg ON pb ((1 / c1)) WHERE ('-H') >= (c2::TEXT) COLLATE \"C\"","CREATE UNIQUE INDEX pb_pred ON pb ((1 / c1)) WHERE ('g') >= (c2::TEXT) COLLATE \"C\""});
+    rejects("INSERT INTO pb VALUES (6, false)",error.PrimaryKeyViolation,"duplicate key value violates unique constraint \"pb_pred\"");
+    setup(&.{"INSERT INTO pb VALUES (6, true)"});
     // Durability: the change log carries a unique partial index; a
     // replica rebuilt from it enforces the same predicate.
     replica=.{};
@@ -514,6 +519,10 @@ fn indexKinds() void {
     rejects("CREATE INDEX iz_e9 ON iz USING brin(tags)",error.UndefinedObject,"data type text[] has no default operator class for access method \"brin\"");
     rejects("CREATE INDEX iz_e10 ON iz(id text_pattern_ops)",error.TypeMismatch,"operator class \"text_pattern_ops\" does not accept data type bigint");
     rejects("CREATE INDEX iz_e12 ON iz USING foo(id)",error.UndefinedObject,null);
+    // create_index.out: a hash class named for the column's default.
+    setup(&.{"CREATE TABLE hn (n name)","CREATE INDEX hn_n ON hn USING hash (n name_ops) WITH (fillfactor = 10)"});
+    rows("SELECT i.indclass::text FROM pg_index i WHERE i.indexrelid = 'hn_n'::regclass",&.{"10029"});
+    rejects("CREATE INDEX hn_e ON hn USING hash (n int4_ops)",error.TypeMismatch,"operator class \"int4_ops\" does not accept data type name");
     // Queries stay exact over catalog-only indexes (they are never used).
     setup(&.{"INSERT INTO ix(id, username, slug, tags, doc) VALUES (1,'abc','x','{a,b}','{\"k\":1}'),(2,'abd','y','{c}','{\"k\":2}'),(3,'b','z','{a}',NULL)"});
     rows("SELECT id FROM ix WHERE tags @> '{a}' ORDER BY id",&.{"1","3"});

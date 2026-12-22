@@ -6447,21 +6447,6 @@ pub fn Database(comptime config: Config) type {
             return false;
         }
 
-        /// DROP ACCESS METHOD: the built-in methods are pinned (2BP01);
-        /// no other exists (42704, a NOTICE with IF EXISTS).
-        noinline fn dropAccessMethod(self: *Self, drop: P.DropAccessMethod, result: *Result) Error!void {
-            // Runs before statementHooks: the session's current role, not
-            // the previous statement's (SET SESSION AUTHORIZATION).
-            self.installRole();
-            const name = drop.name.slice();
-            for (catalog_module.access_methods) |am| if (types.same(am.name, name))
-                return self.raiseWith(error.DependentObjects).message("cannot drop access method {s} because it is required by the database system", .{am.name}).raise();
-            if (!drop.if_exists) return self.raiseWith(error.UndefinedObject).message("access method \"{s}\" does not exist", .{name}).raise();
-            self.notice(.notice).message("access method \"{s}\" does not exist, skipping", .{name}).send();
-            result.clear(0);
-            result.command = .drop_access_method;
-        }
-
         noinline fn databaseCommand(self: *Self, command: P.DatabaseCommand, result: *Result) Error!void {
             // Runs before statementHooks: check the session's current role,
             // not the previous statement's (create_role: CREATE DATABASE
@@ -6524,7 +6509,13 @@ pub fn Database(comptime config: Config) type {
         fn statementBody(self: *Self, slot: u16, source: []const u8, result: *Result, options: StatementOptions) Error!void {
             if (options.mode == .standard and self.dialect == .postgres and !options.@"resume") {
                 var list: DropList = .{};
-                if (try splitDropList(source, &list)) return self.dropList(slot, source, &list, result, options);
+                if (try splitDropList(source, &list)) {
+                    if (list.concurrently) {
+                        self.clearMessages();
+                        return self.raiseWith(error.UnsupportedStatement).message("DROP INDEX CONCURRENTLY does not support dropping multiple objects", .{}).raise();
+                    }
+                    return self.dropList(slot, source, &list, result, options);
+                }
             }
             if (!options.@"resume") self.clearMessages();
             self.activity_query = source;
@@ -6539,7 +6530,6 @@ pub fn Database(comptime config: Config) type {
             // store holds one database.
             if (options.mode == .standard and self.dialect == .postgres and !options.@"resume" and ddlLead(source)) {
                 if (P.parseDatabaseCommand(source, .{ .dialect = .postgres }) catch null) |command| return self.databaseCommand(command, result);
-                if (P.parseDropAccessMethod(source) catch null) |drop| return self.dropAccessMethod(drop, result);
             }
             // Routine statements (B11 wave 3) have their own grammar.
             const routine = options.mode == .standard and R.classify(source) != null;
@@ -7033,6 +7023,7 @@ pub fn Database(comptime config: Config) type {
                         };
                     }
                     try self.temporaryView(definition, snap);
+                    if (definition.extras.relkind == 'r' or definition.extras.relkind == 'p' or definition.extras.relkind == 'm') try self.tableAccessMethod(definition, snap);
                     const created = try self.createTable(slot, definition, snap, source);
                     if (definition.like_comments_from != 0) try self.copyLikeComments(slot, definition, snap);
                     // CREATE TABLE ... PARTITION OF: its indexes attach to
@@ -9325,6 +9316,8 @@ pub fn Database(comptime config: Config) type {
             tail_start: usize = 0,
             items: [config.drop_list_items][2]usize = undefined,
             count: usize = 0,
+            /// DROP INDEX CONCURRENTLY with several names (refused).
+            concurrently: bool = false,
         };
 
         /// Two DROP list items naming the same object: equal text, with
@@ -9415,8 +9408,8 @@ pub fn Database(comptime config: Config) type {
             list.items[list.count] = .{ item_start, last_end };
             list.count += 1;
             // PostgreSQL: "DROP INDEX CONCURRENTLY does not support dropping
-            // multiple objects" (0A000).
-            if (concurrently) return error.UnsupportedStatement;
+            // multiple objects" (0A000; RemoveObjects).
+            list.concurrently = concurrently;
             return true;
         }
 
@@ -12127,6 +12120,14 @@ pub fn Database(comptime config: Config) type {
                 .drop_tablespace => |*spec| blk: {
                     try self.dropTablespace(slot, source, spec, snap);
                     break :blk .drop_tablespace;
+                },
+                .create_access_method => |*spec| blk: {
+                    try self.createAccessMethod(slot, source, spec, snap);
+                    break :blk .create_access_method;
+                },
+                .drop_access_method => |*spec| blk: {
+                    try self.dropAccessMethods(slot, source, spec, snap);
+                    break :blk .drop_access_method;
                 },
                 .alter_foreign => |*spec| blk: {
                     try self.alterForeign(slot, source, spec, snap);
@@ -22062,6 +22063,143 @@ pub fn Database(comptime config: Config) type {
             self.objectDelete(slot, index, snap);
         }
 
+        // ---- CREATE / DROP ACCESS METHOD (round 14, near lane) ---------
+
+        /// CREATE ACCESS METHOD (CreateAccessMethod, its order of checks):
+        /// a superuser names a built-in handler of the right type. The new
+        /// method works as the handler's built-in one.
+        fn createAccessMethod(self: *Self, slot: u16, source: []const u8, spec: *const CO.AccessMethod, snap: Snapshot) Error!void {
+            var object: O.Object = .{ .kind = .access_method, .flags = if (spec.table) 't' else 'i' };
+            try object.setName(objectName(source, spec.name).slice());
+            const name = object.name.slice();
+            if (!self.privilegedRole(snap)) return self.raiseWith(error.InsufficientPrivilege).message("permission denied to create access method \"{s}\"", .{name})
+                .hint("Must be superuser to create an access method.", .{}).raise();
+            var latest = snap;
+            latest.csn = self.csn;
+            if (self.accessMethodNamed(name, latest) != null) return self.raiseWith(error.DuplicateObject).message("access method \"{s}\" already exists", .{name}).raise();
+            // lookup_am_handler_func: a function (internal) returning the
+            // type's handler pseudo-type.
+            const handler_name = objectName(source, spec.handler.name);
+            const schema = if (spec.handler.has_schema) objectName(source, spec.handler.schema) else Name{};
+            const in_catalog = !spec.handler.has_schema or types.same(schema.slice(), "pg_catalog");
+            const handler = for (catalog_module.access_methods) |am| {
+                if (in_catalog and types.same(am.handler_name, handler_name.slice())) break am;
+            } else {
+                if (spec.handler.has_schema) return self.raiseWith(error.UndefinedFunction).message("function {s}.{s}(internal) does not exist", .{ schema.slice(), handler_name.slice() }).raise();
+                return self.raiseWith(error.UndefinedFunction).message("function {s}(internal) does not exist", .{handler_name.slice()}).raise();
+            };
+            const expected: u32 = if (spec.table) 269 else 325;
+            if (handler.result != expected)
+                return self.raiseWith(error.WrongObjectType).message("function {s} must return type {s}", .{ handler.handler_name, if (spec.table) "table_am_handler" else "index_am_handler" }).raise();
+            object.grantee = handler.handler;
+            if (self.catalog_objects.pendingConflict(&object, snap)) |other| return self.objectPark(slot, other);
+            try self.reserveWrites(slot, 1);
+            _ = try self.objectInsert(slot, &object, true, snap);
+        }
+
+        const AccessMethodFound = struct { oid: u32, kind: u8, user: ?usize = null };
+
+        /// An access method by name (pg_am's AMNAME): built-in or user.
+        fn accessMethodNamed(self: *const Self, name: []const u8, snap: Snapshot) ?AccessMethodFound {
+            for (catalog_module.access_methods) |am| if (types.same(am.name, name)) return .{ .oid = am.oid, .kind = am.kind };
+            const index = self.catalog_objects.byName(.access_method, 0, name, snap) orelse return null;
+            const o = &self.catalog_objects.items[index];
+            return .{ .oid = o.oid, .kind = @intCast(o.flags), .user = index };
+        }
+
+        /// pg_class.relam of a relation with a USING method other than
+        /// heap (0: the relkind's default).
+        fn relationAccessMethod(self: *const Self, oid: u32) u32 {
+            const text = self.relSetting(oid, rel_settings.access_method_key) orelse return 0;
+            return std.fmt.parseInt(u32, text, 10) catch 0;
+        }
+
+        /// get_table_am_oid for CREATE TABLE / MATERIALIZED VIEW ... USING:
+        /// the binder's name item becomes the method's OID item (none for a
+        /// plain relation's heap). A partition without USING takes its
+        /// parent's method (DefineRelation).
+        fn tableAccessMethod(self: *Self, create: *B.Create, snap: Snapshot) Error!void {
+            const list = create.extras.reloptions.slice();
+            var bytes: [S.reloptions_capacity]u8 = undefined;
+            var next: rel_settings.Builder = .{ .out = &bytes };
+            var digits: [16]u8 = undefined;
+            if (rel_settings.find(list, rel_settings.access_method_name_key)) |name| {
+                const found = self.accessMethodNamed(name, snap) orelse
+                    return self.raiseWith(error.UndefinedObject).message("access method \"{s}\" does not exist", .{name}).raise();
+                if (found.kind != 't') return self.raiseWith(error.WrongObjectType).message("access method \"{s}\" is not of type {s}", .{ name, "TABLE" }).raise();
+                var cleared: [S.reloptions_capacity]u8 = undefined;
+                var without: rel_settings.Builder = .{ .out = &cleared };
+                try rel_settings.put(list, rel_settings.access_method_name_key, null, &without);
+                const keep = found.oid != catalog_module.heap_access_method or create.extras.relkind == 'p';
+                try rel_settings.put(without.slice(), rel_settings.access_method_key, if (keep) std.fmt.bufPrint(&digits, "{d}", .{found.oid}) catch unreachable else null, &next);
+            } else {
+                if (create.extras.parent == 0 or create.extras.partition.bound == .none or rel_settings.find(list, rel_settings.access_method_key) != null) return;
+                const inherited = self.relationAccessMethod(create.extras.parent);
+                if (inherited == 0 or inherited == catalog_module.heap_access_method) return;
+                try rel_settings.put(list, rel_settings.access_method_key, std.fmt.bufPrint(&digits, "{d}", .{inherited}) catch unreachable, &next);
+            }
+            @memcpy(create.extras.reloptions.bytes[0..next.len], next.slice());
+            create.extras.reloptions.len = @intCast(next.len);
+        }
+
+        /// DROP ACCESS METHOD (RemoveObjects): a superuser; built-in methods
+        /// are pinned; relations using a table method depend on it.
+        fn dropAccessMethods(self: *Self, slot: u16, source: []const u8, drop: *const CO.Drop, snap: Snapshot) Error!void {
+            var latest = snap;
+            latest.csn = self.csn;
+            var victims: [CO.list_capacity]usize = undefined;
+            var count: usize = 0;
+            for (drop.names[0..drop.count]) |ident| {
+                const name = objectName(source, ident);
+                const found = self.accessMethodNamed(name.slice(), latest) orelse {
+                    if (!drop.if_exists) return self.raiseWith(error.UndefinedObject).message("access method \"{s}\" does not exist", .{name.slice()}).raise();
+                    self.notice(.notice).message("access method \"{s}\" does not exist, skipping", .{name.slice()}).send();
+                    continue;
+                };
+                if (!self.privilegedRole(snap)) return self.denied("must be superuser", .{});
+                const index = found.user orelse
+                    return self.raiseWith(error.DependentObjects).message("cannot drop access method {s} because it is required by the database system", .{name.slice()}).raise();
+                victims[count] = index;
+                count += 1;
+            }
+            for (victims[0..count]) |index| {
+                const o = &self.catalog_objects.items[index];
+                if (self.catalog_objects.pendingConflict(o, snap)) |other| return self.objectPark(slot, other);
+                // Relations created USING the method, in OID order.
+                var users: [64]u32 = undefined;
+                var used: usize = 0;
+                var more: usize = 0;
+                var relations: [K.relation_rows]K.Found = undefined;
+                const visible = self.catalog.visibleRelations(latest, &relations);
+                for (relations[0..visible]) |relation| {
+                    if (relation.kind == 'S') continue;
+                    const table = &self.tables[relation.slot];
+                    if (self.relationAccessMethod(table.oid) != o.oid) continue;
+                    if (used == users.len) {
+                        more += 1;
+                        continue;
+                    }
+                    var at = used;
+                    while (at > 0 and self.tables[users[at - 1]].oid > table.oid) : (at -= 1) users[at] = users[at - 1];
+                    users[at] = @intCast(relation.slot);
+                    used += 1;
+                }
+                if (used != 0) {
+                    if (drop.cascade) return error.UnsupportedStatement;
+                    const builder = self.raiseWith(error.DependentObjects).message("cannot drop access method {s} because other objects depend on it", .{o.name.slice()});
+                    var lines: usize = 0;
+                    for (users[0..used]) |table_slot| {
+                        const table = &self.tables[table_slot];
+                        self.dependentLine(&lines, "{s} {s} depends on access method {s}", .{ relationKindName(table.relkind), table.name.slice(), o.name.slice() });
+                    }
+                    if (more != 0) self.messages.appendPrint(.detail, "\nand {d} other objects (see server log for list)", .{more});
+                    return builder.hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
+                }
+            }
+            try self.reserveWrites(slot, count);
+            for (victims[0..count]) |index| self.objectDelete(slot, index, snap);
+        }
+
         /// CREATE SERVER (CreateForeignServer: USAGE on the wrapper, here
         /// its owner or a superuser; srvoptions checked by its validator).
         fn createServer(self: *Self, slot: u16, source: []const u8, spec: *const CO.Server, snap: Snapshot) Error!void {
@@ -28553,8 +28691,10 @@ pub fn Database(comptime config: Config) type {
 
         fn classRow(sink: *X.RowSink, oid: u32, name: []const u8, namespace: u32, kind: u8, columns: usize, properties: ClassProperties) Error!void {
             const access: u32 = switch (kind) {
-                'r', 'm', 't' => catalog_module.heap_access_method,
+                'r', 'm', 't' => if (properties.access != 0) properties.access else catalog_module.heap_access_method,
                 'i', 'I' => if (properties.access != 0) properties.access else catalog_module.btree_access_method,
+                // A partitioned table has a method only when given one.
+                'p' => properties.access,
                 else => 0,
             };
             const identity: u8 = if (properties.replica != 0) properties.replica else switch (kind) { 'r', 'p', 'm' => 'd', else => 'n' };
@@ -28663,6 +28803,7 @@ pub fn Database(comptime config: Config) type {
                 .replica = if (self.relSetting(table.oid, rel_settings.replica_key)) |value| value[0] else 0,
                 .of_type = self.typedTableType(table.oid),
                 .toast = if (toast.needsToast(table.relkind, table.columns[0..table.column_count])) toast.toastOf(table.oid) else 0,
+                .access = self.relationAccessMethod(table.oid),
             };
             if (properties.partition) properties.partition_bound = try self.partitionBoundText(table, snapshot, session_values);
             if (table.relkind == 'v') properties.reloptions = try viewOptionsCell(table) else if (self.rel_options.find(table.oid).len != 0) properties.reloptions = try self.tableOptionsCell(table);
@@ -28869,10 +29010,76 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn dependencyRow(sink: *X.RowSink, class: u32, object: u32, referenced_class: u32, referenced_object: u32, referenced_subobject: i64, kind: u8) Error!void {
+            return dependencyRowSub(sink, class, object, 0, referenced_class, referenced_object, referenced_subobject, kind);
+        }
+
+        /// A pg_depend row whose dependent is a sub-object (a column).
+        fn dependencyRowSub(sink: *X.RowSink, class: u32, object: u32, subobject: i64, referenced_class: u32, referenced_object: u32, referenced_subobject: i64, kind: u8) Error!void {
             try sink.add(&.{
-                intCell(class), intCell(object), intCell(0), intCell(referenced_class),
+                intCell(class), intCell(object), intCell(subobject), intCell(referenced_class),
                 intCell(referenced_object), intCell(referenced_subobject), .{ .pg_internal_char = kind },
             });
+        }
+
+        /// pg_depend rows of a table's partitioning, inheritance and
+        /// secondary indexes: StorePartitionKey (key columns internal to
+        /// the table), StoreCatalogInheritance1 (a partition 'a' on its
+        /// parent, an inheritance child 'n') and index_create (an index
+        /// 'a' on its simply referenced columns, or the whole table
+        /// without one, then on the columns its expressions and its
+        /// predicate read; an index partition 'P' on its parent index and
+        /// 'S' on its table).
+        noinline fn relationStructureDependencies(self: *const Self, session_values: *const value_module.Session, snapshot: Snapshot, pool: *A.Pool, slot: usize, sink: *X.RowSink) Error!void {
+            const relation = CO.class_relation;
+            const table = &self.tables[slot];
+            if (table.relkind == 'p') for (table.partition.keyColumns()) |column| {
+                if (column == S.expression_key or column >= table.column_count) continue;
+                try dependencyRowSub(sink, relation, table.oid, @as(i64, column) + 1, relation, table.oid, 0, 'i');
+            };
+            var parents: [1 + S.more_parent_capacity]u32 = undefined;
+            for (S.parentsOf(table, &parents)) |parent| {
+                if (self.visibleTableSlot(parent, snapshot) == null) continue;
+                try dependencyRow(sink, relation, table.oid, relation, parent, 0, if (table.partition.bound != .none) 'a' else 'n');
+            }
+            for (table.indexes[0..table.index_count]) |*index| {
+                if (index.oid == 0) continue;
+                var simple: [config.columns]bool = @splat(false);
+                var any_simple = false;
+                for (index.keyColumns()) |column| if (column != S.expression_key and column < table.column_count) {
+                    simple[column] = true;
+                    any_simple = true;
+                };
+                for (index.includes[0..index.include_count]) |column| if (column < table.column_count) {
+                    simple[column] = true;
+                    any_simple = true;
+                };
+                if (any_simple) {
+                    for (simple[0..table.column_count], 1..) |yes, number| if (yes)
+                        try dependencyRow(sink, relation, index.oid, relation, table.oid, @intCast(number), 'a');
+                } else try dependencyRow(sink, relation, index.oid, relation, table.oid, 0, 'a');
+                if (self.indexParent(index.oid, snapshot)) |parent| {
+                    try dependencyRow(sink, relation, index.oid, relation, parent, 0, 'P');
+                    try dependencyRow(sink, relation, index.oid, relation, table.oid, 0, 'S');
+                }
+                // recordDependencyOnSingleRelExpr: the expressions, then
+                // the predicate, each its own set of columns.
+                for ([_][]const u8{ index.expressions.slice(), index.predicate.slice() }) |text| {
+                    if (text.len == 0) continue;
+                    var read: [config.columns]bool = @splat(false);
+                    var parts = std.mem.splitScalar(u8, text, 0);
+                    while (parts.next()) |part| {
+                        const mark = pool.len;
+                        defer pool.len = mark;
+                        const context: B.Context = .{ .source = part, .tables = self.tables[0..],
+                            .catalog = &self.catalog, .snapshot = snapshot, .pool = pool, .legacy = false,
+                            .dialect = .postgres, .session = session_values, .routines = &self.objects };
+                        const seen = B.generatedColumnDependencies(&context, slot) catch continue;
+                        for (seen[0..table.column_count], read[0..table.column_count]) |yes, *column| column.* = column.* or yes;
+                    }
+                    for (read[0..table.column_count], 1..) |yes, number| if (yes)
+                        try dependencyRow(sink, relation, index.oid, relation, table.oid, @intCast(number), 'a');
+                }
+            }
         }
 
         fn singleCatalogArray(data_type: DataType, value: i64) Error!V.Cell {
@@ -28983,6 +29190,17 @@ pub fn Database(comptime config: Config) type {
                         try dependencyRow(sink, constraint_class, table.primary_constraint_oid, relation, table.oid, @as(i64, column) + 1, 'a');
                     }
                 }
+                // index_constraint_create: a UNIQUE or EXCLUDE constraint's
+                // index is internal to it, the constraint 'a' on its key
+                // columns.
+                for (table.constraints[0..table.constraint_count]) |*item| {
+                    if ((item.kind != .unique and item.kind != .exclusion) or item.oid == 0) continue;
+                    const index = index_catalog.uniqueIndexOid(item.oid);
+                    if (index == 0) continue;
+                    try dependencyRow(sink, relation, index, constraint_class, item.oid, 0, 'i');
+                    for (item.keyColumns()) |column| if (column < table.column_count)
+                        try dependencyRow(sink, constraint_class, item.oid, relation, table.oid, @as(i64, column) + 1, 'a');
+                }
                 for (table.constraints[0..table.constraint_count]) |*item| {
                     if (item.kind != .foreign or item.oid == 0) continue;
                     if (self.visibleTableSlot(item.ref_oid, snapshot) == null) continue;
@@ -28995,6 +29213,7 @@ pub fn Database(comptime config: Config) type {
                     const index = self.referencedConstraintIndex(item, snapshot);
                     if (index != 0) try dependencyRow(sink, constraint_class, item.oid, relation, index, 0, 'n');
                 }
+                try self.relationStructureDependencies(session_values, snapshot, pool, found.slot, sink);
             }
             // makeOperatorDependencies: the namespace, the argument and
             // result types and the functions, except pinned (built-in)
@@ -29424,6 +29643,10 @@ pub fn Database(comptime config: Config) type {
                 for (catalog_module.access_methods) |am| {
                     try sink.add(&.{ intCell(am.oid), nameCell(am.name), .{ .regproc = am.handler }, .{ .pg_internal_char = am.kind } });
                 }
+                // CREATE ACCESS METHOD (round 14).
+                for (&self.catalog_objects.items) |*o| if (o.kind == .access_method and O.visible(o, snapshot)) {
+                    try sink.add(&.{ intCell(o.oid), nameCell(o.name.slice()), .{ .regproc = o.grantee }, .{ .pg_internal_char = @intCast(o.flags) } });
+                };
                 return true;
             }
             if (view == .pg_collation) {
@@ -40545,6 +40768,27 @@ pub fn Database(comptime config: Config) type {
                             if (spec.reindex == .table and found.index != null) return self.raiseWith(error.WrongObjectType).message("\"{s}\" is not a table or materialized view", .{identName(source, item.name).slice()}).raise();
                             if (!self.maintainPermitted(role, table, snap)) return self.raiseWith(error.InsufficientPrivilege).message("permission denied for {s} {s}", .{ if (found.index != null) "index" else "table", identName(source, item.name).slice() }).raise();
                             try self.lockTable(slot, found.table, if (spec.concurrently) .share_update_exclusive else .share);
+                            // An exclusion constraint's index is not rebuilt
+                            // concurrently (index_create's 0A000; a table's
+                            // are skipped with a WARNING each).
+                            if (spec.concurrently) for (table.constraints[0..table.constraint_count]) |*constraint| {
+                                if (constraint.kind != .exclusion) continue;
+                                if (found.index != null) {
+                                    if (std.mem.eql(u8, constraint.name.slice(), identName(source, item.name).slice()))
+                                        return self.raiseWith(error.UnsupportedStatement).message("concurrent index creation for exclusion constraints is not supported", .{}).raise();
+                                } else self.privilegeWarning("0A000", "cannot reindex exclusion constraint index \"{s}.{s}\" concurrently, skipping", .{ self.namespaceName(table.namespace), constraint.name.slice() });
+                            };
+                            // ReindexPartitions: a partitioned table or index
+                            // rebuilds its partitions in transactions of their
+                            // own (25001, with the partitioned relation as
+                            // CONTEXT).
+                            if (table.relkind == 'p' and !spec.concurrently and !self.statement_outside_block) {
+                                const index_name = identName(source, item.name);
+                                const relation: []const u8 = if (found.index != null) index_name.slice() else table.name.slice();
+                                var context_text: [2 * @as(usize, config.name_bytes) + 48]u8 = undefined;
+                                const where = std.fmt.bufPrint(&context_text, "while reindexing partitioned {s} \"{s}.{s}\"", .{ if (found.index != null) "index" else "table", self.namespaceName(table.namespace), relation }) catch "";
+                                return self.raiseWith(error.ActiveSqlTransaction).message("{s} cannot run inside a transaction block", .{if (found.index != null) "REINDEX INDEX" else "REINDEX TABLE"}).field(.context, where).raise();
+                            }
                             // ReindexTable: a plain table without indexes
                             // (its TOAST table's index counts) is a NOTICE.
                             if (found.index == null and table.relkind != 'p') {
@@ -40634,12 +40878,12 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// Whether `name` is one of the table's indexes: CREATE INDEX ones,
-        /// PRIMARY KEY / UNIQUE constraint indexes and the implicit
-        /// `<table>_pkey`.
+        /// PRIMARY KEY / UNIQUE / EXCLUDE constraint indexes and the
+        /// implicit `<table>_pkey`.
         fn namesIndex(table: *const S.Table, name: []const u8) bool {
             for (table.indexes[0..table.index_count]) |*entry| if (std.mem.eql(u8, entry.name.slice(), name)) return true;
             for (table.constraints[0..table.constraint_count]) |*constraint| {
-                if ((constraint.kind == .primary or constraint.kind == .unique) and std.mem.eql(u8, constraint.name.slice(), name)) return true;
+                if ((constraint.kind == .primary or constraint.kind == .unique or constraint.kind == .exclusion) and std.mem.eql(u8, constraint.name.slice(), name)) return true;
             }
             if (table.primary_column != null) {
                 const primary = indexName(table) catch return false;
@@ -42871,6 +43115,13 @@ pub fn Database(comptime config: Config) type {
                     var value: ControlText = .{};
                     const value_kind = try settingValue(text, set.value, &value);
                     try self.setSetting(slot, set.local, name.slice(), value_kind, value.slice());
+                    return 0;
+                },
+                // ANALYZE runs in a volatile function (transactions.out's
+                // revalidate_bug); VACUUM and the others stay refused.
+                .maintenance => |*spec| {
+                    if (read_only or spec.operation != .analyze) return error.UnsupportedStatement;
+                    try self.maintenance(slot, text, spec, snap);
                     return 0;
                 },
                 else => return error.UnsupportedStatement,
@@ -52435,10 +52686,11 @@ pub fn Database(comptime config: Config) type {
             cells[23..30].* = .{ intCell(parameters.variadic), intCell(parameters.defaults), parameters.all_types, parameters.modes, parameters.names,
                 if (parameters.defaults != 0) try E.textCell(nodeTreeReference(&reference, "ARGDEFAULTS :oid", defaults_oid)) else .null_value, .null_value };
             // Built-in routines return one value, run as invoker, have no
-            // per-routine settings, transforms or planner support callback.
+            // per-routine settings, transforms or planner support callback;
+            // proleakproof is pg_proc.dat's.
             cells[13..23].* = .{ boolCell(retset), .null_value, boolCell(definer), settings,
                 .{ .float4 = if (base[4].integer == operator_catalog.internal_language_oid) 1 else 100 },
-                .{ .float4 = if (retset) 1000 else 0 }, boolCell(leakproof), .null_value, .{ .pg_internal_char = 'u' }, .{ .regproc = 0 } };
+                .{ .float4 = if (retset) 1000 else 0 }, boolCell(leakproof or (defaults_oid == 0 and base[0] == .integer and catalog_module.leakproofBuiltin(base[0].integer))), .null_value, .{ .pg_internal_char = 'u' }, .{ .regproc = 0 } };
             try sink.add(&cells);
         }
 

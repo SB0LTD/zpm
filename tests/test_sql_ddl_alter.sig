@@ -587,7 +587,7 @@ fn dropColumnCascade() !void {
     // Foreign keys of other tables over it are dropped with CASCADE.
     try run("CREATE TABLE p(id INT PRIMARY KEY, k INT UNIQUE)");
     try run("CREATE TABLE f(x INT CONSTRAINT f_k REFERENCES p(k), y INT CONSTRAINT f_id REFERENCES p(id))");
-    try rejects("ALTER TABLE p DROP COLUMN k", error.DependentObjects, "SELECT conname FROM pg_constraint WHERE conrelid = 'f'::regclass AND contype = 'f' ORDER BY 1", "f_id;f_k");
+    try rejectsSaying("ALTER TABLE p DROP COLUMN k", error.DependentObjects, "cannot drop column k of table p because other objects depend on it", "constraint f_k on table f depends on column k of table p", "SELECT conname FROM pg_constraint WHERE conrelid = 'f'::regclass AND contype = 'f' ORDER BY 1", "f_id;f_k");
     try run("ALTER TABLE p DROP COLUMN k CASCADE");
     try expect("SELECT conname FROM pg_constraint WHERE conrelid = 'f'::regclass AND contype = 'f' ORDER BY 1", "f_id");
     try run("INSERT INTO f VALUES (99, NULL)");
@@ -1165,6 +1165,20 @@ fn foreignKeyForms() !void {
     try rejectsSaying("CREATE TABLE nfk (n numeric REFERENCES ipk)", error.TypeMismatch, "foreign key constraint \"nfk_n_fkey\" cannot be implemented", "Key columns \"n\" of the referencing table and \"id\" of the referenced table are of incompatible types: numeric and integer.", "SELECT count(*) FROM pg_class WHERE relname = 'nfk'", "0");
     try rejectsSaying("CREATE TABLE sfk (a int, CONSTRAINT c FOREIGN KEY (tableoid) REFERENCES ipk(id))", error.InvalidForeignKey, "system columns cannot be used in foreign keys", null, "SELECT count(*) FROM pg_class WHERE relname = 'sfk'", "0");
     try rejectsSaying("CREATE TABLE sfk (a oid, CONSTRAINT c FOREIGN KEY (a) REFERENCES ipk(tableoid))", error.InvalidForeignKey, "system columns cannot be used in foreign keys", null, "SELECT count(*) FROM pg_class WHERE relname = 'sfk'", "0");
+    // create_index.out: system columns in index expressions and predicates.
+    try rejectsSaying("CREATE INDEX ON ipk ((ctid >= '(1000,0)'))", error.UnsupportedStatement, "index creation on system columns is not supported", null, "SELECT count(*) FROM pg_class WHERE relname LIKE 'ipk_%' AND relkind = 'i'", "1");
+    try rejectsSaying("CREATE INDEX ON ipk (id) WHERE ctid >= '(1000,0)'", error.UnsupportedStatement, "index creation on system columns is not supported", null, "SELECT count(*) FROM pg_class WHERE relname LIKE 'ipk_%' AND relkind = 'i'", "1");
+    // create_index.out: ADD CONSTRAINT USING INDEX over a collated column
+    // or a NULLS NOT DISTINCT index.
+    try run("CREATE TABLE cwi (a int, b varchar(10))");
+    try run("CREATE UNIQUE INDEX cwi_b ON cwi (b COLLATE \"POSIX\")");
+    try rejectsSaying("ALTER TABLE cwi ADD UNIQUE USING INDEX cwi_b", error.WrongObjectType, "index \"cwi_b\" column number 1 does not have default sorting behavior", "Cannot create a primary key or unique constraint using such an index.", "SELECT count(*) FROM pg_constraint WHERE conrelid = 'cwi'::regclass", "0");
+    try run("CREATE UNIQUE INDEX cwi_e ON cwi (lower(b))");
+    try rejectsSaying("ALTER TABLE cwi ADD UNIQUE USING INDEX cwi_e", error.WrongObjectType, "index \"cwi_e\" contains expressions", "Cannot create a primary key or unique constraint using such an index.", "SELECT count(*) FROM pg_constraint WHERE conrelid = 'cwi'::regclass", "0");
+    try run("CREATE UNIQUE INDEX cwi_a ON cwi (a) NULLS NOT DISTINCT");
+    try rejectsSaying("ALTER TABLE cwi ADD PRIMARY KEY USING INDEX cwi_a", error.InvalidTableDefinition, "primary keys cannot use NULLS NOT DISTINCT indexes", null, "SELECT count(*) FROM pg_constraint WHERE conrelid = 'cwi'::regclass", "0");
+    // An anonymous record is no index column (CheckAttributeType, 42P16).
+    try rejectsSaying("CREATE INDEX ON ipk ((id + 1), (row(id, id)))", error.InvalidTableDefinition, "column \"row\" has pseudo-type record", null, "SELECT count(*) FROM pg_class WHERE relname LIKE 'ipk_%' AND relkind = 'i'", "1");
     // A self reference finds the table's own PRIMARY KEY (columns).
     try rejectsSaying("CREATE TABLE self (a int, b inet, c int, d inet, PRIMARY KEY (a, b), FOREIGN KEY (d, c) REFERENCES self)", error.TypeMismatch, "foreign key constraint \"self_d_c_fkey\" cannot be implemented", "Key columns \"d\" of the referencing table and \"a\" of the referenced table are of incompatible types: inet and integer.", "SELECT count(*) FROM pg_class WHERE relname = 'self'", "0");
     try run("CREATE TABLE self (a int, b int, c int, d int, PRIMARY KEY (a, b), FOREIGN KEY (c, d) REFERENCES self)");

@@ -303,6 +303,22 @@ fn maintenanceCommands() !void {
     const t = try db.begin();
     try failsOn(t, "VACUUM m1", error.ActiveSqlTransaction, "VACUUM cannot run inside a transaction block");
     db.abort(t);
+    // ReindexPartitions: a partitioned table or index refuses a block.
+    try exec("CREATE INDEX mp_b ON mp (b)");
+    const partitioned_index = try db.begin();
+    try failsOn(partitioned_index, "REINDEX INDEX mp_b", error.ActiveSqlTransaction, "REINDEX INDEX cannot run inside a transaction block");
+    try same(db.errorReport(error.ActiveSqlTransaction).?.text(.context), "while reindexing partitioned index \"public.mp_b\"");
+    db.abort(partitioned_index);
+    const partitioned_table = try db.begin();
+    try failsOn(partitioned_table, "REINDEX TABLE mp", error.ActiveSqlTransaction, "REINDEX TABLE cannot run inside a transaction block");
+    db.abort(partitioned_table);
+    try tagged("REINDEX INDEX mp_b", .reindex);
+    // An exclusion constraint's index: no concurrent rebuild (0A000); a
+    // table's REINDEX CONCURRENTLY skips it with a WARNING.
+    try exec("CREATE TABLE mx (c1 int, c2 int4range, EXCLUDE USING gist (c2 WITH &&))");
+    try fails("REINDEX INDEX CONCURRENTLY mx_c2_excl", error.UnsupportedStatement, "concurrent index creation for exclusion constraints is not supported");
+    try tagged("REINDEX INDEX mx_c2_excl", .reindex);
+    try tagged("REINDEX TABLE CONCURRENTLY mx", .reindex);
     const u = try db.begin();
     try failsOn(u, "REINDEX TABLE CONCURRENTLY m1", error.ActiveSqlTransaction, "REINDEX CONCURRENTLY cannot run inside a transaction block");
     db.abort(u);
@@ -608,7 +624,7 @@ fn dropLists() !void {
     try fails("SELECT g1()", error.UndefinedFunction, null);
     try exec("CREATE INDEX dc_i ON dc (id)");
     try exec("CREATE INDEX dc_j ON dc (p)");
-    try fails("DROP INDEX CONCURRENTLY dc_i, dc_j", error.UnsupportedStatement, null);
+    try fails("DROP INDEX CONCURRENTLY dc_i, dc_j", error.UnsupportedStatement, "DROP INDEX CONCURRENTLY does not support dropping multiple objects");
     try exec("DROP INDEX dc_i, dc_j");
     try exec("CREATE VIEW v1 AS SELECT * FROM dc");
     try exec("CREATE VIEW v2 AS SELECT * FROM v1");
