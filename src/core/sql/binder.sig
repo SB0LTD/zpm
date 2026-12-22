@@ -6229,6 +6229,7 @@ pub fn Binder(comptime config: types.Config) type {
         fn typeFunction(context: *const Context, scope: *const Scope, n: *ast.Node) Error!void {
             if (try selectSetBuiltin(context, scope, n)) return;
             const unqualified = n.qualifier.len == 0 and n.func != .routine;
+            if (unqualified and try userBeforeVariadicAny(context, scope, n)) return setReturningCall(context, scope, n);
             typeFunctionCall(context, scope, n) catch |err| {
                 // `typename('literal')` (func_get_detail's FUNCDETAIL_COERCION):
                 // one untyped literal argument of a function named like a
@@ -6327,6 +6328,34 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         /// A visible user routine of the call's name on the search path.
+        /// func_select_candidate: a built-in taking VARIADIC "any"
+        /// (concat, concat_ws) matches no argument exactly nor by a
+        /// preferred type, so a user function of the name that accepts
+        /// the arguments wins (polymorphism.sql's concat(text, VARIADIC
+        /// anyarray); round 14). False, the built-in's turn, otherwise.
+        noinline fn userBeforeVariadicAny(context: *const Context, scope: *const Scope, n: *ast.Node) Error!bool {
+            if (n.kind != .function or (n.func != .none and n.func != .concat and n.func != .concat_ws)) return false;
+            const func = functionName(context, n);
+            if (func != .concat and func != .concat_ws) return false;
+            if (n.window != none or n.within_group or n.order != none or n.distinct or n.star or n.c != none) return false;
+            if (!userRoutineNamed(context, n)) return false;
+            var count: usize = 0;
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) {
+                try typeExpr(context, scope, item);
+                count += 1;
+            }
+            const saved = n.func;
+            n.func = .none;
+            bindRoutineCall(context, n, count) catch |err| {
+                if (err != error.UndefinedFunction) return err;
+                n.func = saved;
+                if (context.report) |report| if (report.active and report.err == error.UndefinedFunction) report.reset();
+                return false;
+            };
+            return true;
+        }
+
         fn userRoutineNamed(context: *const Context, n: *const ast.Node) bool {
             const set = context.routines orelse return false;
             if (!context.routine_path_known) return false;
@@ -16825,7 +16854,12 @@ pub fn Binder(comptime config: types.Config) type {
                 for (params[0..chosen_count], 0..) |param, param_at| {
                     if (!polymorphic.isPolymorphic(param.oid)) continue;
                     const slot = best_match.slots[param_at];
-                    if (slot == RC.default_slot) continue;
+                    if (slot == RC.default_slot) {
+                        // func_get_detail: a DEFAULT supplies its
+                        // expression's type (round 14).
+                        if (try polyDefaultArg(context, routine, param.input)) |arg| _ = resolver.add(param.oid, arg);
+                        continue;
+                    }
                     if (slot == RC.expanded_slot) {
                         const element: u32 = if (param.oid == polymorphic.anyarray) polymorphic.anyelement else polymorphic.anycompatible;
                         for (supplied[best_match.expand_from..count]) |arg| _ = resolver.add(element, RC.polyArg(arg));
@@ -16923,6 +16957,23 @@ pub fn Binder(comptime config: types.Config) type {
                     break;
                 }
             }
+        }
+
+        /// The type a polymorphic input's DEFAULT expression has (null:
+        /// unknown, as an untyped literal).
+        noinline fn polyDefaultArg(context: *const Context, routine: *const RC.Routine, input: usize) Error!?polymorphic.Arg {
+            if (input >= routine.arg_count or input < routine.arg_count - routine.default_count) return null;
+            const text = routine.defaultText(input);
+            if (text.len == 0) return null;
+            var sub = context.*;
+            sub.column_reads = null;
+            sub.source = text;
+            const id = P.parseExpression(text, context.pool) catch return null;
+            const scope: Scope = .{};
+            typeExpr(&sub, &scope, id) catch return null;
+            const n = sub.node(id);
+            if (n.ty == .unknown) return null;
+            return polymorphic.known(n.ty, n.typmod);
         }
 
         /// The concrete value type of polymorphic signature type `oid`

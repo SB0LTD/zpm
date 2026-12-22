@@ -942,6 +942,59 @@ fn section_r13() !void {
     });
 }
 
+/// Round 14 (plpgsql lane): standard_conforming_strings off inside
+/// PL/pgSQL (plpgsql.sql strtest), a user concat(text, VARIADIC anyarray)
+/// before the built-in, a polymorphic DEFAULT's type (polymorphism.sql).
+fn section_r14() !void {
+    try reset();
+    try steps(0, &.{
+        .{ "SET standard_conforming_strings = off", "C:SET" },
+        .{ "CREATE FUNCTION r14_str() RETURNS text AS $$\nbegin\n  raise notice 'foo\\\\bar\\041baz';\n  return 'foo\\\\bar\\041baz';\nend\n$$ LANGUAGE plpgsql", "C:CREATE FUNCTION" },
+        .{ "SELECT r14_str()", "T:r14_str/25;foo\\bar!baz C:SELECT 1" },
+        .{ "SET standard_conforming_strings = on", "C:SET" },
+        .{ "CREATE FUNCTION concat(text, VARIADIC anyarray) RETURNS text AS $$ select array_to_string($2, $1); $$ LANGUAGE sql IMMUTABLE STRICT", "C:CREATE FUNCTION" },
+        .{ "SELECT concat('%', 1, 2, 3, 4, 5)", "T:concat/25;1%2%3%4%5 C:SELECT 1" },
+        .{ "SELECT concat('|', 'a'::text, 'b', 'c')", "T:concat/25;a|b|c C:SELECT 1" },
+        .{ "SELECT concat('|', VARIADIC array[1,2,33])", "T:concat/25;1|2|33 C:SELECT 1" },
+        .{ "DROP FUNCTION concat(text, anyarray)", "C:DROP FUNCTION" },
+        .{ "SELECT concat('|', 'a', 'b')", "T:concat/25;|ab C:SELECT 1" },
+        .{ "CREATE FUNCTION r14_dfunc(anyelement = 'World'::text) RETURNS text AS $$ select 'Hello, ' || $1::text; $$ LANGUAGE sql", "C:CREATE FUNCTION" },
+        .{ "SELECT r14_dfunc()", "T:r14_dfunc/25;Hello, World C:SELECT 1" },
+        .{ "SELECT r14_dfunc(0)", "T:r14_dfunc/25;Hello, 0 C:SELECT 1" },
+        .{ "SET check_function_bodies = off", "C:SET" },
+        .{ "CREATE FUNCTION r14_empty(anyelement) RETURNS anyarray LANGUAGE sql AS ''", "C:CREATE FUNCTION" },
+        .{ "SELECT r14_empty(0)", "E:42P13" },
+        .{ "RESET check_function_bodies", "C:RESET" },
+        .{ "CREATE FUNCTION r14_v5(a int) RETURNS SETOF void LANGUAGE sql AS $$ SELECT generate_series(1, a) $$ STABLE", "C:CREATE FUNCTION" },
+        .{ "SELECT * FROM r14_v5(3)", "T:r14_v5/2278 C:SELECT 0" },
+        // suppress_redundant_updates_trigger (triggers.sql min_updates;
+        // a 34-byte name: here, where names hold 63 bytes).
+        .{ "CREATE TABLE r14_min (f1 text, f2 int, f3 int)", "C:CREATE TABLE" },
+        .{ "INSERT INTO r14_min VALUES ('a', 1, 2), ('b', '2', null)", "C:INSERT 0 2" },
+        .{ "CREATE TRIGGER z_min_update BEFORE UPDATE ON r14_min FOR EACH ROW EXECUTE PROCEDURE suppress_redundant_updates_trigger()", "C:CREATE TRIGGER" },
+        .{ "UPDATE r14_min SET f1 = f1", "C:UPDATE 0" },
+        .{ "UPDATE r14_min SET f2 = f2 + 1", "C:UPDATE 2" },
+        .{ "UPDATE r14_min SET f3 = 2 WHERE f3 is null", "C:UPDATE 1" },
+        .{ "SELECT * FROM r14_min ORDER BY f1", "T:f1/25,f2/23,f3/23;a|2|2;b|3|2 C:SELECT 2" },
+        .{ "SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'z_min_update'", "T:pg_get_triggerdef/25;CREATE TRIGGER z_min_update BEFORE UPDATE ON public.r14_min FOR EACH ROW EXECUTE FUNCTION suppress_redundant_updates_trigger() C:SELECT 1" },
+        .{ "CREATE TRIGGER r14_after AFTER UPDATE ON r14_min FOR EACH ROW EXECUTE FUNCTION suppress_redundant_updates_trigger()", "C:CREATE TRIGGER" },
+        .{ "UPDATE r14_min SET f2 = f2 + 1", "E:39P01" },
+        .{ "DROP TABLE r14_min", "C:DROP TABLE" },
+        .{ "CREATE TABLE r14ev1 (id int PRIMARY KEY)", "C:CREATE TABLE" },
+        .{ "CREATE TABLE r14ev (a int, b text DEFAULT 'x', c int CHECK (c > 0) REFERENCES r14ev1 DEFAULT 42)", "C:CREATE TABLE" },
+        .{ "CREATE INDEX r14ev_idx ON r14ev (b)", "C:CREATE INDEX" },
+        .{ "CREATE TABLE r14evlog (n serial, line text)", "C:CREATE TABLE" },
+        .{ "CREATE FUNCTION r14_drop() RETURNS event_trigger LANGUAGE plpgsql AS $$\nDECLARE r record;\nBEGIN\n  FOR r IN SELECT * FROM pg_event_trigger_dropped_objects() LOOP\n    IF r.original OR r.normal THEN\n      INSERT INTO r14evlog (line) VALUES (r.object_type || ':' || r.object_identity || ':' || r.original || ':' || r.normal);\n    END IF;\n  END LOOP;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "CREATE EVENT TRIGGER r14_drop ON sql_drop EXECUTE FUNCTION r14_drop()", "C:CREATE EVENT TRIGGER" },
+        .{ "ALTER TABLE r14ev DROP COLUMN c", "C:ALTER TABLE" },
+        .{ "ALTER TABLE r14ev ALTER COLUMN b DROP DEFAULT", "C:ALTER TABLE" },
+        .{ "DROP INDEX r14ev_idx", "C:DROP INDEX" },
+        .{ "ALTER TABLE r14ev ADD COLUMN d int", "C:ALTER TABLE" },
+        .{ "DROP EVENT TRIGGER r14_drop", "C:DROP EVENT TRIGGER" },
+        .{ "SELECT string_agg(line, ';' ORDER BY n) FROM r14evlog", "T:string_agg/25;table column:public.r14ev.c:true:false;table constraint:r14ev_c_check on public.r14ev:false:true;default value:for public.r14ev.b:true:false;index:public.r14ev_idx:true:false C:SELECT 1" },
+    });
+}
+
 pub fn main() !void {
     try section_cursors();
     try section_refcursor();
@@ -960,6 +1013,7 @@ pub fn main() !void {
     try section_portal_setup();
     try section_r11_records();
     try section_r13();
+    try section_r14();
     try check(replayed != 0);
     std.debug.print("plpgsql contract: {d} assertions, {d} records replayed\n", .{ assertions, replayed });
 }

@@ -24640,6 +24640,43 @@ pub fn Database(comptime config: Config) type {
         /// policy has its table's schema.
         noinline fn identifyObjectAs(self: *Self, classoid: u32, oid: u32, sub: i32, snap: Snapshot, out: []u8, raw_name: bool, event: bool) Error!?usize {
             var w: CatalogTextWriter = .{ .out = out, .quote_all = self.session.quote_all_identifiers };
+            // A column default (pg_attrdef) or a table constraint, as
+            // sql_drop reports them (round 14; pg_identify_object still
+            // answers NULL for them, and a domain's constraint is below).
+            if (event and (classoid == catalog_module.attrdef_catalog or classoid == CO.class_constraint)) if (self.tablePart(classoid, oid, snap)) |part| {
+                const table = &self.tables[part.slot];
+                const schema = self.namespaceNameOrTemp(table.namespace);
+                const default_value = classoid == catalog_module.attrdef_catalog;
+                w.add(if (default_value) "default value" else "table constraint");
+                identityEnd(&w);
+                w.add(schema);
+                identityEnd(&w);
+                identityEnd(&w);
+                if (default_value) {
+                    w.add("for ");
+                    w.ident(schema);
+                    w.add(".");
+                    w.ident(table.name.slice());
+                    w.add(".");
+                    w.ident(part.name.slice());
+                } else {
+                    w.ident(part.name.slice());
+                    w.add(" on ");
+                    w.ident(schema);
+                    w.add(".");
+                    w.ident(table.name.slice());
+                }
+                identityEnd(&w);
+                w.add(schema);
+                w.add("\x1f");
+                w.add(table.name.slice());
+                w.add("\x1f");
+                w.add(part.name.slice());
+                identityEnd(&w);
+                identityEnd(&w);
+                if (w.shortened) return error.TextCapacity;
+                return w.len;
+            };
             switch (classoid) {
                 CO.class_relation => {
                     var primary: Name = undefined;
@@ -24674,7 +24711,10 @@ pub fn Database(comptime config: Config) type {
                     identityEnd(&w);
                     w.add(if (event) schema else self.namespaceName(identity.namespace));
                     identityEnd(&w);
-                    if (raw_name) w.add(identity.name) else w.ident(identity.name);
+                    // EventTriggerSQLDropAddObject names no column (NULL).
+                    if (!(event and column.len != 0)) {
+                        if (raw_name) w.add(identity.name) else w.ident(identity.name);
+                    }
                     identityEnd(&w);
                     w.ident(schema);
                     w.add(".");
@@ -24937,6 +24977,32 @@ pub fn Database(comptime config: Config) type {
             }
             if (w.shortened) return error.TextCapacity;
             return w.len;
+        }
+
+        const TablePart = struct { slot: usize, name: Name };
+
+        /// The table (visible to `snap`) holding a column default
+        /// (pg_attrdef OID; the column's name) or a constraint (its name).
+        fn tablePart(self: *const Self, classoid: u32, oid: u32, snap: Snapshot) ?TablePart {
+            if (oid == 0) return null;
+            var relations: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(snap, &relations);
+            for (relations[0..count]) |found| {
+                if (found.kind == 'S' or found.kind == 'n') continue;
+                const table = &self.tables[found.slot];
+                if (classoid == catalog_module.attrdef_catalog) {
+                    for (table.columns[0..table.column_count]) |*column| if (column.default_oid == oid) return .{ .slot = found.slot, .name = column.name };
+                    continue;
+                }
+                if (table.primary_constraint_oid == oid and S.keyed(table)) return .{ .slot = found.slot, .name = indexName(table) catch continue };
+                for (table.constraints[0..table.constraint_count]) |*constraint| {
+                    if (constraint.kind != .primary and constraint.oid == oid) return .{ .slot = found.slot, .name = constraint.name };
+                }
+                for (table.columns[0..table.column_count], 1..) |*column, attnum| {
+                    if (column.not_null and notNullOid(table, attnum) == oid) return .{ .slot = found.slot, .name = B.notNullName(table.name, column) };
+                }
+            }
+            return null;
         }
 
         /// The pieces of a pg_get_object_address call, decoded from the
@@ -31524,7 +31590,8 @@ pub fn Database(comptime config: Config) type {
                 const slot = self.visibleTableSlot(trigger.table_oid, snapshot) orelse return null;
                 const table = &self.tables[slot];
                 const on_table = if (clone) |found| &self.tables[found.table] else table;
-                const routine_slot = self.objects.routineByOid(trigger.function_oid, snapshot) orelse return null;
+                const builtin_function = trigger.function_oid == tg.suppress_redundant_updates_oid;
+                const routine_slot = if (builtin_function) 0 else self.objects.routineByOid(trigger.function_oid, snapshot) orelse return null;
                 const routine = &self.objects.routines[routine_slot];
                 var text: CatalogTextWriter = .{ .out = out, .quote_all = scope.session.quote_all_identifiers };
                 text.add(if (trigger.constraint) "CREATE CONSTRAINT TRIGGER " else "CREATE TRIGGER ");
@@ -31589,11 +31656,15 @@ pub fn Database(comptime config: Config) type {
                     text.add(") ");
                 }
                 text.add("EXECUTE FUNCTION ");
-                if (!scope.session.public_schema_on_path) {
-                    text.ident(self.namespaceName(routine.namespace));
-                    text.add(".");
+                if (builtin_function) {
+                    text.ident("suppress_redundant_updates_trigger");
+                } else {
+                    if (!scope.session.public_schema_on_path) {
+                        text.ident(self.namespaceName(routine.namespace));
+                        text.add(".");
+                    }
+                    text.ident(routine.name.slice());
                 }
-                text.ident(routine.name.slice());
                 text.add("(");
                 for (0..trigger.nargs) |index| {
                     if (index != 0) text.add(", ");
@@ -35351,6 +35422,16 @@ pub fn Database(comptime config: Config) type {
                 if (found.kind != 'S' and self.tables[found.slot].oid == oid) return found.slot;
             }
             return null;
+        }
+
+        /// A sequence with this OID is visible to `snap`.
+        fn visibleSequenceOid(self: *const Self, oid: u32, snap: Snapshot) bool {
+            var relations: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(snap, &relations);
+            for (relations[0..count]) |found| {
+                if (found.kind == 'S' and self.seqs[found.slot].oid == oid) return true;
+            }
+            return false;
         }
 
         const KeyLookup = union(enum) { found: u32, missing, wait: u16 };
@@ -41979,11 +42060,18 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// Syntax of a routine expression (CREATE FUNCTION / DO validation).
+        /// A PL/pgSQL expression's parse: literals as long as the value
+        /// heap allows, '...' as standard_conforming_strings says (SPI
+        /// parses the expression's query; round 14).
+        fn routineParse(self: *const Self, source: []const u8, start: usize, end: usize, pool: *A.Pool) Error!u16 {
+            return P.parseExpressionAtWith(source, start, end, pool, .{ .literal_limit = self.literalLimit(), .standard_strings = !self.session.nonstandard_strings });
+        }
+
         pub fn routineCheck(self: *Self, source: []const u8, start: usize, end: usize) Error!void {
             const pool = self.workspace.pool();
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
-            _ = P.parseExpressionAt(source, start, end, pool) catch |err| {
+            _ = self.routineParse(source, start, end, pool) catch |err| {
                 // PL/pgSQL expressions are `SELECT expr`: FROM, WHERE and
                 // the rest of a query may follow (round 2).
                 if (err != error.Syntax) return err;
@@ -42051,7 +42139,7 @@ pub fn Database(comptime config: Config) type {
             const pool = self.workspace.pool();
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
-            const id = P.parseExpressionAt(source, start, end, pool) catch |err| {
+            const id = self.routineParse(source, start, end, pool) catch |err| {
                 // `expr FROM ... WHERE ...`: the expression is a query
                 // (exec_eval_expr runs `SELECT expr`; round 2).
                 if (err != error.Syntax) return err;
@@ -42081,7 +42169,7 @@ pub fn Database(comptime config: Config) type {
             const pool = self.workspace.pool();
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
-            const id = P.parseExpressionAt(source, start, end, pool) catch |err| {
+            const id = self.routineParse(source, start, end, pool) catch |err| {
                 if (err == error.Syntax) return null;
                 return err;
             };
@@ -42194,8 +42282,8 @@ pub fn Database(comptime config: Config) type {
             const pool = self.workspace.pool();
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
-            const tree = try P.parseExpressionAt(source, place.start, place.end, pool);
-            const assigned = try P.parseExpressionAt(source, value.start, value.end, pool);
+            const tree = try self.routineParse(source, place.start, place.end, pool);
+            const assigned = try self.routineParse(source, value.start, value.end, pool);
             for (pool.nodes[mark.len..pool.len]) |*n| {
                 const reads = switch (n.kind) {
                     .scalar_subquery, .exists_subquery, .in_subquery => true,
@@ -42220,8 +42308,8 @@ pub fn Database(comptime config: Config) type {
             const pool = self.workspace.pool();
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
-            const a = try P.parseExpressionAt(source, left.start, left.end, pool);
-            const b = try P.parseExpressionAt(source, right.start, right.end, pool);
+            const a = try self.routineParse(source, left.start, left.end, pool);
+            const b = try self.routineParse(source, right.start, right.end, pool);
             const id = try pool.add(.{ .kind = .binary, .op = .eq, .a = a, .b = b });
             const column: V.Column = .{ .data_type = .boolean };
             const cell = try self.routineValue(frame, source, id, mark.len, &column, null);
@@ -44142,6 +44230,7 @@ pub fn Database(comptime config: Config) type {
                 var interpreter: Interp = .{ .host = self, .source = definition.body.slice(), .frame = &frame, .purpose = purpose, .void_result = definition.return_oid == tg.void_oid or event or definition.out_count != 0 or definition.retset, .retset = definition.retset };
                 interpreter.output_count = definition.out_count;
                 interpreter.body_at = body_at;
+                if (self.session.nonstandard_strings and body_at != 0) self.routineStringWarnings(definition.body.slice(), body_at - 1);
                 return interpreter.execute(.check) catch |err| {
                     if (interpreter.compile_line != 0 and self.messages.describes(err)) {
                         var line: [config.name_bytes + 80]u8 = undefined;
@@ -44315,6 +44404,17 @@ pub fn Database(comptime config: Config) type {
         fn typeDisplayName(ty: types.Type) []const u8 {
             if (ty == .unknown) return "unknown";
             return types.sqlTypeName(types.dataTypeOf(ty));
+        }
+
+        /// A SQL function with no statements called for a value: its
+        /// declared result (a polymorphic one resolved) has no final query.
+        noinline fn emptySqlBody(self: *Self, definition: *const RC.Routine, result_column: *const V.Column) Error {
+            var type_name: [type_text_bytes]u8 = undefined;
+            const shown = if (polymorphic.isPolymorphic(definition.return_oid)) typeDisplayName(types.typeOfData(result_column.data_type)) else self.signatureTypeName(definition.return_oid, &type_name) catch "record";
+            var context_text: [config.name_bytes + 32]u8 = undefined;
+            const context = std.fmt.bufPrint(&context_text, "SQL function \"{s}\" during startup", .{definition.name.slice()}) catch "";
+            return self.raiseWith(error.InvalidFunctionDefinition).message("return type mismatch in function declared to return {s}", .{shown})
+                .detail("Function's final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING.", .{}).field(.context, context).raise();
         }
 
         /// check_sql_fn_retval's 42P13 (round 2, routines lane).
@@ -45314,6 +45414,12 @@ pub fn Database(comptime config: Config) type {
                 _ = try self.sqlFunctionBody(&frame, text_body, &result_column, true, index);
                 return emit(sink, &row);
             }
+            // SETOF void: the statements run, no row comes back (fmgr_sql
+            // discards a void function's rows; round 14).
+            if (routine.return_oid == tg.void_oid) {
+                _ = try self.sqlFunctionBody(&frame, text_body, &result_column, true, index);
+                return;
+            }
             // SQL: one `SELECT expression, ...`; other bodies that are not
             // inlined run their statements nested (B11 wave 4).
             const columns: usize = if (routine.out_count != 0) routine.out_count else 1;
@@ -45700,6 +45806,9 @@ pub fn Database(comptime config: Config) type {
                 number += 1;
                 _ = try self.sqlFunctionStatement(frame, text_body[span.start..span.end], &last, routine, number);
             }
+            // A body without statements (check_function_bodies was off):
+            // check_sql_fn_retval at the call's startup (42P13; round 14).
+            if (number == 0 and !void_result) if (routine) |index| return self.emptySqlBody(&self.objects.routines[index], result_column);
             if (void_result or last.rows == 0 or last.count == 0) return .null_value;
             // A composite result from the final row's columns (composite lane).
             if (result_column.data_type == .record and (last.count != 1 or last.tys[0] != .record))
@@ -46180,6 +46289,9 @@ pub fn Database(comptime config: Config) type {
                 if (cursor.visit(.{ .classid = 1247, .objid = row_types.arrayTypeOf(relation.oid), .temporary = temporary })) return true;
             }
             if (found.kind != 'S') {
+                // Its column defaults and constraints (round 14: NOT NULL,
+                // then the others, the primary key's), then its indexes.
+                if (self.visitTableParts(&self.tables[found.slot], null, temporary, state.before, cursor)) return true;
                 var entries = IndexEntries.init(&self.tables[found.slot]);
                 while (entries.next()) |entry| {
                     if (cursor.visit(.{ .classid = CO.class_relation, .objid = entry.oid, .temporary = temporary })) return true;
@@ -46194,8 +46306,89 @@ pub fn Database(comptime config: Config) type {
                     cursor.visit(.{ .classid = CO.class_rewrite, .objid = item.oid, .temporary = temporary })) return true;
             }
             for (&self.catalog_objects.items) |*o| {
+                // A policy depends on its table normally (pg_depend 'n').
                 if (o.kind == .policy and o.target == relation.oid and O.visible(o, state.before) and !O.visible(o, state.after) and
-                    cursor.visit(.{ .classid = CO.class_policy, .objid = o.oid, .temporary = temporary })) return true;
+                    cursor.visit(.{ .classid = CO.class_policy, .objid = o.oid, .normal = true, .temporary = temporary })) return true;
+            }
+            return false;
+        }
+
+        /// A dropped table's column defaults, NOT NULL constraints, other
+        /// constraints and primary key constraint, as findDependentObjects
+        /// reaches them (auto dependents). With `after` (an ALTER TABLE):
+        /// only those the new version no longer has; a dropped column comes
+        /// first (the command's original object), its default and
+        /// constraints after it as normal dependents.
+        fn visitTableParts(self: *Self, before: *const S.Table, after: ?*const S.Table, temporary: bool, snap: Snapshot, cursor: *EventCursor) bool {
+            const Kept = struct {
+                fn column(table: ?*const S.Table, name: []const u8) ?*const V.Column {
+                    const other = table orelse return null;
+                    for (other.columns[0..other.column_count]) |*item| if (types.same(item.name.slice(), name)) return item;
+                    return null;
+                }
+                fn constraint(table: ?*const S.Table, oid: u32) bool {
+                    const other = table orelse return false;
+                    if (other.primary_constraint_oid == oid and S.keyed(other)) return true;
+                    for (other.constraints[0..other.constraint_count]) |*item| if (item.kind != .primary and item.oid == oid) return true;
+                    return false;
+                }
+            };
+            const altered = after != null;
+            var dropped_column = false;
+            if (altered) for (before.columns[0..before.column_count], 1..) |*column, attnum| {
+                if (Kept.column(after, column.name.slice()) != null) continue;
+                dropped_column = true;
+                if (cursor.visit(.{ .classid = CO.class_relation, .objid = before.oid, .sub = @intCast(attnum), .original = true, .temporary = temporary })) return true;
+                // Its default goes with it (auto); one reading its owned
+                // sequence is reached through that sequence (normal).
+                if (column.default_oid != 0 and cursor.visit(.{ .classid = catalog_module.attrdef_catalog, .objid = column.default_oid, .normal = self.defaultSequence(self.workspace.pool(), column, snap) != null, .temporary = temporary })) return true;
+            };
+            for (before.columns[0..before.column_count]) |*column| {
+                if (column.default_oid == 0) continue;
+                const kept = Kept.column(after, column.name.slice());
+                if (altered and (kept == null or kept.?.default_oid == column.default_oid)) continue;
+                if (cursor.visit(.{ .classid = catalog_module.attrdef_catalog, .objid = column.default_oid, .original = altered, .temporary = temporary })) return true;
+            }
+            for (before.columns[0..before.column_count], 1..) |*column, attnum| {
+                if (!column.not_null) continue;
+                const oid = notNullOid(before, attnum);
+                if (oid == 0) continue;
+                if (altered) {
+                    const kept = Kept.column(after, column.name.slice()) orelse continue;
+                    if (kept.not_null) continue;
+                }
+                if (cursor.visit(.{ .classid = CO.class_constraint, .objid = oid, .original = altered, .temporary = temporary })) return true;
+            }
+            for (before.constraints[0..before.constraint_count]) |*constraint| {
+                if (constraint.kind == .primary or constraint.oid == 0 or Kept.constraint(after, constraint.oid)) continue;
+                // With a dropped column: a CHECK's expression depends on
+                // it normally, other constraints automatically.
+                if (cursor.visit(.{ .classid = CO.class_constraint, .objid = constraint.oid, .original = altered and !dropped_column, .normal = altered and dropped_column and constraint.kind == .check, .temporary = temporary })) return true;
+            }
+            if (S.keyed(before) and before.primary_constraint_oid != 0 and !Kept.constraint(after, before.primary_constraint_oid)) {
+                if (cursor.visit(.{ .classid = CO.class_constraint, .objid = before.primary_constraint_oid, .original = altered and !dropped_column, .temporary = temporary })) return true;
+            }
+            return false;
+        }
+
+        /// ALTER TABLE's dropped parts of a table that remains (a new
+        /// version of it in `after_slot`): columns, defaults, constraints,
+        /// then indexes (DROP INDEX: the command's original object).
+        fn visitAlteredRelation(self: *Self, before_slot: usize, after_slot: usize, snap: Snapshot, cursor: *EventCursor) bool {
+            const before = &self.tables[before_slot];
+            const after = &self.tables[after_slot];
+            const temporary = self.temporaryNamespace(before.namespace);
+            if (self.visitTableParts(before, after, temporary, snap, cursor)) return true;
+            var entries = IndexEntries.init(before);
+            while (entries.next()) |entry| {
+                var kept = IndexEntries.init(after);
+                const still = while (kept.next()) |other| {
+                    if (other.oid == entry.oid) break true;
+                } else false;
+                if (still) continue;
+                // A constraint's index goes with it (internal).
+                const original = entry.constraint == null and !entry.primary;
+                if (cursor.visit(.{ .classid = CO.class_relation, .objid = entry.oid, .original = original, .temporary = temporary })) return true;
             }
             return false;
         }
@@ -46248,6 +46441,16 @@ pub fn Database(comptime config: Config) type {
             }.check;
             for (schemas) |found| {
                 if (found.kind == 'n' or inDropped(schemas, self.relationOfFound(found).namespace)) continue;
+                // A relation with a new version (ALTER TABLE, DROP INDEX,
+                // a sequence's ALTER) was not dropped: only its parts were
+                // (round 14).
+                const relation = self.relationOfFound(found);
+                if (found.kind == 'S') {
+                    if (self.visibleSequenceOid(relation.oid, state.after)) continue;
+                } else if (self.visibleTableSlot(relation.oid, state.after)) |after_slot| {
+                    if (self.visitAlteredRelation(found.slot, after_slot, state.before, cursor)) return;
+                    continue;
+                }
                 if (self.visitDroppedRelation(state, found, true, false, cursor)) return;
             }
             for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
@@ -46283,6 +46486,9 @@ pub fn Database(comptime config: Config) type {
         /// command wrote.
         noinline fn walkCommands(self: *Self, state: *const EventState, cursor: *EventCursor) Error!void {
             if (state.reindex) |spec| return self.walkReindexed(state, spec, cursor);
+            // A DROP collects no command (its objects go to sql_drop; a
+            // DROP INDEX's new table version is no command of its own).
+            if (state.tag.len > 5 and types.same(state.tag[0..5], "DROP ")) return;
             var changed: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.relationDiff(state.after, state.before, true, &changed);
             const creating = state.tag.len > 7 and types.same(state.tag[0..7], "CREATE ");
@@ -46836,6 +47042,7 @@ pub fn Database(comptime config: Config) type {
         /// variables; returns what it RETURNed.
         fn callTrigger(self: *Self, trigger: *const RC.Trigger, table_index: usize, timing: u8, row: bool, event: u8, new: ?*E.Row, old: ?*E.Row, snap: Snapshot) Error!R.Record {
             try stack_guard.check();
+            if (trigger.function_oid == tg.suppress_redundant_updates_oid) return self.suppressRedundantUpdates(table_index, timing, row, event, new, old);
             const function = self.objects.routineByOid(trigger.function_oid, snap) orelse return error.UndefinedFunction;
             const routine = &self.objects.routines[function];
             if (routine.language != 1 or routine.return_oid != tg.trigger_oid) return error.UnsupportedStatement;
@@ -46859,6 +47066,8 @@ pub fn Database(comptime config: Config) type {
             frame.variables.record_table = table;
             frame.new = new;
             frame.old = old;
+            var new_spare: E.Row = undefined;
+            if (row and event == tg.tg_delete and new == null) frame.new_spare = &new_spare;
             const first = frame.found + 1;
             frame.cells[first] = textValue(trigger.name.slice());
             frame.cells[first + 1] = textValue(if (timing == tg.tg_before) "BEFORE" else if (timing == tg.tg_instead) "INSTEAD OF" else "AFTER");
@@ -46893,6 +47102,26 @@ pub fn Database(comptime config: Config) type {
             var interpreter: Interp = .{ .host = self, .source = routine.body.slice(), .frame = &frame, .purpose = .trigger, .routine_index = function, .routine_oid = routine.oid };
             try interpreter.execute(.run);
             return interpreter.record;
+        }
+
+        /// suppress_redundant_updates_trigger (trigfuncs.c): a BEFORE ROW
+        /// UPDATE trigger that skips the update when NEW is OLD; its
+        /// checks in PostgreSQL's order and words (39P01).
+        fn suppressRedundantUpdates(self: *Self, table_index: usize, timing: u8, row: bool, event: u8, new: ?*E.Row, old: ?*E.Row) Error!R.Record {
+            const name = "suppress_redundant_updates_trigger";
+            if (event != tg.tg_update)
+                return self.raiseWith(error.RaisedCondition).message("{s}: must be called on update", .{name}).state("39P01").raise();
+            if (timing != tg.tg_before)
+                return self.raiseWith(error.RaisedCondition).message("{s}: must be called before update", .{name}).state("39P01").raise();
+            if (!row)
+                return self.raiseWith(error.RaisedCondition).message("{s}: must be called for each row", .{name}).state("39P01").raise();
+            const new_row = new orelse return .new;
+            const old_row = old orelse return .new;
+            const table = &self.tables[table_index];
+            for (0..table.column_count) |column| {
+                if (!sameCell(&new_row[column], &old_row[column])) return .new;
+            }
+            return .null_row;
         }
 
         /// The window of a firing trigger with transition tables: the
@@ -47396,11 +47625,19 @@ pub fn Database(comptime config: Config) type {
                 if (!types.same(routine.name.slice(), definition.function.slice()) or self.routineHidden(index, path[0..path_len], snap)) continue;
                 function = index;
             }
-            const routine_index = function orelse return error.UndefinedFunction;
-            const routine = &self.objects.routines[routine_index];
-            if (routine.return_oid != tg.trigger_oid or routine.kind != 'f')
-                return self.raiseWith(error.InvalidObjectDefinition).message("function {s} must return type trigger", .{routine.name.slice()}).raise();
-            if (!self.canExecuteRoutine(routine, snap)) return self.routineDenied(routine);
+            // A built-in trigger function (pg_catalog, round 14):
+            // suppress_redundant_updates_trigger.
+            const builtin_function = function == null and types.same(definition.function.slice(), "suppress_redundant_updates_trigger") and
+                (!definition.has_function_schema or types.same(definition.function_schema.slice(), "pg_catalog"));
+            var function_oid: u32 = tg.suppress_redundant_updates_oid;
+            if (!builtin_function) {
+                const routine_index = function orelse return error.UndefinedFunction;
+                const routine = &self.objects.routines[routine_index];
+                if (routine.return_oid != tg.trigger_oid or routine.kind != 'f')
+                    return self.raiseWith(error.InvalidObjectDefinition).message("function {s} must return type trigger", .{routine.name.slice()}).raise();
+                if (!self.canExecuteRoutine(routine, snap)) return self.routineDenied(routine);
+                function_oid = routine.oid;
+            }
             const when = source[definition.when.start..definition.when.end];
             if (when.len > config.routine_bytes) return error.TextCapacity;
             if (when.len != 0) try self.validateRecordCondition(table_index, when, definition.when.start, kind, row, true);
@@ -47437,7 +47674,7 @@ pub fn Database(comptime config: Config) type {
             const constraint_oid = if (definition.constraint) try self.takeOid() else 0;
             if (existing) |old| try self.dropObject(slot, .trigger, old, snap);
             const item = &self.objects.triggers[index];
-            item.* = .{ .oid = oid, .name = definition.name, .table_oid = table.oid, .function_oid = routine.oid, .tgtype = kind, .column_count = definition.column_count, .nargs = definition.nargs, .args_len = definition.args_len,
+            item.* = .{ .oid = oid, .name = definition.name, .table_oid = table.oid, .function_oid = function_oid, .tgtype = kind, .column_count = definition.column_count, .nargs = definition.nargs, .args_len = definition.args_len,
                 .old_table = definition.old_table, .new_table = definition.new_table, .constraint = definition.constraint, .deferrable = definition.deferrable,
                 .initially_deferred = definition.initially_deferred, .constraint_oid = constraint_oid, .constraint_relid = constraint_relid };
             @memcpy(item.columns[0..definition.column_count], columns[0..definition.column_count]);
@@ -49075,20 +49312,69 @@ pub fn Database(comptime config: Config) type {
         /// scan.l's WARNING for each '...' holding a backslash, from its
         /// first escape, at the literal (before the statement runs).
         noinline fn nonstandardStringWarnings(self: *Self, slot: u16, source: []const u8) void {
-            var setting: [16]u8 = undefined;
-            const length = self.settingText(slot, "escape_string_warning", &setting) catch return;
-            const value = setting[0..length];
-            if (value.len == 0 or value[0] == 'f' or value[0] == 'F' or value[0] == 'n' or value[0] == 'N' or value[0] == '0' or
-                (value.len >= 2 and (value[0] == 'o' or value[0] == 'O') and (value[1] == 'f' or value[1] == 'F'))) return;
+            if (!self.escapeStringWarning(slot)) return;
             var tokens: lexer.Tokenizer = .{ .source = source, .text_limit = std.math.maxInt(usize), .dialect = self.dialect, .standard_strings = false };
             while (true) {
                 const token = tokens.next() catch return;
                 if (token.kind == .end) return;
                 if (token.kind != .string or token.form != .backslash) continue;
+                self.nonstandardStringWarning(source, token, 0, true);
+            }
+        }
+
+        /// escape_string_warning is on.
+        fn escapeStringWarning(self: *Self, slot: ?u16) bool {
+            var setting: [16]u8 = undefined;
+            const length = self.settingText(slot, "escape_string_warning", &setting) catch return false;
+            const value = setting[0..length];
+            if (value.len == 0 or value[0] == 'f' or value[0] == 'F' or value[0] == 'n' or value[0] == 'N' or value[0] == '0' or
+                (value.len >= 2 and (value[0] == 'o' or value[0] == 'O') and (value[1] == 'f' or value[1] == 'F'))) return false;
+            return true;
+        }
+
+        /// CREATE FUNCTION ... LANGUAGE plpgsql with standard_conforming_strings
+        /// off: the validator's compile scans the body with the core
+        /// scanner (one WARNING per '...' holding a backslash) and parses
+        /// each SQL expression or statement once more (check_sql_expr: a
+        /// second one); a RAISE format or SQLSTATE literal is read by the
+        /// scanner only. Positions in the CREATE statement (round 14).
+        noinline fn routineStringWarnings(self: *Self, routine_text: []const u8, shift: usize) void {
+            if (!self.escapeStringWarning(null)) return;
+            var tokens: lexer.Tokenizer = .{ .source = routine_text, .text_limit = std.math.maxInt(usize), .dialect = self.dialect, .standard_strings = false };
+            var last: lexer.Token = .{};
+            var before_last: lexer.Token = .{};
+            while (true) {
+                const token = tokens.next() catch return;
+                if (token.kind == .end) return;
+                defer {
+                    before_last = last;
+                    last = token;
+                }
+                if (token.kind != .string or token.form != .backslash) continue;
+                const Words = struct {
+                    fn is(source: []const u8, word: lexer.Token, comptime wanted: []const u8) bool {
+                        return word.kind == .word and types.keyword(word.raw(source), wanted);
+                    }
+                };
+                var level = false;
+                inline for (.{ "debug", "log", "info", "notice", "warning", "exception" }) |name| {
+                    if (Words.is(routine_text, last, name)) level = true;
+                }
+                const scanner_only = Words.is(routine_text, last, "raise") or Words.is(routine_text, last, "sqlstate") or (level and Words.is(routine_text, before_last, "raise"));
+                self.nonstandardStringWarning(routine_text, token, shift, false);
+                if (!scanner_only) self.nonstandardStringWarning(routine_text, token, shift, false);
+            }
+        }
+
+        /// scan.l's WARNING for one backslash '...' literal of `source`
+        /// (which stands at `shift` in the statement).
+        fn nonstandardStringWarning(self: *Self, source: []const u8, token: lexer.Token, shift: usize, parse_time: bool) void {
+            {
                 const literal_body = source[token.start..token.end];
-                const escape = std.mem.indexOfScalar(u8, literal_body, '\\') orelse continue;
+                const escape = std.mem.indexOfScalar(u8, literal_body, '\\') orelse return;
                 const after: u8 = if (escape + 1 < literal_body.len) literal_body[escape + 1] else 0;
-                const builder = self.notice(.warning).state("22P06").parseTime().at(token.start - 1);
+                const at = self.notice(.warning).state("22P06").at(shift + token.start - 1);
+                const builder = if (parse_time) at.parseTime() else at;
                 switch (after) {
                     '\\' => builder.message("nonstandard use of \\\\ in a string literal", .{}).hint("Use the escape string syntax for backslashes, e.g., E'\\\\'.", .{}).send(),
                     '\'' => builder.message("nonstandard use of \\' in a string literal", .{}).hint("Use '' to write quotes in strings, or use the escape string syntax (E'...').", .{}).send(),

@@ -71,6 +71,9 @@ pub const void_oid: u32 = 2278;
 pub const trigger_oid: u32 = 2279;
 /// RETURNS event_trigger (event_trigger.c).
 pub const event_trigger_oid: u32 = 3838;
+/// suppress_redundant_updates_trigger (trigfuncs.c): a built-in trigger
+/// function triggers may name (round 14).
+pub const suppress_redundant_updates_oid: u32 = 1291;
 /// pg_proc.prorettype of a routine with several OUT parameters.
 pub const record_oid: u32 = 2249;
 /// The extended creation op (B11 wave 4, routines-sig lane: ops 80-84).
@@ -1834,8 +1837,11 @@ pub fn Catalog(comptime config: types.Config) type {
                         if (item.constraint_oid < 16384 or item.constraint_oid == 0xffffffff or item.constraint_oid == item.oid or overlayHas(overlay, item.constraint_oid) or context.oidTaken(item.constraint_oid)) return error.ChangeRecordConflict;
                         if (item.constraint_relid != 0 and !context.tableLive(item.constraint_relid)) return error.ChangeRecordConflict;
                     }
-                    const function = overlayFind(overlay, .routine, item.function_oid) orelse return error.ChangeRecordConflict;
-                    if (function.return_oid != trigger_oid or function.arg_count != 0) return error.ChangeRecordConflict;
+                    // suppress_redundant_updates_trigger is built in (round 14).
+                    if (item.function_oid != suppress_redundant_updates_oid) {
+                        const function = overlayFind(overlay, .routine, item.function_oid) orelse return error.ChangeRecordConflict;
+                        if (function.return_oid != trigger_oid or function.arg_count != 0) return error.ChangeRecordConflict;
+                    }
                     for (&overlay.objects) |*object| {
                         if (object.live and object.class == .trigger and object.table_oid == item.table_oid and types.same(object.name.slice(), item.name.slice())) return error.ChangeRecordConflict;
                     }
@@ -1906,7 +1912,7 @@ pub fn Catalog(comptime config: types.Config) type {
                     .cast => if (object.function_oid != 0) {
                         _ = overlayFind(overlay, .routine, object.function_oid) orelse return error.ChangeRecordConflict;
                     },
-                    .trigger => {
+                    .trigger => if (object.function_oid != suppress_redundant_updates_oid) {
                         const function = overlayFind(overlay, .routine, object.function_oid) orelse return error.ChangeRecordConflict;
                         if (function.return_oid != trigger_oid or function.arg_count != 0 or function.kind != 'f') return error.ChangeRecordConflict;
                     },

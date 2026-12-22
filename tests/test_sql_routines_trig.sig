@@ -957,6 +957,25 @@ fn roundTwelve() !void {
     try run("DROP FUNCTION r12_ret()");
 }
 
+/// Round 14 (plpgsql lane): suppress_redundant_updates_trigger
+/// (triggers.sql min_updates_test, drop_if_exists.sql).
+fn roundFourteen() !void {
+    // suppress_redundant_updates_trigger is covered by the plpgsql
+    // contract (its 34-byte name exceeds name_bytes here).
+    // A DELETE trigger assigning a field of NEW (triggers.sql
+    // parted_trigfunc): NEW becomes a row, RETURN NEW lets the delete go on.
+    try run("CREATE TABLE r14_del (a int, c text)");
+    try run("INSERT INTO r14_del VALUES (1, 'x'), (2, 'y')");
+    try run("CREATE FUNCTION r14_keep() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN new; END $$");
+    try run("CREATE TRIGGER r14_keep BEFORE DELETE ON r14_del FOR EACH ROW EXECUTE FUNCTION r14_keep()");
+    try completes("DELETE FROM r14_del WHERE a = 1", .delete, 0);
+    try run("CREATE OR REPLACE FUNCTION r14_keep() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN new.c = new.c || ' did ' || TG_OP; RETURN new; END $$");
+    try completes("DELETE FROM r14_del WHERE a = 1", .delete, 1);
+    try returns("SELECT a FROM r14_del", "2");
+    try run("DROP TABLE r14_del");
+    try run("DROP FUNCTION r14_keep()");
+}
+
 pub fn main() !void {
     try schemaStatements();
     try dynamicStatements();
@@ -972,5 +991,6 @@ pub fn main() !void {
     try roundTwoTriggers();
     try roundTwoLeftovers();
     try roundTwelve();
+    try roundFourteen();
     std.debug.print("routines-trig: {d} assertions, {d} records replayed\n", .{ assertions, records_applied });
 }
