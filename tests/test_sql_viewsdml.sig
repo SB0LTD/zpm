@@ -584,7 +584,14 @@ fn deparseRound13() !void {
     try run("CREATE TABLE r13_c (js text, i int, x jsonb DEFAULT JSON_QUERY(jsonb '[1,2]', '$[*]' WITH WRAPPER), CONSTRAINT r13_c2 CHECK (JSON_EXISTS(js::jsonb, '$.a' PASSING i + 5 AS int, i::text AS \"TXT\", array[1,2,3] as arr)), CONSTRAINT r13_c3 CHECK (JSON_VALUE(js::jsonb, '$.a' RETURNING int DEFAULT '12' ON EMPTY ERROR ON ERROR) > i), CONSTRAINT r13_c4 CHECK (JSON_QUERY(js::jsonb, '$.a' WITH CONDITIONAL WRAPPER EMPTY OBJECT ON ERROR) = jsonb '[10]'))");
     try expect("SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conname LIKE 'r13_c_' ORDER BY 1", "r13_c2|CHECK (JSON_EXISTS((js)::jsonb, '$.\"a\"' PASSING (i + 5) AS \"int\", (i)::text AS \"TXT\", ARRAY[1, 2, 3] AS arr));r13_c3|CHECK ((JSON_VALUE((js)::jsonb, '$.\"a\"' RETURNING integer DEFAULT 12 ON EMPTY ERROR ON ERROR) > i));r13_c4|CHECK ((JSON_QUERY((js)::jsonb, '$.\"a\"' RETURNING jsonb WITH CONDITIONAL WRAPPER KEEP QUOTES EMPTY OBJECT ON ERROR) = '[10]'::jsonb))");
     try expect("SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'r13_c'::regclass", "JSON_QUERY('[1, 2]'::jsonb, '$[*]' RETURNING jsonb WITH UNCONDITIONAL WRAPPER KEEP QUOTES)");
-    for ([_][]const u8{ "DROP VIEW r13_jt8", "DROP VIEW r13_jt9", "DROP VIEW r13_jtn", "DROP VIEW r13_jto", "DROP TABLE r13_s CASCADE", "DROP TABLE r13_c" }) |statement| try run(statement);
+    // XMLTABLE (get_xmltable): parenthesized operands, namespaces,
+    // DEFAULT before PATH, NOT NULL.
+    try run("CREATE VIEW r13_xt AS SELECT * FROM XMLTABLE(XMLNAMESPACES('http://x.y' AS \"Zz\"), '/Zz:rows/Zz:row' PASSING '<rows xmlns=\"http://x.y\"><row><a>10</a></row></rows>' COLUMNS a int PATH 'Zz:a')");
+    try expect("SELECT pg_get_viewdef('r13_xt'::regclass, true)", " SELECT a\n   FROM XMLTABLE(XMLNAMESPACES ('http://x.y'::text AS \"Zz\"), ('/Zz:rows/Zz:row'::text) PASSING ('<rows xmlns=\"http://x.y\"><row><a>10</a></row></rows>'::xml) COLUMNS a integer PATH ('Zz:a'::text));");
+    try run("CREATE VIEW r13_xt2 AS SELECT * FROM XMLTABLE('/r/w' PASSING '<r><w x=\"1\"/></r>' COLUMNS n FOR ORDINALITY, x int PATH '@x' NOT NULL, y text DEFAULT 'none' PATH 'y')");
+    try expect("SELECT pg_get_viewdef('r13_xt2'::regclass, true)", " SELECT n,\n    x,\n    y\n   FROM XMLTABLE(('/r/w'::text) PASSING ('<r><w x=\"1\"/></r>'::xml) COLUMNS n FOR ORDINALITY, x integer PATH ('@x'::text) NOT NULL, y text DEFAULT ('none'::text) PATH ('y'::text));");
+    try expect("SELECT * FROM r13_xt2", "1|1|none");
+    for ([_][]const u8{ "DROP VIEW r13_jt8", "DROP VIEW r13_jt9", "DROP VIEW r13_jtn", "DROP VIEW r13_jto", "DROP TABLE r13_s CASCADE", "DROP TABLE r13_c", "DROP VIEW r13_xt", "DROP VIEW r13_xt2" }) |statement| try run(statement);
 }
 
 pub fn main() !void {
