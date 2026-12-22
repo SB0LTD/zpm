@@ -591,7 +591,14 @@ fn deparseRound13() !void {
     try run("CREATE VIEW r13_xt2 AS SELECT * FROM XMLTABLE('/r/w' PASSING '<r><w x=\"1\"/></r>' COLUMNS n FOR ORDINALITY, x int PATH '@x' NOT NULL, y text DEFAULT 'none' PATH 'y')");
     try expect("SELECT pg_get_viewdef('r13_xt2'::regclass, true)", " SELECT n,\n    x,\n    y\n   FROM XMLTABLE(('/r/w'::text) PASSING ('<r><w x=\"1\"/></r>'::xml) COLUMNS n FOR ORDINALITY, x integer PATH ('@x'::text) NOT NULL, y text DEFAULT ('none'::text) PATH ('y'::text));");
     try expect("SELECT * FROM r13_xt2", "1|1|none");
-    for ([_][]const u8{ "DROP VIEW r13_jt8", "DROP VIEW r13_jt9", "DROP VIEW r13_jtn", "DROP VIEW r13_jto", "DROP TABLE r13_s CASCADE", "DROP TABLE r13_c", "DROP VIEW r13_xt", "DROP VIEW r13_xt2" }) |statement| try run(statement);
+    // XmlExpr forms (get_rule_expr): uppercase keywords, the operands
+    // coerced as transformXmlExpr does, XMLSERIALIZE's implicit length
+    // coercion shown at the top of a target.
+    try run("CREATE VIEW r13_xv1 AS SELECT xmlcomment('test'), xmlconcat('hello', 'you'), xmlelement(name element, xmlattributes (1 as \":one:\", 'deuce' as two), 'content&')");
+    try expect("SELECT pg_get_viewdef('r13_xv1'::regclass)", " SELECT xmlcomment('test'::text) AS xmlcomment, XMLCONCAT('hello'::xml, 'you'::xml) AS \"xmlconcat\", XMLELEMENT(NAME element, XMLATTRIBUTES(1 AS \":one:\", 'deuce' AS two), 'content&') AS \"xmlelement\";");
+    try run("CREATE VIEW r13_xv2 AS SELECT xmlparse(content '<abc>x</abc>'), xmlpi(name foo, 'bar'), xmlroot(xml '<foo/>', version no value, standalone yes), xmlserialize(content 'good' as char(10))");
+    try expect("SELECT pg_get_viewdef('r13_xv2'::regclass)", " SELECT XMLPARSE(CONTENT '<abc>x</abc>'::text STRIP WHITESPACE) AS \"xmlparse\", XMLPI(NAME foo, 'bar'::text) AS \"xmlpi\", XMLROOT('<foo/>'::xml, VERSION NO VALUE, STANDALONE YES) AS \"xmlroot\", (XMLSERIALIZE(CONTENT 'good'::xml AS character(10) NO INDENT))::character(10) AS \"xmlserialize\";");
+    for ([_][]const u8{ "DROP VIEW r13_jt8", "DROP VIEW r13_jt9", "DROP VIEW r13_jtn", "DROP VIEW r13_jto", "DROP TABLE r13_s CASCADE", "DROP TABLE r13_c", "DROP VIEW r13_xt", "DROP VIEW r13_xt2", "DROP VIEW r13_xv1", "DROP VIEW r13_xv2" }) |statement| try run(statement);
 }
 
 pub fn main() !void {

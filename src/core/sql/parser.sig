@@ -9345,7 +9345,11 @@ pub fn Parser(comptime config: types.Config) type {
                         } else if (try self.takeRaw("no")) {
                             if (!try self.takeRaw("indent")) return error.Syntax;
                         }
-                    } else if ((try self.takeRaw("preserve")) or (try self.takeRaw("strip"))) {
+                    } else if (try self.takeRaw("preserve")) {
+                        // Bit 2: PRESERVE WHITESPACE (ruleutils prints it).
+                        call.integer |= 4;
+                        if (!try self.takeRaw("whitespace")) return error.Syntax;
+                    } else if (try self.takeRaw("strip")) {
                         if (!try self.takeRaw("whitespace")) return error.Syntax;
                     }
                     try self.expectSymbol(.rparen);

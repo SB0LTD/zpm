@@ -2006,7 +2006,13 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 return setType(n, oid, -1);
             }
             switch (n.func) {
-                .none => {},
+                .none => if (n.qualifier.len == 0 and !n.name.quoted and !n.star and !n.distinct and n.c == none and n.window == none and
+                    types.same(self.ident(n.name).slice(), "xmlconcat"))
+                {
+                    // transformXmlExpr's IS_XMLCONCAT: the arguments as xml.
+                    n.func = .xmlconcat;
+                    return self.xmlExpr(scope, id);
+                },
                 .greatest, .least => return self.commonArgs(scope, id, n.b),
                 .array_constructor => {
                     var inputs: [32]u32 = undefined;
@@ -2041,6 +2047,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     return setType(n, R.BOOL, -1);
                 },
                 .json_query_function => return self.jsonFunction(scope, id),
+                .xmlelement, .xmlforest, .xmlpi, .xmlroot, .xmlparse, .xmlserialize => return self.xmlExpr(scope, id),
                 else => return error.UnsupportedStatement,
             }
             if (n.distinct or n.c != none) return error.UnsupportedStatement;
@@ -2193,6 +2200,57 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 }
             }
             if (self.level_refs != refs) item.lateral = true;
+        }
+
+        /// transformXmlExpr / transformXmlSerialize: XMLCONCAT's and
+        /// XMLROOT's xml argument as xml, XMLPI's and XMLPARSE's as text,
+        /// XMLROOT's version as text, XMLELEMENT's content and the named
+        /// arguments as they are; XMLSERIALIZE is text (its argument xml)
+        /// coerced to the target type.
+        fn xmlExpr(self: *Self, scope: *const Scope, id: u16) Error!void {
+            const n = self.node(id);
+            var slot: *u16 = &n.b;
+            var position: usize = 0;
+            while (slot.* != none) : (position += 1) {
+                const arg = self.node(slot.*);
+                if (arg.kind == .function and arg.func == .xml_name) {} else if (arg.kind == .function and arg.func == .xml_attribute) {
+                    try self.expr(scope, arg.b);
+                    // The name of an attribute without AS: its column's.
+                    if (arg.name.len == 0 and self.node(arg.b).kind != .column) return error.UnsupportedStatement;
+                } else {
+                    try self.expr(scope, slot.*);
+                    const target: u32 = switch (n.func) {
+                        .xmlconcat, .xmlserialize => R.XML,
+                        .xmlroot => if (position == 0) R.XML else R.TEXT,
+                        .xmlpi, .xmlparse => R.TEXT,
+                        else => 0,
+                    };
+                    if (target != 0) {
+                        const source = typeOf(self.node(slot.*));
+                        if (source != target and source != R.UNKNOWN) return error.UnsupportedStatement;
+                        try self.coerce(slot, target, -1);
+                    }
+                }
+                slot = &self.node(slot.*).next;
+            }
+            if (n.func != .xmlserialize) return setType(n, R.XML, -1);
+            // The XmlExpr is text; a coercion to the target type above it
+            // (an implicit cast, shown at the top of a target).
+            const target = try castTarget(n);
+            const typmod = castTypmod(n);
+            try setType(n, R.TEXT, -1);
+            if (target == R.TEXT and typmod < 0) return;
+            const inner = try self.pool.add(n.*);
+            self.node(inner).next = none;
+            // The XmlExpr's own `AS type` keeps the written typmod (text
+            // ignores one).
+            self.node(inner).typmod = typmod;
+            const next = n.next;
+            const relabel = R.castMethod(R.TEXT, target) != .function;
+            n.* = .{ .kind = .cast, .a = inner, .distinct = true, .symmetric = relabel, .next = next };
+            try setType(n, target, typmod);
+            n.cast_type = n.ty;
+            n.typmod = typmod;
         }
 
         /// transformJsonFuncExpr (JSON_EXISTS / JSON_VALUE / JSON_QUERY):
@@ -2824,6 +2882,10 @@ pub fn Ruleutils(comptime config: types.Config) type {
             fn function(self: *Printer, id: u16) Error!void {
                 const n = self.node(id);
                 if (n.func == .json_query_function) return self.jsonFunctionText(id);
+                switch (n.func) {
+                    .xmlconcat, .xmlelement, .xmlforest, .xmlpi, .xmlroot, .xmlparse, .xmlserialize => return self.xmlExprText(id),
+                    else => {},
+                }
                 if (n.integer == 1 and n.b == none) {
                     // SQLValueFunction.
                     try self.add(switch (n.func) {
@@ -2908,6 +2970,84 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     try self.add(" OVER ");
                     try self.windowSpec(&self.rules.pool.windows[n.window]);
                 }
+            }
+
+            /// get_rule_expr's XmlExpr: XMLCONCAT / XMLELEMENT / XMLFOREST /
+            /// XMLPARSE / XMLPI / XMLROOT / XMLSERIALIZE.
+            fn xmlExprText(self: *Printer, id: u16) Error!void {
+                const n = self.node(id);
+                try self.add(switch (n.func) {
+                    .xmlconcat => "XMLCONCAT(",
+                    .xmlelement => "XMLELEMENT(",
+                    .xmlforest => "XMLFOREST(",
+                    .xmlparse => "XMLPARSE(",
+                    .xmlpi => "XMLPI(",
+                    .xmlroot => "XMLROOT(",
+                    else => "XMLSERIALIZE(",
+                });
+                if (n.func == .xmlparse or n.func == .xmlserialize) try self.add(if (n.integer & 1 != 0) "DOCUMENT " else "CONTENT ");
+                var comma = false;
+                var attributes = false;
+                var item = n.b;
+                var position: usize = 0;
+                while (item != none) : ({
+                    item = self.node(item).next;
+                    position += 1;
+                }) {
+                    const arg = self.node(item);
+                    if (arg.kind == .function and arg.func == .xml_name) {
+                        try self.add("NAME ");
+                        const name = self.rules.ident(arg.name);
+                        try self.quote(name.slice());
+                        comma = true;
+                        continue;
+                    }
+                    if (arg.kind == .function and arg.func == .xml_attribute) {
+                        if (n.func != .xmlforest and !attributes) {
+                            if (comma) try self.add(", ");
+                            try self.add("XMLATTRIBUTES(");
+                            comma = false;
+                            attributes = true;
+                        }
+                        if (comma) try self.add(", ");
+                        try self.expr(arg.b, true);
+                        try self.add(" AS ");
+                        const name = if (arg.name.len != 0) self.rules.ident(arg.name) else self.rules.ident(self.node(arg.b).name);
+                        try self.quote(name.slice());
+                        comma = true;
+                        continue;
+                    }
+                    if (attributes) {
+                        try self.out.byte(')');
+                        attributes = false;
+                    }
+                    if (comma) try self.add(", ");
+                    if (n.func == .xmlroot and position == 1) {
+                        try self.add("VERSION ");
+                        try self.expr(item, false);
+                    } else try self.expr(item, true);
+                    comma = true;
+                }
+                if (attributes) try self.out.byte(')');
+                switch (n.func) {
+                    .xmlparse => try self.add(if (n.integer & 4 != 0) " PRESERVE WHITESPACE" else " STRIP WHITESPACE"),
+                    .xmlroot => {
+                        if (n.integer & 1 == 0) try self.add(", VERSION NO VALUE");
+                        try self.add(switch ((n.integer >> 1) & 3) {
+                            1 => ", STANDALONE YES",
+                            2 => ", STANDALONE NO",
+                            3 => ", STANDALONE NO VALUE",
+                            else => "",
+                        });
+                    },
+                    .xmlserialize => {
+                        try self.add(" AS ");
+                        try formatType(try castTarget(n), castTypmod(n), self.out);
+                        try self.add(if (n.integer & 2 != 0) " INDENT" else " NO INDENT");
+                    },
+                    else => {},
+                }
+                try self.out.byte(')');
             }
 
             /// get_rule_expr's JsonExpr: JSON_EXISTS / JSON_VALUE /
