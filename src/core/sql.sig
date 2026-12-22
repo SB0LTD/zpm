@@ -40387,7 +40387,9 @@ pub fn Database(comptime config: Config) type {
                             const name = identName(source, spec.targets[0].name);
                             const namespace = namespaceFor(&self.catalog, name.slice(), snap) orelse return self.raiseWith(error.UndefinedSchema).message("schema \"{s}\" does not exist", .{name.slice()}).raise();
                             if (!spec.concurrently and !self.statement_outside_block) return self.raiseWith(error.ActiveSqlTransaction).message("REINDEX SCHEMA cannot run inside a transaction block", .{}).raise();
-                            if (!self.ownsNamespace(namespace, snap)) return self.raiseWith(error.InsufficientPrivilege).message("must be owner of schema {s}", .{name.slice()}).raise();
+                            // The owner, or a role with pg_maintain's privileges.
+                            if (!self.ownsNamespace(namespace, snap) and !self.catalog_objects.memberOf(self.session.role, CO.role_pg_maintain, true, snap))
+                                return self.raiseWith(error.InsufficientPrivilege).message("must be owner of schema {s}", .{name.slice()}).raise();
                             // ReindexMultipleTables skips the catalogs of a
                             // concurrent run with one warning.
                             if (spec.concurrently and namespace == catalog_module.catalog_namespace)

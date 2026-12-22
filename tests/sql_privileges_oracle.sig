@@ -1448,5 +1448,17 @@ pub const programs = [_]Program{
         .{ .source = "RESET ROLE", .head = "C:RESET;Z:I", .rows = &.{} },
         .{ .source = "DROP TABLE t14", .head = "C:DROP TABLE;Z:I", .rows = &.{} },
         .{ .source = "DROP ROLE r14p_a", .head = "C:DROP ROLE;Z:I", .rows = &.{} },
+        // ReindexMultipleTables: the schema's owner or pg_maintain's privileges.
+        .{ .source = "CREATE ROLE r14p_m", .head = "C:CREATE ROLE;Z:I", .rows = &.{} },
+        .{ .source = "CREATE ROLE r14p_n", .head = "C:CREATE ROLE;Z:I", .rows = &.{} },
+        .{ .source = "GRANT pg_maintain TO r14p_m", .head = "C:GRANT ROLE;Z:I", .rows = &.{} },
+        .{ .source = "CREATE SCHEMA r14s", .head = "C:CREATE SCHEMA;Z:I", .rows = &.{} },
+        .{ .source = "SET ROLE r14p_n", .head = "C:SET;Z:I", .rows = &.{} },
+        .{ .source = "REINDEX SCHEMA r14s", .head = "E:42501;Z:I", .rows = &.{} },
+        .{ .source = "SET ROLE r14p_m", .head = "C:SET;Z:I", .rows = &.{} },
+        .{ .source = "REINDEX SCHEMA r14s", .head = "C:REINDEX;Z:I", .rows = &.{} },
+        .{ .source = "RESET ROLE", .head = "C:RESET;Z:I", .rows = &.{} },
+        .{ .source = "DROP SCHEMA r14s", .head = "C:DROP SCHEMA;Z:I", .rows = &.{} },
+        .{ .source = "DROP ROLE r14p_m, r14p_n", .head = "C:DROP ROLE;Z:I", .rows = &.{} },
     } },
 };
