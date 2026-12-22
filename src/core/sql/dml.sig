@@ -320,13 +320,8 @@ pub fn Dml(comptime config: types.Config) type {
             // (eval_const_expressions), so an out-of-range one fails before
             // any column default (nextval) runs.
             var literal: [config.columns]bool = @splat(false);
-            for (table.columns[0..table.column_count], 0..) |*column, index| {
-                // CoerceToDomain is not folded: a domain column's check runs in order.
-                if (column.default_kind == .generated or column.domain != 0 or isDefault(ctx, values[index]) or !literalValue(ctx, values[index])) continue;
-                if (comptime @TypeOf(replacement) == InsertValue) if (index == replacement.column) continue;
-                cells[index] = try storeNullable(column, try E.eval(ctx, values[index]), ctx.session);
-                literal[index] = true;
-            }
+            const skip: ?usize = if (comptime @TypeOf(replacement) == InsertValue) replacement.column else null;
+            try literalsFirst(ctx, table, values, skip, false, cells, &literal);
             for (table.columns[0..table.column_count], 0..) |*column, index| {
                 if (column.default_kind == .generated or literal[index]) continue;
                 if (comptime @TypeOf(replacement) == InsertValue) {
@@ -341,6 +336,21 @@ pub fn Dml(comptime config: types.Config) type {
             try computeGenerated(ctx, table, derived, cells);
             try requireNotNull(ctx.session, table, cells);
             try checkConstraints(ctx, table, derived, cells);
+        }
+
+        /// The literal values of an INSERT row, coerced to their columns
+        /// before anything else runs (eval_const_expressions folds them
+        /// while planning); `literal[c]` marks the cells stored. `relaxed`:
+        /// NOT NULL waits for the BEFORE ROW triggers.
+        fn literalsFirst(ctx: *E.Context, table: *const S.Table, values: *const [config.columns]u16, skip: ?usize, relaxed: bool, cells: *E.Row, literal: *[config.columns]bool) Error!void {
+            for (table.columns[0..table.column_count], 0..) |*column, index| {
+                // CoerceToDomain is not folded: a domain column's check runs in order.
+                if (column.default_kind == .generated or column.domain != 0 or isDefault(ctx, values[index]) or !literalValue(ctx, values[index])) continue;
+                if (skip) |column_index| if (column_index == index) continue;
+                const evaluated = try E.eval(ctx, values[index]);
+                cells[index] = if (relaxed) try storeRelaxed(column, evaluated, ctx.session) else try storeNullable(column, evaluated, ctx.session);
+                literal[index] = true;
+            }
         }
 
         /// store() with a NULL kept for the NOT NULL check of the whole
@@ -421,8 +431,12 @@ pub fn Dml(comptime config: types.Config) type {
         pub fn insertedRowDeferred(ctx: *E.Context, table: *const S.Table, values: *const [config.columns]u16, derived: Derived, cells: *E.Row) Error!void {
             cells.* = @splat(.null_value);
             ctx.row = null;
+            // Literal values first, as insertedRowWithValue: planning
+            // folds them before any default or BEFORE ROW trigger runs.
+            var literal: [config.columns]bool = @splat(false);
+            try literalsFirst(ctx, table, values, null, true, cells, &literal);
             for (table.columns[0..table.column_count], 0..) |*column, index| {
-                if (column.default_kind == .generated) continue;
+                if (column.default_kind == .generated or literal[index]) continue;
                 const evaluated: V.Cell = if (isDefault(ctx, values[index])) try defaultCell(ctx, table, derived, index) else try E.eval(ctx, values[index]);
                 cells[index] = try storeRelaxed(column, evaluated, ctx.session);
             }
