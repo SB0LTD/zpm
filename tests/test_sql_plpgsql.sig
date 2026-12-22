@@ -911,6 +911,11 @@ fn section_r13() !void {
         .{ "CREATE FUNCTION r13_ex() RETURNS text LANGUAGE plpgsql AS $$\nDECLARE rt r13e%rowtype; v r13et;\nBEGIN\n  EXECUTE 'SELECT * FROM r13e LIMIT 1' INTO rt;\n  EXECUTE 'SELECT 1, 2' INTO v;\n  RETURN rt.i || ',' || rt.y || ',' || v::text;\nEND $$", "C:CREATE FUNCTION" },
         .{ "SELECT r13_ex()", "T:r13_ex/25;10,15,(1,2) C:SELECT 1" },
         .{ "SELECT 'r13_nonexistent.stuffs'::regclass", "E:42P01" },
+        // text_regclass (a text value): the missing schema first (3F000).
+        .{ "SELECT 'r13_nonexistent.stuffs'::text::regclass", "E:3F000" },
+        .{ "SELECT 'public.r13_nonexistent'::text::regclass", "E:42P01" },
+        .{ "CREATE FUNCTION r14_error1(text) RETURNS text LANGUAGE sql AS $$ SELECT relname::text FROM pg_class c WHERE c.oid = $1::regclass $$", "C:CREATE FUNCTION" },
+        .{ "SELECT r14_error1('r13_nonexistent.stuffs')", "E:3F000" },
         .{ "CREATE FUNCTION r13_rw() RETURNS event_trigger LANGUAGE plpgsql AS $$\nBEGIN\n  RAISE NOTICE 'rewriting % %', pg_event_trigger_table_rewrite_oid()::regclass, pg_event_trigger_table_rewrite_reason();\nEND $$", "C:CREATE FUNCTION" },
         .{ "CREATE EVENT TRIGGER r13_rw ON table_rewrite EXECUTE FUNCTION r13_rw()", "C:CREATE EVENT TRIGGER" },
         .{ "CREATE TABLE r13rw (a int)", "C:CREATE TABLE" },

@@ -26586,13 +26586,26 @@ pub fn Database(comptime config: Config) type {
                 const schema = namespaceIdentifier(std.mem.trim(u8, text[0..dot], whitespace)) catch return error.TableNotFound;
                 const relation = namespaceIdentifier(std.mem.trim(u8, text[dot + 1 ..], whitespace)) catch return error.TableNotFound;
                 // regclassin reports the relation even when its schema is
-                // missing (42P01, regproc.sql); text_regclass's 3F000
-                // (RangeVarGetRelid without missing_ok) is not told apart
-                // here yet.
+                // missing (42P01, regproc.sql); text_regclass checks the
+                // schema first (textRegclassMissing).
                 return self.raiseWith(error.TableNotFound).message("relation \"{s}.{s}\" does not exist", .{ schema.slice(), relation.slice() }).raise();
             }
             const relation = namespaceIdentifier(std.mem.trim(u8, text, whitespace)) catch return error.TableNotFound;
             return self.raiseWith(error.TableNotFound).message("relation \"{s}\" does not exist", .{relation.slice()}).raise();
+        }
+
+        /// text_regclass's error for a name that resolves to no relation
+        /// (RangeVarGetRelid without missing_ok): LookupExplicitNamespace
+        /// reports a missing schema first (3F000; pg_temp without a
+        /// temporary schema is not checked here), then the relation (42P01).
+        noinline fn textRegclassMissing(self: *Self, text: []const u8) Error {
+            const whitespace = " \t\r\n";
+            if (regclassSeparator(text)) |dot| {
+                const schema = namespaceIdentifier(std.mem.trim(u8, text[0..dot], whitespace)) catch return error.TableNotFound;
+                if (!std.ascii.startsWithIgnoreCase(schema.slice(), "pg_temp") and namespaceFor(&self.catalog, schema.slice(), self.seq_snap) == null)
+                    return self.missingSchema(schema.slice());
+            }
+            return self.regclassMissing(text);
         }
 
         /// The first qualifier separator outside double quotes.
@@ -28093,7 +28106,7 @@ pub fn Database(comptime config: Config) type {
                     self.raiseWith(error.SequenceNotReady).message("lastval is not yet defined in this session", .{}).raise();
             }
             if (kind == .regclass) return self.regclassOid(name, called) catch |err| {
-                if (err == error.TableNotFound and called) return self.regclassMissing(name);
+                if (err == error.TableNotFound and called) return if (amount == 1) self.textRegclassMissing(name) else self.regclassMissing(name);
                 return err;
             };
             // A name no relation has: regclassin's 42P01 naming it.

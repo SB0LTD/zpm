@@ -886,7 +886,7 @@ pub fn Eval(comptime config: types.Config) type {
                 },
                 .to_regclass, .regclass_in => {
                     const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
-                    const oid = try hook.call(hook.ptr, .regclass, first.text.slice(), 0, 0, n.func == .regclass_in);
+                    const oid = try hook.call(hook.ptr, .regclass, first.text.slice(), 0, @intFromBool(n.func == .regclass_in and n.boolean), n.func == .regclass_in);
                     if (oid < 0) return .null_value;
                     return .{ .integer = oid };
                 },

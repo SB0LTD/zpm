@@ -9080,6 +9080,10 @@ pub fn Binder(comptime config: types.Config) type {
                 n.typmod = -1;
                 n.reg = reg;
                 n.constant = false;
+                // A text value (not a literal, not a name) is read by
+                // text_regclass: RangeVarGetRelid without missing_ok, so a
+                // missing schema is 3F000 before the relation's 42P01.
+                n.boolean = reg == .regclass and from == .text;
                 return;
             }
             // regproc and regprocedure are the same OID (binary coercible).
