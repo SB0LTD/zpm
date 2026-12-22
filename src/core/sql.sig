@@ -41150,6 +41150,7 @@ pub fn Database(comptime config: Config) type {
                                         self.notice(.notice).message("table \"{s}\" has no indexes to reindex", .{table.name.slice()}).send();
                                 }
                             }
+                            if (spec.verbose and table.relkind != 'p') self.reindexVerbose(table, if (found.index != null) identName(source, item.name).slice() else null, spec.concurrently);
                         },
                         .schema => {
                             const name = identName(source, spec.targets[0].name);
@@ -41199,6 +41200,49 @@ pub fn Database(comptime config: Config) type {
                 },
             }
             self.outcome = .{ .command = tag, .noop = true };
+        }
+
+        /// REINDEX (VERBOSE): reindex_index's INFO per index rebuilt (the
+        /// table's in OID order, then its TOAST table's index); a
+        /// concurrent rebuild names each index with its schema
+        /// (ReindexRelationConcurrently). The resource-usage DETAIL is
+        /// not reported.
+        fn reindexVerbose(self: *Self, table: *const S.Table, index_name: ?[]const u8, concurrently: bool) void {
+            const schema = self.namespaceName(table.namespace);
+            if (index_name) |name| {
+                if (concurrently)
+                    self.notice(.info).message("index \"{s}.{s}\" was reindexed", .{ schema, name }).send()
+                else
+                    self.notice(.info).message("index \"{s}\" was reindexed", .{name}).send();
+                return;
+            }
+            var after: u32 = 0;
+            while (true) {
+                var next: ?IndexEntry = null;
+                var entries = IndexEntries.init(table);
+                while (entries.next()) |entry| {
+                    if (entry.oid <= after) continue;
+                    // An exclusion constraint's index is skipped by a
+                    // concurrent rebuild (with its WARNING).
+                    if (concurrently) if (entry.constraint) |constraint| if (constraint.kind == .exclusion) continue;
+                    if (next) |earlier| if (entry.oid >= earlier.oid) continue;
+                    next = entry;
+                }
+                const entry = next orelse break;
+                after = entry.oid;
+                if (concurrently)
+                    self.notice(.info).message("index \"{s}.{s}\" was reindexed", .{ schema, entry.name }).send()
+                else
+                    self.notice(.info).message("index \"{s}\" was reindexed", .{entry.name}).send();
+            }
+            if (toast.needsToast(table.relkind, table.columns[0..table.column_count])) {
+                var buffer: [40]u8 = undefined;
+                const name = toast.toastIndexName(&buffer, table.oid);
+                if (concurrently)
+                    self.notice(.info).message("index \"pg_toast.{s}\" was reindexed", .{name}).send()
+                else
+                    self.notice(.info).message("index \"{s}\" was reindexed", .{name}).send();
+            }
         }
 
         /// The relation (and index) a REINDEX INDEX / TABLE names.
