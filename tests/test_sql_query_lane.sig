@@ -454,6 +454,18 @@ fn queryLane16() !void {
     try check(std.mem.eql(u8, db.messages.text(.detail), "CTE \"c16\" is below the aggregate's semantic level."));
     // A WITH query of the sub-select itself is its own.
     try rows("SELECT (SELECT count((WITH c16(x) AS (SELECT 1) SELECT x FROM c16)) FROM g) AS n", &.{"3"});
+    // ROWS FROM: each function its own column definition list
+    // (rangefuncs.sql getrngfunc7 / vw_rngfunc).
+    try db.execute("CREATE FUNCTION rf16(int) RETURNS SETOF record AS $$ SELECT $1, 'a'::text UNION ALL SELECT $1 + 1, 'b' $$ LANGUAGE sql", &result);
+    try rows("SELECT * FROM ROWS FROM(rf16(1) AS (x int, y text), generate_series(1, 3)) WITH ORDINALITY AS t(a, b, c, n)", &.{ "1|a|1|1", "2|b|2|2", "NULL|NULL|3|3" });
+    try rows("SELECT y, x FROM ROWS FROM(generate_series(1, 2), rf16(5) AS (x int, y text))", &.{ "a|5", "b|6" });
+    try fails("SELECT * FROM ROWS FROM(generate_series(1, 2), generate_series(1, 3)) AS t(x int, y int)", "ROWS FROM() with multiple functions cannot have a column definition list", "x int", "Put a separate column definition list for each function inside ROWS FROM().");
+    try fails("SELECT * FROM ROWS FROM(generate_series(1, 2) AS (x int), rf16(1) AS (x int, y text))", "a column definition list is only allowed for functions returning \"record\"", "x int)", null);
+    try db.execute("CREATE VIEW rfv16 AS SELECT * FROM ROWS FROM(rf16(1) AS (x int, y text), generate_series(1, 3)) WITH ORDINALITY AS t(a, b, c, n)", &result);
+    try rows("SELECT a, c, n FROM rfv16 WHERE n = 2", &.{"2|2|2"});
+    try rows("SELECT pg_get_viewdef('rfv16')", &.{" SELECT a,\n    b,\n    c,\n    n\n   FROM ROWS FROM(rf16(1) AS (x integer, y text), generate_series(1, 3)) WITH ORDINALITY t(a, b, c, n);"});
+    try db.execute("DROP VIEW rfv16", &result);
+    try db.execute("DROP FUNCTION rf16(int)", &result);
 }
 
 pub fn main() !void {

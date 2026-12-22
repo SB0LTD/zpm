@@ -22289,6 +22289,11 @@ pub fn Binder(comptime config: types.Config) type {
         /// in order, then ORDINALITY.
         fn bindRowsFrom(context: *const Context, scope: *Scope, item: *const Ast.FromItem, env: ?*const CteEnv) Error!u16 {
             const plans = plansOf(context);
+            // transformRangeFunction: one list for ROWS FROM's functions
+            // (before any function is analyzed).
+            if (item.column_aliases != none and context.node(item.column_aliases).boolean)
+                return failAt(context, error.Syntax, identStart(context.node(item.column_aliases).name)).message("ROWS FROM() with multiple functions cannot have a column definition list", .{})
+                    .hint("Put a separate column definition list for each function inside ROWS FROM().", .{}).raise();
             var children: [rows_from_functions]u16 = undefined;
             var count: usize = 0;
             var call = item.function;
@@ -22302,8 +22307,23 @@ pub fn Binder(comptime config: types.Config) type {
                 if (call != item.function) single.schema = if (context.node(call).qualifier.len != 0) context.node(call).qualifier else null;
                 single.ordinality = false;
                 single.alias = null;
-                single.column_aliases = none;
+                // The call's own column definition list (parser: its `a`).
+                single.column_aliases = context.node(call).a;
+                context.node(call).a = none;
                 children[count] = try bindTableFunction(context, scope, &single, env);
+                if (single.column_aliases != none) {
+                    const child = &plans.items[children[count]];
+                    // A column definition list belongs to a function
+                    // returning record only (42601, at the list).
+                    if (child.series != .json_set and !(child.series == .routine and anonymousRecordCall(context, child.function)))
+                        return failAt(context, error.Syntax, identStart(context.node(single.column_aliases).name)).message("a column definition list is only allowed for functions returning \"record\"", .{}).raise();
+                    var alias = single.column_aliases;
+                    var column: usize = 0;
+                    while (alias != none and column < child.count) : (alias = context.node(alias).next) {
+                        child.names[column] = toName(context, context.node(alias).name);
+                        column += 1;
+                    }
+                }
                 count += 1;
                 call = next;
             }
