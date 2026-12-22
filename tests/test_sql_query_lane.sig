@@ -255,6 +255,17 @@ fn recursiveForms() !void {
     try fails("WITH RECURSIVE t(n) AS (VALUES ('01'::varbit) UNION SELECT n || '10'::varbit FROM t WHERE n < '100'::varbit) SELECT n FROM t", "could not implement recursive UNION", null, null);
     try check(std.mem.eql(u8, db.messages.text(.detail), "All column datatypes must be hashable."));
     try rows("WITH RECURSIVE t(n) AS (VALUES ('01'::varbit) UNION ALL SELECT n || '1'::varbit FROM t WHERE length(n) < 4) SELECT n FROM t", &.{ "01", "011", "0111" });
+    // An inlined SQL function body names relations on the search path,
+    // the temporary schema first (rangefuncs' get_users, returning's foo_f).
+    try db.execute("CREATE TEMP TABLE tusers(id INTEGER, name TEXT)", &result);
+    try db.execute("INSERT INTO tusers VALUES (2, 'b'), (1, 'a')", &result);
+    try db.execute("CREATE FUNCTION get_tusers() RETURNS SETOF tusers AS $$ SELECT * FROM tusers ORDER BY id $$ LANGUAGE sql STABLE", &result);
+    try rows("SELECT * FROM get_tusers()", &.{ "1|a", "2|b" });
+    try rows("SELECT id FROM get_tusers() WITH ORDINALITY AS t(id, name, n) WHERE n = 2", &.{"2"});
+    try db.execute("UPDATE tusers SET name = f.name || '!' FROM get_tusers() f WHERE f.id = tusers.id AND f.id = 1", &result);
+    try rows("SELECT name FROM tusers ORDER BY id", &.{ "a!", "b" });
+    try db.execute("DROP FUNCTION get_tusers()", &result);
+    try db.execute("DROP TABLE tusers", &result);
 }
 
 fn havingAndIn() !void {

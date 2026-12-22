@@ -13014,8 +13014,10 @@ pub fn Binder(comptime config: types.Config) type {
         /// names in stored view texts keep public. With no holder, the
         /// creation schema (so the caller's lookup reports it missing).
         fn relationPathNamespace(context: *const Context, schema: ?ast.Ident, name: ast.Ident) Error!u32 {
+            // An inlined SQL routine body resolves on the search path (the
+            // session's temporary schema first), as its own statement would.
             if (schema != null or !context.routine_path_known or
-                (context.stored_source_start != 0 and name.span.start >= context.stored_source_start)) return qualifierNamespace(context, schema);
+                (context.stored_source_start != 0 and name.span.start >= context.stored_source_start and !inlinedText(context, name.span.start))) return qualifierNamespace(context, schema);
             const wanted = toName(context, name);
             for (context.relation_path orelse context.routine_path) |namespace| {
                 if (context.catalog.findIn(namespace, wanted.slice(), context.snapshot) == null) continue;
