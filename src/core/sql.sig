@@ -47737,7 +47737,8 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// table_rewrite before ALTER TABLE rewrites a table's rows
-        /// (reason AT_REWRITE_COLUMN_REWRITE = 4), when some table_rewrite
+        /// (reason AT_REWRITE_DEFAULT_VAL = 2, AT_REWRITE_COLUMN_REWRITE =
+        /// 4), when some table_rewrite
         /// trigger exists.
         noinline fn tableRewriteEvent(self: *Self, slot: u16, alter: *const B.AlterTable, source: *const S.Table, snap: Snapshot) Error!void {
             if (self.dialect != .postgres) return;
@@ -47749,7 +47750,16 @@ pub fn Database(comptime config: Config) type {
             for (alter.rewrites[0..alter.count], 0..) |id, column| {
                 if (id == ast.none) continue;
                 const origin = alter.sources[column];
-                if (alter.rewrite_spans[column].len != 0 or origin == S.added_column or origin >= source.column_count) {
+                // A virtual generated column stores nothing: adding one or
+                // changing its type rewrites no row (ATExecAddColumn,
+                // ATPrepAlterColumnType). An added stored one fills every
+                // row: AT_REWRITE_DEFAULT_VAL (2).
+                if (alter.columns[column].virtual) continue;
+                if (origin == S.added_column) {
+                    reason |= 2;
+                    continue;
+                }
+                if (alter.rewrite_spans[column].len != 0 or origin >= source.column_count) {
                     reason |= 4;
                     continue;
                 }
