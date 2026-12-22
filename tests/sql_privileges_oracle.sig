@@ -1430,4 +1430,23 @@ pub const programs = [_]Program{
         .{ .source = "DROP TABLE s", .head = "C:DROP TABLE;Z:I", .rows = &.{} },
         .{ .source = "DROP ROLE w6p_a", .head = "C:DROP ROLE;Z:I", .rows = &.{} },
     } },
+    // Round 14 (security lane, privileges.sql): EXCLUDED.col asks SELECT on
+    // the target's column; a table's column aliases read only the columns
+    // the query uses.
+    .{ .name = "excluded_and_column_aliases", .statements = &.{
+        .{ .source = "CREATE ROLE r14p_a", .head = "C:CREATE ROLE;Z:I", .rows = &.{} },
+        .{ .source = "CREATE TABLE t14(one INT, two INT UNIQUE, three INT, four INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
+        .{ .source = "INSERT INTO t14 VALUES (1, 2, 3, 4)", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
+        .{ .source = "GRANT SELECT (one, two), INSERT (two), UPDATE (three) ON t14 TO r14p_a", .head = "C:GRANT;Z:I", .rows = &.{} },
+        .{ .source = "SET ROLE r14p_a", .head = "C:SET;Z:I", .rows = &.{} },
+        .{ .source = "INSERT INTO t14(two) VALUES (2) ON CONFLICT (two) DO UPDATE SET three = EXCLUDED.one", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
+        .{ .source = "INSERT INTO t14(two) VALUES (2) ON CONFLICT (two) DO UPDATE SET three = EXCLUDED.three", .head = "E:42501;Z:I", .rows = &.{} },
+        .{ .source = "SELECT one FROM (t14 a JOIN t14 b(one, x, y, z) USING (one)) j", .head = "T:one/23/4/-1;C:SELECT 1;Z:I", .rows = &.{"1"} },
+        .{ .source = "SELECT j.one FROM (t14 a JOIN t14 b(one, x, y, z) USING (one)) j", .head = "T:one/23/4/-1;C:SELECT 1;Z:I", .rows = &.{"1"} },
+        .{ .source = "SELECT j.y FROM (t14 a JOIN t14 b(one, x, y, z) USING (one)) j", .head = "E:42501;Z:I", .rows = &.{} },
+        .{ .source = "SELECT x FROM t14 b(one, x)", .head = "T:x/23/4/-1;C:SELECT 1;Z:I", .rows = &.{"2"} },
+        .{ .source = "RESET ROLE", .head = "C:RESET;Z:I", .rows = &.{} },
+        .{ .source = "DROP TABLE t14", .head = "C:DROP TABLE;Z:I", .rows = &.{} },
+        .{ .source = "DROP ROLE r14p_a", .head = "C:DROP ROLE;Z:I", .rows = &.{} },
+    } },
 };

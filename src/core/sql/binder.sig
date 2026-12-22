@@ -9890,7 +9890,9 @@ pub fn Binder(comptime config: types.Config) type {
                 for (context.pool.assignmentsOf(conflict.assignments)) |*item| try excludedReference(context, item.value);
                 try excludedReference(context, conflict.where);
             }
-            scope.rels[1] = .{ .table = index, .name = literalName("excluded"), .privilege_exempt = true };
+            // EXCLUDED.col asks SELECT on the target's column, as a read
+            // of the target does (privileges.sql's EXCLUDED.three).
+            scope.rels[1] = .{ .table = index, .name = literalName("excluded") };
             scope.rel_count = 2;
             var update: Update = .{ .table = index, .values = @splat(none), .where = none, .key = none };
             try bindAssignments(context, &scope, entry, context.pool.assignmentsOf(conflict.assignments), &update.values);
@@ -22029,12 +22031,18 @@ pub fn Binder(comptime config: types.Config) type {
         fn applyColumnAliases(context: *const Context, item: *const Ast.FromItem, rel: *Relation, source: *Source) Error!void {
             const plans = plansOf(context);
             if (rel.plan == none or rel.cte != no_cte) {
-                const wrapper = try wrapRelation(context, rel, source.*);
+                // A table's wrapper reads no column itself: a column the
+                // query uses through the aliases is a read of the table's
+                // column (privileges.sql's `atest5 b(one, x, y, z)`).
+                const table = if (rel.plan == none and rel.cte == no_cte) rel.table else null;
+                var unread = context.*;
+                if (table != null) unread.column_reads = null;
+                const wrapper = try wrapRelation(&unread, rel, source.*);
                 // A table keeps its row type: aliases rename the item's
                 // columns, not the type's fields (row_to_json(i) of
                 // `int8_tbl i(x, y)` names q1, q2).
                 const row_type = relationRowType(context, rel);
-                rel.* = .{ .name = rel.name, .plan = wrapper, .catalog_oid = rel.catalog_oid, .row_type = if (row_type > 0) @intCast(row_type) else 0 };
+                rel.* = .{ .name = rel.name, .plan = wrapper, .catalog_oid = rel.catalog_oid, .row_type = if (row_type > 0) @intCast(row_type) else 0, .read_table = table };
                 source.* = .{ .join = source.join, .plan = wrapper, .group_end = source.group_end };
             }
             const p = &plans.items[rel.plan];
