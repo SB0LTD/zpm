@@ -43523,7 +43523,8 @@ pub fn Database(comptime config: Config) type {
             const typed = self.signatureType(oid, typmod) orelse return .{ .data_type = types.typeFromOid(oid) orelse .text, .typmod = typmod };
             if (typed.ty == .record) return .{ .data_type = .record, .typmod = typed.typmod, .domain = typed.domain };
             // A user range type resolves as a built-in kind (its value type).
-            const data = if (typed.kind == .builtin) types.typeFromOid(oid) orelse types.dataTypeOf(typed.ty) else types.dataTypeOf(typed.ty);
+            // A reg type (regtype too) is an OID with its reg typmod (round 15).
+            const data = if (typed.kind == .builtin and ast.regKind(typed.typmod) == .none) types.typeFromOid(oid) orelse types.dataTypeOf(typed.ty) else types.dataTypeOf(typed.ty);
             return .{ .data_type = data, .typmod = typed.typmod, .domain = typed.domain };
         }
 
@@ -43555,7 +43556,7 @@ pub fn Database(comptime config: Config) type {
         /// Parameters (and FOUND for PL/pgSQL) of a routine frame.
         fn routineParameters(frame: *R.Frame, names: []const V.Name, oids: []const u32, typmods: []const i32, routine_name: V.Name, plpgsql: bool) Error!void {
             for (names, oids, typmods) |*name, oid, typmod| {
-                const typed = types.oidType(oid, typmod);
+                const typed = routine_types.regType(oid) orelse types.oidType(oid, typmod);
                 _ = try frame.declare(name.slice(), if (typed) |known| known.ty else .text, if (typed) |known| known.typmod else typmod);
             }
             frame.variables.parameters = names.len;

@@ -1140,10 +1140,16 @@ pub fn Routines(comptime config: types.Config) type {
         }
 
         /// A type name at the cursor (Host-independent: the parser's own
-        /// type grammar), as OID and typmod; regclass/regtype are 0A000.
+        /// type grammar), as OID and typmod; a reg type (regclass,
+        /// regprocedure, ...) is its own pg_type OID (round 15, plpgsql
+        /// lane: routine_types resolves it to an OID value of that kind).
         fn typeAt(cursor: *Cursor, pool: anytype) Error!Arg {
             const at = try P.parseTypeAt(cursor.source, cursor.start(), pool);
-            if (ast.regKind(at.spec.typmod) != .none) return error.UnsupportedStatement;
+            const reg = ast.regKind(at.spec.typmod);
+            if (reg != .none) {
+                cursor.* = try Cursor.init(cursor.source, at.end);
+                return .{ .oid = ast.regOid(reg) };
+            }
             cursor.* = try Cursor.init(cursor.source, at.end);
             return .{ .oid = types.typeOid(types.dataTypeOf(at.spec.ty)), .typmod = at.spec.typmod };
         }

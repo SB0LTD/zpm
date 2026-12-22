@@ -1026,6 +1026,23 @@ fn windowAggregates() !void {
         "DROP FUNCTION wsum_final(int8)", "DROP FUNCTION wsum_s(int8, int4)", "DROP FUNCTION wnull_ms(int8, int4)", "DROP FUNCTION wnull_mi(int8, int4)" }) |text| try run(text);
 }
 
+/// Reg type parameters, OUT parameters and results (round 15, plpgsql
+/// lane; truncate.sql tp_chk_data, plpgsql.sql current_function): OIDs
+/// that print as their objects, as in PostgreSQL 18.7.
+fn regTypeSignatures() !void {
+    try run("CREATE TABLE rt_tab (a int)");
+    try run("INSERT INTO rt_tab VALUES (2), (1)");
+    try run("CREATE FUNCTION rt_chk(OUT tb regclass, OUT v int) RETURNS SETOF record LANGUAGE plpgsql AS $$BEGIN RETURN QUERY SELECT r.tableoid::regclass, r.a FROM rt_tab r ORDER BY 2; END$$");
+    try expect("SELECT tb::text, v FROM rt_chk()", "rt_tab|1;rt_tab|2");
+    try run("CREATE FUNCTION rt_cur(text) RETURNS regprocedure AS $$DECLARE f regprocedure; BEGIN GET DIAGNOSTICS f = pg_routine_oid; RETURN f; END$$ LANGUAGE plpgsql");
+    try expect("SELECT rt_cur('foo')::text", "rt_cur(text)");
+    try expect("SELECT prorettype::regtype::text FROM pg_proc WHERE proname = 'rt_cur'", "regprocedure");
+    try run("CREATE FUNCTION rt_rel(r regclass) RETURNS text LANGUAGE sql AS 'SELECT relname::text FROM pg_class WHERE oid = r'");
+    try expect("SELECT rt_rel('rt_tab')", "rt_tab");
+    try run("DROP FUNCTION rt_rel(regclass), rt_cur(text), rt_chk()");
+    try run("DROP TABLE rt_tab");
+}
+
 fn fixedClock() ?i64 {
     return 850735620123456;
 }
@@ -1042,6 +1059,7 @@ pub fn main() !void {
     try operators();
     try opFamilyMembers();
     try windowAggregates();
+    try regTypeSignatures();
     // ROWS FROM with one function is that function in FROM (round 2).
     try expect("SELECT * FROM ROWS FROM (generate_series(1, 3)) WITH ORDINALITY AS t(v, o)", "1|1;2|2;3|3");
     // Several functions zip their rows, the shorter NULL-padded.

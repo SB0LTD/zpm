@@ -1043,8 +1043,9 @@ pub fn Catalog(comptime config: types.Config) type {
                     }
                     continue;
                 }
-                const data = types.typeFromOid(param.oid) orelse return false;
-                const declared = types.typeOfData(data);
+                // A reg type parameter (regclass, ...; round 15) takes an
+                // OID value, as the type's binary-coercible oid casts.
+                const declared = if (routine_types.regType(param.oid)) |reg| reg.ty else types.typeOfData(types.typeFromOid(param.oid) orelse return false);
                 if (slot == expanded_slot) {
                     const element = types.elementType(declared) orelse return false;
                     for (supplied[out.expand_from..]) |arg| if (!accepts(arg, element, &out.exact)) return false;
@@ -1378,7 +1379,7 @@ pub fn Catalog(comptime config: types.Config) type {
         }
 
         fn knownType(oid: u32) bool {
-            return types.typeFromOid(oid) != null or polymorphic.isPolymorphic(oid) or (oid >= 16384 and oid != 0xffffffff);
+            return types.typeFromOid(oid) != null or routine_types.regType(oid) != null or polymorphic.isPolymorphic(oid) or (oid >= 16384 and oid != 0xffffffff);
         }
 
         /// Whether `oid` names no built-in type (a composite type).
