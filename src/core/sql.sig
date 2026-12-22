@@ -35433,9 +35433,10 @@ pub fn Database(comptime config: Config) type {
                 },
             }
             _ = self.raiseWith(error.PrimaryKeyViolation).message("duplicate key value violates unique constraint \"{s}\"", .{name});
-            // An expression key's text is not kept: no DETAIL then.
             var plain = true;
             for (columns) |column| plain = plain and column < table.column_count;
+            // An index with expression keys: their deparsed text and values.
+            if (!plain) if (hit == .index) self.expressionKeyDetail(table, &table.indexes[hit.index], cells);
             if (plain and self.keyDescribable(table, columns)) {
                 self.messages.put(.detail, "Key ");
                 self.appendKey(table, columns, cells, columns);
@@ -35443,6 +35444,46 @@ pub fn Database(comptime config: Config) type {
             }
             _ = self.amendFailure(error.PrimaryKeyViolation).schema(self.namespaceName(table.namespace)).table(table.name.slice()).constraint(name);
             return error.PrimaryKeyViolation;
+        }
+
+        /// BuildIndexValueDescription over an index with expression keys:
+        /// `Key (col, expr)=(v, w) already exists.`, each expression as
+        /// pg_get_indexdef_columns prints it, its value computed from the
+        /// row. Without SELECT on the whole table (or under row security)
+        /// there is none, nor when the expressions are not compiled.
+        fn expressionKeyDetail(self: *Self, table: *const S.Table, index: *const S.Index, cells: *const E.Row) void {
+            const role = self.session.role;
+            const snap = self.seq_snap;
+            if (self.catalog_objects.rowSecurity(role, table.oid, snap)) return;
+            if (!self.catalog_objects.tablePrivileges(role, table.oid, CO.priv_select, snap)) return;
+            var values: [config.index_key_expressions]V.Cell = undefined;
+            const count = S.expressionValues(index, cells[0..], &values) catch return;
+            if (count == 0) return;
+            const scope = self.writerScope();
+            var buffer: [512]u8 = undefined;
+            var text: CatalogTextWriter = .{ .out = &buffer, .quote_all = self.session.quote_all_identifiers };
+            var expressions = index.expressions.slice();
+            for (index.keyColumns(), 0..) |column, position| {
+                if (position != 0) text.add(", ");
+                self.writeIndexKey(&scope, table, column, &expressions, true, false, &text);
+            }
+            if (text.shortened) return;
+            const report = &self.messages;
+            report.put(.detail, "Key (");
+            report.append(.detail, buffer[0..text.len]);
+            report.append(.detail, ")=(");
+            var ordinal: usize = 0;
+            for (index.keyColumns(), 0..) |column, position| {
+                if (position != 0) report.append(.detail, ", ");
+                if (column < table.column_count) {
+                    self.appendCellText(&cells[column]);
+                } else {
+                    if (ordinal >= count) return;
+                    self.appendCellText(&values[ordinal]);
+                    ordinal += 1;
+                }
+            }
+            report.append(.detail, ") already exists.");
         }
 
         /// BuildIndexValueDescription's and ri_ReportViolation's check: a

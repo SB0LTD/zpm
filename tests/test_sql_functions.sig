@@ -435,6 +435,9 @@ fn uniquePartial() void {
     rejects("INSERT INTO pu VALUES (11,'c','2020-01-01',NULL,'{\"k\":\"x\"}')",error.PrimaryKeyViolation,"duplicate key value violates unique constraint \"pu_doc\"");
     setup(&.{"CREATE UNIQUE INDEX pu_trim ON pu(btrim(status)) WHERE id > 100"});
     rejects("INSERT INTO pu VALUES (101,'d',NULL,' t ',NULL),(102,'d','2020-01-01','t',NULL)",error.PrimaryKeyViolation,"duplicate key value violates unique constraint \"pu_trim\"");
+    // BuildIndexValueDescription: an expression key's deparsed text and value (PostgreSQL 18.7).
+    assertions+=1;
+    if(!std.mem.eql(u8,db.messages.text(.detail),"Key (btrim(status))=(t) already exists.")) fail("pu_trim detail","detail '{s}'",.{db.messages.text(.detail)});
     setup(&.{"DROP INDEX pu_trim","DROP INDEX pu_doc"});
     rejects("CREATE UNIQUE INDEX pu_dup ON pu(email)",error.PrimaryKeyViolation,null);
     rows("SELECT indexdef FROM pg_indexes WHERE indexname IN ('pu_live','pu_status') ORDER BY 1",&.{"CREATE UNIQUE INDEX pu_live ON public.pu USING btree (email) WHERE (deleted_at IS NULL)","CREATE UNIQUE INDEX pu_status ON public.pu USING btree (email) WHERE ((status = 'active'::text) AND (deleted_at IS NULL))"});
