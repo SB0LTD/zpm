@@ -447,6 +447,10 @@ fn queryLane16() !void {
     try db.execute("CREATE FUNCTION a2s16(anyarray) RETURNS SETOF record AS $$ SELECT i AS \"index\", $1[i] AS \"value\" FROM generate_subscripts($1, 1) i $$ LANGUAGE sql STRICT IMMUTABLE", &result);
     try rows("SELECT a2s16(ARRAY['one', 'two'])", &.{ "(1,one)", "(2,two)" });
     try rows("SELECT * FROM a2s16(ARRAY['one', 'two']) AS t(f1 int, f2 text)", &.{ "1|one", "2|two" });
+    // check_sql_fn_retval: a listed type the body's column cannot be
+    // coerced to (42P13).
+    try fails("SELECT * FROM a2s16(ARRAY['one', 'two']) AS t(f1 point, f2 text)", "return type mismatch in function declared to return record", null, null);
+    try check(std.mem.eql(u8, db.messages.text(.detail), "Final statement returns integer instead of point at column 1."));
     try db.execute("DROP FUNCTION a2s16(anyarray)", &result);
     // check_agg_arguments: an outer-level aggregate reading a WITH query
     // of its own block through a sub-select (with.sql cte1; 0A000).

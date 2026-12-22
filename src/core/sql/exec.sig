@@ -1753,7 +1753,16 @@ pub fn Exec(comptime config: types.Config) type {
                                 const from = types.typeOfData(field.data_type);
                                 const to = self.plan.tys[index];
                                 target[index] = if (anonymous and field.cell != .null_value and from != to)
-                                    try E.cast(field.cell, from, to, self.plan.typmods[index], self.query.session)
+                                    E.cast(field.cell, from, to, self.plan.typmods[index], self.query.session) catch |err| {
+                                        // check_sql_fn_retval: no coercion from the
+                                        // body's column to the listed type (42P13).
+                                        if (err == error.CannotCoerce) if (self.query.session.report) |report| {
+                                            _ = report.begin(error.InvalidFunctionDefinition).message("return type mismatch in function declared to return record", .{})
+                                                .detail("Final statement returns {s} instead of {s} at column {d}.", .{ types.sqlTypeName(types.dataTypeOf(from)), types.sqlTypeName(types.dataTypeOf(to)), index + 1 });
+                                            return error.InvalidFunctionDefinition;
+                                        };
+                                        return err;
+                                    }
                                 else
                                     field.cell;
                             }
