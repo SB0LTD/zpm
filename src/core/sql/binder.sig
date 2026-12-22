@@ -1255,6 +1255,10 @@ pub fn Binder(comptime config: types.Config) type {
             /// A domain CHECK expression (domains lane, B11 wave 6): VALUE
             /// is the value being checked, frame cell 0 of its evaluation.
             domain_value: ?DomainValue = null,
+            /// A MERGE RETURNING list's scope while its expressions bind:
+            /// merge_action() inside a subquery there reads the action row
+            /// as an outer reference (transformMergeSupportFunc's levelsup).
+            merge_action_scope: ?*const Scope = null,
 
             fn node(self: *const Context, id: u16) *ast.Node {
                 return &self.pool.nodes[id];
@@ -11667,7 +11671,12 @@ pub fn Binder(comptime config: types.Config) type {
                     n.typmod = inner.typmod;
                     n.constant = false;
                 },
-                .function => try typeFunction(context, scope, n),
+                .function => {
+                    if (context.merge_action_scope) |merge_scope| if (isMergeAction(context, n)) {
+                        if (nestedMergeAction(context, scope, n, merge_scope)) return;
+                    };
+                    try typeFunction(context, scope, n);
+                },
                 .when_arm => unreachable,
                 .column => {
                     // `t.*` as a value: t's whole row (records lane).
@@ -20657,6 +20666,13 @@ pub fn Binder(comptime config: types.Config) type {
                 // the record-typed sequence and path columns are opaque.
                 const column_name = relationColumnName(context, rel, column);
                 if (column_name.len != 0 and column_name[0] == 0) continue;
+                // addRangeTableEntryForCTE: a reference from inside the
+                // query's own definition does not expand its SEARCH / CYCLE
+                // columns (p_dontexpand).
+                if (rel.cte != no_cte) {
+                    const def = &plansOf(context).ctes[rel.cte];
+                    if (def.extras_pending and column >= def.user_columns) continue;
+                }
                 try opaqueColumn(context, scope, rel, column);
                 if (skip_merged) for (scope.using[0..scope.using_count]) |*entry| {
                     if ((entry.left == index and entry.left_column == column) or (entry.right == index and entry.right_column == column)) continue :columns;
@@ -30724,7 +30740,9 @@ pub fn Binder(comptime config: types.Config) type {
                 // action row's column.
                 result.names[result.count] = if (target.alias) |alias| toName(context, alias) else targetName(context, target.expr);
                 mergeActionCalls(context, target.expr, @intCast(images + 2));
-                try valueExpr(context, &scope, target.expr);
+                var merge_context = context.*;
+                merge_context.merge_action_scope = &scope;
+                try valueExpr(&merge_context, &scope, target.expr);
                 result.targets[result.count] = target.expr;
                 result.types[result.count] = types.dataTypeOf(context.node(target.expr).ty);
                 result.typmods[result.count] = outputTypmod(context, target.expr);
@@ -30748,6 +30766,26 @@ pub fn Binder(comptime config: types.Config) type {
             mergeActionCalls(context, n.c, relation);
             var item = n.b;
             while (item != none) : (item = context.node(item).next) mergeActionCalls(context, item, relation);
+        }
+
+        /// merge_action() in a subquery of a MERGE RETURNING list
+        /// (transformMergeSupportFunc): the action row's column read from
+        /// the RETURNING level, an outer reference. False when `scope` is
+        /// not inside that list's scope.
+        fn nestedMergeAction(context: *const Context, scope: *const Scope, n: *ast.Node, merge_scope: *const Scope) bool {
+            var level: u8 = 0;
+            var current: ?*const Scope = scope;
+            while (current) |s| : (current = s.parent) {
+                if (s == merge_scope) break;
+                if (level == 255) return false;
+                level += 1;
+            } else return false;
+            const relation: usize = merge_scope.rel_count;
+            const next = n.next;
+            const text = n.text;
+            n.* = .{ .kind = .column, .relation = @intCast(relation), .column = 0, .level = level, .ty = .text, .typmod = -1, .text = text, .next = next, .constant = false };
+            if (level != 0) markCorrelated(context, scope, level, relation, 0);
+            return true;
         }
 
         fn isMergeAction(context: *const Context, n: *const ast.Node) bool {

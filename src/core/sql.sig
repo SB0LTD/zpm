@@ -8997,9 +8997,11 @@ pub fn Database(comptime config: Config) type {
                     returningImages(&ctx, table, entry, &row_scratch);
                     if (!layout_same) remapImages(&ctx, table, bound_table, &mapped);
                     ctx.row_tableoid = table.oid;
+                    ctx.old_tableoid = 0;
                     if (list.system_columns) systemImages(&ctx, table, bound_table, entry, &system_rows);
                     // A row an UPDATE moved to another partition (moveRow:
-                    // the delete right before its insert) keeps its OLD.
+                    // the delete right before its insert) keeps its OLD,
+                    // with the old partition's tableoid and ctid.
                     if (comptime config.relations >= 3) if (entry.kind == .insert and self.family_returning == .update and write_index > 0) {
                         const moved = writes[write_index - 1];
                         if (moved.kind == .delete and self.writeCid(moved) == cid and (moved.table == table_index or self.descends(moved.table, table_index))) {
@@ -9010,6 +9012,14 @@ pub fn Database(comptime config: Config) type {
                             } else {
                                 remapRow(from, bound_table, @ptrCast(image), &mapped[1]);
                                 ctx.tuple[1] = &mapped[1];
+                            }
+                            ctx.old_tableoid = from.oid;
+                            if (list.system_columns) {
+                                const columns = bound_table.column_count;
+                                const old_image = ctx.tuple[1].?;
+                                @memcpy(system_rows[1][0..columns], old_image[0..columns]);
+                                S.systemValues(from, moved.old, system_rows[1][columns..][0..B.system_column_count]);
+                                ctx.tuple[1] = &system_rows[1];
                             }
                         }
                     };

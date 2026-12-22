@@ -174,6 +174,11 @@ fn withQueries() !void {
     // but legal").
     try rows("WITH RECURSIVE t AS (SELECT 0 AS x UNION ALL SELECT (x + 1) % 4 FROM t WHERE NOT is_cycle) CYCLE x SET is_cycle USING path SELECT * FROM t",
         &.{ "0|f|{(0)}", "1|f|{(0),(1)}", "2|f|{(0),(1),(2)}", "3|f|{(0),(1),(2),(3)}", "0|t|{(0),(1),(2),(3),(0)}" });
+    // `*` over the query's own reference leaves its SEARCH / CYCLE
+    // columns out (with.sql "star expansion"; p_dontexpand).
+    try rows("with recursive a as (select 1 as b union all select * from a) cycle b set c using p select * from a", &.{ "1|f|{(1)}", "1|t|{(1),(1)}" });
+    try fails("with recursive x(col) as (select 1 union (with x as (select * from x) select * from x)) search depth first by col set seq select * from x",
+        "with a SEARCH or CYCLE clause, the recursive reference to WITH query \"x\" must be at the top level of its right-hand SELECT", null, null);
     // A recursive term reading an endless nested recursive WITH query: the
     // outer LIMIT bounds both (with.sql's sub-WITH corner case; PostgreSQL
     // pulls each recursive union lazily).
@@ -413,6 +418,20 @@ fn closeLane() !void {
     try fails("SELECT * FROM XMLTABLE (ROW () PASSING null COLUMNS v1 timestamp __pg__is_not_null 1) AS f (v1)", "option name \"__pg__is_not_null\" cannot be used in XMLTABLE", "__pg__is_not_null", null);
 }
 
+/// Round 15 (query lane): RETURNING OLD of a row an UPDATE moved to
+/// another partition names the partition it left and its ctid there
+/// (returning.sql foo_parted).
+fn queryLane15() !void {
+    try db.execute("DROP VIEW pkw", &result);
+    try db.execute("DROP TABLE fw", &result);
+    try db.execute("CREATE TABLE fp(a int, b text) PARTITION BY LIST (a)", &result);
+    try db.execute("CREATE TABLE fp1 PARTITION OF fp FOR VALUES IN (1)", &result);
+    try db.execute("CREATE TABLE fp2 PARTITION OF fp FOR VALUES IN (2)", &result);
+    try db.execute("INSERT INTO fp VALUES (1, 'x')", &result);
+    try rows("UPDATE fp SET a = 2 WHERE a = 1 RETURNING old.tableoid::regclass::text, old.ctid, old.a, new.tableoid::regclass::text, new.ctid, new.a", &.{"fp1|(0,1)|1|fp2|(0,1)|2"});
+    try db.execute("DROP TABLE fp", &result);
+}
+
 pub fn main() !void {
     db.session.clock = &fixedClock;
     try grouping();
@@ -431,5 +450,6 @@ pub fn main() !void {
     try returnedRows();
     try groupingSublinks();
     try closeLane();
+    try queryLane15();
     std.debug.print("{{\"suite\":\"query-lane\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }
