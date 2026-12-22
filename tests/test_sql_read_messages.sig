@@ -271,7 +271,7 @@ fn nothingLeft() !void {
     // A message longer than the report's storage (message_bytes, 160
     // here) is cut at the same byte on every path: the two reports are the
     // same size.
-    try fails("SELECT count(*) FROM t GROUP BY a, b, id, s, a + 1, a + 2, a + 3, a + 4, a + 5", error.ColumnCapacity, "more than 8 entries (the columns limit, a build option)");
+    try fails("SELECT * FROM (VALUES (1, 2, 3, 4, 5, 6, 7, 8, 9)) v", error.ColumnCapacity, "more than 8 entries (the columns limit, a build option)");
     try check(through_database.text(.message).len == config.message_bytes and through_context.text(.message).len == config.message_bytes);
 }
 

@@ -15630,15 +15630,21 @@ pub fn Database(comptime config: Config) type {
         /// The relation (OID) whose row type `name` names, as rowTypeNamed
         /// finds it; null when none.
         fn rowTypeRelationNamed(self: *Self, source: []const u8, schema_ident: ast.Ident, name: []const u8, snap: Snapshot) Error!?u32 {
+            const slot = (try self.rowTypeTableNamed(source, schema_ident, name, snap)) orelse return null;
+            return self.tables[slot].oid;
+        }
+
+        /// The table slot whose row type `name` (schema-qualified or on the
+        /// search path) names.
+        fn rowTypeTableNamed(self: *Self, source: []const u8, schema_ident: ast.Ident, name: []const u8, snap: Snapshot) Error!?usize {
             if (schema_ident.len != 0) {
                 const schema = identName(source, schema_ident);
                 const namespace = (try self.tempQualifier(schema.slice())) orelse (try self.namespaceForUsage(self.session.role, schema.slice(), snap)) orelse return null;
-                const slot = self.tableRowTypeSlot(namespace, name, snap) orelse return null;
-                return self.tables[slot].oid;
+                return self.tableRowTypeSlot(namespace, name, snap);
             }
             var path: [relation_path_capacity]u32 = undefined;
             const count = self.relationPath(snap, &path);
-            for (path[0..count]) |namespace| if (self.tableRowTypeSlot(namespace, name, snap)) |slot| return self.tables[slot].oid;
+            for (path[0..count]) |namespace| if (self.tableRowTypeSlot(namespace, name, snap)) |slot| return slot;
             return null;
         }
 
@@ -15940,8 +15946,13 @@ pub fn Database(comptime config: Config) type {
                 // A table's row type (or its array type): a domain over a
                 // composite whose layout is the table's columns, as one
                 // over a composite type (typmod: the row type's OID).
-                const relation = (try self.rowTypeRelationNamed(source, definition.user_type_schema, name.slice(), snap)) orelse
+                const table_slot = (try self.rowTypeTableNamed(source, definition.user_type_schema, name.slice(), snap)) orelse
                     return self.raiseWith(error.UndefinedObject).message("type \"{s}\" does not exist", .{name.slice()}).position(definition.type_at).raise();
+                // A domain stays permanent: one over a temporary table's
+                // row type is refused, as a permanent column or composite
+                // field of that type is (0A000).
+                if (self.temporaryNamespace(self.tables[table_slot].namespace)) return error.UnsupportedStatement;
+                const relation = self.tables[table_slot].oid;
                 object.domain.base = .record;
                 object.domain.typmod = @intCast(row_types.rowTypeOf(relation));
                 object.domain.base_oid = row_types.rowTypeOf(relation);

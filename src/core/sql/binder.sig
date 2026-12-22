@@ -5255,7 +5255,9 @@ pub fn Binder(comptime config: types.Config) type {
                 n.collation = result_collation;
                 n.collation_state = result_state;
             }
-            if (scope.saw_aggregate) |flag| flag.* = true;
+            // check_agg_arguments: the level (from the WITHIN GROUP keys),
+            // direct arguments of a lower level (42803), placement.
+            return aggregateLevel(context, scope, n);
         }
 
         /// The search path of a routine call `n` (bindRoutineCall's).
@@ -5271,6 +5273,18 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// A visible user aggregate (pg_proc kind 'a') named like call `n`
         /// on its path (round 2, routines lane).
+        /// The call's only marked argument is a trailing unnamed
+        /// `VARIADIC array` (a user aggregate takes it: typeUserAggregate).
+        fn variadicArrayOnly(context: *const Context, n: *const ast.Node) bool {
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) {
+                const arg = context.node(item);
+                if (arg.kind != .named_argument) continue;
+                if (arg.integer != 1 or arg.name.len != 0 or arg.next != none) return false;
+            }
+            return true;
+        }
+
         fn userAggregateNamed(context: *const Context, n: *const ast.Node) bool {
             const set = context.routines orelse return false;
             var single: [1]u32 = .{catalog.public_namespace};
@@ -6452,7 +6466,7 @@ pub fn Binder(comptime config: types.Config) type {
             // but for the JSON functions with pg_proc parameter names.
             if (n.func == .none and n.window == none) try positionalJsonCall(context, n);
             if (n.func == .none and n.window == none and try jsonOperatorFunction(context, scope, n)) return;
-            if (n.func == .none and n.window == none and !n.within_group and n.order == none and namedArguments(context, n)) {
+            if (n.func == .none and n.window == none and !n.within_group and n.order == none and namedArguments(context, n) and !(variadicArrayOnly(context, n) and userAggregateNamed(context, n))) {
                 if (try variadicConcat(context, scope, n)) return;
                 if (try variadicMultirange(context, scope, n)) return;
                 if (n.distinct or n.c != none or n.star) return error.UndefinedFunction;

@@ -465,7 +465,7 @@ fn wideSchemas() !void {
     try check(firstOp(copy[0..create_len]) == 1 and definitionVersion(copy[0..create_len]) == 10);
     if (narrow_replica.applyChangeRecord(copy[0..create_len], &narrow_scratch)) |_| try check(false) else |err| try check(err == error.ChangeRecordConflict);
     const version_at = sql.change_records.header_size + 6 + copy[sql.change_records.header_size + 5];
-    copy[version_at] = 11;
+    copy[version_at] = 12; // one past inheritance_format_version (11)
     var scratch_db: *Wide = &wide_fresh;
     const tables_before = scratch_db.tableCount();
     if (scratch_db.applyChangeRecord(copy[0..create_len], &wide_scratch)) |_| try check(false) else |err| try check(err == error.UnsupportedLogVersion);
