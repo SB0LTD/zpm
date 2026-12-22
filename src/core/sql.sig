@@ -15599,6 +15599,7 @@ pub fn Database(comptime config: Config) type {
                     // snapshot sees it (dead_csn): when that is depends on
                     // other sessions, so such a table is no dependent.
                     if (!table.live or table.pending_drop or table.dead_csn != 0 or table.oid <= last or table.oid >= key) continue;
+                    if (table.relkind == 'v') continue;
                     if (!array and self.typedTableType(table.oid) == oid) {
                         key = table.oid;
                         kind = .typed_table;
@@ -15845,7 +15846,8 @@ pub fn Database(comptime config: Config) type {
         fn typedColumns(self: *const Self, doomed: *const std.StaticBitSet(O.capacity)) usize {
             var count: usize = 0;
             for (self.tables[0..]) |*table| {
-                if (!table.live or table.pending_drop or table.dead_csn != 0) continue;
+                // A view's column of the type is no stored column to drop.
+                if (!table.live or table.pending_drop or table.dead_csn != 0 or table.relkind == 'v') continue;
                 for (table.columns[0..table.column_count]) |*column| {
                     var iterator = doomed.iterator(.{});
                     while (iterator.next()) |index| if (columnUsesType(column, self.catalog_objects.items[index].oid)) {
@@ -15932,7 +15934,7 @@ pub fn Database(comptime config: Config) type {
                 search: for (self.tables[0..], 0..) |*table, table_index| {
                     if (!table.live) continue;
                     const found = self.catalog.findIn(table.namespace, table.name.slice(), current) orelse continue;
-                    if (found.kind == 'S' or found.slot != table_index) continue;
+                    if (found.kind == 'S' or found.slot != table_index or table.relkind == 'v') continue;
                     for (table.columns[0..table.column_count], 0..) |*column, column_index| {
                         var iterator = doomed.iterator(.{});
                         while (iterator.next()) |index| if (columnUsesType(column, self.catalog_objects.items[index].oid)) {

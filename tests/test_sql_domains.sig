@@ -334,6 +334,33 @@ fn alterDomain() !void {
     });
 }
 
+/// A view's output column of a domain type is of the domain
+/// (domain.sql's domview): column_domain_usage lists it, ALTER DOMAIN
+/// validates no view (get_rels_with_domain) and the view reads through
+/// its cast's checks.
+fn viewColumns() !void {
+    reset();
+    try run("create table domtab (col1 integer)");
+    try run("create domain dom as integer");
+    try run("create view domview as select cast(col1 as dom) from domtab");
+    try run("insert into domtab (col1) values (null)");
+    try run("insert into domtab (col1) values (5)");
+    try expect("select * from domview order by col1", "5;NULL");
+    try run("alter domain dom set not null");
+    try rejects("select * from domview", error.NotNullViolation);
+    try run("alter domain dom drop not null");
+    try run("alter domain dom add constraint domchkgt6 check(value > 6)");
+    try rejects("select * from domview", error.CheckViolation);
+    try run("alter domain dom drop constraint domchkgt6 restrict");
+    try expect("select * from domview order by col1", "5;NULL");
+    try expect("SELECT domain_name, table_name, column_name FROM information_schema.column_domain_usage WHERE domain_name = 'dom'", "dom|domview|col1");
+    try expect("SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'domview'::regclass AND attnum = 1", "dom");
+    try sameState(&.{
+        "select * from domview order by col1",
+        "SELECT domain_name, table_name, column_name FROM information_schema.column_domain_usage WHERE domain_name = 'dom'",
+    });
+}
+
 // ---- enums ------------------------------------------------------------------
 
 fn enums() !void {
@@ -890,6 +917,7 @@ pub fn main(init: std.process.Init) !void {
         .{ .name = "create domain", .run = &createDomain },
         .{ .name = "domain columns", .run = &domainColumns },
         .{ .name = "alter domain", .run = &alterDomain },
+        .{ .name = "view columns", .run = &viewColumns },
         .{ .name = "enums", .run = &enums },
         .{ .name = "arrays", .run = &arrays },
         .{ .name = "usage", .run = &usage },
