@@ -27206,6 +27206,9 @@ pub fn Binder(comptime config: types.Config) type {
                             if (!definition.not_enforced and !definition.not_valid and constraint.not_valid)
                                 return fail(context, error.InvalidObjectDefinition).message("constraint \"{s}\" conflicts with NOT VALID constraint on relation \"{s}\"", .{ check_name.slice(), out.name.slice() }).raise();
                             skipNotice(context, "00000", "merging constraint \"{s}\" with inherited definition", .{check_name.slice()});
+                            // MergeWithExistingConstraint: a partition's
+                            // merged constraint is never local.
+                            if (entry.parent != 0 and entry.partition.bound != .none) constraint.inherited = true;
                             merged = true;
                         }
                         if (merged) continue;
@@ -30724,9 +30727,13 @@ pub fn Binder(comptime config: types.Config) type {
                 .identity_always, .identity_by_default => out.columns[position].default_kind = column.default_kind,
                 else => {},
             };
-            // Partition columns and CHECK constraints are inherited
-            // (attislocal / conislocal false).
-            for (out.columns[0..out.count]) |*column| column.inherited = true;
+            // Partition columns, NOT NULL and CHECK constraints are
+            // inherited (attislocal / conislocal false) until the partition
+            // declares its own.
+            for (out.columns[0..out.count]) |*column| {
+                column.inherited = true;
+                if (column.not_null) column.not_null_state.inherited_only = true;
+            }
             for (out.constraints[0..out.constraint_count]) |*constraint| {
                 if (constraint.kind == .check) constraint.inherited = true;
             }
@@ -30735,6 +30742,14 @@ pub fn Binder(comptime config: types.Config) type {
             try bindNotNullElements(context, create, out);
             try noInheritOnPartitioned(context, create, name.slice());
             try bindTableConstraints(context, create.constraints[0..create.constraint_count], &createDraft(out), false);
+            // MergeWithExistingConstraint: a partition's CHECK merged with
+            // its parent's is never local.
+            for (out.constraints[0..out.constraint_count]) |*constraint| {
+                if (constraint.kind != .check or constraint.inherited) continue;
+                for (entry.constraints[0..entry.constraint_count]) |*own| {
+                    if (own.kind == .check and !own.no_inherit and types.same(own.name.slice(), constraint.name.slice())) constraint.inherited = true;
+                }
+            }
             // A new table's NOT NULL constraints are valid (LIKE and
             // inheritance copy NOT VALID ones as valid).
             for (out.columns[0..out.count]) |*column| column.not_null_state.invalid = false;
@@ -30810,6 +30825,9 @@ pub fn Binder(comptime config: types.Config) type {
                 if (definition.not_null) {
                     column.not_null = true;
                     column.not_null_state.inherited_only = false;
+                    // AddRelationNotNullConstraints: a local constraint is
+                    // named as given, else after the partition itself.
+                    column.not_null_name = if (definition.not_null_name) |ident| childNotNullName(out.name, column.name, toName(context, ident)) else .{};
                 }
                 if (definition.default_kind == .default) {
                     column.default_kind = .default;

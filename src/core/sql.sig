@@ -30821,11 +30821,11 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
-        /// conislocal of a column's NOT NULL constraint: a partition's
-        /// are its parent's; an inheritance child's are local unless only
-        /// inherited.
+        /// conislocal of a column's NOT NULL constraint: local unless only
+        /// inherited (a partition's own NOT NULL declaration, or one it had
+        /// before ATTACH, stays local; AddRelationNotNullConstraints).
         fn notNullIsLocal(table: *const S.Table, column: *const V.Column) bool {
-            if (table.parent != 0 and table.partition.bound != .none) return false;
+            _ = table;
             return !column.not_null_state.inherited_only;
         }
 

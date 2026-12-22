@@ -511,6 +511,25 @@ fn multipleInheritance() !void {
 }
 
 /// NOT NULL constraints as inheritable objects (PostgreSQL 18): names,
+/// A partition's own NOT NULL declaration is local and named after the
+/// partition; CHECK constraints merged with its parent's never are
+/// (AddRelationNotNullConstraints, MergeWithExistingConstraint;
+/// create_table.out, round 15 ddl).
+fn partitionConstraintLocality() !void {
+    reset();
+    const info = "SELECT conname, conislocal, coninhcount FROM pg_constraint WHERE conrelid = 'lp_b'::regclass ORDER BY coninhcount DESC, conname";
+    try run("CREATE TABLE lp (a text, b int NOT NULL DEFAULT 0, CONSTRAINT check_a CHECK (length(a) > 0)) PARTITION BY LIST (a)");
+    try run("CREATE TABLE lp_a PARTITION OF lp FOR VALUES IN ('a')");
+    try run("CREATE TABLE lp_b PARTITION OF lp (b NOT NULL DEFAULT 1, CONSTRAINT check_a CHECK (length(a) > 0), CONSTRAINT check_b CHECK (b >= 0)) FOR VALUES IN ('b')");
+    try expect(info, "check_a|f|1;lp_b_b_not_null|t|1;check_b|t|0");
+    try expect("SELECT conname, conislocal, coninhcount FROM pg_constraint WHERE conrelid = 'lp_a'::regclass AND contype = 'n'", "lp_b_not_null|f|1");
+    try run("ALTER TABLE lp ADD CONSTRAINT check_b CHECK (b >= 0)");
+    try expect(info, "check_a|f|1;check_b|f|1;lp_b_b_not_null|t|1");
+    try run("ALTER TABLE lp DROP CONSTRAINT check_a, DROP CONSTRAINT check_b");
+    try expect(info, "lp_b_b_not_null|t|1");
+    try sameState(&.{info});
+}
+
 /// conislocal / coninhcount / connoinherit, NO INHERIT, merging, SET / DROP
 /// NOT NULL recursion, ADD NOT NULL and ALTER CONSTRAINT [NO] INHERIT.
 fn notNullInheritance() !void {
@@ -1016,6 +1035,7 @@ pub fn main() !void {
     try satisfiesHashPartition();
     try referencedPartitions();
     try partitionedReferentialActions();
+    try partitionConstraintLocality();
     try reorderedPartitions();
     try reorderedReturning();
     try partitionTrees();
