@@ -146,6 +146,22 @@ fn rejectsSaying(source: []const u8, wanted: anyerror, message: []const u8, extr
     try same(try query(&db, probe), unchanged);
 }
 
+/// The statement fails with `wanted` reported at 1-based `position`
+/// (0: no position), as PostgreSQL 18.7's LINE pointer.
+fn rejectsAt(source: []const u8, wanted: anyerror, position: usize) !void {
+    var result: DB.Result = .{};
+    var used: usize = 0;
+    if (db.executeChanges(source, &result, &record, &used, null, null)) |_| {
+        std.debug.print("accepted: {s}\n", .{source});
+        return error.InvalidStatementAccepted;
+    } else |err| {
+        try check(err == wanted);
+        const report = db.errorReport(err) orelse return error.DdlAlterContractFailed;
+        if (report.position != position) std.debug.print("{s}: position {d} (wanted {d})\n", .{ source, report.position, position });
+        try check(report.position == position);
+    }
+}
+
 fn statement(slot: u16, source: []const u8) !void {
     var result: DB.Result = .{};
     db.statement(slot, source, &result, .{}) catch |err| {
@@ -1001,7 +1017,14 @@ fn withoutOverlaps() !void {
     try rejects("CREATE TABLE tr(v daterange, CONSTRAINT tr_pk PRIMARY KEY (v WITHOUT OVERLAPS))", error.Syntax, probe, "0");
     try rejects("CREATE TABLE tr(id int4range, v TEXT, CONSTRAINT tr_pk PRIMARY KEY (id, v WITHOUT OVERLAPS))", error.TypeMismatch, probe, "0");
     try rejects("CREATE TABLE tr(id INT, v int4range, CONSTRAINT tr_pk PRIMARY KEY (id, v WITHOUT OVERLAPS))", error.UndefinedObject, probe, "0");
+    // transformIndexConstraint: positioned at the CONSTRAINT keyword in
+    // CREATE TABLE (without_overlaps.out LINE 3/4 pointers).
+    try rejectsAt("CREATE TABLE tr(id int4range, v TEXT, CONSTRAINT tr_pk PRIMARY KEY (id, v WITHOUT OVERLAPS))", error.TypeMismatch, "CREATE TABLE tr(id int4range, v TEXT, ".len + 1);
+    try rejectsAt("CREATE TABLE tr(id int4range, CONSTRAINT tr_pk PRIMARY KEY (id, valid_at WITHOUT OVERLAPS))", error.ColumnNotFound, "CREATE TABLE tr(id int4range, ".len + 1);
+    try rejectsAt("CREATE TABLE tr(id int4range, CONSTRAINT tr_uq UNIQUE (id) INCLUDE (nope))", error.ColumnNotFound, "CREATE TABLE tr(id int4range, ".len + 1);
     try run("CREATE TABLE tr(id int4range, v int4range, CONSTRAINT tr_pk PRIMARY KEY (id, v WITHOUT OVERLAPS))");
+    // ALTER TABLE leaves a missing key column to DefineIndex: no position.
+    try rejectsAt("ALTER TABLE tr ADD CONSTRAINT tr_nope UNIQUE (nope)", error.ColumnNotFound, 0);
     const definition = "SELECT contype, conperiod, pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'tr_pk'";
     try expect(definition, "p|t|PRIMARY KEY (id, v WITHOUT OVERLAPS)");
     try expect("SELECT attname, attnotnull FROM pg_attribute WHERE attrelid = 'tr'::regclass AND attnum > 0 ORDER BY attnum", "id|t;v|t");

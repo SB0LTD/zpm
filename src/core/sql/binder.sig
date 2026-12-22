@@ -29385,7 +29385,7 @@ pub fn Binder(comptime config: types.Config) type {
             };
             const index = &out.extras.indexes[position];
             const detail = "Cannot create a primary key or unique constraint using such an index.";
-            if (!index.unique) return fail(context, error.WrongObjectType).message("\"{s}\" is not a unique index", .{wanted}).detail(detail, .{}).raise();
+            if (!index.unique) return failAtConstraint(context, error.WrongObjectType, definition).message("\"{s}\" is not a unique index", .{wanted}).detail(detail, .{}).raise();
             // A column with a COLLATE clause is kept as an expression
             // element; PostgreSQL's is a plain column with a collation of
             // its own (refused below, as non-default sorting).
@@ -29460,8 +29460,34 @@ pub fn Binder(comptime config: types.Config) type {
             return fail(context, error.InvalidTableDefinition).message("multiple primary keys for table \"{s}\" are not allowed", .{table}).raise();
         }
 
+        /// A named table constraint's location (Constraint.location): its
+        /// CONSTRAINT keyword, found before the name; null when the
+        /// constraint is unnamed or the text is not the statement's.
+        fn constraintLocation(context: *const Context, definition: *const Ast.ConstraintDef) ?usize {
+            const name = definition.name orelse return null;
+            const source = context.source;
+            var at = identStart(name);
+            if (at > source.len) return null;
+            while (at > 0 and std.ascii.isWhitespace(source[at - 1])) at -= 1;
+            const keyword = "constraint";
+            if (at < keyword.len or !std.ascii.eqlIgnoreCase(source[at - keyword.len .. at], keyword)) return null;
+            const start = at - keyword.len;
+            if (start > 0 and (std.ascii.isAlphanumeric(source[start - 1]) or source[start - 1] == '_')) return null;
+            return start;
+        }
+
+        /// fail, positioned at the constraint (parser_errposition(pstate,
+        /// constraint->location)) when its location is known.
+        fn failAtConstraint(context: *const Context, err: Error, definition: *const Ast.ConstraintDef) messages.Builder {
+            return if (constraintLocation(context, definition)) |at| failAt(context, err, at) else fail(context, err);
+        }
+
         fn bindTableConstraints(context: *const Context, definitions: []const Ast.ConstraintDef, out: *const TableDraft, retain_single_primary: bool) Error!void {
             const columns = out.columns;
+            // transformIndexConstraint reports a missing key column at the
+            // constraint in CREATE TABLE only; ALTER TABLE leaves it to
+            // DefineIndex (no position).
+            const creating = !retain_single_primary;
             for (definitions) |*definition| if (definition.usingIndex(context.pool) != null)
                 return fail(context, error.UnsupportedStatement).message("cannot use an existing index in CREATE TABLE", .{}).raise();
             // Explicit names first, so generated names avoid them.
@@ -29493,7 +29519,7 @@ pub fn Binder(comptime config: types.Config) type {
                             return fail(context, error.InvalidForeignKey).message("system columns cannot be used in foreign keys", .{}).raise()
                         else
                             return fail(context, error.ColumnNotFound).message("column \"{s}\" referenced in foreign key constraint does not exist", .{wanted.slice()}).raise(),
-                        .unique, .primary => return fail(context, error.ColumnNotFound).message("column \"{s}\" named in key does not exist", .{wanted.slice()}).raise(),
+                        .unique, .primary => return (if (creating) failAtConstraint(context, error.ColumnNotFound, definition) else fail(context, error.ColumnNotFound)).message("column \"{s}\" named in key does not exist", .{wanted.slice()}).raise(),
                         else => return error.ColumnNotFound,
                     };
                     // A FOREIGN KEY's referencing list may repeat a column
@@ -29514,7 +29540,7 @@ pub fn Binder(comptime config: types.Config) type {
                 for (context.pool.namesOf(definition.includes)) |ident| {
                     const wanted = toName(context, ident);
                     const column = definitionColumn(columns, wanted.slice()) orelse
-                        return fail(context, error.ColumnNotFound).message("column \"{s}\" named in key does not exist", .{wanted.slice()}).raise();
+                        return (if (creating) failAtConstraint(context, error.ColumnNotFound, definition) else fail(context, error.ColumnNotFound)).message("column \"{s}\" named in key does not exist", .{wanted.slice()}).raise();
                     if (entry.expression.len + 2 > config.text_bytes or entry.expression.len / 2 + entry.column_count >= S.key_capacity) return error.ColumnCapacity;
                     const number: u16 = @intCast(column);
                     entry.expression.bytes[entry.expression.len] = @truncate(number);
@@ -29631,7 +29657,7 @@ pub fn Binder(comptime config: types.Config) type {
                 const last = position + 1 == entry.column_count;
                 const gist_class = IC.defaultClass(.gist, false, ty);
                 if (last) {
-                    if (!types.isRange(ty) and gist_class != 10082) return fail(context, error.TypeMismatch).message("column \"{s}\" in WITHOUT OVERLAPS is not a range or multirange type", .{out.columns[column].name.slice()}).raise();
+                    if (!types.isRange(ty) and gist_class != 10082) return failAtConstraint(context, error.TypeMismatch, definition).message("column \"{s}\" in WITHOUT OVERLAPS is not a range or multirange type", .{out.columns[column].name.slice()}).raise();
                     entry.operators[position] = .overlap;
                 } else {
                     if (gist_class == 0) {
