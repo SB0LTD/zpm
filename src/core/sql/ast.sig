@@ -1726,7 +1726,10 @@ pub fn Ast(comptime config: types.Config) type {
         /// (`column`) or an expression (`expression` source span).
         pub const IndexElement = struct { column: ?Ident = null, expression: Span = .{}, node: u16 = none, descending: bool = false, nulls_first: ?bool = null,
             /// The element's operator class name (B11 wave 7, functions lane).
-            opclass: ?Ident = null };
+            opclass: ?Ident = null,
+            /// `opclass (name = value, ...)` under btree or hash: no class
+            /// of theirs has options (22023 once the class resolves).
+            opclass_options: bool = false };
         pub const CreateIndex = struct {
             unique: bool = false,
             /// CREATE INDEX CONCURRENTLY (ddl-dml, wave 4): never inside a
