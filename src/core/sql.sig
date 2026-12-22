@@ -30601,15 +30601,22 @@ pub fn Database(comptime config: Config) type {
             if (column != S.expression_key) return text.ident(table.columns[column].name.slice());
             const element = takeIndexExpression(expressions);
             if (indexCollateAt(element)) |at| {
-                if (element[0] != '(') {
-                    text.add(if (decorate) element else element[0..at]);
-                    return;
-                }
-                self.writeIndexExpression(scope, table, element[1 .. at - 1], pretty, text);
-                if (decorate) text.add(element[at..]);
+                if (element[0] != '(') text.add(element[0..at]) else self.writeIndexExpression(scope, table, element[1 .. at - 1], pretty, text);
+                if (decorate) writeIndexCollate(element[at..], text);
                 return;
             }
             self.writeIndexExpression(scope, table, element, pretty, text);
+        }
+
+        /// An element's ` collate name [opclass ...]` tail (indexCollateAt)
+        /// as pg_get_indexdef prints it: the keyword in upper case.
+        fn writeIndexCollate(tail: []const u8, text: *CatalogTextWriter) void {
+            var at: usize = 0;
+            while (at < tail.len and tail[at] == ' ') at += 1;
+            at += "collate".len;
+            while (at < tail.len and tail[at] == ' ') at += 1;
+            text.add(" COLLATE ");
+            text.add(tail[@min(at, tail.len)..]);
         }
 
         fn writeIndexExpression(self: *const Self, scope: *const CatalogScope, table: *const S.Table, source: []const u8, pretty: bool, text: *CatalogTextWriter) void {
@@ -42471,6 +42478,10 @@ pub fn Database(comptime config: Config) type {
             const slot = self.seq_slot;
             switch (kind) {
                 .collation_name => return .{ .len = self.collationName(@intCast(x), out) orelse return .{ .null_value = true } },
+                .notice => {
+                    self.notice(.notice).message("{s}", .{a}).send();
+                    return .{};
+                },
                 .backend_pid => return .{ .integer = self.sessionState().pid },
                 .trigger_depth => return .{ .integer = self.trigger_depth },
                 .cancel_backend, .terminate_backend => return .{ .integer = @intFromBool(try self.signalBackend(x, if (kind == .cancel_backend) .cancel else .terminate)) },

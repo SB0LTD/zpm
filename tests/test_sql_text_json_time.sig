@@ -385,6 +385,16 @@ fn lexical() !void {
     // One NOTICE per clipped identifier, in the statement's order.
     try rows("SELECT 5 AS ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMy UNION ALL SELECT 6 AS ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMz", "5;6");
     try check(notices.count == 4 and std.mem.eql(u8, notices.message[0..notices.message_len], "identifier \"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmz\" will be truncated to \"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijk\""));
+    // parse_tsquery's nuisance NOTICEs (tsearch.out): a query with no
+    // items at all, then one whose items were all stop words; one each.
+    try rows("SELECT to_tsquery('english', '')", "");
+    try check(notices.count == 5 and std.mem.eql(u8, notices.message[0..notices.message_len], "text-search query doesn't contain lexemes: \"\""));
+    try rows("SELECT websearch_to_tsquery('simple', ':')", "");
+    try check(notices.count == 6 and std.mem.eql(u8, notices.message[0..notices.message_len], "text-search query contains only stop words or doesn't contain lexemes, ignored"));
+    try rows("SELECT plainto_tsquery('english', 'the')", "");
+    try check(notices.count == 7 and std.mem.eql(u8, notices.state[0..notices.state_len], "00000"));
+    try rows("SELECT to_tsquery('english', 'cats'), websearch_to_tsquery('english', 'cats')", "'cat'|'cat'");
+    try check(notices.count == 7);
 }
 
 fn numeric() !void {

@@ -2074,16 +2074,32 @@ pub fn TextSearch(comptime cell_bytes: usize, comptime depth_limit: usize) type 
 
         /// to_tsquery / plainto_tsquery / phraseto_tsquery over a
         /// configuration of the user's own.
-        pub fn toQueryUser(text: []const u8, which: enum { to, plain, phrase }, user: *text_search_dict.UserConfig, out: *Out) Error!void {
+        pub fn toQueryUser(text: []const u8, which: enum { to, plain, phrase }, user: *text_search_dict.UserConfig, out: *Out) Error!QueryLexemes {
             var query: Query = .{ .user = user };
             switch (which) {
                 .to => try readQuery(text, &query, .phrase),
                 .plain, .phrase => {
+                    if (text.len == 0) {
+                        try writeQuery(&query, out);
+                        return .none;
+                    }
                     var adjust: Adjust = .{};
                     query.root = try cleanup(&query, try pushOperand(&query, text, 0, false, if (which == .plain) .@"and" else .phrase), &adjust, 0);
                 },
             }
             try writeQuery(&query, out);
+            return queryLexemes(&query);
+        }
+
+        /// What parse_tsquery's nuisance NOTICEs say of a built query:
+        /// no items at all ("doesn't contain lexemes"), items that were
+        /// all stop words (cleanup_tsquery_stopwords' "only stop words"),
+        /// or lexemes.
+        pub const QueryLexemes = enum { some, none, stop_words };
+
+        fn queryLexemes(query: *const Query) QueryLexemes {
+            if (query.count == 0) return .none;
+            return if (query.root == null) .stop_words else .some;
         }
 
         const Adjust = struct { left: usize = 0, right: usize = 0 };
@@ -2434,16 +2450,22 @@ pub fn TextSearch(comptime cell_bytes: usize, comptime depth_limit: usize) type 
 
         /// to_tsquery (phrase), plainto_tsquery (and: the whole text is one
         /// operand) and phraseto_tsquery (phrase: one operand).
-        pub fn toQuery(text: []const u8, which: enum { to, plain, phrase }, config: Config, out: *Out) Error!void {
+        pub fn toQuery(text: []const u8, which: enum { to, plain, phrase }, config: Config, out: *Out) Error!QueryLexemes {
             var query: Query = .{ .config = config };
             switch (which) {
                 .to => try readQuery(text, &query, .phrase),
                 .plain, .phrase => {
+                    // gettoken_query_plain: an empty buffer has no items.
+                    if (text.len == 0) {
+                        try writeQuery(&query, out);
+                        return .none;
+                    }
                     var adjust: Adjust = .{};
                     query.root = try cleanup(&query, try pushOperand(&query, text, 0, false, if (which == .plain) .@"and" else .phrase), &adjust, 0);
                 },
             }
             try writeQuery(&query, out);
+            return queryLexemes(&query);
         }
 
         // ---- websearch_to_tsquery (B11 wave 7, functions lane) ----------
@@ -2474,7 +2496,7 @@ pub fn TextSearch(comptime cell_bytes: usize, comptime depth_limit: usize) type 
         /// websearch_to_tsquery: unquoted words (phrase-joined lexemes of
         /// one word), "quoted phrases", `or` and `-` (NOT); adjacent
         /// operands are AND-ed. Other operator characters are ignored.
-        pub fn webQuery(text: []const u8, config: Config, out: *Out) Error!void {
+        pub fn webQuery(text: []const u8, config: Config, out: *Out) Error!QueryLexemes {
             var query: Query = .{ .config = config };
             var operands: [max_nodes]u16 = undefined;
             var operand_count: usize = 0;
@@ -2563,6 +2585,7 @@ pub fn TextSearch(comptime cell_bytes: usize, comptime depth_limit: usize) type 
                 query.root = try cleanup(&query, operands[0], &adjust, 0);
             }
             try writeQuery(&query, out);
+            return queryLexemes(&query);
         }
 
         /// TS_execute of `query` over a caller-built vector (ts_rank_cd's

@@ -9525,7 +9525,7 @@ pub fn Binder(comptime config: types.Config) type {
             return true;
         }
         fn planningEvalContext(context:*const Context) E.Context {
-            var out:E.Context=.{.source=context.source,.pool=context.pool,.session=context.session};
+            var out:E.Context=.{.source=context.source,.pool=context.pool,.session=context.session,.planning=true};
             if(context.planning_plan) |p| for(p.sources[0..p.source_count],0..) |source,index| {
                 if(source.plan!=none) {const child=&plansOf(context).items[source.plan];if(child.constant_at!=none) out.tuple[index]=@ptrCast(&plansOf(context).constant_cells[child.constant_at]);}
             };
@@ -13829,9 +13829,9 @@ pub fn Binder(comptime config: types.Config) type {
                 else => return error.WrongObjectType,
             }
             if (entry.relkind == 'p' and !family_member) {
+                // Any access method recurses (indexing.out: brin, spgist and
+                // gin indexes on a partitioned table).
                 if (create.concurrently) return fail(context, error.UnsupportedStatement).message("cannot create index on partitioned table \"{s}\" concurrently", .{entry.name.slice()}).raise();
-                if (create.method != 0 and create.method != @intFromEnum(IC.Method.btree)) return fail(context, error.WrongObjectType)
-                    .message("cannot create index on partitioned table \"{s}\"", .{entry.name.slice()}).raise();
             }
             var definition: S.Index = .{ .unique = create.unique, .nulls_not_distinct = create.nulls_not_distinct, .hash = create.hash, .method = create.method };
             if (create.rtree) skipNotice(context, "00000", "substituting access method \"gist\" for obsolete method \"rtree\"", .{});
@@ -29559,34 +29559,37 @@ pub fn Binder(comptime config: types.Config) type {
                 if (indexNameTaken(context, entry.namespace, wanted)) {
                     // Another table's index, or a constraint's own index.
                     for (entry.constraints[0..entry.constraint_count]) |*constraint| if (types.same(constraint.name.slice(), wanted))
-                        return fail(context, error.ObjectNotInPrerequisiteState).message("index \"{s}\" is already associated with a constraint", .{wanted}).raise();
+                        return failAtConstraint(context, error.ObjectNotInPrerequisiteState, definition).message("index \"{s}\" is already associated with a constraint", .{wanted}).raise();
                     var slots: [K.relation_rows]usize = undefined;
                     const count = visibleTables(context, &slots);
                     for (slots[0..count]) |slot| {
                         const other = &context.tables[slot];
                         if (other.namespace != entry.namespace) continue;
                         for (other.indexes[0..other.index_count]) |*index| if (types.same(index.name.slice(), wanted))
-                            return fail(context, error.ObjectNotInPrerequisiteState).message("index \"{s}\" does not belong to table \"{s}\"", .{ wanted, out.name.slice() }).raise();
+                            return failAtConstraint(context, error.ObjectNotInPrerequisiteState, definition).message("index \"{s}\" does not belong to table \"{s}\"", .{ wanted, out.name.slice() }).raise();
                     }
-                    return fail(context, error.ObjectNotInPrerequisiteState).message("index \"{s}\" is already associated with a constraint", .{wanted}).raise();
+                    return failAtConstraint(context, error.ObjectNotInPrerequisiteState, definition).message("index \"{s}\" is already associated with a constraint", .{wanted}).raise();
                 }
-                return fail(context, error.UndefinedObject).message("index \"{s}\" does not exist", .{wanted}).raise();
+                return failAtConstraint(context, error.UndefinedObject, definition).message("index \"{s}\" does not exist", .{wanted}).raise();
             };
             const index = &out.extras.indexes[position];
             const detail = "Cannot create a primary key or unique constraint using such an index.";
-            if (!index.unique) return fail(context, error.WrongObjectType).message("\"{s}\" is not a unique index", .{wanted}).detail(detail, .{}).raise();
+            if (!index.unique) return failAtConstraint(context, error.WrongObjectType, definition).message("\"{s}\" is not a unique index", .{wanted}).detail(detail, .{}).raise();
             // A column with a COLLATE clause is kept as an expression
             // element; PostgreSQL's is a plain column with a collation of
             // its own (refused below, as non-default sorting).
             if (index.expressions.len != 0) {
                 var parts = std.mem.splitScalar(u8, index.expressions.slice(), 0);
                 while (parts.next()) |part| if (!collatedColumnElement(context, part, entry.columns[0..entry.column_count]))
-                    return fail(context, error.WrongObjectType).message("index \"{s}\" contains expressions", .{wanted}).detail(detail, .{}).raise();
+                    return failAtConstraint(context, error.WrongObjectType, definition).message("index \"{s}\" contains expressions", .{wanted}).detail(detail, .{}).raise();
             }
-            if (index.predicate.len != 0) return fail(context, error.WrongObjectType).message("\"{s}\" is a partial index", .{wanted}).detail(detail, .{}).raise();
-            if (index.hash or index.method != 0) return fail(context, error.WrongObjectType).message("index \"{s}\" is not a btree", .{wanted}).raise();
+            if (index.predicate.len != 0) return failAtConstraint(context, error.WrongObjectType, definition).message("\"{s}\" is a partial index", .{wanted}).detail(detail, .{}).raise();
+            if (index.hash or index.method != 0) return failAtConstraint(context, error.WrongObjectType, definition).message("index \"{s}\" is not a btree", .{wanted}).raise();
             for (0..index.key_count) |element| if (index.options[element] != 0 or index.opclasses[element] != 0 or index.keys[element] == S.expression_key)
-                return fail(context, error.WrongObjectType).message("index \"{s}\" column number {d} does not have default sorting behavior", .{ wanted, element + 1 }).detail(detail, .{}).raise();
+                return failAtConstraint(context, error.WrongObjectType, definition).message("index \"{s}\" column number {d} does not have default sorting behavior", .{ wanted, element + 1 }).detail(detail, .{}).raise();
+            // ATExecAddIndexConstraint: partitioned tables punt (0A000).
+            if (entry.partition.strategy != .none)
+                return fail(context, error.UnsupportedStatement).message("ALTER TABLE / ADD CONSTRAINT USING INDEX is not supported on partitioned tables", .{}).raise();
             // index_check_primary_key (ATExecAddIndexConstraint), before
             // the rename.
             if (definition.kind == .primary and index.nulls_not_distinct)
@@ -29649,8 +29652,59 @@ pub fn Binder(comptime config: types.Config) type {
             return fail(context, error.InvalidTableDefinition).message("multiple primary keys for table \"{s}\" are not allowed", .{table}).raise();
         }
 
+        /// A table constraint's location (Constraint.location): the
+        /// CONSTRAINT keyword of a named one, else its UNIQUE / PRIMARY /
+        /// EXCLUDE keyword, found by walking back from its first key (or
+        /// USING INDEX) name; null when neither is found.
+        fn constraintLocation(context: *const Context, definition: *const Ast.ConstraintDef) ?usize {
+            const source = context.source;
+            const Word = struct {
+                fn char(byte: u8) bool {
+                    return std.ascii.isAlphanumeric(byte) or byte == '_' or byte >= 0x80;
+                }
+            };
+            if (definition.name) |name| {
+                var at = identStart(name);
+                if (at > source.len) return null;
+                while (at > 0 and std.ascii.isWhitespace(source[at - 1])) at -= 1;
+                const keyword = "constraint";
+                if (at < keyword.len or !std.ascii.eqlIgnoreCase(source[at - keyword.len .. at], keyword)) return null;
+                const start = at - keyword.len;
+                if (start > 0 and Word.char(source[start - 1])) return null;
+                return start;
+            }
+            const names = if (definition.columns.len != 0) context.pool.namesOf(definition.columns) else if (definition.includes.len != 0) context.pool.namesOf(definition.includes) else return null;
+            var at = identStart(names[0]);
+            if (at > source.len) return null;
+            for (0..8) |_| {
+                while (at > 0 and std.ascii.isWhitespace(source[at - 1])) at -= 1;
+                if (at == 0) return null;
+                if (source[at - 1] == '(') {
+                    at -= 1;
+                    continue;
+                }
+                if (!Word.char(source[at - 1])) return null;
+                var start = at;
+                while (start > 0 and Word.char(source[start - 1])) start -= 1;
+                const word = source[start..at];
+                if (std.ascii.eqlIgnoreCase(word, "unique") or std.ascii.eqlIgnoreCase(word, "primary") or std.ascii.eqlIgnoreCase(word, "exclude")) return start;
+                at = start;
+            }
+            return null;
+        }
+
+        /// fail, positioned at the constraint (parser_errposition(pstate,
+        /// constraint->location)) when its location is known.
+        fn failAtConstraint(context: *const Context, err: Error, definition: *const Ast.ConstraintDef) messages.Builder {
+            return if (constraintLocation(context, definition)) |at| failAt(context, err, at) else fail(context, err);
+        }
+
         fn bindTableConstraints(context: *const Context, definitions: []const Ast.ConstraintDef, out: *const TableDraft, retain_single_primary: bool) Error!void {
             const columns = out.columns;
+            // transformIndexConstraint reports a missing key column at the
+            // constraint in CREATE TABLE only; ALTER TABLE leaves it to
+            // DefineIndex (no position).
+            const creating = !retain_single_primary;
             for (definitions) |*definition| if (definition.usingIndex(context.pool) != null)
                 return fail(context, error.UnsupportedStatement).message("cannot use an existing index in CREATE TABLE", .{}).raise();
             // Explicit names first, so generated names avoid them.
@@ -29682,7 +29736,7 @@ pub fn Binder(comptime config: types.Config) type {
                             return fail(context, error.InvalidForeignKey).message("system columns cannot be used in foreign keys", .{}).raise()
                         else
                             return fail(context, error.ColumnNotFound).message("column \"{s}\" referenced in foreign key constraint does not exist", .{wanted.slice()}).raise(),
-                        .unique, .primary => return fail(context, error.ColumnNotFound).message("column \"{s}\" named in key does not exist", .{wanted.slice()}).raise(),
+                        .unique, .primary => return (if (creating) failAtConstraint(context, error.ColumnNotFound, definition) else fail(context, error.ColumnNotFound)).message("column \"{s}\" named in key does not exist", .{wanted.slice()}).raise(),
                         else => return error.ColumnNotFound,
                     };
                     // A FOREIGN KEY's referencing list may repeat a column
@@ -29703,7 +29757,7 @@ pub fn Binder(comptime config: types.Config) type {
                 for (context.pool.namesOf(definition.includes)) |ident| {
                     const wanted = toName(context, ident);
                     const column = definitionColumn(columns, wanted.slice()) orelse
-                        return fail(context, error.ColumnNotFound).message("column \"{s}\" named in key does not exist", .{wanted.slice()}).raise();
+                        return (if (creating) failAtConstraint(context, error.ColumnNotFound, definition) else fail(context, error.ColumnNotFound)).message("column \"{s}\" named in key does not exist", .{wanted.slice()}).raise();
                     if (entry.expression.len + 2 > config.text_bytes or entry.expression.len / 2 + entry.column_count >= S.key_capacity) return error.ColumnCapacity;
                     const number: u16 = @intCast(column);
                     entry.expression.bytes[entry.expression.len] = @truncate(number);
@@ -29820,7 +29874,7 @@ pub fn Binder(comptime config: types.Config) type {
                 const last = position + 1 == entry.column_count;
                 const gist_class = IC.defaultClass(.gist, false, ty);
                 if (last) {
-                    if (!types.isRange(ty) and gist_class != 10082) return fail(context, error.TypeMismatch).message("column \"{s}\" in WITHOUT OVERLAPS is not a range or multirange type", .{out.columns[column].name.slice()}).raise();
+                    if (!types.isRange(ty) and gist_class != 10082) return failAtConstraint(context, error.TypeMismatch, definition).message("column \"{s}\" in WITHOUT OVERLAPS is not a range or multirange type", .{out.columns[column].name.slice()}).raise();
                     entry.operators[position] = .overlap;
                 } else {
                     if (gist_class == 0) {
@@ -31017,6 +31071,13 @@ pub fn Binder(comptime config: types.Config) type {
                     // AddRelationNotNullConstraints: a local constraint is
                     // named as given, else after the partition itself.
                     column.not_null_name = if (definition.not_null_name) |ident| childNotNullName(out.name, column.name, toName(context, ident)) else .{};
+                }
+                // `column PRIMARY KEY`: the partition's own key, unless the
+                // parent's (cloned above) already is one (42P16).
+                if (definition.primary_key) {
+                    for (out.columns[0..out.count]) |*other| if (other.primary_key) return multiplePrimaryKeys(context, out.name.slice());
+                    for (out.constraints[0..out.constraint_count]) |*constraint| if (constraint.kind == .primary) return multiplePrimaryKeys(context, out.name.slice());
+                    column.primary_key = true;
                 }
                 if (definition.default_kind == .default) {
                     column.default_kind = .default;

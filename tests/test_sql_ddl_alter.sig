@@ -146,6 +146,22 @@ fn rejectsSaying(source: []const u8, wanted: anyerror, message: []const u8, extr
     try same(try query(&db, probe), unchanged);
 }
 
+/// The statement fails with `wanted` reported at 1-based `position`
+/// (0: no position), as PostgreSQL 18.7's LINE pointer.
+fn rejectsAt(source: []const u8, wanted: anyerror, position: usize) !void {
+    var result: DB.Result = .{};
+    var used: usize = 0;
+    if (db.executeChanges(source, &result, &record, &used, null, null)) |_| {
+        std.debug.print("accepted: {s}\n", .{source});
+        return error.InvalidStatementAccepted;
+    } else |err| {
+        try check(err == wanted);
+        const report = db.errorReport(err) orelse return error.DdlAlterContractFailed;
+        if (report.position != position) std.debug.print("{s}: position {d} (wanted {d})\n", .{ source, report.position, position });
+        try check(report.position == position);
+    }
+}
+
 fn statement(slot: u16, source: []const u8) !void {
     var result: DB.Result = .{};
     db.statement(slot, source, &result, .{}) catch |err| {
@@ -1048,7 +1064,14 @@ fn withoutOverlaps() !void {
     try rejects("CREATE TABLE tr(v daterange, CONSTRAINT tr_pk PRIMARY KEY (v WITHOUT OVERLAPS))", error.Syntax, probe, "0");
     try rejects("CREATE TABLE tr(id int4range, v TEXT, CONSTRAINT tr_pk PRIMARY KEY (id, v WITHOUT OVERLAPS))", error.TypeMismatch, probe, "0");
     try rejects("CREATE TABLE tr(id INT, v int4range, CONSTRAINT tr_pk PRIMARY KEY (id, v WITHOUT OVERLAPS))", error.UndefinedObject, probe, "0");
+    // transformIndexConstraint: positioned at the CONSTRAINT keyword in
+    // CREATE TABLE (without_overlaps.out LINE 3/4 pointers).
+    try rejectsAt("CREATE TABLE tr(id int4range, v TEXT, CONSTRAINT tr_pk PRIMARY KEY (id, v WITHOUT OVERLAPS))", error.TypeMismatch, "CREATE TABLE tr(id int4range, v TEXT, ".len + 1);
+    try rejectsAt("CREATE TABLE tr(id int4range, CONSTRAINT tr_pk PRIMARY KEY (id, valid_at WITHOUT OVERLAPS))", error.ColumnNotFound, "CREATE TABLE tr(id int4range, ".len + 1);
+    try rejectsAt("CREATE TABLE tr(id int4range, CONSTRAINT tr_uq UNIQUE (id) INCLUDE (nope))", error.ColumnNotFound, "CREATE TABLE tr(id int4range, ".len + 1);
     try run("CREATE TABLE tr(id int4range, v int4range, CONSTRAINT tr_pk PRIMARY KEY (id, v WITHOUT OVERLAPS))");
+    // ALTER TABLE leaves a missing key column to DefineIndex: no position.
+    try rejectsAt("ALTER TABLE tr ADD CONSTRAINT tr_nope UNIQUE (nope)", error.ColumnNotFound, 0);
     const definition = "SELECT contype, conperiod, pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'tr_pk'";
     try expect(definition, "p|t|PRIMARY KEY (id, v WITHOUT OVERLAPS)");
     try expect("SELECT attname, attnotnull FROM pg_attribute WHERE attrelid = 'tr'::regclass AND attnum > 0 ORDER BY attnum", "id|t;v|t");
@@ -1222,8 +1245,17 @@ fn foreignKeyForms() !void {
     try rejectsSaying("ALTER TABLE cwi ADD UNIQUE USING INDEX cwi_b", error.WrongObjectType, "index \"cwi_b\" column number 1 does not have default sorting behavior", "Cannot create a primary key or unique constraint using such an index.", "SELECT count(*) FROM pg_constraint WHERE conrelid = 'cwi'::regclass", "0");
     try run("CREATE UNIQUE INDEX cwi_e ON cwi (lower(b))");
     try rejectsSaying("ALTER TABLE cwi ADD UNIQUE USING INDEX cwi_e", error.WrongObjectType, "index \"cwi_e\" contains expressions", "Cannot create a primary key or unique constraint using such an index.", "SELECT count(*) FROM pg_constraint WHERE conrelid = 'cwi'::regclass", "0");
+    // Positioned at the UNIQUE keyword (create_index.out LINE 1 pointer).
+    try rejectsAt("ALTER TABLE cwi ADD UNIQUE USING INDEX cwi_b", error.WrongObjectType, "ALTER TABLE cwi ADD ".len + 1);
+    try rejectsAt("ALTER TABLE cwi ADD CONSTRAINT cwi_k PRIMARY KEY USING INDEX cwi_e", error.WrongObjectType, "ALTER TABLE cwi ADD ".len + 1);
+    try rejectsAt("ALTER TABLE cwi ADD PRIMARY KEY USING INDEX cwi_e", error.WrongObjectType, "ALTER TABLE cwi ADD ".len + 1);
     try run("CREATE UNIQUE INDEX cwi_a ON cwi (a) NULLS NOT DISTINCT");
     try rejectsSaying("ALTER TABLE cwi ADD PRIMARY KEY USING INDEX cwi_a", error.InvalidTableDefinition, "primary keys cannot use NULLS NOT DISTINCT indexes", null, "SELECT count(*) FROM pg_constraint WHERE conrelid = 'cwi'::regclass", "0");
+    // ATExecAddIndexConstraint: not on partitioned tables (0A000).
+    try run("CREATE TABLE cwp (a int) PARTITION BY HASH (a)");
+    try run("CREATE UNIQUE INDEX ON cwp (a)");
+    try rejectsSaying("ALTER TABLE cwp ADD PRIMARY KEY USING INDEX cwp_a_idx", error.UnsupportedStatement, "ALTER TABLE / ADD CONSTRAINT USING INDEX is not supported on partitioned tables", null, "SELECT count(*) FROM pg_constraint WHERE conrelid = 'cwp'::regclass", "0");
+    try run("DROP TABLE cwp");
     // An anonymous record is no index column (CheckAttributeType, 42P16).
     try rejectsSaying("CREATE INDEX ON ipk ((id + 1), (row(id, id)))", error.InvalidTableDefinition, "column \"row\" has pseudo-type record", null, "SELECT count(*) FROM pg_class WHERE relname LIKE 'ipk_%' AND relkind = 'i'", "1");
     // A self reference finds the table's own PRIMARY KEY (columns).

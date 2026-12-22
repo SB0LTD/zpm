@@ -584,7 +584,10 @@ pub const SessionCall = enum { current_setting, set_config, advisory_lock, advis
     current_snapshot, xact_status,
     // pg_listening_channels: the session's committed LISTEN channel `x`
     // (0-based) into `out`; null_value past the last one (r15 security).
-    listening_channel };
+    listening_channel,
+    // A NOTICE an expression raises as it runs (`a`: its message), e.g.
+    // parse_tsquery's (round 15, near lane).
+    notice };
 
 /// regprocin (`strict`) / to_regproc: `-` and digits are an OID as
 /// parseDashOrOid reads them (oidin's errors; NULL for to_regproc), any

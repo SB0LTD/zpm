@@ -877,7 +877,7 @@ const indexes_steps = [_]Step{
     .{ .sql = "CREATE TABLE u(a text, b text, n int)", .want = "" },
     .{ .sql = "INSERT INTO u VALUES ('b', 'B', 1), ('A', 'a', 2)", .want = "" },
     .{ .sql = "CREATE INDEX ui ON u(a COLLATE \"C\")", .want = "" },
-    .{ .sql = "CREATE INDEX ui2 ON u(a COLLATE \"C\" DESC)", .want = "" },
+    .{ .sql = "CREATE INDEX ui2 ON u(a collate \"C\" DESC)", .want = "" },
     .{ .sql = "CREATE INDEX ui3 ON u((a || b) COLLATE \"POSIX\")", .want = "" },
     .{ .sql = "CREATE INDEX ui5 ON u(a COLLATE \"default\")", .want = "" },
     .{ .sql = "CREATE INDEX ui6 ON u(b COLLATE mc)", .want = "" },
