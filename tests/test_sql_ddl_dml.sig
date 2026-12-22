@@ -258,6 +258,9 @@ fn familyWrites() !void {
     // UPDATE ... FROM joins each member.
     try affects("UPDATE fa SET v = s.n FROM (VALUES (4, 7), (5, 8)) AS s (id, n) WHERE fa.id = s.id", 2, "");
     try expect(family_probes[0], "1|0;2|0;3|62;4|7;5|8");
+    // A function in FROM is named by its function (returning.sql's foo_f).
+    try affects("UPDATE fa SET v = fa.v + generate_series.generate_series - 1 FROM generate_series(1, 1) WHERE fa.id = 4 AND generate_series.generate_series = 1", 1, "");
+    try expect(family_probes[0], "1|0;2|0;3|62;4|7;5|8");
     // A member's own CHECK fails the whole statement (23514), as does an
     // inherited one; nothing changes in any member.
     try run("ALTER TABLE fb ADD CONSTRAINT fb_v CHECK (v <> 99)");

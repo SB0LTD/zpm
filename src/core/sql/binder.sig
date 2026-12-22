@@ -540,6 +540,9 @@ pub fn Binder(comptime config: types.Config) type {
                 if (source.table) |table| rel.name = context.tables[table].name;
                 if (source.view) |view| rel.name = literalName(@tagName(view));
                 if (source.cte != no_cte) rel.name = plans.ctes[source.cte].name;
+                // A function in FROM / USING is named by its function
+                // (returning.sql: UPDATE foo ... FROM foo_f() WHERE foo_f.f1 = ...).
+                if (item.function != none) rel.name = toName(context, item.name);
                 if (item.alias) |alias| rel.name = toName(context, alias);
                 scope.rels[position + 1] = rel;
                 // The star output lists each item's columns in order; a
