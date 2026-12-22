@@ -6280,7 +6280,7 @@ pub fn Parser(comptime config: types.Config) type {
         fn emptyTargetList(self: *const Self) bool {
             if (self.current.kind == .end) return true;
             if (self.isSymbol(.semicolon) or self.isSymbol(.rparen)) return true;
-            inline for (.{ "FROM", "WHERE", "GROUP", "HAVING", "WINDOW", "UNION", "INTERSECT", "EXCEPT", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "INTO" }) |word| {
+            inline for (.{ "FROM", "WHERE", "GROUP", "HAVING", "WINDOW", "UNION", "INTERSECT", "EXCEPT", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "INTO", "RETURNING" }) |word| {
                 if (self.isWord(word)) return true;
             }
             return false;

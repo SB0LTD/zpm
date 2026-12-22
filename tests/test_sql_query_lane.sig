@@ -266,6 +266,14 @@ fn recursiveForms() !void {
     try rows("SELECT name FROM tusers ORDER BY id", &.{ "a!", "b" });
     try db.execute("DROP FUNCTION get_tusers()", &result);
     try db.execute("DROP TABLE tusers", &result);
+    // An empty target list ends at RETURNING; stars over a zero-column
+    // table leave RETURNING no column (returning.sql's zerocol).
+    try db.execute("CREATE TABLE zc()", &result);
+    try fails("INSERT INTO zc SELECT RETURNING old.*, new.*, *", "RETURNING must have at least one column", "old.*", null);
+    try db.execute("INSERT INTO zc SELECT", &result);
+    try rows("SELECT count(*) FROM zc", &.{"1"});
+    try fails("DELETE FROM zc RETURNING *", "RETURNING must have at least one column", null, null);
+    try db.execute("DROP TABLE zc", &result);
 }
 
 fn havingAndIn() !void {

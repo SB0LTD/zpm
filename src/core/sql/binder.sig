@@ -14115,6 +14115,15 @@ pub fn Binder(comptime config: types.Config) type {
                     out.non_null_columns.set(out.count);
                 out.count += 1;
             }
+            // transformReturningClause: stars over zero-column relations
+            // leave no column (42601, at the first item).
+            if (out.count == 0) {
+                const first = context.pool.returningOf(list.targets)[0];
+                const builder = if (first.expr == none) fail(context, error.Syntax) else if (context.node(first.expr).qualifier.len != 0)
+                    failAt(context, error.Syntax, identStart(context.node(first.expr).qualifier))
+                else if (frameStart(context, first.expr)) |start| failAt(context, error.Syntax, start) else fail(context, error.Syntax);
+                return builder.message("RETURNING must have at least one column", .{}).raise();
+            }
             const base = entry.column_count;
             for (out.targets[0..out.count]) |id| if (imageSystemColumn(context, id, base)) {
                 out.system_columns = true;
