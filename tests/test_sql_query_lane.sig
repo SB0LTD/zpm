@@ -470,6 +470,13 @@ fn queryLane16() !void {
     try rows("SELECT pg_get_viewdef('rfv16')", &.{" SELECT a,\n    b,\n    c,\n    n\n   FROM ROWS FROM(rf16(1) AS (x integer, y text), generate_series(1, 3)) WITH ORDINALITY t(a, b, c, n);"});
     try db.execute("DROP VIEW rfv16", &result);
     try db.execute("DROP FUNCTION rf16(int)", &result);
+    // ARRAY[]::composite[]: the cast types the empty array (rangefuncs.sql
+    // rngfunc2).
+    try db.execute("CREATE TYPE ct16 AS (a int, b text)", &result);
+    try rows("SELECT cardinality(ARRAY[]::ct16[])", &.{"0"});
+    try db.execute("SELECT * FROM unnest(ARRAY[]::ct16[]) u", &result);
+    try check(result.row_count == 0 and result.column_count == 2);
+    try db.execute("DROP TYPE ct16", &result);
 }
 
 pub fn main() !void {

@@ -15344,8 +15344,14 @@ pub fn Binder(comptime config: types.Config) type {
             // run time from an anonymous record.
             if (context.node(n.a).kind == .function and context.node(n.a).func == .array_constructor and context.node(n.a).b != none)
                 try typeRecordArrayUnderCast(context, scope, n.a, oid)
-            else
-                try typeExpr(context, scope, n.a);
+            else if (context.node(n.a).kind == .function and context.node(n.a).func == .array_constructor) {
+                // ARRAY[]::composite[]: the cast supplies the element type
+                // (transformArrayExpr; rangefuncs.sql rngfunc2).
+                const empty = context.node(n.a);
+                empty.ty = array_type;
+                empty.typmod = @intCast(oid);
+                empty.constant = true;
+            } else try typeExpr(context, scope, n.a);
             const inner = context.node(n.a);
             if (types.recordArray(inner.ty)) {
                 if (inner.typmod > 0 and inner.typmod != @as(i64, oid)) return error.CannotCoerce;
