@@ -1606,4 +1606,9 @@ fn reorderedReturning() !void {
     // MERGE into a reordered partition itself, RETURNING its own numbering.
     try affects("MERGE INTO rr2 t USING (VALUES (15, 9)) s(a, b) ON t.a = s.a WHEN MATCHED THEN UPDATE SET b = s.b RETURNING merge_action(), t.a + t.b, t.c", 1, "UPDATE|24|x");
     try sameState(&.{probe});
+    // RETURNING *: the source's columns, then the target's
+    // (transformMergeStmt's namespace order, r13 security).
+    try affects("MERGE INTO rr2 t USING (VALUES (15, 100)) s(a, b) ON t.a = s.a WHEN MATCHED THEN UPDATE SET b = s.b RETURNING *", 1, "15|100|x|100|15");
+    try expect(probe, "rr1|2|201|y;rr2|15|100|x;rr2|16|5|w;rr2|17|7|v");
+    try sameState(&.{probe});
 }

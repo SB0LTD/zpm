@@ -1174,6 +1174,20 @@ fn privileges() !void {
     try fails("TRUNCATE tdd_a", error.InsufficientPrivilege);
     try fails("SELECT * FROM pg_authid", error.InsufficientPrivilege);
     try expect("SELECT COUNT(*) FROM pg_roles WHERE rolname NOT LIKE 'pg\\_%'", "6");
+    // pg_statistic and pg_largeobject are superuser-only; the memory and
+    // I/O views need pg_read_all_stats (system_views.sql, r13 security).
+    try fails("SELECT * FROM pg_statistic", error.InsufficientPrivilege);
+    try fails("SELECT * FROM pg_largeobject", error.InsufficientPrivilege);
+    try fails("SELECT * FROM pg_backend_memory_contexts", error.InsufficientPrivilege);
+    try expect("SELECT has_table_privilege('pg_shmem_allocations', 'SELECT'), has_table_privilege('pg_aios', 'SELECT')", "f|f");
+    try as("ramsql");
+    try run("GRANT pg_read_all_stats TO reader");
+    try as("reader");
+    try expect("SELECT COUNT(*) FROM pg_shmem_allocations", "0");
+    try expect("SELECT has_table_privilege('pg_aios', 'SELECT'), 'pg_shmem_allocations_numa'::regclass::oid::int", "t|12138");
+    try as("ramsql");
+    try run("REVOKE pg_read_all_stats FROM reader");
+    try as("reader");
     try as("ramsql");
     try run("GRANT SELECT ON tdd_a TO reader");
     try run("GRANT INSERT, UPDATE ON TABLE tdd_a, tdd_b TO writer WITH GRANT OPTION");
@@ -1985,6 +1999,19 @@ fn largeObjectMetadata() !void {
     try expect(snapshot, "55000|blobowner|{blobowner=rw/blobowner,blobreader=r/blobowner}|stored comment");
     forceRole(owner);
     try fails("ALTER LARGE OBJECT 55000 OWNER TO blobreader", error.InsufficientPrivilege);
+    forceRole(0);
+    // lo_compat_privileges skips the read, write and owner checks
+    // (be-fsstubs.c, r13 security); the denied write names the object.
+    forceRole(reader);
+    try failsMessage("SELECT lo_put(55000, 0, 'x')", error.InsufficientPrivilege, "permission denied for large object 55000");
+    forceRole(0);
+    try run("SET lo_compat_privileges = on");
+    forceRole(reader);
+    try expect("SELECT has_largeobject_privilege(55000, 'UPDATE')", "t");
+    forceRole(0);
+    try run("RESET lo_compat_privileges");
+    forceRole(reader);
+    try expect("SELECT has_largeobject_privilege(55000, 'UPDATE')", "f");
     forceRole(0);
 
     const slot = try db.begin();
