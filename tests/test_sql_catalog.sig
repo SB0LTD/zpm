@@ -13,6 +13,29 @@ const sql = @import("sql");
 const DB = sql.Database(.{ .tables = 2, .columns = 6, .projection_columns = 48, .rows_per_table = 16, .name_bytes = 32, .text_bytes = 128, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .work_rows = 512 });
 var assertions: usize = 0;
 var db: DB = .{};
+// indexDependencies needs a partitioned table, its partition and their
+// indexes at once: more table slots than the two-table fixture above.
+const WideDB = sql.Database(.{ .tables = 8, .columns = 6, .projection_columns = 48, .rows_per_table = 16, .name_bytes = 32, .text_bytes = 128, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .work_rows = 512 });
+var wide: WideDB = .{};
+
+fn wideRun(source: []const u8) !void {
+    var result: WideDB.Result = .{};
+    wide.execute(source, &result) catch |err| {
+        std.debug.print("{s}: {s}\n", .{ source, @errorName(err) });
+        return err;
+    };
+}
+
+fn wideExpect(source: []const u8, wanted: []const u8) !void {
+    var result: WideDB.Result = .{};
+    wide.execute(source, &result) catch |err| {
+        std.debug.print("{s}: {s}\n", .{ source, @errorName(err) });
+        return err;
+    };
+    const got = try renderOf(WideDB, &result);
+    if (!std.mem.eql(u8, got, wanted)) std.debug.print("{s}\n  got  {s}\n  want {s}\n", .{ source, got, wanted });
+    try check(std.mem.eql(u8, got, wanted));
+}
 
 fn check(ok: bool) !void {
     assertions += 1;
@@ -24,8 +47,12 @@ fn check(ok: bool) !void {
 
 var text_buffer: [4096]u8 = undefined;
 fn render(result: *const DB.Result) ![]const u8 {
+    return renderOf(DB, result);
+}
+
+fn renderOf(comptime T: type, result: *const T.Result) ![]const u8 {
     var at: usize = 0;
-    var cell_buffer: [DB.Io.format_bytes]u8 = undefined;
+    var cell_buffer: [T.Io.format_bytes]u8 = undefined;
     for (0..result.row_count) |row| {
         if (row != 0) {
             text_buffer[at] = ';';
@@ -37,7 +64,7 @@ fn render(result: *const DB.Result) ![]const u8 {
                 at += 1;
             }
             const cell = &result.row(row)[column];
-            const text = if (cell.* == .null_value) "NULL" else try DB.Io.format(cell, false, DB.Result.default_session, &cell_buffer);
+            const text = if (cell.* == .null_value) "NULL" else try T.Io.format(cell, false, T.Result.default_session, &cell_buffer);
             @memcpy(text_buffer[at..][0..text.len], text);
             at += text.len;
         }
@@ -329,6 +356,7 @@ fn accessMethodObjects() !void {
     try failsAt("DROP ACCESS METHOD heap2", error.DependentObjects, "cannot drop access method heap2 because other objects depend on it", 0);
     try failsAt("DROP ACCESS METHOD heap", error.DependentObjects, "cannot drop access method heap because it is required by the database system", 0);
     try run("DROP TABLE am_heap2");
+    try run("DROP TABLE am_heap");
     try run("DROP ACCESS METHOD heap2");
     try run("DROP ACCESS METHOD IF EXISTS heap2");
     try failsAt("DROP ACCESS METHOD heap2", error.UndefinedObject, "access method \"heap2\" does not exist", 0);
@@ -661,18 +689,18 @@ fn builtinLeakproof() !void {
 /// partition keys, partitions and index partitions (index_create,
 /// StorePartitionKey, StoreCatalogInheritance1; create_index.out).
 fn indexDependencies() !void {
-    try run("CREATE TABLE dep_t (c1 int, c2 int, CONSTRAINT dep_u UNIQUE (c2))");
-    try run("CREATE INDEX dep_i2 ON dep_t (c2)");
-    try run("CREATE INDEX dep_i3 ON dep_t (abs(c1))");
-    try run("CREATE INDEX dep_i4 ON dep_t (c1, c1, c2) WHERE c2 > 0");
-    try expect("SELECT objid::regclass, refobjsubid, deptype FROM pg_depend WHERE classid = 'pg_class'::regclass AND objid IN ('dep_i2'::regclass, 'dep_i3'::regclass, 'dep_i4'::regclass) ORDER BY objid::regclass::text, refobjsubid",
+    try wideRun("CREATE TABLE dep_t (c1 int, c2 int, CONSTRAINT dep_u UNIQUE (c2))");
+    try wideRun("CREATE INDEX dep_i2 ON dep_t (c2)");
+    try wideRun("CREATE INDEX dep_i3 ON dep_t (abs(c1))");
+    try wideRun("CREATE INDEX dep_i4 ON dep_t (c1, c1, c2) WHERE c2 > 0");
+    try wideExpect("SELECT objid::regclass::text, refobjsubid, deptype FROM pg_depend WHERE classid = 'pg_class'::regclass AND objid IN ('dep_i2'::regclass, 'dep_i3'::regclass, 'dep_i4'::regclass) ORDER BY objid::regclass::text, refobjsubid",
         "dep_i2|2|a;dep_i3|0|a;dep_i3|1|a;dep_i4|1|a;dep_i4|2|a;dep_i4|2|a");
-    try expect("SELECT deptype FROM pg_depend WHERE objid = 'dep_u'::regclass AND refclassid = 'pg_constraint'::regclass", "i");
-    try run("CREATE TABLE dep_p (a int, b int) PARTITION BY RANGE (a)");
-    try run("CREATE TABLE dep_p1 PARTITION OF dep_p FOR VALUES FROM (0) TO (10)");
-    try run("CREATE INDEX dep_pi ON dep_p (b)");
-    try expect("SELECT objsubid, refobjid::regclass, deptype FROM pg_depend WHERE classid = 'pg_class'::regclass AND objid = 'dep_p'::regclass AND refclassid = 'pg_class'::regclass", "1|dep_p|i");
-    try expect("SELECT objsubid, refobjid::regclass, deptype FROM pg_depend WHERE classid = 'pg_class'::regclass AND objid = 'dep_p1'::regclass AND refclassid = 'pg_class'::regclass", "0|dep_p|a");
-    try expect("SELECT refobjid::regclass, refobjsubid, deptype FROM pg_depend WHERE objid = 'dep_p1_b_idx'::regclass ORDER BY deptype, refobjid::regclass::text",
+    try wideExpect("SELECT deptype FROM pg_depend WHERE objid = 'dep_u'::regclass AND refclassid = 'pg_constraint'::regclass", "i");
+    try wideRun("CREATE TABLE dep_p (a int, b int) PARTITION BY RANGE (a)");
+    try wideRun("CREATE TABLE dep_p1 PARTITION OF dep_p FOR VALUES FROM (0) TO (10)");
+    try wideRun("CREATE INDEX dep_pi ON dep_p (b)");
+    try wideExpect("SELECT objsubid, refobjid::regclass::text, deptype FROM pg_depend WHERE classid = 'pg_class'::regclass AND objid = 'dep_p'::regclass AND refclassid = 'pg_class'::regclass", "1|dep_p|i");
+    try wideExpect("SELECT objsubid, refobjid::regclass::text, deptype FROM pg_depend WHERE classid = 'pg_class'::regclass AND objid = 'dep_p1'::regclass AND refclassid = 'pg_class'::regclass", "0|dep_p|a");
+    try wideExpect("SELECT refobjid::regclass::text, refobjsubid, deptype FROM pg_depend WHERE objid = 'dep_p1_b_idx'::regclass ORDER BY deptype, refobjid::regclass::text",
         "dep_pi|0|P;dep_p1|0|S;dep_p1|2|a");
 }

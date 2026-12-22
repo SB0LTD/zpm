@@ -13773,8 +13773,8 @@ pub fn Binder(comptime config: types.Config) type {
                         var sub = context.*;
                         if (element.node == none) sub.source = text;
                         var buffer: V.Name = .{};
-                        const named = figure(&sub, root, &buffer);
-                        const label = if (named.strength == 0) "expr" else named.name;
+                        const figured = figure(&sub, root, &buffer);
+                        const label = if (figured.strength == 0) "expr" else figured.name;
                         return fail(context, error.InvalidTableDefinition).message("column \"{s}\" has pseudo-type {s}", .{ label, if (key_type == .record) "record" else "record[]" }).raise();
                     }
                 }
