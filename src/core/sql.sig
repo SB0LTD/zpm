@@ -13380,7 +13380,6 @@ pub fn Database(comptime config: Config) type {
             return false;
         }
 
-        /// A composite field may not contain the type it is added to (42P16).
         /// An attribute of a user range (or multirange) type over composite
         /// type `oid` (or one containing it) is 42P16 too (round 15, types
         /// lane).
@@ -13397,6 +13396,7 @@ pub fn Database(comptime config: Config) type {
             return self.noSelfContainment(.{ .name = "", .oid = range_oid, .typmod = -1 }, oid, snap);
         }
 
+        /// A composite field may not contain the type it is added to (42P16).
         fn noSelfContainment(self: *Self, field: CO.CompositeField, oid: u32, snap: Snapshot) Error!void {
             const nested: u32 = if (field.oid == types.record_array_oid) @intCast(@max(field.typmod, 0)) else if (types.typeFromOid(field.oid) == null) field.oid else return;
             if (nested == 0) return;
