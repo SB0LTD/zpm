@@ -6806,7 +6806,10 @@ pub fn Database(comptime config: Config) type {
                 // view as well as reads (55000), before any INSTEAD OF trigger,
                 // rule or automatic rewrite runs.
                 try self.restrictedView(view);
-                if (explain != null) return error.UnsupportedStatement;
+                // EXPLAIN ANALYZE would run the write through the view;
+                // plain EXPLAIN plans it below (the rewritten statement on
+                // the base relation, or the view's INSTEAD OF triggers).
+                if (explain) |options| if (options.analyze or options.json) return error.UnsupportedStatement;
                 if (parsed.* == .merge) {
                     // matchLocks: non-SELECT rules refuse MERGE.
                     if (self.anyRule(view, snap)) return self.mergeRules(view);
@@ -6820,6 +6823,7 @@ pub fn Database(comptime config: Config) type {
                         all_triggers = all_triggers and self.insteadTriggers(view, action_event, snap);
                     }
                     if (!any_action) {
+                        if (explain) |options| return self.explainViewTarget(slot, view, parsed, result, options);
                         try self.lockTable(slot, view, .row_exclusive);
                         self.outcome = .{ .affected = 0, .command = .merge };
                         return;
@@ -6833,11 +6837,20 @@ pub fn Database(comptime config: Config) type {
                         tg.tg_update => '2',
                         else => '4',
                     };
-                    if (self.insteadTriggers(view, event, snap) or self.ruleKind(view, rule_event, snap) != .none) return self.viewModify(slot, original, parsed, snap, mode, view, false);
+                    const triggers = self.insteadTriggers(view, event, snap);
+                    const instead_rules = self.ruleKind(view, rule_event, snap) != .none;
+                    if (explain) |options| {
+                        // INSTEAD OF triggers: the write runs on the view
+                        // itself. INSTEAD rules replace it with their
+                        // actions (not planned here).
+                        if (instead_rules) return error.UnsupportedStatement;
+                        if (triggers) return self.explainViewTarget(slot, view, parsed, result, options);
+                    } else if (triggers or instead_rules) return self.viewModify(slot, original, parsed, snap, mode, view, false);
                     // Only ALSO rules: the view is still updated automatically
                     // and the rule actions run beside it (before an UPDATE /
                     // DELETE, after an INSERT; with RETURNING, before).
-                    if (self.anyRuleFor(view, event, snap)) {
+                    // EXPLAIN plans the automatic update alone.
+                    if (explain == null and self.anyRuleFor(view, event, snap)) {
                         const returns = parsed.* == .insert and (parsed.insert.returning.targets.len != 0 or parsed.insert.conflict != null);
                         if (event == tg.tg_insert and !returns) also_after = view else try self.viewModify(slot, original, parsed, snap, mode, view, true);
                     }
@@ -6980,6 +6993,18 @@ pub fn Database(comptime config: Config) type {
                             definition.extras.depends[definition.extras.depend_count] = oid;
                             definition.extras.depend_count += 1;
                         }
+                        // And on the sequences they read (a FROM item).
+                        const read_plans = &self.workspace.plans;
+                        for (read_plans.items[0..read_plans.len]) |*read_plan| for (read_plan.sources[0..read_plan.source_count]) |*read| {
+                            const sequence_slot = read.sequence orelse continue;
+                            const sequence_oid = self.seqs[sequence_slot].oid;
+                            var known = false;
+                            for (definition.extras.depends[0..definition.extras.depend_count]) |existing| known = known or existing == sequence_oid;
+                            if (known) continue;
+                            if (definition.extras.depend_count == S.depend_capacity) return error.TableCapacity;
+                            definition.extras.depends[definition.extras.depend_count] = sequence_oid;
+                            definition.extras.depend_count += 1;
+                        };
                     }
                     try self.temporaryView(definition, snap);
                     const created = try self.createTable(slot, definition, snap, source);
@@ -7012,6 +7037,7 @@ pub fn Database(comptime config: Config) type {
                     const index = drop.slot;
                     if (self.seqs[index].owner != 0) return self.ownedSequenceDrop(index, snap);
                     if (!drop.cascade) try self.sequenceDefaultDependents(index, snap);
+                    try self.dropSequenceViews(slot, index, drop.cascade, snap);
                     try self.dropSequence(slot, index, snap);
                     break :blk 0;
                 },
@@ -8367,6 +8393,39 @@ pub fn Database(comptime config: Config) type {
                 .nothing => try lines.property(0, "Conflict Resolution: NOTHING"),
                 .update => try lines.property(0, "Conflict Resolution: UPDATE"),
             };
+        }
+
+        /// EXPLAIN of a write a view's INSTEAD OF triggers carry out (or a
+        /// MERGE that only does nothing): one ModifyTable node on the view
+        /// itself, under the view's RowExclusiveLock; nothing runs.
+        fn explainViewTarget(self: *Self, slot: u16, view: usize, parsed: *const A.Statement, result: *Result, options: P.Explain) Error!void {
+            if (result.cells.len == 0) return error.RowCapacity;
+            try self.lockTable(slot, view, .row_exclusive);
+            const verb = switch (parsed.*) {
+                .insert => "Insert on ",
+                .update => "Update on ",
+                .delete => "Delete on ",
+                else => "Merge on ",
+            };
+            result.clear(0);
+            result.command = .explain;
+            result.setColumns(1);
+            var name: Name = .{ .len = @min(config.name_bytes, explain_column.len) };
+            @memcpy(name.bytes[0..name.len], explain_column[0..name.len]);
+            result.column_names[0] = name;
+            result.column_types[0] = .text;
+            result.column_typmods[0] = -1;
+            var lines: ExplainLines = .{ .result = result, .costs = options.costs };
+            var buffer: [16 + config.name_bytes]u8 = undefined;
+            var writer: CatalogTextWriter = .{ .out = &buffer };
+            writer.add(verb);
+            writer.add(self.tables[view].name.slice());
+            try lines.line(0, false, writer.slice(), 0, 0);
+            if (options.summary orelse false) {
+                try lines.property(0, "Planning Time: 0.000 ms");
+                result.rowMut(result.row_count - 1)[0] = nameCell("Planning Time: 0.000 ms");
+            }
+            self.outcome = .{ .command = .explain, .noop = true };
         }
 
         const EP = explain_plan_module.Explain(config);
@@ -11691,14 +11750,21 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
-        /// PostgreSQL's NOTICE 42622 for the first identifier the lexer
-        /// clipped: `identifier "x" will be truncated to "y"` (unquoted names
-        /// downcased), through the session's notice queue (messages lane).
+        /// PostgreSQL's NOTICE 42622 for each identifier the lexer clipped,
+        /// from the first one on (scan.l warns per token): `identifier "x"
+        /// will be truncated to "y"` (unquoted names downcased), through the
+        /// session's notice queue (messages lane).
         fn truncationNotice(self: *Self, source: []const u8) void {
             const span = self.workspace.pool().truncated orelse return;
             var tokens: lexer.Tokenizer = .{ .source = source, .position = span.start, .text_limit = source.len };
-            const token = tokens.next() catch return;
-            if (!token.truncated) return;
+            while (true) {
+                const token = tokens.next() catch return;
+                if (token.kind == .end) return;
+                if (token.truncated) self.truncationNoticeOf(source, token);
+            }
+        }
+
+        fn truncationNoticeOf(self: *Self, source: []const u8, token: lexer.Token) void {
             const quoted = token.kind == .quoted_word;
             const written_end = token.end + token.suffix - (if (quoted) @as(usize, 1) else 0);
             const builder = self.notice(.notice).state("42622").parseTime();
@@ -26224,6 +26290,25 @@ pub fn Database(comptime config: Config) type {
                         .detail("default value for column {s} of table {s} depends on sequence {s}", .{ column.name.slice(), table.name.slice(), seq.name.slice() })
                         .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
                 }
+            }
+        }
+
+        /// Views reading sequence `index` (their recorded dependency):
+        /// RESTRICT is 2BP01 naming the first, CASCADE drops them.
+        noinline fn dropSequenceViews(self: *Self, slot: u16, index: usize, cascade: bool, snap: Snapshot) Error!void {
+            const seq = &self.seqs[index];
+            var visible: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(snap, &visible);
+            for (visible[0..count]) |relation| {
+                if (relation.kind == 'S') continue;
+                const view = &self.tables[relation.slot];
+                if (view.pending_drop or (view.relkind != 'v' and view.relkind != 'm')) continue;
+                if (std.mem.indexOfScalar(u32, view.depends[0..view.depend_count], seq.oid) == null) continue;
+                if (!cascade) return self.raiseWith(error.DependentObjects).message("cannot drop sequence {s} because other objects depend on it", .{seq.name.slice()})
+                    .detail("{f} depends on sequence {s}", .{ self.relationLabel(view), seq.name.slice() })
+                    .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
+                self.noteCascade("{f}", .{self.relationLabel(view)});
+                _ = try self.dropTable(slot, relation.slot, true, snap);
             }
         }
 
@@ -49291,33 +49376,73 @@ pub fn Database(comptime config: Config) type {
             return error.ColumnNotFound;
         }
 
-        /// Rewrites the view's column references under `id` (not inside
-        /// subqueries) to the base relation's columns or expressions.
+        /// Rewrites the view's column references under `id` to the base
+        /// relation's columns or expressions. Inside a subquery only
+        /// references qualified with the view's name are the view's (an
+        /// outer reference, e.g. a WITH CHECK OPTION condition's EXISTS);
+        /// they become references qualified with the base relation's.
         fn substituteView(self: *Self, text: []const u8, view: usize, shape: *const ViewShape, names: []const ast.Ident, id: u16) Error!void {
+            return self.substituteViewAt(text, view, shape, names, id, false);
+        }
+
+        fn substituteViewAt(self: *Self, text: []const u8, view: usize, shape: *const ViewShape, names: []const ast.Ident, id: u16, nested: bool) Error!void {
             if (id == ast.none) return;
             const pool = self.workspace.pool();
             const n = &pool.nodes[id];
-            if (try self.viewColumnOf(text, view, n, names)) |column| {
+            const outer = !nested or (n.kind == .column and n.qualifier.len != 0);
+            if (outer) if (try self.viewColumnOf(text, view, n, names)) |column| {
                 const keep_next = n.next;
                 const source_node = shape.columns[column];
+                const qualifier: ?ast.Ident = if (nested) self.view_qualifier orelse shape.item.alias orelse shape.item.name else self.view_qualifier;
                 if (shape.plain[column]) {
                     const base = pool.nodes[source_node];
                     n.name = base.name;
                     n.qualifier = base.qualifier;
-                    if (base.qualifier.len == 0) if (self.view_qualifier) |q| {
+                    if (base.qualifier.len == 0) if (qualifier) |q| {
                         n.qualifier = q;
                     };
                 } else {
                     const copy = try copyTree(pool, source_node);
-                    if (self.view_qualifier) |q| qualifyBare(pool, copy, q);
+                    if (qualifier) |q| qualifyBare(pool, copy, q);
                     pool.nodes[id] = pool.nodes[copy];
                 }
                 pool.nodes[id].next = keep_next;
                 return;
-            }
+            };
             for ([_]u16{ n.a, n.b, n.c }) |child| {
                 var item = child;
-                while (item != ast.none) : (item = pool.nodes[item].next) try self.substituteView(text, view, shape, names, item);
+                while (item != ast.none) : (item = pool.nodes[item].next) try self.substituteViewAt(text, view, shape, names, item, nested);
+            }
+            switch (n.kind) {
+                .scalar_subquery, .exists_subquery, .in_subquery => if (n.integer >= 0 and @as(u64, @intCast(n.integer)) < pool.query_len)
+                    try self.substituteViewBlock(text, view, shape, names, @intCast(n.integer), 0),
+                else => {},
+            }
+        }
+
+        /// The view's outer references in query block `root` (its select
+        /// list, FROM conditions and derived tables, WHERE, HAVING and
+        /// set-operation operands).
+        fn substituteViewBlock(self: *Self, text: []const u8, view: usize, shape: *const ViewShape, names: []const ast.Ident, root: u16, depth: usize) Error!void {
+            if (depth == config.subqueries) return error.StackDepthExceeded;
+            const pool = self.workspace.pool();
+            const q = &pool.queries[root];
+            // A FROM item of the same name hides the view's.
+            for (q.items[0..q.item_count]) |*item| {
+                const range = item.alias orelse item.name;
+                if (range.len == 0) continue;
+                for (names) |name| if (sameIdent(text, range, name)) return;
+            }
+            for (q.targets[0..q.count]) |item_target| try self.substituteViewAt(text, view, shape, names, item_target.expr, true);
+            for (q.items[0..q.item_count]) |*item| {
+                try self.substituteViewAt(text, view, shape, names, item.on, true);
+                if (item.query != ast.none and item.query < pool.query_len) try self.substituteViewBlock(text, view, shape, names, item.query, depth + 1);
+            }
+            try self.substituteViewAt(text, view, shape, names, q.where, true);
+            try self.substituteViewAt(text, view, shape, names, q.having, true);
+            if (q.set_op != .none) {
+                if (q.left != ast.none) try self.substituteViewBlock(text, view, shape, names, q.left, depth + 1);
+                if (q.right != ast.none) try self.substituteViewBlock(text, view, shape, names, q.right, depth + 1);
             }
         }
 
@@ -49668,7 +49793,11 @@ pub fn Database(comptime config: Config) type {
                         name_count = 1;
                         try self.rewriteMergeTarget(current, view, &shape, names[0..name_count], merge, snap);
                         merge.target_where = try self.andWhere(shape.where, merge.target_where);
-                        merge.table = .{ .schema = shape.item.schema, .name = shape.item.name, .alias = shape.item.alias };
+                        // The substituted references name the base relation
+                        // (its alias, else its name): that range name stays
+                        // the target's when a family binds each member as
+                        // the target.
+                        merge.table = .{ .schema = shape.item.schema, .name = shape.item.name, .alias = shape.item.alias orelse shape.item.name };
                         merge.only = shape.item.only;
                     },
                     else => return error.UnsupportedStatement,

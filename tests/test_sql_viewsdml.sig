@@ -559,6 +559,98 @@ fn deparseRound12() !void {
     try run("DROP SCHEMA r12_s");
 }
 
+/// EXPLAIN of a write through a view (round 13): an automatically
+/// updatable view plans the statement rewritten onto its base relation;
+/// nothing runs.
+fn explainViews() !void {
+    try run("CREATE TABLE r13_eb (a int PRIMARY KEY, b text)");
+    try run("INSERT INTO r13_eb VALUES (1, 'one'), (5, 'five')");
+    try run("CREATE VIEW r13_ev AS SELECT * FROM r13_eb WHERE a > 0");
+    try expect("EXPLAIN (costs off) UPDATE r13_ev SET a = 6 WHERE a = 5", "Update on r13_eb");
+    try expect("EXPLAIN (costs off) DELETE FROM r13_ev WHERE a = 5", "Delete on r13_eb");
+    try expect("EXPLAIN (costs off) INSERT INTO r13_ev VALUES (7, 'seven')", "Insert on r13_eb");
+    try expect("EXPLAIN (costs off) MERGE INTO r13_ev t USING (VALUES (5)) v(a) ON t.a = v.a WHEN MATCHED THEN UPDATE SET b = 'x'", "Merge on r13_eb");
+    try expect("SELECT a, b FROM r13_eb ORDER BY a", "1|one;5|five");
+    try run("DROP VIEW r13_ev");
+    try run("DROP TABLE r13_eb");
+}
+
+/// pg_column_is_updatable / information_schema.columns.is_updatable
+/// (round 13): a system column is not updatable, a column passed down to
+/// a base view is decided there, and rules must cover UPDATE and DELETE.
+fn columnUpdatable() !void {
+    try run("CREATE TABLE r13_base (a int PRIMARY KEY, b text)");
+    try run("CREATE VIEW r13_u1 AS SELECT ctid, a, b, 'k' AS k FROM r13_base");
+    try run("CREATE VIEW r13_u2 AS SELECT a, k FROM r13_u1");
+    try run("CREATE VIEW r13_u3 AS SELECT ctid, k FROM r13_u1");
+    try expect("SELECT table_name, column_name, is_updatable FROM information_schema.columns WHERE table_name LIKE 'r13\\_u_' ORDER BY table_name, ordinal_position",
+        "r13_u1|ctid|NO;r13_u1|a|YES;r13_u1|b|YES;r13_u1|k|NO;r13_u2|a|YES;r13_u2|k|NO;r13_u3|ctid|NO;r13_u3|k|NO");
+    try expect("SELECT table_name, is_updatable, is_insertable_into FROM information_schema.views WHERE table_name LIKE 'r13\\_u_' ORDER BY table_name",
+        "r13_u1|YES|YES;r13_u2|YES|YES;r13_u3|NO|NO");
+    try expect("SELECT pg_relation_is_updatable('r13_u3'::regclass, false)", "16");
+    try run("CREATE VIEW r13_uo AS SELECT * FROM r13_base OFFSET 0");
+    try run("CREATE RULE r13_ui AS ON INSERT TO r13_uo DO INSTEAD INSERT INTO r13_base VALUES (NEW.a, NEW.b)");
+    try run("CREATE RULE r13_uu AS ON UPDATE TO r13_uo DO INSTEAD UPDATE r13_base SET b = NEW.b WHERE a = OLD.a");
+    try expect("SELECT column_name, is_updatable FROM information_schema.columns WHERE table_name = 'r13_uo' ORDER BY ordinal_position", "a|NO;b|NO");
+    try run("CREATE RULE r13_ud AS ON DELETE TO r13_uo DO INSTEAD DELETE FROM r13_base WHERE a = OLD.a");
+    try expect("SELECT column_name, is_updatable FROM information_schema.columns WHERE table_name = 'r13_uo' ORDER BY ordinal_position", "a|YES;b|YES");
+    try run("DROP TABLE r13_base CASCADE");
+}
+
+/// WITH CHECK OPTION over a subquery's outer reference to the view
+/// below (round 13): `v1.c` inside EXISTS reads the base relation's row.
+/// MERGE through a view onto a partitioned table binds every member as
+/// the target under the base relation's name.
+fn viewSubqueryChecks() !void {
+    try run("CREATE TABLE r13_t1 (a int, b text, c int)");
+    try run("INSERT INTO r13_t1 VALUES (1, 'one', 10)");
+    try run("CREATE TABLE r13_t2 (cc int)");
+    try run("INSERT INTO r13_t2 VALUES (10), (20)");
+    try run("CREATE VIEW r13_v1 WITH (security_barrier = true) AS SELECT * FROM r13_t1 WHERE (a > 0) WITH CHECK OPTION");
+    try run("CREATE VIEW r13_v2 WITH (security_barrier = true) AS SELECT * FROM r13_v1 WHERE EXISTS (SELECT 1 FROM r13_t2 WHERE r13_t2.cc = r13_v1.c) WITH CHECK OPTION");
+    try run("INSERT INTO r13_v2 VALUES (2, 'two', 20)");
+    try fails("INSERT INTO r13_v2 VALUES (-2, 'minus two', 20)", "new row violates check option for view \"r13_v1\"", "Failing row contains (-2, minus two, 20).", null);
+    try fails("INSERT INTO r13_v2 VALUES (3, 'three', 30)", "new row violates check option for view \"r13_v2\"", "Failing row contains (3, three, 30).", null);
+    try run("UPDATE r13_v2 SET b = 'ONE' WHERE a = 1");
+    try fails("UPDATE r13_v2 SET c = 30 WHERE a = 1", "new row violates check option for view \"r13_v2\"", "Failing row contains (1, ONE, 30).", null);
+    try run("DELETE FROM r13_v2 WHERE a = 2");
+    try expect("SELECT * FROM r13_v2", "1|ONE|10");
+    try run("DROP VIEW r13_v2");
+    try run("DROP VIEW r13_v1");
+    try run("DROP TABLE r13_t1, r13_t2");
+    try run("CREATE TABLE r13_mp (a int) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE r13_mp1 PARTITION OF r13_mp FOR VALUES FROM (0) TO (100)");
+    try run("INSERT INTO r13_mp VALUES (10), (20)");
+    try run("CREATE VIEW r13_mv AS SELECT * FROM r13_mp");
+    try run("MERGE INTO r13_mv t USING (VALUES (10), (30)) AS v(a) ON t.a = v.a WHEN MATCHED THEN UPDATE SET a = t.a + 1");
+    try expect("SELECT a FROM r13_mp ORDER BY a", "11;20");
+    try run("DROP TABLE r13_mp CASCADE");
+}
+
+/// ON CONFLICT inference (round 13, rules' hats): a column without
+/// COLLATE matches a unique index on `col COLLATE "C" opclass`; an
+/// inference WHERE beside expression elements binds over the table.
+fn conflictCollated() !void {
+    try run("CREATE TABLE r13_hd (n char(10), c char(10))");
+    try run("CREATE UNIQUE INDEX r13_hd_idx ON r13_hd (n COLLATE \"C\" bpchar_pattern_ops)");
+    try run("INSERT INTO r13_hd VALUES ('h8', 'black') ON CONFLICT (n) DO UPDATE SET c = excluded.c");
+    try run("INSERT INTO r13_hd VALUES ('h8', 'white') ON CONFLICT (n) DO UPDATE SET c = excluded.c");
+    try expect("SELECT n, c FROM r13_hd", "h8        |white     ");
+    try run("INSERT INTO r13_hd VALUES ('h8', 'green') ON CONFLICT (n COLLATE \"C\" bpchar_pattern_ops) WHERE c = 'green' DO NOTHING");
+    try expect("SELECT count(*) FROM r13_hd", "1");
+    try run("DROP TABLE r13_hd");
+}
+
+/// A view reading a sequence depends on it (round 13, updatable_views'
+/// ro_view19): DROP SEQUENCE is 2BP01, CASCADE drops the view.
+fn sequenceViews() !void {
+    try run("CREATE SEQUENCE r13_seq");
+    try run("CREATE VIEW r13_sv AS SELECT * FROM r13_seq");
+    try fails("DROP SEQUENCE r13_seq", "cannot drop sequence r13_seq because other objects depend on it", "view r13_sv depends on sequence r13_seq", "Use DROP ... CASCADE to drop the dependent objects too.");
+    try run("DROP SEQUENCE r13_seq CASCADE");
+    try expect("SELECT count(*) FROM pg_class WHERE relname IN ('r13_sv', 'r13_seq')", "0");
+}
+
 pub fn main() !void {
     try deparseRound12();
     try deparseRound11();
@@ -572,5 +664,10 @@ pub fn main() !void {
     try rules();
     try selectInto();
     try prepared();
+    try explainViews();
+    try columnUpdatable();
+    try viewSubqueryChecks();
+    try conflictCollated();
+    try sequenceViews();
     std.debug.print("{{\"suite\":\"sql-viewsdml\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }

@@ -382,6 +382,9 @@ fn lexical() !void {
     try check(notices.count == 2 and std.mem.eql(u8, notices.message[0..notices.message_len], "identifier \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"y\" will be truncated to \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\""));
     try rows("SELECT 4 AS short", "4");
     try check(notices.count == 2);
+    // One NOTICE per clipped identifier, in the statement's order.
+    try rows("SELECT 5 AS ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMy UNION ALL SELECT 6 AS ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMz", "5;6");
+    try check(notices.count == 4 and std.mem.eql(u8, notices.message[0..notices.message_len], "identifier \"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmz\" will be truncated to \"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijk\""));
 }
 
 fn numeric() !void {

@@ -741,12 +741,36 @@ pub fn Binder(comptime config: types.Config) type {
                 return .{ .constraint = index };
             }
             for (entry.indexes[0..entry.index_count], 0..) |*index, which| {
-                if (!index.unique or !sameColumnSet(index.keyColumns(), used)) continue;
+                if (!index.unique) continue;
+                if (!sameColumnSet(index.keyColumns(), used) and !collatedColumnSet(context, table, index, used)) continue;
                 // A partial index arbitrates when the WHERE implies it.
                 if (index.predicate.len != 0 and !try conflictPredicateImplied(context, table, index, where)) continue;
                 return .{ .index = which };
             }
             return error.InvalidColumnReference;
+        }
+
+        /// infer_arbiter_indexes: an inference column without COLLATE or
+        /// an operator class matches an index attribute of any collation
+        /// (`col COLLATE "C"`, kept as an expression key here), so an
+        /// index whose keys are such columns, exactly `used`, matches.
+        fn collatedColumnSet(context: *const Context, table: usize, index: *const S.Index, used: *const [config.columns]bool) bool {
+            if (!index.ordersExpressions()) return false;
+            var elements: [config.columns]KeyElement = undefined;
+            keyElements(context, table, index, &elements);
+            var seen: [config.columns]bool = @splat(false);
+            for (elements[0..index.key_count]) |element| {
+                const column = if (element.column != S.expression_key) element.column else blk: {
+                    if (element.expr == none) return false;
+                    const n = context.node(element.expr);
+                    if (n.kind != .column or !n.collate_clause or n.level != 0 or n.relation != 0) return false;
+                    break :blk n.column;
+                };
+                if (column >= config.columns or !used[column]) return false;
+                seen[column] = true;
+            }
+            for (used, seen) |wanted, found| if (wanted != found) return false;
+            return true;
         }
 
         /// Whether the inference WHERE `where` (bound over the table)
@@ -9769,6 +9793,17 @@ pub fn Binder(comptime config: types.Config) type {
                     // (wave 6): every element matches, in any order.
                     const scope = tableScope(context, index);
                     for (context.pool.nodeListOf(conflict.expressions)) |id| try typeExpr(context, &scope, id);
+                    // The inference WHERE, bound over the table under its
+                    // alias (a full index arbitrates whatever it says).
+                    if (conflict.index_where != none) {
+                        var where_scope = tableScope(context, index);
+                        if (table_alias) |name| {
+                            where_scope.rels[0].name = toName(context, name);
+                            where_scope.rels[0].aliased = true;
+                        }
+                        try typeExpr(context, &where_scope, conflict.index_where);
+                        try booleanArgument(context, conflict.index_where);
+                    }
                     out.arbiter = inferExpressionArbiter(context, index, entry, &used, context.pool.nodeListOf(conflict.expressions)) catch |err|
                         blk: {
                             if (err != error.InvalidColumnReference) return err;
