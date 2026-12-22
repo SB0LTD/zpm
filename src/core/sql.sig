@@ -42681,6 +42681,13 @@ pub fn Database(comptime config: Config) type {
                     try self.setSetting(slot, set.local, name.slice(), value_kind, value.slice());
                     return 0;
                 },
+                // ANALYZE runs in a volatile function (transactions.out's
+                // revalidate_bug); VACUUM and the others stay refused.
+                .maintenance => |*spec| {
+                    if (read_only or spec.operation != .analyze) return error.UnsupportedStatement;
+                    try self.maintenance(slot, text, spec, snap);
+                    return 0;
+                },
                 else => return error.UnsupportedStatement,
             };
             if (read_only) switch (parsed) {

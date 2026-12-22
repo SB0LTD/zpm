@@ -527,6 +527,12 @@ fn plpgsqlFunctions() !void {
     try same(try render(&wrote), "1");
     try rejects("SELECT writes()", error.PrimaryKeyViolation, "SELECT count(*) FROM tdd_b", "4");
     try run("DELETE FROM tdd_b WHERE id = 9");
+    // transactions.out (revalidate_bug): ANALYZE in a volatile function,
+    // its failure caught by the block's handler.
+    try run("CREATE FUNCTION inverse(int) RETURNS float8 LANGUAGE plpgsql VOLATILE AS $$BEGIN ANALYZE tdd_b; RETURN 1::float8/$1; EXCEPTION WHEN division_by_zero THEN RETURN 0; END$$");
+    try expect("SELECT inverse(0), inverse(2)", "0|0.5");
+    try run("CREATE FUNCTION inverse_stable(int) RETURNS float8 LANGUAGE plpgsql STABLE AS $$BEGIN ANALYZE tdd_b; RETURN 1; END$$");
+    try fails("SELECT inverse_stable(1)", error.UnsupportedStatement);
     // Compile errors at CREATE (42601, 22005, 22004, 42704).
     try fails("CREATE FUNCTION e1() RETURNS INT LANGUAGE plpgsql AS $$BEGIN x := ; RETURN 1; END$$", error.Syntax);
     try fails("CREATE FUNCTION e2() RETURNS INT LANGUAGE plpgsql AS $$BEGIN y := 1; RETURN 1; END$$", error.Syntax);
