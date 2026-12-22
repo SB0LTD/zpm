@@ -1105,7 +1105,25 @@ pub const builtin_callbacks = [_]BuiltinCallback{
     .{ .oid = 3459, .name = "lo_get", .args = &.{ 26, 20, 23 }, .result = 17, .volatility = 'v', .source = "be_lo_get_fragment" },
     .{ .oid = 6177, .name = "date_bin", .args = &.{ 1186, 1114, 1114 }, .result = 1114, .source = "timestamp_bin" },
     .{ .oid = 6178, .name = "date_bin", .args = &.{ 1186, 1184, 1184 }, .result = 1184, .source = "timestamptz_bin" },
-} ++ psql_described_callbacks ++ overlap_callbacks ++ wave7_callbacks ++ aggregate_support_callbacks ++ operator_support_callbacks ++ btree_support_callbacks;
+} ++ psql_described_callbacks ++ overlap_callbacks ++ wave7_callbacks ++ aggregate_support_callbacks ++ operator_support_callbacks ++ btree_support_callbacks ++ foreign_key_trigger_callbacks;
+
+/// The trigger functions of foreign keys' internal triggers (pg_trigger
+/// tgfoid; round 13, ddl lane). Catalog rows only: the engine checks
+/// foreign keys itself.
+const foreign_key_trigger_callbacks = [_]BuiltinCallback{
+    .{ .oid = 1644, .name = "RI_FKey_check_ins", .args = &.{}, .result = 2279, .volatility = 'v' },
+    .{ .oid = 1645, .name = "RI_FKey_check_upd", .args = &.{}, .result = 2279, .volatility = 'v' },
+    .{ .oid = 1646, .name = "RI_FKey_cascade_del", .args = &.{}, .result = 2279, .volatility = 'v' },
+    .{ .oid = 1647, .name = "RI_FKey_cascade_upd", .args = &.{}, .result = 2279, .volatility = 'v' },
+    .{ .oid = 1648, .name = "RI_FKey_restrict_del", .args = &.{}, .result = 2279, .volatility = 'v' },
+    .{ .oid = 1649, .name = "RI_FKey_restrict_upd", .args = &.{}, .result = 2279, .volatility = 'v' },
+    .{ .oid = 1650, .name = "RI_FKey_setnull_del", .args = &.{}, .result = 2279, .volatility = 'v' },
+    .{ .oid = 1651, .name = "RI_FKey_setnull_upd", .args = &.{}, .result = 2279, .volatility = 'v' },
+    .{ .oid = 1652, .name = "RI_FKey_setdefault_del", .args = &.{}, .result = 2279, .volatility = 'v' },
+    .{ .oid = 1653, .name = "RI_FKey_setdefault_upd", .args = &.{}, .result = 2279, .volatility = 'v' },
+    .{ .oid = 1654, .name = "RI_FKey_noaction_del", .args = &.{}, .result = 2279, .volatility = 'v' },
+    .{ .oid = 1655, .name = "RI_FKey_noaction_upd", .args = &.{}, .result = 2279, .volatility = 'v' },
+};
 
 /// pg_proc rows of built-ins psql's \df describes (round 7, psqlmisc
 /// lane; PostgreSQL 18.7's OIDs, signatures and prosrc). Catalog rows:

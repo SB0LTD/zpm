@@ -1159,6 +1159,15 @@ fn foreignKeyForms() !void {
     // The key's side reports first (RI_ConstraintTrigger_a_ before _c_).
     try run("INSERT INTO self VALUES (1, 1, 1, 1)");
     try rejectsSaying("UPDATE self SET a = 3 WHERE a = 1", error.ForeignKeyViolation, "update or delete on table \"self\" violates foreign key constraint \"self_c_d_fkey\" on table \"self\"", "Key (a, b)=(1, 1) is still referenced from table \"self\".", "SELECT a FROM self", "1");
+    // A foreign key's internal triggers (round 13, ddl lane): action
+    // triggers on the referenced table (only NO ACTION follows the
+    // constraint's deferrability), check triggers on the referencing one;
+    // NOT ENFORCED has none.
+    try run("CREATE TABLE rfk (a numeric REFERENCES pk ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED)");
+    const ri_probe = "SELECT tgrelid::regclass, regexp_replace(tgname, '[0-9]+', 'N'), tgfoid::regproc, tgtype, tgdeferrable, tginitdeferred, tgisinternal FROM pg_trigger WHERE tgconstraint = (SELECT oid FROM pg_constraint WHERE conname = 'rfk_a_fkey') ORDER BY tgrelid, tgtype";
+    try expect(ri_probe, "pk|RI_ConstraintTrigger_a_N|\"RI_FKey_cascade_del\"|9|f|f|t;pk|RI_ConstraintTrigger_a_N|\"RI_FKey_noaction_upd\"|17|t|t|t;rfk|RI_ConstraintTrigger_c_N|\"RI_FKey_check_ins\"|5|t|t|t;rfk|RI_ConstraintTrigger_c_N|\"RI_FKey_check_upd\"|17|t|t|t");
+    try run("ALTER TABLE rfk ALTER CONSTRAINT rfk_a_fkey NOT ENFORCED");
+    try expect("SELECT count(*) FROM pg_trigger WHERE tgconstraint = (SELECT oid FROM pg_constraint WHERE conname = 'rfk_a_fkey')", "0");
 }
 
 /// A table whose row type another table stores (find_composite_type_dependencies).
