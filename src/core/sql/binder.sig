@@ -17267,6 +17267,17 @@ pub fn Binder(comptime config: types.Config) type {
                         bindVariableNode(n, record, 0, @intCast(index), types.typeOfData(column.data_type), column.typmod);
                         return true;
                     }
+                    // NEW.tableoid / OLD.tableoid: the trigger's table (a
+                    // trigger WHEN may read that system column).
+                    if (types.same(wanted.slice(), "tableoid")) {
+                        bindVariableNode(n, 0, 0, 0, .oid, -1);
+                        n.kind = .int_literal;
+                        n.func = .none;
+                        n.relation = 0;
+                        n.integer = table.oid;
+                        n.constant = true;
+                        return true;
+                    }
                     return error.ColumnNotFound;
                 };
                 if (variables.routine_name.len != 0 and types.same(q.slice(), variables.routine_name.slice())) {
@@ -18178,7 +18189,8 @@ pub fn Binder(comptime config: types.Config) type {
             if (schema != null) return;
             const wanted = toName(context, name);
             if ((variables.transition_old.len != 0 and types.same(wanted.slice(), variables.transition_old.slice())) or
-                (variables.transition_new.len != 0 and types.same(wanted.slice(), variables.transition_new.slice()))) return error.UnsupportedStatement;
+                (variables.transition_new.len != 0 and types.same(wanted.slice(), variables.transition_new.slice())))
+                return fail(context, error.UnsupportedStatement).message("relation \"{s}\" cannot be the target of a modifying statement", .{wanted.slice()}).raise();
         }
 
         /// checkWellFormedRecursionWalker: a WITH RECURSIVE query refers to

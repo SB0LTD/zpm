@@ -26585,6 +26585,10 @@ pub fn Database(comptime config: Config) type {
             if (regclassSeparator(text)) |dot| {
                 const schema = namespaceIdentifier(std.mem.trim(u8, text[0..dot], whitespace)) catch return error.TableNotFound;
                 const relation = namespaceIdentifier(std.mem.trim(u8, text[dot + 1 ..], whitespace)) catch return error.TableNotFound;
+                // LookupExplicitNamespace: a schema that does not exist is
+                // 3F000 first (pg_temp without a temporary schema is not).
+                if (!std.ascii.startsWithIgnoreCase(schema.slice(), "pg_temp") and namespaceFor(&self.catalog, schema.slice(), self.seq_snap) == null)
+                    return self.missingSchema(schema.slice());
                 return self.raiseWith(error.TableNotFound).message("relation \"{s}.{s}\" does not exist", .{ schema.slice(), relation.slice() }).raise();
             }
             const relation = namespaceIdentifier(std.mem.trim(u8, text, whitespace)) catch return error.TableNotFound;
@@ -41833,7 +41837,7 @@ pub fn Database(comptime config: Config) type {
                 poolRestore(pool, mark);
                 return self.routineQueryValue(frame, source[start..end], goal, ty);
             }
-            return self.routineValueAs(frame, source, id, mark.len, goal, ty, output);
+            return self.routineValueAs(frame, source, id, mark.len, goal, ty, output, null);
         }
 
         /// The type of a PL/pgSQL expression, bound but not evaluated (a
@@ -41894,10 +41898,15 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn routineValue(self: *Self, frame: *R.Frame, source: []const u8, id: u16, low: usize, goal: ?*const V.Column, ty: ?*types.Type) Error!V.Cell {
-            return self.routineValueAs(frame, source, id, low, goal, ty, false);
+            return self.routineValueAs(frame, source, id, low, goal, ty, false, null);
         }
 
-        fn routineValueAs(self: *Self, frame: *R.Frame, source: []const u8, id: u16, low: usize, goal: ?*const V.Column, ty: ?*types.Type, output: bool) Error!V.Cell {
+        /// `inlining`: the SQL function whose one-expression body `source`
+        /// is; an error while binding it reports 'SQL function "f" during
+        /// inlining' with the body as its internal query, as PostgreSQL's
+        /// sql_inline_error_callback (evaluating it adds no context: the
+        /// expression is part of the caller's plan).
+        fn routineValueAs(self: *Self, frame: *R.Frame, source: []const u8, id: u16, low: usize, goal: ?*const V.Column, ty: ?*types.Type, output: bool, inlining: ?usize) Error!V.Cell {
             // A volatile routine's expression sees every earlier change of
             // its transaction (PostgreSQL: CommandCounterIncrement and a new
             // snapshot per evaluation); STABLE / IMMUTABLE keep the caller's.
@@ -41909,7 +41918,14 @@ pub fn Database(comptime config: Config) type {
             var context = self.bindContext(source, .standard, self.routine_snap);
             context.plans = null;
             context.variables = &frame.variables;
-            var bound = try B.bindRoutineExpression(&context, id, goal);
+            var bound = blk: {
+                if (inlining) |index| try self.routineContextEnter(.{ .kind = .sql_inlining, .routine = index, .source = source });
+                defer if (inlining != null) self.routineContextLeave();
+                break :blk B.bindRoutineExpression(&context, id, goal) catch |err| {
+                    if (inlining != null) self.routineContextCapture(err);
+                    return err;
+                };
+            };
             if (output) {
                 const pool = self.workspace.pool();
                 const reg = pool.nodes[bound].reg;
@@ -45273,7 +45289,7 @@ pub fn Database(comptime config: Config) type {
             try self.routineFrame(&frame, &local);
             for (args, 0..) |cell, position| frame.cells[position] = cell;
             const column = self.columnOfOid(local.return_oid, local.return_typmod);
-            out.* = (try self.sqlFunctionExpression(&frame, sql_body, &column)) orelse return error.UnsupportedStatement;
+            out.* = (try self.sqlFunctionExpression(&frame, sql_body, &column, null)) orelse return error.UnsupportedStatement;
         }
 
         /// The routine a hook runs: for a pending polymorphic call, a copy
@@ -45373,7 +45389,7 @@ pub fn Database(comptime config: Config) type {
                 out.* = try self.sqlFunctionRecord(&frame, text_body, routine, index);
                 return;
             }
-            if (routine.return_oid != tg.void_oid) if (try self.sqlFunctionExpression(&frame, text_body, &result_column)) |value| {
+            if (routine.return_oid != tg.void_oid) if (try self.sqlFunctionExpression(&frame, text_body, &result_column, index)) |value| {
                 out.* = value;
                 return;
             };
@@ -45382,7 +45398,7 @@ pub fn Database(comptime config: Config) type {
 
         /// A SQL body that is one SELECT of one expression without FROM is
         /// evaluated in place (no statement); null for any other body.
-        fn sqlFunctionExpression(self: *Self, frame: *R.Frame, text_body: []const u8, result_column: *const V.Column) Error!?V.Cell {
+        fn sqlFunctionExpression(self: *Self, frame: *R.Frame, text_body: []const u8, result_column: *const V.Column, routine: ?usize) Error!?V.Cell {
             var statements: R.Statements = .{ .source = text_body };
             const span = (try statements.next()) orelse return null;
             if ((try statements.next()) != null) return null;
@@ -45399,7 +45415,7 @@ pub fn Database(comptime config: Config) type {
                 .scalar_subquery, .exists_subquery, .in_subquery => return null,
                 else => {},
             };
-            const value = try self.routineValue(frame, text_body, q.targets[0].expr, mark.len, result_column, null);
+            const value = try self.routineValueAs(frame, text_body, q.targets[0].expr, mark.len, result_column, null, false, routine);
             // The expression ran in the caller's statement, so a result
             // longer than a cell stays out of line in its statement value
             // region, as a built-in's would (an aggregate's growing array
@@ -45604,6 +45620,8 @@ pub fn Database(comptime config: Config) type {
                     query = item.source;
                     from_statement = true;
                 },
+                // The whole body, and its context line stays.
+                .sql_inlining => query = item.source,
                 .plpgsql => {
                     const current = item.current orelse return false;
                     if (current.outside or current.expr_end <= current.expr_start) return false;
@@ -45659,7 +45677,7 @@ pub fn Database(comptime config: Config) type {
                         const current = item.current.?;
                         writer.add(if (current.assignment) "PL/pgSQL assignment \"" else "PL/pgSQL expression \"");
                         const end = @min(current.expr_end, item.source.len);
-                        writer.add(std.mem.trim(u8, item.source[@min(current.expr_start, end)..end], " \t\r\n"));
+                        writer.add(if (current.expr_text.len != 0) current.expr_text else std.mem.trim(u8, item.source[@min(current.expr_start, end)..end], " \t\r\n"));
                         writer.add("\"");
                     },
                     .sql_function => {
@@ -45667,6 +45685,11 @@ pub fn Database(comptime config: Config) type {
                         if (item.routine) |routine| writer.add(self.objects.routines[routine].name.slice());
                         writer.add("\" statement ");
                         writer.number(item.number);
+                    },
+                    .sql_inlining => {
+                        writer.add("SQL function \"");
+                        if (item.routine) |routine| writer.add(self.objects.routines[routine].name.slice());
+                        writer.add("\" during inlining");
                     },
                 }
             }
@@ -46008,8 +46031,10 @@ pub fn Database(comptime config: Config) type {
                 if (found.kind != 'n') continue;
                 if (cursor.visit(.{ .classid = CO.class_namespace, .objid = @intCast(found.slot), .tag = state.tag })) return;
             }
-            // Owned sequences first, as CREATE TABLE creates them first.
-            for ([_]bool{ true, false }) |sequences| for (changed[0..count]) |found| {
+            if (types.same(state.tag, "CREATE TABLE") or types.same(state.tag, "CREATE SCHEMA")) {
+                if (self.walkCreatedTables(state, changed[0..count], cursor)) return;
+            } else for ([_]bool{ true, false }) |sequences| for (changed[0..count]) |found| {
+                // Owned sequences first, as CREATE TABLE creates them first.
                 if (found.kind == 'n' or (found.kind == 'S') != sequences) continue;
                 const relation = self.relationOfFound(found);
                 const tag: []const u8 = if (creating and found.kind == 'S' and !types.same(state.tag, "CREATE SEQUENCE")) "CREATE SEQUENCE" else state.tag;
@@ -46037,6 +46062,86 @@ pub fn Database(comptime config: Config) type {
                 if (item.oid == 0 or !item.stamp.visible(state.after) or item.stamp.visible(state.before)) continue;
                 if (cursor.visit(.{ .classid = CO.class_rewrite, .objid = item.oid, .tag = state.tag })) return;
             }
+        }
+
+        /// The relations a CREATE TABLE or CREATE SCHEMA made, as
+        /// ProcessUtilitySlow collects the statements transformCreateStmt
+        /// and transformCreateSchemaStmtElements make of them: standalone
+        /// sequences; then per table (OID order) its owned sequences
+        /// (CREATE SEQUENCE), the table, its constraint indexes, the
+        /// sequences' OWNED BY (ALTER SEQUENCE) and its foreign keys (ALTER
+        /// TABLE); then a schema's CREATE INDEX elements. A partition's
+        /// inherited indexes are not commands. True once the cursor found
+        /// its row.
+        fn walkCreatedTables(self: *Self, state: *const EventState, changed: []const K.Found, cursor: *EventCursor) bool {
+            const schema = types.same(state.tag, "CREATE SCHEMA");
+            var order: [K.relation_rows]u16 = undefined;
+            var count: usize = 0;
+            for (changed, 0..) |found, index| {
+                if (found.kind == 'n') continue;
+                const oid = self.relationOfFound(found).oid;
+                var at = count;
+                while (at > 0 and self.relationOfFound(changed[order[at - 1]]).oid > oid) : (at -= 1) order[at] = order[at - 1];
+                order[at] = @intCast(index);
+                count += 1;
+            }
+            const sorted = order[0..count];
+            // A sequence owned by a table the command made comes with it.
+            for (sorted) |index| {
+                const found = changed[index];
+                if (found.kind != 'S' or self.createdOwner(changed, self.seqs[found.slot].owner)) continue;
+                if (cursor.visit(.{ .classid = CO.class_relation, .objid = self.seqs[found.slot].oid, .tag = "CREATE SEQUENCE" })) return true;
+            }
+            for (sorted) |index| {
+                const found = changed[index];
+                if (found.kind == 'S') continue;
+                const table = &self.tables[found.slot];
+                for ([_]bool{ true, false }) |before| {
+                    if (!before) {
+                        const tag: []const u8 = if (!schema) state.tag else if (table.relkind == 'v') "CREATE VIEW" else "CREATE TABLE";
+                        if (cursor.visit(.{ .classid = CO.class_relation, .objid = table.oid, .tag = tag })) return true;
+                        if (table.parent == 0 or table.partition.bound == .none) {
+                            var entries = IndexEntries.init(table);
+                            while (entries.next()) |entry| {
+                                if (entry.index != null) continue;
+                                if (cursor.visit(.{ .classid = CO.class_relation, .objid = entry.oid, .tag = "CREATE INDEX" })) return true;
+                            }
+                        }
+                    }
+                    for (sorted) |other| {
+                        const owned = changed[other];
+                        if (owned.kind != 'S' or self.seqs[owned.slot].owner != table.oid) continue;
+                        if (cursor.visit(.{ .classid = CO.class_relation, .objid = self.seqs[owned.slot].oid, .tag = if (before) "CREATE SEQUENCE" else "ALTER SEQUENCE" })) return true;
+                    }
+                }
+                const foreign = for (table.constraints[0..table.constraint_count]) |*constraint| {
+                    if (constraint.kind == .foreign) break true;
+                } else false;
+                if (foreign and cursor.visit(.{ .classid = CO.class_relation, .objid = table.oid, .tag = "ALTER TABLE" })) return true;
+            }
+            // CREATE SCHEMA's CREATE INDEX elements come after its tables.
+            if (!schema) return false;
+            for (sorted) |index| {
+                const found = changed[index];
+                if (found.kind == 'S') continue;
+                const table = &self.tables[found.slot];
+                if (table.parent != 0 and table.partition.bound != .none) continue;
+                var entries = IndexEntries.init(table);
+                while (entries.next()) |entry| {
+                    if (entry.index == null) continue;
+                    if (cursor.visit(.{ .classid = CO.class_relation, .objid = entry.oid, .tag = "CREATE INDEX" })) return true;
+                }
+            }
+            return false;
+        }
+
+        /// Whether table `oid` is one of the relations a command made.
+        fn createdOwner(self: *const Self, changed: []const K.Found, oid: u32) bool {
+            if (oid == 0) return false;
+            for (changed) |found| {
+                if (found.kind != 'n' and found.kind != 'S' and self.tables[found.slot].oid == oid) return true;
+            }
+            return false;
         }
 
         /// The indexes a REINDEX rebuilt (EventTriggerCollectSimpleCommand
@@ -46290,6 +46395,11 @@ pub fn Database(comptime config: Config) type {
             frame.cells[first] = textValue(ET.eventName(event));
             frame.cells[first + 1] = textValue(tag);
             frame.event = state;
+            // The function's own expressions (RAISE arguments, assignments)
+            // reach the event state too, not only its statements.
+            const saved_frame = self.routine_frame;
+            defer self.routine_frame = saved_frame;
+            self.routine_frame = &frame;
             var interpreter: Interp = .{ .host = self, .source = routine.body.slice(), .frame = &frame, .purpose = .function, .void_result = true, .routine_index = function, .routine_oid = routine.oid };
             try interpreter.execute(.run);
         }
