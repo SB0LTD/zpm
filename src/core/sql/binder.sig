@@ -17065,7 +17065,9 @@ pub fn Binder(comptime config: types.Config) type {
             // a record of that type. Sets of records stay FROM items.
             // Several OUT parameters (RETURNS TABLE) make a set of anonymous
             // records whose fields `(f()).*` / `(f()).a` select (round 15).
-            if (!from and routine.retset and routine.out_count <= 1 and routine.return_oid == routine_catalog.record_oid) return error.UnsupportedStatement;
+            // SETOF record without OUT parameters is a set of anonymous
+            // records too, each the body's row (rangefuncs.sql
+            // array_to_set; round 16).
             // A domain or enum result (B11 wave 6, domain-routines lane):
             // the domain's value type and typmod (RowDescription reports
             // them; pg_typeof names the domain), an enum's own type.

@@ -442,6 +442,12 @@ fn queryLane16() !void {
     try db.execute("DROP TABLE nc16", &result);
     try rows("SELECT v.* FROM g, LATERAL (VALUES (g.*)) v(x, y, z) ORDER BY 1", &.{ "1|1|x", "2|1|y", "3|2|z" });
     try rows("SELECT v.column3 FROM g, LATERAL (VALUES (g.*, 0)) v WHERE v.column1 = 2", &.{"y"});
+    // A SETOF record function without OUT parameters in a select list:
+    // one anonymous record per body row (rangefuncs.sql array_to_set).
+    try db.execute("CREATE FUNCTION a2s16(anyarray) RETURNS SETOF record AS $$ SELECT i AS \"index\", $1[i] AS \"value\" FROM generate_subscripts($1, 1) i $$ LANGUAGE sql STRICT IMMUTABLE", &result);
+    try rows("SELECT a2s16(ARRAY['one', 'two'])", &.{ "(1,one)", "(2,two)" });
+    try rows("SELECT * FROM a2s16(ARRAY['one', 'two']) AS t(f1 int, f2 text)", &.{ "1|one", "2|two" });
+    try db.execute("DROP FUNCTION a2s16(anyarray)", &result);
 }
 
 pub fn main() !void {
