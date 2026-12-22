@@ -34947,6 +34947,18 @@ pub fn Database(comptime config: Config) type {
             return switch (operator) {
                 .equal => V.compare(left, right) == 0,
                 .overlap => blk: {
+                    // A box, circle or polygon column: its && (geo_ops.c;
+                    // gist's default opclasses; round 13, ddl lane).
+                    if (geometricOverlap(left, right)) |which| {
+                        const Geo = @import("sql/geo_ops.sig");
+                        var empty_bytes: [0]u8 = .{};
+                        var writer: @import("sql/geometry.sig").Writer = .{ .bytes = &empty_bytes };
+                        const args = [2]Geo.Arg{ geoArg(left), geoArg(right) };
+                        break :blk switch (try Geo.evaluate(which, &args, &writer)) {
+                            .boolean => |value| value,
+                            else => false,
+                        };
+                    }
                     // A multirange period (WITHOUT OVERLAPS over a
                     // multirange column) overlaps by any component.
                     const MR = V.Multiranges;
@@ -34956,6 +34968,24 @@ pub fn Database(comptime config: Config) type {
                     break :blk range_eval_module.RangeEval(config, E).predicate(.overlap, left, right);
                 },
             };
+        }
+
+        /// The geo_ops && of two geometric exclusion keys of one type.
+        fn geometricOverlap(left: *const V.Cell, right: *const V.Cell) ?@import("sql/geo_ops.sig").Fn {
+            const geometry = @import("sql/geometry.sig");
+            if (left.* == .box and right.* == .box) return .box_overlap;
+            if (left.* != .geo or right.* != .geo) return null;
+            const kind = geometry.kindOf(left.geo.slice());
+            if (kind != geometry.kindOf(right.geo.slice())) return null;
+            return switch (kind) {
+                .circle => .circle_overlap,
+                .polygon => .poly_overlap,
+                else => null,
+            };
+        }
+
+        fn geoArg(cell: *const V.Cell) @import("sql/geo_ops.sig").Arg {
+            return if (cell.* == .box) .{ .box = cell.box } else .{ .geo = cell.geo.slice() };
         }
 
         // ---- foreign keys -------------------------------------------------

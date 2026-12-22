@@ -1470,6 +1470,12 @@ fn identityPartitions() !void {
     try expect("SELECT f1, f3 FROM pit3 ORDER BY f1", "1|3;2|4");
     try run("ALTER TABLE pit3 ALTER COLUMN f3 DROP IDENTITY");
     try rejects("INSERT INTO pit3_p1 (f1) VALUES (3)", error.NotNullViolation, "SELECT count(*) FROM pit3", "2");
+    // EXCLUDE USING gist (c WITH &&) over a circle column (round 13).
+    try run("CREATE TABLE exc_circle (c circle, EXCLUDE USING gist (c WITH &&))");
+    try run("INSERT INTO exc_circle VALUES ('<(0,0),5>')");
+    try rejects("INSERT INTO exc_circle VALUES ('<(3,0),1>')", error.ExclusionViolation, "SELECT count(*) FROM exc_circle", "1");
+    try run("INSERT INTO exc_circle VALUES ('<(20,0),1>')");
+    try expect("SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'exc_circle_c_excl'", "EXCLUDE USING gist (c WITH &&)");
 }
 
 pub fn main() !void {

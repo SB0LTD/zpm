@@ -29170,7 +29170,10 @@ pub fn Binder(comptime config: types.Config) type {
                 name2_len.* += take;
                 if (out.columns[column].virtual) return error.UnsupportedStatement;
                 if (operator == 2) {
-                    if (types.rangeSubtype(types.typeOfData(out.columns[column].data_type)) == null) return error.UndefinedFunction;
+                    // A range, or a box / circle / polygon (gist's
+                    // geometric opclasses; round 13, ddl lane).
+                    const ty = types.typeOfData(out.columns[column].data_type);
+                    if (types.rangeSubtype(ty) == null and ty != .box and ty != .circle and ty != .polygon) return error.UndefinedFunction;
                     entry.operators[position] = .overlap;
                 } else entry.operators[position] = .equal;
             }
