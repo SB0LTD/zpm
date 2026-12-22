@@ -41605,7 +41605,7 @@ pub fn Database(comptime config: Config) type {
                 poolRestore(pool, mark);
                 return self.routineQueryValue(frame, source[start..end], goal, ty);
             }
-            return self.routineValueAs(frame, source, id, mark.len, goal, ty, output);
+            return self.routineValueAs(frame, source, id, mark.len, goal, ty, output, null);
         }
 
         /// The type of a PL/pgSQL expression, bound but not evaluated (a
@@ -41666,10 +41666,15 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn routineValue(self: *Self, frame: *R.Frame, source: []const u8, id: u16, low: usize, goal: ?*const V.Column, ty: ?*types.Type) Error!V.Cell {
-            return self.routineValueAs(frame, source, id, low, goal, ty, false);
+            return self.routineValueAs(frame, source, id, low, goal, ty, false, null);
         }
 
-        fn routineValueAs(self: *Self, frame: *R.Frame, source: []const u8, id: u16, low: usize, goal: ?*const V.Column, ty: ?*types.Type, output: bool) Error!V.Cell {
+        /// `inlining`: the SQL function whose one-expression body `source`
+        /// is; an error while binding it reports 'SQL function "f" during
+        /// inlining' with the body as its internal query, as PostgreSQL's
+        /// sql_inline_error_callback (evaluating it adds no context: the
+        /// expression is part of the caller's plan).
+        fn routineValueAs(self: *Self, frame: *R.Frame, source: []const u8, id: u16, low: usize, goal: ?*const V.Column, ty: ?*types.Type, output: bool, inlining: ?usize) Error!V.Cell {
             // A volatile routine's expression sees every earlier change of
             // its transaction (PostgreSQL: CommandCounterIncrement and a new
             // snapshot per evaluation); STABLE / IMMUTABLE keep the caller's.
@@ -41681,7 +41686,14 @@ pub fn Database(comptime config: Config) type {
             var context = self.bindContext(source, .standard, self.routine_snap);
             context.plans = null;
             context.variables = &frame.variables;
-            var bound = try B.bindRoutineExpression(&context, id, goal);
+            var bound = blk: {
+                if (inlining) |index| try self.routineContextEnter(.{ .kind = .sql_inlining, .routine = index, .source = source });
+                defer if (inlining != null) self.routineContextLeave();
+                break :blk B.bindRoutineExpression(&context, id, goal) catch |err| {
+                    if (inlining != null) self.routineContextCapture(err);
+                    return err;
+                };
+            };
             if (output) {
                 const pool = self.workspace.pool();
                 const reg = pool.nodes[bound].reg;
@@ -45045,7 +45057,7 @@ pub fn Database(comptime config: Config) type {
             try self.routineFrame(&frame, &local);
             for (args, 0..) |cell, position| frame.cells[position] = cell;
             const column = self.columnOfOid(local.return_oid, local.return_typmod);
-            out.* = (try self.sqlFunctionExpression(&frame, sql_body, &column)) orelse return error.UnsupportedStatement;
+            out.* = (try self.sqlFunctionExpression(&frame, sql_body, &column, null)) orelse return error.UnsupportedStatement;
         }
 
         /// The routine a hook runs: for a pending polymorphic call, a copy
@@ -45145,7 +45157,7 @@ pub fn Database(comptime config: Config) type {
                 out.* = try self.sqlFunctionRecord(&frame, text_body, routine, index);
                 return;
             }
-            if (routine.return_oid != tg.void_oid) if (try self.sqlFunctionExpression(&frame, text_body, &result_column)) |value| {
+            if (routine.return_oid != tg.void_oid) if (try self.sqlFunctionExpression(&frame, text_body, &result_column, index)) |value| {
                 out.* = value;
                 return;
             };
@@ -45154,7 +45166,7 @@ pub fn Database(comptime config: Config) type {
 
         /// A SQL body that is one SELECT of one expression without FROM is
         /// evaluated in place (no statement); null for any other body.
-        fn sqlFunctionExpression(self: *Self, frame: *R.Frame, text_body: []const u8, result_column: *const V.Column) Error!?V.Cell {
+        fn sqlFunctionExpression(self: *Self, frame: *R.Frame, text_body: []const u8, result_column: *const V.Column, routine: ?usize) Error!?V.Cell {
             var statements: R.Statements = .{ .source = text_body };
             const span = (try statements.next()) orelse return null;
             if ((try statements.next()) != null) return null;
@@ -45171,7 +45183,7 @@ pub fn Database(comptime config: Config) type {
                 .scalar_subquery, .exists_subquery, .in_subquery => return null,
                 else => {},
             };
-            const value = try self.routineValue(frame, text_body, q.targets[0].expr, mark.len, result_column, null);
+            const value = try self.routineValueAs(frame, text_body, q.targets[0].expr, mark.len, result_column, null, false, routine);
             return try D.store(result_column, value, &self.session);
         }
 
@@ -45372,6 +45384,8 @@ pub fn Database(comptime config: Config) type {
                     query = item.source;
                     from_statement = true;
                 },
+                // The whole body, and its context line stays.
+                .sql_inlining => query = item.source,
                 .plpgsql => {
                     const current = item.current orelse return false;
                     if (current.outside or current.expr_end <= current.expr_start) return false;
@@ -45435,6 +45449,11 @@ pub fn Database(comptime config: Config) type {
                         if (item.routine) |routine| writer.add(self.objects.routines[routine].name.slice());
                         writer.add("\" statement ");
                         writer.number(item.number);
+                    },
+                    .sql_inlining => {
+                        writer.add("SQL function \"");
+                        if (item.routine) |routine| writer.add(self.objects.routines[routine].name.slice());
+                        writer.add("\" during inlining");
                     },
                 }
             }

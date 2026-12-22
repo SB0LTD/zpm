@@ -17182,6 +17182,17 @@ pub fn Binder(comptime config: types.Config) type {
                         bindVariableNode(n, record, 0, @intCast(index), types.typeOfData(column.data_type), column.typmod);
                         return true;
                     }
+                    // NEW.tableoid / OLD.tableoid: the trigger's table (a
+                    // trigger WHEN may read that system column).
+                    if (types.same(wanted.slice(), "tableoid")) {
+                        bindVariableNode(n, 0, 0, 0, .oid, -1);
+                        n.kind = .int_literal;
+                        n.func = .none;
+                        n.relation = 0;
+                        n.integer = table.oid;
+                        n.constant = true;
+                        return true;
+                    }
                     return error.ColumnNotFound;
                 };
                 if (variables.routine_name.len != 0 and types.same(q.slice(), variables.routine_name.slice())) {

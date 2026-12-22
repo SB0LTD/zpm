@@ -2976,7 +2976,7 @@ pub fn Routines(comptime config: types.Config) type {
         /// PL/pgSQL body (`current` of its interpreter), a SQL statement it
         /// runs through SPI, an expression it evaluates as a query, or a
         /// statement of a SQL function.
-        pub const ContextKind = enum { plpgsql, statement, expression, sql_function };
+        pub const ContextKind = enum { plpgsql, statement, expression, sql_function, sql_inlining };
         pub const ContextItem = struct {
             kind: ContextKind,
             current: ?*const Current = null,
