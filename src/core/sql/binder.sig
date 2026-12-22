@@ -18057,7 +18057,8 @@ pub fn Binder(comptime config: types.Config) type {
             if (schema != null) return;
             const wanted = toName(context, name);
             if ((variables.transition_old.len != 0 and types.same(wanted.slice(), variables.transition_old.slice())) or
-                (variables.transition_new.len != 0 and types.same(wanted.slice(), variables.transition_new.slice()))) return error.UnsupportedStatement;
+                (variables.transition_new.len != 0 and types.same(wanted.slice(), variables.transition_new.slice())))
+                return fail(context, error.UnsupportedStatement).message("relation \"{s}\" cannot be the target of a modifying statement", .{wanted.slice()}).raise();
         }
 
         /// checkWellFormedRecursionWalker: a WITH RECURSIVE query refers to

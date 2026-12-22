@@ -26394,6 +26394,10 @@ pub fn Database(comptime config: Config) type {
             if (regclassSeparator(text)) |dot| {
                 const schema = namespaceIdentifier(std.mem.trim(u8, text[0..dot], whitespace)) catch return error.TableNotFound;
                 const relation = namespaceIdentifier(std.mem.trim(u8, text[dot + 1 ..], whitespace)) catch return error.TableNotFound;
+                // LookupExplicitNamespace: a schema that does not exist is
+                // 3F000 first (pg_temp without a temporary schema is not).
+                if (!std.ascii.startsWithIgnoreCase(schema.slice(), "pg_temp") and namespaceFor(&self.catalog, schema.slice(), self.seq_snap) == null)
+                    return self.missingSchema(schema.slice());
                 return self.raiseWith(error.TableNotFound).message("relation \"{s}.{s}\" does not exist", .{ schema.slice(), relation.slice() }).raise();
             }
             const relation = namespaceIdentifier(std.mem.trim(u8, text, whitespace)) catch return error.TableNotFound;
@@ -45772,8 +45776,10 @@ pub fn Database(comptime config: Config) type {
                 if (found.kind != 'n') continue;
                 if (cursor.visit(.{ .classid = CO.class_namespace, .objid = @intCast(found.slot), .tag = state.tag })) return;
             }
-            // Owned sequences first, as CREATE TABLE creates them first.
-            for ([_]bool{ true, false }) |sequences| for (changed[0..count]) |found| {
+            if (types.same(state.tag, "CREATE TABLE") or types.same(state.tag, "CREATE SCHEMA")) {
+                if (self.walkCreatedTables(state, changed[0..count], cursor)) return;
+            } else for ([_]bool{ true, false }) |sequences| for (changed[0..count]) |found| {
+                // Owned sequences first, as CREATE TABLE creates them first.
                 if (found.kind == 'n' or (found.kind == 'S') != sequences) continue;
                 const relation = self.relationOfFound(found);
                 const tag: []const u8 = if (creating and found.kind == 'S' and !types.same(state.tag, "CREATE SEQUENCE")) "CREATE SEQUENCE" else state.tag;
@@ -45801,6 +45807,86 @@ pub fn Database(comptime config: Config) type {
                 if (item.oid == 0 or !item.stamp.visible(state.after) or item.stamp.visible(state.before)) continue;
                 if (cursor.visit(.{ .classid = CO.class_rewrite, .objid = item.oid, .tag = state.tag })) return;
             }
+        }
+
+        /// The relations a CREATE TABLE or CREATE SCHEMA made, as
+        /// ProcessUtilitySlow collects the statements transformCreateStmt
+        /// and transformCreateSchemaStmtElements make of them: standalone
+        /// sequences; then per table (OID order) its owned sequences
+        /// (CREATE SEQUENCE), the table, its constraint indexes, the
+        /// sequences' OWNED BY (ALTER SEQUENCE) and its foreign keys (ALTER
+        /// TABLE); then a schema's CREATE INDEX elements. A partition's
+        /// inherited indexes are not commands. True once the cursor found
+        /// its row.
+        fn walkCreatedTables(self: *Self, state: *const EventState, changed: []const K.Found, cursor: *EventCursor) bool {
+            const schema = types.same(state.tag, "CREATE SCHEMA");
+            var order: [K.relation_rows]u16 = undefined;
+            var count: usize = 0;
+            for (changed, 0..) |found, index| {
+                if (found.kind == 'n') continue;
+                const oid = self.relationOfFound(found).oid;
+                var at = count;
+                while (at > 0 and self.relationOfFound(changed[order[at - 1]]).oid > oid) : (at -= 1) order[at] = order[at - 1];
+                order[at] = @intCast(index);
+                count += 1;
+            }
+            const sorted = order[0..count];
+            // A sequence owned by a table the command made comes with it.
+            for (sorted) |index| {
+                const found = changed[index];
+                if (found.kind != 'S' or self.createdOwner(changed, self.seqs[found.slot].owner)) continue;
+                if (cursor.visit(.{ .classid = CO.class_relation, .objid = self.seqs[found.slot].oid, .tag = "CREATE SEQUENCE" })) return true;
+            }
+            for (sorted) |index| {
+                const found = changed[index];
+                if (found.kind == 'S') continue;
+                const table = &self.tables[found.slot];
+                for ([_]bool{ true, false }) |before| {
+                    if (!before) {
+                        const tag: []const u8 = if (!schema) state.tag else if (table.relkind == 'v') "CREATE VIEW" else "CREATE TABLE";
+                        if (cursor.visit(.{ .classid = CO.class_relation, .objid = table.oid, .tag = tag })) return true;
+                        if (table.parent == 0 or table.partition.bound == .none) {
+                            var entries = IndexEntries.init(table);
+                            while (entries.next()) |entry| {
+                                if (entry.index != null) continue;
+                                if (cursor.visit(.{ .classid = CO.class_relation, .objid = entry.oid, .tag = "CREATE INDEX" })) return true;
+                            }
+                        }
+                    }
+                    for (sorted) |other| {
+                        const owned = changed[other];
+                        if (owned.kind != 'S' or self.seqs[owned.slot].owner != table.oid) continue;
+                        if (cursor.visit(.{ .classid = CO.class_relation, .objid = self.seqs[owned.slot].oid, .tag = if (before) "CREATE SEQUENCE" else "ALTER SEQUENCE" })) return true;
+                    }
+                }
+                const foreign = for (table.constraints[0..table.constraint_count]) |*constraint| {
+                    if (constraint.kind == .foreign) break true;
+                } else false;
+                if (foreign and cursor.visit(.{ .classid = CO.class_relation, .objid = table.oid, .tag = "ALTER TABLE" })) return true;
+            }
+            // CREATE SCHEMA's CREATE INDEX elements come after its tables.
+            if (!schema) return false;
+            for (sorted) |index| {
+                const found = changed[index];
+                if (found.kind == 'S') continue;
+                const table = &self.tables[found.slot];
+                if (table.parent != 0 and table.partition.bound != .none) continue;
+                var entries = IndexEntries.init(table);
+                while (entries.next()) |entry| {
+                    if (entry.index == null) continue;
+                    if (cursor.visit(.{ .classid = CO.class_relation, .objid = entry.oid, .tag = "CREATE INDEX" })) return true;
+                }
+            }
+            return false;
+        }
+
+        /// Whether table `oid` is one of the relations a command made.
+        fn createdOwner(self: *const Self, changed: []const K.Found, oid: u32) bool {
+            if (oid == 0) return false;
+            for (changed) |found| {
+                if (found.kind != 'n' and found.kind != 'S' and self.tables[found.slot].oid == oid) return true;
+            }
+            return false;
         }
 
         /// The indexes a REINDEX rebuilt (EventTriggerCollectSimpleCommand
@@ -46054,6 +46140,11 @@ pub fn Database(comptime config: Config) type {
             frame.cells[first] = textValue(ET.eventName(event));
             frame.cells[first + 1] = textValue(tag);
             frame.event = state;
+            // The function's own expressions (RAISE arguments, assignments)
+            // reach the event state too, not only its statements.
+            const saved_frame = self.routine_frame;
+            defer self.routine_frame = saved_frame;
+            self.routine_frame = &frame;
             var interpreter: Interp = .{ .host = self, .source = routine.body.slice(), .frame = &frame, .purpose = .function, .void_result = true, .routine_index = function, .routine_oid = routine.oid };
             try interpreter.execute(.run);
         }

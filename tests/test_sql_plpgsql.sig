@@ -872,6 +872,42 @@ fn section_portal_setup() !void {
     });
 }
 
+/// Round 13 (plpgsql lane): a bound cursor's arguments in the error
+/// context as read_cursor_args' one query, RETURN of a row with an untyped
+/// literal (unknown) under "while casting return value", EXECUTE INTO a
+/// composite variable, regclass input of a missing schema (3F000), an event
+/// trigger's own expressions reading the table_rewrite state, and the
+/// commands CREATE SCHEMA collects (pg_event_trigger_ddl_commands order).
+fn section_r13() !void {
+    try reset();
+    try steps(0, &.{
+        .{ "CREATE TABLE r13c (a int)", "C:CREATE TABLE" },
+        .{ "CREATE FUNCTION r13_cur() RETURNS text LANGUAGE plpgsql AS $$\nDECLARE c1 CURSOR (p1 int, p2 int) FOR SELECT * FROM r13c WHERE a = p1 AND a = p2; c text;\nBEGIN\n  OPEN c1 (p2 := 77, p1 := 42/0);\n  RETURN 'opened';\nEXCEPTION WHEN division_by_zero THEN\n  GET STACKED DIAGNOSTICS c = PG_EXCEPTION_CONTEXT;\n  RETURN c;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "SELECT r13_cur()", "T:r13_cur/25;PL/pgSQL expression \"42/0 AS p1, 77 AS p2\"\nPL/pgSQL function r13_cur() line 4 at OPEN C:SELECT 1" },
+        .{ "CREATE TYPE r13ct AS (x int, y varchar)", "C:CREATE TYPE" },
+        .{ "CREATE FUNCTION r13_comp() RETURNS r13ct LANGUAGE plpgsql AS $$\nBEGIN\n  RETURN (1, 'hello');\nEND $$", "C:CREATE FUNCTION" },
+        .{ "CREATE FUNCTION r13_try(q text) RETURNS text LANGUAGE plpgsql AS $$\nDECLARE d text; c text;\nBEGIN\n  EXECUTE q;\n  RETURN 'ok';\nEXCEPTION WHEN OTHERS THEN\n  GET STACKED DIAGNOSTICS d = PG_EXCEPTION_DETAIL, c = PG_EXCEPTION_CONTEXT;\n  RETURN d || '|' || split_part(c, E'\\n', 1);\nEND $$", "C:CREATE FUNCTION" },
+        .{ "SELECT r13_try('SELECT r13_comp()')", "T:r13_try/25;Returned type unknown does not match expected type character varying in column \"y\" (position 2).|PL/pgSQL function r13_comp() while casting return value to function's return type C:SELECT 1" },
+        .{ "CREATE TABLE r13e (i int, y int)", "C:CREATE TABLE" },
+        .{ "INSERT INTO r13e VALUES (10, 15)", "C:INSERT 0 1" },
+        .{ "CREATE TYPE r13et AS (i int, y int)", "C:CREATE TYPE" },
+        .{ "CREATE FUNCTION r13_ex() RETURNS text LANGUAGE plpgsql AS $$\nDECLARE rt r13e%rowtype; v r13et;\nBEGIN\n  EXECUTE 'SELECT * FROM r13e LIMIT 1' INTO rt;\n  EXECUTE 'SELECT 1, 2' INTO v;\n  RETURN rt.i || ',' || rt.y || ',' || v::text;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "SELECT r13_ex()", "T:r13_ex/25;10,15,(1,2) C:SELECT 1" },
+        .{ "SELECT 'r13_nonexistent.stuffs'::regclass", "E:3F000" },
+        .{ "CREATE FUNCTION r13_rw() RETURNS event_trigger LANGUAGE plpgsql AS $$\nBEGIN\n  RAISE NOTICE 'rewriting % %', pg_event_trigger_table_rewrite_oid()::regclass, pg_event_trigger_table_rewrite_reason();\nEND $$", "C:CREATE FUNCTION" },
+        .{ "CREATE EVENT TRIGGER r13_rw ON table_rewrite EXECUTE FUNCTION r13_rw()", "C:CREATE EVENT TRIGGER" },
+        .{ "CREATE TABLE r13rw (a int)", "C:CREATE TABLE" },
+        .{ "ALTER TABLE r13rw ALTER COLUMN a TYPE bigint", "C:ALTER TABLE" },
+        .{ "DROP EVENT TRIGGER r13_rw", "C:DROP EVENT TRIGGER" },
+        .{ "CREATE TABLE r13log (n serial, line text)", "C:CREATE TABLE" },
+        .{ "CREATE FUNCTION r13_end() RETURNS event_trigger LANGUAGE plpgsql AS $$\nDECLARE r record;\nBEGIN\n  FOR r IN SELECT * FROM pg_event_trigger_ddl_commands() LOOP\n    INSERT INTO r13log (line) VALUES (r.command_tag || ' ' || r.object_identity);\n  END LOOP;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "CREATE EVENT TRIGGER r13_end ON ddl_command_end EXECUTE FUNCTION r13_end()", "C:CREATE EVENT TRIGGER" },
+        .{ "CREATE SCHEMA r13s CREATE TABLE one (a serial PRIMARY KEY, b text) CREATE INDEX one_b ON one (b) CREATE TABLE two (c int REFERENCES one)", "C:CREATE SCHEMA" },
+        .{ "DROP EVENT TRIGGER r13_end", "C:DROP EVENT TRIGGER" },
+        .{ "SELECT string_agg(line, ';' ORDER BY n) FROM r13log", "T:string_agg/25;CREATE SCHEMA r13s;CREATE SEQUENCE r13s.one_a_seq;CREATE TABLE r13s.one;CREATE INDEX r13s.one_pkey;ALTER SEQUENCE r13s.one_a_seq;CREATE TABLE r13s.two;ALTER TABLE r13s.two;CREATE INDEX r13s.one_b C:SELECT 1" },
+    });
+}
+
 pub fn main() !void {
     try section_cursors();
     try section_refcursor();
@@ -889,6 +925,7 @@ pub fn main() !void {
     try section_view_temp_schema();
     try section_portal_setup();
     try section_r11_records();
+    try section_r13();
     try check(replayed != 0);
     std.debug.print("plpgsql contract: {d} assertions, {d} records replayed\n", .{ assertions, replayed });
 }
