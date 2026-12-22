@@ -279,12 +279,17 @@ pub fn main() !void {
     try rejects("select arrayrange(ARRAY[2,1], ARRAY[1,2])", error.DataException, "range lower bound must be less than or equal to range upper bound", null, null);
     try rows("select array[1,1] <@ arrayrange(array[1,2], array[2,1]), array[1,3] <@ arrayrange(array[1,2], array[2,1])", "f|t");
     try rows("select upper(arrayrange(array[1,2], array[2,1]))", "{2,1}");
+    try rows("select arraymultirange(arrayrange(ARRAY[1,2], ARRAY[2,1]))", "{[\"{1,2}\",\"{2,1}\")}");
+    try rows("select array[1,1] <@ arraymultirange(arrayrange(array[1,2], array[2,1])), array[1,3] <@ arraymultirange(arrayrange(array[1,2], array[2,1]))", "f|t");
     try exec("drop type arrayrange");
     try exec("create type two_ints as (a int, b int)");
     try exec("create type two_ints_range as range (subtype = two_ints)");
     try rows("select *, row_to_json(upper(t)) as u from (values (two_ints_range(row(1,2), row(3,4))), (two_ints_range(row(5,6), row(7,8)))) v(t)",
         "[\"(1,2)\",\"(3,4)\")|{\"a\":3,\"b\":4};[\"(5,6)\",\"(7,8)\")|{\"a\":7,\"b\":8}");
     try rejects("alter type two_ints add attribute c two_ints_range", error.InvalidTableDefinition, "composite type two_ints cannot be made a member of itself", null, null);
+    try rows("select *, row_to_json(upper(t)) as u from (values (two_ints_multirange(two_ints_range(row(1,2), row(3,4)))), (two_ints_multirange(two_ints_range(row(5,6), row(7,8))))) v(t)",
+        "{[\"(1,2)\",\"(3,4)\")}|{\"a\":3,\"b\":4};{[\"(5,6)\",\"(7,8)\")}|{\"a\":7,\"b\":8}");
+    try rejects("alter type two_ints add attribute c two_ints_multirange", error.InvalidTableDefinition, "composite type two_ints cannot be made a member of itself", null, null);
     try exec("drop type two_ints cascade");
     try rejects("select two_ints_range(null, null)", error.UndefinedFunction, null, null, null);
     try exec("create role regress_subtype");

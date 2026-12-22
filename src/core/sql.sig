@@ -13381,14 +13381,20 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// A composite field may not contain the type it is added to (42P16).
-        /// An attribute of a user range type over composite type `oid` (or
-        /// one containing it) is 42P16 too (round 15, types lane).
+        /// An attribute of a user range (or multirange) type over composite
+        /// type `oid` (or one containing it) is 42P16 too (round 15, types
+        /// lane).
         fn rangeSelfContainment(self: *Self, source: []const u8, name: ast.Ident, schema: ast.Ident, oid: u32, snap: Snapshot) Error!void {
             if (name.len == 0) return;
             const index = (try self.userTypeIndex(source, name, schema, snap)) orelse return;
             const object = &self.catalog_objects.items[index];
-            if (object.kind != .range_type) return;
-            return self.noSelfContainment(.{ .name = "", .oid = object.oid, .typmod = -1 }, oid, snap);
+            // A multirange leads to its range (multirangetypes.sql).
+            const range_oid = switch (object.kind) {
+                .range_type => object.oid,
+                .multirange_type => object.multirangeRange(),
+                else => return,
+            };
+            return self.noSelfContainment(.{ .name = "", .oid = range_oid, .typmod = -1 }, oid, snap);
         }
 
         fn noSelfContainment(self: *Self, field: CO.CompositeField, oid: u32, snap: Snapshot) Error!void {
