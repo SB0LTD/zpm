@@ -49933,6 +49933,76 @@ pub fn Database(comptime config: Config) type {
             return false;
         }
 
+        /// The ON CONFLICT DO UPDATE clause of an INSERT, if it has one.
+        fn upsertOf(statement: *const A.Statement) ?*const A.OnConflict {
+            if (statement.* != .insert) return null;
+            if (statement.insert.conflict) |*conflict| if (conflict.action == .update) return conflict;
+            return null;
+        }
+
+        /// Marks in `read` the view columns an ON CONFLICT SET value or
+        /// WHERE reads: unqualified, through the target's name or alias,
+        /// or through EXCLUDED (`.*` reads them all). True when it marked
+        /// any. Subqueries are not entered.
+        fn conflictReads(self: *const Self, text: []const u8, view: usize, target: ast.Ident, id: u16, read: *[config.columns]bool) bool {
+            if (id == ast.none) return false;
+            const pool = self.workspace.pool();
+            const n = &pool.nodes[id];
+            var any = false;
+            if (n.kind == .column) {
+                const qualifier = identName(text, n.qualifier);
+                const mine = n.qualifier.len == 0 or types.same(qualifier.slice(), "excluded") or sameIdent(text, n.qualifier, target);
+                if (!mine) return false;
+                const table = &self.tables[view];
+                if (n.star) {
+                    for (0..table.column_count) |column| read[column] = true;
+                    return table.column_count != 0;
+                }
+                const wanted = identName(text, n.name);
+                for (table.columns[0..table.column_count], 0..) |*column, index| {
+                    if (!types.same(column.name.slice(), wanted.slice())) continue;
+                    read[index] = true;
+                    any = true;
+                }
+                return any;
+            }
+            for ([_]u16{ n.a, n.b, n.c }) |child| {
+                var item = child;
+                while (item != ast.none) : (item = pool.nodes[item].next) any = self.conflictReads(text, view, target, item, read) or any;
+            }
+            return any;
+        }
+
+        /// Marks in `read` the columns of `base` a view definition's
+        /// expression names (unqualified or through the definition's
+        /// range name). Subqueries are not entered.
+        fn definitionReads(self: *const Self, text: []const u8, base: usize, qualifier: ast.Ident, id: u16, read: *[config.columns]bool) bool {
+            if (id == ast.none) return false;
+            const pool = self.workspace.pool();
+            const n = &pool.nodes[id];
+            var any = false;
+            if (n.kind == .column) {
+                if (n.qualifier.len != 0 and !sameIdent(text, n.qualifier, qualifier)) return false;
+                const table = &self.tables[base];
+                if (n.star) {
+                    for (0..table.column_count) |column| read[column] = true;
+                    return table.column_count != 0;
+                }
+                const wanted = identName(text, n.name);
+                for (table.columns[0..table.column_count], 0..) |*column, index| {
+                    if (!types.same(column.name.slice(), wanted.slice())) continue;
+                    read[index] = true;
+                    any = true;
+                }
+                return any;
+            }
+            for ([_]u16{ n.a, n.b, n.c }) |child| {
+                var item = child;
+                while (item != ast.none) : (item = pool.nodes[item].next) any = self.definitionReads(text, base, qualifier, item, read) or any;
+            }
+            return any;
+        }
+
         /// The view columns an UPDATE's SET list names (by name in `text`).
         fn viewAssigned(self: *const Self, text: []const u8, view: usize, assignments: []const A.Assignment, set: *[config.columns]bool) void {
             const table = &self.tables[view];
@@ -50058,6 +50128,21 @@ pub fn Database(comptime config: Config) type {
                         tg.tg_update => CO.priv_update,
                         else => CO.priv_delete,
                     }, snap);
+                    // ON CONFLICT DO UPDATE on the named view: UPDATE on
+                    // its SET columns, SELECT on the columns its SET values
+                    // and WHERE read (the target's and EXCLUDED's).
+                    if (depth == 0) if (upsertOf(rewritten)) |conflict| {
+                        const conflict_pool = self.workspace.pool();
+                        var set: [config.columns]bool = @splat(false);
+                        self.viewAssigned(text.bytes[0..text.len], view, conflict_pool.assignmentsOf(conflict.assignments), &set);
+                        try self.needColumns(view, CO.priv_update, &set, snap);
+                        const target = rewritten.insert.alias orelse rewritten.insert.table;
+                        var read: [config.columns]bool = @splat(false);
+                        var any_read = false;
+                        for (conflict_pool.assignmentsOf(conflict.assignments)) |*item| any_read = self.conflictReads(text.bytes[0..text.len], view, target, item.value, &read) or any_read;
+                        any_read = self.conflictReads(text.bytes[0..text.len], view, target, conflict.where, &read) or any_read;
+                        if (any_read) try self.needColumns(view, CO.priv_select, &read, snap);
+                    };
                 }
                 if (depth != 0) try self.lockTable(slot, view, .row_exclusive);
                 const shape = self.viewShape(view, &text, writes) catch |err| return self.viewNotUpdatable(err, view, action);
@@ -50164,6 +50249,20 @@ pub fn Database(comptime config: Config) type {
                 // relations are checked as the statement's role.
                 checker = if (self.tables[view].view_flags & S.view_invoker_on != 0) null else self.catalog_objects.owner(self.tables[view].oid, snap);
                 base_role.* = checker;
+                // ON CONFLICT DO UPDATE: the parser's EXCLUDED entry names
+                // the view itself, and the rewriter expands it like any
+                // view read: its definition's relation is read (SELECT on
+                // every column the definition names) as the view's owner.
+                if (depth == 0 and upsertOf(rewritten) != null) {
+                    var read: [config.columns]bool = @splat(false);
+                    const qualifier = shape.item.alias orelse shape.item.name;
+                    for (shape.columns[0..shape.count]) |column| _ = self.definitionReads(text.bytes[0..text.len], base, qualifier, column, &read);
+                    _ = self.definitionReads(text.bytes[0..text.len], base, qualifier, shape.where, &read);
+                    const invoker = self.session.role;
+                    defer self.session.role = invoker;
+                    if (checker) |role| self.session.role = role;
+                    if (!self.privilegedRole(snap)) try self.needColumns(base, CO.priv_select, &read, snap);
+                }
                 if (self.tables[base].relkind != 'v') break;
                 if (rewritten.* == .merge) {
                     // RewriteQuery on the view below: matchLocks refuses

@@ -783,6 +783,42 @@ fn viewBelowInstead() !void {
     try run("MERGE INTO r14_dv t USING (VALUES (7)) AS v(a) ON t.aa = v.a WHEN NOT MATCHED THEN INSERT VALUES (v.a, DEFAULT)");
     try expect("SELECT * FROM r14_dt ORDER BY a", "3|Unspecified|1;5|View default|2;6|View default|3;7|View default|4");
     try run("DROP TABLE r14_dt CASCADE");
+    // ON CONFLICT DO UPDATE through views: UPDATE on the SET columns,
+    // SELECT on what SET and EXCLUDED read, and the named view's
+    // definition read whole as its owner (its EXCLUDED entry expanded).
+    try run("CREATE USER r14_u1");
+    try run("CREATE USER r14_u2");
+    try run("SET SESSION AUTHORIZATION r14_u1");
+    try run("CREATE TABLE r14_pt (a int UNIQUE, b text, c float)");
+    try run("INSERT INTO r14_pt VALUES (1, 'xxx', 1.0)");
+    try run("CREATE VIEW r14_pv1 AS SELECT b AS bb, c AS cc, a AS aa FROM r14_pt");
+    try run("GRANT SELECT (aa, bb) ON r14_pv1 TO r14_u2");
+    try run("GRANT INSERT ON r14_pv1 TO r14_u2");
+    try run("GRANT UPDATE (bb) ON r14_pv1 TO r14_u2");
+    try run("SET SESSION AUTHORIZATION r14_u2");
+    try fails("INSERT INTO r14_pv1 VALUES ('yyy', 2.0, 1) ON CONFLICT (aa) DO UPDATE SET bb = excluded.cc", "permission denied for view r14_pv1", null, null);
+    try fails("INSERT INTO r14_pv1 VALUES ('yyy', 2.0, 1) ON CONFLICT (aa) DO UPDATE SET bb = r14_pv1.cc", "permission denied for view r14_pv1", null, null);
+    try run("INSERT INTO r14_pv1 VALUES ('yyy', 2.0, 1) ON CONFLICT (aa) DO UPDATE SET bb = excluded.bb");
+    try run("INSERT INTO r14_pv1 VALUES ('zzz', 2.0, 1) ON CONFLICT (aa) DO UPDATE SET bb = r14_pv1.bb || 'xxx'");
+    try fails("INSERT INTO r14_pv1 VALUES ('zzz', 2.0, 1) ON CONFLICT (aa) DO UPDATE SET cc = 3.0", "permission denied for view r14_pv1", null, null);
+    try run("RESET SESSION AUTHORIZATION");
+    try expect("SELECT * FROM r14_pt", "1|yyyxxx|1");
+    try run("SET SESSION AUTHORIZATION r14_u1");
+    try run("GRANT SELECT (a, b) ON r14_pt TO r14_u2");
+    try run("GRANT INSERT (a, b) ON r14_pt TO r14_u2");
+    try run("GRANT UPDATE (a, b) ON r14_pt TO r14_u2");
+    try run("SET SESSION AUTHORIZATION r14_u2");
+    try run("CREATE VIEW r14_pv2 AS SELECT b AS bb, c AS cc, a AS aa FROM r14_pt");
+    try fails("INSERT INTO r14_pv2 (aa, bb) VALUES (1, 'xxx') ON CONFLICT (aa) DO UPDATE SET bb = excluded.bb", "permission denied for table r14_pt", null, null);
+    try run("CREATE VIEW r14_pv3 AS SELECT b AS bb, a AS aa FROM r14_pt");
+    try run("INSERT INTO r14_pv3 (aa, bb) VALUES (1, 'xxx') ON CONFLICT (aa) DO UPDATE SET bb = excluded.bb");
+    try run("CREATE VIEW r14_pv4 AS SELECT aa, bb, cc FROM r14_pv1");
+    try fails("INSERT INTO r14_pv4 (aa, bb) VALUES (1, 'yyy') ON CONFLICT (aa) DO UPDATE SET bb = excluded.bb", "permission denied for view r14_pv1", null, null);
+    try run("CREATE VIEW r14_pv5 AS SELECT aa, bb FROM r14_pv1");
+    try run("INSERT INTO r14_pv5 (aa, bb) VALUES (1, 'yyy') ON CONFLICT (aa) DO UPDATE SET bb = excluded.bb");
+    try run("RESET SESSION AUTHORIZATION");
+    try expect("SELECT * FROM r14_pt", "1|yyy|1");
+    for ([_][]const u8{ "DROP VIEW r14_pv5", "DROP VIEW r14_pv4", "DROP VIEW r14_pv3", "DROP VIEW r14_pv2", "DROP VIEW r14_pv1", "DROP TABLE r14_pt", "DROP USER r14_u1", "DROP USER r14_u2" }) |statement| try run(statement);
 }
 
 pub fn main() !void {
