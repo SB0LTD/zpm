@@ -364,17 +364,30 @@ fn classHas(class: Class, c: u32) bool {
 }
 
 /// One UTF-8 character at `at` (an invalid byte stands for itself).
+/// pg_utf2wchar_with_len's step: the lead byte's width (0xf8 and up, and
+/// stray continuation bytes, are one byte), the following bytes taken as
+/// they are (not checked to be continuation bytes).
 pub fn decode(bytes: []const u8, at: usize) struct { cp: u32, len: usize } {
     const lead = bytes[at];
     if (lead < 0x80) return .{ .cp = lead, .len = 1 };
-    const width: usize = if (lead >= 0xf0 and lead < 0xf8) 4 else if (lead >= 0xe0) 3 else if (lead >= 0xc0) 2 else 1;
+    const width: usize = if (lead & 0xf8 == 0xf0) 4 else if (lead & 0xf0 == 0xe0) 3 else if (lead & 0xe0 == 0xc0) 2 else 1;
     if (width == 1 or at + width > bytes.len) return .{ .cp = lead, .len = 1 };
     var cp: u32 = lead & (@as(u32, 0x7f) >> @intCast(width));
-    for (bytes[at + 1 .. at + width]) |byte| {
-        if (byte & 0xc0 != 0x80) return .{ .cp = lead, .len = 1 };
-        cp = (cp << 6) | (byte & 0x3f);
-    }
+    for (bytes[at + 1 .. at + width]) |byte| cp = (cp << 6) | (byte & 0x3f);
     return .{ .cp = cp, .len = width };
+}
+
+/// The part of `bytes` pg_mb2wchar_with_len converts for a regular
+/// expression: up to a NUL byte, or a character cut short by the end.
+pub fn wideData(bytes: []const u8) []const u8 {
+    var at: usize = 0;
+    while (at < bytes.len and bytes[at] != 0) {
+        const lead = bytes[at];
+        const width: usize = if (lead < 0x80) 1 else if (lead & 0xf8 == 0xf0) 4 else if (lead & 0xf0 == 0xe0) 3 else if (lead & 0xe0 == 0xc0) 2 else 1;
+        if (width > bytes.len - at) break;
+        at += width;
+    }
+    return bytes[0..at];
 }
 
 /// similar_to_escape (similar_escape_internal of PostgreSQL 18): the ARE

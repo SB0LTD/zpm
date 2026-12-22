@@ -2750,6 +2750,14 @@ pub fn Binder(comptime config: types.Config) type {
             return if (ident.quoted and ident.span.start != 0) ident.span.start - 1 else ident.span.start;
         }
 
+        /// identStart counting a U&"..." identifier's prefix (its token
+        /// starts at the U).
+        fn sourceIdentStart(context: *const Context, ident: ast.Ident) usize {
+            const start = identStart(ident);
+            if (ident.quoted and start >= 2 and start <= context.source.len and context.source[start - 1] == '&' and (context.source[start - 2] == 'U' or context.source[start - 2] == 'u')) return start - 2;
+            return start;
+        }
+
         /// parserOpenTable's 42P01 for a relation name as written.
         noinline fn relationMissing(context: *const Context, schema: ?ast.Ident, name: ast.Ident) Error {
             const relation = toName(context, name);
@@ -2808,7 +2816,7 @@ pub fn Binder(comptime config: types.Config) type {
             const wanted = toName(context, n.name);
             const qualified = n.qualifier.len != 0;
             const qualifier = if (qualified) toName(context, n.qualifier) else V.Name{};
-            const builder = failAt(context, error.ColumnNotFound, identStart(if (qualified) n.qualifier else n.name));
+            const builder = failAt(context, error.ColumnNotFound, sourceIdentStart(context, if (qualified) n.qualifier else n.name));
             if (qualified) {
                 _ = builder.message("column {s}.{s} does not exist", .{ qualifier.slice(), wanted.slice() });
             } else _ = builder.message("column \"{s}\" does not exist", .{wanted.slice()});
@@ -6473,7 +6481,8 @@ pub fn Binder(comptime config: types.Config) type {
             // An explicitly named schema never falls back to a built-in.
             // Resolve ordinary routines before name-based aggregate/window
             // classification (public.count, public.row_number, etc.).
-            if (n.qualifier.len != 0 and !types.same(toName(context, n.qualifier).slice(), "pg_catalog")) {
+            // (A JSON constructor's `qualifier` is its RETURNING domain.)
+            if (n.qualifier.len != 0 and n.func != .json_constructor and !types.same(toName(context, n.qualifier).slice(), "pg_catalog")) {
                 if (n.func == .routine) return;
                 if (n.window != none or n.within_group or n.order != none) return error.WrongObjectType;
                 if (n.distinct or n.c != none or n.star) return error.UndefinedFunction;
@@ -6828,6 +6837,9 @@ pub fn Binder(comptime config: types.Config) type {
                         // A regclass (OID) names the sequence directly.
                         if (index == 0 and ty == .oid) continue;
                         if (ty != .unknown and ty != target and !(value.integral(ty) and value.integral(target))) return error.UndefinedFunction;
+                        // nextval(regclass): an untyped literal is read by
+                        // regclassin while parsing (the literal's position).
+                        if (index == 0 and ty == .unknown) try regLiteralCheck(context, args[0], .regclass);
                         args[index] = try convert(context, args[index], target, -1, .implicit);
                     }
                     for (0..count) |index| context.node(args[index]).next = if (index + 1 < count) args[index + 1] else none;
@@ -11279,6 +11291,7 @@ pub fn Binder(comptime config: types.Config) type {
                     try into.add(node.collation, node.collation_state);
                 }
             };
+            var row_conflict = false;
             switch (n.kind) {
                 .case_expr => {
                     var arm = n.b;
@@ -11309,6 +11322,24 @@ pub fn Binder(comptime config: types.Config) type {
                             const oid = planColumnCollation(context, plan, 0, plan.tys[0]);
                             if (oid != collation.none_oid) try merged.add(oid, .implicit);
                         }
+                        // `(a, b) IN (SELECT x, y ...)`: each field pair is
+                        // a comparison of its own (make_row_comparison_op);
+                        // one without a collation leaves the test none.
+                        if (n.a != none and context.node(n.a).kind == .row_constructor) {
+                            var field = context.node(n.a).b;
+                            var column: usize = 0;
+                            while (field != none and column < plan.count) : ({
+                                field = context.node(field).next;
+                                column += 1;
+                            }) {
+                                if (!collation.collatable(plan.tys[column])) continue;
+                                var pair: collation.Merge = .{};
+                                try Collations.add(context, field, &pair);
+                                const oid = planColumnCollation(context, plan, column, plan.tys[column]);
+                                if (oid != collation.none_oid) try pair.add(oid, .implicit);
+                                if (pair.state == .conflict) row_conflict = true;
+                            }
+                        }
                     };
                 },
                 // An Aggref merges its arguments' collations, not its ORDER BY
@@ -11335,7 +11366,7 @@ pub fn Binder(comptime config: types.Config) type {
                     try Collations.add(context, n.c, &merged);
                 },
             }
-            n.input_ctype = mergedCtype(context, merged);
+            n.input_ctype = if (row_conflict) .indeterminate else mergedCtype(context, merged);
             if (n.collate_clause) return;
             if (!collation.collatable(n.ty)) {
                 n.collation = collation.none_oid;
@@ -13459,6 +13490,34 @@ pub fn Binder(comptime config: types.Config) type {
             return used;
         }
 
+        /// An index expression bound in place in the statement (its
+        /// positions are the statement's).
+        fn bindIndexSpan(context: *const Context, span: ast.Span, table: usize) Error!u16 {
+            const id = try P.parseExpressionAt(context.source, span.start, span.start + span.len, context.pool);
+            try generatedSubqueries(context, id);
+            const scope = tableScope(context, table);
+            try typeExpr(context, &scope, id);
+            if (!immutableExpression(context, id, false)) return fail(context, error.InvalidObjectDefinition)
+                .message("functions in index expression must be marked IMMUTABLE", .{}).raise();
+            return id;
+        }
+
+        /// ComputeIndexAttrs: a COLLATE on an index column of a type
+        /// without collations (42804, no position).
+        fn indexColumnCollation(context: *const Context, entry: *const S.Table, text: []const u8) Error!void {
+            const id = try P.parseExpression(text, context.pool);
+            const n = context.node(id);
+            if (n.kind != .column or !n.collate_clause or n.qualifier.len != 0) return;
+            // The node's spans refer to `text`.
+            var sub = context.*;
+            sub.source = text;
+            const column = findColumnIndex(entry, toName(&sub, n.name).slice()) orelse return;
+            const ty = types.typeOfData(entry.columns[column].data_type);
+            if (collation.collatable(ty)) return;
+            var buffer: [64]u8 = undefined;
+            return fail(context, error.TypeMismatch).message("collations are not supported by type {s}", .{typeNameText(ty, &buffer)}).raise();
+        }
+
         fn bindIndexText(context: *const Context, text: []const u8, table: usize, predicate: bool) Error!u16 {
             var sub = context.*;
             sub.source = text;
@@ -13689,7 +13748,11 @@ pub fn Binder(comptime config: types.Config) type {
                     @memcpy(expressions.bytes[expressions.len..][0..text.len], text);
                     expressions.len += text.len;
                     try indexSystemColumns(context, text, entry);
-                    key_type = context.node(try bindIndexText(context, text, index, false)).ty;
+                    // `column COLLATE name` (no node of its own) is an index
+                    // column (ComputeIndexAttrs: no position); an expression
+                    // reports positions in the statement.
+                    if (element.node == none) try indexColumnCollation(context, entry, text);
+                    key_type = context.node(try (if (element.node == none) bindIndexText(context, text, index, false) else bindIndexSpan(context, element.expression, index))).ty;
                 }
                 if (definition.key_count == S.key_capacity) return error.ColumnCapacity;
                 definition.opclasses[definition.key_count] = try resolveOpclass(context, create, element, key_type);
@@ -19256,25 +19319,35 @@ pub fn Binder(comptime config: types.Config) type {
         /// key is NULL exactly in the sets that omit it; the masks are
         /// rewritten in place over the deduplicated keys. GROUP BY DISTINCT
         /// drops repeated sets (PostgreSQL keeps repeats otherwise).
-        fn bindGroupingSets(context: *const Context, q: *const Ast.Select, p: *Plan) Error!void {
+        fn bindGroupingSets(context: *const Context, q: *const Ast.Select, p: *Plan, key_tle: []u16) Error!void {
             var canonical: [64]u6 = undefined;
             var kept: usize = 0;
             var unique: [64]u16 = undefined;
+            var unique_tle: [64]u16 = undefined;
             if (p.key_count > 64) return over(context, .group_keys, error.StatementTooComplex);
             for (p.keys[0..p.key_count], 0..) |key, index| {
                 var found: ?usize = null;
-                for (unique[0..kept], 0..) |other, position| if (sameExpr(context, other, key)) {
+                // Keys naming different select-list entries stay apart
+                // (sortgrouprefs): `GROUP BY alias1, ROLLUP(alias2)` over
+                // the same expression nulls alias2 alone.
+                for (unique[0..kept], 0..) |other, position| if (sameExpr(context, other, key) and
+                    (unique_tle[position] == none or key_tle[index] == none or unique_tle[position] == key_tle[index]))
+                {
                     found = position;
+                    if (unique_tle[position] == none) unique_tle[position] = key_tle[index];
                     break;
                 };
                 if (found == null) {
                     unique[kept] = key;
+                    unique_tle[kept] = key_tle[index];
                     found = kept;
                     kept += 1;
                 }
                 canonical[index] = @intCast(found.?);
             }
             for (unique[0..kept], 0..) |key, index| p.keys[index] = key;
+            for (unique_tle[0..kept], 0..) |tle, index| key_tle[index] = tle;
+            for (key_tle[kept..p.key_count]) |*tle| tle.* = none;
             const original = p.key_count;
             p.key_count = kept;
             var head: u16 = none;
@@ -19438,7 +19511,9 @@ pub fn Binder(comptime config: types.Config) type {
                 p.names[column] = l.names[column];
                 p.tys[column] = target;
                 p.typmods[column] = if (target == lt and target == rt) typmod else -1;
-                if (!q.set_all) try sortableType(target);
+                // A hash-only column (xid) runs as a hashed set operation
+                // (generate_nonunion_paths / make_union_unique).
+                if (!q.set_all and !hashOnlyType(target)) try sortableType(target);
                 // select_common_collation over both branches: a conflict is
                 // 42P21 except for UNION ALL, whose column has none.
                 if (collation.collatable(target)) {
@@ -19685,6 +19760,31 @@ pub fn Binder(comptime config: types.Config) type {
                 else => return,
             }
             return fail(context, error.Syntax).message("non-integer constant in {s}", .{clause}).raise();
+        }
+
+        /// The select-list entry a GROUP BY item names by position or output
+        /// alias (findTargetlistEntrySQL92), or none; only while no `*`
+        /// entry precedes it, so the index is also the plan's column.
+        fn groupKeyTarget(context: *const Context, scope: *const Scope, q: *const Ast.Select, id: u16) u16 {
+            const n = context.node(id);
+            var found: usize = q.count;
+            if (n.kind == .int_literal) {
+                if (n.integer < 1 or n.integer > q.count) return none;
+                found = @intCast(n.integer - 1);
+            } else if (n.kind == .column and n.qualifier.len == 0 and !n.star) {
+                const wanted = toName(context, n.name);
+                if (inputHas(context, scope, wanted.slice())) return none;
+                for (q.targets[0..q.count], 0..) |*target, index| {
+                    const alias = target.alias orelse continue;
+                    if (types.same(toName(context, alias).slice(), wanted.slice())) {
+                        found = index;
+                        break;
+                    }
+                }
+            }
+            if (found >= q.count) return none;
+            for (q.targets[0 .. found + 1]) |*t| if (t.star or recordStar(context, t.expr)) return none;
+            return @intCast(found);
         }
 
         fn groupKey(context: *const Context, scope: *const Scope, q: *const Ast.Select, id: u16) Error!u16 {
@@ -22232,11 +22332,14 @@ pub fn Binder(comptime config: types.Config) type {
             if (family) {
                 // A partitioned or inheritance family (the Sample Scans of
                 // its appendrel): every member table's scan applies the
-                // sample. Arguments reaching an enclosing query are not
-                // re-run per member yet.
-                for ([_]u16{ typed_percent, typed_seed }) |arg| if (arg != none and (correlatedSublink(context, arg) or referencesLevel(context, arg, 1) or referencesLevel(context, arg, 2)))
-                    return error.UnsupportedStatement;
-                sampleFamily(context, source.plan, item.sample_method, typed_percent, typed_seed);
+                // sample. Arguments reaching an enclosing query re-run
+                // every member scan per outer row (set-operation branches
+                // and derived tables share their parent's levels).
+                var correlated = false;
+                for ([_]u16{ typed_percent, typed_seed }) |arg| if (arg != none and (correlatedSublink(context, arg) or referencesLevel(context, arg, 1) or referencesLevel(context, arg, 2))) {
+                    correlated = true;
+                };
+                sampleFamily(context, source.plan, item.sample_method, typed_percent, typed_seed, correlated);
                 return;
             }
             const wrapper = try wrapRelation(context, rel, source.*);
@@ -22257,13 +22360,18 @@ pub fn Binder(comptime config: types.Config) type {
         /// The member scans of a family's UNION ALL (appendFamily: one
         /// `SELECT ... FROM ONLY member` block per member) take the sample;
         /// their bind-time access paths give way to the sampled scan.
-        fn sampleFamily(context: *const Context, id: u16, method: u8, percent: u16, seed: u16) void {
+        fn sampleFamily(context: *const Context, id: u16, method: u8, percent: u16, seed: u16, correlated: bool) void {
             const plans = plansOf(context);
             if (id == none or id >= plans.len) return;
             const p = &plans.items[id];
+            if (correlated) {
+                p.correlated = true;
+                p.outer_refs = 0xffff;
+                p.param_count = param_overflow;
+            }
             if (p.set_op != .none) {
-                sampleFamily(context, p.left, method, percent, seed);
-                sampleFamily(context, p.right, method, percent, seed);
+                sampleFamily(context, p.left, method, percent, seed, correlated);
+                sampleFamily(context, p.right, method, percent, seed, correlated);
                 return;
             }
             if (p.source_count != 1 or p.sources[0].table == null) return;
@@ -23007,12 +23115,14 @@ pub fn Binder(comptime config: types.Config) type {
             const p = &plans.items[id];
             p.source_count = q.item_count;
             try resolveWindows(context,q.window_defs);
+            var key_tle: [config.list_keys]u16 = @splat(none);
             for (q.group[0..q.group_count]) |expr_id| {
+                key_tle[p.key_count] = groupKeyTarget(context, &scope, q, expr_id);
                 p.keys[p.key_count] = groupKey(context, &scope, q, expr_id) catch |err| return groupKeyFailure(context, &scope, q, expr_id, err);
                 try keyCollation(context, p.keys[p.key_count], false);
                 p.key_count += 1;
             }
-            if (q.grouping_sets != none) try bindGroupingSets(context, q, p);
+            if (q.grouping_sets != none) try bindGroupingSets(context, q, p, key_tle[0..]);
             try checkGroupImplementable(context, q, p);
             var saw = false;
             scope.aggregates = true;
@@ -23178,7 +23288,18 @@ pub fn Binder(comptime config: types.Config) type {
                     for(context.pool.orderOf(spec)) |key| try groupify(gc,p,key.expr);
                 }
                 p.window_aggregate_count=p.agg_count;
-                for (p.targets[0..p.count]) |target| try groupify(gc, p, target);
+                targets: for (p.targets[0..p.count], 0..) |target, column| {
+                    // A select-list entry GROUP BY named is its own key,
+                    // not the first equal one (ROLLUP and GROUPING SETS
+                    // null them apart).
+                    if (p.grouping_sets != none or q.rollup) for (key_tle[0..@min(user_keys, key_tle.len)], 0..) |tle, key| {
+                        if (tle == column and sameExpr(context, target, p.keys[key])) {
+                            groupColumn(context.node(target), key, context.node(p.keys[key]).typmod);
+                            continue :targets;
+                        }
+                    };
+                    try groupify(gc, p, target);
+                }
                 try groupify(gc, p, p.having);
                 for (order_refs[0..q.order_count]) |ref| if (ref == .expr) groupify(gc, p, ref.expr) catch |err| {
                     // A sort key outside the select list of a DISTINCT bound
@@ -26296,6 +26417,12 @@ pub fn Binder(comptime config: types.Config) type {
                     },
                     .detach_partition => if (secondaryIndexNamed(context, namespace, wanted.slice())) |at| {
                         return fail(context, error.WrongObjectType).message("ALTER action DETACH PARTITION cannot be performed on relation \"{s}\"", .{wanted.slice()})
+                            .detail("This operation is not supported for {s}.", .{if (context.tables[at.slot].relkind == 'p') "partitioned indexes" else "indexes"}).raise();
+                    },
+                    // AT_SetOptions / AT_ResetOptions: tables, materialized
+                    // views and foreign tables only (ATSimplePermissions).
+                    .column_settings => |settings| if (secondaryIndexNamed(context, namespace, wanted.slice())) |at| {
+                        return fail(context, error.WrongObjectType).message("ALTER action ALTER COLUMN ... {s} cannot be performed on relation \"{s}\"", .{ if (settings.reset) "RESET" else "SET", wanted.slice() })
                             .detail("This operation is not supported for {s}.", .{if (context.tables[at.slot].relkind == 'p') "partitioned indexes" else "indexes"}).raise();
                     },
                     else => {},

@@ -402,12 +402,30 @@ fn nearLane() !void {
         "collation attribute \"Lc_Collate\" not recognized", 29);
 }
 
+/// Round 14 (close lane, collate.sql): a row NOT IN whose field pairs
+/// have conflicting implicit collations fails when the hashed subquery
+/// compares a value; an index column's COLLATE on a non-collatable type
+/// fails without a position (ComputeIndexAttrs), the expression form at
+/// its COLLATE.
+fn closeLane() !void {
+    try run("CREATE TABLE cl_t10 (a int, x text COLLATE \"C\", y text COLLATE \"POSIX\")");
+    try run("INSERT INTO cl_t10 VALUES (1, 'hij', 'hij'), (2, 'HIJ', 'HIJ')");
+    try failsAt("SELECT * FROM cl_t10 WHERE (x, y) NOT IN (SELECT y, x FROM cl_t10)", error.IndeterminateCollation,
+        "could not determine which collation to use for string hashing", 0);
+    try expect("SELECT count(*) FROM cl_t10 WHERE (x COLLATE \"POSIX\", y COLLATE \"C\") NOT IN (SELECT y, x FROM cl_t10)", "0");
+    try run("CREATE TABLE cl_t1 (a int, b text)");
+    try failsAt("CREATE INDEX cl_t1_i5 ON cl_t1 (a COLLATE \"POSIX\")", error.TypeMismatch, "collations are not supported by type integer", 0);
+    const expression = "CREATE INDEX cl_t1_i6 ON cl_t1 ((a COLLATE \"POSIX\"))";
+    try failsAt(expression, error.TypeMismatch, "collations are not supported by type integer", @intCast(std.mem.indexOf(u8, expression, "COLLATE").? + 1));
+}
+
 pub fn main() !void {
     try recorded();
     try transactions();
     try craftedRecords();
     try ddlObjects();
     try nearLane();
+    try closeLane();
     std.debug.print("contract-sql-collations: {d} assertions, {d} records replayed\n", .{ assertions, records_applied });
 }
 

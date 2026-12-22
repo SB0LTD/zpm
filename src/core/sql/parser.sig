@@ -1422,7 +1422,22 @@ pub fn Parser(comptime config: types.Config) type {
                     if (self.tokens.dialect == .postgres and self.rawWord("alter")) {
                         try self.advance();
                         _ = try self.takeRaw("column");
-                        if (self.current.kind != .integer) return error.UnsupportedStatement;
+                        // ALTER [COLUMN] ColId SET / RESET (reloptions): the
+                        // binder refuses it for an index (ATSimplePermissions).
+                        if (self.current.kind != .integer) {
+                            const name = try self.identifier();
+                            const reset = try self.takeRaw("reset");
+                            if (!reset) {
+                                try self.expectWord("SET");
+                                if (!self.isSymbol(.lparen)) return error.UnsupportedStatement;
+                            }
+                            const first = out.option_count;
+                            try self.relOptionList(&out.options, &out.option_count, !reset);
+                            try self.pushAction(&out, .{ .column_settings = .{ .column = name, .reset = reset, .first = first, .count = out.option_count - first } });
+                            try self.finish();
+                            dest.* = .{ .alter_table = out };
+                            return;
+                        }
                         const number: ast.Ident = .{ .span = .{ .start = self.current.start, .len = self.current.len }, .len = self.current.len };
                         try self.advance();
                         try self.expectWord("SET");
@@ -8306,8 +8321,18 @@ pub fn Parser(comptime config: types.Config) type {
                     has_path = true;
                     column.a = try self.comparison();
                 } else if (self.current.kind == .word) {
-                    // An unrecognized column option (42601).
-                    return error.Syntax;
+                    // xmltable_column_option_el's IDENT b_expr: the name
+                    // reserved for NOT NULL is refused as it is read, any
+                    // other is an unrecognized column option (42601).
+                    const at = self.current.start;
+                    const raw = self.current.raw(self.source);
+                    var lowered: [64]u8 = undefined;
+                    if (raw.len > lowered.len) return error.Syntax;
+                    const option = std.ascii.lowerString(&lowered, raw);
+                    try self.advance();
+                    _ = try self.comparison();
+                    if (std.mem.eql(u8, option, "__pg__is_not_null")) return self.syntaxMessage(at, "option name \"{s}\" cannot be used in XMLTABLE", .{option});
+                    return self.syntaxMessage(at, "unrecognized column option \"{s}\"", .{option});
                 } else break;
             }
             column.integer = spec.encode();

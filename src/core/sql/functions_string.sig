@@ -398,16 +398,33 @@ pub fn substring(text: []const u8, start: i64, count: ?i64, control: Control) Er
     var end_position: ?i64 = null;
     if (count) |length| {
         if (length < 0) return error.SubstringError;
-        const end = start + length;
-        if (end <= first) return text[0..0];
-        end_position = end;
+        // An end past i64 runs to the end of the string.
+        const end = @addWithOverflow(start, length);
+        if (end[1] == 0) {
+            if (end[0] <= 1) return text[0..0];
+            end_position = end[0];
+        }
     }
+    // text_substring: the string's length in characters, up to the
+    // substring's end (pg_mbcharcliplen_chars) or all of it
+    // (pg_mbstrlen_with_len), each counted character checked
+    // (pg_mblen_with_len: a character cut short is 22021); both stop at
+    // a NUL byte.
+    var length: i64 = 0;
+    var at: usize = 0;
+    while (at < text.len and text[at] != 0) {
+        try tick(control);
+        const width = leadWidth(text[at]);
+        if (width > text.len - at) return error.CharacterNotInRepertoire;
+        length += 1;
+        if (end_position) |end| if (length == end - 1) break;
+        at += width;
+    }
+    if (first > length) return text[0..0];
+    const last = if (end_position) |end| @min(end, 1 + length) else 1 + length;
     const from = try clip(text, first - 1, control);
-    if (end_position) |end| {
-        const rest = text[from..];
-        return rest[0..try clip(rest, end - first, control)];
-    }
-    return text[from..];
+    const rest = text[from..];
+    return rest[0..try clip(rest, last - first, control)];
 }
 
 /// The byte offset of the first occurrence of `needle` at or after `from`.
