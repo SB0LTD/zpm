@@ -1712,6 +1712,43 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
+        /// check_usage_on_types for one node of a stored expression (round
+        /// 15, security lane): USAGE on its domain, composite, enum or range
+        /// type, as columnTypeUsage asks of a column of it. DefineIndex
+        /// reports the type schema-qualified (its restricted search_path).
+        fn bindTypeUsage(pointer: *const anyopaque, domain: u32, ty: ast.Type, typmod: i32, qualified: bool, snap: Snapshot) Error!void {
+            const self: *const Self = @ptrCast(@alignCast(pointer));
+            const data_type = types.dataTypeOf(ty);
+            const column: V.Column = .{ .data_type = data_type, .typmod = typmod, .domain = domain };
+            const element = types.elementData(data_type) orelse data_type;
+            if (!qualified or (domain == 0 and ((element != .record and element != .enum_value) or typmod <= 0))) return self.columnTypeUsage(&column, snap);
+            const oid: u32 = if (domain == 0) @intCast(typmod) else if (self.catalog_objects.byOid(.domain, domain, snap) == null and domain > change_log.first_oid) domain - 1 else domain;
+            if (self.typeUsable(oid, self.session.role, snap)) return;
+            const kinds = [_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type, .base_type };
+            const index = for (kinds) |kind| {
+                if (self.catalog_objects.byOid(kind, oid, snap)) |found| break found;
+            } else return self.typeDenied(oid);
+            const object = &self.catalog_objects.items[index];
+            var buffer: [type_text_bytes]u8 = undefined;
+            var writer: CatalogTextWriter = .{ .out = &buffer, .quote_all = self.session.quote_all_identifiers };
+            writer.ident(self.namespaceName(object.target));
+            writer.add(".");
+            writer.ident(object.name.slice());
+            if (writer.shortened) return self.typeDenied(oid);
+            return self.denied("permission denied for type {s}", .{buffer[0..writer.len]});
+        }
+
+        fn typeUsageHook(self: *const Self) B.TypeUsage {
+            return .{ .ptr = self, .check = &bindTypeUsage };
+        }
+
+        /// check_usage_on_types over bound expression `id` of the workspace
+        /// pool (CREATE / ALTER DOMAIN, routine parameter defaults).
+        fn storedTypeUsage(self: *const Self, id: u16, snap: Snapshot) Error!void {
+            if (self.dialect != .postgres) return;
+            return B.typeUsageIn(self.workspace.pool(), self.typeUsageHook(), snap, id, false, false);
+        }
+
         fn bindNamespaceCreate(pointer: *const anyopaque, role: u32, namespace: u32, snap: Snapshot, plain: bool) Error!void {
             const self: *const Self = @ptrCast(@alignCast(pointer));
             // The session's own temporary schema needs TEMPORARY on the
@@ -6707,6 +6744,7 @@ pub fn Database(comptime config: Config) type {
                 .rel_options = &self.rel_options,
                 .namespace_usage = .{ .ptr = self, .check = &bindNamespaceUsage },
                 .namespace_create = .{ .ptr = self, .check = &bindNamespaceCreate },
+                .type_usage = self.typeUsageHook(),
                 .report = &self.messages, .notices = &self.pending_notices };
         }
 
@@ -16246,14 +16284,14 @@ pub fn Database(comptime config: Config) type {
                     if (text.len > O.text_capacity) return error.TextCapacity;
                     const low = poolMark(pool);
                     defer poolRestore(pool, low);
-                    _ = try self.domainCheckNode(text, &object.domain, 0, snap);
+                    try self.storedTypeUsage(try self.domainCheckNode(text, &object.domain, 0, snap), snap);
                 },
             };
             if (definition.default != null) {
                 const low = poolMark(pool);
                 defer poolRestore(pool, low);
                 const span = definition.default.?;
-                _ = try self.domainDefaultNodeAt(source, span.start, span.start + span.len, &object.domain, snap);
+                try self.storedTypeUsage(try self.domainDefaultNodeAt(source, span.start, span.start + span.len, &object.domain, snap), snap);
             }
             // Constraint names in declaration order: a given name taken by
             // an earlier one is 42710; generated ones avoid every
@@ -16478,7 +16516,7 @@ pub fn Database(comptime config: Config) type {
             switch (change.action) {
                 .set_default => |span| {
                     const text = source[span.start..][0..span.len];
-                    _ = try self.domainDefaultNode(text, &object.domain, snap);
+                    try self.storedTypeUsage(try self.domainDefaultNode(text, &object.domain, snap), snap);
                     if (object.split + text.len > O.text_capacity) return error.TextCapacity;
                     @memcpy(object.text[object.split..][0..text.len], text);
                     object.text_len = @intCast(object.split + text.len);
@@ -16522,7 +16560,7 @@ pub fn Database(comptime config: Config) type {
                     {
                         const low = poolMark(pool);
                         defer poolRestore(pool, low);
-                        _ = try self.domainCheckNode(text, &object.domain, oid, snap);
+                        try self.storedTypeUsage(try self.domainCheckNode(text, &object.domain, oid, snap), snap);
                     }
                     if (!add.not_valid) try self.validateDomainValues(slot, oid, &object.domain, text, snap);
                     const name = given orelse try self.chooseDomainConstraintName(object.target, object.name.slice(), "check", &.{}, snap);
@@ -21069,6 +21107,8 @@ pub fn Database(comptime config: Config) type {
         fn policyText(self: *Self, table_slot: usize, text: []const u8, snap: Snapshot, out: *[O.text_capacity]u8) Error!usize {
             const context = self.bindContext(text, .standard, snap);
             const id = try B.bindPolicyText(&context, text, table_slot);
+            // CreatePolicy / AlterPolicy: check_usage_on_types (round 15).
+            try B.typeUsage(&context, id, false, false);
             if (!B.hasSubquery(&context, id)) {
                 var plain: Text = .{};
                 // Past a cell's text_bytes the ruleutils form below takes
@@ -33064,6 +33104,12 @@ pub fn Database(comptime config: Config) type {
             const generated_context = self.bindContext(source, .standard, snap);
             try B.validateGenerated(&generated_context, index);
             try B.validateConstraints(&generated_context, index);
+            {
+                const pool = self.workspace.pool();
+                const mark = poolMark(pool);
+                defer poolRestore(pool, mark);
+                try B.tableTypeUsage(&generated_context, index);
+            }
             // Referenced tables cannot be dropped while this one is created.
             for (table.constraints[0..table.constraint_count]) |*constraint| {
                 if (constraint.kind != .foreign or constraint.ref_oid == table.oid) continue;
@@ -44238,6 +44284,8 @@ pub fn Database(comptime config: Config) type {
                     error.CannotCoerce => error.TypeMismatch,
                     else => err,
                 };
+                // ProcedureCreate: check_usage_on_types (round 15).
+                try B.typeUsage(&context, bound, false, false);
                 if (pool.nodes[bound].constant) {
                     var ctx = self.evalContext(text);
                     ctx.frame = frame.evalFrame();

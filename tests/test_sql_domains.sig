@@ -484,6 +484,46 @@ fn usage() !void {
     try run("RESET ROLE");
 }
 
+/// The statement fails 42501 with PostgreSQL's message.
+fn denied(source: []const u8, wanted: []const u8) !void {
+    try rejects(source, error.InsufficientPrivilege);
+    const message = db.messages.text(.message);
+    if (!std.mem.eql(u8, message, wanted)) std.debug.print("{s}: \"{s}\" (wanted \"{s}\")\n", .{ source, message, wanted });
+    try check(std.mem.eql(u8, message, wanted));
+}
+
+// check_usage_on_types (privileges.sql, PostgreSQL 18.7): expressions a DDL
+// statement stores need USAGE on the types they name (round 15).
+fn storedUsage() !void {
+    reset();
+    try run("CREATE TYPE su_t AS (a int, b int)");
+    try run("CREATE DOMAIN su_d AS int");
+    try run("REVOKE USAGE ON TYPE su_t FROM PUBLIC");
+    try run("REVOKE USAGE ON TYPE su_d FROM PUBLIC");
+    try run("CREATE ROLE su_u");
+    try run("GRANT USAGE, CREATE ON SCHEMA public TO su_u");
+    try run("CREATE TABLE su_own (c int, d text)");
+    try run("ALTER TABLE su_own OWNER TO su_u");
+    try run("SET ROLE su_u");
+    try denied("CREATE DOMAIN su_d4 AS int CHECK (VALUE > ('(0,1)'::su_t).a)", "permission denied for type su_t");
+    try denied("CREATE FUNCTION su_f7(a int DEFAULT ('(0,1)'::su_t).a) RETURNS int LANGUAGE SQL AS $$ SELECT $1 $$", "permission denied for type su_t");
+    try denied("CREATE INDEX ON su_own ((c::su_d))", "permission denied for type public.su_d");
+    try denied("CREATE TABLE su_11 AS (SELECT 1::su_d AS a)", "permission denied for type su_d");
+    try denied("CREATE VIEW su_16 AS SELECT ('(0,1)'::su_t).a", "permission denied for type su_t");
+    try denied("CREATE TABLE su_12 (c int DEFAULT 0 CHECK (c > 0 AND '(0,1)'::su_t IS NOT NULL))", "permission denied for type su_t");
+    try denied("CREATE TABLE su_13 (c int DEFAULT ('(0,1)'::su_t).a)", "permission denied for type su_t");
+    try denied("ALTER TABLE su_own ALTER COLUMN c SET DEFAULT ('(0,1)'::su_t).a", "permission denied for type su_t");
+    // Casts in a query need no USAGE; a table's own types are its columns'.
+    try same(try query(&db, "SELECT ('(0,1)'::su_t).a"), "0");
+    try run("CREATE TABLE su_ok (c int DEFAULT 0 CHECK (c >= 0))");
+    try run("RESET ROLE");
+    try run("GRANT USAGE ON TYPE su_t TO su_u");
+    try run("SET ROLE su_u");
+    try run("CREATE TABLE su_13 (c int DEFAULT ('(0,1)'::su_t).a)");
+    try run("CREATE VIEW su_16 AS SELECT ('(0,1)'::su_t).a");
+    try run("RESET ROLE");
+}
+
 // ---- collations (wave 6 collations lane) --------------------------------------
 
 fn collations() !void {
@@ -806,6 +846,7 @@ pub fn main(init: std.process.Init) !void {
         .{ .name = "enums", .run = &enums },
         .{ .name = "arrays", .run = &arrays },
         .{ .name = "usage", .run = &usage },
+        .{ .name = "stored usage", .run = &storedUsage },
         .{ .name = "collations", .run = &collations },
         .{ .name = "owned", .run = &owned },
         .{ .name = "alter type kinds", .run = &alterTypeKinds },

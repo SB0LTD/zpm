@@ -1094,6 +1094,15 @@ pub fn Binder(comptime config: types.Config) type {
             check: *const fn (*const anyopaque, u32, u32, storage.Snapshot, bool) Error!void,
         };
 
+        /// USAGE on the type a stored expression's node names (round 15,
+        /// security lane): its domain (`nominal`), value type and typmod;
+        /// `qualified` names the type with its schema (DefineIndex runs
+        /// under a restricted search_path).
+        pub const TypeUsage = struct {
+            ptr: *const anyopaque,
+            check: *const fn (*const anyopaque, u32, ast.Type, i32, bool, storage.Snapshot) Error!void,
+        };
+
         /// Columns of base table slot `table` a bound query references
         /// (view dependencies of DROP COLUMN / ALTER COLUMN TYPE, ddl-alter).
         pub const ColumnUsage = struct { table: usize, used: [config.columns]bool = @splat(false),
@@ -1129,6 +1138,8 @@ pub fn Binder(comptime config: types.Config) type {
             session: *const value.Session = &value.default_session,
             namespace_usage: ?NamespaceUsage = null,
             namespace_create: ?NamespaceCreate = null,
+            /// check_usage_on_types at the DDL sites that store expressions.
+            type_usage: ?TypeUsage = null,
             /// Start of stored source appended by view and policy expansion.
             /// Existing stored references use their original public path.
             stored_source_start: usize = 0,
@@ -9711,6 +9722,62 @@ pub fn Binder(comptime config: types.Config) type {
             return id;
         }
 
+        /// check_usage_on_types (dependency.c): an expression a DDL
+        /// statement stores needs USAGE on every type it names: a
+        /// constant's, a cast's (RelabelType, CoerceViaIO, CoerceToDomain),
+        /// a parameter's, a ROW's and a field selection's.
+        /// find_expr_references_walker adds no type for column references,
+        /// function calls or operators; `top` also checks the expression's
+        /// result type (CheckUsageOnTypesInSingleRelExpr). Subqueries are
+        /// not entered.
+        pub fn typeUsage(context: *const Context, id: u16, top: bool, qualified: bool) Error!void {
+            const usage = context.type_usage orelse return;
+            if (context.dialect != .postgres) return;
+            return typeUsageIn(context.pool, usage, context.snapshot, id, top, qualified);
+        }
+
+        pub fn typeUsageIn(pool: *const Ast.Pool, usage: TypeUsage, snapshot: storage.Snapshot, id: u16, top: bool, qualified: bool) Error!void {
+            if (id == none or id >= pool.len) return;
+            const n = &pool.nodes[id];
+            const named = switch (n.kind) {
+                .scalar_subquery, .exists_subquery, .in_subquery => return,
+                .null_literal, .bool_literal, .int_literal, .text_literal, .decimal_literal, .param, .cast, .field_select, .row_constructor => true,
+                else => false,
+            };
+            if (top or named) try usage.check(usage.ptr, n.nominal, n.ty, n.typmod, qualified, snapshot);
+            try typeUsageIn(pool, usage, snapshot, n.a, false, qualified);
+            try typeUsageIn(pool, usage, snapshot, n.c, false, qualified);
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none and item < pool.len) : (item = pool.nodes[item].next) try typeUsageIn(pool, usage, snapshot, item, false, qualified);
+            } else try typeUsageIn(pool, usage, snapshot, n.b, false, qualified);
+        }
+
+        /// check_usage_on_types over a new table's own DEFAULT, generation
+        /// and CHECK expressions (AddRelationNewConstraints; LIKE ...
+        /// INCLUDING DEFAULTS / CONSTRAINTS copies them as its own, as
+        /// transformTableLikeClause checks them). Inherited ones are not
+        /// checked again; one that does not bind is left to its use.
+        pub fn tableTypeUsage(context: *const Context, index: usize) Error!void {
+            if (context.type_usage == null or context.dialect != .postgres) return;
+            const entry = &context.tables[index];
+            for (entry.columns[0..entry.column_count], 0..) |*column, position| {
+                if (column.inherited) continue;
+                const table: ?usize = switch (column.default_kind) {
+                    .default => null,
+                    .generated => index,
+                    else => continue,
+                };
+                const id = bindExpressionText(context, column, table, storedSource(index, position)) catch continue;
+                try typeUsage(context, id, false, false);
+            }
+            for (entry.constraints[0..entry.constraint_count]) |*constraint| {
+                if (constraint.kind != .check or constraint.inherited) continue;
+                const id = bindCheckText(context, constraint.expression.slice(), index) catch continue;
+                try typeUsage(context, id, false, false);
+            }
+        }
+
         /// EXPR_KIND_POLICY's placement errors (parse_agg.c, parse_func.c):
         /// aggregate, window and set-returning calls of the expression's
         /// own level (a subquery has its own). CreatePolicy's parse state
@@ -13790,6 +13857,9 @@ pub fn Binder(comptime config: types.Config) type {
                     // reports positions in the statement.
                     if (element.node == none) try indexColumnCollation(context, entry, text);
                     const root = try (if (element.node == none) bindIndexText(context, text, index, false) else bindIndexSpan(context, element.expression, index));
+                    // DefineIndex: CheckUsageOnTypesInSingleRelExpr, type
+                    // names schema-qualified (round 15, security lane).
+                    if (element.node != none) try typeUsage(context, root, true, true);
                     key_type = context.node(root).ty;
                     // ConstructTupleDescriptor's CheckAttributeType: an
                     // anonymous record is no index column (42P16), named as
@@ -13821,7 +13891,7 @@ pub fn Binder(comptime config: types.Config) type {
                 const text = create.predicate.slice(context.source);
                 if (text.len > config.text_bytes) return error.TextCapacity;
                 try indexSystemColumns(context, text, entry);
-                _ = try bindIndexText(context, text, index, true);
+                try typeUsage(context, try bindIndexText(context, text, index, true), false, true);
                 definition.predicate.len = text.len;
                 @memcpy(definition.predicate.bytes[0..text.len], text);
             }
@@ -27027,7 +27097,8 @@ pub fn Binder(comptime config: types.Config) type {
                     candidate.default_kind = .default;
                     candidate.expression.len = text.len;
                     @memcpy(candidate.expression.bytes[0..text.len], text);
-                    _ = try bindExpressionText(context, &candidate, null, -1);
+                    // ATExecColumnDefault: check_usage_on_types (round 15).
+                    try typeUsage(context, try bindExpressionText(context, &candidate, null, -1), false, false);
                     column.* = candidate;
                 },
                 .add_identity => |*definition| {
@@ -30059,6 +30130,10 @@ pub fn Binder(comptime config: types.Config) type {
             const root = try bindPlan(&definition, create.query, null, null, false);
             try resolveUnknown(context, root);
             const plan = &plans.items[root];
+            // DefineQueryRewrite: check_usage_on_types over the query's
+            // select list and WHERE (round 15, security lane).
+            for (plan.targets[0..@min(plan.count, plan.targets.len)]) |target| try typeUsage(context, target, false, false);
+            try typeUsage(context, plan.where, false, false);
             if (create.columns.len > plan.count) {
                 if (create.materialized) return fail(context, error.Syntax).message("too many column names were specified", .{}).raise();
                 return fail(context, error.Syntax).message("CREATE VIEW specifies more column names than columns", .{}).raise();
@@ -30271,6 +30346,11 @@ pub fn Binder(comptime config: types.Config) type {
                 // PostgreSQL: column has pseudo-type record (42P16).
                 if (types.pseudoColumn(plan.tys[index], plan.typmods[index])) return error.InvalidTableDefinition;
                 var column: V.Column = .{ .name = plan.names[index], .data_type = dataType(plan.tys[index]), .typmod = typmod };
+                // A domain-typed output column needs USAGE on its domain
+                // (BuildDescForRelation; test11a, round 15).
+                if (index < plan.targets.len and plan.targets[index] != none and context.node(plan.targets[index]).nominal != 0)
+                    if (context.type_usage) |usage| if (context.dialect == .postgres)
+                        try usage.check(usage.ptr, context.node(plan.targets[index]).nominal, plan.tys[index], typmod, false, context.snapshot);
                 if (index < create.as_columns.len) column.name = toName(context, context.pool.namesOf(create.as_columns)[index]);
                 // "no collation was derived for column" (42P22, B11 wave 6).
                 column.collation = outputColumnCollation(context, plan, index) catch |err| {
