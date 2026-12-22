@@ -1915,7 +1915,13 @@ pub fn Parser(comptime config: types.Config) type {
                         }
                         try self.expectSymbol(.rparen);
                     }
-                    if (try self.takeWord("OVERRIDING")) return error.UnsupportedStatement;
+                    if (try self.takeWord("OVERRIDING")) {
+                        if (try self.takeWord("SYSTEM")) when.overriding = .system else {
+                            try self.expectWord("USER");
+                            when.overriding = .user;
+                        }
+                        try self.expectWord("VALUE");
+                    }
                     if (try self.takeWord("DEFAULT")) {
                         try self.expectWord("VALUES");
                     } else {

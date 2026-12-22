@@ -1796,6 +1796,8 @@ pub fn Ast(comptime config: types.Config) type {
             columns: Run = .{},
             /// INSERT VALUES row (a values_row node) or none (DEFAULT VALUES).
             values: u16 = none,
+            /// INSERT OVERRIDING SYSTEM | USER VALUE.
+            overriding: Overriding = .none,
         };
         /// WHEN clauses per MERGE (more are StatementTooComplex, 54001).
         pub const merge_clauses: usize = 8;

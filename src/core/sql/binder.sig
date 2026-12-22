@@ -30847,7 +30847,7 @@ pub fn Binder(comptime config: types.Config) type {
                                 if (context.node(item).kind == .default_value) {
                                     bound.values[column] = item;
                                 } else {
-                                    if (!try explicitValue(context, &entry.columns[column], .none)) {
+                                    if (!try explicitValue(context, &entry.columns[column], when.overriding)) {
                                         bound.values[column] = none;
                                     } else {
                                         try typeExpr(context, when_scope, item);

@@ -30135,7 +30135,11 @@ pub fn Database(comptime config: Config) type {
                     const seq = &self.seqs[found.slot];
                     switch (view) {
                         .pg_class => try classRow(sink, seq.oid, seq.name.slice(), seq.namespace, 'S', 3,
-                            .{ .owner = self.sequenceOwner(found.slot, snapshot), .acl = if (include_class_acl) try self.aclCell(.sequence_acl, seq.oid, self.sequenceOwner(found.slot, snapshot), snapshot, sink.valueBytes()) else .null_value, .temporary = self.temporaryNamespace(seq.namespace) }),
+                            .{ .owner = self.sequenceOwner(found.slot, snapshot), .acl = if (include_class_acl) try self.aclCell(.sequence_acl, seq.oid, self.sequenceOwner(found.slot, snapshot), snapshot, sink.valueBytes()) else .null_value, .temporary = self.temporaryNamespace(seq.namespace),
+                                // An identity or serial sequence follows its
+                                // table's persistence (CREATE UNLOGGED TABLE,
+                                // ALTER TABLE SET [UN]LOGGED; round 16).
+                                .unlogged = seq.owner != 0 and self.unloggedTable(seq.owner) }),
                         .pg_sequence => try sink.add(&.{ intCell(seq.oid), intCell(seq.spec.type_oid), intCell(seq.spec.start), intCell(seq.spec.increment), intCell(seq.spec.max), intCell(seq.spec.min), intCell(seq.spec.cache), boolCell(seq.spec.cycle) }),
                         else => {},
                     }
@@ -54361,8 +54365,10 @@ pub fn Database(comptime config: Config) type {
                     partition.key_types[position] = types.dataTypeOf(key_types[ordinal]);
                     ordinal += 1;
                 }
-                if (!S.Keys.compile(self.workspace.pool(), sources[0..count], roots[0..count], &partition.program) and !strictness.replay)
-                    return self.raiseWith(error.UnsupportedStatement).message("partition key expression is not supported", .{}).raise();
+                // A key the routing program cannot evaluate (a function
+                // call, a row value) still defines the table: routing a row
+                // through it is 0A000 (S.partitionKeyValues), as on replay.
+                _ = S.Keys.compile(self.workspace.pool(), sources[0..count], roots[0..count], &partition.program);
                 changed = true;
             }
             return changed;
