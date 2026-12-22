@@ -217,6 +217,16 @@ fn cursors() !void {
     try txExpect("FETCH 1 FROM c5", "1|one");
     try txFails("DELETE FROM uc_view WHERE CURRENT OF c5", "WHERE CURRENT OF on a view is not implemented", null);
     db.abort(tx);
+    // An INSTEAD rule does not make it work (portals.sql's ucrule): the
+    // parser refuses a positioned write on a view first.
+    try run("CREATE VIEW uc_ruled AS SELECT * FROM uc");
+    try run("CREATE RULE uc_ruled_del AS ON DELETE TO uc_ruled DO INSTEAD DELETE FROM uc WHERE f1 = OLD.f1");
+    tx = try db.begin();
+    try txRun("DECLARE c5r CURSOR FOR SELECT * FROM uc_ruled");
+    try txExpect("FETCH 1 FROM c5r", "1|one");
+    try txFails("DELETE FROM uc_ruled WHERE CURRENT OF c5r", "WHERE CURRENT OF on a view is not implemented", null);
+    db.abort(tx);
+    try run("DROP VIEW uc_ruled");
     tx = try db.begin();
     try txRun("DECLARE c6 BINARY CURSOR FOR SELECT * FROM uc");
     try txRun("DECLARE c7 CURSOR FOR SELECT 1");

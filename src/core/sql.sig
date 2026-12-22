@@ -6837,6 +6837,15 @@ pub fn Database(comptime config: Config) type {
                         tg.tg_update => '2',
                         else => '4',
                     };
+                    // transformDeleteStmt / transformUpdateStmt: a positioned
+                    // write on a view is refused before any rule or INSTEAD
+                    // OF trigger (0A000).
+                    const positioned = switch (parsed.*) {
+                        .update => |*update| update.current_of != null,
+                        .delete => |*delete| delete.current_of != null,
+                        else => false,
+                    };
+                    if (positioned) return self.raiseWith(error.UnsupportedStatement).message("WHERE CURRENT OF on a view is not implemented", .{}).raise();
                     const triggers = self.insteadTriggers(view, event, snap);
                     const instead_rules = self.ruleKind(view, rule_event, snap) != .none;
                     if (explain) |options| {
