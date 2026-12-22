@@ -840,6 +840,53 @@ fn viewBelowInstead() !void {
     for ([_][]const u8{ "DROP VIEW r14_pv5", "DROP VIEW r14_pv4", "DROP VIEW r14_pv3", "DROP VIEW r14_pv2", "DROP VIEW r14_pv1", "DROP TABLE r14_pt", "REVOKE CREATE ON SCHEMA public FROM r14_u1, r14_u2", "DROP USER r14_u1", "DROP USER r14_u2" }) |statement| try run(statement);
 }
 
+/// Rule actions with ON CONFLICT and RETURNING (round 15, rules' hats):
+/// the inference WHERE reads the action's target, pg_get_ruledef prints
+/// them as get_insert_query_def does; `RETURNING new.*` of an UPDATE
+/// action has the rule relation's width (expected text from PostgreSQL
+/// 18.7's rules.out).
+fn ruleConflictDeparse() !void {
+    try run("CREATE TABLE hats (hat_name char(10) PRIMARY KEY, hat_color char(10))");
+    try run("CREATE TABLE hat_data (hat_name char(10), hat_color char(10))");
+    try run("CREATE UNIQUE INDEX hat_data_unique_idx ON hat_data (hat_name COLLATE \"C\" bpchar_pattern_ops)");
+    try run("CREATE RULE hat_nosert AS ON INSERT TO hats DO INSTEAD INSERT INTO hat_data VALUES (NEW.hat_name, NEW.hat_color) ON CONFLICT (hat_name COLLATE \"C\" bpchar_pattern_ops) WHERE hat_color = 'green' DO NOTHING RETURNING *");
+    try expect("SELECT definition FROM pg_rules WHERE tablename = 'hats' ORDER BY rulename", "CREATE RULE hat_nosert AS\n    ON INSERT TO public.hats DO INSTEAD  INSERT INTO hat_data (hat_name, hat_color)\n  VALUES (new.hat_name, new.hat_color) ON CONFLICT(hat_name COLLATE \"C\" bpchar_pattern_ops)\n  WHERE (hat_color = 'green'::bpchar) DO NOTHING\n  RETURNING hat_data.hat_name,\n    hat_data.hat_color;");
+    try expect("INSERT INTO hats VALUES ('h7', 'black') RETURNING *", "h7        |black     ");
+    try expect("INSERT INTO hats VALUES ('h7', 'black') RETURNING *", "");
+    try run("DROP RULE hat_nosert ON hats");
+    try run("CREATE RULE hat_nosert_all AS ON INSERT TO hats DO INSTEAD INSERT INTO hat_data VALUES (NEW.hat_name, NEW.hat_color) ON CONFLICT DO NOTHING RETURNING *");
+    try expect("SELECT definition FROM pg_rules WHERE tablename = 'hats' ORDER BY rulename", "CREATE RULE hat_nosert_all AS\n    ON INSERT TO public.hats DO INSTEAD  INSERT INTO hat_data (hat_name, hat_color)\n  VALUES (new.hat_name, new.hat_color) ON CONFLICT DO NOTHING\n  RETURNING hat_data.hat_name,\n    hat_data.hat_color;");
+    try run("DROP RULE hat_nosert_all ON hats");
+    try run("CREATE RULE hat_upsert AS ON INSERT TO hats DO INSTEAD INSERT INTO hat_data VALUES (NEW.hat_name, NEW.hat_color) ON CONFLICT (hat_name) DO UPDATE SET hat_name = hat_data.hat_name, hat_color = excluded.hat_color WHERE excluded.hat_color <>  'forbidden' AND hat_data.* != excluded.* RETURNING *");
+    try expect("SELECT definition FROM pg_rules WHERE tablename = 'hats' ORDER BY rulename", "CREATE RULE hat_upsert AS\n    ON INSERT TO public.hats DO INSTEAD  INSERT INTO hat_data (hat_name, hat_color)\n  VALUES (new.hat_name, new.hat_color) ON CONFLICT(hat_name) DO UPDATE SET hat_name = hat_data.hat_name, hat_color = excluded.hat_color\n  WHERE ((excluded.hat_color <> 'forbidden'::bpchar) AND (hat_data.* <> excluded.*))\n  RETURNING hat_data.hat_name,\n    hat_data.hat_color;");
+    try expect("INSERT INTO hats VALUES ('h8', 'black') RETURNING *", "h8        |black     ");
+    try run("DROP TABLE hats");
+    try run("DROP TABLE hat_data");
+    try run("CREATE TABLE r15_t1 (f1 int, f2 int)");
+    try run("CREATE TABLE r15_dest (f1 int, f2 int, tag text)");
+    try run("CREATE RULE r15_rr AS ON UPDATE TO r15_t1 DO INSTEAD UPDATE r15_dest trgt SET f2 = new.f2, tag = 'updated' WHERE trgt.f1 = new.f1 RETURNING new.*");
+    try expect("SELECT pg_get_ruledef(oid, true) FROM pg_rewrite WHERE rulename = 'r15_rr'", "CREATE RULE r15_rr AS\n    ON UPDATE TO r15_t1 DO INSTEAD  UPDATE r15_dest AS trgt SET f2 = new.f2, tag = 'updated'::text\n  WHERE trgt.f1 = new.f1\n  RETURNING new.f1,\n    new.f2;");
+    try run("DROP TABLE r15_t1, r15_dest");
+}
+
+/// EXCLUDED.* through an automatically updatable view is the view's row
+/// over EXCLUDED; a view column reading the base relation's whole row
+/// reads EXCLUDED's (round 15, updatable_views' uv_iocu_view; values from
+/// PostgreSQL 18.7's updatable_views.out).
+fn excludedWholeRow() !void {
+    try run("create table uv_iocu_tab (a int unique, b text)");
+    try run("create view uv_iocu_view as select b as bb, a as aa, uv_iocu_tab::text as cc from uv_iocu_tab");
+    try run("insert into uv_iocu_view (aa,bb) values (1,'x')");
+    try run("insert into uv_iocu_view (aa,bb) values (1,'y') on conflict (aa) do update set bb = 'Rejected: '||excluded.* where excluded.aa > 0 and excluded.bb != '' and excluded.cc is not null");
+    try expect("select * from uv_iocu_view", "Rejected: (y,1,\"(1,y)\")|1|(1,\"Rejected: (y,1,\"\"(1,y)\"\")\")");
+    try run("delete from uv_iocu_view");
+    try run("insert into uv_iocu_view (aa,bb) values (1,'x')");
+    try run("insert into uv_iocu_view (aa) values (1) on conflict (aa) do update set bb = 'Rejected: '||excluded.*");
+    try expect("select * from uv_iocu_view", "Rejected: (,1,\"(1,)\")|1|(1,\"Rejected: (,1,\"\"(1,)\"\")\")");
+    try run("drop view uv_iocu_view");
+    try run("drop table uv_iocu_tab");
+}
+
 pub fn main() !void {
     try viewBelowInstead();
     try deparseRound13();
@@ -860,5 +907,7 @@ pub fn main() !void {
     try viewSubqueryChecks();
     try conflictCollated();
     try sequenceViews();
+    try ruleConflictDeparse();
+    try excludedWholeRow();
     std.debug.print("{{\"suite\":\"sql-viewsdml\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }

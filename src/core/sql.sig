@@ -24565,6 +24565,7 @@ pub fn Database(comptime config: Config) type {
                 .event_object => return self.eventObject(classoid, object, out),
                 .event_rewrite => return self.eventRewrite(classoid, out),
                 .object_acl => return self.objectAclBytes(classoid, object, sub, snap, out),
+                .statistics_definition => return self.statisticsDefinition(object, snap, out),
                 .relation_updatable => {
                     if (out.len < 4) return error.TextCapacity;
                     const column: usize = if (sub > 0) @intCast(sub) else 0;
@@ -30953,6 +30954,45 @@ pub fn Database(comptime config: Config) type {
                 if (position != 0) text.add(", ");
                 text.ident(table.columns[column].name.slice());
             }
+            if (text.shortened) return error.TextCapacity;
+            return text.len;
+        }
+
+        /// pg_get_statisticsobjdef_worker: `CREATE STATISTICS schema.name
+        /// [(kinds)] ON columns FROM schema.table`, the kinds shown when
+        /// some are off and the object has several columns.
+        fn statisticsDefinition(self: *const Self, oid: u32, snap: Snapshot, out: []u8) Error!?usize {
+            const index = self.catalog_objects.byOid(.statistics, oid, snap) orelse return null;
+            const object = &self.catalog_objects.items[index];
+            const slot = self.visibleTableSlot(object.grantee, snap) orelse return null;
+            const table = &self.tables[slot];
+            var text: CatalogTextWriter = .{ .out = out, .quote_all = self.session.quote_all_identifiers };
+            text.add("CREATE STATISTICS ");
+            text.ident(self.namespaceNameOrTemp(object.target));
+            text.add(".");
+            text.ident(object.name.slice());
+            const all: u32 = (1 << CO.statistics_kinds.len) - 1;
+            if (object.flags & all != all and object.textSlice().len > 1) {
+                const names = [_][]const u8{ "ndistinct", "dependencies", "mcv" };
+                text.add(" (");
+                var first = true;
+                for (names, 0..) |name, bit| {
+                    if (object.flags & (@as(u32, 1) << @as(u5, @intCast(bit))) == 0) continue;
+                    if (!first) text.add(", ");
+                    first = false;
+                    text.add(name);
+                }
+                text.add(")");
+            }
+            text.add(" ON ");
+            for (object.textSlice(), 0..) |column, position| {
+                if (position != 0) text.add(", ");
+                text.ident(table.columns[column].name.slice());
+            }
+            text.add(" FROM ");
+            text.ident(self.namespaceNameOrTemp(table.namespace));
+            text.add(".");
+            text.ident(table.name.slice());
             if (text.shortened) return error.TextCapacity;
             return text.len;
         }
@@ -48755,8 +48795,10 @@ pub fn Database(comptime config: Config) type {
                 const parsed_action = P.parse(text, self.workspace.pool(), .standard) catch continue;
                 if (parsed_action != .insert or parsed_action.insert.source != .values) continue;
                 const pool = self.workspace.pool();
-                // The RETURNING list reads the action's target.
-                const values_end = returningStart(text) orelse text.len;
+                // The RETURNING list and the ON CONFLICT clause read the
+                // action's target.
+                var values_end = returningStart(text) orelse text.len;
+                if (parsed_action.insert.conflict) |conflict| values_end = @min(values_end, conflict.at);
                 for (pool.nodes[0..pool.len]) |*n| {
                     if (n.kind != .column or n.qualifier.len != 0 or n.star or n.name.len == 0) continue;
                     if (n.name.span.start >= values_end) continue;
@@ -48806,9 +48848,20 @@ pub fn Database(comptime config: Config) type {
                     if (found.kind == 'S') break :blk 0;
                     break :blk self.tables[found.slot].column_count;
                 };
-                var width: usize = 0;
-                for (pool.returningOf(list.targets)) |item| width += if (item.star) target_width else 1;
                 const wanted = self.tables[table_index].column_count;
+                var width: usize = 0;
+                for (pool.returningOf(list.targets)) |item| {
+                    if (!item.star) {
+                        width += 1;
+                        continue;
+                    }
+                    // `old.*` / `new.*` stand for the rule relation's columns.
+                    const rule_row = item.expr != ast.none and pool.nodes[item.expr].qualifier.len != 0 and blk: {
+                        const qualifier = identName(text, pool.nodes[item.expr].qualifier);
+                        break :blk types.same(qualifier.slice(), "old") or types.same(qualifier.slice(), "new");
+                    };
+                    width += if (rule_row) wanted else target_width;
+                }
                 if (width > wanted) return self.raiseWith(error.InvalidObjectDefinition).message("RETURNING list has too many entries", .{}).raise();
                 if (width < wanted) return self.raiseWith(error.InvalidObjectDefinition).message("RETURNING list has too few entries", .{}).raise();
             }
@@ -51311,20 +51364,28 @@ pub fn Database(comptime config: Config) type {
             const pool = self.workspace.pool();
             const n = &pool.nodes[id];
             if (n.kind == .column and n.qualifier.len != 0 and types.same(identName(text, n.qualifier).slice(), "excluded")) {
-                if (n.star) return error.UnsupportedStatement;
-                const wanted = identName(text, n.name);
                 const table = &self.tables[view];
+                const excluded = n.qualifier;
+                const keep_next = n.next;
+                if (n.star) {
+                    // EXCLUDED.* of the view: its row, one field per view
+                    // column over EXCLUDED (rewriteTargetView's whole-row
+                    // reference to the view).
+                    var first: u16 = ast.none;
+                    var last: u16 = ast.none;
+                    for (0..table.column_count) |index| {
+                        const field = try self.excludedField(text, shape, index, excluded);
+                        if (last == ast.none) first = field else pool.nodes[last].next = field;
+                        last = field;
+                    }
+                    pool.nodes[id] = .{ .kind = .row_constructor, .b = first, .next = keep_next };
+                    return;
+                }
+                const wanted = identName(text, n.name);
                 for (table.columns[0..table.column_count], 0..) |*column, index| {
                     if (!types.same(column.name.slice(), wanted.slice())) continue;
-                    const excluded = n.qualifier;
-                    const keep_next = n.next;
-                    if (shape.plain[index]) {
-                        n.name = pool.nodes[shape.columns[index]].name;
-                    } else {
-                        const copy = try copyTree(pool, shape.columns[index]);
-                        requalify(pool, copy, excluded);
-                        pool.nodes[id] = pool.nodes[copy];
-                    }
+                    const field = try self.excludedField(text, shape, index, excluded);
+                    pool.nodes[id] = pool.nodes[field];
                     pool.nodes[id].next = keep_next;
                     return;
                 }
@@ -51334,6 +51395,50 @@ pub fn Database(comptime config: Config) type {
                 var item = child;
                 while (item != ast.none) : (item = pool.nodes[item].next) try self.substituteExcluded(text, view, shape, item);
             }
+        }
+
+        /// View column `index` read from EXCLUDED: its base column, or its
+        /// expression with every reference to the base relation's columns
+        /// (and its whole row) reading EXCLUDED's.
+        fn excludedField(self: *Self, text: []const u8, shape: *const ViewShape, index: usize, excluded: ast.Ident) Error!u16 {
+            const pool = self.workspace.pool();
+            if (shape.plain[index]) {
+                var field = pool.nodes[shape.columns[index]];
+                field.qualifier = excluded;
+                field.next = ast.none;
+                return pool.add(field);
+            }
+            const copy = try copyTree(pool, shape.columns[index]);
+            const base = try self.viewBase(text, &shape.item);
+            self.requalifyExcluded(text, base, shape.item.alias orelse shape.item.name, copy, excluded);
+            return copy;
+        }
+
+        /// requalify onto EXCLUDED, where a whole-row reference to the
+        /// base relation (`tab`, `tab.*`) becomes EXCLUDED's whole row.
+        fn requalifyExcluded(self: *Self, text: []const u8, base: usize, range: ast.Ident, id: u16, excluded: ast.Ident) void {
+            if (id == ast.none) return;
+            const pool = self.workspace.pool();
+            const n = &pool.nodes[id];
+            if (n.kind == .column) {
+                if (n.star) {
+                    if (n.qualifier.len != 0 and sameIdent(text, n.qualifier, range)) n.qualifier = excluded;
+                } else if (n.qualifier.len == 0 and sameIdent(text, n.name, range) and !self.baseHasColumn(base, identName(text, n.name).slice())) {
+                    n.star = true;
+                    n.name = .{};
+                    n.qualifier = excluded;
+                } else n.qualifier = excluded;
+            }
+            for ([_]u16{ n.a, n.b, n.c }) |child| {
+                var item = child;
+                while (item != ast.none) : (item = pool.nodes[item].next) self.requalifyExcluded(text, base, range, item, excluded);
+            }
+        }
+
+        fn baseHasColumn(self: *const Self, base: usize, name: []const u8) bool {
+            const table = &self.tables[base];
+            for (table.columns[0..table.column_count]) |*column| if (types.same(column.name.slice(), name)) return true;
+            return false;
         }
 
         /// Unqualified column references under `id` read relation `qualifier`.
