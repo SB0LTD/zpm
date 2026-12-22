@@ -12787,7 +12787,10 @@ pub fn Database(comptime config: Config) type {
                 };
                 if (given.has_schema) {
                     const schema = objectName(source, given.schema);
-                    multirange_namespace = (try self.namespaceForUsage(self.session.role, schema.slice(), snap)) orelse
+                    // LookupCreationNamespace: CREATE on the schema is the
+                    // check (bindNamespaceCreate below), not USAGE.
+                    const temporary: ?u32 = self.tempQualifier(schema.slice()) catch |err| if (err == error.UndefinedSchema) null else return err;
+                    multirange_namespace = temporary orelse namespaceFor(&self.catalog, schema.slice(), snap) orelse
                         return self.raiseWith(error.UndefinedSchema).message("schema \"{s}\" does not exist", .{schema.slice()}).raise();
                     if (self.temporaryNamespace(multirange_namespace)) return error.UnsupportedStatement;
                     try bindNamespaceCreate(self, self.session.role, multirange_namespace, snap, true);
