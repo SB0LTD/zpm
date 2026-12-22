@@ -40460,6 +40460,16 @@ pub fn Database(comptime config: Config) type {
                             if (spec.reindex == .table and found.index != null) return self.raiseWith(error.WrongObjectType).message("\"{s}\" is not a table or materialized view", .{identName(source, item.name).slice()}).raise();
                             if (!self.maintainPermitted(role, table, snap)) return self.raiseWith(error.InsufficientPrivilege).message("permission denied for {s} {s}", .{ if (found.index != null) "index" else "table", identName(source, item.name).slice() }).raise();
                             try self.lockTable(slot, found.table, if (spec.concurrently) .share_update_exclusive else .share);
+                            // An exclusion constraint's index is not rebuilt
+                            // concurrently (index_create's 0A000; a table's
+                            // are skipped with a WARNING each).
+                            if (spec.concurrently) for (table.constraints[0..table.constraint_count]) |*constraint| {
+                                if (constraint.kind != .exclusion) continue;
+                                if (found.index != null) {
+                                    if (std.mem.eql(u8, constraint.name.slice(), identName(source, item.name).slice()))
+                                        return self.raiseWith(error.UnsupportedStatement).message("concurrent index creation for exclusion constraints is not supported", .{}).raise();
+                                } else self.privilegeWarning("0A000", "cannot reindex exclusion constraint index \"{s}.{s}\" concurrently, skipping", .{ self.namespaceName(table.namespace), constraint.name.slice() });
+                            };
                             // ReindexPartitions: a partitioned table or index
                             // rebuilds its partitions in transactions of their
                             // own (25001, with the partitioned relation as
@@ -40558,12 +40568,12 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// Whether `name` is one of the table's indexes: CREATE INDEX ones,
-        /// PRIMARY KEY / UNIQUE constraint indexes and the implicit
-        /// `<table>_pkey`.
+        /// PRIMARY KEY / UNIQUE / EXCLUDE constraint indexes and the
+        /// implicit `<table>_pkey`.
         fn namesIndex(table: *const S.Table, name: []const u8) bool {
             for (table.indexes[0..table.index_count]) |*entry| if (std.mem.eql(u8, entry.name.slice(), name)) return true;
             for (table.constraints[0..table.constraint_count]) |*constraint| {
-                if ((constraint.kind == .primary or constraint.kind == .unique) and std.mem.eql(u8, constraint.name.slice(), name)) return true;
+                if ((constraint.kind == .primary or constraint.kind == .unique or constraint.kind == .exclusion) and std.mem.eql(u8, constraint.name.slice(), name)) return true;
             }
             if (table.primary_column != null) {
                 const primary = indexName(table) catch return false;

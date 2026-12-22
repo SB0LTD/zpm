@@ -313,6 +313,12 @@ fn maintenanceCommands() !void {
     try failsOn(partitioned_table, "REINDEX TABLE mp", error.ActiveSqlTransaction, "REINDEX TABLE cannot run inside a transaction block");
     db.abort(partitioned_table);
     try tagged("REINDEX INDEX mp_b", .reindex);
+    // An exclusion constraint's index: no concurrent rebuild (0A000); a
+    // table's REINDEX CONCURRENTLY skips it with a WARNING.
+    try exec("CREATE TABLE mx (c1 int, c2 int4range, EXCLUDE USING gist (c2 WITH &&))");
+    try fails("REINDEX INDEX CONCURRENTLY mx_c2_excl", error.UnsupportedStatement, "concurrent index creation for exclusion constraints is not supported");
+    try tagged("REINDEX INDEX mx_c2_excl", .reindex);
+    try tagged("REINDEX TABLE CONCURRENTLY mx", .reindex);
     const u = try db.begin();
     try failsOn(u, "REINDEX TABLE CONCURRENTLY m1", error.ActiveSqlTransaction, "REINDEX CONCURRENTLY cannot run inside a transaction block");
     db.abort(u);
