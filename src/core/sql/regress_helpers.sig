@@ -85,29 +85,29 @@ pub fn baseRepr(symbol: []const u8) ?types.DataType {
 /// C's atof: the longest leading strtod number after white space (0 when
 /// there is none).
 fn atof(text: []const u8) f64 {
-    var at: usize = 0;
-    while (at < text.len and std.ascii.isWhitespace(text[at])) at += 1;
-    const start = at;
-    if (at < text.len and (text[at] == '+' or text[at] == '-')) at += 1;
-    const rest = text[at..];
+    var pos: usize = 0;
+    while (pos < text.len and std.ascii.isWhitespace(text[pos])) pos += 1;
+    const start = pos;
+    if (pos < text.len and (text[pos] == '+' or text[pos] == '-')) pos += 1;
+    const rest = text[pos..];
     for ([_][]const u8{ "infinity", "inf", "nan" }) |word| {
         if (rest.len >= word.len and std.ascii.eqlIgnoreCase(rest[0..word.len], word)) {
-            const negative = start < at and text[start] == '-';
+            const negative = start < pos and text[start] == '-';
             const float_text = @import("float_text.sig");
             if (word[0] == 'n') return float_text.nan(f64);
             return if (negative) -float_text.inf(f64) else float_text.inf(f64);
         }
     }
     var digits: usize = 0;
-    while (at < text.len and std.ascii.isDigit(text[at])) : (at += 1) digits += 1;
-    if (at < text.len and text[at] == '.') {
-        at += 1;
-        while (at < text.len and std.ascii.isDigit(text[at])) : (at += 1) digits += 1;
+    while (pos < text.len and std.ascii.isDigit(text[pos])) : (pos += 1) digits += 1;
+    if (pos < text.len and text[pos] == '.') {
+        pos += 1;
+        while (pos < text.len and std.ascii.isDigit(text[pos])) : (pos += 1) digits += 1;
     }
     if (digits == 0) return 0;
-    var end = at;
-    if (at < text.len and (text[at] == 'e' or text[at] == 'E')) {
-        var exponent_at = at + 1;
+    var end = pos;
+    if (pos < text.len and (text[pos] == 'e' or text[pos] == 'E')) {
+        var exponent_at = pos + 1;
         if (exponent_at < text.len and (text[exponent_at] == '+' or text[exponent_at] == '-')) exponent_at += 1;
         if (exponent_at < text.len and std.ascii.isDigit(text[exponent_at])) {
             end = exponent_at;
@@ -122,10 +122,10 @@ fn atof(text: []const u8) f64 {
 fn widgetCoordinates(input: []const u8, failure: *Failure) Error![3]f64 {
     var starts: [3]usize = undefined;
     var count: usize = 0;
-    var at: usize = 0;
-    while (at < input.len and input[at] != 0 and count < 3 and input[at] != ')') : (at += 1) {
-        if (input[at] == ',' or (input[at] == '(' and count == 0)) {
-            starts[count] = at + 1;
+    var pos: usize = 0;
+    while (pos < input.len and input[pos] != 0 and count < 3 and input[pos] != ')') : (pos += 1) {
+        if (input[pos] == ',' or (input[pos] == '(' and count == 0)) {
+            starts[count] = pos + 1;
             count += 1;
         }
     }
@@ -138,22 +138,22 @@ fn widgetCoordinates(input: []const u8, failure: *Failure) Error![3]f64 {
 /// int44in: sscanf("%d, %d, %d, %d"), missing positions zero.
 fn int44Values(input: []const u8) [4]i32 {
     var out: [4]i32 = @splat(0);
-    var at: usize = 0;
+    var pos: usize = 0;
     for (0..4) |index| {
         if (index != 0) {
             // ", ": a comma, then any white space.
-            if (at >= input.len or input[at] != ',') break;
-            at += 1;
+            if (pos >= input.len or input[pos] != ',') break;
+            pos += 1;
         }
-        while (at < input.len and std.ascii.isWhitespace(input[at])) at += 1;
+        while (pos < input.len and std.ascii.isWhitespace(input[pos])) pos += 1;
         var negative = false;
-        if (at < input.len and (input[at] == '+' or input[at] == '-')) {
-            negative = input[at] == '-';
-            at += 1;
+        if (pos < input.len and (input[pos] == '+' or input[pos] == '-')) {
+            negative = input[pos] == '-';
+            pos += 1;
         }
-        if (at >= input.len or !std.ascii.isDigit(input[at])) break;
+        if (pos >= input.len or !std.ascii.isDigit(input[pos])) break;
         var value: i64 = 0;
-        while (at < input.len and std.ascii.isDigit(input[at])) : (at += 1) value = value *| 10 +| (input[at] - '0');
+        while (pos < input.len and std.ascii.isDigit(input[pos])) : (pos += 1) value = value *| 10 +| (input[pos] - '0');
         out[index] = @truncate(if (negative) -value else value);
     }
     return out;

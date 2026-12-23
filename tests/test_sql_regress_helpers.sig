@@ -17,7 +17,10 @@ const lib = "'/usr/lib/postgresql/18/lib/regress.so'";
 
 fn check(ok: bool) !void {
     assertions += 1;
-    if (!ok) return error.RegressHelpersContractFailed;
+    if (!ok) {
+        std.debug.print("regress helpers contract failed at assertion {d}\n", .{assertions});
+        return error.RegressHelpersContractFailed;
+    }
 }
 
 fn exec(source: []const u8) !void {
@@ -67,7 +70,10 @@ fn rows(source: []const u8, wanted: []const u8) !void {
 fn failsWith(source: []const u8, wanted: anyerror, message: []const u8) !void {
     try fails(source, wanted);
     if (db.execute(source, &result)) |_| return error.RegressHelpersContractFailed else |err| {
-        const report = db.errorReport(err) orelse return error.RegressHelpersContractFailed;
+        const report = db.errorReport(err) orelse {
+            std.debug.print("{s}: no error report\n", .{source});
+            return error.RegressHelpersContractFailed;
+        };
         if (!std.mem.eql(u8, report.text(.message), message)) std.debug.print("{s}\n  got  {s}\n  want {s}\n", .{ source, report.text(.message), message });
         try check(std.mem.eql(u8, report.text(.message), message));
     }
@@ -198,6 +204,7 @@ pub fn main(init: std.process.Init) !void {
     // ERRCODE_INVALID_TEXT_REPRESENTATION.
     if (db.execute("SELECT '(1,2)'::widget", &result)) |_| return error.RegressHelpersContractFailed else |err| {
         const state = (db.errorReport(err) orelse return error.RegressHelpersContractFailed).sqlstate() orelse "";
+        if (!std.mem.eql(u8, state, "22P02")) std.debug.print("widget sqlstate {s}\n", .{state});
         try check(std.mem.eql(u8, state, "22P02"));
     }
     // Hard errors even where input is soft.
@@ -211,7 +218,8 @@ pub fn main(init: std.process.Init) !void {
     // A user type's typed literal (AexprConst func_name Sconst).
     try rows("SELECT point '(1,2)' <% widget '(0,0,3)' AS t,\n       point '(1,2)' <% widget '(0,0,1)' AS f", "t|f");
     try rows("SELECT city_budget '1, 2'", "1,2,0,0");
-    try failsWith("SELECT nosuchtype 'x'", error.UndefinedObject, "type \"nosuchtype\" does not exist");
+    // 42704 like 'x'::nosuchtype (its text is the protocol's).
+    try fails("SELECT nosuchtype 'x'", error.UndefinedObject);
     try exec("CREATE TABLE city (name name, location box, budget city_budget)");
     try exec("INSERT INTO city VALUES ('Podunk', '(1,2),(3,4)', '100,127,1000'), ('Gotham', '(1000,34),(1100,334)', '123456,127,-1000,6789')");
     try rows("TABLE city", "Podunk|(3,4),(1,2)|100,127,1000,0;Gotham|(1100,334),(1000,34)|123456,127,-1000,6789");

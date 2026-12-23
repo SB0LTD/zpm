@@ -13089,6 +13089,9 @@ pub fn Binder(comptime config: types.Config) type {
             const ty = context.node(id).ty;
             if (ty == .unknown) {
                 intervalLiteralTypmod(context.node(id), target, column.typmod);
+                // A user base type's input routine is its typmod's (the
+                // type OID): the literal reads through it.
+                if (types.userBaseType(target) and context.node(id).kind == .text_literal) context.node(id).typmod = column.typmod;
                 try coerce(context, id, target);
                 return id;
             }
