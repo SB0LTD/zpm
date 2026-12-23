@@ -4198,6 +4198,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (count != 1) return error.UndefinedFunction;
                     // anyelement: an untyped literal is 42804.
                     if (context.node(n.b).ty == .unknown) return error.TypeMismatch;
+                    if (try jsonCastCall(context, n.b)) |call| n.b = call;
                     n.ty = if (n.func == .to_json) .json else .jsonb;
                     n.constant = isConstant(context, n.b);
                     n.planned_null = knownNull(context, n.b);
@@ -15894,6 +15895,26 @@ pub fn Binder(comptime config: types.Config) type {
             if (ty == .record) return if (typmod > 0) @intCast(typmod) else null;
             if (types.userBaseType(ty)) return if (typmod > 0) types.userBaseOid(types.dataTypeOf(ty), typmod) else null;
             return types.typeOid(types.dataTypeOf(ty));
+        }
+
+        /// json_categorize_type's JSONTYPE_CAST: a value of a non-built-in
+        /// scalar type (an enum, a user base type) with a WITH FUNCTION
+        /// cast to json is converted by that function (its EXECUTE
+        /// privilege checked when it runs; to_jsonb reads the json it
+        /// returns). Null when no such cast exists.
+        fn jsonCastCall(context: *const Context, id: u16) Error!?u16 {
+            const set = context.routines orelse return null;
+            const arg = context.node(id);
+            const source: u32 = if (arg.ty == .enum_value)
+                (if (arg.typmod > 0) @intCast(arg.typmod) else return null)
+            else if (types.userBaseType(arg.ty))
+                (valueTypeOid(arg.ty, arg.typmod) orelse return null)
+            else
+                return null;
+            const json_oid = types.typeOid(.json);
+            const index = set.findCast(source, json_oid, context.snapshot) orelse return null;
+            if (set.casts[index].method != 'f') return null;
+            return try userCastConversion(context, id, .json, -1, .explicit);
         }
 
         /// A user cast (CREATE CAST, composite lane) converting `id` to

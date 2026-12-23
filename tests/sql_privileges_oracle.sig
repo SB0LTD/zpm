@@ -1450,6 +1450,20 @@ pub const programs = [_]Program{
         .{ .source = "SELECT (j.*) IS NULL FROM (t14 a JOIN t14 b USING (one)) j", .head = "E:42501;Z:I", .rows = &.{} },
         .{ .source = "SELECT x FROM t14 b(one, x)", .head = "T:x/23/4/-1;C:SELECT 1;Z:I", .rows = &.{"2"} },
         .{ .source = "RESET ROLE", .head = "C:RESET;Z:I", .rows = &.{} },
+        // Round 17: to_json / to_jsonb of a type with a cast to json run
+        // the cast function, its EXECUTE privilege checked (privileges.sql).
+        .{ .source = "CREATE TYPE r17e AS ENUM ('a')", .head = "C:CREATE TYPE;Z:I", .rows = &.{} },
+        .{ .source = "CREATE FUNCTION r17e_to_json(r17e) RETURNS json LANGUAGE sql IMMUTABLE AS $$ SELECT to_json($1::text) $$", .head = "C:CREATE FUNCTION;Z:I", .rows = &.{} },
+        .{ .source = "CREATE CAST (r17e AS json) WITH FUNCTION r17e_to_json(r17e)", .head = "C:CREATE CAST;Z:I", .rows = &.{} },
+        .{ .source = "REVOKE ALL ON FUNCTION r17e_to_json(r17e) FROM PUBLIC", .head = "C:REVOKE;Z:I", .rows = &.{} },
+        .{ .source = "SELECT to_json('a'::r17e)", .head = "T:to_json/114/-1/-1;C:SELECT 1;Z:I", .rows = &.{"\"a\""} },
+        .{ .source = "SET ROLE r14p_a", .head = "C:SET;Z:I", .rows = &.{} },
+        .{ .source = "SELECT to_json('a'::r17e)", .head = "E:42501;Z:I", .rows = &.{} },
+        .{ .source = "SELECT to_jsonb('a'::r17e)", .head = "E:42501;Z:I", .rows = &.{} },
+        .{ .source = "RESET ROLE", .head = "C:RESET;Z:I", .rows = &.{} },
+        .{ .source = "DROP CAST (r17e AS json)", .head = "C:DROP CAST;Z:I", .rows = &.{} },
+        .{ .source = "DROP FUNCTION r17e_to_json(r17e)", .head = "C:DROP FUNCTION;Z:I", .rows = &.{} },
+        .{ .source = "DROP TYPE r17e", .head = "C:DROP TYPE;Z:I", .rows = &.{} },
         .{ .source = "DROP TABLE t14", .head = "C:DROP TABLE;Z:I", .rows = &.{} },
         .{ .source = "DROP ROLE r14p_a", .head = "C:DROP ROLE;Z:I", .rows = &.{} },
         // ReindexMultipleTables: the schema's owner or pg_maintain's privileges.
