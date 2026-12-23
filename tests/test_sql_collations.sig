@@ -400,6 +400,12 @@ fn nearLane() !void {
     try expect("SELECT array_agg(x COLLATE \"C\" ORDER BY y COLLATE \"POSIX\") FROM (VALUES ('a', 'b')) v(x, y)", "{a}");
     try failsAt("CREATE COLLATION case_coll (\"Lc_Collate\" = \"POSIX\", \"Lc_Ctype\" = \"POSIX\")", error.Syntax,
         "collation attribute \"Lc_Collate\" not recognized", 29);
+    // A CollateExpr operand is never a simple node (ruleutils isSimpleNode):
+    // the pretty form parenthesizes it, the plain one prints its own.
+    try run("CREATE TABLE nl_t1 (b text CHECK (b > ('a' COLLATE \"C\")))");
+    try expect("SELECT pg_get_constraintdef(oid, true) FROM pg_constraint WHERE conrelid = 'nl_t1'::regclass", "CHECK (b > ('a'::text COLLATE \"C\"))");
+    try expect("SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'nl_t1'::regclass", "CHECK ((b > ('a'::text COLLATE \"C\")))");
+    try run("DROP TABLE nl_t1");
 }
 
 /// Round 14 (close lane, collate.sql): a row NOT IN whose field pairs
