@@ -3020,7 +3020,7 @@ pub fn Binder(comptime config: types.Config) type {
                     // Validated now, converted again at evaluation (an interval's
                     // fields, a record[]'s element type, an enum's type from the
                     // node's typmod).
-                    else => _ = try Io.parse(target, if (target == .interval or types.recordArray(target) or types.enumType(target) or n.typmod == ast.int2vector_typmod or n.typmod == ast.oidvector_typmod) n.typmod else -1, text.slice(), context.session),
+                    else => _ = try Io.parse(target, if (target == .interval or types.recordArray(target) or types.enumType(target) or types.userBaseType(target) or n.typmod == ast.int2vector_typmod or n.typmod == ast.oidvector_typmod) n.typmod else -1, text.slice(), context.session),
 
                 }
             }
@@ -12210,8 +12210,11 @@ pub fn Binder(comptime config: types.Config) type {
                     // Between enums only the same type (42846).
                     if (types.enumType(target) and from == target and outputTypmod(context, n.a) > 0 and outputTypmod(context, n.a) != n.typmod) return error.CannotCoerce;
                     // A user base type converts only by a user cast (round 4,
-                    // ddl lane): find_coercion_pathway found none (42846).
-                    if ((types.userBaseType(target) or types.userBaseType(from)) and from != .unknown and !(from == target and outputTypmod(context, n.a) == n.typmod)) {
+                    // ddl lane): find_coercion_pathway found none (42846);
+                    // explicitly a string converts by I/O (CoerceViaIO
+                    // through the type's input function).
+                    const via_io = types.userBaseType(target) and value.stringType(from);
+                    if ((types.userBaseType(target) or types.userBaseType(from)) and from != .unknown and !via_io and !(from == target and outputTypmod(context, n.a) == n.typmod)) {
                         var from_buffer: [64]u8 = undefined;
                         var to_buffer: [64]u8 = undefined;
                         const builder = if (n.text.start != 0 and n.text.end == 0) failAt(context, error.CannotCoerce, n.text.start - 1) else fail(context, error.CannotCoerce);
@@ -12219,8 +12222,9 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     if (from == .unknown) {
                         intervalLiteralTypmod(context.node(n.a), target, n.typmod);
-                        // An untyped literal is read as the enum's label.
-                        if (types.enumType(target)) context.node(n.a).typmod = n.typmod;
+                        // An untyped literal is read as the enum's label, or
+                        // by the base type's input function.
+                        if (types.enumType(target) or types.userBaseType(target)) context.node(n.a).typmod = n.typmod;
                         // int2vector / oidvector literals read with the vector input.
                         if (n.typmod == ast.int2vector_typmod or n.typmod == ast.oidvector_typmod) context.node(n.a).typmod = n.typmod;
 
@@ -13085,6 +13089,9 @@ pub fn Binder(comptime config: types.Config) type {
             const ty = context.node(id).ty;
             if (ty == .unknown) {
                 intervalLiteralTypmod(context.node(id), target, column.typmod);
+                // A user base type's input routine is its typmod's (the
+                // type OID): the literal reads through it.
+                if (types.userBaseType(target) and context.node(id).kind == .text_literal) context.node(id).typmod = column.typmod;
                 try coerce(context, id, target);
                 return id;
             }
@@ -30342,6 +30349,9 @@ pub fn Binder(comptime config: types.Config) type {
                 // PostgreSQL: column has pseudo-type record (42P16).
                 if (types.pseudoColumn(plan.tys[index], plan.typmods[index])) return error.InvalidTableDefinition;
                 var column: V.Column = .{ .name = plan.names[index], .data_type = dataType(plan.tys[index]), .typmod = typmod };
+                // A domain-typed output column is of the domain (or its
+                // array type), as DefineView's atttypid.
+                if (index < plan.targets.len and plan.targets[index] != none) column.domain = context.node(plan.targets[index]).nominal;
                 if (index < create.columns.len) column.name = toName(context, context.pool.namesOf(create.columns)[index]);
                 // "could not determine which collation to use for view
                 // column" (42P22, B11 wave 6).

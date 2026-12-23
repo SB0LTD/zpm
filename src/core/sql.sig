@@ -12664,6 +12664,42 @@ pub fn Database(comptime config: Config) type {
             return null;
         }
 
+        /// The representation a base type I/O function reads or writes: a
+        /// LANGUAGE internal one's (internalRepr) or, in test builds, a
+        /// regression-library one's (regress_helpers.baseRepr).
+        fn baseRepr(routine: *const RC.Routine) ?types.DataType {
+            if (routine.language == R.internal_language) return internalRepr(routine.body.slice());
+            if (regressNative(routine.language)) return @import("sql/regress_helpers.sig").baseRepr(routine.body.slice());
+            return null;
+        }
+
+        /// A user base type's input when its input function is a
+        /// regression-library one (TEST BUILDS ONLY; value.DomainHook
+        /// base_input): the value is the text its output function prints.
+        /// False for every other base type (its representation's input).
+        fn baseInputHook(ptr: *anyopaque, type_oid: u32, input: []const u8, out: *anyopaque) Error!bool {
+            if (comptime !config.regress_helpers) return false;
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            const snap = self.enumSnapshot();
+            const index = self.catalog_objects.byOid(.base_type, type_oid, snap) orelse return false;
+            const info = self.catalog_objects.items[index].baseInfo() orelse return false;
+            const routine_index = self.objects.routineByOid(info.input, snap) orelse return false;
+            const routine = &self.objects.routines[routine_index];
+            if (!regressNative(routine.language)) return false;
+            const helpers = @import("sql/regress_helpers.sig");
+            var buffer: [128]u8 = undefined;
+            var failure: helpers.Failure = .{};
+            const text = (helpers.baseInput(routine.body.slice(), input, &buffer, &failure) catch |err| {
+                // The input functions' errors are hard ones (never soft in
+                // pg_input_is_valid), with their own SQLSTATE.
+                if (failure.len != 0) return self.raiseWith(err).state("22P02").message("{s}", .{failure.text()}).raise();
+                return err;
+            }) orelse return false;
+            const cell: *Cell = @ptrCast(@alignCast(out));
+            cell.* = try E.textCell(text);
+            return true;
+        }
+
         /// A user function `name` taking `args` on the search path (or in
         /// its schema), as findTypeInputFunction and kin look it up.
         fn baseSupportRoutine(self: *Self, name: *const AttributeName, args: []const u32, snap: Snapshot) Error!?usize {
@@ -12928,10 +12964,9 @@ pub fn Database(comptime config: Config) type {
                     return self.raiseWith(error.UndefinedFunction).message("function {s}({s}) does not exist", .{ send_name.name.slice(), type_name }).raise();
                 info.send = self.objects.routines[send_index].oid;
             }
-            // The representation the internal I/O functions agree on.
-            if (input.language != R.internal_language or output.language != R.internal_language) return error.UnsupportedStatement;
-            const repr = internalRepr(input.body.slice()) orelse return error.UnsupportedStatement;
-            if (internalRepr(output.body.slice()) != repr) return error.UnsupportedStatement;
+            // The representation the I/O functions agree on.
+            const repr = baseRepr(input) orelse return error.UnsupportedStatement;
+            if (baseRepr(output) != repr) return error.UnsupportedStatement;
             info.repr = repr;
             if (info.byval and info.len != 1 and info.len != 2 and info.len != 4 and info.len != 8)
                 return self.raiseWith(error.InvalidObjectDefinition).message("internal size {d} is invalid for passed-by-value type", .{info.len}).raise();
@@ -15599,6 +15634,7 @@ pub fn Database(comptime config: Config) type {
                     // snapshot sees it (dead_csn): when that is depends on
                     // other sessions, so such a table is no dependent.
                     if (!table.live or table.pending_drop or table.dead_csn != 0 or table.oid <= last or table.oid >= key) continue;
+                    if (table.relkind == 'v') continue;
                     if (!array and self.typedTableType(table.oid) == oid) {
                         key = table.oid;
                         kind = .typed_table;
@@ -15845,7 +15881,8 @@ pub fn Database(comptime config: Config) type {
         fn typedColumns(self: *const Self, doomed: *const std.StaticBitSet(O.capacity)) usize {
             var count: usize = 0;
             for (self.tables[0..]) |*table| {
-                if (!table.live or table.pending_drop or table.dead_csn != 0) continue;
+                // A view's column of the type is no stored column to drop.
+                if (!table.live or table.pending_drop or table.dead_csn != 0 or table.relkind == 'v') continue;
                 for (table.columns[0..table.column_count]) |*column| {
                     var iterator = doomed.iterator(.{});
                     while (iterator.next()) |index| if (columnUsesType(column, self.catalog_objects.items[index].oid)) {
@@ -15932,7 +15969,7 @@ pub fn Database(comptime config: Config) type {
                 search: for (self.tables[0..], 0..) |*table, table_index| {
                     if (!table.live) continue;
                     const found = self.catalog.findIn(table.namespace, table.name.slice(), current) orelse continue;
-                    if (found.kind == 'S' or found.slot != table_index) continue;
+                    if (found.kind == 'S' or found.slot != table_index or table.relkind == 'v') continue;
                     for (table.columns[0..table.column_count], 0..) |*column, column_index| {
                         var iterator = doomed.iterator(.{});
                         while (iterator.next()) |index| if (columnUsesType(column, self.catalog_objects.items[index].oid)) {
@@ -16511,6 +16548,9 @@ pub fn Database(comptime config: Config) type {
                 if (!table.live) continue;
                 const found = self.catalog.findIn(table.namespace, table.name.slice(), latest) orelse continue;
                 if (found.kind == 'S' or found.slot != index) continue;
+                // get_rels_with_domain: only relations with storage (a
+                // view's columns of the domain hold no values).
+                if (table.relkind == 'v') continue;
                 for (table.columns[0..table.column_count]) |*column| {
                     var array = false;
                     const nested = (column.data_type == .record or types.elementData(column.data_type) == .record) and column.typmod > 0 and
@@ -16524,7 +16564,7 @@ pub fn Database(comptime config: Config) type {
             for (self.tables[0..], 0..) |*table, index| {
                 if (!table.live) continue;
                 const found = self.catalog.findIn(table.namespace, table.name.slice(), latest) orelse continue;
-                if (found.kind == 'S' or found.slot != index) continue;
+                if (found.kind == 'S' or found.slot != index or table.relkind == 'v') continue;
                 for (table.columns[0..table.column_count], 0..) |*column, position| {
                     var array = false;
                     if (!try self.domainColumnOf(column.domain, oid, latest, &array)) continue;
@@ -37818,7 +37858,7 @@ pub fn Database(comptime config: Config) type {
             self.output_hook = .{ .ptr = self, .call = &sequenceCall, .relation_name = &relationName, .relation_display_name = &relationDisplayName, .namespace_name = &postgresNamespaceName, .routine_name = &postgresRoutineName, .type_name = &postgresTypeName, .composite_layout = &compositeLayoutHook, .type_oid = &postgresTypeOid, .procedure_name = &postgresProcedureName, .reg_name = &postgresRegName };
             self.session.sequences = &self.output_hook;
             // Enum labels format after the statement too (domains lane).
-            self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook, .enum_keys = &enumKeysHook, .enum_oid = &enumOidHook };
+            self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook, .enum_keys = &enumKeysHook, .enum_oid = &enumOidHook, .base_input = &baseInputHook };
             self.session.domains = &self.domain_hook;
         }
 
@@ -37846,7 +37886,7 @@ pub fn Database(comptime config: Config) type {
             self.session.prng = &self.sessionState().prng;
             self.routine_hook = .{ .ptr = self, .call = &routineHookCall, .call_defaults = &routineHookDefaults, .prepare = &routineHookPrepare, .rows = &routineHookRows, .transition = &routineHookTransition, .polymorphic = &routineHookPolymorphic, .aggregate = &routineHookAggregate };
             self.session.routines = &self.routine_hook;
-            self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook, .enum_keys = &enumKeysHook, .enum_oid = &enumOidHook };
+            self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook, .enum_keys = &enumKeysHook, .enum_oid = &enumOidHook, .base_input = &baseInputHook };
             self.session.domains = &self.domain_hook;
             self.domain_depth = 0;
             self.session.routine_frame = null;
@@ -44406,7 +44446,11 @@ pub fn Database(comptime config: Config) type {
                     resolved.return_oid = oid;
                     resolved.return_typmod = -1;
                     resolved.has_setof_table = false;
-                } else if (!resolved.has_setof_table) return error.UndefinedObject;
+                } else if (!resolved.has_setof_table) {
+                    // compute_return_type: TypeNameToString (no typmod).
+                    const user = &resolved.return_user;
+                    return self.raiseWith(error.UndefinedObject).message("type \"{s}{s}{s}{s}\" does not exist", .{ if (user.has_schema) user.schema.slice() else "", if (user.has_schema) "." else "", user.name.slice(), if (user.array) "[]" else "" }).raise();
+                }
                 resolved.return_user = .{};
             } else if (single) |output| if (!resolved.procedure) {
                 resolved.return_oid = output.oid;
@@ -54137,7 +54181,7 @@ pub fn Database(comptime config: Config) type {
         fn describeBody(self: *Self, slot: ?u16, source: []const u8, result: *Result) Error!void {
             self.installRole();
             // Enum labels and domains resolve while binding (domains lane).
-            self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook, .enum_keys = &enumKeysHook, .enum_oid = &enumOidHook };
+            self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook, .enum_keys = &enumKeysHook, .enum_oid = &enumOidHook, .base_input = &baseInputHook };
             self.session.domains = &self.domain_hook;
             if (R.classify(source)) |kind| {
                 var routine: R.Statement = undefined;

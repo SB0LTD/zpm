@@ -63,7 +63,118 @@ const helpers = [_]Helper{
     .{ .symbol = "test_text_to_wchars", .form = .native },
     .{ .symbol = "test_wchars_to_text", .form = .native },
     .{ .symbol = "test_valid_server_encoding", .form = .native },
+    // create_type: the widget and int44 (city_budget) base types. A value
+    // is stored as the text its output function prints (baseInput), so the
+    // output functions return it as it is; pt_in_widget reads it back.
+    .{ .symbol = "widget_in", .form = .native },
+    .{ .symbol = "widget_out", .form = .native },
+    .{ .symbol = "int44in", .form = .native },
+    .{ .symbol = "int44out", .form = .native },
+    .{ .symbol = "pt_in_widget", .form = .native },
 };
+
+/// The representation a base type whose I/O functions are these helpers
+/// is stored as (CREATE TYPE; null: not a base type I/O helper).
+pub fn baseRepr(symbol: []const u8) ?types.DataType {
+    for ([_][]const u8{ "widget_in", "widget_out", "int44in", "int44out" }) |name| if (std.mem.eql(u8, name, symbol)) return .text;
+    return null;
+}
+
+// ---- widget and int44 (regress.c) --------------------------------------------------
+
+/// C's atof: the longest leading strtod number after white space (0 when
+/// there is none).
+fn atof(text: []const u8) f64 {
+    var pos: usize = 0;
+    while (pos < text.len and std.ascii.isWhitespace(text[pos])) pos += 1;
+    const start = pos;
+    if (pos < text.len and (text[pos] == '+' or text[pos] == '-')) pos += 1;
+    const rest = text[pos..];
+    for ([_][]const u8{ "infinity", "inf", "nan" }) |word| {
+        if (rest.len >= word.len and std.ascii.eqlIgnoreCase(rest[0..word.len], word)) {
+            const negative = start < pos and text[start] == '-';
+            const float_text = @import("float_text.sig");
+            if (word[0] == 'n') return float_text.nan(f64);
+            return if (negative) -float_text.inf(f64) else float_text.inf(f64);
+        }
+    }
+    var digits: usize = 0;
+    while (pos < text.len and std.ascii.isDigit(text[pos])) : (pos += 1) digits += 1;
+    if (pos < text.len and text[pos] == '.') {
+        pos += 1;
+        while (pos < text.len and std.ascii.isDigit(text[pos])) : (pos += 1) digits += 1;
+    }
+    if (digits == 0) return 0;
+    var end = pos;
+    if (pos < text.len and (text[pos] == 'e' or text[pos] == 'E')) {
+        var exponent_at = pos + 1;
+        if (exponent_at < text.len and (text[exponent_at] == '+' or text[exponent_at] == '-')) exponent_at += 1;
+        if (exponent_at < text.len and std.ascii.isDigit(text[exponent_at])) {
+            end = exponent_at;
+            while (end < text.len and std.ascii.isDigit(text[end])) end += 1;
+        }
+    }
+    return std.fmt.parseFloat(f64, text[start..end]) catch 0;
+}
+
+/// widget_in's three coordinates: after the first `(` and after each `,`,
+/// up to a `)` (22P02 with fewer than three; never soft).
+fn widgetCoordinates(input: []const u8, failure: *Failure) Error![3]f64 {
+    var starts: [3]usize = undefined;
+    var count: usize = 0;
+    var pos: usize = 0;
+    while (pos < input.len and input[pos] != 0 and count < 3 and input[pos] != ')') : (pos += 1) {
+        if (input[pos] == ',' or (input[pos] == '(' and count == 0)) {
+            starts[count] = pos + 1;
+            count += 1;
+        }
+    }
+    if (count < 3) return failure.set(error.InternalError, "invalid input syntax for type widget: \"{s}\"", .{input});
+    var out: [3]f64 = undefined;
+    for (starts, 0..) |start, index| out[index] = atof(input[start..]);
+    return out;
+}
+
+/// int44in: sscanf("%d, %d, %d, %d"), missing positions zero.
+fn int44Values(input: []const u8) [4]i32 {
+    var out: [4]i32 = @splat(0);
+    var pos: usize = 0;
+    for (0..4) |index| {
+        if (index != 0) {
+            // ", ": a comma, then any white space.
+            if (pos >= input.len or input[pos] != ',') break;
+            pos += 1;
+        }
+        while (pos < input.len and std.ascii.isWhitespace(input[pos])) pos += 1;
+        var negative = false;
+        if (pos < input.len and (input[pos] == '+' or input[pos] == '-')) {
+            negative = input[pos] == '-';
+            pos += 1;
+        }
+        if (pos >= input.len or !std.ascii.isDigit(input[pos])) break;
+        var value: i64 = 0;
+        while (pos < input.len and std.ascii.isDigit(input[pos])) : (pos += 1) value = value *| 10 +| (input[pos] - '0');
+        out[index] = @truncate(if (negative) -value else value);
+    }
+    return out;
+}
+
+/// A widget or int44 value from its input text: the text its output
+/// function prints (`(%g,%g,%g)` / `%d,%d,%d,%d`) into `out`; null when
+/// `symbol` is not widget_in or int44in.
+pub fn baseInput(symbol: []const u8, input: []const u8, out: []u8, failure: *Failure) Error!?[]const u8 {
+    if (std.mem.eql(u8, symbol, "widget_in")) {
+        const values = try widgetCoordinates(input, failure);
+        var texts: [3][32]u8 = undefined;
+        const g = @import("functions_builtin.sig").formatG;
+        return std.fmt.bufPrint(out, "({s},{s},{s})", .{ g(values[0], &texts[0]), g(values[1], &texts[1]), g(values[2], &texts[2]) }) catch error.TextCapacity;
+    }
+    if (std.mem.eql(u8, symbol, "int44in")) {
+        const values = int44Values(input);
+        return std.fmt.bufPrint(out, "{d},{d},{d},{d}", .{ values[0], values[1], values[2], values[3] }) catch error.TextCapacity;
+    }
+    return null;
+}
 
 const binary_coercible_body =
     \\SELECT $1 = $2 OR $2 IN (2276, 2283, 5077) OR coalesce((
@@ -557,6 +668,19 @@ pub fn Natives(comptime config: types.Config) type {
                 return .{ .boolean = id != null and id.? <= koi8u };
             }
             if (eql(u8, symbol, "test_mblen_func")) return try mblenFunc(args, failure);
+            // widget / int44 (create_type): values are their output text.
+            if (eql(u8, symbol, "widget_in") or eql(u8, symbol, "int44in")) {
+                var buffer: [128]u8 = undefined;
+                return try textCell((try baseInput(symbol, textOf(&args[0]), &buffer, failure)).?);
+            }
+            if (eql(u8, symbol, "widget_out") or eql(u8, symbol, "int44out")) return try textCell(textOf(&args[0]));
+            if (eql(u8, symbol, "pt_in_widget")) {
+                // point_distance(point, center) < radius.
+                const point = args[0].point;
+                const widget = try widgetCoordinates(textOf(&args[1]), failure);
+                const distance = try geo_ops.hypot(point.x - widget[0], point.y - widget[1]);
+                return .{ .boolean = distance < widget[2] };
+            }
             if (eql(u8, symbol, "test_text_to_wchars")) {
                 const encoding = try serverEncoding(textOf(&args[0]), failure);
                 const data = textOf(&args[1]);

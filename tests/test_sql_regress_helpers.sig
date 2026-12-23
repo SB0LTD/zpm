@@ -17,7 +17,10 @@ const lib = "'/usr/lib/postgresql/18/lib/regress.so'";
 
 fn check(ok: bool) !void {
     assertions += 1;
-    if (!ok) return error.RegressHelpersContractFailed;
+    if (!ok) {
+        std.debug.print("regress helpers contract failed at assertion {d}\n", .{assertions});
+        return error.RegressHelpersContractFailed;
+    }
 }
 
 fn exec(source: []const u8) !void {
@@ -61,6 +64,19 @@ fn rows(source: []const u8, wanted: []const u8) !void {
     }
     if (!std.mem.eql(u8, buffer[0..at], wanted)) std.debug.print("{s}\n  got  {s}\n  want {s}\n", .{ source, buffer[0..at], wanted });
     try check(std.mem.eql(u8, buffer[0..at], wanted));
+}
+
+/// A failure with PostgreSQL's message text.
+fn failsWith(source: []const u8, wanted: anyerror, message: []const u8) !void {
+    try fails(source, wanted);
+    if (db.execute(source, &result)) |_| return error.RegressHelpersContractFailed else |err| {
+        const report = db.errorReport(err) orelse {
+            std.debug.print("{s}: no error report\n", .{source});
+            return error.RegressHelpersContractFailed;
+        };
+        if (!std.mem.eql(u8, report.text(.message), message)) std.debug.print("{s}\n  got  {s}\n  want {s}\n", .{ source, report.text(.message), message });
+        try check(std.mem.eql(u8, report.text(.message), message));
+    }
 }
 
 fn canonical(path: []const u8, wanted: []const u8) !void {
@@ -169,6 +185,44 @@ pub fn main(init: std.process.Init) !void {
     try rows("SELECT test_text_to_bytea(test_wchars_to_text('LATIN1', '{233}'))", "\\xe9");
     try rows("SELECT test_text_to_wchars('EUC_TW', test_bytea_to_text('\\x8e020304'))", "{-1912470780}");
     try rows("SELECT test_text_to_bytea(test_wchars_to_text('UTF8', test_text_to_wchars('UTF8', test_bytea_to_text('\\xfb82'))))", "\\xc3bbc282");
+
+    // create_type (expected/create_type.out): widget and int44 (city_budget)
+    // base types made the "old style" way, their I/O functions first.
+    try exec("CREATE FUNCTION widget_in(cstring) RETURNS widget AS " ++ lib ++ " LANGUAGE C STRICT IMMUTABLE");
+    try exec("CREATE FUNCTION widget_out(widget) RETURNS cstring AS " ++ lib ++ " LANGUAGE C STRICT IMMUTABLE");
+    try exec("CREATE FUNCTION int44in(cstring) RETURNS city_budget AS " ++ lib ++ " LANGUAGE C STRICT IMMUTABLE");
+    try exec("CREATE FUNCTION int44out(city_budget) RETURNS cstring AS " ++ lib ++ " LANGUAGE C STRICT IMMUTABLE");
+    try exec("CREATE TYPE widget (internallength = 24, input = widget_in, output = widget_out, typmod_in = numerictypmodin, typmod_out = numerictypmodout, alignment = double)");
+    try exec("CREATE TYPE city_budget (internallength = 16, input = int44in, output = int44out, element = int4, category = 'x', preferred = true)");
+    // compute_return_type: no shell type for a typmod, an array or a
+    // missing schema.
+    try failsWith("CREATE FUNCTION bogus_in(cstring) RETURNS bogus_shell(123) AS " ++ lib ++ ", 'widget_in' LANGUAGE C STRICT IMMUTABLE", error.UndefinedObject, "type \"bogus_shell\" does not exist");
+    try failsWith("CREATE FUNCTION bogus_in(cstring) RETURNS bogus_shell[] AS " ++ lib ++ ", 'widget_in' LANGUAGE C STRICT IMMUTABLE", error.UndefinedObject, "type \"bogus_shell[]\" does not exist");
+    try failsWith("CREATE FUNCTION bogus_in(cstring) RETURNS nonexistent_schema.bogus_shell AS " ++ lib ++ ", 'widget_in' LANGUAGE C STRICT IMMUTABLE", error.UndefinedSchema, "schema \"nonexistent_schema\" does not exist");
+    try rows("SELECT '(1,2,3)'::widget, '(-44,5.5,12)'::widget, ' ( 1e7 , -0.00001, 2.50 ) '::widget", "(1,2,3)|(-44,5.5,12)|(1e+07,-1e-05,2.5)");
+    try failsWith("SELECT '(1,2)'::widget", error.InternalError, "invalid input syntax for type widget: \"(1,2)\"");
+    // ERRCODE_INVALID_TEXT_REPRESENTATION.
+    if (db.execute("SELECT '(1,2)'::widget", &result)) |_| return error.RegressHelpersContractFailed else |err| {
+        const state = (db.errorReport(err) orelse return error.RegressHelpersContractFailed).sqlstate() orelse "";
+        if (!std.mem.eql(u8, state, "22P02")) std.debug.print("widget sqlstate {s}\n", .{state});
+        try check(std.mem.eql(u8, state, "22P02"));
+    }
+    // Hard errors even where input is soft.
+    try rows("SELECT pg_input_is_valid('(1,2,3)', 'widget')", "t");
+    try failsWith("SELECT pg_input_is_valid('(1,2)', 'widget')", error.InternalError, "invalid input syntax for type widget: \"(1,2)\"");
+    try rows("SELECT pg_input_is_valid('{\"(1,2,3)\"}', 'widget[]')", "t");
+    try failsWith("SELECT pg_input_is_valid('{\"(1,2)\"}', 'widget[]')", error.InternalError, "invalid input syntax for type widget: \"(1,2)\"");
+    try rows("SELECT '{\"(1,2,3)\",NULL}'::widget[]", "{\"(1,2,3)\",NULL}");
+    try exec("CREATE FUNCTION pt_in_widget(point, widget) RETURNS bool AS " ++ lib ++ " LANGUAGE C STRICT");
+    try exec("CREATE OPERATOR <% (leftarg = point, rightarg = widget, procedure = pt_in_widget, commutator = >% , negator = >=%)");
+    // A user type's typed literal (AexprConst func_name Sconst).
+    try rows("SELECT point '(1,2)' <% widget '(0,0,3)' AS t,\n       point '(1,2)' <% widget '(0,0,1)' AS f", "t|f");
+    try rows("SELECT city_budget '1, 2'", "1,2,0,0");
+    // 42704 like 'x'::nosuchtype (its text is the protocol's).
+    try fails("SELECT nosuchtype 'x'", error.UndefinedObject);
+    try exec("CREATE TABLE city (name name, location box, budget city_budget)");
+    try exec("INSERT INTO city VALUES ('Podunk', '(1,2),(3,4)', '100,127,1000'), ('Gotham', '(1000,34),(1100,334)', '123456,127,-1000,6789')");
+    try rows("TABLE city", "Podunk|(3,4),(1,2)|100,127,1000,0;Gotham|(1100,334),(1000,34)|123456,127,-1000,6789");
 
     var buffer: [128]u8 = undefined;
     const report = try std.fmt.bufPrint(&buffer, "{{\"suite\":\"sql-regress-helpers\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
