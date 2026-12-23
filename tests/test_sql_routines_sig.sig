@@ -1087,8 +1087,8 @@ var many_result: ManyDB.Result = .{};
 fn manyRoutineAggregates() !void {
     var text: [128]u8 = undefined;
     for (0..270) |index| {
-        const statement = try std.fmt.bufPrint(&text, "CREATE FUNCTION filler{d}(int) RETURNS int AS 'SELECT $1' LANGUAGE sql", .{index});
-        try many_db.execute(statement, &many_result);
+        const create_text = try std.fmt.bufPrint(&text, "CREATE FUNCTION filler{d}(int) RETURNS int AS 'SELECT $1' LANGUAGE sql", .{index});
+        try many_db.execute(create_text, &many_result);
     }
     try many_db.execute("CREATE AGGREGATE late_accum(anyarray) (sfunc = array_larger, stype = anyarray, initcond = '{}')", &many_result);
     const cases = [_][2][]const u8{
