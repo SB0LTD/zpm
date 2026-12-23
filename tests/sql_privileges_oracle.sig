@@ -1462,6 +1462,7 @@ pub const programs = [_]Program{
         .{ .source = "SET ROLE r14p_a", .head = "C:SET;Z:I", .rows = &.{} },
         .{ .source = "SELECT to_json('a'::r17e)", .head = "E:42501;Z:I", .rows = &.{} },
         .{ .source = "SELECT to_jsonb('a'::r17e)", .head = "E:42501;Z:I", .rows = &.{} },
+        .{ .source = "SELECT 'a'::r17e::json", .head = "E:42501;Z:I", .rows = &.{} },
         .{ .source = "RESET ROLE", .head = "C:RESET;Z:I", .rows = &.{} },
         .{ .source = "DROP CAST (r17e AS json)", .head = "C:DROP CAST;Z:I", .rows = &.{} },
         .{ .source = "DROP FUNCTION r17e_to_json(r17e)", .head = "C:DROP FUNCTION;Z:I", .rows = &.{} },

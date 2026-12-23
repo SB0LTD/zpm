@@ -1347,7 +1347,17 @@ pub fn Binder(comptime config: types.Config) type {
             if (id == none or depth > 8) return;
             const n = context.node(id);
             switch (n.kind) {
-                .column => if (n.level == 0 and n.relation < p.source_count) noteRead(context, p.sources[n.relation].table, n.column),
+                .column => if (n.level == 0 and n.relation < p.source_count) {
+                    const source = &p.sources[n.relation];
+                    // A wrapped operand (a table with column aliases, a
+                    // nested join alias): the column its block stands for.
+                    if (source.table == null and source.plan != none) {
+                        const plans = context.plans orelse return;
+                        if (source.plan >= plans.len) return;
+                        const inner = &plans.items[source.plan];
+                        if (n.column < inner.count and n.column < inner.targets.len) noteOperandReads(context, inner, inner.targets[n.column], depth + 1);
+                    } else noteRead(context, source.table, n.column);
+                },
                 .cast => noteOperandReads(context, p, n.a, depth + 1),
                 .coalesce => {
                     var item = n.b;
@@ -15915,8 +15925,9 @@ pub fn Binder(comptime config: types.Config) type {
         fn jsonCastCall(context: *const Context, id: u16) Error!?u16 {
             const set = context.routines orelse return null;
             const arg = context.node(id);
+            const enum_typmod = if (arg.ty == .enum_value) outputTypmod(context, id) else 0;
             const source: u32 = if (arg.ty == .enum_value)
-                (if (arg.typmod > 0) @intCast(arg.typmod) else return null)
+                (if (enum_typmod > 0) @intCast(enum_typmod) else return null)
             else if (types.userBaseType(arg.ty))
                 (valueTypeOid(arg.ty, arg.typmod) orelse return null)
             else
@@ -15935,7 +15946,9 @@ pub fn Binder(comptime config: types.Config) type {
         fn userCastConversion(context: *const Context, id: u16, target: ast.Type, typmod: i32, mode: value.Context) Error!?u16 {
             const set = context.routines orelse return null;
             const n = context.node(id);
-            const source = valueTypeOid(n.ty, n.typmod) orelse return null;
+            // An enum value's typmod is its enum type's OID.
+            const enum_typmod = if (n.ty == .enum_value) outputTypmod(context, id) else 0;
+            const source: u32 = if (n.ty == .enum_value) (if (enum_typmod > 0) @intCast(enum_typmod) else return null) else valueTypeOid(n.ty, n.typmod) orelse return null;
             const destination = valueTypeOid(target, typmod) orelse return null;
             if (source == destination) return null;
             const index = set.findCast(source, destination, context.snapshot) orelse return null;
