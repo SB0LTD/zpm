@@ -5259,9 +5259,9 @@ pub fn Objects(comptime config: types.Config) type {
             /// The attribute count (VObject.acl_columns) of the live composite type whose
             /// relation OID (compositeRelationOid) is `relation`: its
             /// attribute comments (round 17, types lane).
-            fn compositeRelationFields(self: *const Overlay, relation: u32) ?usize {
+            fn compositeRelationFields(self: *const Overlay, relation_oid: u32) ?usize {
                 for (&self.items) |*v| {
-                    if (v.live and v.kind == .composite_type and v.oid +% 2 == relation) return v.acl_columns;
+                    if (v.live and v.kind == .composite_type and v.oid +% 2 == relation_oid) return v.acl_columns;
                 }
                 return null;
             }
