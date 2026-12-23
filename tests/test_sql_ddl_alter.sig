@@ -1798,6 +1798,12 @@ fn round17Ddl() !void {
     try run("INSERT INTO tidcol VALUES (1, '(1,1)')");
     try expect("SELECT a, l, pg_typeof(l) FROM tidcol", "1|(1,1)|tid");
     try sameState(&.{"SELECT a, l FROM tidcol"});
+    // alter_table.sql: a whole-row reference in USING (0A000).
+    try run("CREATE TABLE test_type_diff2 (int_four int4)");
+    try rejectsSaying("ALTER TABLE test_type_diff2 ALTER COLUMN int_four TYPE int4 USING (pg_column_size(test_type_diff2))", error.UnsupportedStatement,
+        "cannot convert whole-row table reference", "USING expression contains a whole-row table reference.",
+        "SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'test_type_diff2'::regclass AND attnum = 1", "integer");
+    try run("ALTER TABLE test_type_diff2 ALTER COLUMN int_four TYPE int8 USING int_four::int8");
 }
 
 pub fn main() !void {

@@ -9596,6 +9596,29 @@ pub fn Binder(comptime config: types.Config) type {
                 return Raise.at(context, base, error.UnsupportedStatement, callStart(n), "set-returning functions are not allowed in column generation expressions", .{});
         }
 
+        /// A whole-row reference to `table` in an unbound expression: its
+        /// bare name where no column has it, or `table.*` (round 17 ddl).
+        fn usingWholeRow(context: *const Context, id: u16, table: *const S.Table) bool {
+            if (id == none) return false;
+            const n = context.node(id);
+            if (n.kind == .column and n.name.len != 0) {
+                const name = toName(context, n.name);
+                if (n.qualifier.len == 0 and types.same(name.slice(), table.name.slice())) {
+                    for (table.columns[0..table.column_count]) |*column| {
+                        if (types.same(column.name.slice(), name.slice())) break;
+                    } else return true;
+                }
+            }
+            if (n.star and n.qualifier.len != 0 and types.same(toName(context, n.qualifier).slice(), table.name.slice())) return true;
+            if (usingWholeRow(context, n.a, table) or usingWholeRow(context, n.c, table)) return true;
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = context.node(item).next) if (usingWholeRow(context, item, table)) return true;
+                return false;
+            }
+            return usingWholeRow(context, n.b, table);
+        }
+
         fn generatedSubqueries(context: *const Context, id: u16) Error!void {
             if (id == none) return;
             const n = context.node(id);
@@ -26579,6 +26602,9 @@ pub fn Binder(comptime config: types.Config) type {
                 const parsed = try P.parseExpression(sub.source, context.pool);
                 // "cannot use subquery in transform expression" (0A000).
                 try generatedSubqueries(&sub, parsed);
+                // ATPrepAlterColumnType: no whole-row reference (0A000).
+                if (usingWholeRow(&sub, parsed, entry)) return fail(context, error.UnsupportedStatement).message("cannot convert whole-row table reference", .{})
+                    .detail("USING expression contains a whole-row table reference.", .{}).raise();
                 const scope = tableScope(&sub, index);
                 // Aggregates (42803) and window functions (42P20) fail here.
                 try typeExpr(&sub, &scope, parsed);
