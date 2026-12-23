@@ -45,9 +45,6 @@ pub const Options = struct {
     /// ALTER SEQUENCE RESTART [[WITH] value] (null value: the start value).
     restart: bool = false,
     restart_value: ?i64 = null,
-    /// CREATE UNLOGGED SEQUENCE / ALTER SEQUENCE SET [UN]LOGGED: 'u' or
-    /// 'p' (0: not written).
-    persistence: u8 = 0,
 };
 
 /// Resolved sequence parameters.
@@ -128,7 +125,7 @@ pub fn resolveDescribed(options: Options, report: ?*messages.Report, identity: b
     const describe: Describe = .{ .report = report, .identity = identity };
     const oid: u32 = if (options.type_oid == 0) 20 else options.type_oid;
     const bounds = try describe.bounds(oid);
-    var out: Spec = .{ .type_oid = oid, .cycle = options.cycle, .persistence = options.persistence };
+    var out: Spec = .{ .type_oid = oid, .cycle = options.cycle };
     out.increment = options.increment orelse 1;
     if (out.increment == 0) return describe.fail("INCREMENT must not be zero", .{});
     const ascending = out.increment > 0;
@@ -173,7 +170,6 @@ pub fn alterDescribed(current: Spec, last_value: i64, options: Options, report: 
     if (options.min) |value| out.min = value else if (options.no_min) out.min = if (ascending) 1 else bounds[0];
     if (options.start) |value| out.start = value;
     if (options.cycle_set) out.cycle = options.cycle;
-    if (options.persistence != 0) out.persistence = options.persistence;
     const restart: ?i64 = if (options.restart) options.restart_value orelse out.start else null;
     try describe.check(&out, bounds, restart);
     if (options.cache) |cache| {

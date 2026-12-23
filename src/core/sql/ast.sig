@@ -1515,6 +1515,9 @@ pub fn Ast(comptime config: types.Config) type {
             owned_by: ?SequenceOwner = null,
             /// RENAME TO name (ALTER SEQUENCE, or ALTER TABLE on a sequence).
             rename: ?Ident = null,
+            /// SET LOGGED ('p') | SET UNLOGGED ('u'); 0: not written. Kept
+            /// out of sequence.Options, which every column definition holds.
+            persistence: u8 = 0,
         };
 
         pub const SequenceOwner = struct { table: TableRef = .{}, column: ?Ident = null,
@@ -1851,6 +1854,8 @@ pub fn Ast(comptime config: types.Config) type {
             options: sequence.Options = .{},
             /// CREATE TEMP SEQUENCE (F531).
             temporary: bool = false,
+            /// CREATE UNLOGGED SEQUENCE: 'u' (0: logged).
+            persistence: u8 = 0,
             /// OWNED BY table.column | NONE (tableddl lane).
             owned_by: ?SequenceOwner = null,
         };

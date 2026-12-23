@@ -1474,7 +1474,7 @@ pub fn Parser(comptime config: types.Config) type {
                         if (unlogged or wordIs(self.source, next, "logged")) {
                             try self.advance();
                             try self.advance();
-                            out.options.persistence = if (unlogged) 'u' else 'p';
+                            out.persistence = if (unlogged) 'u' else 'p';
                             try self.finish();
                             dest.* = .{ .alter_sequence = out };
                             return;
@@ -4315,7 +4315,7 @@ pub fn Parser(comptime config: types.Config) type {
             var out: Ast.CreateSequence = .{ .name = try self.qualifiedName(), .if_not_exists = conditional };
             try self.sequenceOptions(&out.options, &out.owned_by);
             // CREATE UNLOGGED SEQUENCE (RELPERSISTENCE_UNLOGGED).
-            if (self.unlogged_prefix) out.options.persistence = 'u';
+            if (self.unlogged_prefix) out.persistence = 'u';
             try self.finish();
             return out;
         }

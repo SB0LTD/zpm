@@ -7259,7 +7259,7 @@ pub fn Database(comptime config: Config) type {
                     break :blk 0;
                 },
                 .alter_sequence => |*alter| blk: {
-                    try self.alterSequenceNamed(slot, alter.slot, alter.options, alter.ownership, alter.rename, snap);
+                    try self.alterSequenceNamed(slot, alter.slot, alter.options, alter.ownership, alter.rename, alter.persistence, snap);
                     break :blk 0;
                 },
                 .create_schema => |*create| blk: {
@@ -27116,14 +27116,14 @@ pub fn Database(comptime config: Config) type {
         /// waits for it (PostgreSQL's lock); abort discards the copy. The
         /// own session forgets its cached values.
         fn alterSequence(self: *Self, slot: u16, index: usize, options: sequence_module.Options, ownership: ?sequence_module.Ownership, snap: Snapshot) Error!void {
-            return self.alterSequenceNamed(slot, index, options, ownership, null, snap);
+            return self.alterSequenceNamed(slot, index, options, ownership, null, 0, snap);
         }
 
         /// alterSequence with RENAME TO (RenameRelation): the copy takes the
         /// new name; a relation or composite type of that name in the
         /// sequence's schema is 42P07.
-        fn alterSequenceNamed(self: *Self, slot: u16, index: usize, options: sequence_module.Options, ownership: ?sequence_module.Ownership, rename: ?Name, snap: Snapshot) Error!void {
-            return self.alterSequenceIn(slot, index, options, ownership, rename, null, snap);
+        fn alterSequenceNamed(self: *Self, slot: u16, index: usize, options: sequence_module.Options, ownership: ?sequence_module.Ownership, rename: ?Name, persistence: u8, snap: Snapshot) Error!void {
+            return self.alterSequenceIn(slot, index, options, ownership, rename, null, persistence, snap);
         }
 
         /// AlterTableNamespace / AlterSeqNamespaces: the sequences a table
@@ -27135,7 +27135,7 @@ pub fn Database(comptime config: Config) type {
                 if (!seq.live or seq.owner != table_oid or seq.dead_csn != 0 or seq.namespace == namespace) continue;
                 if (seq.pending_create and seq.creator != slot) continue;
                 if (seq.pending_drop and seq.creator == slot) continue;
-                try self.alterSequenceIn(slot, index, .{}, null, null, namespace, snap);
+                try self.alterSequenceIn(slot, index, .{}, null, null, namespace, 0, snap);
             }
         }
 
@@ -27162,7 +27162,7 @@ pub fn Database(comptime config: Config) type {
 
         /// alterSequenceNamed, optionally into another schema (`namespace`):
         /// a relation or composite type of its name there is 42P07.
-        fn alterSequenceIn(self: *Self, slot: u16, index: usize, options: sequence_module.Options, ownership: ?sequence_module.Ownership, rename: ?Name, namespace: ?u32, snap: Snapshot) Error!void {
+        fn alterSequenceIn(self: *Self, slot: u16, index: usize, options: sequence_module.Options, ownership: ?sequence_module.Ownership, rename: ?Name, namespace: ?u32, persistence: u8, snap: Snapshot) Error!void {
             const tx = &self.txs[slot];
             const seq = &self.seqs[index];
             if (namespace) |to_namespace| {
@@ -27199,7 +27199,9 @@ pub fn Database(comptime config: Config) type {
                 if (self.catalog.findIn(seq.namespace, name.slice(), latest) != null or self.catalog_objects.byName(.composite_type, seq.namespace, name.slice(), latest) != null)
                     return self.raiseWith(error.TableExists).message("relation \"{s}\" already exists", .{name.slice()}).raise();
             }
-            const altered = try sequence_module.alterDescribed(seq.spec, seq.last_value, options, self.messageReport(), false);
+            var altered = try sequence_module.alterDescribed(seq.spec, seq.last_value, options, self.messageReport(), false);
+            // ALTER SEQUENCE SET LOGGED | UNLOGGED (AT_SetLogged).
+            if (persistence != 0) altered.spec.persistence = persistence;
             if (ownership) |dependency| {
                 var latest = snap;
                 latest.csn = self.csn;
@@ -36768,11 +36770,11 @@ pub fn Database(comptime config: Config) type {
                 current = parent_index;
             }
             try self.referencedChangeScoped(slot, source, old, null, true, snap);
-            const target = destination orelse return;
+            const moved_to = destination orelse return;
             var old_root: E.Row = undefined;
             var new_root: E.Row = undefined;
             remapRow(&self.tables[source], &self.tables[root], old, &old_root);
-            remapRow(&self.tables[target], &self.tables[root], new, &new_root);
+            remapRow(&self.tables[moved_to], &self.tables[root], new, &new_root);
             try self.referencedChangeScoped(slot, root, &old_root, &new_root, false, snap);
         }
 

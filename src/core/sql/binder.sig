@@ -428,7 +428,9 @@ pub fn Binder(comptime config: types.Config) type {
         /// sequence's current state when it runs).
         pub const AlterSequence = struct { slot: usize, options: sequence.Options, ownership: ?sequence.Ownership = null,
             /// RENAME TO (RenameRelation on a sequence).
-            rename: ?V.Name = null };
+            rename: ?V.Name = null,
+            /// SET LOGGED 'p' | SET UNLOGGED 'u' (0: unchanged).
+            persistence: u8 = 0 };
 
         pub const CreateSequence = struct { name: V.Name, namespace: u32, spec: sequence.Spec, ownership: sequence.Ownership = .{} };
 
@@ -25557,7 +25559,8 @@ pub fn Binder(comptime config: types.Config) type {
                         return described;
                     }
                     if (create.options.unknown_type_len != 0) try sequenceTypeExists(context, create.options);
-                    const spec = try sequence.resolveDescribed(create.options, context.report, false);
+                    var spec = try sequence.resolveDescribed(create.options, context.report, false);
+                    spec.persistence = create.persistence;
                     const ownership: sequence.Ownership = if (create.owned_by) |*owned_by| try sequenceOwnership(context, owned_by, namespace) else .{};
                     return setBound(bound, .create_sequence, .{ .name = name, .namespace = namespace, .spec = spec, .ownership = ownership });
                 },
@@ -25944,7 +25947,7 @@ pub fn Binder(comptime config: types.Config) type {
                         };
                         return fail(context, error.WrongObjectType).message("cannot open relation \"{s}\"", .{context.tables[found.slot].name.slice()}).detail("This operation is not supported for {s}.", .{noun}).raise();
                     }
-                    var sequence_binding: AlterSequence = .{ .slot = found.slot, .options = alter.options };
+                    var sequence_binding: AlterSequence = .{ .slot = found.slot, .options = alter.options, .persistence = alter.persistence };
                     if (alter.rename) |ident| sequence_binding.rename = toName(context, ident);
                     if (alter.owned_by) |*owned_by| sequence_binding.ownership = try sequenceOwnership(context, owned_by, null);
                     return setBound(bound, .alter_sequence, sequence_binding);
