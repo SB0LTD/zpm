@@ -4911,6 +4911,11 @@ pub fn Storage(comptime config: types.Config) type {
                 if (new_versions < versions or new_versions <= new_rows) return error.VersionCapacity;
                 if (try acquireGrowth(table, pool, new_rows, new_versions, hashCapacity(table))) |found| break found;
                 if (rows_step == rows_needed and versions_step == versions_needed) {
+                    // No piece fits even the smallest step at the policy's
+                    // version proportion: a table past half the arena has
+                    // no room for a second block its size. More row slots
+                    // may still come from version slots it never used.
+                    if (rows_needed != 0) if (try acquireLean(table, pool, old_rows, rows_needed, versions)) |found| break found;
                     pool.refused += 1;
                     return error.VersionCapacity;
                 }
@@ -4919,6 +4924,31 @@ pub fn Storage(comptime config: types.Config) type {
             };
             moveBank(table, pool, &growth, deferred);
             pool.grown += 1;
+        }
+
+        /// The blocks of a table gaining row slots when memory is short for
+        /// the policy's version proportion: its versions shrink to the ones
+        /// it has used (version_high: versions keep their positions, and the
+        /// free list holds only slots below it) plus two per new row slot,
+        /// so a block whose version slots mostly sat unused (WhatsApp's
+        /// event_config: 46,080 versions, 15,360 used) moves into a smaller
+        /// one. Row slots grow by a quarter, less when that does not fit,
+        /// never below `rows_needed`. Null when no such block saves memory
+        /// or fits; the versions grow back later as the policy has them.
+        fn acquireLean(table: *const Table, pool: *BankPool, old_rows: usize, rows_needed: usize, versions: usize) Error!?Growth {
+            const limit = @max(pool.policy.max_rows, old_rows);
+            var step: usize = @max(rows_needed, old_rows / 4);
+            while (true) {
+                const new_rows = @min(old_rows + step, limit);
+                if (new_rows <= old_rows) return null;
+                var new_versions = @max(versions, table.version_high + 2 * (new_rows - old_rows));
+                new_versions = @min(@max(new_versions, new_rows + 1), 0x7fffffff);
+                if (new_versions < table.versions.len) {
+                    if (try acquireGrowth(table, pool, new_rows, new_versions, hashCapacity(table))) |found| return found;
+                }
+                if (step == rows_needed) return null;
+                step = @max(rows_needed, step / 2);
+            }
         }
 
         /// Copies a table into its grown blocks and lets the old ones go.
