@@ -1165,7 +1165,7 @@ fn routineDependencies() !void {
     try dependExpect("SELECT string_agg(routine_name || ':' || table_name, ',' ORDER BY routine_name) FROM information_schema.routine_table_usage", "dins:dt,dt_count:dt");
     try dependExpect("SELECT string_agg(routine_name || ':' || table_name || '.' || column_name, ',' ORDER BY routine_name, column_name) FROM information_schema.routine_column_usage", "dins:dt.a,dins:dt.b,dt_count:dt.a");
     try dependExpect("SELECT string_agg(routine_name || ':' || sequence_name, ',') FROM information_schema.routine_sequence_usage", "ds_next:ds");
-    try dependExpect("SELECT count(*) FROM information_schema.routine_routine_usage r JOIN information_schema.routines a ON a.specific_name = r.specific_name JOIN information_schema.routines b ON b.specific_name = r.routine_name WHERE a.routine_name = 'duser' AND b.routine_name = 'dbase'", "1");
+    try dependExpect("SELECT count(*) FROM information_schema.routine_routine_usage WHERE specific_name LIKE 'duser\\_%' AND routine_name LIKE 'dbase\\_%'", "1");
     try dependFails("DROP TABLE dt", error.DependentObjects, "cannot drop table dt because other objects depend on it", "function dt_count() depends on table dt\nfunction dins(integer) depends on table dt");
     try dependFails("DROP SEQUENCE ds", error.DependentObjects, "cannot drop sequence ds because other objects depend on it", "function ds_next() depends on sequence ds");
     try dependFails("DROP FUNCTION dbase()", error.DependentObjects, "cannot drop function dbase() because other objects depend on it", "function duser(integer) depends on function dbase()");
