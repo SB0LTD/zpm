@@ -14126,7 +14126,7 @@ pub fn Binder(comptime config: types.Config) type {
         fn reloptionInt(text: []const u8) ?i64 {
             const trimmed = std.mem.trim(u8, text, " \t\n\r");
             if (trimmed.len == 0) return null;
-            if (std.fmt.parseInt(i32, trimmed, 0)) |value| return value else |_| {}
+            if (std.fmt.parseInt(i32, trimmed, 0)) |parsed| return parsed else |_| {}
             const float = std.fmt.parseFloat(f64, trimmed) catch return null;
             if (std.math.isNan(float)) return null;
             const rounded = @round(float);
