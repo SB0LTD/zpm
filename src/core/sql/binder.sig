@@ -19316,10 +19316,10 @@ pub fn Binder(comptime config: types.Config) type {
             const body = &context.pool.queries[cte.query];
             if (q.recursive and body.set_op == .@"union") {
                 // PostgreSQL refuses ORDER BY, OFFSET, LIMIT and FOR UPDATE on a
-                // recursive body (checkWellFormedRecursion). Elsewhere (SQLite)
+                // recursive body (checkWellFormedRecursion). With SQLite semantics
                 // ORDER BY and FETCH ... WITH TIES are refused and LIMIT / OFFSET
                 // bind below with SQLite's meaning (lang_with.html).
-                if (context.dialect == .postgres) try recursiveClauses(context, body) else {
+                if (!context.session.sqlite_semantics) try recursiveClauses(context, body) else {
                     if (body.order_count != 0) return fail(context, error.UnsupportedStatement).message("ORDER BY in a recursive query is not implemented", .{}).raise();
                     if (body.with_ties) return fail(context, error.UnsupportedStatement).message("FETCH ... WITH TIES in a recursive query is not implemented", .{}).raise();
                 }

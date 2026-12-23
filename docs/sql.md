@@ -406,8 +406,10 @@ else is bound into statement-scoped plans (`Config.subqueries` query blocks,
   (`non-recursive UNION [ALL] recursive`) iterates over the previous step's
   rows until a step adds none (UNION drops rows already produced).
   LIMIT / OFFSET on the recursive body (`... UNION ALL SELECT ... FROM c
-  LIMIT n OFFSET m`) follow SQLite (lang_with.html, a superset: PostgreSQL
-  refuses them): the counts (constants, expressions or parameters) are
+  LIMIT n OFFSET m`) are refused as in PostgreSQL ("LIMIT / OFFSET in a
+  recursive query is not implemented", 0A000) unless the embedder turned on
+  `Database.setSqliteSemantics(true)` (a libsqlite3); then they follow SQLite
+  (lang_with.html): the counts (constants, expressions or parameters) are
   evaluated once per execution, the recursion stops once m + n rows were
   made, and the first m rows feed the recursion but are not output (LIMIT 0:
   no rows). ORDER BY on the recursive body (SQLite's queue order), FETCH ...

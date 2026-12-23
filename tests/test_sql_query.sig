@@ -371,8 +371,8 @@ fn joins() !void {
     try rejects(&db, &r, "SELECT n FROM t UNION SELECT k FROM w ORDER BY n + 1", error.UnsupportedStatement);
 }
 
-/// LIMIT / OFFSET on a WITH RECURSIVE body (SQLite's recursive-CTE LIMIT,
-/// a superset of PostgreSQL, which refuses it): the recursion stops once
+/// LIMIT / OFFSET on a WITH RECURSIVE body with sqlite_semantics on
+/// (SQLite's recursive-CTE LIMIT; PostgreSQL, the default, refuses it): the recursion stops once
 /// OFFSET + LIMIT rows were made and the rows after OFFSET are the CTE's.
 /// Expressions and parameters are evaluated once per execution. ORDER BY
 /// there (SQLite's queue order), WITH TIES and SEARCH / CYCLE with a LIMIT
@@ -381,6 +381,11 @@ fn recursiveLimits() !void {
     var db: DB = .{};
     var r: DB.Result = .{};
     try base(&db, &r);
+    // PostgreSQL's refusals by default (with.sql, 0A000).
+    try rejects(&db, &r, "WITH RECURSIVE c(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM c LIMIT 3) SELECT i FROM c", error.UnsupportedStatement);
+    try rejects(&db, &r, "WITH RECURSIVE c(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM c LIMIT 10 OFFSET 1) SELECT i FROM c", error.UnsupportedStatement);
+    // An embedder's libsqlite3 turns on SQLite's meaning.
+    db.setSqliteSemantics(true);
     // Constant LIMIT: an unbounded recursion ends after 3 rows.
     try expect(&db, &r, "WITH RECURSIVE c(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM c LIMIT 3) SELECT i FROM c ORDER BY i", "0;1;2");
     // An expression LIMIT (was ignored: the recursion filled the workspace).

@@ -114,6 +114,10 @@ pub const Session = struct {
     /// The longest out-of-line value a statement may build (value-heap
     /// lane, B12 wave 7); 0 leaves Config.max_value_bytes.
     max_value_bytes: usize = 0,
+    /// SQLite's meaning where it differs from PostgreSQL (an embedder's
+    /// libsqlite3, e.g. Galaxy's): LIMIT / OFFSET on a recursive WITH
+    /// body stop the recursion. Off: PostgreSQL's refusals.
+    sqlite_semantics: bool = false,
     /// Values of $1..$n while an EXECUTEd SQL prepared statement runs
     /// ([Config.statement_parameters]Cell of the Database; tx-session lane).
     params: ?*const anyopaque = null,
