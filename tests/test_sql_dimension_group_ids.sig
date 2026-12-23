@@ -13,8 +13,8 @@ var assertions:usize=0;const n=513;
 fn check(ok:bool) !void {assertions+=1;if(!ok){std.debug.print("dimension IDs assertion {d}\n",.{assertions});return error.DimensionGroupContract;}}
 fn same() !void {
     try check(fr.row_count==sr.row_count and fr.column_count==sr.column_count);
-    for(fr.rows[0..fr.row_count],sr.rows[0..sr.row_count]) |a,b| for(0..fr.column_count) |i| {
-        const x=a.cells[i];const y=b.cells[i];try check(std.meta.activeTag(x)==std.meta.activeTag(y));
+    for (0..fr.row_count,0..sr.row_count) |a_index, b_index| for(0..fr.column_count) |i| {
+        const x=fr.row(a_index)[i];const y=sr.row(b_index)[i];try check(std.meta.activeTag(x)==std.meta.activeTag(y));
         switch(x){.null_value=>{},.integer=>|v|try check(v==y.integer),.text=>|v|try check(std.mem.eql(u8,v.slice(),y.text.slice())),
             .numeric=>|v|try check(v.coef()==y.numeric.coef() and v.dscale==y.numeric.dscale and v.negative==y.numeric.negative and v.special==y.numeric.special),else=>return error.UnexpectedCell}
     };
@@ -27,7 +27,7 @@ fn reject(source:[]const u8,wanted:sql.Error) !void {
     const before=fr;
     if(fast.execute(source,&fr)) |_| return error.ExpectedFailure else |err| try check(err==wanted);
     try check(fr.row_count==before.row_count and fr.column_count==before.column_count);
-    for(fr.rows[0..fr.row_count],before.rows[0..before.row_count]) |a,b| for(0..fr.column_count) |i| try check(Fast.compareCells(&a.cells[i],&b.cells[i])==0);
+    for (0..fr.row_count,0..before.row_count) |a_index, b_index| for(0..fr.column_count) |i| try check(Fast.compareCells(&fr.row(a_index)[i],&before.row(b_index)[i])==0);
 }
 const query="SELECT cu.segment,f.discount,COUNT(*),COUNT(f.quantity),SUM(f.quantity),CAST(SUM(f.amount) AS TEXT),COUNT(f.note) FROM fact f JOIN customers cu ON cu.id=f.customer GROUP BY cu.segment,f.discount ORDER BY cu.segment NULLS FIRST,f.discount NULLS FIRST";
 const rollup_select="SELECT cu.segment,f.discount,GROUPING(cu.segment,f.discount),COUNT(*),COUNT(f.quantity),SUM(f.quantity),CAST(SUM(f.amount) AS TEXT),AVG(f.quantity) FROM fact f JOIN customers cu ON cu.id=f.customer";
@@ -49,7 +49,7 @@ fn model() !void {
     }
     var at:usize=0;var text:[128]u8=undefined;
     for(0..5) |group| for(0..6) |discount| {
-        if(rows[group][discount]==0) continue;const c=fr.rows[at].cells;at+=1;
+        if(rows[group][discount]==0) continue;const c=fr.row(at);at+=1;
         if(group==0) try check(c[0]==.null_value) else try check(std.mem.eql(u8,c[0].text.slice(),switch(group){1=>"a",2=>"b",3=>"c",4=>"d",else=>unreachable}));
         if(discount==0) try check(c[1]==.null_value) else try check(c[1].integer==@as(i64,@intCast(discount))-3);
         try check(c[2].integer==rows[group][discount] and c[3].integer==nq[group][discount] and c[6].integer==nn[group][discount]);
@@ -94,8 +94,8 @@ pub fn main() !void {
     try execute(rollup_select++rollup_group++" HAVING COUNT(*)>1"++rollup_order++" LIMIT 12 OFFSET 1");
     try check(fr.row_count==12 and fast.workspace.query.stream_stats.dimension_rollup_plans==1);
     try execute(rollup_select++" AND cu.enabled<0"++rollup_group++rollup_order);
-    try check(fr.row_count==1 and fr.rows[0].cells[2].integer==3 and fr.rows[0].cells[3].integer==0);
-    try check(fr.rows[0].cells[5]==.null_value and fr.rows[0].cells[7]==.null_value and fast.workspace.query.stream_stats.dimension_rollup_plans==1);
+    try check(fr.row_count==1 and fr.row(0)[2].integer==3 and fr.row(0)[3].integer==0);
+    try check(fr.row(0)[5]==.null_value and fr.row(0)[7]==.null_value and fast.workspace.query.stream_stats.dimension_rollup_plans==1);
     try execute(rollup_select++" GROUP BY ROLLUP(f.discount,cu.segment)"++rollup_order);
     try check(fast.workspace.query.stream_stats.dimension_rollup_plans==0);
     try execute(rollup_select++" WHERE f.id<100"++rollup_group++rollup_order);
@@ -143,7 +143,7 @@ pub fn main() !void {
     used=0;try fast.executeChanges("UPDATE customers SET segment='a' WHERE id=1",&fr,&record,&used,null,null);try slow.execute("UPDATE customers SET segment='a' WHERE id=1",&sr);
     var replay:Fast.ReplayScratch=.{};try twin.applyChangeRecord(record[0..used],&replay);try execute(query);try twin.execute(query,&tr);
     try check(fr.row_count==tr.row_count);
-    for(fr.rows[0..fr.row_count],tr.rows[0..tr.row_count]) |a,b| for(0..fr.column_count) |i| try check(Fast.compareCells(&a.cells[i],&b.cells[i])==0);
+    for (0..fr.row_count,0..tr.row_count) |a_index, b_index| for(0..fr.column_count) |i| try check(Fast.compareCells(&fr.row(a_index)[i],&tr.row(b_index)[i])==0);
     var control:sql.ExecutionControl=.{.max_work=100};fast.session.control=&control;try reject(query,error.QueryWorkLimit);fast.session.control=null;
     for([_]bool{false,true}) |facts| {
         var cancel:Cancel=.{.facts=facts};control=.{.context=&cancel,.poll=Cancel.poll,.poll_interval=1};fast.workspace.query.stream_stats=.{};fast.session.control=&control;
@@ -164,14 +164,14 @@ pub fn main() !void {
     var constrained:Fast.ReadContext=.{};constrained.workspace.query.refs=&short_refs;
     try constrained.execute(&fast,query,.{.csn=fast.csn},&fr);try slow.execute(query,&sr);try same();try check(constrained.workspace.query.stream_stats.dimension_group_plans==0);
     try execute("UPDATE fact SET discount=NULL,amount=NULL,quantity=NULL,note=NULL");try execute(query);
-    for(fr.rows[0..fr.row_count]) |row| try check(row.cells[1]==.null_value and row.cells[2].integer>0 and row.cells[3].integer==0 and row.cells[4]==.null_value and row.cells[5]==.null_value and row.cells[6].integer==0);
+    for (0..fr.row_count) |row_index| try check(fr.row(row_index)[1]==.null_value and fr.row(row_index)[2].integer>0 and fr.row(row_index)[3].integer==0 and fr.row(row_index)[4]==.null_value and fr.row(row_index)[5]==.null_value and fr.row(row_index)[6].integer==0);
     try check(fast.workspace.query.stream_stats.dimension_group_plans==1);
     try check(fast.workspace.query.stream_stats.narrow_dimension_group_plans == 1);
     try execute("DELETE FROM customers WHERE id=3");try execute(query);
     try execute("INSERT INTO customers VALUES(3,'a',1)");try execute(query);
     try execute(rollup_query);try check(fast.workspace.query.stream_stats.dimension_rollup_plans==1);
     try execute("DELETE FROM fact");try execute(query);try check(fr.row_count==0);
-    try execute(rollup_query);try check(fr.row_count==1 and fr.rows[0].cells[2].integer==3 and fr.rows[0].cells[3].integer==0);
+    try execute(rollup_query);try check(fr.row_count==1 and fr.row(0)[2].integer==3 and fr.row(0)[3].integer==0);
     try check(fast.workspace.query.stream_stats.dimension_rollup_plans==0);
     for([_][]const u8{"9223372036854775807","-9223372036854775808"}) |key| {
         try execute("DROP TABLE fact");try execute("DROP TABLE customers");
@@ -180,7 +180,7 @@ pub fn main() !void {
         try execute(try std.fmt.bufPrint(&text,"INSERT INTO customers VALUES({s},'a',1)",.{key}));
         try execute(try std.fmt.bufPrint(&text,"INSERT INTO fact VALUES(1,{s},{s},9223372036854775807,1,NULL),(2,{s},{s},9223372036854775807,1,NULL)",.{key,key,key,key}));
         try execute(query);try check(fast.workspace.query.stream_stats.dimension_group_plans==1 and fr.row_count==1);
-        try check(std.mem.eql(u8,fr.rows[0].cells[5].text.slice(),"18446744073709551614"));
+        try check(std.mem.eql(u8,fr.row(0)[5].text.slice(),"18446744073709551614"));
     }
     try execute("INSERT INTO customers VALUES(9223372036854775807,'b',NULL)");
     try execute("INSERT INTO fact VALUES(3,9223372036854775807,9223372036854775807,1,2,'x')");

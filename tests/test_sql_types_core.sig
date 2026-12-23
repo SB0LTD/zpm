@@ -54,7 +54,7 @@ fn shown(source: []const u8, expected: []const u8) !void {
                 out[at] = '|';
                 at += 1;
             }
-            const cell = &result.rows[index].cells[column];
+            const cell = &result.row(index)[column];
             var buffer: [Io.format_bytes]u8 = undefined;
             const text = if (cell.* == .null_value) "NULL" else try Io.format(cell, false, &db.session, &buffer);
             @memcpy(out[at..][0..text.len], text);
@@ -163,8 +163,8 @@ fn replay(statements: []const []const u8, query: []const u8) !void {
         try check(result.column_typmods[column] == expected.column_typmods[column]);
     }
     for (0..result.row_count) |index| for (0..result.column_count) |column| {
-        const a = &expected.rows[index].cells[column];
-        const b = &result.rows[index].cells[column];
+        const a = &expected.row(index)[column];
+        const b = &result.row(index)[column];
         try check(std.meta.activeTag(a.*) == std.meta.activeTag(b.*) and DB.compareCells(a, b) == 0);
         var x: [Io.format_bytes]u8 = undefined;
         var y: [Io.format_bytes]u8 = undefined;
@@ -289,10 +289,10 @@ fn character() !void {
     // Wire: OIDs/typlen, text and binary send, binary receive and parameters.
     try check(Wire.oid(.varchar) == 1043 and Wire.oid(.bpchar) == 1042 and Wire.length(.varchar) == -1 and Wire.length(.bpchar) == -1);
     try exec("SELECT 'ab'::varchar(4), 'ab'::char(4)");
-    try sendText(&result.rows[0].cells[0], "ab");
-    try sendText(&result.rows[0].cells[1], "ab  ");
-    try sendBinary(&result.rows[0].cells[0], .varchar, "ab");
-    try sendBinary(&result.rows[0].cells[1], .bpchar, "ab  ");
+    try sendText(&result.row(0)[0], "ab");
+    try sendText(&result.row(0)[1], "ab  ");
+    try sendBinary(&result.row(0)[0], .varchar, "ab");
+    try sendBinary(&result.row(0)[1], .bpchar, "ab  ");
     try receive("x y", .varchar, "x y");
     try receive("pad ", .bpchar, "pad ");
     try literal("it's", 1043, 0, "'it''s'::varchar");
@@ -381,8 +381,8 @@ fn uuid() !void {
     try check(Wire.oid(.uuid) == 2950 and Wire.length(.uuid) == 16);
     try exec("SELECT 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid");
     const binary = [_]u8{ 0xa0, 0xee, 0xbc, 0x99, 0x9c, 0x0b, 0x4e, 0xf8, 0xbb, 0x6d, 0x6b, 0xb9, 0xbd, 0x38, 0x0a, 0x11 };
-    try sendText(&result.rows[0].cells[0], canonical);
-    try sendBinary(&result.rows[0].cells[0], .uuid, &binary);
+    try sendText(&result.row(0)[0], canonical);
+    try sendBinary(&result.row(0)[0], .uuid, &binary);
     try receive(&binary, .uuid, canonical);
     try literal(&binary, 2950, 1, "'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid");
     try literal(canonical, 2950, 0, "'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid");
@@ -454,15 +454,15 @@ fn bytea() !void {
     var source: [400]u8 = undefined;
     const twice = try std.fmt.bufPrint(&source, "SELECT '{s}'::bytea || '{s}'::bytea", .{ hex, hex });
     try exec(twice);
-    try check(result.rows[0].cells[0] == .bytea and result.rows[0].cells[0].bytea.len == 96);
+    try check(result.row(0)[0] == .bytea and result.row(0)[0].bytea.len == 96);
     const thrice = try std.fmt.bufPrint(&source, "SELECT '{s}'::bytea || '{s}'::bytea || '{s}'::bytea", .{ hex, hex, hex });
     try rejects(thrice, error.TextCapacity);
 
     // Wire: raw bytes in binary, hex in text and in received COPY text.
     try check(Wire.oid(.bytea) == 17 and Wire.length(.bytea) == -1);
     try exec("SELECT '\\x00ff5c27'::bytea");
-    try sendText(&result.rows[0].cells[0], "\\x00ff5c27");
-    try sendBinary(&result.rows[0].cells[0], .bytea, "\x00\xff\\'");
+    try sendText(&result.row(0)[0], "\\x00ff5c27");
+    try sendBinary(&result.row(0)[0], .bytea, "\x00\xff\\'");
     try receive("\x00\xff\\'", .bytea, "\\x00ff5c27");
     try receive("", .bytea, "\\x");
     try literal("\x00\xff", 17, 1, "'\\x00ff'::bytea");
@@ -575,10 +575,10 @@ fn time() !void {
     try exec("SELECT '12:34:56'::time, '12:34:56+05:30'::timetz");
     const time_bytes = [_]u8{ 0, 0, 0, 0x0a, 0x8b, 0xda, 0x1c, 0x00 };
     const timetz_bytes = time_bytes ++ [_]u8{ 0xff, 0xff, 0xb2, 0xa8 };
-    try sendText(&result.rows[0].cells[0], "12:34:56");
-    try sendBinary(&result.rows[0].cells[0], .time, &time_bytes);
-    try sendText(&result.rows[0].cells[1], "12:34:56+05:30");
-    try sendBinary(&result.rows[0].cells[1], .timetz, &timetz_bytes);
+    try sendText(&result.row(0)[0], "12:34:56");
+    try sendBinary(&result.row(0)[0], .time, &time_bytes);
+    try sendText(&result.row(0)[1], "12:34:56+05:30");
+    try sendBinary(&result.row(0)[1], .timetz, &timetz_bytes);
     try receive(&time_bytes, .time, "12:34:56");
     try receive(&timetz_bytes, .timetz, "12:34:56+05:30");
     try literal(&time_bytes, 1083, 1, "'12:34:56'::time");
@@ -675,15 +675,15 @@ fn bit() !void {
     try exec("DROP TABLE bits");
     // Capacity: Config.text_bytes * 8 bits per value.
     try exec("SELECT 5::bit(1024)");
-    try check(result.rows[0].cells[0] == .bits and result.rows[0].cells[0].bits.len == 1024);
+    try check(result.row(0)[0] == .bits and result.row(0)[0].bits.len == 1024);
     try rejects("SELECT 5::bit(1025)", error.TextCapacity);
 
     // Wire: i32 bit length then the packed bits (zero padded).
     try check(Wire.oid(.bit) == 1560 and Wire.oid(.varbit) == 1562 and Wire.length(.bit) == -1 and Wire.length(.varbit) == -1);
     try exec("SELECT B'101', '1000000011'::varbit");
-    try sendText(&result.rows[0].cells[0], "101");
-    try sendBinary(&result.rows[0].cells[0], .bit, &.{ 0, 0, 0, 3, 0xa0 });
-    try sendBinary(&result.rows[0].cells[1], .varbit, &.{ 0, 0, 0, 10, 0x80, 0xc0 });
+    try sendText(&result.row(0)[0], "101");
+    try sendBinary(&result.row(0)[0], .bit, &.{ 0, 0, 0, 3, 0xa0 });
+    try sendBinary(&result.row(0)[1], .varbit, &.{ 0, 0, 0, 10, 0x80, 0xc0 });
     try receive(&.{ 0, 0, 0, 3, 0xbf }, .bit, "101");
     try receive(&.{ 0, 0, 0, 0 }, .varbit, "");
     try literal(&.{ 0, 0, 0, 3, 0xa0 }, 1560, 1, "'101'::varbit");
@@ -776,8 +776,8 @@ fn moneyType() !void {
     // Wire: i64 cents.
     try check(Wire.oid(.money) == 790 and Wire.length(.money) == 8);
     try exec("SELECT '-1234.56'::money");
-    try sendText(&result.rows[0].cells[0], "-$1,234.56");
-    try sendBinary(&result.rows[0].cells[0], .money, &.{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 0x1d, 0xc0 });
+    try sendText(&result.row(0)[0], "-$1,234.56");
+    try sendBinary(&result.row(0)[0], .money, &.{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 0x1d, 0xc0 });
     try receive(&.{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 0x1d, 0xc0 }, .money, "-$1,234.56");
     try literal(&.{ 0, 0, 0, 0, 0, 0, 0, 100 }, 790, 1, "'$1.00'::money");
     try literal("$1,000.00", 790, 0, "'$1,000.00'::money");

@@ -53,7 +53,7 @@ fn same() !void {
         try check(std.mem.eql(u8, result.column_names[column].slice(), expected.column_names[column].slice()));
     }
     for (0..expected.row_count) |row| for (0..expected.column_count) |column| {
-        try check(DB.compareCells(&result.rows[row].cells[column], &expected.rows[row].cells[column]) == 0);
+        try check(DB.compareCells(&result.row(row)[column], &expected.row(row)[column]) == 0);
     };
 }
 
@@ -123,7 +123,7 @@ pub fn main() !void {
     try reference(materialize ++ nulls);
     try db.execute(select ++ nulls, &result);
     try same();
-    for (result.rows[0..result.row_count]) |row| try check(row.cells[3] == .null_value);
+    for (0..result.row_count) |row_index| try check(result.row(row_index)[3] == .null_value);
 
     const hidden = " ORDER BY f.store DESC,f.id LIMIT 9";
     try reference(materialize ++ hidden);
@@ -146,7 +146,7 @@ pub fn main() !void {
 
     try db.execute("PREPARE joined(INT) AS " ++ select ++ " WHERE f.id=$1 ORDER BY f.amount LIMIT 1", &result);
     try db.execute("EXECUTE joined(17)", &result);
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == 17);
+    try check(result.row_count == 1 and result.row(0)[0].integer == 17);
     // A primary key fixed by WHERE reads that one row and joins from it
     // (planner lane, binder sourceKey); no scan operator runs.
     try check(db.workspace.query.stream_stats.joined_topk_plans == 1 or db.workspace.query.read_stats.key_probes == 1);
@@ -184,7 +184,7 @@ pub fn main() !void {
     try check(result.row_count > 1 and db.workspace.query.stream_stats.joined_projection_plans == 0);
     try db.execute("CREATE SEQUENCE joined_seq", &result);
     try db.execute("SELECT nextval('joined_seq'),f.id" ++ from ++ " WHERE f.id=17 ORDER BY f.id LIMIT 1", &result);
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == 1);
+    try check(result.row_count == 1 and result.row(0)[0].integer == 1);
     try check(db.workspace.query.stream_stats.joined_projection_plans == 0);
     try reject("SELECT 10/(f.id-f.id)" ++ from ++ " WHERE f.id=17 LIMIT 1", error.DivisionByZero);
     try check(db.workspace.query.stream_stats.joined_projection_plans == 0);

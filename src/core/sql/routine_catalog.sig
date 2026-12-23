@@ -30,7 +30,9 @@
 //!       (PostgreSQL's bits: 1 ROW, 2 BEFORE, 4 INSERT, 8 DELETE, 16 UPDATE,
 //!       32 TRUNCATE, 64 INSTEAD), column_count u8 + column indexes u8
 //!       (UPDATE OF), WHEN text, nargs u8, arguments text (NUL-terminated
-//!       strings).
+//!       strings). tgtype bit 128 (never a PostgreSQL bit; set only when an
+//!       UPDATE OF column number or count does not fit a byte): column_count
+//!       u16 + column indexes u16. Other triggers keep their bytes.
 //!   64: oid u32, name, table OID u32, event u8 ('2' UPDATE, '3' INSERT,
 //!       '4' DELETE), instead u8, WHERE text (empty: unconditional).
 //!   61 / 63 / 65: oid u32.
@@ -81,6 +83,8 @@ pub const trigger_new_table: u8 = 2;
 pub const trigger_constraint: u8 = 4;
 pub const trigger_deferrable: u8 = 8;
 pub const trigger_initially_deferred: u8 = 16;
+/// Logged tgtype bit 128: UPDATE OF column count and numbers are u16.
+pub const trigger_wide_columns: u8 = 128;
 
 /// PostgreSQL pg_trigger.tgtype bits.
 pub const tg_row: u8 = 1;
@@ -491,7 +495,7 @@ pub fn Catalog(comptime config: types.Config) type {
             tgtype: u8 = 0,
             /// UPDATE OF column indexes (empty: every UPDATE).
             column_count: usize = 0,
-            columns: [config.columns]u8 = @splat(0),
+            columns: [config.columns]types.ColumnNumber(config) = @splat(0),
             when: Text = .{},
             nargs: usize = 0,
             /// NUL-terminated argument strings.
@@ -1165,9 +1169,14 @@ pub fn Catalog(comptime config: types.Config) type {
             try out.name(item.name.slice());
             try out.int(u32, item.table_oid);
             try out.int(u32, item.function_oid);
-            try out.int(u8, item.tgtype);
-            try out.int(u8, @intCast(item.column_count));
-            try out.bytes(item.columns[0..item.column_count]);
+            // Bit 128: 16-bit UPDATE OF column numbers.
+            var wide = item.column_count > 0xff;
+            for (item.columns[0..item.column_count]) |column| wide = wide or column > 0xff;
+            try out.int(u8, item.tgtype | (if (wide) trigger_wide_columns else 0));
+            if (wide) try out.int(u16, @intCast(item.column_count)) else try out.int(u8, @intCast(item.column_count));
+            for (item.columns[0..item.column_count]) |column| {
+                if (wide) try out.int(u16, column) else try out.int(u8, @intCast(column));
+            }
             try out.text(item.when.slice());
             try out.int(u8, @intCast(item.nargs));
             try out.text(item.args[0..item.args_len]);
@@ -1459,14 +1468,17 @@ pub fn Catalog(comptime config: types.Config) type {
             try readName(reader, &out.name);
             out.table_oid = try reader.int(u32);
             out.function_oid = try reader.int(u32);
-            out.tgtype = try reader.int(u8);
-            if (out.tgtype & 0x80 != 0 or out.tgtype & (tg_insert | tg_delete | tg_update | tg_truncate) == 0) return error.InvalidChangeRecord;
-            const count = try reader.int(u8);
+            const tgtype = try reader.int(u8);
+            const wide = tgtype & trigger_wide_columns != 0;
+            out.tgtype = tgtype & ~trigger_wide_columns;
+            if (out.tgtype & (tg_insert | tg_delete | tg_update | tg_truncate) == 0) return error.InvalidChangeRecord;
+            const count: u16 = if (wide) try reader.int(u16) else try reader.int(u8);
             if (count > config.columns) return error.InvalidChangeRecord;
             out.column_count = count;
             for (0..count) |index| {
-                out.columns[index] = try reader.int(u8);
-                if (out.columns[index] >= config.columns) return error.InvalidChangeRecord;
+                const column: u16 = if (wide) try reader.int(u16) else try reader.int(u8);
+                if (column >= config.columns) return error.InvalidChangeRecord;
+                out.columns[index] = @intCast(column);
             }
             out.when.len = try readText(reader, &out.when.bytes);
             out.nargs = try reader.int(u8);

@@ -152,7 +152,7 @@ const Client = struct {
         var buffer: [128]u8 = undefined;
         const text = try std.fmt.bufPrint(&buffer, "SELECT count(*) FROM {s}", .{table});
         _ = try self.query(text);
-        return self.session.result.rows[0].cells[0].integer;
+        return self.session.result.row(0)[0].integer;
     }
 
     /// Sends one CopyData message whole and returns the reply.
@@ -217,7 +217,7 @@ fn forceQuotes(client: *Client, out: []u8) !void {
     const never_run = try client.query("COPY (SELECT nextval('copy_quote_seq') AS present) TO STDOUT (FORMAT CSV, FORCE_QUOTE (missing))");
     try check(equal(sqlstate(never_run) orelse "", "42703"));
     _ = try client.query("SELECT nextval('copy_quote_seq')");
-    try check(client.session.result.row_count == 1 and client.session.result.rows[0].cells[0].integer == 10);
+    try check(client.session.result.row_count == 1 and client.session.result.row(0)[0].integer == 10);
     _ = try client.query("DROP SEQUENCE copy_quote_seq");
 }
 
@@ -299,8 +299,8 @@ fn protocol() !void {
     try check(equal(tagOf(bytes).?, "COPY 3") and readyStatus(bytes).? == 'I');
     _ = try a.query("SELECT id, label, n, d FROM t ORDER BY id");
     const r = &a.session.result;
-    try check(r.row_count == 3 and equal(r.rows[2].cells[1].text.slice(), "three") and r.rows[1].cells[1] == .null_value);
-    try check(r.rows[0].cells[2].integer == 1 and r.rows[2].cells[2].integer == 3 and equal(r.rows[0].cells[3].text.slice(), "dflt"));
+    try check(r.row_count == 3 and equal(r.row(2)[1].text.slice(), "three") and r.row(1)[1] == .null_value);
+    try check(r.row(0)[2].integer == 1 and r.row(2)[2].integer == 3 and equal(r.row(0)[3].text.slice(), "dflt"));
     try quiet(store);
 
     // CSV with HEADER and quotes.
@@ -309,9 +309,9 @@ fn protocol() !void {
     bytes = try a.done();
     try check(equal(tagOf(bytes).?, "COPY 2"));
     _ = try a.query("SELECT label FROM t WHERE id = 10");
-    try check(equal(a.session.result.rows[0].cells[0].text.slice(), "x,\"y\""));
+    try check(equal(a.session.result.row(0)[0].text.slice(), "x,\"y\""));
     _ = try a.query("SELECT label FROM t WHERE id = 11");
-    try check(a.session.result.rows[0].cells[0] == .null_value);
+    try check(a.session.result.row(0)[0] == .null_value);
 
     // Binary: header, one tuple, trailer.
     _ = try a.handle(frame(&message, 'Q', "COPY t (id, label) FROM STDIN (FORMAT binary)\x00"));
@@ -327,7 +327,7 @@ fn protocol() !void {
     bytes = try a.done();
     try check(equal(tagOf(bytes).?, "COPY 1"));
     _ = try a.query("SELECT label FROM t WHERE id = 20");
-    try check(equal(a.session.result.rows[0].cells[0].text.slice(), "bin"));
+    try check(equal(a.session.result.row(0)[0].text.slice(), "bin"));
     // A wrong field count is 22P04; an int4 field of 2 bytes is 22P03.
     _ = try a.handle(frame(&message, 'Q', "COPY t (id, label) FROM STDIN (FORMAT binary)\x00"));
     bin[20] = 3;
@@ -429,7 +429,7 @@ fn protocol() !void {
     try check(equal(tagOf(bytes).?, "COPY 300"));
     try check(try a.count("narrow") == 300);
     _ = try a.query("SELECT body FROM narrow WHERE id = 299");
-    try check(a.session.result.rows[0].cells[0].text.len == 60 and a.session.result.rows[0].cells[0].text.bytes[59] == 'A');
+    try check(a.session.result.row(0)[0].text.len == 60 and a.session.result.row(0)[0].text.bytes[59] == 'A');
     _ = try a.query("DELETE FROM narrow");
     // A row longer than copy_line_bytes is 54000.
     _ = try a.handle(frame(&message, 'Q', "COPY narrow FROM STDIN\x00"));
@@ -567,7 +567,7 @@ fn protocol() !void {
             try check(reply.consumed == first.len - 13 and reply.written == 0);
             try check((try b.done()).len == 0);
             _ = try a.query("SELECT id FROM o WHERE id >= 4");
-            try check(a.session.result.row_count == 1 and a.session.result.rows[0].cells[0].integer == 5);
+            try check(a.session.result.row_count == 1 and a.session.result.row(0)[0].integer == 5);
         } else {
             try check(reply.consumed == first.len - 13 and reply.written == 0);
             bytes = try b.done();

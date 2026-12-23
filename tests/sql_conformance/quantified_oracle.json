@@ -15,7 +15,7 @@
     ]
   ],
   "matrix_fnv64": "7886b30b421deb63",
-  "contract_sha256": "51dc3c71f320d75471219d54630f16ad41ea3fa49d94b193a6ab10a34debdf8e",
+  "contract_sha256": "760080e9b3b0eb5a837871e07af88d0a71a034008d734bf465513daadeb71513",
   "oracle_script_sha256": "87dd47976ac6226c214f2774b986f3563d308f15bc2f284f0dd5f7d9a08fe59a",
   "hash_encoding": "UTF-8 with LF newlines"
 }

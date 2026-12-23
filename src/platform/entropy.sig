@@ -1,10 +1,14 @@
 //! OS cryptographic entropy into caller-owned buffers (Layer 1).
 //! Windows uses the system-preferred BCrypt RNG. Linux uses getrandom without
 //! GRND_RANDOM/GRND_NONBLOCK, waiting for initialized kernel entropy.
-//! macOS uses libSystem getentropy in at-most-256-byte calls. There is no
+//! macOS uses libSystem getentropy in at-most-256-byte calls. Native SB0
+//! uses the kernel entropy_fill call (sb0/sys.sig), also in 256-byte steps;
+//! a kernel without it reports EntropyUnavailable. There is no
 //! deterministic seed, clock fallback, userspace PRNG or heap allocation.
 const std = @import("std");
 const builtin = @import("builtin");
+/// Named module so one file serves every platform module of an SB0 build.
+const sb0 = if (builtin.os.tag == .sb0) @import("sb0_sys") else struct {};
 const Win = struct {
     extern "bcrypt" fn BCryptGenRandom(?*anyopaque, [*]u8, u32, u32) callconv(.c) i32;
 };
@@ -47,6 +51,9 @@ pub fn fill(output: []u8) Error!void {
                 return error.EntropyUnavailable;
             }
             done += count;
+        } else if (builtin.os.tag == .sb0) {
+            if (!sb0.entropyFill(output[done..])) return error.EntropyUnavailable;
+            done = output.len;
         } else return error.UnsupportedPlatform;
     }
 }

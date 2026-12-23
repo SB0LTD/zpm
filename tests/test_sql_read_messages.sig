@@ -254,14 +254,14 @@ fn nothingLeft() !void {
     // before it, on either entry.
     try fails("SELECT sqrt(a - 10) FROM t", error.InvalidArgumentForPowerFunction, "cannot take square root of a negative number");
     try context.execute(db, "SELECT count(*) FROM t", snapshot.now(), &read);
-    try check(read.rows[0].cells[0].integer == 3 and !context.messages.active and context.errorReport(error.InvalidArgumentForPowerFunction) == null);
+    try check(read.row(0)[0].integer == 3 and !context.messages.active and context.errorReport(error.InvalidArgumentForPowerFunction) == null);
     var connection: Store.Connection = .{ .store = &store, .id = 7, .read_context = &context };
     defer connection.read_context = null;
     try fails("SELECT nope FROM t", error.ColumnNotFound, "column \"nope\" does not exist");
     connection.read_context = &context;
     try context.prepare(db, "SELECT a FROM t WHERE id = 2", snapshot.now());
     try connection.execute("SELECT a FROM t WHERE id = 2", &read);
-    try check(read.rows[0].cells[0].integer == 5 and !context.messages.active and context.errorReport(error.ColumnNotFound) == null);
+    try check(read.row(0)[0].integer == 5 and !context.messages.active and context.errorReport(error.ColumnNotFound) == null);
     // A message longer than the report's storage (message_bytes, 160
     // here) is cut at the same byte on every path: the two reports are the
     // same size.
@@ -339,7 +339,7 @@ fn contextStarts() !void {
     // prepare and run, and a Describe that binds (prepareMode).
     try leaveRefusal();
     try context.execute(db, counted, snapshot.now(), &read);
-    try check(read.rows[0].cells[0].integer == 64 and nothingOfBefore());
+    try check(read.row(0)[0].integer == 64 and nothingOfBefore());
     try leaveRefusal();
     try context.describe(db, counted, snapshot.now(), &read);
     try check(read.column_count == 1 and nothingOfBefore());
@@ -350,7 +350,7 @@ fn contextStarts() !void {
     try workLimited(1);
     try workLimited(2);
     try context.run(&read);
-    try check(read.rows[0].cells[0].integer == 64 and nothingOfBefore());
+    try check(read.row(0)[0].integer == 64 and nothingOfBefore());
     // A Describe served from the bound plan after a run of it failed.
     try workLimited(1);
     try context.describeResult(&read);
@@ -362,7 +362,7 @@ fn contextStarts() !void {
     try context.prepare(db, counted, snapshot.now());
     try check(context.plan_reuses == reuses + 1 and nothingOfBefore());
     try context.run(&read);
-    try check(read.rows[0].cells[0].integer == 64 and nothingOfBefore());
+    try check(read.row(0)[0].integer == 64 and nothingOfBefore());
 
     // A key lookup: bound once (preparePrimaryKey through prepareMode) ...
     try leaveRefusal();
@@ -375,7 +375,7 @@ fn contextStarts() !void {
     try check(try context.preparePrimaryKey(db, key_lookup, snapshot.now(), .smallint));
     try check(context.primary_key_cache_hits == hits + 1 and nothingOfBefore());
     try check(try context.runPrimaryKey(db, snapshot.now(), &inside, &read));
-    try check(read.row_count == 1 and read.rows[0].cells[0].integer == 20 and nothingOfBefore());
+    try check(read.row_count == 1 and read.row(0)[0].integer == 20 and nothingOfBefore());
     // A key outside the column's range fails with the error the statement
     // before was described for: this failure has no description.
     try leaveDescribed();
@@ -396,7 +396,7 @@ fn contextStarts() !void {
     try leaveRefusal();
     endRequest();
     try check(try context.runCachedPrimaryKey(db, key_lookup, snapshot.now(), .smallint, &inside, &read));
-    try check(read.row_count == 1 and read.rows[0].cells[0].integer == 20 and nothingOfBefore());
+    try check(read.row_count == 1 and read.row(0)[0].integer == 20 and nothingOfBefore());
 
     // The retained plan viewed in place (the fused exchange's direct path).
     try leaveDescribed();
@@ -458,7 +458,7 @@ fn storeStarts() !void {
     try leaveDescribed();
     endRequest();
     try check(try connection.executeCachedDetachedPrimaryKey(key_lookup, 21, 2, &read));
-    try check(read.row_count == 1 and read.rows[0].cells[0].integer == 20 and connection.errorReport(stale) == null);
+    try check(read.row_count == 1 and read.row(0)[0].integer == 20 and connection.errorReport(stale) == null);
     try leaveDescribed();
     endRequest();
     const view = (try connection.viewCachedDetachedPrimaryKey(key_lookup, 21, 2, &view_output)) orelse return error.ReadMessagesContractFailed;
@@ -475,7 +475,7 @@ fn storeStarts() !void {
         try check(err == stale and connection.errorReport(err) == null);
     }
     try check(try connection.executeDetachedPrimaryKey(key_lookup, 21, 2, "SELECT v FROM k WHERE id = 2", &read));
-    try check(read.row_count == 1 and read.rows[0].cells[0].integer == 20 and connection.errorReport(stale) == null);
+    try check(read.row_count == 1 and read.row(0)[0].integer == 20 and connection.errorReport(stale) == null);
     endRequest();
     connection.running_statement = false;
 
@@ -514,7 +514,7 @@ fn canceledAtPrepare() !void {
         if (round == 0) {
             // Bound, run and retained by an earlier request.
             try context.execute(db, source, snapshot.now(), &read);
-            try check(read.rows[0].cells[0].integer == 64);
+            try check(read.row(0)[0].integer == 64);
         }
         endRequest();
         const reuses = context.plan_reuses;
@@ -538,7 +538,7 @@ fn canceledAtPrepare() !void {
         endRequest();
         // The next request runs it.
         try context.execute(db, source, snapshot.now(), &read);
-        try check(read.rows[0].cells[0].integer == (if (round == 0) @as(i64, 64) else 63));
+        try check(read.row(0)[0].integer == (if (round == 0) @as(i64, 64) else 63));
     }
 }
 
@@ -601,7 +601,7 @@ fn detachedEndings() !void {
     }
     // The statement after it starts clean.
     try context.execute(db, counted, snapshot.now(), &read);
-    try check(read.rows[0].cells[0].integer == 64 and nothingOfBefore());
+    try check(read.row(0)[0].integer == 64 and nothingOfBefore());
 }
 
 pub fn main(init: std.process.Init) !void {

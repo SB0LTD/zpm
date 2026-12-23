@@ -66,7 +66,7 @@ fn render(target: anytype) ![]const u8 {
                 text_buffer[at] = '|';
                 at += 1;
             }
-            const cell = &target.rows[row].cells[column];
+            const cell = &target.row(row)[column];
             const text = if (cell.* == .null_value) "NULL" else try DB.Io.format(cell, false, DB.Result.default_session, &cell_buffer);
             @memcpy(text_buffer[at..][0..text.len], text);
             at += text.len;
@@ -529,7 +529,7 @@ fn settings() !void {
     try small.savepoint(c, "y");
     if (small.statement(c, "SET a.one = 4", &small_result, .{})) |_| return error.CapacityAccepted else |err| try check(err == error.SessionCapacity);
     try small.statement(c, "SHOW a.one", &small_result, .{});
-    try check(same(small_result.rows[0].cells[0].text.slice(), "3"));
+    try check(same(small_result.row(0)[0].text.slice(), "3"));
     small.abort(c);
 }
 

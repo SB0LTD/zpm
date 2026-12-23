@@ -77,9 +77,9 @@ fn run(source: []const u8, slot: usize) !void {
 
 fn same(a: *const Db.Result, b: *const Db.Result) !void {
     try check(a.row_count == b.row_count and a.column_count == b.column_count);
-    for (a.rows[0..a.row_count], b.rows[0..b.row_count]) |x, y| for (0..a.column_count) |column| {
-        try check(std.meta.activeTag(x.cells[column]) == std.meta.activeTag(y.cells[column]));
-        try check(Db.compareCells(&x.cells[column], &y.cells[column]) == 0);
+    for (0..a.row_count, 0..b.row_count) |x_index, y_index| for (0..a.column_count) |column| {
+        try check(std.meta.activeTag(a.row(x_index)[column]) == std.meta.activeTag(b.row(y_index)[column]));
+        try check(Db.compareCells(&a.row(x_index)[column], &b.row(y_index)[column]) == 0);
     };
 }
 

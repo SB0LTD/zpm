@@ -6,7 +6,7 @@
 //! floor and fails with 54001 "stack depth limit exceeded" instead of
 //! overflowing the native stack, whatever the Config depth limits allow.
 //!
-//! The floor is the lowest address of the thread's stack plus `margin`
+//! The floor is the lowest address of the thread's stack plus `slop`
 //! (PostgreSQL's STACK_DEPTH_SLOP): room for the deepest call chain between
 //! two checks. A thread finds its bounds once, on its first check:
 //! - Windows: GetCurrentThreadStackLimits, for any thread (the main thread,
@@ -35,6 +35,15 @@ const builtin = @import("builtin");
 /// expression() is about 75 KiB). Debug keeps 96 KiB, well inside the 4 MiB
 /// Debug stack gate's headroom (Debug workers run on 16 MiB stacks).
 pub const margin: usize = if (builtin.mode == .debug) 96 * 1024 else 256 * 1024;
+
+/// A large stack keeps a sixteenth of itself free instead when that is more:
+/// wide builds (1,600 stored columns) hold a few stored rows in the frames
+/// between two checks, about 1 MiB, and size their stacks by the same rows
+/// (RamSQL: 25.6 MiB, so 1.6 MiB kept). Stacks up to 4 MiB (1.5 MiB in
+/// Debug) keep `margin`.
+pub fn slop(size: usize) usize {
+    return @max(margin, size / 16);
+}
 
 const unknown: usize = std.math.maxInt(usize);
 const thread_local = switch (builtin.os.tag) {
@@ -84,12 +93,13 @@ pub fn setThreadStack(low: usize, high: usize) void {
     }
     // A known stack with no safe headroom must reject entry, not disable the
     // guard. Subtraction also avoids overflow for caller-provided bounds.
-    if (high - low <= margin) {
+    const keep = slop(high - low);
+    if (high - low <= keep) {
         State.floor = high;
         State.depth_kib = 0;
         return;
     }
-    State.floor = low + margin;
+    State.floor = low + keep;
     State.depth_kib = (high - State.floor) / 1024;
 }
 

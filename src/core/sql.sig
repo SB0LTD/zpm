@@ -151,6 +151,9 @@ pub const Tokenizer = lexer.Tokenizer;
 pub const PostgresStatements = lexer.PostgresStatements;
 pub const Config = types.Config;
 pub const HashLoad = storage.HashLoad;
+/// Coalescing word arena over caller memory (schema memory; also usable
+/// as the RowArenas source of schema-sized typed slots).
+pub const WordArena = @import("sql/schema_arena.sig").Arena;
 /// Caller-backed MVCC storage for PostgreSQL large-object payload pages.
 pub const large_object_pages = @import("sql/large_object_pages.sig");
 pub const large_object_command = @import("sql/large_object_command.sig");
@@ -285,7 +288,10 @@ pub fn Database(comptime config: Config) type {
         config.name_bytes == 0 or config.text_bytes == 0 or config.predicates == 0 or
         config.expr_nodes == 0 or config.expr_depth == 0 or config.transactions == 0)
         @compileError("SQL capacities must be non-zero");
-    if (config.tables > 255 or config.columns > 255 or config.name_bytes > 255) @compileError("SQL catalog capacities must fit change records");
+    // Change records number tables and columns in 16 bits once a schema is
+    // wider than a byte (definition format 10, change_log.sig); names keep
+    // their byte length prefix.
+    if (config.tables > 65534 or config.columns > 65534 or config.name_bytes > 255) @compileError("SQL catalog capacities must fit change records: tables and columns at most 65534, name_bytes at most 255");
     // Node ids are u16 and 0xffff means none (B12 wave 7, LIM-36).
     if (config.expr_nodes > ast.none) @compileError("expr_nodes must be at most 65535: expression node ids are 16-bit");
     // Narrow fields that hold Config-bounded indexes (B12 wave 7, RB-10):
@@ -294,7 +300,12 @@ pub fn Database(comptime config: Config) type {
     if (config.table_constraints > 255 or config.table_indexes > 255) @compileError("table_constraints and table_indexes must be at most 255: change records count them in a byte");
     if (config.routine_args > 64) @compileError("routine_args must be at most 64: cursor arguments are a 64-bit set");
     if (config.ctes > 256 or config.relations > 253 or config.routine_records > 255) @compileError("ctes, relations and routine_records exceed their byte-sized ids");
-    if (config.subqueries >= 0xffff or config.routine_variables >= 0xffff or config.columns * config.subqueries >= 0xffff) @compileError("subqueries, routine_variables and window definitions must fit 16-bit ids");
+    if (config.subqueries >= 0xffff or config.routine_variables >= 0xffff or config.windows >= 0xffff or
+        config.window_key_pool >= 0xffff or config.block_window_keys >= 0xffff) @compileError("subqueries, routine_variables, window definitions and window keys must fit 16-bit ids");
+    if (config.list_keys == 0 or config.block_aggregates == 0) @compileError("list_keys and block_aggregates must be positive");
+    if (config.list_keys + config.block_aggregates >= 0xffff) @compileError("list_keys and block_aggregates must fit 16-bit grouped-row positions (keys, then aggregates)");
+    if (config.windows == 0 or config.block_windows == 0 or config.window_keys == 0 or
+        config.window_key_pool < config.window_keys or config.block_window_keys < config.window_keys) @compileError("window limits: windows, block_windows and window_keys must be positive and each key pool must hold one window's keys");
 
     const V = types.Values(config);
     const S = storage.Storage(config);
@@ -341,6 +352,9 @@ pub fn Database(comptime config: Config) type {
         pub const ActivityVisit = activity.Visit;
         pub const ActivitySignal = activity.Signal;
         pub const ActivityState = activity.State;
+        pub const ServerStats = activity.ServerStats;
+        pub const MemoryRegion = activity.MemoryRegion;
+        pub const MemoryVisit = activity.MemoryVisit;
         pub const Zone = temporal_module.Zone;
         pub const SessionValues = value_module.Session;
         pub const ExecutionControl = types.ExecutionControl;
@@ -500,9 +514,6 @@ pub fn Database(comptime config: Config) type {
         };
 
         pub const Result = struct {
-            pub const ResultRow = if (types.projectionColumns(config) == config.columns) Row else struct {
-                cells: [types.projectionColumns(config)]Cell = @splat(.null_value),
-            };
             /// Value I/O for codecs that only see the result type.
             pub const ValueIo = value_module.Io(config);
 
@@ -525,8 +536,25 @@ pub fn Database(comptime config: Config) type {
             has_nominal_types: bool = false,
             nominal_types: [types.projectionColumns(config)]types.NominalColumnType = undefined,
             values: types.ValueBytes = .{},
-            rows: if (config.external_results) []ResultRow else [types.resultRows(config)]ResultRow = if (config.external_results) &.{} else @splat(.{}),
+            /// The result's rows, row-major at `row_width` cells per row
+            /// (row / rowMut): the cell budget is fixed, the row count is
+            /// not. A statement of N output columns has cells.len / N rows
+            /// (rowCapacity), so a narrow query gets many rows and a wide
+            /// one fewer from the same memory. External-result builds bind
+            /// the cells at run time (bindMemory / bindCells).
+            cells: if (config.external_results) []Cell else [inline_cells]Cell = if (config.external_results) &.{} else @splat(.null_value),
+            /// Cells per row of the statement at hand (setColumns): its
+            /// column count, at least 1.
+            row_width: usize = 1,
+            /// Cells per row that rowBytes, bindMemory and
+            /// default_row_capacity count (Config.result_width, 0 =
+            /// projection_columns).
+            pub const default_width = types.resultWidth(config);
+            /// Rows at default_width of an inline result (Config.result_rows).
             pub const default_row_capacity = types.resultRows(config);
+            const inline_cells = default_row_capacity * default_width;
+            /// Bytes of one row at default_width.
+            pub const default_row_bytes = default_width * @sizeOf(Cell);
             pub const external_rows = config.external_results;
             pub const value_bytes = types.catalogValueBytes(config) / 2;
             /// Wide values (text, xml, json wider than Config.text_bytes) of
@@ -536,35 +564,103 @@ pub fn Database(comptime config: Config) type {
             /// External-result builds bind value_bytes with their rows.
             pub const inline_value_bytes = if (config.external_results) 0 else 8 * config.text_bytes;
 
+            /// Row `index` of the statement at hand (row_width cells).
+            pub inline fn row(self: *const Result, index: usize) []const Cell {
+                return self.cells[index * self.row_width ..][0..self.row_width];
+            }
+
+            pub inline fn rowMut(self: *Result, index: usize) []Cell {
+                return self.cells[index * self.row_width ..][0..self.row_width];
+            }
+
+            /// Sets the column count and the row width of the statement
+            /// at hand; call it before writing rows.
+            pub fn setColumns(self: *Result, count: usize) void {
+                self.column_count = count;
+                self.row_width = @max(count, 1);
+            }
+
+            /// Rows of `width` cells the bound cells hold.
+            pub fn rowCapacityFor(self: *const Result, width: usize) usize {
+                return self.cells.len / @max(width, 1);
+            }
+
+            /// Rows of the current row width the bound cells hold.
+            pub fn rowCapacity(self: *const Result) usize {
+                return self.cells.len / self.row_width;
+            }
+
+            /// Rows at default_width the bound cells hold (what bindMemory
+            /// was given): the result_rows the server was sized at.
+            pub fn boundRows(self: *const Result) usize {
+                return self.cells.len / default_width;
+            }
+
+            /// Reverses the order of the first `count` rows in place.
+            pub fn reverseRows(self: *Result, count: usize) void {
+                if (count < 2) return;
+                var low: usize = 0;
+                var high: usize = count - 1;
+                while (low < high) : ({
+                    low += 1;
+                    high -= 1;
+                }) {
+                    const a = self.rowMut(low);
+                    const b = self.rowMut(high);
+                    for (a, b) |*x, *y| std.mem.swap(Cell, x, y);
+                }
+            }
+
+            /// Bytes of a result whose cells hold `rows` rows at
+            /// default_width (with its value bytes on external builds).
             pub fn storageBytesFor(rows: usize) Error!usize {
                 if (rows == 0 or rows > 0x7fffffff) return error.InvalidParameterValue;
-                const amount = @mulWithOverflow(rows, @sizeOf(ResultRow));
-                const header = @sizeOf(Result) - (if (config.external_results) 0 else @sizeOf([types.resultRows(config)]ResultRow));
+                const amount = @mulWithOverflow(rows, default_row_bytes);
+                const header = @sizeOf(Result) - (if (config.external_results) 0 else @sizeOf([inline_cells]Cell));
                 const backing = @addWithOverflow(amount[0], if (config.external_results) value_bytes else 0);
                 const total = @addWithOverflow(header, backing[0]);
                 if (amount[1] != 0 or backing[1] != 0 or total[1] != 0) return error.InvalidParameterValue;
                 return total[0];
             }
 
+            /// Bytes bindMemory takes for `rows` rows at default_width plus
+            /// the value bytes: rows x default_row_bytes + value_bytes. A
+            /// statement wider than default_width gets proportionally fewer
+            /// rows from them, a narrower one more.
             pub fn rowBytes(rows: usize) Error!usize {
                 _ = try storageBytesFor(rows);
-                return rows * @sizeOf(ResultRow) + if (config.external_results) value_bytes else 0;
+                return rows * default_row_bytes + if (config.external_results) value_bytes else 0;
             }
 
+            /// Bytes bindCells takes for `cells` row cells plus the value bytes.
+            pub fn cellBytes(cells: usize) Error!usize {
+                if (cells == 0 or cells / default_width > 0x7fffffff) return error.InvalidParameterValue;
+                return cells * @sizeOf(Cell) + if (config.external_results) value_bytes else 0;
+            }
+
+            /// Binds `rows` rows at default_width (rowBytes) in `bytes`;
+            /// every byte after them holds the result's wide values.
             pub fn bindMemory(self: *Result, bytes: []u8, rows: usize) Error!void {
-                if (comptime !config.external_results) @compileError("result binding requires external_results");
                 _ = try rowBytes(rows);
-                const row_end = rows * @sizeOf(ResultRow);
-                if (bytes.len < row_end) return error.WorkspaceCapacity;
+                return self.bindCells(bytes, rows * default_width);
+            }
+
+            /// Binds `cells` row cells (any row width) in `bytes`; every
+            /// byte after them holds the result's wide values.
+            pub fn bindCells(self: *Result, bytes: []u8, cells: usize) Error!void {
+                if (comptime !config.external_results) @compileError("result binding requires external_results");
+                _ = try cellBytes(cells);
+                const cell_end = cells * @sizeOf(Cell);
+                if (bytes.len < cell_end) return error.WorkspaceCapacity;
                 // Every byte after the rows holds the result's wide values
                 // (value-heap lane: the caller sizes them at runtime).
                 const capacity = bytes.len;
-                const values = try storageView(ResultRow, bytes, 0, rows);
-                const start = @intFromPtr(values.ptr);
+                const view = try storageView(Cell, bytes, 0, cells);
+                const start = @intFromPtr(view.ptr);
                 const own = @intFromPtr(self);
                 if (start < own + @sizeOf(Result) and own < start + capacity) return error.InvalidParameterValue;
-                self.rows = values;
-                self.values = .{ .bytes = bytes[row_end..capacity] };
+                self.cells = view;
+                self.values = .{ .bytes = bytes[cell_end..capacity] };
                 self.clear(0);
             }
 
@@ -607,8 +703,8 @@ pub fn Database(comptime config: Config) type {
                         .integer, .integer32, .boolean, .text => continue,
                         .mysql_bigint_unsigned => if (mode == .mysql) continue,
                         .numeric => if (mode == .mysql and self.column_typmods[column] == ast.mysql_unsigned_sum_typmod) {
-                            for (self.rows[0..self.row_count]) |*row| {
-                                const cell = &row.cells[column];
+                            for (0..self.row_count) |index| {
+                                const cell = &self.rowMut(index)[column];
                                 if (cell.* == .null_value) continue;
                                 if (cell.* != .numeric or cell.numeric.special != .finite or cell.numeric.dscale != 0 or
                                     cell.numeric.long or cell.numeric.coef() > std.math.maxInt(u128)) return error.TypeMismatch;
@@ -624,15 +720,17 @@ pub fn Database(comptime config: Config) type {
                     }
                     const identity = self.nominalColumnType(column);
                     if (identity != null and identity.?.representation == .flat_record) {
-                        for (self.rows[0..self.row_count]) |*row| {
-                            if (row.cells[column] == .null_value) continue;
+                        for (0..self.row_count) |index| {
+                            const cell = &self.rowMut(index)[column];
+                            if (cell.* == .null_value) continue;
                             var text: Text = .{};
-                            text.len = (try self.formatNominalTextIn(column, &row.cells[column], session, &text.bytes)).?;
-                            row.cells[column] = .{ .text = text };
+                            text.len = (try self.formatNominalTextIn(column, cell, session, &text.bytes)).?;
+                            cell.* = .{ .text = text };
                         }
                     } else {
-                        for (self.rows[0..self.row_count]) |*row| {
-                            row.cells[column] = try ValueIo.toText(&row.cells[column], false, session);
+                        for (0..self.row_count) |index| {
+                            const cell = &self.rowMut(index)[column];
+                            cell.* = try ValueIo.toText(cell, false, session);
                         }
                     }
                     const mysql_date = mode == .mysql and (self.column_types[column] == .date or
@@ -660,6 +758,7 @@ pub fn Database(comptime config: Config) type {
             pub fn clear(self: *Result, affected: usize) void {
                 self.values.used = 0;
                 self.column_count = 0;
+                self.row_width = 1;
                 self.row_count = 0;
                 self.affected_rows = affected;
                 self.mysql_insert_id = 0;
@@ -782,12 +881,12 @@ pub fn Database(comptime config: Config) type {
 
             pub fn copyFromChecked(self: *Result, source: *const Result) Error!void {
                 if (self == source) return;
-                if (source.row_count > self.rows.len) return error.RowCapacity;
+                if (source.row_count > self.rowCapacityFor(source.row_width)) return error.RowCapacity;
                 if (source.values.used != 0 and source.values.used > self.values.bytes.len) return error.WorkspaceCapacity;
                 self.copyHeader(source);
-                for (0..source.row_count) |row| {
-                    const output = self.rows[row].cells[0..source.column_count];
-                    const input = source.rows[row].cells[0..source.column_count];
+                for (0..source.row_count) |index| {
+                    const output = self.rowMut(index)[0..source.column_count];
+                    const input = source.row(index)[0..source.column_count];
                     if (source.values.used != 0) try self.copyCells(output, input) else @memcpy(output, input);
                 }
             }
@@ -795,6 +894,7 @@ pub fn Database(comptime config: Config) type {
             fn copyHeader(self: *Result, source: *const Result) void {
                 self.values.used = 0;
                 self.column_count = source.column_count;
+                self.row_width = source.row_width;
                 self.row_count = source.row_count;
                 self.affected_rows = source.affected_rows;
                 self.mysql_insert_id = source.mysql_insert_id;
@@ -930,7 +1030,7 @@ pub fn Database(comptime config: Config) type {
                 fn matches(slot: *const Slot, context: *const ReadContext, hash: u64, result: *const Result) bool {
                     return slot.state != .empty and slot.csn == context.snapshot.csn and slot.hash == hash and
                         slot.workspace_cells == context.workspace.query.cells.len and slot.workspace_refs == context.workspace.query.refs.len and
-                        slot.output_rows == result.rows.len and types.same(slot.key[0..slot.key_length], context.source) and
+                        slot.output_rows == result.boundRows() and types.same(slot.key[0..slot.key_length], context.source) and
                         types.same(slot.database[0..slot.database_length], context.session.database);
                 }
 
@@ -949,9 +1049,10 @@ pub fn Database(comptime config: Config) type {
                         if (context.session.control) |execution_control| if (execution_control.poll) |poll| try poll(execution_control.context);
                         const packed_values = self.cells(index);
                         X.writeHeader(select, result);
-                        for (result.rows[0..slot.row_count], 0..) |*row, row_index| {
+                        if (slot.row_count > result.rowCapacity()) return false;
+                        for (0..slot.row_count) |row_index| {
                             const packed_row = packed_values[row_index * select.count ..][0..select.count];
-                            for (row.cells[0..select.count], packed_row) |*cell, value| cell.* = .{ .integer = value };
+                            for (result.rowMut(row_index)[0..select.count], packed_row) |*cell, value| cell.* = .{ .integer = value };
                         }
                         result.row_count = slot.row_count;
                         _ = @atomicRmw(u64, &self.counters.hits, .Add, 1, .monotonic);
@@ -973,9 +1074,9 @@ pub fn Database(comptime config: Config) type {
                         if (matches(slot, context, hash, result)) {
                             if (slot.state == .published) return;
                             const packed_values = self.cells(index);
-                            for (result.rows[0..result.row_count], 0..) |*row, row_index| {
+                            for (0..result.row_count) |row_index| {
                                 const packed_row = packed_values[row_index * result.column_count ..][0..result.column_count];
-                                for (row.cells[0..result.column_count], packed_row) |*cell, *value| {
+                                for (result.row(row_index)[0..result.column_count], packed_row) |*cell, *value| {
                                     if (cell.* != .integer) return;
                                     value.* = cell.integer;
                                 }
@@ -998,7 +1099,7 @@ pub fn Database(comptime config: Config) type {
                     @memcpy(slot.database[0..slot.database_length], context.session.database);
                     slot.workspace_cells = context.workspace.query.cells.len;
                     slot.workspace_refs = context.workspace.query.refs.len;
-                    slot.output_rows = result.rows.len;
+                    slot.output_rows = result.boundRows();
                     slot.state = .observed;
                 }
             };
@@ -1088,7 +1189,7 @@ pub fn Database(comptime config: Config) type {
                 var bytes: usize = 0;
                 const entry_offset = try appendLayout(&bytes, Entry, entries);
                 const key_offset = try appendLayout(&bytes, u8, key_bytes[0]);
-                const row_offset = if (config.external_results) try appendLayout(&bytes, Result.ResultRow, row_count[0]) else bytes;
+                const row_offset = if (config.external_results) try appendLayout(&bytes, [Result.default_width]Cell, row_count[0]) else bytes;
                 return .{ .entries = entries, .bytes = bytes, .entry_offset = entry_offset, .key_offset = key_offset,
                     .key_bytes = key_bytes[0], .row_offset = row_offset, .row_count = row_count[0] };
             }
@@ -1115,7 +1216,7 @@ pub fn Database(comptime config: Config) type {
                 if (bytes.len < memory.bytes) return error.WorkspaceCapacity;
                 const entry_storage = try storageView(Entry, bytes, memory.entry_offset, memory.entries);
                 const key_storage = bytes[memory.key_offset..][0..memory.key_bytes];
-                const row_storage: []Result.ResultRow = if (comptime config.external_results) try storageView(Result.ResultRow, bytes, memory.row_offset, memory.row_count) else &.{};
+                const row_storage: []Cell = if (comptime config.external_results) try storageView(Cell, bytes, memory.row_offset, memory.row_count * Result.default_width) else &.{};
                 try cache.init(db, entry_storage, key_storage, row_storage, rows_per_entry);
             }
 
@@ -1135,12 +1236,14 @@ pub fn Database(comptime config: Config) type {
             }
 
             /// Use a stable cache pointer for its lifetime. Each slot reserves
-            /// an equal part of keys and, for external results, row_storage.
+            /// an equal part of keys and, for external results, row_storage
+            /// (rows_per_entry rows at Result.default_width cells each; a
+            /// narrower result caches more rows, a wider one fewer).
             /// For inline results pass empty row_storage.
-            pub fn init(cache: *Cache, db: *const Self, entries: []Entry, keys: []u8, row_storage: []Result.ResultRow, rows_per_entry: usize) Error!void {
+            pub fn init(cache: *Cache, db: *const Self, entries: []Entry, keys: []u8, row_storage: []Cell, rows_per_entry: usize) Error!void {
                 if (entries.len == 0 or keys.len < entries.len or rows_per_entry == 0) return error.InvalidParameterValue;
                 if (comptime config.external_results) {
-                    if (rows_per_entry > row_storage.len / entries.len) return error.InvalidParameterValue;
+                    if (rows_per_entry > row_storage.len / entries.len / Result.default_width) return error.InvalidParameterValue;
                 } else if (row_storage.len != 0 or rows_per_entry > Result.default_row_capacity) return error.InvalidParameterValue;
                 const spans = [_]StorageSpan{ try ReadContext.objectSpan(cache), try StorageSpan.of(entries), try StorageSpan.of(keys), try StorageSpan.of(row_storage) };
                 for (spans, 0..) |part, index| {
@@ -1151,14 +1254,17 @@ pub fn Database(comptime config: Config) type {
                     .key_capacity = keys.len / entries.len, .rows_per_entry = rows_per_entry };
                 for (entries, 0..) |*entry, index| {
                     entry.valid = false;
-                    if (comptime config.external_results) entry.result.rows = row_storage[index * rows_per_entry ..][0..rows_per_entry];
+                    if (comptime config.external_results) {
+                        const span = rows_per_entry * Result.default_width;
+                        entry.result.cells = row_storage[index * span ..][0..span];
+                    }
                 }
             }
 
             fn validateContext(storage_spans: []const StorageSpan, context: *const ReadContext, result: *const Result) Error!void {
                 const spans = [_]StorageSpan{ try ReadContext.objectSpan(context), try ReadContext.objectSpan(result),
                     try StorageSpan.of(context.source), try StorageSpan.of(context.session.database), try StorageSpan.of(context.workspace.query.cells[0..]),
-                    try StorageSpan.of(context.workspace.query.refs[0..]), try StorageSpan.of(result.rows[0..]) };
+                    try StorageSpan.of(context.workspace.query.refs[0..]), try StorageSpan.of(result.cells[0..]) };
                 for (storage_spans) |part| {
                     for (spans) |other| if (ReadContext.overlaps(part, other)) return error.InvalidParameterValue;
                 }
@@ -1211,7 +1317,7 @@ pub fn Database(comptime config: Config) type {
                 const entry = &cache.entries[index];
                 return entry.valid and entry.csn == context.snapshot.csn and entry.hash == hash and entry.proven_ranges == key_material.proven_ranges and
                     entry.workspace_cells == context.workspace.query.cells.len and
-                    entry.workspace_refs == context.workspace.query.refs.len and entry.output_rows == result.rows.len and
+                    entry.workspace_refs == context.workspace.query.refs.len and entry.output_rows == result.boundRows() and
                     types.same(entry.database_name[0..entry.database_name_length], context.session.database) and
                     types.same(cache.key(index)[0..entry.key_length], key_material.bytes);
             }
@@ -1267,7 +1373,7 @@ pub fn Database(comptime config: Config) type {
                 const hot = &cache.hot[ticket.hot];
                 if (hot.sequence != ticket.sequence or !std.meta.eql(profile, hot.profile)) return false;
                 const entry = &cache.entries[hot.index];
-                if (!entry.valid or entry.csn != context.snapshot.csn or entry.output_rows != result.rows.len or
+                if (!entry.valid or entry.csn != context.snapshot.csn or entry.output_rows != result.boundRows() or
                     entry.workspace_cells != context.workspace.query.cells.len or entry.workspace_refs != context.workspace.query.refs.len or
                     !types.same(entry.database_name[0..entry.database_name_length], context.session.database)) return false;
                 try context.session.checkpoint();
@@ -1289,7 +1395,7 @@ pub fn Database(comptime config: Config) type {
                 for (first..@min(first + ways, cache.entries.len)) |index| {
                     if (!cache.sameKey(index, context, key_material, hash, result)) continue;
                     const entry = &cache.entries[index];
-                    if (entry.result.row_count > result.rows.len) return false;
+                    if (entry.result.row_count > result.rowCapacityFor(entry.result.row_width)) return false;
                     // A hit still honors a pending cancel before exposing rows.
                     if (context.session.control) |execution_control| {
                         if (execution_control.poll) |poll| try poll(execution_control.context);
@@ -1303,7 +1409,7 @@ pub fn Database(comptime config: Config) type {
             }
 
             fn put(cache: *Cache, context: *const ReadContext, key_material: Key, hash: u64, result: *const Result) Error!void {
-                if (result.command != .select or result.values.used != 0 or result.row_count > cache.rows_per_entry or !cache.tryPublish()) return;
+                if (result.command != .select or result.values.used != 0 or result.row_count * result.row_width > cache.rows_per_entry * Result.default_width or !cache.tryPublish()) return;
                 defer cache.finishPublication();
                 const first = cache.bucket(hash);
                 const end = @min(first + ways, cache.entries.len);
@@ -1340,7 +1446,7 @@ pub fn Database(comptime config: Config) type {
                 entry.database_name_length = context.session.database.len;
                 entry.workspace_cells = context.workspace.query.cells.len;
                 entry.workspace_refs = context.workspace.query.refs.len;
-                entry.output_rows = result.rows.len;
+                entry.output_rows = result.boundRows();
                 entry.csn = csn;
                 entry.hash = hash;
                 entry.valid = true;
@@ -1384,10 +1490,18 @@ pub fn Database(comptime config: Config) type {
             name: Name = .{},
         };
 
-        pub const AlterRecord = struct {
+        /// With external_schema the per-column lists live in the copy's
+        /// definition block (S.AlterParts), sized by its column count.
+        pub const AlterRecord = if (S.dynamic_schema) struct {
             fold_created_primary: bool = false,
             foldable_defaults: bool = false,
-            sources: [config.columns]u8 = @splat(0),
+            sources: []S.ColumnNumber = &.{},
+            fills: []V.Cell = &.{},
+            rewritten: []bool = &.{},
+        } else struct {
+            fold_created_primary: bool = false,
+            foldable_defaults: bool = false,
+            sources: [config.columns]S.ColumnNumber = @splat(0),
             fills: [config.columns]V.Cell = @splat(.null_value),
             /// ALTER COLUMN TYPE (ddl-alter, wave 5): the columns this ALTER
             /// rewrote; encoded as op 105 with the rewritten rows.
@@ -1607,7 +1721,7 @@ pub fn Database(comptime config: Config) type {
         };
 
         /// A visible table inheriting from (or partitioning) `oid`.
-        fn hasChildren(self: *const Self, oid: u32, snap: Snapshot) bool {
+        noinline fn hasChildren(self: *const Self, oid: u32, snap: Snapshot) bool {
             var relations: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.visibleRelations(snap, &relations);
             for (relations[0..count]) |found| {
@@ -1627,7 +1741,7 @@ pub fn Database(comptime config: Config) type {
                 .create_table => |table| table.with_data,
                 else => true,
             };
-            const tables = &db.tables;
+            const tables = db.tables[0..];
             const catalog = &db.catalog;
             workspace.expanded_count = 0;
             workspace.column_reads = .{};
@@ -2154,6 +2268,10 @@ pub fn Database(comptime config: Config) type {
                 if (comptime config.external_storage) {
                     if (db.contiguous_backing) |backing| {
                         if (!overlaps(bounds, backing)) return;
+                        // Banked tables move inside their whole region.
+                        if (comptime S.dynamic_banks) for (parts) |part| {
+                            if (overlaps(part, backing)) return error.InvalidParameterValue;
+                        };
                         // Worker scratch and results can straddle the backing
                         // in address space without either touching it.
                         for (parts) |part| {
@@ -2162,7 +2280,7 @@ pub fn Database(comptime config: Config) type {
                     }
                     try disjointParts(parts, bounds, try StorageSpan.of(db.workspace.query.refs[0..]));
                 }
-                for (&db.tables) |*table| inline for (storage_fields) |name| {
+                for (db.tables[0..]) |*table| inline for (storage_fields) |name| {
                     try disjointParts(parts, bounds, try StorageSpan.of(@field(table, name)[0..]));
                 };
             }
@@ -2174,7 +2292,7 @@ pub fn Database(comptime config: Config) type {
                     if(config.external_workspace) try StorageSpan.of(cells) else empty,
                     if(config.external_storage) try StorageSpan.of(refs) else empty,
                     if(result) |out| try objectSpan(out) else empty,
-                    if(config.external_results and result!=null) try StorageSpan.of(result.?.rows) else empty};
+                    if(config.external_results and result!=null) try StorageSpan.of(result.?.cells) else empty};
                 const source_span=try StorageSpan.of(source);
                 for(mutable,0..) |part,index| {
                     if(overlaps(part,source_span)) return error.InvalidParameterValue;
@@ -2366,7 +2484,7 @@ pub fn Database(comptime config: Config) type {
                 for(self.workspace.nodes.queries[0..self.workspace.nodes.query_len]) |query| {
                     if(query.lock.strength!=.none) return error.UnsupportedStatement;
                 }
-                const context:B.Context=.{.report=&self.messages,.source=expanded,.tables=&db.tables,.catalog=&db.catalog,.snapshot=snapshot,
+                const context:B.Context=.{.report=&self.messages,.source=expanded,.tables=db.tables[0..],.catalog=&db.catalog,.snapshot=snapshot,
                     .pool=&self.workspace.nodes,.legacy=false,.dialect=self.dialect,.session=&self.session,.plans=&self.workspace.plans,.describe_only=describe_only,.routines=&db.objects,.params=params,
                     .user_type_catalog=&db.catalog_objects,.stored_source_start=source.len,.namespace_usage=.{.ptr=db,.check=&Self.bindNamespaceUsage}};
                 var bound: B.Bound = undefined;
@@ -2423,12 +2541,13 @@ pub fn Database(comptime config: Config) type {
 
             /// A detached call cannot own a scan across transport backpressure.
             /// The embedding must hand these plans to a transactional caller.
-            pub fn requiresResultStreaming(self: *const Context, capacity: usize) bool {
+            /// `cells`: the result's row cells (Result.cells.len).
+            pub fn requiresResultStreaming(self: *const Context, cells: usize) bool {
                 const prepared = self.prepared orelse return false;
                 const database = self.database orelse return false;
                 return switch (prepared) {
-                    .simple => |*select| streamableSelect(&database.tables, &self.workspace.nodes, select, capacity) or
-                        queryStreamable(&database.tables, select, capacity),
+                    .simple => |*select| streamableSelect(&database.tables, &self.workspace.nodes, select, cells, self.workspace.query.matchedCapacity()) or
+                        queryStreamable(&database.tables, select, cells),
                     else => false,
                 };
             }
@@ -2720,7 +2839,7 @@ pub fn Database(comptime config: Config) type {
                 // statement recorded describes this one.
                 self.statementStarts();
                 try self.validate(db, source, result);
-                if (config.external_results and result.rows.len == 0) return error.InvalidParameterValue;
+                if (config.external_results and result.cells.len == 0) return error.InvalidParameterValue;
                 const table = &db.tables[plan.select.table.?];
                 if (key.* != .null_value) try V.validate(&table.columns[plan.column], key);
                 self.workspace.query.read_stats = .{};
@@ -2732,13 +2851,13 @@ pub fn Database(comptime config: Config) type {
             }
 
             pub fn run(self:*Context,result:*Result) Error!void {
-                return self.runWithCache(result, null) catch |err| self.failed(err, result.rows.len);
+                return self.runWithCache(result, null) catch |err| self.failed(err, result.boundRows());
             }
 
             /// Reuse a previously completed result when the caller already
             /// holds the same database read ownership required by run().
             pub fn runCached(self: *Context, result: *Result, cache: *ReadResultCache) Error!void {
-                return self.runWithCache(result, cache) catch |err| self.failed(err, result.rows.len);
+                return self.runWithCache(result, cache) catch |err| self.failed(err, result.boundRows());
             }
 
             const CacheHole = struct {
@@ -2872,7 +2991,7 @@ pub fn Database(comptime config: Config) type {
                 try self.validate(db,self.source,result);
                 if(self.preparation_error) |err| return err;
                 var plan=self.prepared orelse return error.InvalidParameterValue;
-                if(config.external_results and result.rows.len==0) return error.InvalidParameterValue;
+                if(config.external_results and result.cells.len == 0) return error.InvalidParameterValue;
                 if (plan == .cached) {
                     if (try ReadResultCache.copyProven(plan.cached, self, result, false)) {
                         self.last_result_reused = true;
@@ -2939,9 +3058,9 @@ pub fn Database(comptime config: Config) type {
                     self.session.value_bytes = null;
                 };
                 switch(plan) {
-                    .simple=>|*select| try X.select(&db.tables,self.effective,&self.workspace.nodes,select,self.snapshot,result,X.NoLock{},
+                    .simple=>|*select| try X.select(db.tables[0..],self.effective,&self.workspace.nodes,select,self.snapshot,result,X.NoLock{},
                         &self.session,self.snapshot.epoch==0,&self.workspace.query.read_stats,&self.workspace.query),
-                    .general=>|root| try X.runQuery(&db.tables,self.effective,&self.workspace.nodes,&self.workspace.plans,root,self.snapshot,result,
+                    .general=>|root| try X.runQuery(db.tables[0..],self.effective,&self.workspace.nodes,&self.workspace.plans,root,self.snapshot,result,
                         &self.session,&self.workspace.query,self.snapshot.epoch==0),
                     .primary_key => return error.UndefinedParameter,
                     .cached => unreachable,
@@ -3181,6 +3300,12 @@ pub fn Database(comptime config: Config) type {
         /// User schemas (Config.schemas); visibility is the catalog's.
         schemas: [config.schemas]Schema = @splat(.{}),
         catalog: K = .{},
+        /// Definition blocks of the table slots (Config.external_schema),
+        /// over the words bindSchemaMemory binds.
+        schema_arena: if (S.dynamic_schema) S.SchemaArena else void = if (S.dynamic_schema) .{} else {},
+        /// Table storage (Config.external_banks): the arena bindBankMemory
+        /// binds, its policy and the blocks tables moved out of.
+        bank_pool: if (S.dynamic_banks) S.BankPool else void = if (S.dynamic_banks) .{} else {},
         /// Roles, grants, policies, comments, wrappers, servers and
         /// publications (catalog_objects.sig, B11 wave 3).
         catalog_objects: O = .{},
@@ -3190,6 +3315,15 @@ pub fn Database(comptime config: Config) type {
         large_object_files: ?LargeObjectFiles = null,
         /// Sequence slots (Config.sequences); values are non-transactional.
         seqs: [config.sequences]Q.Seq = @splat(.{}),
+        /// A checkpoint image being written from this snapshot (its commit
+        /// sequence number), outside the writer's exclusion: a snapshot
+        /// point like a reader's (snapshotPoints), so every version it can
+        /// see stays owned until BaseSnapshot.unpin.
+        checkpoint_pin: ?u64 = null,
+        /// Incremented whenever a transaction with a structural write
+        /// (Tx.structural) commits or rolls back: a pinned checkpoint image
+        /// read before and after it would mix catalogs, so it stops.
+        catalog_epoch: u64 = 0,
         /// Globally pending log-ahead values, including live owners. Any
         /// acknowledged consumer must persist them before publication; later
         /// cache hits need no record once that watermark has been published.
@@ -3218,6 +3352,10 @@ pub fn Database(comptime config: Config) type {
         next_default_oid: u32 = change_log.first_oid,
         /// Global commit sequence number, advanced only at publish.
         csn: u64 = 0,
+        /// Set by a privileged CHECKPOINT statement. The engine has nothing
+        /// to flush; a product with checkpoint generations reads and clears
+        /// it under its writer gate to publish a generation now.
+        checkpoint_requested: bool = false,
         /// Command id used by change-record replay.
         cid: u32 = 0,
         /// Transaction epoch counter (unique per transaction and replay).
@@ -3312,6 +3450,8 @@ pub fn Database(comptime config: Config) type {
         /// Settings saved by routines with SET clauses, one per nesting
         /// level (kept off the stack).
         routine_saved: [config.routine_depth]Sess.Values = undefined,
+        /// Bound DDL definitions of running statements (B.DdlStack).
+        ddl: B.DdlStack = .{},
         /// Transaction control inside procedures (B11 wave 5, proc-tx): the
         /// running statement's caller hook (StatementOptions), how many
         /// transactions a COMMIT / ROLLBACK inside it ended (a lock wait
@@ -3520,7 +3660,7 @@ pub fn Database(comptime config: Config) type {
             // Reclamation by snapshot intervals, as ensureTableVersions.
             var points: SnapshotPoints = undefined;
             self.snapshotPoints(&points);
-            for (&self.tables) |*table| if (table.live and table.dead_csn == 0) {
+            for (self.tables[0..]) |*table| if (table.live and table.dead_csn == 0) {
                 _ = S.vacuumIntervals(table, points.horizon(), 0, table.version_high);
             };
         }
@@ -3699,7 +3839,8 @@ pub fn Database(comptime config: Config) type {
             if (comptime config.external_storage) {
                 const refs = try StorageSpan.of(self.workspace.query.refs);
                 if (refs.start < refs.end and region.start < refs.end and refs.start < region.end) return error.InvalidParameterValue;
-                for (&self.tables) |*table| inline for (storage_fields) |field| {
+                if (comptime S.dynamic_banks) if (self.contiguous_backing) |bank| if (region.overlaps(bank)) return error.InvalidParameterValue;
+                for (self.tables[0..]) |*table| inline for (storage_fields) |field| {
                     const part = try StorageSpan.of(@field(table, field));
                     if (part.start < part.end and region.start < part.end and part.start < region.end) return error.InvalidParameterValue;
                 };
@@ -3711,40 +3852,35 @@ pub fn Database(comptime config: Config) type {
             self.workspace.query.cell_high = cells.len;
         }
 
-        /// Bytes bindCursorMemory needs for `rows` shared cursor rows, their
-        /// rowids and the pool's value area (Config.external_cursors).
-        /// Any region start works: the binding aligns inside the slack.
-        pub fn cursorBytes(rows: usize) Error!usize {
-            if (rows == 0 or rows > 0x7fffffff) return error.InvalidParameterValue;
+        /// Bytes bindCursorMemory needs for a shared cursor pool of `cells`
+        /// cells (Config.external_cursors): the cells every cursor's rows
+        /// share (a cursor's row takes its own column count of them), a
+        /// rowid per row (at most one row per cell) and the pool's value
+        /// area. Any region start works: the binding aligns inside the slack.
+        pub fn cursorBytes(cells: usize) Error!usize {
+            if (cells == 0 or cells > 0x7fffffff) return error.InvalidParameterValue;
             var cursor: usize = 0;
-            _ = try appendLayout(&cursor, Sess.Row, rows);
-            _ = try appendLayout(&cursor, u64, rows);
-            _ = try appendLayout(&cursor, u8, try cursorValueBytes(rows));
-            return cursor + @alignOf(Sess.Row);
-        }
-
-        /// Out-of-cell value bytes of the pool (catalog arrays and other
-        /// indirect values): the same area as the inline pool.
-        fn cursorValueBytes(rows: usize) Error!usize {
-            _ = rows;
-            return Sess.cursor_value_bytes;
+            _ = try appendLayout(&cursor, V.Cell, cells);
+            _ = try appendLayout(&cursor, u64, cells);
+            _ = try appendLayout(&cursor, u8, Sess.cursor_value_bytes);
+            return cursor + @alignOf(V.Cell);
         }
 
         /// Bind the shared cursor pool (Config.external_cursors) while no
         /// cursor is open. The region must stay in place and not overlap
         /// the database or its other bound storage.
-        pub fn bindCursorMemory(self: *Self, bytes: []u8, rows: usize) Error!void {
+        pub fn bindCursorMemory(self: *Self, bytes: []u8, cells: usize) Error!void {
             if (comptime !config.external_cursors) @compileError("bindCursorMemory requires external_cursors");
-            if (bytes.len < try cursorBytes(rows)) return error.WorkspaceCapacity;
+            if (bytes.len < try cursorBytes(cells)) return error.WorkspaceCapacity;
             if (self.cursors.openCount() != 0) return error.InvalidParameterValue;
             const base = @intFromPtr(bytes.ptr);
-            const skip = ((base + @alignOf(Sess.Row) - 1) & ~@as(usize, @alignOf(Sess.Row) - 1)) - base;
+            const skip = ((base + @alignOf(V.Cell) - 1) & ~@as(usize, @alignOf(V.Cell) - 1)) - base;
             const aligned = bytes[skip..];
-            const required = try cursorBytes(rows) - @alignOf(Sess.Row);
+            const required = try cursorBytes(cells) - @alignOf(V.Cell);
             var cursor: usize = 0;
-            const row_offset = try appendLayout(&cursor, Sess.Row, rows);
-            const rowid_offset = try appendLayout(&cursor, u64, rows);
-            const value_offset = try appendLayout(&cursor, u8, try cursorValueBytes(rows));
+            const cell_offset = try appendLayout(&cursor, V.Cell, cells);
+            const rowid_offset = try appendLayout(&cursor, u64, cells);
+            const value_offset = try appendLayout(&cursor, u8, Sess.cursor_value_bytes);
             const region = try StorageSpan.of(aligned[0..required]);
             const own: StorageSpan = .{ .start = @intFromPtr(self), .end = @intFromPtr(self) + @sizeOf(Self) };
             if (region.overlaps(own)) return error.InvalidParameterValue;
@@ -3753,14 +3889,16 @@ pub fn Database(comptime config: Config) type {
             }
             if (comptime config.external_storage) {
                 if (region.overlaps(try StorageSpan.of(self.workspace.query.refs))) return error.InvalidParameterValue;
-                for (&self.tables) |*table| inline for (storage_fields) |field| {
+                if (comptime S.dynamic_banks) if (self.contiguous_backing) |bank| if (region.overlaps(bank)) return error.InvalidParameterValue;
+                for (self.tables[0..]) |*table| inline for (storage_fields) |field| {
                     if (region.overlaps(try StorageSpan.of(@field(table, field)))) return error.InvalidParameterValue;
                 };
             }
-            self.cursors.rows = try storageView(Sess.Row, aligned, row_offset, rows);
-            self.cursors.rowids = try storageView(u64, aligned, rowid_offset, rows);
+            self.cursors.cells = try storageView(V.Cell, aligned, cell_offset, cells);
+            self.cursors.rowids = try storageView(u64, aligned, rowid_offset, cells);
             self.cursors.value_backing = aligned[value_offset..][0 .. required - value_offset];
             self.cursors.used_rows = 0;
+            self.cursors.used_cells = 0;
             self.cursors.value_used = 0;
         }
 
@@ -3815,7 +3953,8 @@ pub fn Database(comptime config: Config) type {
             }
             if (comptime config.external_storage) {
                 if (region.overlaps(try StorageSpan.of(self.workspace.query.refs))) return error.InvalidParameterValue;
-                for (&self.tables) |*table| inline for (storage_fields) |field| {
+                if (comptime S.dynamic_banks) if (self.contiguous_backing) |bank| if (region.overlaps(bank)) return error.InvalidParameterValue;
+                for (self.tables[0..]) |*table| inline for (storage_fields) |field| {
                     if (region.overlaps(try StorageSpan.of(@field(table, field)))) return error.InvalidParameterValue;
                 };
             }
@@ -3875,9 +4014,205 @@ pub fn Database(comptime config: Config) type {
         /// Bind it before the first CREATE or replay; it must outlive the
         /// database's tables. Slots keep the memory they already hold.
         pub fn bindRowArenas(self: *Self, arenas: *const RowArenas) void {
-            if (comptime S.integral_enabled) for (&self.tables) |*table| {
+            if (comptime S.integral_enabled) for (self.tables[0..]) |*table| {
                 table.row_arenas = arenas;
             };
+        }
+
+        /// Schema memory plan (Config.external_schema): table definitions
+        /// alive at once (counting the copy an ALTER builds and dropped
+        /// tables until reclaimed) and their columns together.
+        pub const SchemaBudget = K.Budget;
+
+        /// Bytes bindSchemaMemory needs for `budget`: the catalog relations
+        /// and the definition blocks (schemaArenaWords) of that many tables
+        /// and columns.
+        pub fn schemaBytes(budget: SchemaBudget) Error!usize {
+            if (comptime !S.dynamic_schema) @compileError("schemaBytes requires external_schema");
+            const catalog_bytes = try K.relationBytes(budget);
+            const words = try schemaArenaWords(budget);
+            const head = std.math.add(usize, catalog_bytes, 16) catch return error.InvalidParameterValue;
+            return std.math.add(usize, head, std.math.mul(usize, words, 8) catch return error.InvalidParameterValue) catch error.InvalidParameterValue;
+        }
+
+        /// Definition-block words of `budget`: a fixed part per table and
+        /// S.definitionColumnBytes per column.
+        pub fn schemaArenaWords(budget: SchemaBudget) Error!usize {
+            const fixed = std.math.mul(usize, budget.tables, S.definitionFixedWords()) catch return error.InvalidParameterValue;
+            const column_bytes = std.math.mul(usize, budget.columns, S.definitionColumnBytes()) catch return error.InvalidParameterValue;
+            const words = std.math.add(usize, column_bytes / 8 + 1, budget.view_bytes / 8 + budget.tables) catch return error.InvalidParameterValue;
+            return std.math.add(usize, fixed, words) catch error.InvalidParameterValue;
+        }
+
+        /// Binds schema memory to a fresh database (Config.external_schema):
+        /// the catalog relations take the front of `bytes` and the rest is
+        /// the arena of table definition blocks. Bind before the first CREATE
+        /// or replay; `bytes` must outlive the database, stay where it is,
+        /// and not overlap the database or its other bound storage.
+        pub fn bindSchemaMemory(self: *Self, bytes: []u8, budget: SchemaBudget) Error!void {
+            if (comptime !S.dynamic_schema) @compileError("bindSchemaMemory requires external_schema");
+            if (self.csn != 0 or bytes.len == 0) return error.InvalidParameterValue;
+            for (self.tables[0..]) |*table| if (table.live or table.schema_block.len != 0) return error.InvalidParameterValue;
+            for (&self.txs) |*tx| if (tx.active) return error.InvalidParameterValue;
+            const region = try StorageSpan.of(bytes);
+            const own: StorageSpan = .{ .start = @intFromPtr(self), .end = @intFromPtr(self) + @sizeOf(Self) };
+            if (region.overlaps(own)) return error.InvalidParameterValue;
+            if (self.workspace.query.refs.len != 0 and region.overlaps(try StorageSpan.of(self.workspace.query.refs))) return error.InvalidParameterValue;
+            if (comptime config.external_workspace) if (self.workspace.query.cells.len != 0 and region.overlaps(try StorageSpan.of(self.workspace.query.cells))) return error.InvalidParameterValue;
+            if (comptime S.dynamic_banks) if (self.contiguous_backing) |bank| if (region.overlaps(bank)) return error.InvalidParameterValue;
+            for (self.tables[0..]) |*table| inline for (storage_fields) |field| {
+                if (region.overlaps(try StorageSpan.of(@field(table, field)))) return error.InvalidParameterValue;
+            };
+            const start = std.mem.alignForward(usize, @intFromPtr(bytes.ptr), 16) - @intFromPtr(bytes.ptr);
+            if (start >= bytes.len) return error.WorkspaceCapacity;
+            const used = try self.catalog.bindRelations(bytes[start..], budget);
+            const words_at = std.mem.alignForward(usize, @intFromPtr(bytes.ptr) + start + used, 8) - @intFromPtr(bytes.ptr);
+            const words: []u64 = if (words_at >= bytes.len) &.{} else @as([*]u64, @ptrCast(@alignCast(bytes.ptr + words_at)))[0 .. (bytes.len - words_at) / 8];
+            self.schema_arena = S.SchemaArena.init(words);
+            for (self.tables[0..]) |*table| table.schema_arena = &self.schema_arena;
+        }
+
+        /// Schema memory in use (Config.external_schema): the catalog
+        /// relations' bound bytes and the definition arena's words.
+        pub const SchemaUsage = struct {
+            catalog_bytes: usize,
+            arena_words: usize,
+            used_words: usize,
+            peak_words: usize,
+            blocks: usize,
+            free_pieces: usize,
+            largest_free_words: usize,
+        };
+
+        pub fn schemaUsage(self: *const Self) SchemaUsage {
+            if (comptime !S.dynamic_schema) @compileError("schemaUsage requires external_schema");
+            const shape = self.schema_arena.shape();
+            return .{
+                .catalog_bytes = self.catalog.boundBytes(),
+                .arena_words = self.schema_arena.capacity(),
+                .used_words = self.schema_arena.used,
+                .peak_words = self.schema_arena.peak,
+                .blocks = self.schema_arena.blocks,
+                .free_pieces = shape.pieces,
+                .largest_free_words = shape.largest,
+            };
+        }
+
+        /// Definition words a table slot holds (Config.external_schema).
+        pub fn definitionWords(self: *const Self, slot: usize) usize {
+            return S.definitionHeld(&self.tables[slot]);
+        }
+
+        /// Storage of the tables created later (Config.external_banks):
+        /// the row slots and versions a table starts with, the most one
+        /// table grows to, and the slot kind (as TableBudget).
+        pub const BankPolicy = S.BankPolicy;
+
+        /// Bytes bindBankMemory needs for `refs` query references and an
+        /// arena of `arena_words` words of table storage (any region start:
+        /// the binding aligns inside the slack).
+        pub fn bankBytes(refs: usize, arena_words: usize) Error!usize {
+            if (comptime !S.dynamic_banks) @compileError("bankBytes requires external_banks");
+            if (refs == 0 or refs > 0x7fffffff) return error.InvalidParameterValue;
+            const words = std.math.mul(usize, arena_words, 8) catch return error.InvalidParameterValue;
+            return std.math.add(usize, refs * @sizeOf(u32) + 16, words) catch error.InvalidParameterValue;
+        }
+
+        /// Arena words one table of `rows` row slots, `versions` versions
+        /// (0: the policy's proportion) and `indexes` indexes takes; a plan
+        /// sums these over the tables it expects (Config.external_banks).
+        pub fn tableBankWords(policy: BankPolicy, rows: usize, versions: usize, indexes: usize) Error!usize {
+            if (comptime !S.dynamic_banks) @compileError("tableBankWords requires external_banks");
+            if (!policy.valid()) return error.InvalidParameterValue;
+            return S.tableBankWords(&policy, rows, if (versions != 0) versions else policy.versionsFor(rows), indexes);
+        }
+
+        /// GROUP BY synopses of a banked table (Config.external_banks): a
+        /// block of the arena taken with the first group, holding this many
+        /// groups per rollup at first and doubling up to summary_groups.
+        pub const rollup_first_groups = S.rollup_first_groups;
+
+        /// Arena words `keys` rollups of `groups` groups each take for a
+        /// definition of `width` columns (Config.external_banks).
+        pub fn rollupBankWords(keys: usize, groups: usize, width: usize) ?usize {
+            return std.math.mul(usize, keys, S.rollupWordsFor(groups, width) orelse return null) catch null;
+        }
+
+        /// Binds table storage to a fresh database (Config.external_banks):
+        /// the query references take the front of `bytes`, the rest is the
+        /// arena every table takes its storage from at CREATE and grows in.
+        /// No slot holds storage until a table is created. `bytes` must
+        /// outlive the database, stay where it is, and not overlap the
+        /// database or its other bound memory. Replaces bindMemoryFor.
+        pub fn bindBankMemory(self: *Self, bytes: []u8, policy: BankPolicy, refs: usize) Error!void {
+            if (comptime !S.dynamic_banks) @compileError("bindBankMemory requires external_banks");
+            if (!policy.valid() or refs == 0 or refs > 0x7fffffff) return error.InvalidParameterValue;
+            if (self.csn != 0 or self.large_pages != null) return error.InvalidParameterValue;
+            for (self.tables[0..]) |*table| if (table.live or S.bankHeld(table) != 0) return error.InvalidParameterValue;
+            for (&self.txs) |*tx| if (tx.active) return error.InvalidParameterValue;
+            const base = @intFromPtr(bytes.ptr);
+            const start = std.mem.alignForward(usize, base, @alignOf(u32)) - base;
+            const ref_bytes = refs * @sizeOf(u32);
+            if (start > bytes.len or bytes.len - start < ref_bytes) return error.WorkspaceCapacity;
+            const words_at = std.mem.alignForward(usize, base + start + ref_bytes, 8) - base;
+            if (words_at > bytes.len) return error.WorkspaceCapacity;
+            const region = try StorageSpan.of(bytes[start..]);
+            const own: StorageSpan = .{ .start = @intFromPtr(self), .end = @intFromPtr(self) + @sizeOf(Self) };
+            if (region.overlaps(own)) return error.InvalidParameterValue;
+            if (comptime config.external_workspace) if (self.workspace.query.cells.len != 0 and region.overlaps(try StorageSpan.of(self.workspace.query.cells))) return error.InvalidParameterValue;
+            if (comptime S.dynamic_schema) if (self.schema_arena.words.len != 0 and region.overlaps(try StorageSpan.of(self.schema_arena.words))) return error.InvalidParameterValue;
+            const words: []u64 = @as([*]u64, @ptrCast(@alignCast(bytes.ptr + words_at)))[0 .. (bytes.len - words_at) / 8];
+            self.workspace.query.refs = try storageView(u32, bytes, start, refs);
+            self.workspace.query.ref_high = refs;
+            self.bank_pool = .{ .arena = S.SchemaArena.init(words), .policy = policy };
+            for (self.tables[0..]) |*table| S.bindBankPool(table, &self.bank_pool);
+            self.contiguous_backing = region;
+        }
+
+        /// Table storage in use (Config.external_banks): the bound bytes,
+        /// the arena's words in use and at most, its free shape, blocks
+        /// waiting for the running statement to end, and table moves.
+        pub const BankUsage = struct {
+            region_bytes: usize,
+            arena_words: usize,
+            used_words: usize,
+            peak_words: usize,
+            blocks: usize,
+            free_pieces: usize,
+            largest_free_words: usize,
+            retired_blocks: usize,
+            grown: u64,
+            refused: u64,
+        };
+
+        pub fn bankUsage(self: *const Self) BankUsage {
+            if (comptime !S.dynamic_banks) @compileError("bankUsage requires external_banks");
+            const pool = &self.bank_pool;
+            const shape = pool.arena.shape();
+            const region = self.contiguous_backing orelse StorageSpan{ .start = 0, .end = 0 };
+            return .{
+                .region_bytes = region.end - region.start,
+                .arena_words = pool.arena.capacity(),
+                .used_words = pool.arena.used,
+                .peak_words = pool.arena.peak,
+                .blocks = pool.arena.blocks,
+                .free_pieces = shape.pieces,
+                .largest_free_words = shape.largest,
+                .retired_blocks = pool.retired_count,
+                .grown = pool.grown,
+                .refused = pool.refused,
+            };
+        }
+
+        /// Bank words a table slot holds (Config.external_banks).
+        pub fn tableBankHeld(self: *const Self, slot: usize) usize {
+            return S.bankHeld(&self.tables[slot]);
+        }
+
+        /// Returns the blocks tables moved out of during a statement once
+        /// no statement code can read them (a top-level boundary).
+        fn releaseMovedBanks(self: *Self) void {
+            if (comptime S.dynamic_banks) if (self.nested_depth == 0) self.bank_pool.releaseRetired();
         }
 
         /// Carve only the declared typed buffers from one caller-owned region.
@@ -3888,6 +4223,7 @@ pub fn Database(comptime config: Config) type {
 
         pub fn bindMemoryFor(self: *Self, bytes: []u8, budgets: [config.tables]TableBudget, refs: usize) Error!void {
             if (comptime !config.external_storage) @compileError("bindMemory requires external_storage");
+            if (comptime S.dynamic_banks) @compileError("external_banks binds table storage with bindBankMemory");
             const layout = try backingLayoutFor(budgets, refs);
             if (bytes.len < layout.bytes) return error.WorkspaceCapacity;
             const span = try StorageSpan.of(bytes[0..layout.bytes]);
@@ -3946,8 +4282,9 @@ pub fn Database(comptime config: Config) type {
         /// Validation completes before any binding is changed.
         pub fn bindStorage(self: *Self, backings: [config.tables]StorageBacking, refs: []u32) Error!void {
             if (comptime !config.external_storage) @compileError("bindStorage requires external_storage");
+            if (comptime S.dynamic_banks) @compileError("external_banks binds table storage with bindBankMemory");
             if (self.csn != 0 or self.large_pages != null or refs.len == 0 or refs.len > 0x7fffffff) return error.InvalidParameterValue;
-            for (&self.tables) |*table| if (table.live) return error.InvalidParameterValue;
+            for (self.tables[0..]) |*table| if (table.live) return error.InvalidParameterValue;
             for (&self.txs) |*tx| if (tx.active) return error.InvalidParameterValue;
             var spans: [config.tables * storage_fields.len + 3]StorageSpan = undefined;
             spans[0] = .{ .start = @intFromPtr(self), .end = @intFromPtr(self) + @sizeOf(Self) };
@@ -3962,7 +4299,7 @@ pub fn Database(comptime config: Config) type {
             for (spans, 0..) |a, i| for (spans[i + 1 ..]) |b| {
                 if (a.overlaps(b)) return error.InvalidParameterValue;
             };
-            for (&self.tables, backings) |*table, backing| S.bindBacking(table, backing);
+            for (self.tables[0..], backings) |*table, backing| S.bindBacking(table, backing);
             self.workspace.query.refs = refs;
             self.workspace.query.ref_high = refs.len;
             self.contiguous_backing = null;
@@ -3986,8 +4323,9 @@ pub fn Database(comptime config: Config) type {
             const workspace = if (comptime config.external_workspace) try StorageSpan.of(self.workspace.query.cells) else StorageSpan{ .start = 0, .end = 0 };
             for (spans, 0..) |span, i| {
                 if (span.overlaps(instance) or span.overlaps(refs) or span.overlaps(workspace)) return error.InvalidParameterValue;
+                if (comptime S.dynamic_banks) if (self.contiguous_backing) |region| if (span.overlaps(region)) return error.InvalidParameterValue;
                 for (spans[i + 1 ..]) |other| if (span.overlaps(other)) return error.InvalidParameterValue;
-                for (&self.tables) |*table| {
+                for (self.tables[0..]) |*table| {
                     const bank = S.backingOf(table);
                     inline for (storage_fields) |field| {
                         if (span.overlaps(try StorageSpan.of(@field(bank, field)))) return error.InvalidParameterValue;
@@ -4073,10 +4411,13 @@ pub fn Database(comptime config: Config) type {
             var spans: CopySpans = undefined;
             spans[0] = .{ .start = @intFromPtr(self), .end = @intFromPtr(self) + @sizeOf(Self) };
             // The instance span already covers inline references and banks.
-            spans[1] = if (comptime config.external_storage) try StorageSpan.of(self.workspace.query.refs) else .{ .start = 0, .end = 0 };
+            // A bank region (external_banks) covers the references and
+            // every block its tables can take.
+            spans[1] = if (comptime S.dynamic_banks) (self.contiguous_backing orelse try StorageSpan.of(self.workspace.query.refs))
+                else if (comptime config.external_storage) try StorageSpan.of(self.workspace.query.refs) else .{ .start = 0, .end = 0 };
             spans[spans.len - 1] = if (comptime config.external_workspace) try StorageSpan.of(self.workspace.query.cells) else .{ .start = 0, .end = 0 };
             if (comptime config.external_storage) {
-                for (&self.tables, 0..) |*table, bank| {
+                for (self.tables[0..], 0..) |*table, bank| {
                     inline for (storage_fields, 0..) |field, index| {
                         spans[2 + bank * storage_fields.len + index] = try StorageSpan.of(@field(table, field));
                     }
@@ -4092,13 +4433,13 @@ pub fn Database(comptime config: Config) type {
                 if (destination.overlaps(origin)) return error.InvalidParameterValue;
             };
             var plan: CopyBankPlan = .{};
-            for (&source.tables, 0..) |*table, slot| {
+            for (source.tables[0..], 0..) |*table, slot| {
                 if (table.live and !plan.add(self, source, slot)) return error.WorkspaceCapacity;
             }
             var banks: [config.tables]StorageBacking = undefined;
-            for (&banks, &self.tables) |*backing, *table| backing.* = S.backingOf(table);
+            for (&banks, self.tables[0..]) |*backing, *table| backing.* = S.backingOf(table);
             var unused: usize = 0;
-            for (&self.tables, plan.selected) |*table, selected| {
+            for (self.tables[0..], plan.selected) |*table, selected| {
                 const bank = selected orelse blk: {
                     while (plan.owner[unused] != null) : (unused += 1) {}
                     defer unused += 1;
@@ -4135,14 +4476,18 @@ pub fn Database(comptime config: Config) type {
                     if (part.overlaps(other)) return error.InvalidParameterValue;
                 };
             }
-            if (comptime S.integral_enabled) {
+            if (comptime S.dynamic_banks) {
+                try self.copyBanks(source);
+            } else if (comptime S.integral_enabled) {
                 try self.rebindCopyBanks(source);
-                for (&self.tables, &source.tables) |*dst, *src| {
-                    if (src.live) try S.prepareTypedRows(dst, src.columns[0..src.column_count]) else S.releaseTypedRows(dst);
+                for (self.tables[0..], source.tables[0..]) |*dst, *src| {
+                    if (src.live) try S.prepareTypedRows(dst, src.columns[0..src.column_count], src.query.len) else S.releaseTypedRows(dst);
                 }
-            } else for (&self.tables, &source.tables) |*dst, *src| {
+            } else for (self.tables[0..], source.tables[0..]) |*dst, *src| {
                 if (src.live and !copyBankFits(dst, src)) return error.WorkspaceCapacity;
             }
+            if (!self.catalog.copyFits(&source.catalog)) return error.WorkspaceCapacity;
+            if (comptime S.dynamic_schema and !S.integral_enabled and !S.dynamic_banks) try self.copyDefinitions(source);
             if (self.large_pages) |*pages| {
                 if (source.large_pages) |*origin| {
                     pages.copyCommitted(origin, source.csn);
@@ -4152,9 +4497,57 @@ pub fn Database(comptime config: Config) type {
             try self.copyValues(source);
         }
 
+        /// The copy's table storage (external_banks): every slot returns
+        /// what it held, then each table of the source takes the size it
+        /// has there. A copy that does not fit holds no table.
+        fn copyBanks(self: *Self, source: *const Self) Error!void {
+            const targets = try self.boundCopySpans();
+            const sources = try source.boundCopySpans();
+            for (targets) |destination| for (sources) |origin| {
+                if (destination.overlaps(origin)) return error.InvalidParameterValue;
+            };
+            self.bank_pool.releaseRetired();
+            for (self.tables[0..]) |*table| {
+                table.live = false;
+                S.releaseTypedRows(table);
+            }
+            for (self.tables[0..], source.tables[0..]) |*dst, *src| {
+                if (!src.live) continue;
+                S.planBank(dst, .{ .rows = src.rows.len, .versions = src.versions.len, .runs = src.index_count });
+                S.prepareTypedRows(dst, src.columns[0..src.column_count], src.query.len) catch |err| {
+                    for (self.tables[0..]) |*table| S.releaseTypedRows(table);
+                    return err;
+                };
+            }
+        }
+
+        /// The copy's definition blocks (external_schema): the old ones are
+        /// returned first; a copy that does not fit holds no table.
+        fn copyDefinitions(self: *Self, source: *const Self) Error!void {
+            for (self.tables[0..]) |*table| S.releaseDefinition(table);
+            for (self.tables[0..], source.tables[0..]) |*dst, *src| {
+                if (!src.live) continue;
+                S.prepareDefinition(dst, src.column_count, src.query.len) catch |err| {
+                    for (self.tables[0..]) |*table| {
+                        table.live = false;
+                        S.releaseDefinition(table);
+                    }
+                    return err;
+                };
+            }
+        }
+
         fn copyState(self: *Self, source: *const Self) void {
             if (self == source) return;
             self.activity_query = "";
+            // The copy runs no statement: no DDL definition is bound in it
+            // (the destination may be uninitialised memory).
+            self.ddl.len = 0;
+            // No image is pinned in the copy, and its structure changed: any
+            // image of the destination in progress must stop.
+            self.checkpoint_pin = null;
+            self.checkpoint_requested = false;
+            self.catalog_epoch = @max(self.catalog_epoch, source.catalog_epoch) +% 1;
             self.oid_counter = source.oid_counter;
             self.row_layout_oids = @splat(0);
             self.row_layout_next = 0;
@@ -4163,7 +4556,7 @@ pub fn Database(comptime config: Config) type {
             self.csn = source.csn;
             self.cid = source.cid;
             self.epoch = source.epoch;
-            self.catalog = source.catalog;
+            self.catalog.copyFrom(&source.catalog);
             self.catalog_objects = source.catalog_objects;
             self.seqs = source.seqs;
             self.schemas = source.schemas;
@@ -4268,6 +4661,7 @@ pub fn Database(comptime config: Config) type {
             self.cursors.slots = @splat(.{});
             self.cursors.slot_end = 0;
             self.cursors.used_rows = 0;
+            self.cursors.used_cells = 0;
             self.cursors.value_used = 0;
             mem_init_module.initInPlace(Sess.Notify, &self.notify);
             mem_init_module.initInPlace(SSI, &self.ssi);
@@ -4287,7 +4681,7 @@ pub fn Database(comptime config: Config) type {
             self.workspace.query.value_region = value_region;
             mem_init_module.initInPlace(L, &self.locks);
             for (&self.txs) |*tx| tx.active = false;
-            for (&self.tables, &source.tables) |*destination, *table| {
+            for (self.tables[0..], source.tables[0..]) |*destination, *table| {
                 destination.live = table.live;
                 destination.pending_create = false;
                 destination.pending_drop = false;
@@ -4303,7 +4697,7 @@ pub fn Database(comptime config: Config) type {
         fn copyValues(self: *Self, source: *const Self) Error!void {
             self.value_heap.advance();
             VS.rehome(self, source) catch |err| {
-                for (&self.tables) |*table| {
+                for (self.tables[0..]) |*table| {
                     table.live = false;
                     S.releaseTypedRows(table);
                 }
@@ -4313,7 +4707,7 @@ pub fn Database(comptime config: Config) type {
 
         pub fn tableCount(self: *const Self) usize {
             var count: usize = 0;
-            for (&self.tables) |*table| if (S.committedTable(table)) {
+            for (self.tables[0..]) |*table| if (S.committedTable(table)) {
                 count += 1;
             };
             return count;
@@ -4431,14 +4825,14 @@ pub fn Database(comptime config: Config) type {
             result.create_query_data = self.outcome.create_query_data;
             const returned = &self.outcome.returning;
             if (returned.count == 0) return;
-            result.column_count = returned.count;
+            result.setColumns(returned.count);
             result.non_null_columns = returned.non_null_columns;
             @memcpy(result.column_names[0..returned.count], returned.names[0..returned.count]);
             @memcpy(result.column_types[0..returned.count], returned.types[0..returned.count]);
             @memcpy(result.column_typmods[0..returned.count], returned.typmods[0..returned.count]);
             result.row_count = returned.rows;
             for (0..returned.rows) |row| {
-                @memcpy(result.rows[row].cells[0..returned.count], self.workspace.query.cells[returned.base + row * returned.count ..][0..returned.count]);
+                @memcpy(result.rowMut(row)[0..returned.count], self.workspace.query.cells[returned.base + row * returned.count ..][0..returned.count]);
             }
             // An enum column (a CALL's enum OUT parameter; B11 wave 6,
             // domain-routines lane) reports its enum type, as enumResult.
@@ -4496,6 +4890,7 @@ pub fn Database(comptime config: Config) type {
                 tx.statement_checks = false;
                 tx.constraints_all = null;
                 tx.xid_assigned = false;
+                tx.structural = false;
                 tx.constraint_mode_count = 0;
                 tx.trigger_handled = @splat(0);
                 tx.isolation = .read_committed;
@@ -4513,6 +4908,12 @@ pub fn Database(comptime config: Config) type {
 
         pub fn active(self: *const Self, slot: u16) bool {
             return slot < config.transactions and self.txs[slot].active;
+        }
+
+        /// An open transaction has a structural write (Tx.structural).
+        pub fn structuralActive(self: *const Self) bool {
+            for (&self.txs) |*tx| if (tx.active and tx.structural) return true;
+            return false;
         }
 
         /// Read-only (commit needs no record): no write, no sequence
@@ -4555,7 +4956,7 @@ pub fn Database(comptime config: Config) type {
                 .prepared_at = at,
             };
             var envelope = try two_phase.PrepareWriter.init(buffer, &metadata);
-            for (&self.tables, 0..) |*table, index| {
+            for (self.tables[0..], 0..) |*table, index| {
                 const mode = self.locks.modes[index][slot];
                 if (mode == 0) continue;
                 if (!S.committedTable(table)) return error.UnsupportedStatement;
@@ -4617,7 +5018,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn preparedTable(self: *const Self, oid: u32) Error!usize {
-            for (&self.tables, 0..) |*table, index| if (table.oid == oid and S.committedTable(table)) return index;
+            for (self.tables[0..], 0..) |*table, index| if (table.oid == oid and S.committedTable(table)) return index;
             return error.ChangeRecordConflict;
         }
 
@@ -4654,10 +5055,10 @@ pub fn Database(comptime config: Config) type {
         pub fn restorePrepared(self: *Self, prepared: two_phase.Prepared) Error!u16 {
             const slot = try self.reserveTransaction();
             var old_next: [config.tables]u64 = undefined;
-            for (&self.tables, &old_next) |*table, *next| next.* = table.next_rowid;
+            for (self.tables[0..], &old_next) |*table, *next| next.* = table.next_rowid;
             errdefer {
                 self.abort(slot);
-                for (&self.tables, old_next) |*table, next| table.next_rowid = next;
+                for (self.tables[0..], old_next) |*table, next| table.next_rowid = next;
             }
             var table_locks = prepared.locks;
             while (table_locks.next()) |lock| {
@@ -4754,6 +5155,7 @@ pub fn Database(comptime config: Config) type {
             const tx = &self.txs[slot];
             const wrote = tx.write_len != 0;
             self.database_stats.xact_commit +%= 1;
+            if (tx.structural) self.catalog_epoch +%= 1;
             if (wrote) {
                 const csn = self.csn + 1;
                 M.stamp(self, slot, csn);
@@ -4820,6 +5222,7 @@ pub fn Database(comptime config: Config) type {
             if (!self.active(slot)) return;
             self.database_stats.xact_rollback +%= 1;
             const tx = &self.txs[slot];
+            if (tx.structural) self.catalog_epoch +%= 1;
             M.abortSlice(self, slot, 0, 0);
             self.write_pool.release(tx);
             self.seq_carried.merge(&tx.seq_dirty);
@@ -4831,6 +5234,7 @@ pub fn Database(comptime config: Config) type {
         fn free(self: *Self, slot: u16) void {
             const tx = &self.txs[slot];
             tx.active = false;
+            tx.structural = false;
             if (tx.large_objects.used) tx.large_objects = .{};
             tx.running_snap = null;
             tx.sub_len = 0;
@@ -5050,6 +5454,7 @@ pub fn Database(comptime config: Config) type {
             self.workspace.query.holding = .none;
             // Value-heap lane: a top-level statement opens a heap epoch, and
             // its result keeps no out-of-line handle afterwards.
+            if (self.nested_depth == 0 and !options.@"resume") self.database_stats.statements +%= 1;
             if (self.value_heap.enabled()) {
                 const top = self.nested_depth == 0;
                 if (top) {
@@ -5063,10 +5468,12 @@ pub fn Database(comptime config: Config) type {
                 defer if (top) {
                     self.session.value_bytes = null;
                 };
-                self.statementBody(slot, source, result, options) catch |err| return self.limited(err, result.rows.len);
+                defer self.releaseMovedBanks();
+                self.statementBody(slot, source, result, options) catch |err| return self.limited(err, result.boundRows());
                 return VS.ownResult(result);
             }
-            return self.statementBody(slot, source, result, options) catch |err| self.limited(err, result.rows.len);
+            defer self.releaseMovedBanks();
+            return self.statementBody(slot, source, result, options) catch |err| self.limited(err, result.boundRows());
         }
 
         fn statementBody(self: *Self, slot: u16, source: []const u8, result: *Result, options: StatementOptions) Error!void {
@@ -5077,7 +5484,7 @@ pub fn Database(comptime config: Config) type {
             if (!options.@"resume") self.clearMessages();
             self.activity_query = source;
             defer self.activity_query = "";
-            if (comptime config.external_results) if (result.rows.len == 0) return error.InvalidParameterValue;
+            if (comptime config.external_results) if (result.cells.len == 0) return error.InvalidParameterValue;
             if (comptime config.external_workspace) if (self.workspace.query.cells.len == 0) return error.InvalidParameterValue;
             if (comptime config.external_storage) if (self.workspace.query.refs.len == 0) return error.InvalidParameterValue;
             if (!self.active(slot)) return error.NoActiveTransaction;
@@ -5242,8 +5649,8 @@ pub fn Database(comptime config: Config) type {
             return .{ .relation_path = self.relation_path_items[0..self.relation_path_len], .temp_namespace = self.ownTempNamespace(),
                 .temp_creation = self.tempLeadsPath(snap), .temp_schema = .{ .ptr = self, .resolve = &bindTempQualifier },
                 .temp_view_text = self.workspace.temp_view_text[0..self.workspace.temp_view_count],
-                .inline_calls = if (inlined) self.workspace.inline_calls[0..self.workspace.inline_count] else &.{}, .routine_path = self.routine_path_items[0..self.routine_path_len], .routine_path_known = true, .catalog_rank = catalog_rank, .source = source, .tables = &self.tables, .catalog = &self.catalog, .snapshot = snap, .pool = &self.workspace.nodes, .legacy = mode == .legacy_alpha, .dialect = self.dialect, .session = &self.session, .plans = &self.workspace.plans, .params = self.active_params,
-                .routines = &self.objects, .variables = if (self.routine_frame) |frame| &frame.variables else null,
+                .inline_calls = if (inlined) self.workspace.inline_calls[0..self.workspace.inline_count] else &.{}, .routine_path = self.routine_path_items[0..self.routine_path_len], .routine_path_known = true, .catalog_rank = catalog_rank, .source = source, .tables = self.tables[0..], .catalog = &self.catalog, .snapshot = snap, .pool = &self.workspace.nodes, .legacy = mode == .legacy_alpha, .dialect = self.dialect, .session = &self.session, .plans = &self.workspace.plans, .params = self.active_params,
+                .routines = &self.objects, .variables = if (self.routine_frame) |frame| &frame.variables else null, .ddl = &self.ddl,
                 .composite_types = if (self.dialect == .postgres) &self.catalog_objects else null,
                 .namespace_usage = .{ .ptr = self, .check = &bindNamespaceUsage },
                 .namespace_create = .{ .ptr = self, .check = &bindNamespaceCreate },
@@ -5269,6 +5676,8 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn body(self: *Self, slot: u16, original: []const u8, parsed: *const A.Statement, snap: Snapshot, result: *Result, execution_options: BodyOptions) Error!void {
+            // Each wide frame on the nesting chain checks the stack.
+            try stack_guard.check();
             const mode = execution_options.mode;
             const explain = execution_options.explain;
             self.workspace.query.read_stats = .{};
@@ -5350,6 +5759,8 @@ pub fn Database(comptime config: Config) type {
             // Domains resolve in any query (S071, B11 wave 5); enum and
             // composite values only as a simple SELECT's projected roots.
             if ((parsed.* == .select or statement_copy == .query) and self.routine_frame == null and self.active_params == null) context.user_type_catalog = &self.catalog_objects;
+            const ddl_mark = self.ddl.len;
+            defer self.ddl.len = ddl_mark;
             var bound: B.Bound = undefined;
             try B.bindInto(&context, &statement_copy, &bound);
             self.flushPendingNotices();
@@ -5389,14 +5800,14 @@ pub fn Database(comptime config: Config) type {
                         try self.modifyingCtes(slot, source, snap);
                         try self.afterTriggers(slot, self.statement_start, null, snap);
                     }
-                    return X.runQuery(&self.tables, source, &self.workspace.nodes, plans, root, snap, result, &self.session, &self.workspace.query, self.txs[slot].write_len == 0);
+                    return X.runQuery(self.tables[0..], source, &self.workspace.nodes, plans, root, snap, result, &self.session, &self.workspace.query, self.txs[slot].write_len == 0);
                 },
                 else => {},
             }
             return self.runBoundMutation(slot, source, &bound, snap, result);
         }
 
-        fn runBoundMutation(self: *Self, slot: u16, source: []const u8, bound: *const B.Bound, snap: Snapshot, result: *Result) Error!void {
+        fn runBoundMutation(self: *Self, slot: u16, source: []const u8, bound: *B.Bound, snap: Snapshot, result: *Result) Error!void {
             const saved_ri_base = self.ri_base;
             self.ri_base = self.ri_len;
             defer {
@@ -5405,20 +5816,22 @@ pub fn Database(comptime config: Config) type {
             }
             const affected: usize = switch (bound.*) {
                 .noop => 0,
-                .create_table => |*create| blk: {
-                    var definition = create.*;
-                    // Views depend on the views they expanded, too.
+                .create_table => |create| blk: {
+                    const definition = create;
+                    // Views depend on the views they expanded, too (recorded
+                    // in the bound definition itself, not a copy).
                     if (definition.extras.relkind == 'v' or definition.extras.relkind == 'm') {
                         for (self.workspace.expanded[0..self.workspace.expanded_count]) |oid| {
                             var known = false;
                             for (definition.extras.depends[0..definition.extras.depend_count]) |existing| known = known or existing == oid;
-                            if (known or definition.extras.depend_count == config.tables) continue;
+                            if (known) continue;
+                            if (definition.extras.depend_count == S.depend_capacity) return error.TableCapacity;
                             definition.extras.depends[definition.extras.depend_count] = oid;
                             definition.extras.depend_count += 1;
                         }
                     }
-                    try self.temporaryView(&definition, snap);
-                    break :blk try self.createTable(slot, &definition, snap, source);
+                    try self.temporaryView(definition, snap);
+                    break :blk try self.createTable(slot, definition, snap, source);
                 },
                 .drop_table => |index| try self.dropTable(slot, index, false, snap),
                 .create_sequence => |*create| blk: {
@@ -5496,14 +5909,14 @@ pub fn Database(comptime config: Config) type {
                     for (truncate.tables[0..truncate.count]) |index| try self.statementTriggers(index, 0, &.{routine_catalog.tg_truncate}, snap);
                     break :blk 0;
                 },
-                .alter_table => |*alter| blk: {
-                    var definition = alter.*;
+                .alter_table => |alter| blk: {
+                    const definition = alter;
                     if (definition.command == .create_view) {
                         for (self.workspace.expanded[0..self.workspace.expanded_count]) |dependency| {
                             var known = false;
                             for (definition.extras.depends[0..definition.extras.depend_count]) |existing| known = known or existing == dependency;
                             if (known) continue;
-                            if (definition.extras.depend_count == config.tables) return error.TableCapacity;
+                            if (definition.extras.depend_count == S.depend_capacity) return error.TableCapacity;
                             definition.extras.depends[definition.extras.depend_count] = dependency;
                             definition.extras.depend_count += 1;
                         }
@@ -5511,7 +5924,7 @@ pub fn Database(comptime config: Config) type {
                             try self.lockTable(slot, self.visibleTableSlot(dependency, snap) orelse return error.TableNotFound, .access_share);
                         }
                     }
-                    try self.alterTable(slot, &definition, snap);
+                    try self.alterTable(slot, definition, snap);
                     if (definition.family_type) try self.familyAlterType(slot, source, definition.table, snap);
                     break :blk 0;
                 },
@@ -5566,7 +5979,7 @@ pub fn Database(comptime config: Config) type {
                 .select, .query, .control => unreachable,
             };
             const create_query_data = switch (bound.*) {
-                .create_table => |*create| create.plan != ast.none,
+                .create_table => |create| create.plan != ast.none,
                 else => false,
             };
             self.outcome = .{ .affected = affected, .command = B.command(bound), .create_query_data = create_query_data,
@@ -5583,9 +5996,9 @@ pub fn Database(comptime config: Config) type {
                 self.outcome.mysql_insert_id = if (tx.mysql_first_generated != 0) tx.mysql_first_generated else tx.mysql_explicit_insert_id;
             }
             switch (bound.*) {
-                .insert => |*insert| if (insert.returning.count != 0) try self.returnRows(slot, source, &insert.returning, insert.table, insert.plan == ast.none, result.rows.len, snap),
-                .update => |*update| if (update.returning.count != 0) try self.returnRows(slot, source, &update.returning, update.table, true, result.rows.len, snap),
-                .delete => |*delete| if (delete.returning.count != 0) try self.returnRows(slot, source, &delete.returning, delete.table, true, result.rows.len, snap),
+                .insert => |*insert| if (insert.returning.count != 0) try self.returnRows(slot, source, &insert.returning, insert.table, insert.plan == ast.none, result.cells.len, snap),
+                .update => |*update| if (update.returning.count != 0) try self.returnRows(slot, source, &update.returning, update.table, true, result.cells.len, snap),
+                .delete => |*delete| if (delete.returning.count != 0) try self.returnRows(slot, source, &delete.returning, delete.table, true, result.cells.len, snap),
                 else => {},
             }
         }
@@ -5642,11 +6055,13 @@ pub fn Database(comptime config: Config) type {
                 var statement_copy = top.command;
                 var context = self.bindContext(source, .standard, snap);
                 context.family_target = member;
+                const ddl_mark = self.ddl.len;
+                defer self.ddl.len = ddl_mark;
                 var bound: B.Bound = undefined;
                 try B.bindInto(&context, &statement_copy, &bound);
                 if (bound != .alter_table) return error.UnsupportedStatement;
                 try self.checkPrivileges(&bound, snap);
-                try self.alterTable(slot, &bound.alter_table, snap);
+                try self.alterTable(slot, bound.alter_table, snap);
             }
         }
 
@@ -5684,6 +6099,8 @@ pub fn Database(comptime config: Config) type {
             for (members[1..count]) |member| if (self.anyRule(member, snap)) return error.UnsupportedStatement;
             self.family_root = root;
             defer self.family_root = null;
+            const ddl_mark = self.ddl.len;
+            defer self.ddl.len = ddl_mark;
             var bound: B.Bound = undefined;
             _ = try self.bindFamily(original, mode, root, snap, &bound);
             const is_update = bound == .update;
@@ -5722,8 +6139,8 @@ pub fn Database(comptime config: Config) type {
             self.family_returning = command;
             defer self.family_returning = .none;
             switch (bound) {
-                .update => |*update| try self.returnRows(slot, source, &update.returning, root, true, result.rows.len, snap),
-                .delete => |*delete| try self.returnRows(slot, source, &delete.returning, root, true, result.rows.len, snap),
+                .update => |*update| try self.returnRows(slot, source, &update.returning, root, true, result.cells.len, snap),
+                .delete => |*delete| try self.returnRows(slot, source, &delete.returning, root, true, result.cells.len, snap),
                 else => return error.UnsupportedStatement,
             }
         }
@@ -5801,7 +6218,8 @@ pub fn Database(comptime config: Config) type {
         /// A single-table SELECT a `.query` result scan can stream: any
         /// WHERE and targets, LIMIT and ORDER BY; not a key lookup or a
         /// locking read, and only when its rows can outgrow `capacity`.
-        fn queryStreamable(tables: *const [config.tables]S.Table, select: *const B.Select, capacity: usize) bool {
+        fn queryStreamable(tables: []const S.Table, select: *const B.Select, cells: usize) bool {
+            const capacity = cells / @max(select.count, 1);
             const index = select.table orelse return false;
             const table = &tables[index];
             if (select.limit <= capacity or table.row_high <= capacity) return false;
@@ -5810,7 +6228,7 @@ pub fn Database(comptime config: Config) type {
 
         /// The shape a `.query` scan reads: one plain table or materialized
         /// view, no key lookup, no row locks, built-in output types.
-        fn scanStreamable(tables: *const [config.tables]S.Table, select: *const B.Select) bool {
+        fn scanStreamable(tables: []const S.Table, select: *const B.Select) bool {
             const index = select.table orelse return false;
             const table = &tables[index];
             if (select.key != ast.none or select.lock.strength != .none or select.has_nominal_types or
@@ -5829,7 +6247,10 @@ pub fn Database(comptime config: Config) type {
             return hash.final();
         }
 
-        fn streamableSelect(tables: *const [config.tables]S.Table, pool: *const A.Pool, select: *const B.Select, capacity: usize) bool {
+        fn streamableSelect(tables: []const S.Table, pool: *const A.Pool, select: *const B.Select, cells: usize, matched: usize) bool {
+            // A materialized SELECT needs its rows in the result and its
+            // matches in the query workspace: stream past the smaller.
+            const capacity = @min(cells / @max(select.count, 1), matched);
             const index = select.table orelse return false;
             const table = &tables[index];
             if (select.where != ast.none or select.key != ast.none or select.order_count != 0 or
@@ -5853,8 +6274,10 @@ pub fn Database(comptime config: Config) type {
             const table = &self.tables[scan.table];
             if (tx.epoch != scan.snapshot.epoch or hold.table != scan.table or !table.live or table.oid != scan.oid)
                 return error.ObjectNotInPrerequisiteState;
-            const count = @min(result.rows.len, maximum);
-            if (count == 0 or result.column_count != scan.width) return error.InvalidParameterValue;
+            if (result.column_count != scan.width) return error.InvalidParameterValue;
+            result.setColumns(scan.width);
+            const count = @min(result.rowCapacity(), maximum);
+            if (count == 0) return error.InvalidParameterValue;
             tx.running_snap = scan.snapshot;
             defer tx.running_snap = null;
             self.installRole();
@@ -5874,7 +6297,7 @@ pub fn Database(comptime config: Config) type {
                 const row = S.borrowVersionRow(table, version, &row_scratch);
                 const values_start = result.values.used;
                 for (scan.columns[0..scan.width], 0..) |column, position| {
-                    result.copyCells(result.rows[result.row_count].cells[position..][0..1], row[column..][0..1]) catch |err| {
+                    result.copyCells(result.rowMut(result.row_count)[position..][0..1], row[column..][0..1]) catch |err| {
                         result.values.used = values_start;
                         // Retry this row in a fresh batch. A single row that
                         // cannot fit remains an explicit capacity error.
@@ -5907,7 +6330,7 @@ pub fn Database(comptime config: Config) type {
             }
             if (tx.epoch != scan.snapshot.epoch) return error.ObjectNotInPrerequisiteState;
             if (source.len != scan.source_len or std.hash.Wyhash.hash(0, source) != scan.source_hash) return error.ObjectNotInPrerequisiteState;
-            if (@min(result.rows.len, maximum) == 0) return error.InvalidParameterValue;
+            if (@min(result.cells.len, maximum) == 0) return error.InvalidParameterValue;
             if (self.result_scan_capture != null or self.result_scan_resume != null) return error.ObjectNotInPrerequisiteState;
             self.result_scan_resume = scan;
             self.result_scan_maximum = maximum;
@@ -5973,7 +6396,7 @@ pub fn Database(comptime config: Config) type {
                 errdefer granted.release(granted.context, list);
                 if (list.len < table.row_high) return error.InvalidParameterValue;
                 const pool = &self.workspace.nodes;
-                const found = (try X.collectMatches(&self.tables, source, pool, select, snap, &self.session, list)) orelse return error.InvalidParameterValue;
+                const found = (try X.collectMatches(self.tables[0..], source, pool, select, snap, &self.session, list)) orelse return error.InvalidParameterValue;
                 if (found > 1) {
                     const scratch = granted.acquire(granted.context, found) orelse {
                         granted.release(granted.context, list);
@@ -5981,8 +6404,8 @@ pub fn Database(comptime config: Config) type {
                     };
                     defer granted.release(granted.context, scratch);
                     if (scratch.len < found) return error.InvalidParameterValue;
-                    try X.sortMatches(&self.tables, source, pool, select, &self.session, list[0..found], scratch);
-                } else try X.sortMatches(&self.tables, source, pool, select, &self.session, list[0..found], &.{});
+                    try X.sortMatches(self.tables[0..], source, pool, select, &self.session, list[0..found], scratch);
+                } else try X.sortMatches(self.tables[0..], source, pool, select, &self.session, list[0..found], &.{});
                 high = found;
                 order = list;
                 memory = granted;
@@ -6002,14 +6425,14 @@ pub fn Database(comptime config: Config) type {
                 select.count != scan.width or selectSignature(select) != scan.signature or (select.order_count != 0) != scan.ordered)
                 return error.ObjectNotInPrerequisiteState;
             self.result_scan_resumed = true;
-            try X.selectBatch(&self.tables, source, &self.workspace.nodes, select, scan.snapshot, output, &self.session, scan, scan.ordered, scan.order, self.result_scan_maximum);
+            try X.selectBatch(self.tables[0..], source, &self.workspace.nodes, select, scan.snapshot, output, &self.session, scan, scan.ordered, scan.order, self.result_scan_maximum);
         }
 
         fn runBoundSelect(self: *Self, slot: u16, source: []const u8, select: *const B.Select, snap: Snapshot, output: anytype) Error!void {
             if (comptime @TypeOf(output) == *Result) if (self.cursor_stream_capture) |stream| {
                 // DECLARE of a query a cursor can stream (cursorStreams).
                 self.cursor_stream_capture = null;
-                if (self.nested_depth == 0 and self.routine_depth == 0 and self.cursorStreams(stream.always, select, output.rows.len)) {
+                if (self.nested_depth == 0 and self.routine_depth == 0 and self.cursorStreams(stream.always, select, output.cells.len)) {
                     if (try self.startQueryScan(source, select, snap, &stream.scan, output)) return;
                 }
             };
@@ -6019,13 +6442,13 @@ pub fn Database(comptime config: Config) type {
             };
             if (comptime @TypeOf(output) == *Result) if (self.result_scan_capture) |scan| {
                 if (self.nested_depth == 0 and self.routine_depth == 0 and self.cursor_capture == null and
-                    !streamableSelect(&self.tables, &self.workspace.nodes, select, output.rows.len) and
-                    queryStreamable(&self.tables, select, output.rows.len))
+                    !streamableSelect(self.tables[0..], &self.workspace.nodes, select, output.cells.len, self.workspace.query.matchedCapacity()) and
+                    queryStreamable(self.tables[0..], select, output.cells.len))
                 {
                     if (try self.captureQueryScan(slot, source, select, snap, scan, output)) return;
                 }
                 if (self.nested_depth == 0 and self.routine_depth == 0 and self.cursor_capture == null and
-                    streamableSelect(&self.tables, &self.workspace.nodes, select, output.rows.len))
+                    streamableSelect(self.tables[0..], &self.workspace.nodes, select, output.cells.len, self.workspace.query.matchedCapacity()))
                 {
                     const table = &self.tables[select.table.?];
                     scan.* = .{ .active = true, .table = select.table.?, .oid = table.oid,
@@ -6064,9 +6487,9 @@ pub fn Database(comptime config: Config) type {
             const work = &self.workspace.query;
             const committed_only = self.txs[slot].write_len == 0;
             if (comptime @TypeOf(output) == *Result) {
-                try X.select(&self.tables, source, &self.workspace.nodes, select, snap, output, locker, &self.session, committed_only, &work.read_stats, work);
+                try X.select(self.tables[0..], source, &self.workspace.nodes, select, snap, output, locker, &self.session, committed_only, &work.read_stats, work);
             } else {
-                output.* = try X.observeSelect(&self.tables, source, &self.workspace.nodes, select, snap, locker, &self.session, committed_only, &work.read_stats, work);
+                output.* = try X.observeSelect(self.tables[0..], source, &self.workspace.nodes, select, snap, locker, &self.session, committed_only, &work.read_stats, work);
             }
         }
 
@@ -6089,7 +6512,7 @@ pub fn Database(comptime config: Config) type {
         fn explainHeader(result: *Result) void {
             result.clear(0);
             result.command = .explain;
-            result.column_count = 1;
+            result.setColumns(1);
             var name: Name = .{ .len = @min(config.name_bytes, explain_column.len) };
             @memcpy(name.bytes[0..name.len], explain_column[0..name.len]);
             result.column_names[0] = name;
@@ -6116,7 +6539,7 @@ pub fn Database(comptime config: Config) type {
             const minimum_capacity = prefix.len + max_label + 1 + suffix.len +
                 if (options.analyze) actual_rows.len + max_digits + actual_loops.len else 0;
             if (config.text_bytes < minimum_capacity) return error.TextCapacity;
-            if (result.rows.len == 0) return error.RowCapacity;
+            if (result.cells.len == 0) return error.RowCapacity;
 
             var observation: X.SelectObservation = .{ .operation = .select_plan };
             switch (bound.*) {
@@ -6129,7 +6552,7 @@ pub fn Database(comptime config: Config) type {
                 .query => |root| {
                     try self.lockSources(slot);
                     observation.operation = .query_plan;
-                    if (options.analyze) observation = try X.observeQuery(&self.tables, source, &self.workspace.nodes,
+                    if (options.analyze) observation = try X.observeQuery(self.tables[0..], source, &self.workspace.nodes,
                         &self.workspace.plans, root, snap, &self.session, &self.workspace.query, self.txs[slot].write_len == 0);
                 },
                 else => unreachable,
@@ -6147,7 +6570,7 @@ pub fn Database(comptime config: Config) type {
             }
             text.add(suffix);
             explainHeader(result);
-            result.rows[0].cells[0] = nameCell(text.slice());
+            result.rowMut(0)[0] = nameCell(text.slice());
             result.row_count = 1;
             self.outcome = .{ .command = .explain, .noop = true };
         }
@@ -6162,7 +6585,7 @@ pub fn Database(comptime config: Config) type {
             costs: bool,
             fn line(self: *ExplainLines, depth: usize, child: bool, text: []const u8, rows: ?usize, width: usize) Error!void {
                 const result = self.result;
-                if (result.row_count == result.rows.len) return error.RowCapacity;
+                if (result.row_count == result.rowCapacity()) return error.RowCapacity;
                 var buffer: [256]u8 = undefined;
                 var writer: CatalogTextWriter = .{ .out = &buffer };
                 const indent = if (depth == 0) 0 else 6 * (depth - 1) + 2;
@@ -6174,18 +6597,18 @@ pub fn Database(comptime config: Config) type {
                     writer.add("  (cost=0.00..0.00 rows=");
                     writer.add(std.fmt.bufPrint(&digits, "{d} width={d})", .{ count, width }) catch "0 width=0)");
                 };
-                result.rows[result.row_count].cells[0] = nameCell(writer.slice());
+                result.rowMut(result.row_count)[0] = nameCell(writer.slice());
                 result.row_count += 1;
             }
             /// A property line (Sort Key, Group Key, CTE ...) of a node at `depth`.
             fn property(self: *ExplainLines, depth: usize, text: []const u8) Error!void {
                 const result = self.result;
-                if (result.row_count == result.rows.len) return error.RowCapacity;
+                if (result.row_count == result.rowCapacity()) return error.RowCapacity;
                 var buffer: [256]u8 = undefined;
                 var writer: CatalogTextWriter = .{ .out = &buffer };
                 for (0..6 * depth + 2) |_| writer.add(" ");
                 writer.add(text);
-                result.rows[result.row_count].cells[0] = nameCell(writer.slice());
+                result.rowMut(result.row_count)[0] = nameCell(writer.slice());
                 result.row_count += 1;
             }
         };
@@ -6199,7 +6622,7 @@ pub fn Database(comptime config: Config) type {
         /// returned on the top node, then Planning / Execution Time.
         noinline fn explainText(self: *Self, slot: u16, source: []const u8, bound: *const B.Bound, snap: Snapshot, result: *Result, options: P.Explain) Error!void {
             if (self.dialect != .postgres) return error.UnsupportedStatement;
-            if (result.rows.len == 0) return error.RowCapacity;
+            if (result.cells.len == 0) return error.RowCapacity;
             const started = if (self.session.clock) |clock| clock() else null;
             var observation: X.SelectObservation = .{ .operation = .select_plan };
             switch (bound.*) {
@@ -6209,7 +6632,7 @@ pub fn Database(comptime config: Config) type {
                 },
                 .query => |root| {
                     try self.lockSources(slot);
-                    if (options.analyze) observation = try X.observeQuery(&self.tables, source, &self.workspace.nodes,
+                    if (options.analyze) observation = try X.observeQuery(self.tables[0..], source, &self.workspace.nodes,
                         &self.workspace.plans, root, snap, &self.session, &self.workspace.query, self.txs[slot].write_len == 0);
                 },
                 else => return error.UnsupportedStatement,
@@ -6217,7 +6640,7 @@ pub fn Database(comptime config: Config) type {
             const finished = if (self.session.clock) |clock| clock() else null;
             result.clear(0);
             result.command = .explain;
-            result.column_count = 1;
+            result.setColumns(1);
             var name: Name = .{ .len = @min(config.name_bytes, explain_column.len) };
             @memcpy(name.bytes[0..name.len], explain_column[0..name.len]);
             result.column_names[0] = name;
@@ -6233,21 +6656,21 @@ pub fn Database(comptime config: Config) type {
                 // The top node's actual rows (PostgreSQL 18 prints two decimals).
                 var buffer: [256]u8 = undefined;
                 var writer: CatalogTextWriter = .{ .out = &buffer };
-                writer.add(result.rows[0].cells[0].text.slice());
+                writer.add(result.row(0)[0].text.slice());
                 var digits: [96]u8 = undefined;
                 const elapsed: u64 = if (started != null and finished != null) @intCast(@max(finished.? - started.?, 0)) else 0;
                 writer.add(std.fmt.bufPrint(&digits, " (actual time=0.000..{d}.{d:0>3} rows={d}.00 loops=1)", .{ @divTrunc(elapsed, 1000), @rem(elapsed, 1000), observation.rows }) catch "");
-                result.rows[0].cells[0] = nameCell(writer.slice());
+                result.rowMut(0)[0] = nameCell(writer.slice());
             }
             if (options.summary orelse options.analyze) {
                 try lines.property(0, "Planning Time: 0.000 ms");
-                result.rows[result.row_count - 1].cells[0] = nameCell("Planning Time: 0.000 ms");
+                result.rowMut(result.row_count - 1)[0] = nameCell("Planning Time: 0.000 ms");
                 if (options.analyze) {
                     var buffer: [64]u8 = undefined;
                     const elapsed: u64 = if (started != null and finished != null) @intCast(@max(finished.? - started.?, 0)) else 0;
                     const text = std.fmt.bufPrint(&buffer, "Execution Time: {d}.{d:0>3} ms", .{ @divTrunc(elapsed, 1000), @rem(elapsed, 1000) }) catch "Execution Time: 0.000 ms";
                     try lines.property(0, text);
-                    result.rows[result.row_count - 1].cells[0] = nameCell(text);
+                    result.rowMut(result.row_count - 1)[0] = nameCell(text);
                 }
             }
             self.outcome = .{ .command = .explain, .noop = true };
@@ -6551,7 +6974,7 @@ pub fn Database(comptime config: Config) type {
         /// The statement's write slice survives a park, so a resumed
         /// statement emits every row exactly once. Every value is computed
         /// into the workspace first; a failure leaves the result untouched.
-        fn returnRows(self: *Self, slot: u16, source: []const u8, list: *const B.Returning, table_index: usize, fresh: bool, result_capacity: usize, snap: Snapshot) Error!void {
+        fn returnRows(self: *Self, slot: u16, source: []const u8, list: *const B.Returning, table_index: usize, fresh: bool, result_cells: usize, snap: Snapshot) Error!void {
             const cid = snap.cid;
             const tx = &self.txs[slot];
             // The statement's own writes (a routine's statement starts
@@ -6563,7 +6986,7 @@ pub fn Database(comptime config: Config) type {
                 count += 1;
             };
             if (list.output and count != self.outcome.affected) return error.UnsupportedStatement;
-            if (count > result_capacity) return self.resultFull();
+            if (count > result_cells / @max(list.count, 1)) return self.resultFull();
             const work = &self.workspace.query;
             var ctx = self.evalContext(source);
             // Subqueries in RETURNING (B11 wave 5) read the statement
@@ -6671,7 +7094,7 @@ pub fn Database(comptime config: Config) type {
 
         /// Snapshot points of every live reader (capacity lane, B12 wave 7,
         /// RB-13), at most six per transaction slot plus the current csn.
-        const snapshot_point_capacity = config.transactions * 6 + 1 + config.cursors;
+        const snapshot_point_capacity = config.transactions * 6 + 2 + config.cursors;
         pub const SnapshotPoints = struct {
             csns: [snapshot_point_capacity]u64 = undefined,
             len: usize = 0,
@@ -6700,6 +7123,7 @@ pub fn Database(comptime config: Config) type {
         fn snapshotPoints(self: *const Self, points: *SnapshotPoints) void {
             points.len = 0;
             points.add(self.csn);
+            if (self.checkpoint_pin) |csn| points.add(csn);
             for (&self.txs) |*tx| if (tx.active) {
                 if (tx.result_scan) |scan| points.add(scan.snapshot.csn);
                 if (tx.running_snap) |snap| points.add(snap.csn);
@@ -6738,7 +7162,26 @@ pub fn Database(comptime config: Config) type {
         noinline fn reclaimForVersions(self: *const Self, table: *S.Table, count: usize) Error!void {
             var points: SnapshotPoints = undefined;
             self.snapshotPoints(&points);
-            try S.ensureVersionsAt(table, count, points.horizon());
+            S.ensureVersionsAt(table, count, points.horizon()) catch |err| {
+                // A banked table moves to a larger block (external_banks).
+                if (comptime S.dynamic_banks) if (err == error.VersionCapacity and self.bankMovable(table)) {
+                    try S.growBank(table, 0, table.versions.len + count, true);
+                    if (S.versionsFit(table, count)) return;
+                };
+                return err;
+            };
+        }
+
+        /// Whether a banked table may move now: no statement suspended
+        /// under a nested one, result scan or cursor stream reads it (they
+        /// keep their place across calls).
+        fn bankMovable(self: *const Self, table: *const S.Table) bool {
+            const table_index = (@intFromPtr(table) - @intFromPtr(&self.tables[0])) / @sizeOf(S.Table);
+            if (self.nested_depth != 0 and self.suspendedTable(table_index)) return false;
+            for (&self.txs) |*reader| {
+                if (reader.active) if (reader.result_scan) |scan| if (scan.table == table_index) return false;
+            }
+            return !self.cursorStreamOn(table_index, null);
         }
 
         /// One new row slot fits in a user table (RB-13 reclamation).
@@ -6750,12 +7193,16 @@ pub fn Database(comptime config: Config) type {
         noinline fn reclaimForRowSlot(self: *const Self, table: *S.Table) Error!void {
             var points: SnapshotPoints = undefined;
             self.snapshotPoints(&points);
-            try S.ensureRowSlotAt(table, points.horizon());
+            S.ensureRowSlotAt(table, points.horizon()) catch |err| {
+                if (comptime S.dynamic_banks) if (err == error.RowCapacity and self.bankMovable(table))
+                    return S.growBank(table, table.rows.len + 1, 0, true);
+                return err;
+            };
         }
 
         fn reclaimTables(self: *Self, at: u64) void {
             var freed = false;
-            for (&self.tables) |*table| if (table.live and table.dead_csn != 0 and table.dead_csn <= at) {
+            for (self.tables[0..]) |*table| if (table.live and table.dead_csn != 0 and table.dead_csn <= at) {
                 table.live = false;
                 table.dead_csn = 0;
                 S.releaseTypedRows(table);
@@ -7582,7 +8029,7 @@ pub fn Database(comptime config: Config) type {
 
         /// ALTER TABLE moved or dropped columns: column comments follow
         /// their column (`sources[new] = old`), or go with it.
-        fn remapColumnComments(self: *Self, slot: u16, oid: u32, sources: []const u8, snap: Snapshot) Error!void {
+        fn remapColumnComments(self: *Self, slot: u16, oid: u32, sources: []const S.ColumnNumber, snap: Snapshot) Error!void {
             var count: usize = 0;
             for (&self.catalog_objects.items) |*o| {
                 if (o.kind != .comment or o.grantee != CO.class_relation or o.target != oid or o.sub == 0 or !O.visible(o, snap) or o.xmax.epoch != 0) continue;
@@ -7596,7 +8043,7 @@ pub fn Database(comptime config: Config) type {
                 // Only versions that existed before this statement move.
                 if (o.xmin_csn == 0 and o.xmin_cid == snap.cid) continue;
                 var moved: ?usize = null;
-                for (sources, 0..) |origin, position| if (origin != 0xff and @as(i32, origin) + 1 == o.sub) {
+                for (sources, 0..) |origin, position| if (origin != S.added_column and @as(i32, origin) + 1 == o.sub) {
                     moved = position;
                 };
                 if (moved) |position| if (@as(i32, @intCast(position)) + 1 == o.sub) continue;
@@ -7610,8 +8057,8 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// ALTER TABLE moved or dropped columns: column grants follow their
-        /// column (`sources[new] = old`, 0xff for a new column) or go with it.
-        fn remapColumnAcls(self: *Self, slot: u16, oid: u32, sources: []const u8, snap: Snapshot) Error!void {
+        /// column (`sources[new] = old`, S.added_column for a new column) or go with it.
+        fn remapColumnAcls(self: *Self, slot: u16, oid: u32, sources: []const S.ColumnNumber, snap: Snapshot) Error!void {
             var count: usize = 0;
             for (&self.catalog_objects.items) |*o| {
                 if (o.kind == .column_acl and o.target == oid and O.visible(o, snap) and o.xmax.epoch == 0 and !(o.xmin_csn == 0 and o.xmin_cid == snap.cid)) count += 1;
@@ -7625,7 +8072,7 @@ pub fn Database(comptime config: Config) type {
                 var bytes: [2 * config.columns]u8 = @splat(0);
                 var used: usize = 0;
                 for (sources, 0..) |origin, position| {
-                    if (origin == 0xff or 2 * @as(usize, origin) + 1 >= o.text_len) continue;
+                    if (origin == S.added_column or 2 * @as(usize, origin) + 1 >= o.text_len) continue;
                     bytes[2 * position] = o.text[2 * @as(usize, origin)];
                     bytes[2 * position + 1] = o.text[2 * @as(usize, origin) + 1];
                     if (bytes[2 * position] != 0) used = 2 * position + 2;
@@ -7648,7 +8095,7 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
-        fn remapStatistics(self: *Self, slot: u16, oid: u32, sources: []const u8, snap: Snapshot) Error!void {
+        fn remapStatistics(self: *Self, slot: u16, oid: u32, sources: []const S.ColumnNumber, snap: Snapshot) Error!void {
             var latest = snap;
             latest.csn = self.csn;
             for (0..self.catalog_objects.items.len) |index| {
@@ -7660,7 +8107,9 @@ pub fn Database(comptime config: Config) type {
                 var cols: [CO.statistics_columns]u8 = undefined;
                 var count: usize = 0;
                 for (sources, 0..) |old, position| {
-                    if (std.mem.indexOfScalar(u8, o.textSlice(), old) == null) continue;
+                    // Statistics keep byte column numbers (CREATE STATISTICS
+                    // refuses columns past 255): one moving past them drops.
+                    if (old > 0xff or position > 0xff or std.mem.indexOfScalar(u8, o.textSlice(), @intCast(old)) == null) continue;
                     cols[count] = @intCast(position);
                     count += 1;
                 }
@@ -9512,7 +9961,7 @@ pub fn Database(comptime config: Config) type {
         /// Whether a table column stores composite type `oid`, directly, in
         /// an array or nested in another composite or row type.
         fn compositeStored(self: *const Self, oid: u32, snap: Snapshot) bool {
-            for (&self.tables) |*table| {
+            for (self.tables[0..]) |*table| {
                 if (!table.live) continue;
                 for (table.columns[0..table.column_count]) |*column| {
                     if (column.data_type != .record and types.elementData(column.data_type) != .record) continue;
@@ -9657,7 +10106,7 @@ pub fn Database(comptime config: Config) type {
         /// wave 6, records lane).
         fn rowTypeColumnUsed(self: *const Self, slot: u16, oid: u32, except: usize) bool {
             const tx = &self.txs[slot];
-            for (&self.tables, 0..) |*table, index| {
+            for (self.tables[0..], 0..) |*table, index| {
                 if (!table.live or index == except) continue;
                 if (table.pending_drop) {
                     const dropped_here = for (tx.writes[0..tx.write_len]) |entry| {
@@ -9744,7 +10193,7 @@ pub fn Database(comptime config: Config) type {
         /// Whether a live table has a column of composite type `oid` (B11
         /// wave 5, composite lane).
         fn compositeTypeUsed(self: *const Self, oid: u32) bool {
-            for (&self.tables) |*table| {
+            for (self.tables[0..]) |*table| {
                 if (!table.live) continue;
                 for (table.columns[0..table.column_count]) |*column| {
                     if ((column.data_type == .record or types.elementData(column.data_type) == .record) and column.typmod == @as(i64, oid)) return true;
@@ -9921,7 +10370,7 @@ pub fn Database(comptime config: Config) type {
                     kind = .domain;
                     at = index;
                 }
-                for (&self.tables, 0..) |*table, index| {
+                for (self.tables[0..], 0..) |*table, index| {
                     if (!table.live or table.pending_drop or table.oid <= last or table.oid >= key) continue;
                     for (table.columns[0..table.column_count]) |*column| if (columnTypeOid(column) == oid) {
                         key = table.oid;
@@ -10062,7 +10511,7 @@ pub fn Database(comptime config: Config) type {
         /// How many columns of live tables have a type of `doomed`.
         fn typedColumns(self: *const Self, doomed: *const std.StaticBitSet(O.capacity)) usize {
             var count: usize = 0;
-            for (&self.tables) |*table| {
+            for (self.tables[0..]) |*table| {
                 if (!table.live or table.pending_drop) continue;
                 for (table.columns[0..table.column_count]) |*column| {
                     var iterator = doomed.iterator(.{});
@@ -10097,7 +10546,7 @@ pub fn Database(comptime config: Config) type {
                 // This statement's own changes so far.
                 const current = self.routineSnapshot(slot, false);
                 var victim: ?struct { table: usize, column: usize } = null;
-                search: for (&self.tables, 0..) |*table, table_index| {
+                search: for (self.tables[0..], 0..) |*table, table_index| {
                     if (!table.live) continue;
                     const found = self.catalog.findIn(table.namespace, table.name.slice(), current) orelse continue;
                     if (found.kind == 'S' or found.slot != table_index) continue;
@@ -10187,7 +10636,7 @@ pub fn Database(comptime config: Config) type {
         /// schema), or one of `pending`.
         fn schemaConstraintNamed(self: *const Self, namespace: u32, name: []const u8, pending: []const Name, snap: Snapshot) bool {
             for (pending) |*other| if (types.same(other.slice(), name)) return true;
-            for (&self.tables) |*table| {
+            for (self.tables[0..]) |*table| {
                 if (!table.live or table.namespace != namespace) continue;
                 for (table.constraints[0..table.constraint_count]) |*constraint| if (types.same(constraint.name.slice(), name)) return true;
             }
@@ -10554,7 +11003,7 @@ pub fn Database(comptime config: Config) type {
             latest.csn = self.csn;
             // PostgreSQL validates no array of the domain: "cannot alter
             // type ... because column ... uses it" (0A000), before any row.
-            for (&self.tables, 0..) |*table, index| {
+            for (self.tables[0..], 0..) |*table, index| {
                 if (!table.live) continue;
                 const found = self.catalog.findIn(table.namespace, table.name.slice(), latest) orelse continue;
                 if (found.kind == 'S' or found.slot != index) continue;
@@ -10563,7 +11012,7 @@ pub fn Database(comptime config: Config) type {
                     if (try self.domainColumnOf(column.domain, oid, latest, &array) and array) return error.UnsupportedStatement;
                 }
             }
-            for (&self.tables, 0..) |*table, index| {
+            for (self.tables[0..], 0..) |*table, index| {
                 if (!table.live) continue;
                 const found = self.catalog.findIn(table.namespace, table.name.slice(), latest) orelse continue;
                 if (found.kind == 'S' or found.slot != index) continue;
@@ -10966,8 +11415,8 @@ pub fn Database(comptime config: Config) type {
                 const scalar = data_type == .enum_value;
                 if (!scalar and types.elementData(data_type) != .enum_value) continue;
                 var type_oid: u32 = if (result.column_typmods[column] > 0) @intCast(result.column_typmods[column]) else 0;
-                for (result.rows[0..result.row_count]) |*row| {
-                    const cell = &row.cells[column];
+                for (0..result.row_count) |row_index| {
+                    const cell = &result.rowMut(row_index)[column];
                     switch (cell.*) {
                         .enum_value => |label| {
                             if (type_oid == 0) type_oid = label.type_oid;
@@ -14471,6 +14920,8 @@ pub fn Database(comptime config: Config) type {
             var count: usize = 0;
             for (chosen, 0..) |include, position| {
                 if (!include) continue;
+                // Statistics objects keep byte column numbers.
+                if (position > 0xff) return error.ProgramLimitExceeded;
                 columns[count] = @intCast(position);
                 count += 1;
             }
@@ -14727,13 +15178,13 @@ pub fn Database(comptime config: Config) type {
                 },
                 .drop_table => |table_slot| try self.needOwner(table_slot, snap),
                 .drop_relation => |*drop| try self.needOwner(drop.slot, snap),
-                .alter_table => |*alter| {
+                .alter_table => |alter| {
                     try self.needOwner(alter.table, snap);
                     const table = &self.tables[alter.table];
                     // A new composite column, or one changing type, needs
                     // USAGE on its type.
                     for (alter.columns[0..alter.count], alter.sources[0..alter.count]) |*column, from| {
-                        if (from != 0xff and from < table.column_count and table.columns[from].data_type == column.data_type and table.columns[from].typmod == column.typmod and
+                        if (from != S.added_column and from < table.column_count and table.columns[from].data_type == column.data_type and table.columns[from].typmod == column.typmod and
                             table.columns[from].domain == column.domain) continue;
                         try self.columnTypeUsage(column, snap);
                     }
@@ -14746,7 +15197,7 @@ pub fn Database(comptime config: Config) type {
                 .legacy_attribute_options => |options| try self.needOwner(options.table, snap),
                 // PostgreSQL 17+: REFRESH needs MAINTAIN (owners hold it).
                 .refresh_view => |*refresh| try self.needTable(refresh.slot, CO.priv_maintain, snap),
-                .create_table => |*create| {
+                .create_table => |create| {
                     if (self.dialect != .postgres or !create.plain_definition) return error.InsufficientPrivilege;
                     for (create.columns[0..create.count]) |*column| try self.columnTypeUsage(column, snap);
                     for (create.constraints[0..create.constraint_count]) |*constraint| try self.foreignKeyPrivileges(constraint, 0, snap);
@@ -14782,8 +15233,8 @@ pub fn Database(comptime config: Config) type {
             const role = self.session.role;
             if (self.privilegedRole(snap)) return source;
             const goal: struct { schema: ?ast.Ident, table: ast.Ident, where: *u16, command: CO.Command, reads: bool, only: bool } = switch (statement_copy.*) {
-                .update => |*update| .{ .schema = update.schema, .table = update.table, .where = &update.security, .command = .update, .reads = update.where != ast.none or update.returning.count != 0, .only = update.only },
-                .delete => |*delete| .{ .schema = delete.schema, .table = delete.table, .where = &delete.security, .command = .delete, .reads = delete.where != ast.none or delete.returning.count != 0, .only = delete.only },
+                .update => |*update| .{ .schema = update.schema, .table = update.table, .where = &update.security, .command = .update, .reads = update.where != ast.none or update.returning.targets.len != 0, .only = update.only },
+                .delete => |*delete| .{ .schema = delete.schema, .table = delete.table, .where = &delete.security, .command = .delete, .reads = delete.where != ast.none or delete.returning.targets.len != 0, .only = delete.only },
                 else => return source,
             };
             const schema_name = if (goal.schema) |qualifier| identName(source, qualifier) else Name{};
@@ -14814,6 +15265,21 @@ pub fn Database(comptime config: Config) type {
         /// INSERT / UPDATE new rows under row security: the WITH CHECK
         /// expressions (USING where a policy has none) bound over the
         /// table's row, checked for every new row (42501 unless true).
+        /// secureNewRows of a query: its data-modifying WITH entries' tables
+        /// have no row security (the security check is reset by the caller).
+        fn secureQueryRows(self: *Self, snap: Snapshot) Error!void {
+            const role = self.session.role;
+            const plans = &self.workspace.plans;
+            for (plans.dml[0..plans.dml_len]) |*dml| {
+                const table_slot = switch (dml.*) {
+                    .insert => |*insert| insert.table,
+                    .update => |*update| update.table,
+                    .delete => |*delete| delete.table,
+                };
+                if (try self.checkRowSecurity(role, self.tables[table_slot].oid, self.session.row_security, snap)) return error.UnsupportedStatement;
+            }
+        }
+
         fn secureNewRows(self: *Self, bound: *const B.Bound, source: []const u8, snap: Snapshot) Error!void {
             self.workspace.security_check = ast.none;
             const role = self.session.role;
@@ -14827,18 +15293,7 @@ pub fn Database(comptime config: Config) type {
                     if (try self.checkRowSecurity(role, self.tables[merge.table].oid, self.session.row_security, snap)) return error.UnsupportedStatement;
                     return;
                 },
-                .query => {
-                    const plans = &self.workspace.plans;
-                    for (plans.dml[0..plans.dml_len]) |*dml| {
-                        const table_slot = switch (dml.*) {
-                            .insert => |*insert| insert.table,
-                            .update => |*update| update.table,
-                            .delete => |*delete| delete.table,
-                        };
-                        if (try self.checkRowSecurity(role, self.tables[table_slot].oid, self.session.row_security, snap)) return error.UnsupportedStatement;
-                    }
-                    return;
-                },
+                .query => return self.secureQueryRows(snap),
                 else => return,
             };
             // A family member's new rows meet the named root's policies.
@@ -16485,7 +16940,7 @@ pub fn Database(comptime config: Config) type {
             return error.UndefinedSchema;
         }
 
-        fn createSequence(self: *Self, slot: u16, namespace: u32, name: Name, spec: sequence_module.Spec, owner: u32, owner_column: u8, serial: bool, snap: Snapshot) Error!void {
+        fn createSequence(self: *Self, slot: u16, namespace: u32, name: Name, spec: sequence_module.Spec, owner: u32, owner_column: S.ColumnNumber, serial: bool, snap: Snapshot) Error!void {
             try self.checkNamespaceForCreate(slot, namespace);
             try self.checkTemporaryCapacity(namespace, snap);
             const tx = &self.txs[slot];
@@ -16635,7 +17090,7 @@ pub fn Database(comptime config: Config) type {
             copy.spec = altered.spec;
             if (ownership) |dependency| {
                 copy.owner = dependency.table;
-                copy.owner_column = dependency.column;
+                copy.owner_column = @intCast(dependency.column);
             }
             // The copy logs again before handing out a value.
             copy.log_cnt = 0;
@@ -17336,7 +17791,7 @@ pub fn Database(comptime config: Config) type {
                 }
                 if (oid != 0 and S.primaryIndexOid(table) == oid) {
                     // The primary-key index: its attributes are the key columns.
-                    var key_columns: [config.columns]u8 = undefined;
+                    var key_columns: [config.columns]S.ColumnNumber = undefined;
                     for (primaryColumns(table, &key_columns)) |index| if (types.same(table.columns[index].name.slice(), column)) return null;
                     return error.ColumnNotFound;
                 }
@@ -17568,10 +18023,12 @@ pub fn Database(comptime config: Config) type {
             const query_len = pool.query_len;
             const window_len = pool.window_len;
             const complex = pool.complex;
+            const lists = pool.markLists();
             defer {
                 pool.len = node_len;
                 pool.query_len = query_len;
-                pool.window_len = window_len;
+                pool.truncateWindows(window_len);
+                pool.restoreLists(lists);
                 pool.complex = complex;
             }
             const source = column.expression.slice();
@@ -17615,6 +18072,7 @@ pub fn Database(comptime config: Config) type {
             return switch (view) {
                 .pg_stat_activity, .pg_locks, .pg_stat_all_tables, .pg_stat_user_tables, .pg_statio_all_tables, .pg_statio_user_tables,
                 .pg_stat_database, .pg_stat_all_indexes, .pg_stat_user_indexes, .pg_statio_all_indexes, .pg_statio_user_indexes => true,
+                .ramsql_stat_server, .ramsql_stat_memory => true,
                 else => false,
             };
         }
@@ -17885,7 +18343,7 @@ pub fn Database(comptime config: Config) type {
                     const kind: u8 = if (generated) 'i' else 'a';
                     try dependencyRow(sink, catalog_module.attrdef_catalog, column.default_oid, relation, table.oid, @intCast(number), kind);
                     if (generated) {
-                        const context: B.Context = .{ .source = column.expression.slice(), .tables = &self.tables,
+                        const context: B.Context = .{ .source = column.expression.slice(), .tables = self.tables[0..],
                             .catalog = &self.catalog, .snapshot = snapshot, .pool = pool, .legacy = false,
                             .dialect = .postgres, .session = session_values, .routines = &self.objects };
                         const referenced = try B.generatedColumnDependencies(&context, found.slot);
@@ -17901,7 +18359,7 @@ pub fn Database(comptime config: Config) type {
                 if (S.keyed(table) and table.primary_constraint_oid != 0) {
                     const primary_index = S.primaryIndexOid(table);
                     try dependencyRow(sink, relation, primary_index, constraint_class, table.primary_constraint_oid, 0, 'i');
-                    var keys: [config.columns]u8 = undefined;
+                    var keys: [config.columns]S.ColumnNumber = undefined;
                     for (primaryColumns(table, &keys)) |column| {
                         try dependencyRow(sink, constraint_class, table.primary_constraint_oid, relation, table.oid, @as(i64, column) + 1, 'a');
                     }
@@ -18493,11 +18951,11 @@ pub fn Database(comptime config: Config) type {
             name: []const u8,
             primary: bool = false,
             unique: bool = true,
-            keys: []const u8,
+            keys: []const S.ColumnNumber,
             index: ?*const S.Index = null,
             constraint: ?*const S.Constraint = null,
 
-            fn includes(self: *const IndexEntry) []const u8 {
+            fn includes(self: *const IndexEntry) []const S.ColumnNumber {
                 return if (self.index) |index| index.includes[0..index.include_count] else &.{};
             }
 
@@ -18542,7 +19000,7 @@ pub fn Database(comptime config: Config) type {
         const IndexEntries = struct {
             table: *const S.Table,
             primary_name: Name = .{},
-            primary_keys: [config.columns]u8 = undefined,
+            primary_keys: [config.columns]S.ColumnNumber = undefined,
             primary_count: usize = 0,
             step: usize = 0,
 
@@ -18585,9 +19043,9 @@ pub fn Database(comptime config: Config) type {
         /// The type, typmod and collation of an index key element.
         /// An index key: its type and collation, and either the table
         /// column it reads (`attribute`) or its expression text.
-        const IndexKey = struct { data_type: DataType, typmod: i32 = -1, collation: u32 = 0, expression: []const u8 = "", attribute: ?u8 = null };
+        const IndexKey = struct { data_type: DataType, typmod: i32 = -1, collation: u32 = 0, expression: []const u8 = "", attribute: ?S.ColumnNumber = null };
 
-        fn indexKey(self: *const Self, table: *const S.Table, column: u8, expressions: *[]const u8) IndexKey {
+        fn indexKey(self: *const Self, table: *const S.Table, column: S.ColumnNumber, expressions: *[]const u8) IndexKey {
             if (column != S.expression_key) return columnIndexKey(table, column, null);
             const element = self.indexElement(table, takeIndexExpression(expressions));
             if (element.attribute) |attribute| return columnIndexKey(table, attribute, element.collation);
@@ -18597,7 +19055,7 @@ pub fn Database(comptime config: Config) type {
             return .{ .data_type = data_type, .typmod = found.typmod, .collation = element.collation orelse collation.typeCollation(types.typeOfData(data_type)), .expression = source };
         }
 
-        fn columnIndexKey(table: *const S.Table, column: u8, explicit: ?u32) IndexKey {
+        fn columnIndexKey(table: *const S.Table, column: S.ColumnNumber, explicit: ?u32) IndexKey {
             const definition = &table.columns[column];
             const default_collation = collation.typeCollation(types.typeOfData(definition.data_type));
             const declared = if (definition.collation != 0) definition.collation else default_collation;
@@ -18874,7 +19332,7 @@ pub fn Database(comptime config: Config) type {
         /// column as written or the deparsed expression, then its COLLATE
         /// clause when `decorate` (the whole definition: PostgreSQL's
         /// one-column form prints no decorations).
-        fn writeIndexKey(self: *const Self, table: *const S.Table, column: u8, expressions: *[]const u8, pretty: bool, decorate: bool, text: *CatalogTextWriter) void {
+        fn writeIndexKey(self: *const Self, table: *const S.Table, column: S.ColumnNumber, expressions: *[]const u8, pretty: bool, decorate: bool, text: *CatalogTextWriter) void {
             if (column != S.expression_key) return text.ident(table.columns[column].name.slice());
             const element = takeIndexExpression(expressions);
             if (indexCollateAt(element)) |at| {
@@ -19095,7 +19553,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// An int2[] of attnums (pg_constraint.conkey / confkey).
-        fn attnumArray(columns: []const u8) Error!V.Cell {
+        fn attnumArray(columns: []const S.ColumnNumber) Error!V.Cell {
             var out: V.Text = .{};
             var shape: array_module.Shape = .{ .element = .smallint, .ndim = 1 };
             shape.dims[0] = @intCast(columns.len);
@@ -19107,15 +19565,17 @@ pub fn Database(comptime config: Config) type {
         /// The columns a CHECK expression names, each once in order of
         /// first appearance (StoreRelCheck's pull_var_clause), parsed into
         /// the pool above its live nodes.
-        fn checkColumns(table: *const S.Table, source: []const u8, pool: *A.Pool, out: *[config.columns]u8) []const u8 {
+        fn checkColumns(table: *const S.Table, source: []const u8, pool: *A.Pool, out: *[config.columns]S.ColumnNumber) []const S.ColumnNumber {
             const node_len = pool.len;
             const query_len = pool.query_len;
             const window_len = pool.window_len;
             const complex = pool.complex;
+            const lists = pool.markLists();
             defer {
                 pool.len = node_len;
                 pool.query_len = query_len;
-                pool.window_len = window_len;
+                pool.truncateWindows(window_len);
+                pool.restoreLists(lists);
                 pool.complex = complex;
             }
             _ = P.parseExpression(source, pool) catch return out[0..0];
@@ -19125,7 +19585,7 @@ pub fn Database(comptime config: Config) type {
                 const wanted = identName(source, node.name);
                 for (table.columns[0..table.column_count], 0..) |*column, index| {
                     if (!types.same(column.name.slice(), wanted.slice())) continue;
-                    if (std.mem.indexOfScalar(u8, out[0..count], @intCast(index)) != null) break;
+                    if (std.mem.indexOfScalar(S.ColumnNumber, out[0..count], @intCast(index)) != null) break;
                     out[count] = @intCast(index);
                     count += 1;
                     break;
@@ -19144,8 +19604,8 @@ pub fn Database(comptime config: Config) type {
             const enforced = if (constraint) |item| !item.not_enforced else true;
             const foreign = if (kind == .foreign) constraint else null;
             const index = if (kind == .primary) S.primaryIndexOid(table) else if (foreign) |item| self.referencedConstraintIndex(item, snapshot) else if (kind == .unique) index_catalog.uniqueIndexOid(constraint.?.oid) else 0;
-            var key_buffer: [config.columns]u8 = undefined;
-            const keys: []const u8 = switch (kind) {
+            var key_buffer: [config.columns]S.ColumnNumber = undefined;
+            const keys: []const S.ColumnNumber = switch (kind) {
                 .primary => primaryColumns(table, &key_buffer),
                 .check => if (constraint) |item| checkColumns(table, item.expression.slice(), pool, &key_buffer) else key_buffer[0..0],
                 else => if (constraint) |item| item.keyColumns() else key_buffer[0..0],
@@ -19207,7 +19667,7 @@ pub fn Database(comptime config: Config) type {
                 .{ .pg_internal_char = ' ' }, .{ .pg_internal_char = ' ' }, .{ .pg_internal_char = ' ' },
                 boolCell(true), intCell(0), boolCell(false), boolCell(false),
                 // conkey {attnum}; no referenced columns.
-                try attnumArray(&[1]u8{@intCast(attnum - 1)}), .null_value,
+                try attnumArray(&[1]S.ColumnNumber{@intCast(attnum - 1)}), .null_value,
                 .null_value, .null_value, .null_value, .null_value, .null_value, .null_value,
             });
         }
@@ -19222,10 +19682,10 @@ pub fn Database(comptime config: Config) type {
             return true;
         }
 
-        fn sameIndexKeys(expected: []const u8, actual: []const u8) bool {
+        fn sameIndexKeys(expected: []const S.ColumnNumber, actual: []const S.ColumnNumber) bool {
             if (expected.len != actual.len) return false;
             for (expected) |column| {
-                if (std.mem.indexOfScalar(u8, actual, column) == null) return false;
+                if (std.mem.indexOfScalar(S.ColumnNumber, actual, column) == null) return false;
             }
             return true;
         }
@@ -19242,7 +19702,7 @@ pub fn Database(comptime config: Config) type {
             return 0;
         }
 
-        fn writeConstraintColumns(table: *const S.Table, columns: []const u8, text: *CatalogTextWriter) void {
+        fn writeConstraintColumns(table: *const S.Table, columns: []const S.ColumnNumber, text: *CatalogTextWriter) void {
             text.add("(");
             for (columns, 0..) |column, position| {
                 if (position != 0) text.add(", ");
@@ -19414,16 +19874,17 @@ pub fn Database(comptime config: Config) type {
             return .{ .name = column.name.slice(), .oid = types.typeOid(column.data_type), .typmod = column.typmod };
         }
 
-        const DeparseMark = struct { len: usize, query_len: usize, window_len: usize, complex: bool };
+        const DeparseMark = struct { len: usize, query_len: usize, window_len: usize, complex: bool, lists: A.Pool.ListMark };
 
         fn markPool(pool: *const A.Pool) DeparseMark {
-            return .{ .len = pool.len, .query_len = pool.query_len, .window_len = pool.window_len, .complex = pool.complex };
+            return .{ .len = pool.len, .query_len = pool.query_len, .window_len = pool.window_len, .complex = pool.complex, .lists = pool.markLists() };
         }
 
         fn resetPool(pool: *A.Pool, mark: DeparseMark) void {
             pool.len = @intCast(mark.len);
             pool.query_len = @intCast(mark.query_len);
-            pool.window_len = @intCast(mark.window_len);
+            pool.truncateWindows(@intCast(mark.window_len));
+            pool.restoreLists(mark.lists);
             pool.complex = mark.complex;
         }
 
@@ -19618,10 +20079,12 @@ pub fn Database(comptime config: Config) type {
             const query_len = pool.query_len;
             const window_len = pool.window_len;
             const complex = pool.complex;
+            const lists = pool.markLists();
             defer {
                 pool.len = node_len;
                 pool.query_len = query_len;
-                pool.window_len = window_len;
+                pool.truncateWindows(window_len);
+                pool.restoreLists(lists);
                 pool.complex = complex;
             }
             const root = try P.parseQueryAt(source, 0, source.len, pool);
@@ -19869,7 +20332,7 @@ pub fn Database(comptime config: Config) type {
             var text: CatalogTextWriter = .{ .out = out, .quote_all = self.session.quote_all_identifiers };
             switch (kind) {
                 .primary => {
-                    var keys: [config.columns]u8 = undefined;
+                    var keys: [config.columns]S.ColumnNumber = undefined;
                     text.add("PRIMARY KEY ");
                     writeConstraintColumns(table, primaryColumns(table, &keys), &text);
                 },
@@ -20023,7 +20486,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// Primary-key columns in key order (empty without a primary key).
-        fn primaryColumns(table: *const S.Table, out: *[config.columns]u8) []const u8 {
+        fn primaryColumns(table: *const S.Table, out: *[config.columns]S.ColumnNumber) []const S.ColumnNumber {
             if (table.primary_column) |column| {
                 out[0] = @intCast(column);
                 return out[0..1];
@@ -20034,7 +20497,7 @@ pub fn Database(comptime config: Config) type {
             return out[0..keys.len];
         }
 
-        fn legacyIndexCatalogRow(sink: *X.RowSink, oid: u32, table: i64, keys: []const u8, index: ?*const S.Index) Error!void {
+        fn legacyIndexCatalogRow(sink: *X.RowSink, oid: u32, table: i64, keys: []const S.ColumnNumber, index: ?*const S.Index) Error!void {
             const included = if (index) |item| item.includes[0..item.include_count] else &.{};
             var key_buffer: [8 * config.columns]u8 = undefined;
             var key: CatalogTextWriter = .{ .out = &key_buffer };
@@ -20343,7 +20806,7 @@ pub fn Database(comptime config: Config) type {
         /// Overlapping table DDL can commit in a different order from slot
         /// acquisition. Replay also makes DROP slots available immediately.
         fn fenceBankPlacement(self: *Self, slot: u16, creating: bool) Error!void {
-            if (!S.heterogeneousBanks(&self.tables)) return;
+            if (!S.heterogeneousBanks(self.tables[0..])) return;
             for (&self.txs, 0..) |*tx, owner| {
                 if (owner == slot or !tx.active) continue;
                 for (tx.writes[0..tx.write_len]) |entry| switch (entry.kind) {
@@ -20353,7 +20816,7 @@ pub fn Database(comptime config: Config) type {
             }
             if (creating) {
                 self.reclaimTables(self.horizon());
-                for (&self.tables) |*table| {
+                for (self.tables[0..]) |*table| {
                     if (table.live and (table.pending_drop or table.dead_csn != 0)) return error.SerializationFailure;
                 }
             }
@@ -20405,7 +20868,8 @@ pub fn Database(comptime config: Config) type {
             if (self.oid_counter >= row_types.table_type_base - change_log.first_oid) return self.oidsSpent();
             const table = &self.tables[index];
             if (!S.indexFits(table, create.extras.index_count, 0)) return error.IndexCapacity;
-            try S.prepareTypedRows(table, columns);
+            S.planCreate(table, &create.extras);
+            try S.prepareTypedRows(table, columns, create.extras.query.len);
             S.reset(table, change_log.first_oid + self.oid_counter, create.name, columns);
             table.namespace = create.namespace;
             S.setConstraints(table, create.constraints[0..create.constraint_count]);
@@ -20509,16 +20973,16 @@ pub fn Database(comptime config: Config) type {
             const plans = &self.workspace.plans;
             const scan = X.windowCalls(pool, skip);
             const calls = scan.calls;
-            const shape = (if (calls == .unsafe) null else X.windowEnd(&self.tables, plans, root)) orelse
-                return visitor.batch(try X.queryRows(&self.tables, source, pool, plans, root, snap, &self.session, work));
+            const shape = (if (calls == .unsafe) null else X.windowEnd(self.tables[0..], plans, root)) orelse
+                return visitor.batch(try X.queryRows(self.tables[0..], source, pool, plans, root, snap, &self.session, work));
             const repeatable = calls == .repeatable;
             // A sorted source evaluates its sort keys again: only when
             // nothing in the source can tell (no volatile call, no
             // subquery).
             if (shape.ordered and !scan.sorted)
-                return visitor.batch(try X.queryRows(&self.tables, source, pool, plans, root, snap, &self.session, work));
+                return visitor.batch(try X.queryRows(self.tables[0..], source, pool, plans, root, snap, &self.session, work));
             if (repeatable) {
-                if (X.queryRows(&self.tables, source, pool, plans, root, snap, &self.session, work)) |list| return visitor.batch(list) else |err|
+                if (X.queryRows(self.tables[0..], source, pool, plans, root, snap, &self.session, work)) |list| return visitor.batch(list) else |err|
                     if (err != error.WorkspaceCapacity) return err;
             }
             var window: X.Window = .{ .plan = root, .width = X.windowWidth(work), .end = shape.end };
@@ -20533,18 +20997,18 @@ pub fn Database(comptime config: Config) type {
                 list = granted.acquire(granted.context, @max(high, 1)) orelse return error.WorkspaceCapacity;
                 memory = granted;
                 if (list.len < high) return error.InvalidParameterValue;
-                const found = try X.collectWindow(&self.tables, source, pool, plans, root, snap, &self.session, work, list[0..high]);
+                const found = try X.collectWindow(self.tables[0..], source, pool, plans, root, snap, &self.session, work, list[0..high]);
                 if (found > 1) {
                     const scratch = granted.acquire(granted.context, found) orelse return work.short(.work_refs);
                     defer granted.release(granted.context, scratch);
                     if (scratch.len < found) return error.InvalidParameterValue;
-                    try X.sortWindow(&self.tables, source, pool, plans, root, snap, &self.session, work, list[0..found], scratch);
+                    try X.sortWindow(self.tables[0..], source, pool, plans, root, snap, &self.session, work, list[0..found], scratch);
                 }
                 window.order = list[0..found];
                 window.end = found;
             }
             while (true) {
-                const rows = X.queryWindow(&self.tables, source, pool, plans, root, snap, &self.session, work, &window) catch |err| {
+                const rows = X.queryWindow(self.tables[0..], source, pool, plans, root, snap, &self.session, work, &window) catch |err| {
                     // A narrower window computes the same rows again.
                     if (err == error.WorkspaceCapacity and repeatable and window.width > 1) {
                         window.width /= 2;
@@ -20563,7 +21027,7 @@ pub fn Database(comptime config: Config) type {
         /// deleted in place (one truncate entry), then the query's rows under
         /// the statement snapshot. A change of populated state rewrites the
         /// definition first (ALTER TABLE copy, durable op 12).
-        fn refreshView(self: *Self, slot: u16, refresh: *const B.Refresh, source: []const u8, snap: Snapshot) Error!usize {
+        noinline fn refreshView(self: *Self, slot: u16, refresh: *const B.Refresh, source: []const u8, snap: Snapshot) Error!usize {
             if (refresh.concurrently) {
                 // CONCURRENTLY (B12 wave 7): a populated view with a unique
                 // index over plain columns and no WHERE clause, refreshed
@@ -20697,7 +21161,7 @@ pub fn Database(comptime config: Config) type {
         /// Acquire AccessExclusive on every target before writing. One
         /// truncate entry per table covers all latest rows. Commit stamps
         /// those marks, and abort or ROLLBACK TO clears them.
-        fn truncateTables(self: *Self, slot: u16, truncate: *const B.Truncate, snap: Snapshot) Error!void {
+        noinline fn truncateTables(self: *Self, slot: u16, truncate: *const B.Truncate, snap: Snapshot) Error!void {
             for (truncate.tables[0..truncate.count]) |index| try self.checkNotInUse(index);
             for (truncate.tables[0..truncate.count]) |index| try self.lockTable(slot, index, .access_exclusive);
             var current = snap;
@@ -20759,7 +21223,7 @@ pub fn Database(comptime config: Config) type {
             // dense bank move can change later heterogeneous CREATE choices.
             // U-40: the refusal stays database-wide (narrowing it needs a
             // bank-aware copy and a record of the destination slot) and says so.
-            if (S.heterogeneousBanks(&self.tables)) return self.raiseWith(error.UnsupportedStatement)
+            if (S.heterogeneousBanks(self.tables[0..])) return self.raiseWith(error.UnsupportedStatement)
                 .message("ALTER TABLE is not supported while integral version banks are configured", .{}).raise();
             if (alter.command != .create_view) try self.checkNotInUse(alter.table);
             const source = &self.tables[alter.table];
@@ -20817,6 +21281,11 @@ pub fn Database(comptime config: Config) type {
                     const candidate = &self.tables[index];
                     if (candidate.live) continue;
                     if (fallback == null) fallback = index;
+                    // Banked slots are alike: the copy takes the source's size.
+                    if (comptime S.dynamic_banks) {
+                        destination = index;
+                        break;
+                    }
                     // The smallest free bank the copy fits (PERF-13): an
                     // earlier, smaller bank no longer refuses the rewrite.
                     if (candidate.rows.len < source.row_high or candidate.versions.len < source.version_high or
@@ -20839,10 +21308,10 @@ pub fn Database(comptime config: Config) type {
                 if (seq.owner_column >= alter.count or alter.sources[seq.owner_column] != seq.owner_column) return error.UnsupportedStatement;
             }
             const copy = &self.tables[index];
-            if (copy.rows.len < source.row_high or copy.versions.len < source.version_high) return error.TableCapacity;
+            if (!S.dynamic_banks and (copy.rows.len < source.row_high or copy.versions.len < source.version_high)) return error.TableCapacity;
             var fills: [config.columns]Cell = @splat(.null_value);
             for (alter.columns[0..alter.count], 0..) |*column, position| {
-                if (alter.sources[position] != 0xff) continue;
+                if (alter.sources[position] != S.added_column) continue;
                 if (alter.fills[position] == ast.none) {
                     // A new domain column takes the domain's DEFAULT; its
                     // constraints check every existing row's value (domains
@@ -20864,7 +21333,8 @@ pub fn Database(comptime config: Config) type {
                 const created = &alter.extras.indexes[alter.extras.index_count - 1];
                 if (!S.keysFit(source, created)) return if (S.oversizedKey(source, created)) |bytes| self.indexRowSize(created, bytes) else error.IndexCapacity;
             }
-            try S.prepareTypedRows(copy, alter.columns[0..alter.count]);
+            S.planBank(copy, .{ .rows = source.rows.len, .versions = source.versions.len, .runs = alter.extras.index_count });
+            try S.prepareTypedRows(copy, alter.columns[0..alter.count], alter.extras.query.len);
             S.reset(copy, source.oid, alter.name, alter.columns[0..alter.count]);
             copy.namespace = alter.namespace orelse source.namespace;
             S.setConstraints(copy, alter.constraints[0..alter.constraint_count]);
@@ -20916,7 +21386,19 @@ pub fn Database(comptime config: Config) type {
             copy.live = true;
             copy.pending_create = true;
             source.pending_drop = true;
-            self.alters[index] = .{
+            if (comptime S.dynamic_schema) {
+                const parts = copy.alter_parts;
+                @memcpy(parts.sources, alter.sources[0..alter.count]);
+                @memcpy(parts.fills, fills[0..alter.count]);
+                @memcpy(parts.rewritten, rewritten[0..alter.count]);
+                self.alters[index] = .{
+                    .fold_created_primary = fold_created_primary,
+                    .foldable_defaults = alter.identity != null or alter.sets_defaults,
+                    .sources = parts.sources,
+                    .fills = parts.fills,
+                    .rewritten = parts.rewritten,
+                };
+            } else self.alters[index] = .{
                 .fold_created_primary = fold_created_primary,
                 .foldable_defaults = alter.identity != null or alter.sets_defaults,
                 .sources = alter.sources,
@@ -21031,7 +21513,7 @@ pub fn Database(comptime config: Config) type {
             var kept: [config.columns]bool = @splat(false);
             var retyped: [config.columns]bool = @splat(false);
             for (alter.sources[0..alter.count], 0..) |origin, column| {
-                if (origin == 0xff) continue;
+                if (origin == S.added_column) continue;
                 kept[origin] = true;
                 if (alter.rewrites[column] != ast.none) retyped[origin] = true;
             }
@@ -21082,6 +21564,8 @@ pub fn Database(comptime config: Config) type {
             var context = self.bindContext(expanded, .standard, snap);
             context.stored_source_start = text.len;
             context.column_usage = columns_used;
+            const ddl_mark = self.ddl.len;
+            defer self.ddl.len = ddl_mark;
             var bound: B.Bound = undefined;
             try B.bindInto(&context, &parsed, &bound);
         }
@@ -21091,7 +21575,7 @@ pub fn Database(comptime config: Config) type {
         noinline fn dropReferencingKeys(self: *Self, slot: u16, alter: *const B.AlterTable, snap: Snapshot) Error!void {
             const source = &self.tables[alter.table];
             var kept: [config.columns]bool = @splat(false);
-            for (alter.sources[0..alter.count]) |origin| if (origin != 0xff) {
+            for (alter.sources[0..alter.count]) |origin| if (origin != S.added_column) {
                 kept[origin] = true;
             };
             var relations: [K.relation_rows]K.Found = undefined;
@@ -21275,6 +21759,7 @@ pub fn Database(comptime config: Config) type {
         /// order. A resumed statement continues after the rows it already
         /// handled (Tx.progress); their writes are in its write slice.
         fn insertRows(self: *Self, slot: u16, source: []const u8, insert: *const B.Insert, snap: Snapshot) Error!usize {
+            try stack_guard.check();
             const tx = &self.txs[slot];
             const done = tx.progress;
             var ctx = self.evalContext(source);
@@ -21472,7 +21957,7 @@ pub fn Database(comptime config: Config) type {
         /// A primary-key replacement is one real delete and one insert. More
         /// than one uniqueness key, trigger and foreign-key effects require
         /// their own replacement path before those schemas can be admitted.
-        fn validateMysqlReplace(self: *const Self, slot: u16, table_index: usize, snap: Snapshot) Error!void {
+        noinline fn validateMysqlReplace(self: *const Self, slot: u16, table_index: usize, snap: Snapshot) Error!void {
             const table = &self.tables[table_index];
             if (self.dialect != .mysql or self.txs[slot].isolation != .read_committed or table.relkind != 'r' or
                 table.index_count != 0 or self.hasChildren(table.oid, snap) or
@@ -21525,10 +22010,11 @@ pub fn Database(comptime config: Config) type {
             // Row security checks the new row before NOT NULL and CHECK
             // constraints (ddl-dml, wave 4).
             const secured_row = self.securedTarget(insert.table);
-            var cells = if (auto) |column| blk: {
+            var cells: E.Row = undefined;
+            if (auto) |column| {
                 const replacement = try self.mysqlInsertValue(slot, ctx, insert.table, column, values[column]);
-                break :blk try D.insertedRowWithValue(ctx, target_table, values, derived, replacement);
-            } else if (hooked or secured_row) try D.insertedRowDeferred(ctx, target_table, values, derived) else try D.insertedRow(ctx, target_table, values, derived);
+                try D.insertedRowWithValue(ctx, target_table, values, derived, replacement, &cells);
+            } else if (hooked or secured_row) try D.insertedRowDeferred(ctx, target_table, values, derived, &cells) else try D.insertedRow(ctx, target_table, values, derived, &cells);
             if (hooked and try self.ruleSkips(insert.table, '3', &cells, null, snap)) return 0;
             // A partitioned table routes the row to its partition.
             const table_index = try self.routeRow(slot, insert.table, &cells, snap);
@@ -21597,7 +22083,7 @@ pub fn Database(comptime config: Config) type {
 
         /// BuildIndexValueDescription: `(a, b)=(1, 2)` (quote_identifier
         /// names) of `columns` with the values of `cells[values[i]]`.
-        fn appendKey(self: *Self, table: *const S.Table, columns: []const u8, cells: *const E.Row, values: []const u8) void {
+        fn appendKey(self: *Self, table: *const S.Table, columns: []const S.ColumnNumber, cells: *const E.Row, values: []const S.ColumnNumber) void {
             const report = &self.messages;
             report.append(.detail, "(");
             for (columns, 0..) |column, index| {
@@ -21645,9 +22131,9 @@ pub fn Database(comptime config: Config) type {
         noinline fn uniqueViolation(self: *Self, table_index: usize, hit: UniqueHit, cells: *const E.Row) Error {
             const table = &self.tables[table_index];
             var primary_name: Name = .{};
-            var single: [1]u8 = undefined;
+            var single: [1]S.ColumnNumber = undefined;
             var name: []const u8 = "";
-            var columns: []const u8 = &.{};
+            var columns: []const S.ColumnNumber = &.{};
             switch (hit) {
                 .primary => {
                     primary_name = indexName(table) catch return error.PrimaryKeyViolation;
@@ -21895,7 +22381,7 @@ pub fn Database(comptime config: Config) type {
 
         /// The table slot with `oid` visible to `snap` (ALTER keeps the OID
         /// across slots), if any.
-        fn visibleTableSlot(self: *const Self, oid: u32, snap: Snapshot) ?usize {
+        noinline fn visibleTableSlot(self: *const Self, oid: u32, snap: Snapshot) ?usize {
             var relations: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.visibleRelations(snap, &relations);
             for (relations[0..count]) |found| {
@@ -21911,7 +22397,7 @@ pub fn Database(comptime config: Config) type {
         /// a committed live row or one this transaction wrote; another
         /// transaction's uncommitted insert is invisible, a row it is
         /// deleting or updating means waiting for it.
-        fn liveKey(table: *const S.Table, columns: []const u8, key: *const E.Row, key_columns: []const u8, snap: Snapshot) KeyLookup {
+        fn liveKey(table: *const S.Table, columns: []const S.ColumnNumber, key: *const E.Row, key_columns: []const S.ColumnNumber, snap: Snapshot) KeyLookup {
             var waiting: ?u16 = null;
             for (table.versions[0..table.version_high], 0..) |*version, index| {
                 if (version.rowLink() == 0) continue;
@@ -22413,7 +22899,7 @@ pub fn Database(comptime config: Config) type {
                 const parent = self.tables[current].parent;
                 if (parent == 0) return false;
                 if (parent == self.tables[ancestor].oid) return true;
-                current = for (&self.tables, 0..) |*table, position| {
+                current = for (self.tables[0..], 0..) |*table, position| {
                     if (table.live and !table.pending_drop and table.oid == parent) break position;
                 } else return false;
             }
@@ -22701,7 +23187,7 @@ pub fn Database(comptime config: Config) type {
                     out.escape = given.escape.bytes[0];
                 }
             }
-            if ((copy.force_quote_all or copy.force_quote_count != 0) and (!csv or direction != .to)) return error.UnsupportedStatement;
+            if ((copy.force_quote_all or copy.force_quote_columns.len != 0) and (!csv or direction != .to)) return error.UnsupportedStatement;
             for (null_text) |byte| if (byte == out.delimiter) return error.InvalidParameterValue;
             if (csv) for (null_text) |byte| if (byte == out.quote) return error.InvalidParameterValue;
             return out;
@@ -22744,10 +23230,11 @@ pub fn Database(comptime config: Config) type {
                 snap = .{ .csn = self.csn, .slot = owner, .epoch = self.txs[owner].epoch, .cid = self.txs[owner].cid +% 1 };
             };
             if (copy.query) |span| {
-                if (copy.force_quote_count != 0) info.force_quote = .{ .names = .{
-                    .columns = copy.force_quote_columns,
-                    .count = copy.force_quote_count,
-                } };
+                if (copy.force_quote_columns.len != 0) {
+                    const names = self.workspace.nodes.quoteNamesOf(copy.force_quote_columns);
+                    info.force_quote = .{ .names = .{ .columns = undefined, .count = names.len } };
+                    @memcpy(info.force_quote.names.columns[0..names.len], names);
+                }
                 var used: usize = 0;
                 try appendText(select, &used, span.slice(source));
                 info.select_len = used;
@@ -22755,7 +23242,7 @@ pub fn Database(comptime config: Config) type {
             }
             const context = self.bindContext(source, .standard, snap);
             const bound = try B.bindCopy(&context, &copy, false);
-            if (copy.force_quote_count != 0) info.force_quote = .{ .fields = bound.force_quote };
+            if (copy.force_quote_columns.len != 0) info.force_quote = .{ .fields = bound.force_quote };
             const table = &self.tables[bound.table];
             info.count = bound.count;
             for (bound.mapping[0..bound.count], 0..) |column, field| {
@@ -22988,7 +23475,8 @@ pub fn Database(comptime config: Config) type {
             // BEFORE ROW triggers between the defaults and NOT NULL,
             // generated columns and CHECK (B11 wave 5; COPY applies no rules).
             if (self.beforeRowTriggers(table_index, routine_catalog.tg_insert, snap)) {
-                var cells = try D.copiedRowDeferred(&ctx, table, &provided, derived);
+                var cells: E.Row = undefined;
+                try D.copiedRowDeferred(&ctx, table, &provided, derived, &cells);
                 self.routine_result = self.copy_result;
                 self.statement_start = tx.subs[tx.sub_len - 1].write_start;
                 if (!(self.beforeRow(table_index, routine_catalog.tg_insert, &cells, null, null, snap) catch |err| return if (err == error.WouldBlock) error.LockNotAvailable else err)) {
@@ -23001,7 +23489,7 @@ pub fn Database(comptime config: Config) type {
                 out.cells = cells;
                 return;
             }
-            out.cells = try D.copiedRow(&ctx, table, &provided, derived);
+            try D.copiedRow(&ctx, table, &provided, derived, &out.cells);
         }
 
         /// Whether table `index` (or a partitioned ancestor) has BEFORE ROW
@@ -23020,6 +23508,7 @@ pub fn Database(comptime config: Config) type {
         /// caller); calling again with the same row re-checks it (inserted,
         /// or 23505 once the other inserter committed).
         pub fn copyInsert(self: *Self, slot: u16, row: *const Row) Error!void {
+            defer self.releaseMovedBanks();
             self.copyInsertRow(slot, row) catch |err| {
                 // A row holding spilled values cannot wait for a key: the
                 // statement value region is reused while it is parked.
@@ -23150,7 +23639,7 @@ pub fn Database(comptime config: Config) type {
         /// is 21000. Live writers are waited for (EvalPlanQual re-checks ON on
         /// the newest version; a row that no longer matches is left alone).
         /// A resumed statement continues after the source rows it handled.
-        fn mergeRows(self: *Self, slot: u16, source: []const u8, merge: *const B.Merge, snap: Snapshot) Error!usize {
+        noinline fn mergeRows(self: *Self, slot: u16, source: []const u8, merge: *const B.Merge, snap: Snapshot) Error!usize {
             const tx = &self.txs[slot];
             const done = tx.progress;
             const table = &self.tables[merge.table];
@@ -23239,7 +23728,7 @@ pub fn Database(comptime config: Config) type {
             tx.progress_affected += 1;
         }
 
-        fn mergeInsert(self: *Self, slot: u16, ctx: *E.Context, merge: *const B.Merge, snap: Snapshot) Error!void {
+        noinline fn mergeInsert(self: *Self, slot: u16, ctx: *E.Context, merge: *const B.Merge, snap: Snapshot) Error!void {
             const nulls: E.Row = @splat(.null_value);
             for (merge.whens[0..merge.when_count]) |*when| {
                 if (when.matched) continue;
@@ -23259,7 +23748,7 @@ pub fn Database(comptime config: Config) type {
 
         fn joinedRows(self: *Self, source: []const u8, root: u16, offsets: *const [config.relations]u16, snap: Snapshot) Error!?Joined {
             if (root == ast.none) return null;
-            const list = try X.queryRows(&self.tables, source, &self.workspace.nodes, &self.workspace.plans, root, snap, &self.session, &self.workspace.query);
+            const list = try X.queryRows(self.tables[0..], source, &self.workspace.nodes, &self.workspace.plans, root, snap, &self.session, &self.workspace.query);
             return .{ .list = list, .offsets = offsets };
         }
 
@@ -23300,7 +23789,7 @@ pub fn Database(comptime config: Config) type {
                 if (n.kind == .scalar_subquery or n.kind == .exists_subquery or n.kind == .in_subquery) break true;
             } else false;
             if (!any) return;
-            queries.install(&self.tables, source, pool, &self.workspace.plans, snap, &self.session, &self.workspace.query, fresh, ctx);
+            queries.install(self.tables[0..], source, pool, &self.workspace.plans, snap, &self.session, &self.workspace.query, fresh, ctx);
         }
 
         /// WHERE over the target row and, with FROM/USING, the first joined
@@ -23322,6 +23811,7 @@ pub fn Database(comptime config: Config) type {
         /// On resume, rows this statement already handled are skipped by
         /// authorship and still counted.
         fn updateRows(self: *Self, slot: u16, source: []const u8, update: *const B.Update, snap: Snapshot) Error!usize {
+            try stack_guard.check();
             const table = &self.tables[update.table];
             var ctx = self.evalContext(source);
             var row_scratch: S.VersionRowScratch = undefined;
@@ -23405,7 +23895,8 @@ pub fn Database(comptime config: Config) type {
             // Row security checks the new row before NOT NULL and CHECK
             // constraints (ddl-dml, wave 4).
             const secured_row = self.securedTarget(update.table);
-            var cells = if (hooked or secured_row) try D.updatedRowDeferred(ctx, table, &update.values, unchecked, old_cells) else try D.updatedRow(ctx, table, &update.values, unchecked, old_cells);
+            var cells: E.Row = undefined;
+            if (hooked or secured_row) try D.updatedRowDeferred(ctx, table, &update.values, unchecked, old_cells, &cells) else try D.updatedRow(ctx, table, &update.values, unchecked, old_cells, &cells);
             if (hooked) {
                 if (try self.ruleSkips(update.table, '2', &cells, old_cells, snap)) return false;
                 if (!try self.beforeRow(update.table, routine_catalog.tg_update, &cells, old_cells, &update.values, snap)) return false;
@@ -23464,6 +23955,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn deleteRows(self: *Self, slot: u16, source: []const u8, delete: *const B.Delete, snap: Snapshot) Error!usize {
+            try stack_guard.check();
             const table = &self.tables[delete.table];
             var ctx = self.evalContext(source);
             var row_scratch: S.VersionRowScratch = undefined;
@@ -24543,18 +25035,18 @@ pub fn Database(comptime config: Config) type {
         fn showSetting(self: *Self, slot: ?u16, name: []const u8, result: *Result) Error!void {
             var text: Text = .{};
             text.len = self.settingText(slot, name, &text.bytes) catch |err| return self.settingFailure(err, name, "");
-            if (comptime config.external_results) if (result.rows.len == 0) return error.RowCapacity;
+            if (comptime config.external_results) if (result.cells.len == 0) return error.RowCapacity;
             const length = @min(name.len, config.name_bytes);
             result.clear(0);
             result.command = .show;
-            result.column_count = 1;
+            result.setColumns(1);
             result.column_names[0] = .{ .len = length };
             @memcpy(result.column_names[0].bytes[0..length], name[0..length]);
             for (result.column_names[0].bytes[0..length]) |*byte| byte.* = types.lower(byte.*);
             result.column_types[0] = .text;
             result.column_typmods[0] = -1;
             result.row_count = 1;
-            result.rows[0].cells[0] = .{ .text = text };
+            result.rowMut(0)[0] = .{ .text = text };
         }
 
         fn setCharacteristics(self: *Self, slot: ?u16, modes: ast.Characteristics) Error!void {
@@ -24916,7 +25408,7 @@ pub fn Database(comptime config: Config) type {
         /// never durable. Slots awaiting commit of a drop still count.
         pub fn temporaryOid(self: *const Self, oid: u32) bool {
             if (oid < change_log.first_oid) return false;
-            for (&self.tables) |*table| {
+            for (self.tables[0..]) |*table| {
                 if (!table.live or !self.temporaryNamespace(table.namespace)) continue;
                 if (table.oid == oid or (S.keyed(table) and S.primaryIndexOid(table) == oid)) return true;
                 for (table.indexes[0..table.index_count]) |*index| if (index.oid == oid) return true;
@@ -24956,7 +25448,7 @@ pub fn Database(comptime config: Config) type {
         fn temporaryRowType(self: *const Self, oid: i64, namespace: u32) bool {
             if (oid <= 0 or oid > 0xffffffff) return false;
             const relation = row_types.relationOfRowType(@intCast(oid)) orelse row_types.relationOfArrayType(@intCast(oid)) orelse return false;
-            for (&self.tables) |*table| if (table.live and table.oid == relation) return table.namespace == namespace;
+            for (self.tables[0..]) |*table| if (table.live and table.oid == relation) return table.namespace == namespace;
             return false;
         }
 
@@ -24982,7 +25474,7 @@ pub fn Database(comptime config: Config) type {
                 if (!cast.live or cast.stamp.deleted(snap)) continue;
                 if (self.temporaryRowType(cast.source, namespace) or self.temporaryRowType(cast.target, namespace)) return true;
             }
-            for (&self.tables) |*table| {
+            for (self.tables[0..]) |*table| {
                 if (!table.live or table.pending_drop or self.temporaryNamespace(table.namespace)) continue;
                 for (table.columns[0..table.column_count]) |*column| {
                     if (column.collation >= change_log.first_oid and self.temporaryCollation(column.collation) == namespace) return true;
@@ -25002,7 +25494,7 @@ pub fn Database(comptime config: Config) type {
 
         /// A constraint, trigger, rule or policy OID of a temporary table.
         fn temporaryDependent(self: *const Self, oid: u32) bool {
-            for (&self.tables) |*table| {
+            for (self.tables[0..]) |*table| {
                 if (!table.live or !self.temporaryNamespace(table.namespace)) continue;
                 if (table.primary_constraint_oid == oid) return true;
                 for (table.constraints[0..table.constraint_count]) |*constraint| if (constraint.oid == oid) return true;
@@ -25049,7 +25541,7 @@ pub fn Database(comptime config: Config) type {
         /// The transaction read or wrote a temporary relation (PostgreSQL's
         /// XACT_FLAGS_ACCESSEDTEMPNAMESPACE): a lock on one or a write.
         fn touchedTemporary(self: *const Self, slot: u16) bool {
-            for (&self.tables, 0..) |*table, index| {
+            for (self.tables[0..], 0..) |*table, index| {
                 if (table.live and self.locks.modes[index][slot] != 0 and self.temporaryNamespace(table.namespace)) return true;
             }
             const tx = &self.txs[slot];
@@ -25092,7 +25584,7 @@ pub fn Database(comptime config: Config) type {
             if (namespace == 0 or self.ownTempNamespace() != namespace) return;
             if (self.temporaryCollationUse(slot, namespace)) return error.UnsupportedStatement;
             var pending = false;
-            for (&self.tables) |*table| {
+            for (self.tables[0..]) |*table| {
                 if (table.live and !table.pending_drop and table.namespace == namespace and table.on_commit != 0) pending = true;
             }
             if (!pending) return;
@@ -25261,7 +25753,7 @@ pub fn Database(comptime config: Config) type {
         /// counters leave them out).
         pub fn temporaryTables(self: *const Self) [config.tables]bool {
             var out: [config.tables]bool = @splat(false);
-            for (&self.tables, &out) |*table, *temporary| temporary.* = table.live and self.temporaryNamespace(table.namespace);
+            for (self.tables[0..], &out) |*table, *temporary| temporary.* = table.live and self.temporaryNamespace(table.namespace);
             return out;
         }
 
@@ -25407,6 +25899,7 @@ pub fn Database(comptime config: Config) type {
                 .checkpoint => {
                     if (!self.catalog_objects.superuser(role, snap) and !self.catalog_objects.memberOf(role, 4544, true, snap))
                         return self.raiseWith(error.InsufficientPrivilege).message("permission denied to execute {s} command", .{"CHECKPOINT"}).detail("Only roles with privileges of the \"{s}\" role may execute this command.", .{"pg_checkpoint"}).raise();
+                    self.checkpoint_requested = true;
                 },
                 .vacuum, .analyze => {
                     if (spec.operation == .vacuum and !self.statement_implicit) return self.raiseWith(error.ActiveSqlTransaction).message("VACUUM cannot run inside a transaction block", .{}).raise();
@@ -25566,7 +26059,7 @@ pub fn Database(comptime config: Config) type {
             var steps: usize = 0;
             while (oid != 0 and steps < config.tables) : (steps += 1) {
                 if (oid == root_oid) return true;
-                oid = for (&self.tables) |*entry| {
+                oid = for (self.tables[0..]) |*entry| {
                     if (entry.live and entry.oid == oid) break entry.parent;
                 } else 0;
             }
@@ -25637,7 +26130,8 @@ pub fn Database(comptime config: Config) type {
             // and historical integer bounds have their own maintenance rules.
             if (!table.summary.valid) return error.UnsupportedStatement;
             const committed: Snapshot = .{ .csn = self.csn };
-            var summary: S.Summary = .{ .valid = true, .csn = committed.csn };
+            var summary_columns: S.SummaryColumns = undefined;
+            var summary = S.freshSummary(committed.csn, &summary_columns, table.column_count);
             var first: usize = 0;
             var row_scratch: S.VersionRowScratch = undefined;
             while (first < table.row_high) {
@@ -25649,7 +26143,7 @@ pub fn Database(comptime config: Config) type {
                 }
                 first += count;
             }
-            table.summary = summary;
+            S.installSummary(table, &summary);
         }
 
         fn runSession(self: *Self, slot: u16, source: []const u8, command: *const A.SessionCommand, snap: Snapshot, result: *Result, mode: ParseMode) Error!void {
@@ -25773,7 +26267,7 @@ pub fn Database(comptime config: Config) type {
         /// order like any table lock (NOWAIT: 55P03). Only in a transaction
         /// block (25P01); modes above ROW EXCLUSIVE are 25006 in a READ ONLY
         /// transaction. Views are 0A000, sequences 42809.
-        fn lockTables(self: *Self, slot: u16, source: []const u8, lock: anytype, snap: Snapshot) Error!void {
+        noinline fn lockTables(self: *Self, slot: u16, source: []const u8, lock: anytype, snap: Snapshot) Error!void {
             if (self.statement_implicit) return error.NoActiveTransaction;
             if (self.txs[slot].read_only and @intFromEnum(lock.mode) > @intFromEnum(ast.TableLockMode.row_exclusive)) return error.ReadOnlyTransaction;
             const mode: locks_module.TableMode = switch (lock.mode) {
@@ -25786,7 +26280,10 @@ pub fn Database(comptime config: Config) type {
                 .exclusive => .exclusive,
                 .access_exclusive => .access_exclusive,
             };
-            for (lock.tables[0..lock.count], lock.only[0..lock.count]) |reference, only| {
+            var named = self.workspace.nodes.tableRefsOf(lock.tables);
+            while (named.next()) |item| {
+                const reference = item.ref;
+                const only = item.only;
                 const schema_name = if (reference.schema) |qualifier| identName(source, qualifier) else Name{};
                 const namespace = (try self.relationNamespace(self.session.role, if (reference.schema != null) schema_name.slice() else null, identName(source, reference.name).slice(), snap)) orelse return error.TableNotFound;
                 const found = self.catalog.findIn(namespace, identName(source, reference.name).slice(), snap) orelse return error.TableNotFound;
@@ -25909,15 +26406,14 @@ pub fn Database(comptime config: Config) type {
             }
             const rows = result.row_count;
             if (capture.table != null and capture.count != rows) capture.table = null;
-            if (rows > self.cursors.rows.len - self.cursors.used_rows) return error.SessionCapacity;
-            if (!self.cursors.admit(state.id, rows)) return error.SessionCapacity;
             const columns = result.column_count;
+            if (!self.cursors.admit(state.id, rows, columns)) return error.SessionCapacity;
             var values: types.ValueBytes = .{ .bytes = self.cursors.value_backing[0..], .used = self.cursors.value_used };
             const value_base = values.used;
             if (result.values.used > values.available().len) return error.SessionCapacity;
             for (0..rows) |row| {
-                const destination = self.cursors.rows[self.cursors.used_rows + row].cells[0..columns];
-                const input = result.rows[row].cells[0..columns];
+                const destination = self.cursors.cells[self.cursors.used_cells + row * columns ..][0..columns];
+                const input = result.row(row)[0..columns];
                 // Stored values (value-heap lane) are copied too: a cursor
                 // row never keeps a heap or statement handle.
                 if (result.values.used == 0 and !self.value_heap.enabled()) {
@@ -25933,7 +26429,7 @@ pub fn Database(comptime config: Config) type {
             _ = values.copy(source) catch return error.SessionCapacity;
             const cursor = &self.cursors.slots[index];
             self.cursors.occupy(index);
-            cursor.* = .{ .used = true, .session = state.id, .hold = declare.hold, .scroll = declare.scroll orelse true, .epoch = tx.epoch, .slot = slot, .depth = tx.userSavepoints(), .column_count = columns, .base = self.cursors.used_rows, .count = rows, .value_base = value_base, .value_len = values.used - value_base, .serial = self.cursors.takeSerial() };
+            cursor.* = .{ .used = true, .session = state.id, .hold = declare.hold, .scroll = declare.scroll orelse true, .epoch = tx.epoch, .slot = slot, .depth = tx.userSavepoints(), .column_count = columns, .base = self.cursors.used_rows, .cell_base = self.cursors.used_cells, .count = rows, .value_base = value_base, .value_len = values.used - value_base, .serial = self.cursors.takeSerial() };
             @memcpy(cursor.name.bytes[0..name.len], name.slice());
             cursor.name.len = name.len;
             @memcpy(cursor.names[0..columns], result.column_names[0..columns]);
@@ -25949,6 +26445,7 @@ pub fn Database(comptime config: Config) type {
             cursor.statement_len = source.len;
             cursor.created_us = self.session.statement_us orelse if (self.session.clock) |clock| clock() else null;
             self.cursors.used_rows += rows;
+            self.cursors.used_cells += rows * columns;
             self.cursors.value_used = values.used;
             result.clear(0);
             self.outcome = .{ .command = .declare_cursor };
@@ -25989,7 +26486,7 @@ pub fn Database(comptime config: Config) type {
             const columns = cursor.column_count;
             result.clear(0);
             result.command = .fetch;
-            result.column_count = columns;
+            result.setColumns(columns);
             @memcpy(result.column_names[0..columns], cursor.names[0..columns]);
             @memcpy(result.column_types[0..columns], cursor.column_types[0..columns]);
             @memcpy(result.column_typmods[0..columns], cursor.typmods[0..columns]);
@@ -26014,7 +26511,7 @@ pub fn Database(comptime config: Config) type {
                 self.outcome = .{ .affected = step.rows, .command = .move };
                 return;
             }
-            if (step.rows > result.rows.len) {
+            if (step.rows > result.rowCapacityFor(cursor.column_count)) {
                 // Forward rows past the result stream in batches.
                 if (!step.backward and self.streamingFetch()) return self.startFetchStream(slot, index, step.rows, result);
                 return self.resultFull();
@@ -26030,7 +26527,7 @@ pub fn Database(comptime config: Config) type {
         fn cursorColumns(cursor: *const Sess.Cursor, result: *Result) void {
             const columns = cursor.column_count;
             result.command = .fetch;
-            result.column_count = columns;
+            result.setColumns(columns);
             @memcpy(result.column_names[0..columns], cursor.names[0..columns]);
             @memcpy(result.column_types[0..columns], cursor.column_types[0..columns]);
             @memcpy(result.column_typmods[0..columns], cursor.typmods[0..columns]);
@@ -26042,8 +26539,8 @@ pub fn Database(comptime config: Config) type {
             const columns = cursor.column_count;
             for (0..step.rows) |row| {
                 const at = if (step.backward) step.first - row else step.first + row;
-                const output = result.rows[row].cells[0..columns];
-                const input = self.cursors.rows[cursor.base + at - 1].cells[0..columns];
+                const output = result.rowMut(row)[0..columns];
+                const input = self.cursors.rowCells(cursor, at - 1);
                 if (cursor.value_len != 0) try result.copyCells(output, input) else @memcpy(output, input);
             }
             result.row_count = step.rows;
@@ -26076,7 +26573,7 @@ pub fn Database(comptime config: Config) type {
             const cursor = &self.cursors.slots[index];
             if (!cursor.used or cursor.session != state.id or cursor.serial != scan.cursor_serial) return error.PortalNotFound;
             self.result_scan_resumed = true;
-            const want: usize = @intCast(@min(scan.remaining, @as(u64, @min(self.result_scan_maximum, result.rows.len))));
+            const want: usize = @intCast(@min(scan.remaining, @as(u64, @min(self.result_scan_maximum, result.rowCapacityFor(cursor.column_count)))));
             var got: usize = 0;
             var ended = false;
             if (self.cursorStreamOf(index)) |stream| {
@@ -26145,11 +26642,11 @@ pub fn Database(comptime config: Config) type {
                     try self.seekStream(slot, index, stream, start, result);
                     if (stream.scan.total < start) {
                         landed = stream.total.? + 1;
-                    } else if (step.rows > result.rows.len and self.streamingFetch()) {
+                    } else if (step.rows > result.rowCapacityFor(cursor.column_count) and self.streamingFetch()) {
                         cursor.position = start;
                         return self.startFetchStream(slot, index, step.rows, result);
                     } else {
-                        const take = @min(step.rows, result.rows.len);
+                        const take = @min(step.rows, result.rowCapacityFor(cursor.column_count));
                         rows = try self.streamRows(slot, index, stream, take, result);
                         if (rows < take and !stream.scan.exhausted()) return error.WorkspaceCapacity;
                         if (rows < step.rows) {
@@ -26167,11 +26664,11 @@ pub fn Database(comptime config: Config) type {
                         current = stream.last_rowid;
                     }
                 } else {
-                    if (step.rows > result.rows.len) return self.resultFull();
+                    if (step.rows > result.rowCapacityFor(cursor.column_count)) return self.resultFull();
                     try self.seekStream(slot, index, stream, step.first - step.rows, result);
                     rows = try self.streamRows(slot, index, stream, step.rows, result);
                     if (rows != step.rows) return error.WorkspaceCapacity;
-                    std.mem.reverse(Result.ResultRow, result.rows[0..rows]);
+                    result.reverseRows(rows);
                     if (landed >= 1) current = stream.first_rowid;
                 }
             }
@@ -26194,7 +26691,7 @@ pub fn Database(comptime config: Config) type {
         fn declareStreamed(self: *Self, slot: u16, index: usize, source: []const u8, declare: anytype, name: []const u8, result: *Result, stream: *CursorStream) Error!void {
             const tx = &self.txs[slot];
             const state = self.sessionState();
-            if (!self.cursors.admit(state.id, 0)) return error.SessionCapacity;
+            if (!self.cursors.admit(state.id, 0, 0)) return error.SessionCapacity;
             var values: types.ValueBytes = .{ .bytes = self.cursors.value_backing[0..], .used = self.cursors.value_used };
             const value_base = values.used;
             _ = values.copy(source) catch return error.SessionCapacity;
@@ -26203,7 +26700,7 @@ pub fn Database(comptime config: Config) type {
             if (self.cursor_stream_serial == 0) self.cursor_stream_serial = 1;
             const cursor = &self.cursors.slots[index];
             self.cursors.occupy(index);
-            cursor.* = .{ .used = true, .session = state.id, .scroll = declare.scroll orelse true, .epoch = tx.epoch, .slot = slot, .depth = tx.userSavepoints(), .column_count = columns, .base = self.cursors.used_rows, .count = 0, .value_base = value_base, .value_len = values.used - value_base, .serial = self.cursors.takeSerial(), .stream = self.cursor_stream_serial };
+            cursor.* = .{ .used = true, .session = state.id, .scroll = declare.scroll orelse true, .epoch = tx.epoch, .slot = slot, .depth = tx.userSavepoints(), .column_count = columns, .base = self.cursors.used_rows, .cell_base = self.cursors.used_cells, .count = 0, .value_base = value_base, .value_len = values.used - value_base, .serial = self.cursors.takeSerial(), .stream = self.cursor_stream_serial };
             @memcpy(cursor.name.bytes[0..name.len], name);
             cursor.name.len = name.len;
             @memcpy(cursor.names[0..columns], result.column_names[0..columns]);
@@ -26232,13 +26729,14 @@ pub fn Database(comptime config: Config) type {
         /// `.query` scan reads): NO SCROLL always, other cursors when their
         /// rows could outgrow the result or the session's share of the
         /// cursor row pool (RB-15), which then stays free for others.
-        fn cursorStreams(self: *Self, always: bool, select: *const B.Select, capacity: usize) bool {
-            if (!scanStreamable(&self.tables, select)) return false;
+        fn cursorStreams(self: *Self, always: bool, select: *const B.Select, cells: usize) bool {
+            const capacity = cells / @max(select.count, 1);
+            if (!scanStreamable(self.tables[0..], select)) return false;
             if (always) return true;
             const bound: u64 = @min(@as(u64, self.tables[select.table.?].row_high), select.limit);
             const rows: usize = @intCast(bound);
-            if (rows > capacity or rows > self.cursors.rows.len - @min(self.cursors.used_rows, self.cursors.rows.len)) return true;
-            return !self.cursors.admit(self.sessionState().id, rows);
+            if (rows > capacity or !self.cursors.fits(rows, select.count)) return true;
+            return !self.cursors.admit(self.sessionState().id, rows, select.count);
         }
 
         /// The stream of open cursor `index`, if it streams.
@@ -26338,7 +26836,7 @@ pub fn Database(comptime config: Config) type {
                 stream.last_rowid = null;
             }
             while (stream.scan.total < goal and !stream.scan.exhausted()) {
-                const got = try self.streamRows(slot, index, stream, @min(goal - stream.scan.total, result.rows.len), result);
+                const got = try self.streamRows(slot, index, stream, @min(goal - stream.scan.total, result.rowCapacityFor(self.cursors.slots[index].column_count)), result);
                 if (got == 0 and !stream.scan.exhausted()) return error.WorkspaceCapacity;
             }
             if (stream.scan.exhausted()) stream.total = stream.scan.total;
@@ -26371,6 +26869,8 @@ pub fn Database(comptime config: Config) type {
             var context = self.bindContext(expanded, mode, snap);
             context.stored_source_start = text.len;
             context.describe_only = true;
+            const ddl_mark = self.ddl.len;
+            defer self.ddl.len = ddl_mark;
             var bound: B.Bound = undefined;
             try B.bindInto(&context, &copy, &bound);
             const stored = state.appendPrepared(text) catch |err| return self.raiseWith(err).message("prepared statement memory exhausted ({d} bytes)", .{config.prepared_text_bytes}).raise();
@@ -26541,16 +27041,17 @@ pub fn Database(comptime config: Config) type {
         const tg = routine_catalog;
 
         /// Statement-pool state a routine expression restores.
-        const PoolMark = struct { len: usize, query_len: usize, window_len: usize, complex: bool, discarded: bool, planned: bool };
+        const PoolMark = struct { len: usize, query_len: usize, window_len: usize, complex: bool, discarded: bool, planned: bool, lists: A.Pool.ListMark };
 
         fn poolMark(pool: *const A.Pool) PoolMark {
-            return .{ .len = pool.len, .query_len = pool.query_len, .window_len = pool.window_len, .complex = pool.complex, .discarded = pool.discarded_row_constants, .planned = pool.planned_nulls };
+            return .{ .len = pool.len, .query_len = pool.query_len, .window_len = pool.window_len, .complex = pool.complex, .discarded = pool.discarded_row_constants, .planned = pool.planned_nulls, .lists = pool.markLists() };
         }
 
         fn poolRestore(pool: *A.Pool, mark: PoolMark) void {
             pool.len = mark.len;
             pool.query_len = mark.query_len;
-            pool.window_len = mark.window_len;
+            pool.truncateWindows(mark.window_len);
+            pool.restoreLists(mark.lists);
             pool.complex = mark.complex;
             pool.discarded_row_constants = mark.discarded;
             pool.planned_nulls = mark.planned;
@@ -26683,7 +27184,7 @@ pub fn Database(comptime config: Config) type {
 
         /// `SELECT expr` as a statement of the routine: its one value,
         /// converted like an assignment to `goal`.
-        fn routineQueryValue(self: *Self, frame: *R.Frame, expression: []const u8, goal: ?*const V.Column, ty: ?*types.Type) Error!V.Cell {
+        noinline fn routineQueryValue(self: *Self, frame: *R.Frame, expression: []const u8, goal: ?*const V.Column, ty: ?*types.Type) Error!V.Cell {
             const prefix = "SELECT ";
             var buffer: [config.routine_bytes + prefix.len]u8 = undefined;
             if (expression.len > config.routine_bytes) return error.TextCapacity;
@@ -27095,7 +27596,7 @@ pub fn Database(comptime config: Config) type {
         /// isolation level, READ WRITE or DEFERRABLE once a query ran; the
         /// CALL / DO itself counts until a COMMIT / ROLLBACK in it began a
         /// new transaction that has run nothing yet).
-        fn routineSetTransaction(self: *Self, slot: u16, text: []const u8) Error!usize {
+        noinline fn routineSetTransaction(self: *Self, slot: u16, text: []const u8) Error!usize {
             const parsed = try P.parse(text, &self.workspace.nodes, .standard);
             const modes = switch (parsed) {
                 .control => |command| switch (command) {
@@ -27241,6 +27742,22 @@ pub fn Database(comptime config: Config) type {
             return .{ .csn = csn, .slot = slot, .epoch = tx.epoch, .cid = cid };
         }
 
+        /// Binds a routine's query and returns its root plan. Out of line:
+        /// the Bound union (the size of its largest DDL variant) lives only
+        /// while binding, not under the query's nested routine calls.
+        noinline fn bindQueryRoot(self: *Self, source: []const u8, stored_source_start: usize, parsed: *const A.Statement, snap: Snapshot) Error!u16 {
+            var context = self.bindContext(source, .standard, snap);
+            context.stored_source_start = stored_source_start;
+            const ddl_mark = self.ddl.len;
+            defer self.ddl.len = ddl_mark;
+            var bound: B.Bound = undefined;
+            try B.bindInto(&context, parsed, &bound);
+            return switch (bound) {
+                .query => |root| root,
+                else => error.UnsupportedStatement,
+            };
+        }
+
         fn subStatement(self: *Self, slot: u16, text: []const u8, parsed: *A.Statement, snap: Snapshot, capture: ?*R.Capture, read_only: bool, staging: ?*RowStaging, portal: ?*PortalStaging) Error!usize {
             // A query that locks rows (FOR UPDATE / SHARE), or a portal's
             // simple query (WHERE CURRENT OF needs its rowids), runs on the
@@ -27296,14 +27813,7 @@ pub fn Database(comptime config: Config) type {
             try self.session.checkpoint();
             // Routine statements run with the invoker's privileges (SECURITY INVOKER).
             const source = try expandRelations(self, &self.workspace, text, snap, parsed, self.session.role, &self.session);
-            var context = self.bindContext(source, .standard, snap);
-            context.stored_source_start = text.len;
-            var bound: B.Bound = undefined;
-            try B.bindInto(&context, parsed, &bound);
-            const root = switch (bound) {
-                .query => |root| root,
-                else => return error.UnsupportedStatement,
-            };
+            const root = try self.bindQueryRoot(source, text.len, parsed, snap);
             const plans = &self.workspace.plans;
             self.use_tables = @splat(0);
             for (plans.items[0..plans.len]) |*plan| {
@@ -27318,12 +27828,13 @@ pub fn Database(comptime config: Config) type {
             }
             if (plans.dml_len != 0) {
                 if (read_only) return error.UnsupportedStatement;
-                try self.secureNewRows(&bound, source, snap);
+                self.workspace.security_check = ast.none;
+                if (!self.privilegedRole(snap)) try self.secureQueryRows(snap);
                 try self.modifyingCtes(slot, source, snap);
                 try self.afterTriggers(slot, self.statement_start, null, snap);
             }
             const work = &self.workspace.query;
-            const list = try X.queryRows(&self.tables, source, &self.workspace.nodes, plans, root, snap, &self.session, work);
+            const list = try X.queryRows(self.tables[0..], source, &self.workspace.nodes, plans, root, snap, &self.session, work);
             if (staging) |out| {
                 try self.stageRows(.{ .list = list }, plans.items[root].count, plans.items[root].tys[0..plans.items[root].count], out);
                 stageIdentities(&self.workspace.nodes, &plans.items[root], out);
@@ -27370,7 +27881,7 @@ pub fn Database(comptime config: Config) type {
                 out.rows = rows;
                 out.count = columns;
                 if (rows != 0 and !out.rows_only) for (0..columns) |column| {
-                    out.cells[column] = try ownCell(result.rows[0].cells[column]);
+                    out.cells[column] = try ownCell(result.row(0)[column]);
                     out.tys[column] = tys[column];
                     out.names[column] = result.column_names[column];
                 };
@@ -28199,6 +28710,8 @@ pub fn Database(comptime config: Config) type {
                 const source = try expandRelations(self, &self.workspace, text, snap, &parsed, CO.bootstrap_role, &self.session);
                 var context = self.bindContext(source, .standard, snap);
                 context.stored_source_start = text.len;
+                const ddl_mark = self.ddl.len;
+                defer self.ddl.len = ddl_mark;
                 var bound: B.Bound = undefined;
                 try B.bindInto(&context, &parsed, &bound);
                 self.routine_frame = saved_frame;
@@ -28712,7 +29225,7 @@ pub fn Database(comptime config: Config) type {
             typmod: i32 = -1,
             nominal: u32 = 0 };
 
-        fn evaluateArgument(self: *Self, source: []const u8, span: R.Span) Error!Argument {
+        noinline fn evaluateArgument(self: *Self, source: []const u8, span: R.Span) Error!Argument {
             const pool = &self.workspace.nodes;
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
@@ -28735,7 +29248,7 @@ pub fn Database(comptime config: Config) type {
 
         /// CALL: the visible procedure whose parameters accept the
         /// arguments (42809 when only a function matches), then its body.
-        fn callProcedure(self: *Self, slot: u16, source: []const u8, call: *const R.Call, snap: Snapshot) Error!void {
+        noinline fn callProcedure(self: *Self, slot: u16, source: []const u8, call: *const R.Call, snap: Snapshot) Error!void {
             _ = slot;
             var path: [routine_path_capacity]u32 = undefined;
             const path_len = try self.routineSearch(call.has_schema, call.schema, snap, &path);
@@ -28977,7 +29490,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// DO: the whole block is checked first, then run.
-        fn doBlock(self: *Self, block: *const R.DoBlock) Error!void {
+        noinline fn doBlock(self: *Self, block: *const R.DoBlock) Error!void {
             try self.enterRoutine();
             defer self.routine_depth -= 1;
             const saved_volatility = self.routine_volatility;
@@ -29084,8 +29597,9 @@ pub fn Database(comptime config: Config) type {
             };
             const q = simple orelse {
                 poolRestore(pool, mark);
-                var result_columns: [config.columns]V.Column = undefined;
-                if (columns > config.columns) return error.ColumnCapacity;
+                // One column per OUT parameter (or the one result).
+                var result_columns: [@max(1, @typeInfo(@TypeOf(routine.out_oids)).array.len)]V.Column = undefined;
+                if (columns > result_columns.len) return error.ColumnCapacity;
                 for (0..columns) |column| result_columns[column] = if (routine.out_count != 0) self.columnOfOid(routine.out_oids[column], routine.out_typmods[column]) else result_column;
                 return self.sqlFunctionRows(&frame, text_body, result_columns[0..columns], routine.retset, .{ .ptr = sink, .call = emit }, index);
             };
@@ -29531,7 +30045,7 @@ pub fn Database(comptime config: Config) type {
             return false;
         }
 
-        fn triggerWhen(self: *Self, trigger: *const RC.Trigger, table_index: usize, new: ?*E.Row, old: ?*E.Row) Error!bool {
+        noinline fn triggerWhen(self: *Self, trigger: *const RC.Trigger, table_index: usize, new: ?*E.Row, old: ?*E.Row) Error!bool {
             if (trigger.when.len == 0) return true;
             var frame: R.Frame = .{};
             frame.variables.record_table = &self.tables[table_index];
@@ -29547,6 +30061,7 @@ pub fn Database(comptime config: Config) type {
         /// nested statements, B11 wave 4) with NEW / OLD and the TG_*
         /// variables; returns what it RETURNed.
         fn callTrigger(self: *Self, trigger: *const RC.Trigger, table_index: usize, timing: u8, row: bool, event: u8, new: ?*E.Row, old: ?*E.Row, snap: Snapshot) Error!R.Record {
+            try stack_guard.check();
             const function = self.objects.routineByOid(trigger.function_oid, snap) orelse return error.UndefinedFunction;
             const routine = &self.objects.routines[function];
             if (routine.language != 1 or routine.return_oid != tg.trigger_oid) return error.UnsupportedStatement;
@@ -29659,6 +30174,7 @@ pub fn Database(comptime config: Config) type {
         /// BEFORE ROW triggers of a row: NEW changes in place; false when a
         /// trigger returned NULL (the row is skipped).
         fn beforeRow(self: *Self, table_index: usize, event: u8, new: ?*E.Row, old: ?*const E.Row, assigned: ?*const [config.columns]u16, snap: Snapshot) Error!bool {
+            try stack_guard.check();
             var list: [config.triggers]u8 = undefined;
             const count = self.rowTriggerList(table_index, snap, &list);
             for (list[0..count]) |position| {
@@ -29780,6 +30296,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn afterTriggersIn(self: *Self, slot: u16, start: usize, assigned: ?*const [config.columns]u16, snap: Snapshot, scope: AfterScope) Error!void {
+            try stack_guard.check();
             if (!self.anyTrigger(0, true, tg.tg_insert, snap) and !self.anyTrigger(0, true, tg.tg_update, snap) and !self.anyTrigger(0, true, tg.tg_delete, snap)) {
                 if (scope.cascaded) try self.cascadedStatements(snap, null);
                 return;
@@ -29863,7 +30380,7 @@ pub fn Database(comptime config: Config) type {
                     };
                     if (trigger.tgtype & event == 0) continue;
                     if (self.tables[entry.table].oid == trigger.table_oid) return true;
-                    for (&self.tables, 0..) |*table, table_index| {
+                    for (self.tables[0..], 0..) |*table, table_index| {
                         if (table.live and table.oid == trigger.table_oid and self.descends(entry.table, table_index)) return true;
                     }
                 }
@@ -29898,7 +30415,7 @@ pub fn Database(comptime config: Config) type {
         /// were not handled: in write order, each row's triggers in name
         /// order (PostgreSQL's after-trigger queue); new writes they make
         /// are handled by their own statements.
-        fn firePendingTriggers(self: *Self, slot: u16, snap: Snapshot) Error!void {
+        noinline fn firePendingTriggers(self: *Self, slot: u16, snap: Snapshot) Error!void {
             const tx = &self.txs[slot];
             var order: [config.triggers]u8 = undefined;
             var count: usize = 0;
@@ -30011,7 +30528,7 @@ pub fn Database(comptime config: Config) type {
             if (kind & tg.tg_truncate != 0 and row) return error.UnsupportedStatement;
             // The TRIGGER privilege (owners hold it; privileges lane).
             if (!self.catalog_objects.tablePrivileges(self.session.role, table.oid, CO.priv_trigger, snap)) return error.InsufficientPrivilege;
-            var columns: [config.columns]u8 = undefined;
+            var columns: [config.columns]S.ColumnNumber = undefined;
             for (definition.columns[0..definition.column_count], 0..) |*column_name, position| {
                 var found: ?usize = null;
                 for (table.columns[0..table.column_count], 0..) |*column, index| {
@@ -30348,15 +30865,17 @@ pub fn Database(comptime config: Config) type {
             var count: RuleCount = .{};
             if (insert.plan != ast.none) {
                 const work = &self.workspace.query;
-                const rows = try X.queryRows(&self.tables, source, &self.workspace.nodes, &self.workspace.plans, insert.plan, snap, &self.session, work);
+                const rows = try X.queryRows(self.tables[0..], source, &self.workspace.nodes, &self.workspace.plans, insert.plan, snap, &self.session, work);
                 for (0..rows.count) |index| {
                     try self.session.checkpoint();
                     ctx.tuple[1] = X.rowAt(work, rows, index);
-                    var cells = try D.insertedRowDeferred(&ctx, table, &insert.values, derived);
+                    var cells: E.Row = undefined;
+                    try D.insertedRowDeferred(&ctx, table, &insert.values, derived, &cells);
                     try self.applyRuleActions(insert.table, '3', &cells, null, '3', &count, snap);
                 }
             } else if (insert.rows == ast.none) {
-                var cells = try D.insertedRowDeferred(&ctx, table, &insert.values, derived);
+                var cells: E.Row = undefined;
+                try D.insertedRowDeferred(&ctx, table, &insert.values, derived, &cells);
                 try self.applyRuleActions(insert.table, '3', &cells, null, '3', &count, snap);
             } else {
                 const nodes = &self.workspace.nodes.nodes;
@@ -30370,7 +30889,8 @@ pub fn Database(comptime config: Config) type {
                         values[insert.mapping[item_index]] = item;
                         item_index += 1;
                     }
-                    var cells = try D.insertedRowDeferred(&ctx, table, &values, derived);
+                    var cells: E.Row = undefined;
+                    try D.insertedRowDeferred(&ctx, table, &values, derived, &cells);
                     try self.applyRuleActions(insert.table, '3', &cells, null, '3', &count, snap);
                 }
             }
@@ -30396,7 +30916,8 @@ pub fn Database(comptime config: Config) type {
                 if (values) |assigned| {
                     const bound = update.?;
                     const derived: D.Derived = .{ .defaults = &bound.defaults, .generated = &bound.generated, .checks = &bound.checks };
-                    var new = try D.updatedRowDeferred(&ctx, table, assigned, derived, &old);
+                    var new: E.Row = undefined;
+                    try D.updatedRowDeferred(&ctx, table, assigned, derived, &old, &new);
                     try self.applyRuleActions(table_index, event, &new, &old, event, &count, snap);
                 } else try self.applyRuleActions(table_index, event, null, &old, event, &count, snap);
             }
@@ -30513,9 +31034,9 @@ pub fn Database(comptime config: Config) type {
             const plan: ViewPlan = .{ .triggers = self.insteadTriggers(view, event, snap), .rules = self.ruleKind(view, rule_event, snap), .rule_event = rule_event };
             if (!plan.triggers and plan.rules != .everything) return if (self.anyRuleFor(view, event, snap)) error.UnsupportedStatement else error.ObjectNotInPrerequisiteState;
             const returning_count: usize = switch (parsed.*) {
-                .insert => |*insert| insert.returning.count,
-                .update => |*update| update.returning.count,
-                .delete => |*delete| delete.returning.count,
+                .insert => |*insert| insert.returning.targets.len,
+                .update => |*update| update.returning.targets.len,
+                .delete => |*delete| delete.returning.targets.len,
                 else => 0,
             };
             _ = try self.insteadNothing(view, rule_event, returning_count != 0, snap);
@@ -30534,6 +31055,8 @@ pub fn Database(comptime config: Config) type {
             var context = self.bindContext(source, mode, snap);
             context.stored_source_start = original.len;
             context.view_target = true;
+            const ddl_mark = self.ddl.len;
+            defer self.ddl.len = ddl_mark;
             var bound: B.Bound = undefined;
             try B.bindInto(&context, &statement_copy, &bound);
             if (self.txs[slot].read_only) try readOnlyCheck(&bound, &self.workspace.plans);
@@ -30569,7 +31092,7 @@ pub fn Database(comptime config: Config) type {
         /// Every row of a view under the statement snapshot, materialized in
         /// the query workspace and kept below its floors while the
         /// statement runs (the caller restores them).
-        fn viewRowList(self: *Self, slot: u16, view: usize, snap: Snapshot) Error!X.List {
+        noinline fn viewRowList(self: *Self, slot: u16, view: usize, snap: Snapshot) Error!X.List {
             const table = &self.tables[view];
             var text: [2 * 2 * config.name_bytes + 32]u8 = undefined;
             var used: usize = 0;
@@ -30587,6 +31110,8 @@ pub fn Database(comptime config: Config) type {
             }
             var context = self.bindContext(source, .standard, snap);
             context.stored_source_start = query_text.len;
+            const ddl_mark = self.ddl.len;
+            defer self.ddl.len = ddl_mark;
             var bound: B.Bound = undefined;
             try B.bindInto(&context, &parsed, &bound);
             const root = switch (bound) {
@@ -30595,7 +31120,7 @@ pub fn Database(comptime config: Config) type {
             };
             try self.lockSources(slot);
             const work = &self.workspace.query;
-            const list = try X.queryRows(&self.tables, source, &self.workspace.nodes, &self.workspace.plans, root, snap, &self.session, work);
+            const list = try X.queryRows(self.tables[0..], source, &self.workspace.nodes, &self.workspace.plans, root, snap, &self.session, work);
             if (self.workspace.plans.items[root].count != table.column_count) return error.UnsupportedStatement;
             work.floor_values = nested_module.valueFloor(work);
             work.floor_cells = work.cell_low;
@@ -30613,7 +31138,7 @@ pub fn Database(comptime config: Config) type {
 
         fn stageReturning(self: *Self, source: []const u8, list: *const B.Returning, row: *const E.Row, staged: *ViewStaging, capacity: usize) Error!void {
             if (list.count == 0) return;
-            if (staged.rows >= capacity) return error.RowCapacity;
+            if (staged.rows >= capacity / @max(list.count, 1)) return error.RowCapacity;
             const work = &self.workspace.query;
             const at = try X.stageCells(work, list.count);
             if (staged.rows == 0) staged.base = at else if (at != staged.base + staged.rows * list.count) return error.WorkspaceCapacity;
@@ -30671,27 +31196,29 @@ pub fn Database(comptime config: Config) type {
             return true;
         }
 
-        fn viewInsert(self: *Self, slot: u16, source: []const u8, insert: *const B.Insert, view: usize, snap: Snapshot, staged: *ViewStaging, plan: ViewPlan, count: *RuleCount) Error!usize {
+        noinline fn viewInsert(self: *Self, slot: u16, source: []const u8, insert: *const B.Insert, view: usize, snap: Snapshot, staged: *ViewStaging, plan: ViewPlan, count: *RuleCount) Error!usize {
             _ = slot;
             if (insert.conflict.action != .none or insert.replace) return error.UnsupportedStatement;
             const table = &self.tables[view];
             var ctx = self.evalContext(source);
             const derived: D.Derived = .{ .defaults = &insert.defaults, .generated = &insert.generated, .checks = &insert.checks };
-            const capacity = self.routine_result.?.rows.len;
+            const capacity = self.routine_result.?.cells.len;
             var affected: usize = 0;
             if (insert.plan != ast.none) {
                 const work = &self.workspace.query;
-                const rows = try X.queryRows(&self.tables, source, &self.workspace.nodes, &self.workspace.plans, insert.plan, snap, &self.session, work);
+                const rows = try X.queryRows(self.tables[0..], source, &self.workspace.nodes, &self.workspace.plans, insert.plan, snap, &self.session, work);
                 for (0..rows.count) |index| {
                     try self.session.checkpoint();
                     ctx.tuple[1] = X.rowAt(work, rows, index);
-                    var cells = try D.insertedRow(&ctx, table, &insert.values, derived);
+                    var cells: E.Row = undefined;
+                    try D.insertedRow(&ctx, table, &insert.values, derived, &cells);
                     if (!try self.viewRow(view, tg.tg_insert, &cells, null, plan, count, snap)) continue;
                     affected += 1;
                     try self.stageReturning(source, &insert.returning, &cells, staged, capacity);
                 }
             } else if (insert.rows == ast.none) {
-                var cells = try D.insertedRow(&ctx, table, &insert.values, derived);
+                var cells: E.Row = undefined;
+                try D.insertedRow(&ctx, table, &insert.values, derived, &cells);
                 if (try self.viewRow(view, tg.tg_insert, &cells, null, plan, count, snap)) {
                     affected += 1;
                     try self.stageReturning(source, &insert.returning, &cells, staged, capacity);
@@ -30708,7 +31235,8 @@ pub fn Database(comptime config: Config) type {
                         values[insert.mapping[item_index]] = item;
                         item_index += 1;
                     }
-                    var cells = try D.insertedRow(&ctx, table, &values, derived);
+                    var cells: E.Row = undefined;
+                    try D.insertedRow(&ctx, table, &values, derived, &cells);
                     if (!try self.viewRow(view, tg.tg_insert, &cells, null, plan, count, snap)) continue;
                     affected += 1;
                     try self.stageReturning(source, &insert.returning, &cells, staged, capacity);
@@ -30717,12 +31245,12 @@ pub fn Database(comptime config: Config) type {
             return affected;
         }
 
-        fn viewUpdate(self: *Self, source: []const u8, update: *const B.Update, view: usize, rows: X.List, snap: Snapshot, staged: *ViewStaging, plan: ViewPlan, count: *RuleCount) Error!usize {
+        noinline fn viewUpdate(self: *Self, source: []const u8, update: *const B.Update, view: usize, rows: X.List, snap: Snapshot, staged: *ViewStaging, plan: ViewPlan, count: *RuleCount) Error!usize {
             const table = &self.tables[view];
             var ctx = self.evalContext(source);
             const derived: D.Derived = .{ .defaults = &update.defaults, .generated = &update.generated, .checks = &update.checks };
             const joined = try self.joinedRows(source, update.from, &update.offsets, snap);
-            const capacity = self.routine_result.?.rows.len;
+            const capacity = self.routine_result.?.cells.len;
             var affected: usize = 0;
             for (0..rows.count) |index| {
                 try self.session.checkpoint();
@@ -30730,7 +31258,8 @@ pub fn Database(comptime config: Config) type {
                 const row = X.rowAt(&self.workspace.query, rows, index);
                 for (0..table.column_count) |column| old[column] = row[column];
                 if (!try self.keepJoined(&ctx, update.where, joined, &old)) continue;
-                var new = try D.updatedRow(&ctx, table, &update.values, derived, &old);
+                var new: E.Row = undefined;
+                try D.updatedRow(&ctx, table, &update.values, derived, &old, &new);
                 if (!try self.viewRow(view, tg.tg_update, &new, &old, plan, count, snap)) continue;
                 affected += 1;
                 try self.stageReturning(source, &update.returning, &new, staged, capacity);
@@ -30738,11 +31267,11 @@ pub fn Database(comptime config: Config) type {
             return affected;
         }
 
-        fn viewDelete(self: *Self, source: []const u8, delete: *const B.Delete, view: usize, rows: X.List, snap: Snapshot, staged: *ViewStaging, plan: ViewPlan, count: *RuleCount) Error!usize {
+        noinline fn viewDelete(self: *Self, source: []const u8, delete: *const B.Delete, view: usize, rows: X.List, snap: Snapshot, staged: *ViewStaging, plan: ViewPlan, count: *RuleCount) Error!usize {
             const table = &self.tables[view];
             var ctx = self.evalContext(source);
             const joined = try self.joinedRows(source, delete.using, &delete.offsets, snap);
-            const capacity = self.routine_result.?.rows.len;
+            const capacity = self.routine_result.?.cells.len;
             var affected: usize = 0;
             for (0..rows.count) |index| {
                 try self.session.checkpoint();
@@ -30868,13 +31397,18 @@ pub fn Database(comptime config: Config) type {
                 .plans => report.message("the statement has more than {d} query blocks (the subqueries limit): the statement, each WITH query, derived table, subquery, set operation and set-operation branch is one", .{config.subqueries}),
                 .ctes => report.message("the statement has more than {d} WITH queries (the ctes limit)", .{config.ctes}),
                 .relations => report.message("a query block has more than {d} FROM items (the relations limit, a build option)", .{config.relations}),
-                .columns => report.message("a list in the statement has more than {d} entries (the columns limit, a build option): a table's columns, each column list, GROUP BY, ORDER BY, DISTINCT ON, PARTITION BY and USING list, and the aggregates and windows of one query block hold that many", .{config.columns}),
+                .columns => report.message("a list in the statement has more than {d} entries (the columns limit, a build option): a table's columns, each column list, USING list and index or constraint key list hold that many", .{config.columns}),
+                .list_keys => report.message("a query block has more than {d} GROUP BY, ORDER BY or DISTINCT ON keys in one list (the list_keys limit, a build option)", .{config.list_keys}),
+                .aggregates => report.message("a query block has more than {d} different aggregate calls (the block_aggregates limit, a build option)", .{config.block_aggregates}),
+                .statement_lists => report.message("the statement's column-name and SET lists have more than {d} entries together (the statement_lists limit, a build option)", .{types.statementLists(config)}),
+                .statement_targets => report.message("the statement's select lists and output columns have more than {d} entries together (the statement_targets limit, a build option): every query block's select list and output columns count, hidden ORDER BY and window inputs twice", .{types.statementTargets(config)}),
                 .projection_columns => report.message("a query block needs more than {d} output columns (the projection_columns limit, a build option): its select list and set-returning calls, and up to as many hidden columns for ORDER BY and GROUP BY", .{types.projectionColumns(config)}),
                 .tables => report.message("the statement names more than {d} tables (the tables limit, a build option)", .{config.tables}),
                 .table_constraints => report.message("a table has more than {d} constraints (the table_constraints limit, a build option)", .{config.table_constraints}),
                 .statement_parameters => report.message("PREPARE declares more than {d} parameters (the statement_parameters limit, a build option)", .{config.statement_parameters}),
                 .predicates => report.message("a WHERE clause has more than {d} leaf predicates (the predicates limit, a build option)", .{config.predicates}),
-                .windows => report.message("the statement has more than {d} window definitions (the columns limit times the subqueries limit, build options)", .{config.columns * config.subqueries}),
+                .windows => report.message("the statement has more than {d} window definitions, or a query block more than {d} window functions (the windows and block_windows limits, build options)", .{ config.windows, config.block_windows }),
+                .window_keys => report.message("a window has more than {d} PARTITION BY or ORDER BY keys, or the windows of the statement more than {d} keys together, or those of one query block more than {d} (the window_keys, window_key_pool and block_window_keys limits, build options)", .{ config.window_keys, config.window_key_pool, config.block_window_keys }),
                 .group_keys => report.message("GROUPING SETS, ROLLUP or CUBE over more than 64 keys (a limit of the engine with no option of its own)", .{}),
                 .grouping_sets => report.message("GROUP BY expands to more than 4096 grouping sets (a limit of the engine with no option of its own)", .{}),
                 .fixed => report.message("the statement has more than {d} {s} (a limit of the engine with no option of its own)", .{ pool.limit_max, pool.limit_what }),
@@ -31333,12 +31867,14 @@ pub fn Database(comptime config: Config) type {
         /// A RETURNING list over the view: `*` becomes the view's columns,
         /// every reference reads the base relation.
         fn rewriteReturning(self: *Self, text: *RewriteText, view: usize, shape: *const ViewShape, names: []const ast.Ident, list: *A.Returning) Error!void {
-            if (list.count == 0) return;
+            if (list.targets.len == 0) return;
             if (list.output) return error.UnsupportedStatement;
-            var out: [config.columns]A.Target = undefined;
-            var count: usize = 0;
+            // The rewritten list, as a new run of the statement's targets.
+            const pool = &self.workspace.nodes;
+            var out: ast.Run = .{};
             const table = &self.tables[view];
-            for (list.targets[0..list.count]) |item_target| {
+            for (0..list.targets.len) |position| {
+                const item_target = pool.returning_targets[list.targets.start + position];
                 if (item_target.star) {
                     if (item_target.expr != ast.none) {
                         const n = &self.workspace.nodes.nodes[item_target.expr];
@@ -31349,26 +31885,23 @@ pub fn Database(comptime config: Config) type {
                         }
                     }
                     for (0..shape.count) |column| {
-                        if (count == config.columns) return error.ColumnCapacity;
+                        if (out.len == config.columns) return error.ColumnCapacity;
                         const expr = if (shape.plain[column]) try self.workspace.nodes.add(self.workspace.nodes.nodes[shape.columns[column]]) else try copyTree(&self.workspace.nodes, shape.columns[column]);
                         self.workspace.nodes.nodes[expr].next = ast.none;
-                        out[count] = .{ .expr = expr, .alias = try text.ident(table.columns[column].name.slice()) };
-                        count += 1;
+                        try pool.pushReturning(&out, .{ .expr = expr, .alias = try text.ident(table.columns[column].name.slice()) });
                     }
                     continue;
                 }
-                if (count == config.columns) return error.ColumnCapacity;
+                if (out.len == config.columns) return error.ColumnCapacity;
                 var copy = item_target;
                 // An unaliased column keeps the view column's name.
                 if (copy.alias == null and item_target.expr != ast.none) {
                     if (try self.viewColumnOf(text.bytes[0..text.len], view, &self.workspace.nodes.nodes[item_target.expr], names)) |column| copy.alias = try text.ident(table.columns[column].name.slice());
                 }
                 try self.substituteView(text.bytes[0..text.len], view, shape, names, copy.expr);
-                out[count] = copy;
-                count += 1;
+                try pool.pushReturning(&out, copy);
             }
-            @memcpy(list.targets[0..count], out[0..count]);
-            list.count = count;
+            list.targets = out;
         }
 
         /// The base column a view column assignment or INSERT target names
@@ -31389,21 +31922,21 @@ pub fn Database(comptime config: Config) type {
             var positions: [config.columns]?usize = @splat(null);
             var listed: usize = 0;
             if (insert.explicit_columns) {
-                for (insert.columns[0..insert.column_count], 0..) |ident, at| {
+                for (pool.namesOf(insert.columns), 0..) |ident, at| {
                     const wanted = identName(text.bytes[0..text.len], ident);
                     for (table.columns[0..table.column_count], 0..) |*column, index| {
                         if (types.same(column.name.slice(), wanted.slice())) positions[at] = index;
                     }
                 }
-                listed = insert.column_count;
+                listed = insert.columns.len;
             } else {
                 if (insert.source == .values and insert.rows != ast.none) listed = @intCast(@max(pool.nodes[insert.rows].integer, 0));
                 if (listed > table.column_count) listed = table.column_count;
+                insert.columns = .{};
                 for (0..listed) |at| {
                     positions[at] = at;
-                    insert.columns[at] = try text.ident(table.columns[at].name.slice());
+                    try pool.pushName(&insert.columns, try text.ident(table.columns[at].name.slice()), 0);
                 }
-                insert.column_count = listed;
                 insert.explicit_columns = listed != 0;
             }
             if (insert.source == .default_values) {
@@ -31433,9 +31966,8 @@ pub fn Database(comptime config: Config) type {
                 var present = false;
                 for (positions[0..listed]) |position| present = present or position == index;
                 if (present) continue;
-                if (insert.column_count == config.columns) return error.ColumnCapacity;
-                insert.columns[insert.column_count] = try text.ident(column.name.slice());
-                insert.column_count += 1;
+                if (insert.columns.len == config.columns) return error.ColumnCapacity;
+                try pool.pushName(&insert.columns, try text.ident(column.name.slice()), 0);
                 insert.explicit_columns = true;
                 row = insert.rows;
                 while (row != ast.none) : (row = pool.nodes[row].next) {
@@ -31522,27 +32054,27 @@ pub fn Database(comptime config: Config) type {
                         if (insert.alias) |alias| {
                             names[0] = alias;
                         }
-                        var columns: [config.columns]ast.Ident = undefined;
-                        var count: usize = 0;
+                        // The base columns, as a new name list of the statement.
+                        const name_pool = &self.workspace.nodes;
+                        var columns: ast.Run = .{};
                         if (insert.explicit_columns) {
-                            for (insert.columns[0..insert.column_count]) |ident| {
-                                columns[count] = try self.viewTargetColumn(current, view, &shape, ident);
-                                count += 1;
+                            for (0..insert.columns.len) |position| {
+                                const ident = name_pool.names[insert.columns.start + position];
+                                try name_pool.pushName(&columns, try self.viewTargetColumn(current, view, &shape, ident), 0);
                             }
                         } else {
-                            count = shape.count;
+                            var count: usize = shape.count;
                             if (insert.source == .values and insert.rows != ast.none) {
                                 const first = self.workspace.nodes.nodes[insert.rows].integer;
                                 if (first >= 1 and first < @as(i64, @intCast(count))) count = @intCast(first);
                             } else if (insert.source == .default_values) count = 0;
                             for (0..count) |column| {
                                 if (!shape.plain[column]) return self.columnError();
-                                columns[column] = self.workspace.nodes.nodes[shape.columns[column]].name;
+                                try name_pool.pushName(&columns, name_pool.nodes[shape.columns[column]].name, 0);
                             }
                         }
-                        @memcpy(insert.columns[0..count], columns[0..count]);
-                        insert.column_count = count;
-                        insert.explicit_columns = count != 0;
+                        insert.columns = columns;
+                        insert.explicit_columns = columns.len != 0;
                         insert.schema = shape.item.schema;
                         insert.table = shape.item.name;
                         insert.alias = shape.item.alias;
@@ -31551,7 +32083,7 @@ pub fn Database(comptime config: Config) type {
                     .update => |*update| {
                         names[0] = update.alias orelse update.table;
                         name_count = 1;
-                        for (update.assignments[0..update.count]) |*item| {
+                        for (self.workspace.nodes.assignmentsMut(update.assignments)) |*item| {
                             item.column = try self.viewTargetColumn(current, view, &shape, item.column);
                             try self.substituteView(current, view, &shape, names[0..name_count], item.value);
                         }
@@ -31659,7 +32191,7 @@ pub fn Database(comptime config: Config) type {
                     work.cells[low + index * width + column] = try ownCell(switch (rows) {
                         .list => |list| X.rowAt(work, list, index)[column],
                         .returned => |returned| work.cells[returned.base + index * width + column],
-                        .result => |result| result.rows[index].cells[column],
+                        .result => |result| result.row(index)[column],
                     });
                 }
             }
@@ -31815,18 +32347,17 @@ pub fn Database(comptime config: Config) type {
                 .returned => |returned| returned.rows,
                 .result => |result| result.row_count,
             };
-            if (count > self.cursors.rows.len - self.cursors.used_rows) return error.SessionCapacity;
-            if (!self.cursors.admit(state.id, count)) return error.SessionCapacity;
+            if (!self.cursors.admit(state.id, count, width)) return error.SessionCapacity;
             var values: types.ValueBytes = .{ .bytes = self.cursors.value_backing[0..], .used = self.cursors.value_used };
             const value_base = values.used;
             for (0..count) |row| {
                 try self.session.checkpoint();
-                const destination = self.cursors.rows[self.cursors.used_rows + row].cells[0..width];
+                const destination = self.cursors.cells[self.cursors.used_cells + row * width ..][0..width];
                 for (destination, 0..) |*to, column| {
                     const from = switch (rows) {
                         .list => |list| X.rowAt(work, list, row)[column],
                         .returned => |returned| work.cells[returned.base + row * width + column],
-                        .result => |result| result.rows[row].cells[column],
+                        .result => |result| result.row(row)[column],
                     };
                     to.* = if (V.outOfLine(&from)) |bytes| V.relocated(&from, values.copy(bytes) catch return error.SessionCapacity) else from;
                 }
@@ -31852,7 +32383,7 @@ pub fn Database(comptime config: Config) type {
             self.cursors.next_sequence += 1;
             const cursor = &self.cursors.slots[index];
             self.cursors.occupy(index);
-            cursor.* = .{ .used = true, .session = state.id, .scroll = scroll, .epoch = tx.epoch, .slot = self.routine_slot, .depth = tx.userSavepoints(), .column_count = width, .base = self.cursors.used_rows, .count = count, .value_base = value_base, .value_len = values.used - value_base, .sequence = sequence, .pinned = out.pinned, .serial = self.cursors.takeSerial() };
+            cursor.* = .{ .used = true, .session = state.id, .scroll = scroll, .epoch = tx.epoch, .slot = self.routine_slot, .depth = tx.userSavepoints(), .column_count = width, .base = self.cursors.used_rows, .cell_base = self.cursors.used_cells, .count = count, .value_base = value_base, .value_len = values.used - value_base, .sequence = sequence, .pinned = out.pinned, .serial = self.cursors.takeSerial() };
             @memcpy(cursor.name.bytes[0..out.name.len], out.name);
             cursor.name.len = out.name.len;
             for (0..width) |column| {
@@ -31868,6 +32399,7 @@ pub fn Database(comptime config: Config) type {
             cursor.statement_len = out.text.len;
             cursor.created_us = self.session.statement_us orelse if (self.session.clock) |clock| clock() else null;
             self.cursors.used_rows += count;
+            self.cursors.used_cells += count * width;
             self.cursors.value_used = values.used;
             out.done = true;
             out.index = index;
@@ -31923,9 +32455,9 @@ pub fn Database(comptime config: Config) type {
                 out.count = cursor.column_count;
                 out.rows = @min(step.rows, 1);
                 if (step.rows != 0) {
-                    const row = &self.cursors.rows[cursor.base + step.first - 1];
+                    const row = self.cursors.rowCells(cursor, step.first - 1);
                     for (0..cursor.column_count) |column| {
-                        out.cells[column] = try ownCell(row.cells[column]);
+                        out.cells[column] = try ownCell(row[column]);
                         out.tys[column] = types.typeOfData(cursor.column_types[column]);
                         out.names[column] = cursor.names[column];
                     }
@@ -32063,7 +32595,7 @@ pub fn Database(comptime config: Config) type {
             for (0..step.rows) |row| {
                 try self.session.checkpoint();
                 const at = if (step.backward) step.first - row else step.first + row;
-                try sink.row(sink.context, @ptrCast(&self.cursors.rows[cursor.base + at - 1].cells));
+                try sink.row(sink.context, @ptrCast(self.cursors.rowCells(cursor, at - 1).ptr));
             }
             cursor.position = step.position;
         }
@@ -32093,6 +32625,8 @@ pub fn Database(comptime config: Config) type {
             const source = try expandRelations(self, &self.workspace, text, snap, &parsed, self.session.role, &self.session);
             var context = self.bindContext(source, .standard, snap);
             context.stored_source_start = text.len;
+            const ddl_mark = self.ddl.len;
+            defer self.ddl.len = ddl_mark;
             var bound: B.Bound = undefined;
             try B.bindInto(&context, &parsed, &bound);
             const root = switch (bound) {
@@ -32109,10 +32643,10 @@ pub fn Database(comptime config: Config) type {
                 self.workspace.query.pinned_refs = 0;
             }
             const work = &self.workspace.query;
-            const list = try X.queryRows(&self.tables, source, &self.workspace.nodes, plans, root, snap, &self.session, work);
+            const list = try X.queryRows(self.tables[0..], source, &self.workspace.nodes, plans, root, snap, &self.session, work);
             const plan = &plans.items[root];
             const sink = sink_or_null orelse return;
-            try sink.columns(sink.context, plan.count, @ptrCast(&plan.names), &plan.tys, &plan.typmods);
+            try sink.columns(sink.context, plan.count, @ptrCast(plan.names.ptr), plan.tys.ptr, plan.typmods.ptr);
             for (0..list.count) |index| {
                 try self.session.checkpoint();
                 try sink.row(sink.context, @ptrCast(X.rowAt(work, list, index)));
@@ -32331,8 +32865,58 @@ pub fn Database(comptime config: Config) type {
                         for (table.indexes[0..table.index_count]) |*entry| try self.indexStatsRow(table, entry.name.slice(), entry.oid, io, sink);
                     }
                 },
+                .ramsql_stat_server => {
+                    const registry = self.activity_registry orelse return;
+                    const fill = registry.server_stats orelse return;
+                    var stats: activity.ServerStats = .{};
+                    fill(registry.ptr, &stats);
+                    try serverStatsRow(&stats, sink);
+                },
+                .ramsql_stat_memory => {
+                    const registry = self.activity_registry orelse return;
+                    const regions = registry.memory orelse return;
+                    const Visitor = struct {
+                        sink: *X.RowSink,
+                        fn each(context: *anyopaque, region: *const activity.MemoryRegion) Error!void {
+                            const visitor: *@This() = @ptrCast(@alignCast(context));
+                            try memoryRegionRow(region, visitor.sink);
+                        }
+                    };
+                    var visitor: Visitor = .{ .sink = sink };
+                    try regions(registry.ptr, .{ .context = &visitor, .each = &Visitor.each });
+                },
                 else => return error.UnsupportedStatement,
             }
+        }
+
+        /// ramsql_stat_server's row (catalog ramsql_stat_server_columns).
+        noinline fn serverStatsRow(stats: *const activity.ServerStats, sink: *X.RowSink) Error!void {
+            const optional = struct {
+                fn of(value: ?i64) Cell {
+                    return if (value) |number| intCell(number) else .null_value;
+                }
+            }.of;
+            try sink.add(&.{
+                if (stats.start_us) |us| .{ .timestamptz = us } else .null_value,
+                .{ .float8 = @as(f64, @floatFromInt(stats.uptime_us)) / 1000000.0 },
+                intCell(stats.connections), intCell(stats.max_connections), intCell(stats.connections_total),
+                intCell(stats.admission_rejections), intCell(stats.auth_failures), intCell(stats.statements),
+                intCell(stats.xact_commit), intCell(stats.xact_rollback), intCell(stats.wal_bytes), intCell(stats.wal_fsyncs),
+                intCell(stats.wal_fsync_avg_us), intCell(stats.wal_fsync_max_us), intCell(stats.checkpoints), intCell(stats.checkpoints_abandoned),
+                optional(stats.checkpoint_last_duration_us), optional(stats.checkpoint_last_stall_us), intCell(stats.memory_refusals),
+            });
+        }
+
+        /// One ramsql_stat_memory row (catalog ramsql_stat_memory_columns).
+        noinline fn memoryRegionRow(region: *const activity.MemoryRegion, sink: *X.RowSink) Error!void {
+            const server_wide = region.database_oid == 0;
+            try sink.add(&.{
+                if (server_wide) .null_value else intCell(region.database_oid),
+                if (server_wide) .null_value else nameCell(region.database),
+                try objectTextCell(region.region),
+                if (region.used_bytes) |used| intCell(used) else .null_value,
+                intCell(region.capacity_bytes),
+            });
         }
 
         /// A table the statement's snapshot can see (and an ordinary,
@@ -33367,7 +33951,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         pub fn describeIn(self: *Self, slot: ?u16, source: []const u8, result: *Result) Error!void {
-            return self.describeBody(slot, source, result) catch |err| self.limited(err, result.rows.len);
+            return self.describeBody(slot, source, result) catch |err| self.limited(err, result.boundRows());
         }
 
         fn describeBody(self: *Self, slot: ?u16, source: []const u8, result: *Result) Error!void {
@@ -33431,6 +34015,8 @@ pub fn Database(comptime config: Config) type {
             context.stored_source_start = source.len;
             context.describe_only=true;
             if (parsed.* == .select) context.user_type_catalog = &self.catalog_objects;
+            const ddl_mark = self.ddl.len;
+            defer self.ddl.len = ddl_mark;
             var bound: B.Bound = undefined;
             try B.bindInto(&context, &statement_copy, &bound);
             if (top.explain != null) {
@@ -33447,14 +34033,14 @@ pub fn Database(comptime config: Config) type {
                 else => null,
             };
             if (returning) |list| {
-                result.column_count = list.count;
+                result.setColumns(list.count);
                 result.non_null_columns = list.non_null_columns;
                 @memcpy(result.column_names[0..list.count], list.names[0..list.count]);
                 @memcpy(result.column_types[0..list.count], list.types[0..list.count]);
                 @memcpy(result.column_typmods[0..list.count], list.typmods[0..list.count]);
             }
             if (bound == .select) {
-                result.column_count = bound.select.count;
+                result.setColumns(bound.select.count);
                 result.non_null_columns = bound.select.non_null_columns;
                 if (bound.select.has_nominal_types) result.setNominalTypes(bound.select.nominal_types[0..bound.select.count]);
                 for (0..bound.select.count) |index| {
@@ -33465,7 +34051,7 @@ pub fn Database(comptime config: Config) type {
             }
             if (bound == .query) {
                 const plan = &self.workspace.plans.items[bound.query];
-                result.column_count = plan.count;
+                result.setColumns(plan.count);
                 result.non_null_columns = plan.non_null_columns;
                 for (0..plan.count) |index| {
                     result.column_names[index] = plan.names[index];
@@ -33493,7 +34079,7 @@ pub fn Database(comptime config: Config) type {
         /// decoded and validated against `scratch` before anything changes.
         /// Replay runs before any transaction starts.
         pub fn applyChangeRecord(self: *Self, record: []const u8, scratch: *ReplayScratch) Error!void {
-            if (S.heterogeneousBanks(&self.tables)) for (&self.txs) |*tx| {
+            if (S.heterogeneousBanks(self.tables[0..])) for (&self.txs) |*tx| {
                 if (tx.active) return error.InvalidParameterValue;
             };
             if (comptime config.external_workspace) if (self.workspace.query.cells.len == 0) return error.InvalidParameterValue;
@@ -33631,7 +34217,7 @@ pub fn Database(comptime config: Config) type {
         pub fn encodeCatalogCounters(self: *const Self, record: []u8, used: *usize) Error!void {
             var writer = try change_log.Writer.init(record, used.*);
             const temporary = self.temporaryTables();
-            try C.encodeDurableCounters(&writer, change_log.first_oid + self.oid_counter, self.next_constraint_oid, self.next_default_oid, &self.tables, &temporary);
+            try C.encodeDurableCounters(&writer, change_log.first_oid + self.oid_counter, self.next_constraint_oid, self.next_default_oid, self.tables[0..], &temporary);
             used.* = try writer.finish();
         }
 
@@ -33668,7 +34254,7 @@ pub fn Database(comptime config: Config) type {
             self.snapshotPoints(&points);
             const at = points.csns[0];
             var freed: usize = 0;
-            for (&self.tables) |*table| if (table.live) {
+            for (self.tables[0..]) |*table| if (table.live) {
                 freed += S.vacuumIntervals(table, points.horizon(), 0, table.version_high);
             };
             self.reclaimTables(at);
@@ -33686,7 +34272,7 @@ pub fn Database(comptime config: Config) type {
             for (&self.txs) |*tx| if (tx.active) {
                 out.transactions += 1;
             };
-            for (&self.tables) |*table| if (table.live) {
+            for (self.tables[0..]) |*table| if (table.live) {
                 out.pending_versions += S.stats(table).pending;
             };
             return out;

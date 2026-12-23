@@ -22,7 +22,7 @@ fn check(ok: bool) !void {
 fn ids(db: anytype, result: anytype, expected: []const i64) !void {
     try db.execute("SELECT id FROM t", result);
     try check(result.row_count == expected.len);
-    for (expected, 0..) |id, row| try check(result.rows[row].cells[0].integer == id);
+    for (expected, 0..) |id, row| try check(result.row(row)[0].integer == id);
 }
 
 fn directory() !void {
@@ -61,7 +61,7 @@ fn directory() !void {
     }
     try ids(&db, &result, &.{ 252, 253, 254, 255 });
     try db.execute("SELECT label FROM t WHERE id = 253", &result);
-    try check(result.row_count == 1 and std.mem.eql(u8, result.rows[0].cells[0].text.slice(), "x"));
+    try check(result.row_count == 1 and std.mem.eql(u8, result.row(0)[0].text.slice(), "x"));
 }
 
 fn arena() !void {
@@ -88,11 +88,11 @@ fn arena() !void {
         try check(stats.versions == 4 and stats.live_rows == 4);
     }
     try db.execute("SELECT value FROM t WHERE id = 3", &result);
-    try check(result.rows[0].cells[0].integer == 199);
+    try check(result.row(0)[0].integer == 199);
     // Primary-key changes keep the multi-entry index consistent.
     try db.execute("UPDATE t SET id = 10 WHERE id = 0", &result);
     try db.execute("SELECT value FROM t WHERE id = 10", &result);
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == 196);
+    try check(result.row_count == 1 and result.row(0)[0].integer == 196);
     try db.execute("SELECT value FROM t WHERE id = 0", &result);
     try check(result.row_count == 0);
     // The old key is free again once its row moved to key 10.
@@ -266,7 +266,7 @@ fn legacy() !void {
     try db.executeLegacy("INSERT INTO t VALUES (1, 1)", &result);
     if (db.execute("INSERT INTO t VALUES (2, 1)", &result)) |_| return error.CoercionLeaked else |err| try check(err == error.TypeMismatch);
     try db.execute("SELECT flag FROM t WHERE id = 1", &result);
-    try check(result.rows[0].cells[0] == .boolean and result.rows[0].cells[0].boolean);
+    try check(result.row(0)[0] == .boolean and result.row(0)[0].boolean);
     for ([_][]const u8{ "DELETE FROM t WHERE id = 1 OR id = 2", "SELECT COUNT(*) FROM t", "VACUUM", "UPDATE t SET id = 1 WHERE" }) |source| {
         if (db.executeLegacy(source, &result)) |_| return error.LegacyAccepted else |err| try check(err == error.UnsupportedLogVersion);
     }
@@ -279,13 +279,13 @@ fn dateBounds() !void {
     try db.execute("CREATE TABLE dates (id INT PRIMARY KEY, day DATE)", &result);
     try db.execute("INSERT INTO dates VALUES (1,DATE '1999-12-31'), (2,DATE '2000-01-04'), (3,NULL)", &result);
     try db.execute("SELECT day FROM dates WHERE id < 3 ORDER BY id", &result);
-    const first = result.rows[0].cells[0].date;
-    const last = result.rows[1].cells[0].date;
+    const first = result.row(0)[0].date;
+    const last = result.row(1)[0].date;
     try check(first < last);
     const initial = db.tables[0].integer_bounds[1];
     try check(initial.known and initial.low == first and initial.high == last);
     try db.execute("UPDATE dates SET day=DATE '2000-01-08' WHERE id=1 RETURNING day", &result);
-    const later = result.rows[0].cells[0].date;
+    const later = result.row(0)[0].date;
     try check(db.tables[0].integer_bounds[1].low <= last and db.tables[0].integer_bounds[1].high == later);
     try db.execute("ALTER TABLE dates ADD COLUMN extra INT DEFAULT 7", &result);
     const table = if (db.tables[0].column_count == 3) &db.tables[0] else &db.tables[1];

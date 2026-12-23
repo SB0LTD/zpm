@@ -243,25 +243,25 @@ fn concurrentCommittedVisibility() !void {
     try check(first.transactionStatus() == 'T');
     _ = try command(a, first, "UPDATE views SET id = 2 WHERE id = 1");
     _ = try command(b, second, "SELECT id FROM views");
-    try check(b.result.row_count == 1 and b.result.rows[0].cells[0].integer == 1);
+    try check(b.result.row_count == 1 and b.result.row(0)[0].integer == 1);
     // READ COMMITTED: the same-row writer waits (blocked, nothing consumed
     // or written), then re-checks the committed row: id is now 2, UPDATE 0.
     const parked = try command(b, second, "UPDATE views SET id = 3 WHERE id = 1");
     try check(parked.blocked and parked.consumed == 0 and parked.written == 0 and second.blocked());
     _ = try command(a, first, "SELECT id FROM views");
-    try check(a.result.rows[0].cells[0].integer == 2);
+    try check(a.result.row(0)[0].integer == 2);
     _ = try command(a, first, "COMMIT");
     try check(output[4] == 0 and first.transactionStatus() == 'I');
     const resumed = try command(b, second, "UPDATE views SET id = 3 WHERE id = 1");
     try check(!resumed.blocked and output[4] == 0 and output[5] == 0 and second.transactionStatus() == 'I');
     _ = try command(a, first, "SELECT id FROM views");
-    try check(first.transactionStatus() == 'I' and a.result.rows[0].cells[0].integer == 2);
+    try check(first.transactionStatus() == 'I' and a.result.row(0)[0].integer == 2);
     _ = try command(a, first, "BEGIN");
     _ = try command(a, first, "UPDATE views SET id = 4 WHERE id = 2");
     _ = try command(a, first, "COMMIT");
     try check(output[4] == 0 and first.transactionStatus() == 'I');
     _ = try command(b, second, "SELECT id FROM views");
-    try check(b.result.rows[0].cells[0].integer == 4);
+    try check(b.result.row(0)[0].integer == 4);
 }
 
 fn connectReady(session: *Session, db: *DB) !void {
@@ -279,7 +279,7 @@ fn nativeIdentifierAndLimit() !void {
     try connect(session, db);
 
     _ = try command(session, db, "SELECT 1 AS `value`");
-    try check(session.result.row_count == 1 and session.result.rows[0].cells[0].integer == 1);
+    try check(session.result.row_count == 1 and session.result.row(0)[0].integer == 1);
     try same(session.result.column_names[0].slice(), "value");
     try check(session.result.column_types[0] == .integer);
     _ = try command(session, db, "CREATE TABLE `tdd_a`(`id` INT PRIMARY KEY,`v``x` INT)");
@@ -287,17 +287,17 @@ fn nativeIdentifierAndLimit() !void {
     _ = try command(session, db, "INSERT INTO `tdd_a`(`id`,`v``x`) VALUES(1,10),(2,20),(3,30),(4,40)");
     try check(output[4] == 0);
     _ = try command(session, db, "SELECT id FROM tdd_a ORDER BY id LIMIT 1,2");
-    try check(session.result.row_count == 2 and session.result.rows[0].cells[0].integer == 2 and session.result.rows[1].cells[0].integer == 3);
+    try check(session.result.row_count == 2 and session.result.row(0)[0].integer == 2 and session.result.row(1)[0].integer == 3);
     try check(session.result.column_types[0] == .integer32);
     _ = try command(session, db, "SELECT `a`.`v``x` AS `x``y` FROM `tdd_a` AS `a` ORDER BY `a`.`id` DESC LIMIT 1,1");
-    try check(session.result.row_count == 1 and session.result.rows[0].cells[0].integer == 30);
+    try check(session.result.row_count == 1 and session.result.row(0)[0].integer == 30);
     try same(session.result.column_names[0].slice(), "x`y");
     _ = try command(session, db, "SELECT id FROM tdd_a ORDER BY id LIMIT 0,0");
     try check(session.result.row_count == 0 and session.result.column_count == 1);
     _ = try command(session, db, "SELECT id FROM tdd_a ORDER BY id LIMIT 10,2");
     try check(session.result.row_count == 0 and session.result.column_count == 1);
     _ = try command(session, db, "SELECT id FROM tdd_a ORDER BY id LIMIT 2 OFFSET 1");
-    try check(session.result.row_count == 2 and session.result.rows[0].cells[0].integer == 2);
+    try check(session.result.row_count == 2 and session.result.row(0)[0].integer == 2);
     for ([_][]const u8{
         "SELECT 1 AS ``", "SELECT 1 AS `unclosed", "SELECT 1 AS `x\x00y`",
         "SELECT 1 LIMIT -1, 1", "SELECT 1 LIMIT 1, -1", "SELECT 1 LIMIT 1, 1 OFFSET 1",
@@ -315,8 +315,8 @@ fn nativeIdentifierAndLimit() !void {
     try check(output[4] == 0xff);
     try check(store.database.tableCount() == 1);
     _ = try command(session, db, "SELECT '`quoted literal`' AS \"double\"");
-    try check(session.result.row_count == 1 and session.result.rows[0].cells[0] == .text);
-    try same(session.result.rows[0].cells[0].text.slice(), "`quoted literal`");
+    try check(session.result.row_count == 1 and session.result.row(0)[0] == .text);
+    try same(session.result.row(0)[0].text.slice(), "`quoted literal`");
 }
 
 var syntax_recovered: Raw = .{};
@@ -334,7 +334,7 @@ fn nativeGrammarAndReplay() !void {
     try store.database.executeChanges("INSERT INTO `t``x` VALUES(1,10),(2,20)", &result, &record, &used, null, null);
     try syntax_recovered.applyChangeRecord(record[0..used], &syntax_replay);
     try syntax_recovered.execute("SELECT \"v`x\" FROM \"t`x\" ORDER BY id LIMIT 1 OFFSET 1", &result);
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == 20);
+    try check(result.row_count == 1 and result.row(0)[0].integer == 20);
 
     for ([_]sql.Dialect{ .postgres, .tds }) |dialect| {
         syntax_recovered.dialect = dialect;
@@ -371,7 +371,7 @@ fn nativeSignedIntegerLiterals() !void {
         try check(session.result.row_count == 1 and session.result.column_count == probe.values.len);
         for (probe.values, 0..) |expected, index| {
             try check(session.result.column_types[index] == .integer);
-            try check(session.result.rows[0].cells[index].integer == expected);
+            try check(session.result.row(0)[index].integer == expected);
         }
     }
     _ = try command(session, db, "CREATE TABLE signed_values(i INT PRIMARY KEY)");
@@ -386,17 +386,17 @@ fn nativeSignedIntegerLiterals() !void {
         const metadata = try reader.next();
         try check(metadata.len >= 13 and metadata[metadata.len - 6] == kind);
         try check(metadata[metadata.len - 5] & 32 == 0 and metadata[metadata.len - 3] == 0);
-        try check(session.result.rows[0].cells[index].integer == expected);
+        try check(session.result.row(0)[index].integer == expected);
     }
     const shared = try command(session, db, "SELECT SUBSTRING('abcdef',2,3), LAG(i,1) OVER (ORDER BY i) FROM signed_values");
     try check(shared.written > 0 and output[4] == 2);
-    try check(session.result.row_count == 1 and session.result.rows[0].cells[1] == .null_value);
-    try same(session.result.rows[0].cells[0].text.slice(), "bcd");
+    try check(session.result.row_count == 1 and session.result.row(0)[1] == .null_value);
+    try same(session.result.row(0)[0].text.slice(), "bcd");
     var result: Raw.Result = .{};
     store.database.dialect = .mysql;
     try store.database.execute("SELECT CAST(1 AS DECIMAL(5,2)), 9223372036854775808, 18446744073709551616, -9223372036854775809", &result);
     try check(result.row_count == 1 and result.column_count == 4);
-    for ([_]sql.DataType{ .numeric, .mysql_bigint_unsigned, .numeric, .numeric }, result.column_types[0..4], result.rows[0].cells[0..4]) |expected, kind, cell|
+    for ([_]sql.DataType{ .numeric, .mysql_bigint_unsigned, .numeric, .numeric }, result.column_types[0..4], result.row(0)[0..4]) |expected, kind, cell|
         try check(kind == expected and cell == .numeric);
     if (store.database.execute("SELECT -(-9223372036854775808)", &result)) |_| return error.UnexpectedIntegerOverflow else |err|
         try check(err == error.IntegerOverflow);
@@ -441,7 +441,7 @@ fn nativeIfnullAndDateAdd() !void {
     const typed = try reader.next();
     try check(typed.len >= 13 and typed[typed.len - 6] == 10 and typed[typed.len - 3] == 0);
     try check(session.result.row_count == 1 and session.result.column_count == 4);
-    const values = &session.result.rows[0].cells;
+    const values = session.result.row(0);
     try same(values[0].text.slice(), "2024-02-29");
     try same(values[1].text.slice(), "2023-02-28");
     try check(values[2] == .null_value and values[3] == .null_value);
@@ -459,8 +459,8 @@ fn nativeIfnullAndDateAdd() !void {
     try check(output[4] == 2 and session.result.row_count == 2);
     try same(session.result.column_names[0].slice(), "shifted");
     try same(values[0].text.slice(), "2024-02-29");
-    try check(values[1].integer == 1 and session.result.rows[1].cells[0] == .null_value);
-    try check(session.result.rows[1].cells[1].integer == 2);
+    try check(values[1].integer == 1 and session.result.row(1)[0] == .null_value);
+    try check(session.result.row(1)[1].integer == 2);
 
     for ([_][]const u8{
         "SELECT DATE_ADD('2025-01-01',INTERVAL 1 HOUR)",
@@ -495,13 +495,13 @@ fn nativeReplace() !void {
     _ = try command(session, db, "REPLACE replacements(id) VALUES(1)");
     try check(output[4] == 0 and output[5] == 2);
     _ = try command(session, db, "SELECT v,note FROM replacements WHERE id=1");
-    try check(session.result.row_count == 1 and session.result.rows[0].cells[0].integer == 9 and session.result.rows[0].cells[1] == .null_value);
+    try check(session.result.row_count == 1 and session.result.row(0)[0].integer == 9 and session.result.row(0)[1] == .null_value);
     _ = try command(session, db, "REPLACE INTO replacements VALUES (1,3,NULL),(1,4,NULL)");
     try check(output[4] == 0 and output[5] == 4);
     _ = try command(session, db, "REPLACE INTO replacements VALUES (1,5,NULL),(2,NULL,NULL)");
     try check(output[4] == 0xff);
     _ = try command(session, db, "SELECT id,v FROM replacements ORDER BY id");
-    try check(session.result.row_count == 1 and session.result.rows[0].cells[0].integer == 1 and session.result.rows[0].cells[1].integer == 4);
+    try check(session.result.row_count == 1 and session.result.row(0)[0].integer == 1 and session.result.row(0)[1].integer == 4);
     _ = try command(session, db, "BEGIN");
     try check(output[4] == 0 and db.transactionStatus() == 'T');
     _ = try command(session, db, "REPLACE INTO replacements VALUES (1,7,NULL)");
@@ -509,13 +509,13 @@ fn nativeReplace() !void {
     _ = try command(session, db, "ROLLBACK");
     try check(output[4] == 0 and db.transactionStatus() == 'I');
     _ = try command(session, db, "SELECT v FROM replacements WHERE id=1");
-    try check(session.result.row_count == 1 and session.result.rows[0].cells[0].integer == 4);
+    try check(session.result.row_count == 1 and session.result.row(0)[0].integer == 4);
     _ = try command(session, db, "CREATE TABLE unique_values(id INT PRIMARY KEY,v INT UNIQUE)");
     try check(output[4] == 0);
     _ = try command(session, db, "REPLACE INTO unique_values VALUES (1,2)");
     try check(output[4] == 0xff);
     _ = try command(session, db, "SELECT COUNT(*) FROM unique_values");
-    try check(session.result.rows[0].cells[0].integer == 0);
+    try check(session.result.row(0)[0].integer == 0);
 
     store = .{};
     store.database.dialect = .mysql;
@@ -533,7 +533,7 @@ fn nativeReplace() !void {
     }
     try check(result.affected_rows == 2);
     try syntax_recovered.execute("SELECT v FROM replay_replace WHERE id=1", &result);
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == 90);
+    try check(result.row_count == 1 and result.row(0)[0].integer == 90);
     // The PostgreSQL dialect has no REPLACE: a syntax error (42601), as native.
     if (syntax_recovered.execute("REPLACE INTO replay_replace VALUES(1,0)", &result)) |_| return error.UnexpectedDialectSyntax else |err|
         try check(err == error.Syntax);
@@ -558,16 +558,16 @@ fn nativeAutoIncrement() !void {
     _ = try command(a, first, "INSERT INTO autos VALUES(10,22)");
     try check(output[4] == 0 and output[5] == 1 and output[6] == 10);
     const last_id = try command(a, first, "SELECT LAST_INSERT_ID()");
-    try check(a.result.row_count == 1 and a.result.rows[0].cells[0].numeric.coef() == 1);
+    try check(a.result.row_count == 1 and a.result.row(0)[0].numeric.coef() == 1);
     var last_id_fields: Reader = .{ .source = output[0..last_id.written] };
     try same(try last_id_fields.next(), &.{1});
     try unsignedField(&last_id_fields);
     _ = try command(a, first, "INSERT INTO autos VALUES(NULL,33),(0,44)");
     try check(output[4] == 0 and output[5] == 2 and output[6] == 11);
     _ = try command(a, first, "SELECT id FROM autos ORDER BY v");
-    try check(a.result.row_count == 4 and a.result.rows[2].cells[0].integer == 11 and a.result.rows[3].cells[0].integer == 12);
+    try check(a.result.row_count == 4 and a.result.row(2)[0].integer == 11 and a.result.row(3)[0].integer == 12);
     _ = try command(b, second, "SELECT LAST_INSERT_ID()");
-    try check(b.result.row_count == 1 and b.result.rows[0].cells[0].numeric.coef() == 0);
+    try check(b.result.row_count == 1 and b.result.row(0)[0].numeric.coef() == 0);
 
     _ = try command(a, first, "UPDATE autos SET id=300 WHERE v=22");
     try check(output[4] == 0 and output[5] == 1 and output[6] == 0);
@@ -578,7 +578,7 @@ fn nativeAutoIncrement() !void {
     try check(output[4] == 0 and output[5] == 1 and output[6] == 0xfc and output[7] == 45 and output[8] == 1);
     _ = try command(a, first, "ROLLBACK");
     _ = try command(a, first, "SELECT LAST_INSERT_ID()");
-    try check(a.result.row_count == 1 and a.result.rows[0].cells[0].numeric.coef() == 301);
+    try check(a.result.row_count == 1 and a.result.row(0)[0].numeric.coef() == 301);
     _ = try command(a, first, "INSERT INTO autos(v) VALUES(66)");
     try check(output[4] == 0 and output[5] == 1 and output[6] == 0xfc and output[7] == 46 and output[8] == 1);
     _ = try command(a, first, "TRUNCATE TABLE autos");
@@ -596,7 +596,7 @@ fn nativeAutoIncrement() !void {
     try check(output[4] == 0 and output[5] == 2);
     _ = try command(a, first, "ROLLBACK");
     _ = try command(a, first, "SELECT v FROM autos WHERE id=1");
-    try check(a.result.row_count == 1 and a.result.rows[0].cells[0].integer == 99);
+    try check(a.result.row_count == 1 and a.result.row(0)[0].integer == 99);
     _ = try command(a, first, "REPLACE INTO autos(v) VALUES(101)");
     try check(output[4] == 0 and output[5] == 1 and output[6] == 2);
 
@@ -616,7 +616,7 @@ fn nativeAutoIncrement() !void {
         try syntax_recovered.applyChangeRecord(record[0..used], &syntax_replay);
     }
     try syntax_recovered.execute("SELECT id FROM autos WHERE v=24", &result);
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == 1);
+    try check(result.row_count == 1 and result.row(0)[0].integer == 1);
     syntax_recovered.dialect = .mysql;
     try syntax_recovered.execute("REPLACE INTO autos(v) VALUES(21)", &result);
     try check(result.mysql_insert_id == 78 and result.mysql_generated_id == 78);
@@ -661,9 +661,9 @@ fn unsignedSumAndCasts(session: *Session, db: *DB) !void {
     }
     _ = try command(session, db,
         "SELECT SUM(v) AS exact_total,COUNT(v) FROM unsigned_values GROUP BY id=0 ORDER BY COUNT(v)");
-    try check(session.result.row_count == 2 and session.result.rows[0].cells[0] == .null_value);
-    try check(session.result.rows[1].cells[0].numeric.coef() == 18446744073709551616 and
-        session.result.rows[1].cells[1].integer == 2);
+    try check(session.result.row_count == 2 and session.result.row(0)[0] == .null_value);
+    try check(session.result.row(1)[0].numeric.coef() == 18446744073709551616 and
+        session.result.row(1)[1].integer == 2);
 
     const casted = try command(session, db, "SELECT CAST(-1 AS UNSIGNED) AS u,CAST(18446744073709551615 AS SIGNED) AS s");
     var casts: Reader = .{ .source = output[0..casted.written] };
@@ -681,13 +681,13 @@ fn unsignedSumAndCasts(session: *Session, db: *DB) !void {
         "SELECT CAST(id AS SIGNED INTEGER),CAST(v AS UNSIGNED INTEGER) AS value FROM unsigned_values WHERE id=9223372036854775808");
     try same(session.result.column_names[0].slice(), "CAST(id AS SIGNED INTEGER)");
     try same(session.result.column_names[1].slice(), "value");
-    try check(session.result.row_count == 1 and session.result.rows[0].cells[0].integer == -9223372036854775808 and
-        session.result.rows[0].cells[1].numeric.coef() == 18446744073709551615);
+    try check(session.result.row_count == 1 and session.result.row(0)[0].integer == -9223372036854775808 and
+        session.result.row(0)[1].numeric.coef() == 18446744073709551615);
     _ = try command(session, db, "SELECT CAST(CAST(-1 AS UNSIGNED) AS SIGNED),CAST(NULL AS UNSIGNED)");
-    try check(session.result.row_count == 1 and session.result.rows[0].cells[0].integer == -1 and
-        session.result.column_types[1] == .mysql_bigint_unsigned and session.result.rows[0].cells[1] == .null_value);
+    try check(session.result.row_count == 1 and session.result.row(0)[0].integer == -1 and
+        session.result.column_types[1] == .mysql_bigint_unsigned and session.result.row(0)[1] == .null_value);
     _ = try command(session, db, "SELECT id FROM unsigned_values WHERE id=CAST(-1 AS UNSIGNED)");
-    try check(session.result.row_count == 1 and session.result.rows[0].cells[0].numeric.coef() == 18446744073709551615);
+    try check(session.result.row_count == 1 and session.result.row(0)[0].numeric.coef() == 18446744073709551615);
 }
 
 fn nativeBigintUnsigned() !void {
@@ -724,13 +724,13 @@ fn nativeBigintUnsigned() !void {
     _ = try command(session, db, "SELECT id FROM unsigned_values WHERE id=-1");
     try check(session.result.row_count == 0);
     _ = try command(session, db, "SELECT id FROM unsigned_values WHERE id IN (0,18446744073709551615) ORDER BY id");
-    try check(session.result.row_count == 2 and session.result.rows[0].cells[0].numeric.coef() == 0 and
-        session.result.rows[1].cells[0].numeric.coef() == 18446744073709551615);
+    try check(session.result.row_count == 2 and session.result.row(0)[0].numeric.coef() == 0 and
+        session.result.row(1)[0].numeric.coef() == 18446744073709551615);
     _ = try command(session, db, "SELECT id FROM unsigned_values WHERE id BETWEEN 1 AND 18446744073709551615 ORDER BY id");
-    try check(session.result.row_count == 2 and session.result.rows[0].cells[0].numeric.coef() == 9223372036854775808);
+    try check(session.result.row_count == 2 and session.result.row(0)[0].numeric.coef() == 9223372036854775808);
     _ = try command(session, db, "SELECT MIN(id),MAX(id),COUNT(*) FROM unsigned_values");
-    try check(session.result.row_count == 1 and session.result.rows[0].cells[0].numeric.coef() == 0 and
-        session.result.rows[0].cells[1].numeric.coef() == 18446744073709551615 and session.result.rows[0].cells[2].integer == 3);
+    try check(session.result.row_count == 1 and session.result.row(0)[0].numeric.coef() == 0 and
+        session.result.row(0)[1].numeric.coef() == 18446744073709551615 and session.result.row(0)[2].integer == 3);
     try unsignedSumAndCasts(session, db);
 
     for ([_][]const u8{
@@ -757,8 +757,8 @@ fn nativeBigintUnsigned() !void {
         try check(output[4] == 0xff);
     }
     _ = try command(session, db, "SELECT id,v FROM unsigned_values WHERE id<=1 ORDER BY id");
-    try check(session.result.row_count == 1 and session.result.rows[0].cells[0].numeric.coef() == 0 and
-        session.result.rows[0].cells[1] == .null_value);
+    try check(session.result.row_count == 1 and session.result.row(0)[0].numeric.coef() == 0 and
+        session.result.row(0)[1] == .null_value);
     _ = try command(session, db, "UPDATE unsigned_values SET v=9223372036854775808 WHERE id=0");
     try check(output[4] == 0 and output[5] == 1);
     _ = try command(session, db, "UPDATE unsigned_values SET v=CAST(-1 AS UNSIGNED) WHERE id=0");
@@ -784,17 +784,17 @@ fn nativeBigintUnsigned() !void {
     try syntax_recovered.execute("SELECT * FROM unsigned_values ORDER BY id", &result);
     try check(result.row_count == 2 and result.column_types[0] == .mysql_bigint_unsigned and
         result.column_types[1] == .mysql_bigint_unsigned);
-    try check(result.rows[0].cells[0].numeric.coef() == 0 and result.rows[0].cells[1].numeric.coef() == 18446744073709551615 and
-        result.rows[1].cells[0].numeric.coef() == 18446744073709551615 and result.rows[1].cells[1].numeric.coef() == 1);
+    try check(result.row(0)[0].numeric.coef() == 0 and result.row(0)[1].numeric.coef() == 18446744073709551615 and
+        result.row(1)[0].numeric.coef() == 18446744073709551615 and result.row(1)[1].numeric.coef() == 1);
     try syntax_recovered.execute("SELECT total FROM exact_total", &result);
     try check(result.column_types[0] == .numeric and result.column_typmods[0] == -1 and
-        result.row_count == 1 and result.rows[0].cells[0].numeric.coef() == 18446744073709551615);
+        result.row_count == 1 and result.row(0)[0].numeric.coef() == 18446744073709551615);
     syntax_recovered.dialect = .postgres;
     try syntax_recovered.execute("SELECT id FROM unsigned_values WHERE id=18446744073709551615", &result);
     try check(result.row_count == 1 and result.column_types[0] == .numeric and
-        result.rows[0].cells[0].numeric.coef() == 18446744073709551615);
+        result.row(0)[0].numeric.coef() == 18446744073709551615);
     try syntax_recovered.execute("SELECT CAST(-1 AS BIGINT)", &result);
-    try check(result.row_count == 1 and result.column_types[0] == .integer and result.rows[0].cells[0].integer == -1);
+    try check(result.row_count == 1 and result.column_types[0] == .integer and result.row(0)[0].integer == -1);
     if (syntax_recovered.execute("SELECT CAST(-1 AS UNSIGNED)", &result)) |_| return error.UnexpectedDialectSyntax else |err|
         try check(err == error.UndefinedObject);
 }
@@ -1014,7 +1014,7 @@ fn catalogLogin(login: mysql.Authentication, user: []const u8, password: []const
         // ALTER ROLE ... SET applies to MySQL sessions too.
         var result: Raw.Result = .{};
         try db.execute("SELECT current_setting('search_path')", &result);
-        const value = result.rows[0].cells[0].text.slice();
+        const value = result.row(0)[0].text.slice();
         @memcpy(catalog_setting[0..value.len], value);
         catalog_setting_len = value.len;
         return outcome;

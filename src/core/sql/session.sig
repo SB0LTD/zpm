@@ -500,7 +500,11 @@ pub fn Sessions(comptime config: types.Config) type {
             typmods: [config.columns]i32 = @splat(-1),
             has_nominal_types: bool = false,
             nominal_types: [config.columns]types.NominalColumnType = undefined,
+            /// The cursor's first row among the pool's rows (its rowids) and
+            /// its first cell among the pool's cells: `count` rows of
+            /// column_count cells each, row-major.
             base: usize = 0,
+            cell_base: usize = 0,
             count: usize = 0,
             value_base: usize = 0,
             value_len: usize = 0,
@@ -537,10 +541,17 @@ pub fn Sessions(comptime config: types.Config) type {
         const external = config.external_cursors;
         pub const Cursors = struct {
             slots: [config.cursors]Cursor = @splat(.{}),
-            rows: if (external) []Row else [cursor_rows]Row = if (external) &.{} else undefined,
-            /// Source rowid of each row of a simply updatable cursor.
+            /// The materialized rows of every cursor, flat: a cursor's rows
+            /// take column_count cells each, so the pool is a cell budget
+            /// (narrow cursors hold many rows, wide ones few). Inline: room
+            /// for cursor_rows rows of config.columns cells.
+            cells: if (external) []V.Cell else [cursor_rows * config.columns]V.Cell = if (external) &.{} else undefined,
+            /// Source rowid of each row of a simply updatable cursor (one
+            /// per row: the pool's row budget).
             rowids: if (external) []u64 else [cursor_rows]u64 = if (external) &.{} else undefined,
             used_rows: usize = 0,
+            used_cells: usize = 0,
+
             value_backing: if (external) []u8 else [cursor_value_bytes]u8 = if (external) &.{} else undefined,
             value_used: usize = 0,
             /// The next PL/pgSQL open's sequence number (B11 wave 6).
@@ -551,6 +562,20 @@ pub fn Sessions(comptime config: types.Config) type {
             /// and per-statement scans cover open cursors, not the pool.
             slot_end: usize = 0,
 
+            /// Row `index` (0-based) of an open cursor.
+            pub fn rowCells(self: anytype, cursor: *const Cursor, index: usize) switch (@TypeOf(self)) {
+                *Cursors => []V.Cell,
+                else => []const V.Cell,
+            } {
+                return self.cells[cursor.cell_base + index * cursor.column_count ..][0..cursor.column_count];
+            }
+
+            /// Whether `rows` more rows of `width` cells fit the pool.
+            pub fn fits(self: *const Cursors, rows: usize, width: usize) bool {
+                if (rows > self.rowids.len - @min(self.used_rows, self.rowids.len)) return false;
+                const cells = std.math.mul(usize, rows, width) catch return false;
+                return cells <= self.cells.len - @min(self.used_cells, self.cells.len);
+            }
             /// Slot `index` (from free()) now holds an open cursor.
             pub fn occupy(self: *Cursors, index: usize) void {
                 self.slot_end = @max(self.slot_end, index + 1);
@@ -581,6 +606,8 @@ pub fn Sessions(comptime config: types.Config) type {
                 if (!cursor.used) return;
                 const base = cursor.base;
                 const count = cursor.count;
+                const cell_base = cursor.cell_base;
+                const cells = count * cursor.column_count;
                 const value_base = cursor.value_base;
                 const value_len = cursor.value_len;
                 cursor.* = .{};
@@ -588,12 +615,12 @@ pub fn Sessions(comptime config: types.Config) type {
                 // A cursor without rows (an empty or streamed one) still
                 // owns its statement text in the value bytes.
                 if (count != 0) {
-                    var at = base;
-                    while (at + count < self.used_rows) : (at += 1) {
-                        self.rows[at] = self.rows[at + count];
-                        self.rowids[at] = self.rowids[at + count];
-                    }
+                    std.mem.copyForwards(u64, self.rowids[base .. self.used_rows - count], self.rowids[base + count .. self.used_rows]);
                     self.used_rows -= count;
+                }
+                if (cells != 0) {
+                    std.mem.copyForwards(V.Cell, self.cells[cell_base .. self.used_cells - cells], self.cells[cell_base + cells .. self.used_cells]);
+                    self.used_cells -= cells;
                 }
                 if (value_len != 0) {
                     const tail = self.value_backing[value_base + value_len .. self.value_used];
@@ -606,13 +633,12 @@ pub fn Sessions(comptime config: types.Config) type {
                     // order, but a cursor without rows shares its base
                     // with the next one: move each area on its own.
                     if (count != 0 and other.base > base) other.base -= count;
+                    if (cells != 0 and other.cell_base > cell_base) other.cell_base -= cells;
                     if (value_len == 0 or other.value_base < value_base + value_len) continue;
-                    for (self.rows[other.base..][0..other.count]) |*row| {
-                        for (row.cells[0..other.column_count]) |*cell| {
-                            if (V.outOfLine(cell)) |bytes| {
-                                const offset = @intFromPtr(bytes.ptr) - @intFromPtr(self.value_backing[0..].ptr);
-                                cell.* = V.relocated(cell, self.value_backing[offset - value_len ..][0..bytes.len]);
-                            }
+                    for (self.cells[other.cell_base..][0 .. other.count * other.column_count]) |*cell| {
+                        if (V.outOfLine(cell)) |bytes| {
+                            const offset = @intFromPtr(bytes.ptr) - @intFromPtr(self.value_backing[0..].ptr);
+                            cell.* = V.relocated(cell, self.value_backing[offset - value_len ..][0..bytes.len]);
                         }
                     }
                     other.value_base -= value_len;
@@ -648,30 +674,39 @@ pub fn Sessions(comptime config: types.Config) type {
                 }
             }
 
-            /// Fair share of the cursor slots and rows (Config.
+            /// Fair share of the cursor slots, rows and cells (Config.
             /// pool_reserve_divisor, RB-15): once few are free, a session
-            /// that already holds its share opens no more.
-            pub fn admit(self: *const Cursors, session: u64, rows: usize) bool {
+            /// that already holds its share opens no more. `rows` rows of
+            /// `width` cells must fit the pool.
+            pub fn admit(self: *const Cursors, session: u64, rows: usize, width: usize) bool {
+                if (!self.fits(rows, width)) return false;
                 if (config.pool_reserve_divisor == 0) return true;
                 const slot_reserve = @max(1, config.cursors / config.pool_reserve_divisor);
-                const row_reserve = @max(1, cursor_rows / config.pool_reserve_divisor);
                 var free_slots: usize = 0;
                 var held_slots: usize = 0;
                 var held_rows: usize = 0;
+                var held_cells: usize = 0;
                 for (&self.slots) |*cursor| {
                     if (!cursor.used) {
                         free_slots += 1;
                     } else if (cursor.session == session) {
                         held_slots += 1;
                         held_rows += cursor.count;
+                        held_cells += cursor.count * cursor.column_count;
                     }
                 }
                 if (free_slots <= slot_reserve and held_slots >= slot_reserve) return false;
-                const capacity = self.rows.len;
-                const row_reserve_now = if (external) @max(1, capacity / config.pool_reserve_divisor) else row_reserve;
-                const free_rows = capacity - @min(self.used_rows, capacity);
-                if (rows > free_rows) return false;
-                return free_rows - rows >= row_reserve_now or held_rows + rows <= row_reserve_now;
+                return fairShare(self.rowids.len, self.used_rows, held_rows, rows) and
+                    fairShare(self.cells.len, self.used_cells, held_cells, rows * width);
+            }
+
+            /// `wanted` more of a pool of `capacity` (`used` taken, `held`
+            /// by this session) leaves the reserve free or stays within it.
+            fn fairShare(capacity: usize, used: usize, held: usize, wanted: usize) bool {
+                const reserve = @max(1, capacity / config.pool_reserve_divisor);
+                const left = capacity - @min(used, capacity);
+                if (wanted > left) return false;
+                return left - wanted >= reserve or held + wanted <= reserve;
             }
 
             pub fn openCount(self: *const Cursors) usize {

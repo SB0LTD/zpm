@@ -324,7 +324,7 @@ fn render(target: *const DB.Result, buffer: []u8) ![]const u8 {
                 buffer[at] = '|';
                 at += 1;
             }
-            const cell = &target.rows[row].cells[column];
+            const cell = &target.row(row)[column];
             const text = if (cell.* == .null_value) "NULL" else try DB.Io.format(cell, false, DB.Result.default_session, &cell_buffer);
             @memcpy(buffer[at..][0..text.len], text);
             at += text.len;
@@ -897,13 +897,13 @@ fn checkpointAndCopy() !void {
     restored.session_state = &copy_state;
     const slot = try restored.begin();
     try restored.statement(slot, "SELECT count(*) FROM pg_class WHERE relpersistence = 't'", &result, .{});
-    try check(result.rows[0].cells[0].integer == 4);
+    try check(result.row(0)[0].integer == 4);
     if (restored.statement(slot, "SELECT * FROM before_perm", &result, .{})) |_| return error.OrphanVisible else |err| try check(err == error.TableNotFound);
     restored.abort(slot);
     const create = try restored.begin();
     try restored.statement(create, "CREATE TEMP TABLE copy_temp (a int)", &result, .{});
     try restored.statement(create, "SELECT count(*) FROM pg_class WHERE relpersistence = 't'", &result, .{});
-    try check(result.rows[0].cells[0].integer == 1);
+    try check(result.row(0)[0].integer == 1);
     restored.publishCommit(create);
     restored.endSession();
     restored.session_state = null;

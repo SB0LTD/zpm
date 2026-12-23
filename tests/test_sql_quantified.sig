@@ -8,18 +8,18 @@ fn truth(source:[]const u8,wanted:?bool) !void {
     db.execute(source,&r) catch |err| {std.debug.print("{s}: {s}\n",.{source,@errorName(err)});return err;};
     try check(r.row_count==1 and r.column_count==1);
     try check(r.column_types[0]==.boolean);
-    const cell=r.rows[0].cells[0];
+    const cell=r.row(0)[0];
     if(wanted) |b| try check(cell==.boolean and cell.boolean==b) else try check(cell==.null_value);
 }
 fn scalar(source:[]const u8,wanted:i64) !void {
-    try db.execute(source,&r);try check(r.row_count==1 and r.rows[0].cells[0]==.integer and r.rows[0].cells[0].integer==wanted);
+    try db.execute(source,&r);try check(r.row_count==1 and r.row(0)[0]==.integer and r.row(0)[0].integer==wanted);
 }
 fn rejects(source:[]const u8,wanted:anyerror) !void {
     const before=r;
     if(db.execute(source,&r)) |_| return error.InvalidQuantifiedAccepted else |err| {if(err!=wanted)std.debug.print("{s}: {s}\n",.{source,@errorName(err)});try check(err==wanted);}
     try check(r.row_count==before.row_count and r.column_count==before.column_count);
     for(0..r.row_count) |row| for(0..r.column_count) |column| {
-        try check(std.meta.eql(r.rows[row].cells[column],before.rows[row].cells[column]));
+        try check(std.meta.eql(r.row(row)[column],before.row(row)[column]));
     };
 }
 fn compare(op:usize,a:i64,b:i64) bool {
@@ -53,9 +53,9 @@ fn capacity() !void {
     try narrow.execute("INSERT INTO t VALUES(1),(2),(3),(4),(5),(6),(7),(8)",&output);
     try narrow.execute("SELECT 17",&output);
     if(narrow.execute("SELECT 1=ANY(SELECT v FROM t)",&output)) |_| return error.CapacityIgnored else |err| try check(err==error.WorkspaceCapacity);
-    try check(output.row_count==1 and output.rows[0].cells[0].integer==17);
+    try check(output.row_count==1 and output.row(0)[0].integer==17);
     try narrow.execute("SELECT 1=ALL(SELECT 1)",&output);
-    try check(output.rows[0].cells[0].boolean);
+    try check(output.row(0)[0].boolean);
 }
 pub fn main(init:std.process.Init) !void {
     try db.execute("CREATE TABLE t(id INT PRIMARY KEY,v INT)",&r);
@@ -106,22 +106,22 @@ pub fn main(init:std.process.Init) !void {
     // Per-statement sublink caches must not hide committed or own updates.
     const tx=try db.begin();
     try db.statement(tx,"SELECT 1=ANY(SELECT v FROM t WHERE id=3)",&r,.{});
-    try check(r.rows[0].cells[0].boolean);
+    try check(r.row(0)[0].boolean);
     try db.execute("UPDATE t SET v=9 WHERE id=3",&r);
     try db.statement(tx,"SELECT 1=ANY(SELECT v FROM t WHERE id=3)",&r,.{});
-    try check(!r.rows[0].cells[0].boolean);
+    try check(!r.row(0)[0].boolean);
     try db.statement(tx,"UPDATE t SET v=1 WHERE id=3",&r,.{});
     try db.statement(tx,"SELECT 1=ALL(SELECT v FROM t WHERE id=3)",&r,.{});
-    try check(r.rows[0].cells[0].boolean);
+    try check(r.row(0)[0].boolean);
     db.abort(tx);
     try truth("SELECT 1=ANY(SELECT v FROM t WHERE id=3)",false);
     // New reserved words must not change the frozen alpha replay language.
     try db.executeLegacy("CREATE TABLE any(id INTEGER)",&r);
     try db.executeLegacy("INSERT INTO any VALUES(7)",&r);
-    try db.executeLegacy("SELECT id FROM any",&r);try check(r.rows[0].cells[0].integer==7);
+    try db.executeLegacy("SELECT id FROM any",&r);try check(r.row(0)[0].integer==7);
     try db.executeLegacy("CREATE TABLE some(id INTEGER)",&r);
     try db.executeLegacy("INSERT INTO some VALUES(8)",&r);
-    try db.executeLegacy("SELECT id FROM some",&r);try check(r.rows[0].cells[0].integer==8);
+    try db.executeLegacy("SELECT id FROM some",&r);try check(r.row(0)[0].integer==8);
     try scalar("SELECT 17",17);
     var control:sql.ExecutionControl=.{.max_work=1};db.session.control=&control;
     try rejects("SELECT 1=ANY(SELECT v FROM t)",error.QueryWorkLimit);

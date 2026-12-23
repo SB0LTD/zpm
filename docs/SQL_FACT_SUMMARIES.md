@@ -25,8 +25,8 @@ representative key per ordinal).
 
 | kind | one ordinal per | valid while |
 |---|---|---|
-| class | set of dimension rows that agree on every low-cardinality column | the dimension's `summary.csn` is unchanged |
-| row | dimension row | the dimension's `summary.csn` is unchanged |
+| class | set of dimension rows that agree on every low-cardinality column | the dimension's `summary.csn` is unchanged, or writers moved it (a dimension update that keeps each row's key and class values) |
+| row | dimension row | the dimension's `summary.csn` is unchanged, or writers moved it (a dimension update that keeps each row's key) |
 | domain | value of the key's span | always |
 | held | value the committed fact holds, in value order | writers move it with the fact's `summary.csn` while every added value has an ordinal |
 | unit | (a single ordinal, for one-key summaries) | always |
@@ -156,7 +156,8 @@ Nothing is allocated.
   the commit (below); an entry a writer could not maintain keeps its old
   sequence and becomes unreachable. A committed change to a dimension a
   dictionary came from makes that dictionary, and the summaries over it,
-  unreachable. Unreachable entries are replaced round-robin.
+  unreachable, unless writers moved it (below: an update that keeps every
+  key and class value). Unreachable entries are replaced round-robin.
 - A summary names its dictionaries by index and build generation, so a
   replaced dictionary can never be mistaken for the one a summary was built
   over.
@@ -204,6 +205,18 @@ whose deltas would rewrite more plane cells of the entry than rebuilding it
 commit that moves keys to other classes still makes its class dictionary
 unreachable; it is rebuilt.
 
+A dimension update that keeps a row's key (integral equality) and, for a
+class dictionary, every class column's value (`V.compare`, the equality its
+rollup groups by, while that rollup is valid) maps every key to the same
+ordinal: writers move each dictionary over that dimension that is current at
+the change's prior sequence to the new one, and the summaries over it stay
+current. Any insert or delete of a dimension row, or an update that changes a
+key or class value, leaves the dictionary at its old sequence (rebuilt by the
+next reader). Without this, every update of a dimension row (say, one
+customer's non-class column) sent every reader of every summary over that
+dimension through a rebuild, which held writers behind long reads (RamSQL
+mixed read/write concurrency).
+
 Rolled-back transactions publish nothing, so they never reach a summary.
 Row-directory compaction and VACUUM move or free slots without changing what
 is committed and leave summaries as they are. A relayout that rebuilds the
@@ -245,7 +258,8 @@ caches therefore does not apply to it, any more than to a B-tree index.
 `contract-sql-fact-summaries` runs every consumer's shape in its summarised
 form twice (build, then reuse) and in a form the summaries decline, and
 requires equal cells, before and after committed inserts and updates of the
-fact, updates and deletes of dimensions, and holes in the fact directory. It
+fact, updates and deletes of dimensions, and holes in the fact directory, and
+that a dimension update keeping every key and class value rebuilds nothing. It
 also requires that the shapes are in fact answered from summaries
 (`StreamStats.fact_summary_plans`), including the lattice shapes (CASE
 pivots with DISTINCT counts, membership by one- and two-sided ranges,

@@ -2622,7 +2622,7 @@ pub fn Store(comptime Raw: type) type {
             fn showResult(self: *const Connection, which: Parameter, result: *Result, rows: bool) void {
                 result.clear(0);
                 result.command = .show;
-                result.column_count = 1;
+                result.setColumns(1);
                 const name = canonical(which);
                 const name_length = @min(name.len, result.column_names[0].bytes.len);
                 result.column_names[0] = .{ .len = name_length };
@@ -2636,7 +2636,8 @@ pub fn Store(comptime Raw: type) type {
                 text.len = length;
                 @memcpy(text.bytes[0..length], value[0..length]);
                 result.row_count = 1;
-                result.rows[0].cells[0] = .{ .text = text };
+                if (result.rowCapacity() == 0) return;
+                result.rowMut(0)[0] = .{ .text = text };
             }
 
             /// Parse analysis of an extended-protocol statement (U-02): each

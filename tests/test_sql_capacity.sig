@@ -41,7 +41,7 @@ fn Render(comptime DB: type) type {
                         text[at] = '|';
                         at += 1;
                     }
-                    const cell = &target.rows[row].cells[column];
+                    const cell = &target.row(row)[column];
                     const piece = if (cell.* == .null_value) "NULL" else try DB.Io.format(cell, false, DB.Result.default_session, &cell_buffer);
                     @memcpy(text[at..][0..piece.len], piece);
                     at += piece.len;
@@ -393,6 +393,20 @@ fn cursorPool() !void {
     // A PL/pgSQL FOR loop over a query uses the same pool.
     try CD.autocommit("CREATE FUNCTION loop_sum() RETURNS int LANGUAGE plpgsql AS $$ DECLARE total int := 0; r record; BEGIN FOR r IN SELECT g FROM generate_series(1, 2000) AS s(g) LOOP total := total + r.g; END LOOP; RETURN total; END $$");
     try CD.autoexpect("SELECT loop_sum()", "2001000");
+    // The pool is a cell budget: a row of two columns takes two cells.
+    t = try cursor_db.begin();
+    try CD.expect(t, "DECLARE w CURSOR FOR SELECT g, -g FROM generate_series(1, 1400) AS s(g)", "");
+    try CD.expect(t, "DECLARE n CURSOR FOR SELECT g FROM generate_series(1, 150) AS s(g)", "");
+    try CD.fails(t, "DECLARE o CURSOR FOR SELECT g, g FROM generate_series(1, 30) AS s(g)", error.SessionCapacity);
+    try CD.expect(t, "FETCH LAST FROM w", "1400|-1400");
+    try CD.expect(t, "FETCH PRIOR FROM w", "1399|-1399");
+    // Closing the wide cursor moves the narrow one's rows down.
+    try CD.expect(t, "CLOSE w", "");
+    try CD.expect(t, "FETCH ABSOLUTE 150 FROM n", "150");
+    try CD.expect(t, "DECLARE o CURSOR FOR SELECT g, g FROM generate_series(1, 1400) AS s(g)", "");
+    try CD.expect(t, "FETCH FIRST FROM o", "1|1");
+    try CD.expect(t, "FETCH FIRST FROM n", "1");
+    cursor_db.abort(t);
 }
 
 pub fn main() !void {

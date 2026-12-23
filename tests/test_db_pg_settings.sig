@@ -6,8 +6,8 @@ const Raw = sql.Database(.{ .tables = 2, .columns = 17, .rows_per_table = 8, .te
 const Store = store_module.Store(Raw);
 
 fn wantText(result: *const Raw.Result, column: usize, expected: []const u8) !void {
-    if (result.row_count != 1 or result.rows[0].cells[column] != .text) return error.MissingSettingsCell;
-    if (!std.mem.eql(u8, result.rows[0].cells[column].text.slice(), expected)) return error.UnexpectedSetting;
+    if (result.row_count != 1 or result.row(0)[column] != .text) return error.MissingSettingsCell;
+    if (!std.mem.eql(u8, result.row(0)[column].text.slice(), expected)) return error.UnexpectedSetting;
 }
 
 fn state(session: *Store.Connection, result: *Raw.Result, current: []const u8, source: []const u8, reset: []const u8) !void {
@@ -31,12 +31,12 @@ pub fn main() !void {
     try wantText(&result, 6, "user");
     try wantText(&result, 7, "string");
     try wantText(&result, 12, "");
-    if (result.rows[0].cells[11] != .null_value or result.rows[0].cells[14] != .null_value or result.rows[0].cells[16].boolean) return error.BadSettingsMetadata;
+    if (result.row(0)[11] != .null_value or result.row(0)[14] != .null_value or result.row(0)[16].boolean) return error.BadSettingsMetadata;
     try one.execute("SELECT setting, vartype FROM pg_settings WHERE name = 'check_function_bodies'", &result);
     try wantText(&result, 0, "on");
     try wantText(&result, 1, "bool");
     try one.execute("SELECT enumvals FROM pg_settings WHERE name = 'default_transaction_isolation'", &result);
-    if (result.row_count != 1 or result.rows[0].cells[0] != .array) return error.MissingIsolationEnum;
+    if (result.row_count != 1 or result.row(0)[0] != .array) return error.MissingIsolationEnum;
     try one.execute("SELECT pg_catalog.set_config(name, 'view, foreign-table', false) FROM pg_catalog.pg_settings WHERE name = 'restrict_nonsystem_relation_kind'", &result);
     try wantText(&result, 0, "view, foreign-table");
     try state(&one, &result, "view, foreign-table", "session", "view");

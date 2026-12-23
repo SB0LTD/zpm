@@ -32,7 +32,7 @@ fn render(result: *const DB.Result) ![]const u8 {
                 text_buffer[at] = '|';
                 at += 1;
             }
-            const cell = &result.rows[row].cells[column];
+            const cell = &result.row(row)[column];
             const text = if (cell.* == .null_value) "NULL" else try DB.Io.format(cell, false, DB.Result.default_session, &cell_buffer);
             @memcpy(text_buffer[at..][0..text.len], text);
             at += text.len;
@@ -80,7 +80,7 @@ fn rejects(source: []const u8, wanted: anyerror, check_query: []const u8, unchan
         if (err != wanted) std.debug.print("{s}: {s}\n", .{ source, @errorName(err) });
         try check(err == wanted);
     }
-    try check(result.row_count == 1 and result.column_count == 1 and result.command == .select and result.rows[0].cells[0].integer == 7);
+    try check(result.row_count == 1 and result.column_count == 1 and result.command == .select and result.row(0)[0].integer == 7);
     try expect(check_query, unchanged);
     try empty();
 }
@@ -249,7 +249,7 @@ fn sequences() !void {
     const slot = try db.begin();
     _ = try run(slot, "SELECT nextval('s')");
     _ = try run(slot, "CREATE SEQUENCE inner_seq");
-    try check((try run(slot, "SELECT nextval('inner_seq')")).rows[0].cells[0].integer == 1);
+    try check((try run(slot, "SELECT nextval('inner_seq')")).row(0)[0].integer == 1);
     db.abort(slot);
     try expect("SELECT nextval('s')", "22");
     try rejectsOnly("SELECT nextval('inner_seq')", error.TableNotFound);
@@ -362,7 +362,7 @@ fn upsert() !void {
     const a = try db.begin();
     _ = try run(a, "INSERT INTO u VALUES (6, 'mine', 0)");
     const own = try run(a, "INSERT INTO u VALUES (6, 'again', 1) ON CONFLICT (id) DO UPDATE SET n = u.n + 1 RETURNING n");
-    try check(own.row_count == 1 and own.rows[0].cells[0].integer == 1);
+    try check(own.row_count == 1 and own.row(0)[0].integer == 1);
     // A second transaction waits for the in-progress inserter, then updates.
     const b = try db.begin();
     const wait_insert = "INSERT INTO u VALUES (6, 'b', 10) ON CONFLICT (id) DO UPDATE SET n = u.n + EXCLUDED.n RETURNING n";
@@ -421,7 +421,7 @@ fn replicated(source: []const u8) !usize {
 fn value(target: *DB, source: []const u8) !i64 {
     var result: DB.Result = .{};
     try target.execute(source, &result);
-    return result.rows[0].cells[0].integer;
+    return result.row(0)[0].integer;
 }
 
 /// Change records carry identity/sequence definitions and log-ahead values
@@ -470,7 +470,7 @@ fn concurrentSequenceWatermarks() !void {
         const owner = try primary.begin();
         var result: DB.Result = .{};
         try primary.statement(owner, "SELECT nextval('shared')", &result, .{});
-        try check(result.rows[0].cells[0].integer == (if (descending) @as(i64, -1) else 1));
+        try check(result.row(0)[0].integer == (if (descending) @as(i64, -1) else 1));
         // owner stays live; this consumer commits a value from its cache.
         const bytes = try replicated("SELECT nextval('shared')");
         const recovered = try value(&replica, "SELECT nextval('shared')");

@@ -60,7 +60,7 @@ fn point(db: *DB, slot: ?u16, id: i64, value: ?i64) !void {
         try db.execute(statement, &out);
     }
     if (value) |expected| {
-        try check(out.row_count == 1 and out.rows[0].cells[0].integer == expected);
+        try check(out.row_count == 1 and out.row(0)[0].integer == expected);
     } else {
         try check(out.row_count == 0);
     }
@@ -140,7 +140,7 @@ pub fn main() !void {
         try point(db, null, 42, 420);
         try point(db, null, 15, null);
         try db.execute("SELECT id,payload FROM t ORDER BY id", &out);
-        try check(out.row_count == 5 and out.rows[0].cells[0].integer == 7 and out.rows[4].cells[0].integer == 65);
+        try check(out.row_count == 5 and out.row(0)[0].integer == 7 and out.row(4)[0].integer == 65);
     }
     std.debug.print("{{\"suite\":\"sql_external_hash_load\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }

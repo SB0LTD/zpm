@@ -109,9 +109,9 @@ pub fn Radix(comptime config: types.Config) type {
             sides: [2]Side = .{ .{}, .{} },
             key_count: usize = 0,
             kinds: [key_capacity]KeyKind = undefined,
-            groups: [config.columns]Ref = undefined,
+            groups: [config.list_keys]Ref = undefined,
             group_count: usize = 0,
-            aggs: [config.columns]Agg = undefined,
+            aggs: [config.block_aggregates]Agg = undefined,
             agg_count: usize = 0,
             /// Statement parameters for `$n` filter operands.
             pool: *const Ast.Pool = undefined,
@@ -316,7 +316,7 @@ pub fn Radix(comptime config: types.Config) type {
 
         fn groupsAndAggregates(shape: *Shape, p: *const B.Plan, sides: usize) bool {
             const pool = shape.pool;
-            if (p.key_count >= 63 or p.key_count > config.columns or p.agg_count > config.columns) return false;
+            if (p.key_count >= 63 or p.key_count > config.list_keys or p.agg_count > config.block_aggregates) return false;
             for (p.keys[0..p.key_count], 0..) |id, index| {
                 const n = node(pool, id);
                 if (n.kind != .column or n.level != 0 or n.relation >= sides) return false;
@@ -355,7 +355,7 @@ pub fn Radix(comptime config: types.Config) type {
         }
 
         /// A grouped block of two base tables joined on equality keys.
-        pub fn joinShape(pool: *const Ast.Pool, tables: *const [config.tables]S.Table, session: *const value_module.Session, p: *const B.Plan) ?Shape {
+        pub fn joinShape(pool: *const Ast.Pool, tables: []const S.Table, session: *const value_module.Session, p: *const B.Plan) ?Shape {
             if (!p.grouped or !plainBlock(p) or p.correlated or p.source_count != 2) return null;
             const first = &p.sources[0];
             const second = &p.sources[1];
@@ -384,7 +384,7 @@ pub fn Radix(comptime config: types.Config) type {
         /// EXISTS, NOT EXISTS, IN or NOT IN over a subquery of one base
         /// table (decorrelated on equality keys for EXISTS, uncorrelated
         /// for IN), the other conjuncts filtering the table.
-        pub fn semiShape(pool: *const Ast.Pool, plans: *const B.Plans, tables: *const [config.tables]S.Table, session: *const value_module.Session, p: *const B.Plan) ?Shape {
+        pub fn semiShape(pool: *const Ast.Pool, plans: *const B.Plans, tables: []const S.Table, session: *const value_module.Session, p: *const B.Plan) ?Shape {
             if (!p.grouped or !plainBlock(p) or p.correlated or p.source_count != 1 or p.where == none) return null;
             if (!plainSource(&p.sources[0])) return null;
             var shape: Shape = .{ .pool = pool };
@@ -787,8 +787,8 @@ pub fn Radix(comptime config: types.Config) type {
         const Fold = struct {
             shape: *const Shape,
             groups: *Groups,
-            keys: [config.columns]Column = undefined,
-            args: [config.columns]Column = undefined,
+            keys: [config.list_keys]Column = undefined,
+            args: [config.block_aggregates]Column = undefined,
 
             fn init(shape: *const Shape, groups: *Groups) Fold {
                 var fold: Fold = .{ .shape = shape, .groups = groups };
@@ -807,7 +807,7 @@ pub fn Radix(comptime config: types.Config) type {
             /// side of a LEFT JOIN's unmatched row.
             fn add(self: *Fold, slots: [2]u32) Error!void {
                 const shape = self.shape;
-                var values: [config.columns]i64 = undefined;
+                var values: [config.list_keys]i64 = undefined;
                 var nulls: u64 = 0;
                 for (shape.groups[0..shape.group_count], 0..) |ref, i| {
                     const slot = slots[ref.side];

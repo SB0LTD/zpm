@@ -8,7 +8,7 @@ fn row(source:[]const u8,oid:u32,wanted:?[]const u8) !void {
     try check(r.row_count==1 and r.column_count==1);
     try check(sql.typeOid(r.column_types[0])==oid);
     try check(r.column_typmods[0]==-1);
-    const cell=&r.rows[0].cells[0];
+    const cell=&r.row(0)[0];
     if(wanted)|text| {
         var buffer:[DB.Io.format_bytes]u8=undefined;
         const actual=try DB.Io.format(cell,false,&db.session,&buffer);
@@ -20,7 +20,7 @@ fn rejects(source:[]const u8,wanted:anyerror) !void {
     const before=r;
     if(db.execute(source,&r)) |_|return error.InvalidNumericCallAccepted else |err| {if(err!=wanted)std.debug.print("{s}: {s}\n",.{source,@errorName(err)});try check(err==wanted);}
     try check(r.row_count==before.row_count and r.column_count==before.column_count);
-    for(0..r.row_count)|i|for(0..r.column_count)|j|try check(std.meta.eql(r.rows[i].cells[j],before.rows[i].cells[j]));
+    for(0..r.row_count)|i|for(0..r.column_count)|j|try check(std.meta.eql(r.row(i)[j],before.row(i)[j]));
 }
 fn decimal(buffer:[]u8,coefficient:i64,scale:usize) ![]const u8 {
     const magnitude:u64=@intCast(if(coefficient<0)-coefficient else coefficient);
@@ -233,7 +233,7 @@ pub fn main(init:std.process.Init) !void {
     try replayed.applyChangeRecord(bytes[0..used],&scratch);
     @memset(&bytes,0xa5);
     try replayed.execute("INSERT INTO replay(id,v) VALUES(1,-1.29)",&r);try replayed.execute("SELECT g FROM replay",&r);
-    var format:[DB.Io.format_bytes]u8=undefined;try check(std.mem.eql(u8,"1.2",try DB.Io.format(&r.rows[0].cells[0],false,&replayed.session,&format)));
+    var format:[DB.Io.format_bytes]u8=undefined;try check(std.mem.eql(u8,"1.2",try DB.Io.format(&r.row(0)[0],false,&replayed.session,&format)));
     try row("SELECT pg_catalog.sind(30)",701,"0.5");
     try row("SELECT sind(-150.0::numeric)",701,"-0.5");
     try row("SELECT sind(270::float4)",701,"-1");
@@ -288,22 +288,22 @@ fn md5Hex(bytes:[]const u8) [32]u8 {
 }
 fn longCase(case:LongCase) !void {
     try longRun(&long_db,case.sql);
-    try check(lr.row_count==1 and lr.rows[0].cells[0]==.numeric or lr.rows[0].cells[0]==.text);
-    const text=try longCellText(&lr.rows[0].cells[0]);
+    try check(lr.row_count==1 and lr.row(0)[0]==.numeric or lr.row(0)[0]==.text);
+    const text=try longCellText(&lr.row(0)[0]);
     const hex=md5Hex(text);
     if(text.len!=case.length or !std.mem.eql(u8,&hex,case.md5))std.debug.print("{s}: length {d} md5 {s}, expected {d} {s}\n  got {s}\n",.{case.sql[0..@min(case.sql.len,160)],text.len,&hex,case.length,case.md5,text[0..@min(text.len,200)]});
     try check(text.len==case.length and std.mem.eql(u8,&hex,case.md5));
 }
 fn longInteger(target:*DB,source:[]const u8) !i64 {
     try longRun(target,source);try check(lr.row_count==1);
-    return switch(lr.rows[0].cells[0]){.integer=>|value|value,else=>error.NumericFunctionContractFailed};
+    return switch(lr.row(0)[0]){.integer=>|value|value,else=>error.NumericFunctionContractFailed};
 }
 fn longText(target:*DB,source:[]const u8,wanted:[]const u8) !void {
     try longRun(target,source);
     var at:usize=0;var cell_text:[DB.Io.format_bytes]u8=undefined;var joined:[4096]u8=undefined;
     for(0..lr.row_count)|i|{
         if(i!=0){joined[at]=',';at+=1;}
-        const text=if(lr.rows[i].cells[0]==.null_value) "NULL" else try DB.Io.format(&lr.rows[i].cells[0],false,DB.Result.default_session,&cell_text);
+        const text=if(lr.row(i)[0]==.null_value) "NULL" else try DB.Io.format(&lr.row(i)[0],false,DB.Result.default_session,&cell_text);
         @memcpy(joined[at..][0..text.len],text);at+=text.len;
     }
     if(!std.mem.eql(u8,joined[0..at],wanted))std.debug.print("{s}: {s}, expected {s}\n",.{source,joined[0..at],wanted});
@@ -361,19 +361,19 @@ fn longValues() !void {
     // Change-log replay rebuilds the same values on the replica.
     try longRun(&long_db,"SELECT n FROM big ORDER BY id");
     var primary_hashes:[16][32]u8=undefined;const rows=lr.row_count;
-    for(0..rows)|i|primary_hashes[i]=md5Hex(try longCellText(&lr.rows[i].cells[0]));
+    for(0..rows)|i|primary_hashes[i]=md5Hex(try longCellText(&lr.row(i)[0]));
     try longRun(&long_replica,"SELECT n FROM big ORDER BY id");
     try check(lr.row_count==rows);
-    for(0..rows)|i|try check(std.mem.eql(u8,&primary_hashes[i],&md5Hex(try longCellText(&lr.rows[i].cells[0]))));
+    for(0..rows)|i|try check(std.mem.eql(u8,&primary_hashes[i],&md5Hex(try longCellText(&lr.row(i)[0]))));
     try longText(&long_replica,"SELECT id FROM big WHERE n=repeat('9',1000)::numeric ORDER BY id","7");
     // Values survive a collection of the value heap.
     long_db.collectValues();
     try longRun(&long_db,"SELECT n FROM big ORDER BY id");
-    for(0..rows)|i|try check(std.mem.eql(u8,&primary_hashes[i],&md5Hex(try longCellText(&lr.rows[i].cells[0]))));
+    for(0..rows)|i|try check(std.mem.eql(u8,&primary_hashes[i],&md5Hex(try longCellText(&lr.row(i)[0]))));
     // Binary wire format (base 10000) and text output round trip.
     try longRun(&long_db,"SELECT n FROM big WHERE id IN (1,4,6,8) ORDER BY id");
     for(0..lr.row_count)|i|{
-        const cell=&lr.rows[i].cells[0];
+        const cell=&lr.row(i)[0];
         try check(Wire.outOfLine(cell));
         const text=try longCellText(cell);
         const sent=try Wire.sendText(cell,&long_db.session,&long_wire);

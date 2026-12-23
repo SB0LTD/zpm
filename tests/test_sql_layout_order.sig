@@ -9,7 +9,7 @@ var db: DB=.{};var copy: DB=.{};var source: DB=.{};var replay: DB=.{};
 var result: DB.Result=.{};var assertions: usize=0;
 fn check(ok: bool) !void { assertions+=1;if(!ok) return error.LayoutOrderFailed; }
 fn first(database: *DB,query: []const u8,wanted: i64) !void {
-    try database.execute(query,&result);try check(result.row_count!=0 and result.rows[0].cells[0].integer==wanted);
+    try database.execute(query,&result);try check(result.row_count!=0 and result.row(0)[0].integer==wanted);
 }
 fn bounded(database: *DB,query: []const u8,wanted: i64) !void {
     var control: sql.ExecutionControl=.{.max_work=512};database.session.control=&control;
@@ -19,8 +19,8 @@ fn bounded(database: *DB,query: []const u8,wanted: i64) !void {
 fn sequence(database: *DB,query: []const u8,start: i64,step: i64) !void {
     try bounded(database,query,start);
     try check(result.row_count==16);
-    for(result.rows[0..result.row_count],0..) |row,i|
-        try check(row.cells[0].integer==start+step*@as(i64,@intCast(i)));
+    for (0..result.row_count,0..) |row_index, i|
+        try check(result.row(row_index)[0].integer==start+step*@as(i64,@intCast(i)));
 }
 fn append(database: *DB,start: usize,end: usize) !void {
     var buffer: [192]u8=undefined;
@@ -58,9 +58,9 @@ fn normal() !void {
     try db.statement(writer,"UPDATE t SET v = -99999 WHERE id = 150",&result,.{});
     try check(db.tables[0].column_order[1].state==.unordered);
     try db.statement(reader,"SELECT id FROM t ORDER BY v,id LIMIT 16",&result,.{});
-    try check(result.rows[0].cells[0].integer==319);
+    try check(result.row(0)[0].integer==319);
     try db.statement(writer,"SELECT id FROM t ORDER BY v,id LIMIT 16",&result,.{});
-    try check(result.rows[0].cells[0].integer==150);
+    try check(result.row(0)[0].integer==150);
     db.abort(writer);db.abort(reader);
     try first(&db,"SELECT id FROM t ORDER BY v,id LIMIT 16",319);
     try check(db.tables[0].column_order[1].state==.unordered); // conservative after abort
@@ -73,7 +73,7 @@ fn normal() !void {
     try db.execute("INSERT INTO u VALUES (1)",&result);
     try check(db.tables[1].column_order[0].state==.unordered);
     try db.execute("INSERT INTO u VALUES (NULL)",&result);
-    try db.execute("SELECT v FROM u ORDER BY v NULLS FIRST LIMIT 1",&result);try check(result.rows[0].cells[0]==.null_value);
+    try db.execute("SELECT v FROM u ORDER BY v NULLS FIRST LIMIT 1",&result);try check(result.row(0)[0]==.null_value);
 }
 fn recovery() !void {
     var buffer: [65536]u8=undefined;var used: usize=0;var scratch: DB.ReplayScratch=.{};

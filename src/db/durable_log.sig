@@ -20,7 +20,16 @@ const commit_magic = "CMIT";
 pub const Recovery = struct { sequence: u64 = 0, valid_bytes: u64 = 0, truncated_tail: bool = false, corrupt_tail: bool = false };
 /// A complete checksum-damaged frame may have been acknowledged before later
 /// corruption. Persistent owners that promise not to discard such commits use
-/// fail_closed. Both policies can repair a physically incomplete final append.
+/// fail_closed. Both policies can repair a physically incomplete final append,
+/// including one a filesystem exposes as zero bytes after a power cut (the
+/// new file length reached the journal before the appended data did). Such a
+/// tear starts where the previous synced append ended (the final frame's
+/// first byte) or at a 512-byte sector boundary. A final frame is unwritten
+/// when the file is zero from such a tear point to the end AND those zeros
+/// cover a byte whose value is known and nonzero (header magic, version or
+/// sequence; trailer commit magic or sequence): bytes that must be nonzero
+/// but read as zero were never written, so the frame was never synced and
+/// never acknowledged. Any other damage still fails closed.
 pub const CorruptionPolicy = enum { fail_closed, discard_corrupt_tail };
 pub const Frame = struct {
     offset: u64,
@@ -269,6 +278,39 @@ pub fn cloneFrames(
     try destination.sync();
 }
 
+/// Where copyFrames stands in a source WAL: the offset of the next frame
+/// and the sequence of the last one copied.
+pub const CopyCursor = struct { offset: u64, sequence: u64 };
+
+/// Copy frames of a live, append-only source WAL from `cursor` through
+/// source sequence `through` to `destination`, each renumbered by `shift`
+/// (sequence + shift), without the stable flush: the owner syncs the
+/// destination before anything depends on it. Only frames the caller
+/// knows complete (`through`, e.g. the source's appended sequence) are
+/// read; the source may grow meanwhile. Each frame is checked (header,
+/// kind, contiguous sequence, payload checksum) before it is written; a
+/// failed write poisons the destination. Returns the frames copied.
+pub fn copyFrames(source: anytype, destination: anytype, scratch: []u8, cursor: *CopyCursor, through: u64, shift: u64, accepted_mask: u32) !u64 {
+    if (accepted_mask & ~@as(u32, 1) == 0) return error.UnsupportedLogVersion;
+    var copied: u64 = 0;
+    while (cursor.sequence < through) {
+        const frame = try readHeader(source, cursor.offset, accepted_mask);
+        if (frame.sequence != cursor.sequence + 1) return error.InvalidSequence;
+        if (frame.payload_len > scratch.len) return error.LogPayloadCapacity;
+        const payload = try readPayload(source, frame, scratch);
+        if (frame.sequence > 0xffffffffffffffff - shift) return error.InvalidSequence;
+        const sequence = frame.sequence + shift;
+        appendFrame(destination, sequence, payload, frame.kind) catch |err| {
+            destination.poison();
+            return err;
+        };
+        cursor.offset += frame.byteCount();
+        cursor.sequence = frame.sequence;
+        copied += 1;
+    }
+    return copied;
+}
+
 /// scratch bounds transaction bytes and is reused between records. The replay
 /// callback must apply each entire batch atomically. Semantic replay failures
 /// propagate without repairing or truncating the source. First sequence is 1.
@@ -375,7 +417,27 @@ fn recoverImpl(
             // A garbled or zero-filled final header is a torn tail; any later
             // complete frame makes it mid-log corruption, which fails closed.
             error.CorruptLogHeader => {
-                if (comptime mode == .strict_frame or policy == .fail_closed) return err;
+                if (comptime mode == .strict_frame) return err;
+                if (comptime policy == .fail_closed) {
+                    var expected: [header_size]u8 = @splat(0);
+                    @memcpy(expected[0..8], magic);
+                    put(u16, expected[8..10], 1);
+                    put(u64, expected[16..24], result.sequence +% 1);
+                    const at = result.valid_bytes;
+                    const zero = try zeroRunStart(file, at, length);
+                    const tear = if (zero == at) at else alignSector(zero);
+                    if (tear < length and unwritten(&expected, at, tear)) break;
+                    // Torn after its length field: the frame's commit magic,
+                    // where that length puts it, lies past the tear (in the
+                    // zeros or past the end of the file): never written.
+                    if (zero >= at + 16 and tear < length) {
+                        var field: [4]u8 = undefined;
+                        try readExact(file, at + 12, &field);
+                        const commit = at + header_size + get(u32, &field) + 4;
+                        if (commit >= tear) break;
+                    }
+                    return err;
+                }
                 if (try laterFrame(file, result.valid_bytes + 1, length, result.sequence, accepted_mask, scratch)) return err;
                 result.corrupt_tail = true;
                 break;
@@ -389,7 +451,19 @@ fn recoverImpl(
             // A damaged full frame may have been acknowledged before corruption.
             // Only the explicit discard policy treats this as an incomplete tail.
             error.CorruptLogRecord => {
-                if (comptime mode == .strict_frame or policy == .fail_closed) return err;
+                if (comptime mode == .strict_frame) return err;
+                if (comptime policy == .fail_closed) {
+                    // Its header reached the disk but its end did not: the
+                    // final append was cut, never acknowledged.
+                    var expected: [trailer_size]u8 = @splat(0);
+                    @memcpy(expected[4..8], commit_magic);
+                    put(u64, expected[8..16], frame.sequence);
+                    const trailer = frame.offset + frame.byteCount() - trailer_size;
+                    const zero = try zeroRunStart(file, frame.offset, length);
+                    const tear = alignSector(zero);
+                    if (tear >= length or !unwritten(&expected, trailer, tear)) return err;
+                    break;
+                }
                 if (try laterFrame(file, frame.offset + header_size, length, result.sequence, accepted_mask, scratch)) return err;
                 result.corrupt_tail = true;
                 break;
@@ -412,6 +486,42 @@ fn recoverImpl(
         result.truncated_tail = true;
     }
     return result;
+}
+
+/// True when the zeros from the tear point `tear` to the end cover a byte of
+/// `expected` (laid out at file offset `base`) that must be nonzero. Zero
+/// entries of `expected` are bytes whose value is unknown or zero.
+fn unwritten(expected: []const u8, base: u64, tear: u64) bool {
+    for (expected, 0..) |byte, index| {
+        if (byte != 0 and base + index >= tear) return true;
+    }
+    return false;
+}
+
+/// Disk sectors are written whole, so a tear inside an append falls on a
+/// 512-byte boundary of the file.
+const sector_size: u64 = 512;
+fn alignSector(offset: u64) u64 {
+    return (offset + sector_size - 1) / sector_size * sector_size;
+}
+
+/// The lowest offset in [from, length] from which every byte up to `length`
+/// is zero (`length` when the last byte is not). Bounded: one backward pass
+/// with a fixed stack window. Never modifies the file.
+fn zeroRunStart(file: anytype, from: u64, length: u64) !u64 {
+    var window: [4096]u8 = undefined;
+    var end = length;
+    while (end > from) {
+        const want: usize = @intCast(@min(@as(u64, window.len), end - from));
+        const at = end - want;
+        try readExact(file, at, window[0..want]);
+        var index = want;
+        while (index > 0) : (index -= 1) {
+            if (window[index - 1] != 0) return at + index;
+        }
+        end = at;
+    }
+    return from;
 }
 
 /// True when a complete, checksum-valid frame (header, payload and trailer,

@@ -513,7 +513,7 @@ pub fn Rows(comptime config: types.Config) type {
                     return if (IS.isInformationSchema(view)) "information_schema" else "pg_catalog";
                 }
 
-                fn primaryColumns(table: *const S.Table, out: *[config.columns]u8) []const u8 {
+                fn primaryColumns(table: *const S.Table, out: *[config.columns]S.ColumnNumber) []const S.ColumnNumber {
                     if (table.primary_column) |column| {
                         out[0] = @intCast(column);
                         return out[0..1];
@@ -571,7 +571,7 @@ pub fn Rows(comptime config: types.Config) type {
                     return end;
                 }
 
-                fn notNullColumn(table: *const S.Table, column: usize, keys: []const u8) bool {
+                fn notNullColumn(table: *const S.Table, column: usize, keys: []const S.ColumnNumber) bool {
                     if (table.columns[column].not_null) return true;
                     for (keys) |key| if (key == column) return true;
                     return false;
@@ -580,9 +580,9 @@ pub fn Rows(comptime config: types.Config) type {
                 /// The referenced table's primary key or UNIQUE key columns
                 /// a foreign key uses, and the constraint's name (null for
                 /// a unique index that is no constraint).
-                const ReferencedKey = struct { columns: []const u8, name: ?[]const u8 };
+                const ReferencedKey = struct { columns: []const S.ColumnNumber, name: ?[]const u8 };
 
-                fn referencedKey(self: *const Self, constraint: *const S.Constraint, parent: *const S.Table, keys: *[config.columns]u8, name: *[max_identifier + 8]u8) ?ReferencedKey {
+                fn referencedKey(self: *const Self, constraint: *const S.Constraint, parent: *const S.Table, keys: *[config.columns]S.ColumnNumber, name: *[max_identifier + 8]u8) ?ReferencedKey {
                     _ = self;
                     const wanted = constraint.refColumns();
                     const primary = primaryColumns(parent, keys);
@@ -596,10 +596,10 @@ pub fn Rows(comptime config: types.Config) type {
                     return null;
                 }
 
-                fn sameKeySet(expected: []const u8, actual: []const u8) bool {
+                fn sameKeySet(expected: []const S.ColumnNumber, actual: []const S.ColumnNumber) bool {
                     if (expected.len != actual.len or expected.len == 0) return false;
                     for (expected) |column| {
-                        if (std.mem.indexOfScalar(u8, actual, column) == null) return false;
+                        if (std.mem.indexOfScalar(S.ColumnNumber, actual, column) == null) return false;
                     }
                     return true;
                 }
@@ -884,10 +884,12 @@ pub fn Rows(comptime config: types.Config) type {
                 fn autoUpdatable(self: *Self, table: *const S.Table) ?AutoShape {
                     const pool = self.pool;
                     const saved = .{ pool.len, pool.query_len, pool.window_len, pool.complex };
+                    const lists = pool.markLists();
                     defer {
                         pool.len = saved[0];
                         pool.query_len = saved[1];
-                        pool.window_len = saved[2];
+                        pool.truncateWindows(saved[2]);
+                        pool.restoreLists(lists);
                         pool.complex = saved[3];
                     }
                     const source = table.query.slice();
@@ -1033,7 +1035,7 @@ pub fn Rows(comptime config: types.Config) type {
                             rule_update = self.ruleEvents(table) & event_update != 0;
                             view_update = self.updatableEvents(table) & event_update != 0;
                         }
-                        var keys: [config.columns]u8 = undefined;
+                        var keys: [config.columns]S.ColumnNumber = undefined;
                         const primary = primaryColumns(table, &keys);
                         const schema = self.namespaceName(table.namespace);
                         for (table.columns[0..table.column_count], 0..) |*column, index| {
@@ -1140,7 +1142,7 @@ pub fn Rows(comptime config: types.Config) type {
                         if (table.relkind != 'r' and table.relkind != 'p') continue;
                         if (!self.seesConstraints(table)) continue;
                         const schema = self.namespaceName(table.namespace);
-                        var keys: [config.columns]u8 = undefined;
+                        var keys: [config.columns]S.ColumnNumber = undefined;
                         const primary = primaryColumns(table, &keys);
                         for (table.constraints[0..table.constraint_count]) |*constraint| {
                             if (constraint.kind != .check) continue;
@@ -1224,7 +1226,7 @@ pub fn Rows(comptime config: types.Config) type {
                         if (table.relkind != 'r' and table.relkind != 'p') continue;
                         if (!self.hasRole(self.tableOwner(table))) continue;
                         const schema = self.namespaceName(table.namespace);
-                        var keys: [config.columns]u8 = undefined;
+                        var keys: [config.columns]S.ColumnNumber = undefined;
                         const primary = primaryColumns(table, &keys);
                         for (0..table.column_count) |index| {
                             if (!notNullColumn(table, index, primary)) continue;
@@ -1284,7 +1286,7 @@ pub fn Rows(comptime config: types.Config) type {
                         if (table.relkind != 'r' and table.relkind != 'p') continue;
                         if (!self.seesColumns(table)) continue;
                         const schema = self.namespaceName(table.namespace);
-                        var keys: [config.columns]u8 = undefined;
+                        var keys: [config.columns]S.ColumnNumber = undefined;
                         const primary = primaryColumns(table, &keys);
                         if (primary.len != 0) {
                             var name: [max_identifier + 8]u8 = undefined;
@@ -1297,14 +1299,14 @@ pub fn Rows(comptime config: types.Config) type {
                                     try self.keyRow(schema, constraint.name.slice(), table, column, position, null);
                                 },
                                 .foreign => {
-                                    var parent_keys: [config.columns]u8 = undefined;
+                                    var parent_keys: [config.columns]S.ColumnNumber = undefined;
                                     var parent_name: [max_identifier + 8]u8 = undefined;
                                     const parent = self.visibleTable(constraint.ref_oid);
                                     const referenced = if (parent) |known| self.referencedKey(constraint, known, &parent_keys, &parent_name) else null;
                                     for (constraint.keyColumns(), constraint.refColumns(), 1..) |column, ref_column, position| {
                                         var unique_position: ?i64 = null;
                                         if (referenced) |key| {
-                                            if (std.mem.indexOfScalar(u8, key.columns, ref_column)) |at| unique_position = @intCast(at + 1);
+                                            if (std.mem.indexOfScalar(S.ColumnNumber, key.columns, ref_column)) |at| unique_position = @intCast(at + 1);
                                         }
                                         try self.keyRow(schema, constraint.name.slice(), table, column, position, unique_position);
                                     }
@@ -1315,7 +1317,7 @@ pub fn Rows(comptime config: types.Config) type {
                     }
                 }
 
-                fn keyRow(self: *Self, schema: []const u8, name: []const u8, table: *const S.Table, column: u8, position: usize, unique_position: ?i64) Error!void {
+                fn keyRow(self: *Self, schema: []const u8, name: []const u8, table: *const S.Table, column: S.ColumnNumber, position: usize, unique_position: ?i64) Error!void {
                     if (!self.seesColumn(table, column)) return;
                     const prefix = try self.constraintPrefix(schema, name);
                     try self.add(&.{
@@ -1332,7 +1334,7 @@ pub fn Rows(comptime config: types.Config) type {
                         const schema = self.namespaceName(table.namespace);
                         for (table.constraints[0..table.constraint_count]) |*constraint| {
                             if (constraint.kind != .foreign) continue;
-                            var parent_keys: [config.columns]u8 = undefined;
+                            var parent_keys: [config.columns]S.ColumnNumber = undefined;
                             var parent_name: [max_identifier + 8]u8 = undefined;
                             const parent = self.visibleTable(constraint.ref_oid);
                             const referenced = if (parent) |known| self.referencedKey(constraint, known, &parent_keys, &parent_name) else null;
@@ -1393,7 +1395,7 @@ pub fn Rows(comptime config: types.Config) type {
                         if (table.relkind != 'r' and table.relkind != 'p') continue;
                         if (!self.hasRole(self.tableOwner(table))) continue;
                         const schema = self.namespaceName(table.namespace);
-                        var keys: [config.columns]u8 = undefined;
+                        var keys: [config.columns]S.ColumnNumber = undefined;
                         const primary = primaryColumns(table, &keys);
                         for (0..table.column_count) |index| {
                             if (!notNullColumn(table, index, primary)) continue;
@@ -1408,13 +1410,13 @@ pub fn Rows(comptime config: types.Config) type {
                         const table = &self.db.tables[found.slot];
                         if (table.relkind != 'r' and table.relkind != 'p') continue;
                         const schema = self.namespaceName(table.namespace);
-                        var keys: [config.columns]u8 = undefined;
+                        var keys: [config.columns]S.ColumnNumber = undefined;
                         const primary = primaryColumns(table, &keys);
                         if (primary.len != 0 and self.hasRole(self.tableOwner(table))) {
                             var name: [max_identifier + 8]u8 = undefined;
                             const pkey = primaryName(table, &name);
                             for (0..table.column_count) |column| {
-                                if (std.mem.indexOfScalar(u8, primary, @intCast(column)) == null) continue;
+                                if (std.mem.indexOfScalar(S.ColumnNumber, primary, @intCast(column)) == null) continue;
                                 try self.usageRow(schema, table.name.slice(), table.columns[column].name.slice(), schema, pkey);
                             }
                         }
@@ -1423,7 +1425,7 @@ pub fn Rows(comptime config: types.Config) type {
                                 .unique => {
                                     if (!self.hasRole(self.tableOwner(table))) continue;
                                     for (0..table.column_count) |column| {
-                                        if (std.mem.indexOfScalar(u8, constraint.keyColumns(), @intCast(column)) == null) continue;
+                                        if (std.mem.indexOfScalar(S.ColumnNumber, constraint.keyColumns(), @intCast(column)) == null) continue;
                                         try self.usageRow(schema, table.name.slice(), table.columns[column].name.slice(), schema, constraint.name.slice());
                                     }
                                 },
@@ -1433,7 +1435,7 @@ pub fn Rows(comptime config: types.Config) type {
                                     if (!self.hasRole(self.tableOwner(parent))) continue;
                                     const parent_schema = self.namespaceName(parent.namespace);
                                     for (0..parent.column_count) |column| {
-                                        if (std.mem.indexOfScalar(u8, constraint.refColumns(), @intCast(column)) == null) continue;
+                                        if (std.mem.indexOfScalar(S.ColumnNumber, constraint.refColumns(), @intCast(column)) == null) continue;
                                         try self.usageRow(parent_schema, parent.name.slice(), parent.columns[column].name.slice(), schema, constraint.name.slice());
                                     }
                                 },
@@ -1448,10 +1450,12 @@ pub fn Rows(comptime config: types.Config) type {
                 fn expressionColumns(self: *Self, table: *const S.Table, source: []const u8) u256 {
                     const pool = self.pool;
                     const saved = .{ pool.len, pool.query_len, pool.window_len, pool.complex };
+                    const lists = pool.markLists();
                     defer {
                         pool.len = saved[0];
                         pool.query_len = saved[1];
-                        pool.window_len = saved[2];
+                        pool.truncateWindows(saved[2]);
+                        pool.restoreLists(lists);
                         pool.complex = saved[3];
                     }
                     const first = pool.len;
@@ -1965,10 +1969,12 @@ pub fn Rows(comptime config: types.Config) type {
                 fn typedDefault(self: *Self, source: []const u8, oid: u32) Cell {
                     const pool = self.pool;
                     const saved = .{ pool.len, pool.query_len, pool.window_len, pool.complex };
+                    const lists = pool.markLists();
                     defer {
                         pool.len = saved[0];
                         pool.query_len = saved[1];
-                        pool.window_len = saved[2];
+                        pool.truncateWindows(saved[2]);
+                        pool.restoreLists(lists);
                         pool.complex = saved[3];
                     }
                     const fallback = self.text(source) catch Cell.null_value;
@@ -2474,10 +2480,12 @@ pub fn Rows(comptime config: types.Config) type {
                 fn viewReferences(self: *Self, view: *const S.Table, direct: *[config.tables]u32, used: *[config.tables]u256) usize {
                     const pool = self.pool;
                     const saved = .{ pool.len, pool.query_len, pool.window_len, pool.complex };
+                    const lists = pool.markLists();
                     defer {
                         pool.len = saved[0];
                         pool.query_len = saved[1];
-                        pool.window_len = saved[2];
+                        pool.truncateWindows(saved[2]);
+                        pool.restoreLists(lists);
                         pool.complex = saved[3];
                     }
                     const source = view.query.slice();

@@ -7,8 +7,12 @@ const windows = builtin.os.tag == .windows;
 const Win = struct {
     const Address = extern struct { family: u16 = 2, port: u16, addr: u32, zero: [8]u8 = @splat(0) };
     extern "ws2_32" fn socket(c_int, c_int, c_int) callconv(.c) usize;
-    extern "ws2_32" fn connect(usize, *const Address, c_int) callconv(.c) c_int;
+    extern "ws2_32" fn connect(usize, *const anyopaque, c_int) callconv(.c) c_int;
     extern "ws2_32" fn getsockopt(usize, c_int, c_int, *c_int, *c_int) callconv(.c) c_int;
+    extern "ws2_32" fn setsockopt(usize, c_int, c_int, *const c_int, c_int) callconv(.c) c_int;
+    extern "ws2_32" fn bind(usize, *const anyopaque, c_int) callconv(.c) c_int;
+    extern "ws2_32" fn WSAGetLastError() callconv(.c) c_int;
+    const Address6 = extern struct { family: u16 = 23, port: u16, flowinfo: u32 = 0, addr: [16]u8, scope_id: u32 = 0 };
 };
 var assertions: usize = 0;
 var report_io: std.Io = undefined;
@@ -24,15 +28,52 @@ fn check(value: bool) !void {
     }
 }
 
+fn wirePort(port: u16) u16 {
+    return if (builtin.cpu.arch.endian() == .little) @byteSwap(port) else port;
+}
+
+/// Blocking client connect to an IPv4 or IPv6 endpoint.
+fn connectTo(endpoint: tcp.Endpoint) !tcp.Socket {
+    if (endpoint.address.family == .ipv4) return connectAddress(endpoint.address.bytes[0..4].*, endpoint.port);
+    const bytes = endpoint.address.bytes;
+    if (windows) {
+        const fd = Win.socket(23, 1, 6);
+        if (fd == tcp.invalid_socket) return error.ClientSocketFailed;
+        errdefer tcp.close(fd);
+        const addr: Win.Address6 = .{ .port = wirePort(endpoint.port), .addr = bytes };
+        if (Win.connect(fd, @ptrCast(&addr), @sizeOf(Win.Address6)) != 0) return error.ClientConnectFailed;
+        return fd;
+    } else if (builtin.os.tag == .macos) {
+        const fd = std.c.socket(std.c.AF.INET6, std.c.SOCK.STREAM, std.c.IPPROTO.TCP);
+        if (fd < 0) return error.ClientSocketFailed;
+        errdefer tcp.close(fd);
+        const addr: std.c.sockaddr.in6 = .{ .port = wirePort(endpoint.port), .flowinfo = 0, .addr = bytes, .scope_id = 0 };
+        if (std.c.connect(fd, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in6)) != 0) return error.ClientConnectFailed;
+        return fd;
+    } else {
+        const rc = linux.socket(linux.AF.INET6, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, linux.IPPROTO.TCP);
+        if (linux.errno(rc) != .SUCCESS) return error.ClientSocketFailed;
+        const fd: tcp.Socket = @intCast(rc);
+        errdefer tcp.close(fd);
+        const addr: linux.sockaddr.in6 = .{ .port = wirePort(endpoint.port), .flowinfo = 0, .addr = bytes, .scope_id = 0 };
+        if (linux.errno(linux.connect(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.in6))) != .SUCCESS) return error.ClientConnectFailed;
+        return fd;
+    }
+}
+
 fn connect(port: u16) !tcp.Socket {
-    const wire_port = if (builtin.cpu.arch.endian() == .little) @byteSwap(port) else port;
-    const address: u32 = @bitCast([4]u8{ 127, 0, 0, 1 });
+    return connectAddress(.{ 127, 0, 0, 1 }, port);
+}
+
+fn connectAddress(octets: [4]u8, port: u16) !tcp.Socket {
+    const wire_port = wirePort(port);
+    const address: u32 = @bitCast(octets);
     if (windows) {
         const fd = Win.socket(2, 1, 6);
         if (fd == tcp.invalid_socket) return error.ClientSocketFailed;
         errdefer tcp.close(fd);
         const addr: Win.Address = .{ .port = wire_port, .addr = address };
-        if (Win.connect(fd, &addr, @sizeOf(Win.Address)) != 0) return error.ClientConnectFailed;
+        if (Win.connect(fd, @ptrCast(&addr), @sizeOf(Win.Address)) != 0) return error.ClientConnectFailed;
         return fd;
     } else if (builtin.os.tag == .macos) {
         const fd = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, std.c.IPPROTO.TCP);
@@ -264,6 +305,135 @@ fn peerClosedBehindInput(listener: tcp.Socket, port: u16) !void {
     try check(tcp.peerClosed(accepted));
 }
 
+fn parsed(text: []const u8, expected: []const u8) !void {
+    const address = tcp.Address.parse(text) orelse return error.TcpContractFailed;
+    var buffer: [tcp.Address.max_text]u8 = undefined;
+    try check(std.mem.eql(u8, try address.format(&buffer), expected));
+    try check(tcp.Address.eql(tcp.Address.parse(expected).?, address));
+}
+
+/// Accept one connection from a client of `endpoint` and return the peer
+/// address the server observed.
+fn acceptFrom(listener: tcp.Socket, endpoint: tcp.Endpoint) !tcp.Endpoint {
+    const client = try connectTo(endpoint);
+    defer tcp.close(client);
+    var none: [0]bool = .{};
+    try check(try ready(listener, &.{}, &none, &none));
+    const accepted = (try tcp.accept(listener)) orelse return error.AcceptNotReady;
+    defer tcp.close(accepted);
+    try check((try tcp.localEndpoint(accepted)).port == (try tcp.localPort(listener)));
+    return tcp.peerEndpoint(accepted);
+}
+
+/// Address text, wildcard and IPv6 listeners, the reported bound address
+/// and Windows exclusive binding. Returns whether IPv6 was exercised.
+fn addressing() !bool {
+    phase = "address text";
+    try parsed("0.0.0.0", "0.0.0.0");
+    try parsed("192.168.10.200", "192.168.10.200");
+    try parsed("::", "::");
+    try parsed("::1", "::1");
+    try parsed("[::1]", "::1");
+    try parsed("2001:0db8:0000:0000:0000:ff00:0042:8329", "2001:db8::ff00:42:8329");
+    try parsed("2001:db8:0:1:0:0:0:1", "2001:db8:0:1::1");
+    try parsed("1:0:0:2:0:0:0:3", "1:0:0:2::3");
+    try parsed("1:2:3:4:5:6:7:0", "1:2:3:4:5:6:7:0");
+    try parsed("1::", "1::");
+    try parsed("::ffff:192.0.2.1", "::ffff:192.0.2.1");
+    try parsed("fe80::1%7", "fe80::1%7");
+    for ([_][]const u8{ "", "1.2.3", "1.2.3.4.5", "256.0.0.1", "01.2.3.4", "1..2.3", "[1.2.3.4]", "1::2::3", ":1::", "1:2:3:4:5:6:7:8:9",
+        "12345::", "g::", "::1%", "1:2:3:4:5:6:7::8", "localhost", "*", "1:2:3:4:5:6:7:1.2.3.4", "1:", "1:2:3:4:5:6:7" }) |bad|
+        try check(tcp.Address.parse(bad) == null);
+    try check(tcp.Address.loopback_ipv4.isLoopback() and tcp.Address.parse("127.8.9.10").?.isLoopback());
+    try check(tcp.Address.loopback_ipv6.isLoopback() and tcp.Address.parse("::ffff:127.0.0.1").?.isLoopback());
+    try check(!tcp.Address.any_ipv4.isLoopback() and !tcp.Address.any_ipv6.isLoopback() and !tcp.Address.parse("10.0.0.1").?.isLoopback());
+    try check(tcp.Address.any_ipv4.isUnspecified() and tcp.Address.any_ipv6.isUnspecified() and !tcp.Address.loopback_ipv6.isUnspecified());
+    try check(std.mem.eql(u8, &(tcp.Address.parse("::ffff:10.1.2.3").?.ipv4Mapped().?), &[_]u8{ 10, 1, 2, 3 }));
+    var text: [tcp.Endpoint.max_text]u8 = undefined;
+    try check(std.mem.eql(u8, try (tcp.Endpoint{ .address = .loopback_ipv6, .port = 5432 }).format(&text), "[::1]:5432"));
+    try check(std.mem.eql(u8, try (tcp.Endpoint{ .address = .loopback_ipv4, .port = 0 }).format(&text), "127.0.0.1:0"));
+    var small: [4]u8 = undefined;
+    if (tcp.Address.parse("2001:db8::1").?.format(&small)) |_| return error.TcpContractFailed else |_| {}
+
+    phase = "wildcard IPv4 listener";
+    const wildcard = try tcp.listenOn(.any_ipv4, 0, .{});
+    defer tcp.close(wildcard);
+    const bound = try tcp.localEndpoint(wildcard);
+    try check(bound.address.eql(.any_ipv4) and bound.port != 0);
+    const seen = try acceptFrom(wildcard, .{ .address = .loopback_ipv4, .port = bound.port });
+    try check(seen.address.eql(.loopback_ipv4) and seen.port != 0);
+    // Windows (exclusive address use) and Linux refuse a more specific
+    // listener under a live wildcard; BSD SO_REUSEADDR permits it.
+    if (builtin.os.tag != .macos) {
+        phase = "specific bind under a wildcard listener";
+        if (tcp.listenOn(.loopback_ipv4, bound.port, .{})) |stolen| {
+            tcp.close(stolen);
+            return error.DuplicateBindAccepted;
+        } else |err| try check(err == error.BindFailed);
+    }
+    if (windows) {
+        phase = "exclusive address use";
+        var value: c_int = 0;
+        var len: c_int = @sizeOf(c_int);
+        try check(Win.getsockopt(wildcard, 0xffff, ~@as(c_int, 4), &value, &len) == 0 and value == 1);
+        // Without SO_EXCLUSIVEADDRUSE a SO_REUSEADDR socket could bind the
+        // exact address and port of a live listener and take its connections.
+        const intruder = Win.socket(2, 1, 6);
+        try check(intruder != tcp.invalid_socket);
+        defer tcp.close(intruder);
+        const reuse: c_int = 1;
+        try check(Win.setsockopt(intruder, 0xffff, 4, &reuse, @sizeOf(c_int)) == 0);
+        const any: Win.Address = .{ .port = wirePort(bound.port), .addr = 0 };
+        try check(Win.bind(intruder, @ptrCast(&any), @sizeOf(Win.Address)) != 0);
+        const code = Win.WSAGetLastError();
+        try check(code == 10048 or code == 10013);
+    }
+
+    phase = "IPv6 availability";
+    const v6 = tcp.listenOn(.loopback_ipv6, 0, .{}) catch |err| {
+        // Hosts without IPv6 (some containers) report it explicitly.
+        try check(err == error.AddressUnavailable);
+        return false;
+    };
+    defer tcp.close(v6);
+    phase = "IPv6 loopback listener";
+    const v6_bound = try tcp.localEndpoint(v6);
+    try check(v6_bound.address.eql(.loopback_ipv6) and v6_bound.port != 0);
+    try check(std.mem.startsWith(u8, try v6_bound.format(&text), "[::1]:"));
+    try check((try acceptFrom(v6, v6_bound)).address.eql(.loopback_ipv6));
+    phase = "IPv6 duplicate bind";
+    if (tcp.listenOn(.loopback_ipv6, v6_bound.port, .{})) |duplicate| {
+        tcp.close(duplicate);
+        return error.DuplicateBindAccepted;
+    } else |err| try check(err == error.BindFailed);
+
+    phase = "IPv6-only wildcard beside the IPv4 wildcard";
+    // PostgreSQL's listen_addresses = '*' shape: 0.0.0.0 and :: on one port.
+    const v6_any = try tcp.listenOn(.any_ipv6, bound.port, .{ .ipv6_only = true });
+    defer tcp.close(v6_any);
+    try check((try tcp.localEndpoint(v6_any)).address.eql(.any_ipv6));
+    try check((try acceptFrom(v6_any, .{ .address = .loopback_ipv6, .port = bound.port })).address.eql(.loopback_ipv6));
+    try check((try acceptFrom(wildcard, .{ .address = .loopback_ipv4, .port = bound.port })).address.eql(.loopback_ipv4));
+
+    phase = "dual-stack wildcard";
+    const dual = try tcp.listenOn(.any_ipv6, 0, .{ .ipv6_only = false });
+    defer tcp.close(dual);
+    const dual_port = try tcp.localPort(dual);
+    const mapped = try acceptFrom(dual, .{ .address = .loopback_ipv4, .port = dual_port });
+    try check(mapped.address.family == .ipv6 and mapped.address.isLoopback());
+    try check(std.mem.eql(u8, &(mapped.address.ipv4Mapped() orelse return error.TcpContractFailed), &[_]u8{ 127, 0, 0, 1 }));
+    try check((try acceptFrom(dual, .{ .address = .loopback_ipv6, .port = dual_port })).address.eql(.loopback_ipv6));
+    // BSD SO_REUSEADDR rules are looser; Windows and Linux reserve both families.
+    if (builtin.os.tag != .macos) {
+        phase = "dual-stack wildcard holds the IPv4 port";
+        if (tcp.listenOn(.any_ipv4, dual_port, .{})) |stolen| {
+            tcp.close(stolen);
+            return error.DuplicateBindAccepted;
+        } else |err| try check(err == error.BindFailed);
+    }
+    return true;
+}
+
 pub fn main(init: std.process.Init) !void {
     report_io = init.io;
     try tcp.init();
@@ -349,7 +519,8 @@ pub fn main(init: std.process.Init) !void {
     tcp.close(tcp.invalid_socket);
     try backpressure(listener, port);
     try largeWait(listener, port);
+    const ipv6 = try addressing();
     var report_buf: [160]u8 = undefined;
-    const report = try std.fmt.bufPrint(&report_buf, "{{\"suite\":\"tcp_server\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
+    const report = try std.fmt.bufPrint(&report_buf, "{{\"suite\":\"tcp_server\",\"pass\":true,\"assertions\":{d},\"ipv6\":{}}}\n", .{ assertions, ipv6 });
     try std.Io.File.stdout().writeStreamingAll(init.io, report);
 }

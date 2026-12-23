@@ -8,7 +8,7 @@ fn row(source:[]const u8,oid:u32,wanted:?[]const u8) !void {
     try check(result.row_count==1 and result.column_count==1);
     if(sql.typeOid(result.column_types[0])!=oid)std.debug.print("{s}: type {d}, expected {d}\n",.{source,sql.typeOid(result.column_types[0]),oid});
     try check(sql.typeOid(result.column_types[0])==oid);
-    const cell=&result.rows[0].cells[0];
+    const cell=&result.row(0)[0];
     if(wanted)|text| {
         try check(switch(oid){21,23,20,26=>cell.*==.integer,700=>cell.*==.float4,701=>cell.*==.float8,1700=>cell.*==.numeric,19,25=>cell.*==.text,1082=>cell.*==.date,1114=>cell.*==.timestamp,1184=>cell.*==.timestamptz,else=>false});
         var buffer:[DB.Io.format_bytes]u8=undefined;
@@ -48,7 +48,7 @@ pub fn main(init:std.process.Init) !void {
     try row("SELECT 17",23,"17");
     const before=result;
     if(db.execute("SELECT NULLIF(1::real,1/0::float8)",&result)) |_|return error.ErrorSuppressed else |err|try check(err==error.DivisionByZero);
-    try check(result.row_count==before.row_count and result.column_types[0]==before.column_types[0] and result.rows[0].cells[0].integer==17);
+    try check(result.row_count==before.row_count and result.column_types[0]==before.column_types[0] and result.row(0)[0].integer==17);
     var buffer:[128]u8=undefined;
     const report=try std.fmt.bufPrint(&buffer,"{{\"suite\":\"sql-nullif-types\",\"pass\":true,\"assertions\":{d}}}\n",.{assertions});
     try std.Io.File.stdout().writeStreamingAll(init.io,report);

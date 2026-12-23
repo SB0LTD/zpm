@@ -194,14 +194,14 @@ fn checkReencode() !void {
     const codec = spread.scan_codec[1];
     try check(codec.width == minimalWidth(codec.low, codec.high) and codec.reencodes <= 3 + 8 + 16 + 32);
     try exec("SELECT SUM(v), MIN(v), MAX(v) FROM spread");
-    try check(integerOf(&result.rows[0].cells[0]) == expected_sum);
+    try check(integerOf(&result.row(0)[0]) == expected_sum);
     // Raw i64 beyond any narrow width, then exact again.
     try exec("INSERT INTO spread VALUES (5000, 1099511627776), (5001, -9223372036854775807)");
     expected_sum += 1099511627776 - 9223372036854775807;
     try check(table(7).scan_codec[1].width == 8);
     try exec("SELECT SUM(v), MIN(v), MAX(v) FROM spread");
-    try check(integerOf(&result.rows[0].cells[0]) == expected_sum);
-    try check(integerOf(&result.rows[0].cells[1]) == -9223372036854775807 and integerOf(&result.rows[0].cells[2]) == 1099511627776);
+    try check(integerOf(&result.row(0)[0]) == expected_sum);
+    try check(integerOf(&result.row(0)[1]) == -9223372036854775807 and integerOf(&result.row(0)[2]) == 1099511627776);
     for (0..table(7).scan_high) |slot| {
         if (!live(table(7), slot)) continue;
         const id = Db.scanValue(table(7), 0, slot);
@@ -266,7 +266,7 @@ fn oracleS1() !void {
     const order = [_]usize{ 5, 3, 1, 2, 4 }; // Central, East, North, South, West
     try check(result.row_count == 5);
     for (order, 0..) |region, row| {
-        const cells = result.rows[row].cells;
+        const cells = result.row(row);
         try check(std.mem.eql(u8, textOf(&cells[0]).?, regions[region - 1]));
         try check(integerOf(&cells[1]) == rows[region] and integerOf(&cells[2]) == units[region] and integerOf(&cells[3]) == revenue[region]);
     }
@@ -296,7 +296,7 @@ fn oracleS2() !void {
         const category = row + 1; // 'Category 01' .. 'Category 20' sort by id
         var distinct: i64 = 0;
         for (seen[category]) |word| distinct += @popCount(word);
-        const cells = result.rows[row].cells;
+        const cells = result.row(row);
         try check(integerOf(&cells[1]) == rows[category] and integerOf(&cells[2]) == distinct and integerOf(&cells[3]) == revenue[category]);
     }
 }
@@ -319,9 +319,9 @@ fn oracleS3() !void {
     try check(result.row_count == 10);
     var previous: i128 = std.math.maxInt(i128);
     var previous_key: i128 = 0;
-    for (result.rows[0..10]) |row| {
-        const key: usize = @intCast(integerOf(&row.cells[0]));
-        try check(integerOf(&row.cells[1]) == units[key] and integerOf(&row.cells[2]) == revenue[key]);
+    for (0..10) |row_index| {
+        const key: usize = @intCast(integerOf(&result.row(row_index)[0]));
+        try check(integerOf(&result.row(row_index)[1]) == units[key] and integerOf(&result.row(row_index)[2]) == revenue[key]);
         try check(revenue[key] < previous or (revenue[key] == previous and key > previous_key));
         // Nothing outside the top ten beats the tenth row.
         previous = revenue[key];
@@ -353,7 +353,7 @@ fn oracleS4() !void {
     try check(result.row_count == 20);
     for (0..20) |row| {
         const segment = row / 4; // NULL sorts last; segments are in name order
-        const cells = result.rows[row].cells;
+        const cells = result.row(row);
         if (segment < 4) try check(std.mem.eql(u8, textOf(&cells[0]).?, segments[segment])) else try check(textOf(&cells[0]) == null);
         try check(integerOf(&cells[1]) == @as(i128, @intCast(row % 4)) * 5);
         try check(integerOf(&cells[2]) == rows[segment][row % 4] and integerOf(&cells[3]) == revenue[segment][row % 4]);
@@ -389,7 +389,7 @@ fn oracleS5(threshold: i64) !void {
     var row: usize = 0;
     for (0..5) |segment| {
         if (customers[segment] == 0) continue;
-        const cells = result.rows[row].cells;
+        const cells = result.row(row);
         if (segment < 4) try check(std.mem.eql(u8, textOf(&cells[0]).?, segments[segment])) else try check(textOf(&cells[0]) == null);
         try check(integerOf(&cells[1]) == customers[segment] and integerOf(&cells[2]) == sales_count[segment] and integerOf(&cells[3]) == best[segment]);
         row += 1;
@@ -423,7 +423,7 @@ fn oracleS6(store_id: i64, first_day: i64, last_day: i64) !void {
     var row: usize = 0;
     for (1..21) |category| {
         if (rows[category] == 0) continue;
-        const cells = result.rows[row].cells;
+        const cells = result.row(row);
         try check(integerOf(&cells[1]) == rows[category] and integerOf(&cells[2]) == units[category] and integerOf(&cells[3]) == revenue[category]);
         row += 1;
     }
@@ -439,7 +439,7 @@ fn oracleFilter(group: i64, floor: i64) !void {
     var row: usize = 0;
     for (0..t.scan_high) |slot| {
         if (!live(t, slot) or grp.get(slot) != group or val.get(slot) <= floor) continue;
-        const cells = result.rows[row].cells;
+        const cells = result.row(row);
         try check(integerOf(&cells[0]) == Db.scanValue(t, 0, slot) and integerOf(&cells[1]) == val.get(slot));
         row += 1;
     }
@@ -518,20 +518,20 @@ fn checkAggregateThreshold() !void {
     try exec(prefix ++ "s.id + 0 * (s.id / 1) <> -1" ++ suffix);
     const rows = result.row_count;
     try check(rows == 5 and db.workspace.query.stream_stats.nested_factor_plans == 0);
-    for (expected_groups[0..rows], result.rows[0..rows]) |*expected, row| @memcpy(expected[0..4], row.cells[0..4]);
+    for (expected_groups[0..rows], 0..rows) |*expected, row_index| @memcpy(expected[0..4], result.row(row_index)[0..4]);
     try exec(prefix ++ "s.id <> -1" ++ suffix);
     try check(result.row_count == rows and db.workspace.query.stream_stats.nested_factor_plans == 1);
     try check(db.workspace.query.stream_stats.rows == @as(usize, @intCast(table(0).summary.rows)));
-    for (expected_groups[0..rows], result.rows[0..rows]) |*expected, *row| {
-        for (expected[0..4], row.cells[0..4]) |*a, *b| try check(Db.compareCells(a, b) == 0);
+    for (expected_groups[0..rows], 0..rows) |*expected, row_index| {
+        for (expected[0..4], result.row(row_index)[0..4]) |*a, *b| try check(Db.compareCells(a, b) == 0);
     }
     try exec("WITH t AS (SELECT s.customer_id, SUM(s.amount_cents) AS total FROM sales s GROUP BY s.customer_id) " ++
         "SELECT cu.segment, COUNT(*), SUM(t.total), MAX(t.total) FROM t JOIN customers cu ON cu.id=t.customer_id " ++
         "WHERE (SELECT AVG(t2.total) FROM t t2) < t.total GROUP BY cu.segment ORDER BY cu.segment NULLS FIRST");
     try check(result.row_count == rows and db.workspace.query.stream_stats.nested_factor_plans == 1);
     try check(db.workspace.query.stream_stats.rows == @as(usize, @intCast(table(0).summary.rows)));
-    for (expected_groups[0..rows], result.rows[0..rows]) |*expected, *row| {
-        for (expected[0..4], row.cells[0..4]) |*a, *b| try check(Db.compareCells(a, b) == 0);
+    for (expected_groups[0..rows], 0..rows) |*expected, row_index| {
+        for (expected[0..4], result.row(row_index)[0..4]) |*a, *b| try check(Db.compareCells(a, b) == 0);
     }
 }
 
@@ -544,12 +544,12 @@ fn checkMembershipFold() !void {
     try exec(prefix ++ "s.product_id + 0 * (s.product_id / 1)" ++ suffix);
     const rows = result.row_count;
     try check(rows == 5 and db.workspace.query.stream_stats.factor_plans == 0);
-    for (expected_groups[0..rows], result.rows[0..rows]) |*expected, row| @memcpy(expected[0..3], row.cells[0..3]);
+    for (expected_groups[0..rows], 0..rows) |*expected, row_index| @memcpy(expected[0..3], result.row(row_index)[0..3]);
     try exec(prefix ++ "s.product_id" ++ suffix);
     try check(result.row_count == rows and db.workspace.query.stream_stats.factor_plans == 1);
     try check(db.workspace.query.stream_stats.membership_projection_rows == customer_count);
-    for (expected_groups[0..rows], result.rows[0..rows]) |*expected, *row| {
-        for (expected[0..3], row.cells[0..3]) |*a, *b| try check(Db.compareCells(a, b) == 0);
+    for (expected_groups[0..rows], 0..rows) |*expected, row_index| {
+        for (expected[0..3], result.row(row_index)[0..3]) |*a, *b| try check(Db.compareCells(a, b) == 0);
     }
     try exec("SELECT st.region_id, COUNT(*) FROM sales s JOIN stores st ON st.id=s.store_id WHERE s.id<0 " ++
         "AND s.product_id IN (SELECT 1 / (p.id - p.id) FROM products p) GROUP BY st.region_id");
@@ -563,17 +563,17 @@ fn checkMembershipAntijoin() !void {
     try exec(prefix ++ "id + 0 * (id / 1)" ++ separator ++ "id + 0 * (id / 1)" ++ suffix);
     const rows = result.row_count;
     try check(rows == 5 and db.workspace.query.stream_stats.membership_projection_rows == 0);
-    for (expected_groups[0..rows], result.rows[0..rows]) |*expected, row| @memcpy(expected[0..2], row.cells[0..2]);
+    for (expected_groups[0..rows], 0..rows) |*expected, row_index| @memcpy(expected[0..2], result.row(row_index)[0..2]);
     try exec(prefix ++ "id" ++ separator ++ "id" ++ suffix);
     try check(result.row_count == rows and db.workspace.query.stream_stats.membership_projection_rows == 2 * @as(usize, @intCast(table(0).summary.rows)));
-    for (expected_groups[0..rows], result.rows[0..rows]) |*expected, *row| {
-        for (expected[0..2], row.cells[0..2]) |*a, *b| try check(Db.compareCells(a, b) == 0);
+    for (expected_groups[0..rows], 0..rows) |*expected, row_index| {
+        for (expected[0..2], result.row(row_index)[0..2]) |*a, *b| try check(Db.compareCells(a, b) == 0);
     }
     try exec("SELECT COUNT(*) FROM customers WHERE id NOT IN (SELECT g FROM in_nulls)");
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == 0);
+    try check(result.row_count == 1 and result.row(0)[0].integer == 0);
     try check(db.workspace.query.stream_stats.membership_projection_rows == 3000);
     try exec("SELECT COUNT(*) FROM customers WHERE id NOT IN (SELECT g FROM in_nulls WHERE id < 0)");
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == customer_count);
+    try check(result.row_count == 1 and result.row(0)[0].integer == customer_count);
     try check(db.workspace.query.stream_stats.membership_projection_rows == 3000);
 }
 
@@ -601,14 +601,14 @@ fn checkDimensionTuples() !void {
         try check(db.workspace.query.stream_stats.dimension_group_plans == 0 and db.workspace.query.stream_stats.dimension_distinct_plans == 0);
         const rows = result.row_count;
         try check(rows != 0 and rows <= expected_groups.len);
-        for (expected_groups[0..rows], result.rows[0..rows]) |*expected, row| @memcpy(expected, row.cells[0..5]);
+        for (expected_groups[0..rows], 0..rows) |*expected, row_index| @memcpy(expected, result.row(row_index)[0..5]);
         try exec(pair[0]);
         const stats = db.workspace.query.stream_stats;
         try check(if (index == 1) stats.dimension_distinct_plans == 1 else stats.dimension_group_plans == 1);
         if (index == 3) try check(stats.projected_maps == 1 and stats.dimension_probes == 0);
         try check(result.row_count == rows);
-        for (expected_groups[0..rows], result.rows[0..rows]) |*expected, *row| {
-            for (expected, row.cells[0..5]) |*a, *b| try check(Db.compareCells(a, b) == 0);
+        for (expected_groups[0..rows], 0..rows) |*expected, row_index| {
+            for (expected, result.row(row_index)[0..5]) |*a, *b| try check(Db.compareCells(a, b) == 0);
         }
     }
 }
@@ -625,7 +625,7 @@ fn checkIndependentDimensions(dense: bool, comptime filter: []const u8, sparse: 
     try check(db.workspace.query.stream_stats.independent_dimension_plans == 0);
     const groups = result.row_count;
     try check(groups != 0 and groups <= independent_groups.len);
-    for (independent_groups[0..groups], result.rows[0..groups]) |*expected, row| @memcpy(expected, row.cells[0..8]);
+    for (independent_groups[0..groups], 0..groups) |*expected, row_index| @memcpy(expected, result.row(row_index)[0..8]);
     try exec(select ++ "WHERE s.id <> -1" ++ filter ++ group);
     const stats = db.workspace.query.stream_stats;
     if (stats.independent_dimension_plans != @intFromBool(dense) or result.row_count != groups) {
@@ -637,8 +637,8 @@ fn checkIndependentDimensions(dense: bool, comptime filter: []const u8, sparse: 
     try check(stats.independent_sparse_plans == @intFromBool(vector_gate));
     if (vector_gate) try check(stats.scan_bytes < table(0).scan_high * 3);
     try check(result.row_count == groups);
-    for (independent_groups[0..groups], result.rows[0..groups]) |*expected, *row| {
-        for (expected, row.cells[0..8]) |*want, *actual| try check(Db.compareCells(want, actual) == 0);
+    for (independent_groups[0..groups], 0..groups) |*expected, row_index| {
+        for (expected, result.row(row_index)[0..8]) |*want, *actual| try check(Db.compareCells(want, actual) == 0);
     }
 }
 
@@ -648,14 +648,14 @@ fn checkLateDistinct(dense: bool) !void {
     const tail = " GROUP BY p.id, c.name HAVING COUNT(*) >= 10 ORDER BY SUM(s.amount_cents) DESC,p.id LIMIT 5";
     try exec(columns ++ "s.id + 0 * (s.id / 1) <> -1" ++ tail);
     try check(result.row_count == 5);
-    for (independent_groups[0..5], result.rows[0..5]) |*expected, row| @memcpy(expected[0..6], row.cells[0..6]);
+    for (independent_groups[0..5], 0..5) |*expected, row_index| @memcpy(expected[0..6], result.row(row_index)[0..6]);
     try exec(columns ++ "s.id <> -1" ++ tail);
     const stats = db.workspace.query.stream_stats;
     try check(stats.late_distinct_plans == @intFromBool(dense));
     if (dense) try check(stats.distinct_bitmap_bytes < 16_000);
     try check(result.row_count == 5);
-    for (independent_groups[0..5], result.rows[0..5]) |*expected, *row| {
-        for (expected[0..6], row.cells[0..6]) |*want, *actual| try check(Db.compareCells(want, actual) == 0);
+    for (independent_groups[0..5], 0..5) |*expected, row_index| {
+        for (expected[0..6], result.row(row_index)[0..6]) |*want, *actual| try check(Db.compareCells(want, actual) == 0);
     }
     const order_distinct = " GROUP BY p.id, c.name ORDER BY COUNT(DISTINCT s.customer_id) DESC,p.id LIMIT 5";
     try exec(columns ++ "s.id <> -1" ++ order_distinct);
@@ -669,13 +669,13 @@ fn checkNarrowRangeFactor() !void {
     try exec(base ++ "s.quantity + 0 * (s.quantity / 1) >= 4 AND s.quantity < 7" ++ tail);
     const groups = result.row_count;
     try check(groups != 0 and groups <= independent_groups.len);
-    for (independent_groups[0..groups], result.rows[0..groups]) |*expected, row| @memcpy(expected[0..3], row.cells[0..3]);
+    for (independent_groups[0..groups], 0..groups) |*expected, row_index| @memcpy(expected[0..3], result.row(row_index)[0..3]);
     try exec(base ++ "s.id <> -1 AND s.quantity >= 4 AND s.quantity < 7" ++ tail);
     const scan = db.workspace.query.stream_stats;
     try check(scan.narrow_folds == 1 and scan.factor_selected_rows > 0 and scan.factor_selected_rows < table(0).scan_high);
     try check(result.row_count == groups);
-    for (independent_groups[0..groups], result.rows[0..groups]) |*expected, *row| {
-        for (expected[0..3], row.cells[0..3]) |*want, *actual| try check(Db.compareCells(want, actual) == 0);
+    for (independent_groups[0..groups], 0..groups) |*expected, row_index| {
+        for (expected[0..3], result.row(row_index)[0..3]) |*want, *actual| try check(Db.compareCells(want, actual) == 0);
     }
 
     const grouped = "SELECT store_id, SUM(amount_cents) FROM sales WHERE ";
@@ -683,11 +683,11 @@ fn checkNarrowRangeFactor() !void {
     try exec(grouped ++ "id + 0 * (id / 1) <> -1" ++ ordered);
     const stores = result.row_count;
     try check(stores > config.summary_groups and stores <= expected_groups.len);
-    for (expected_groups[0..stores], result.rows[0..stores]) |*expected, row| @memcpy(expected[0..2], row.cells[0..2]);
+    for (expected_groups[0..stores], 0..stores) |*expected, row_index| @memcpy(expected[0..2], result.row(row_index)[0..2]);
     try exec(grouped ++ "id <> -2" ++ ordered);
     try check(db.workspace.query.stream_stats.narrow_typed_group_plans == 1 and result.row_count == stores);
-    for (expected_groups[0..stores], result.rows[0..stores]) |*expected, *row| {
-        for (expected[0..2], row.cells[0..2]) |*want, *actual| try check(Db.compareCells(want, actual) == 0);
+    for (expected_groups[0..stores], 0..stores) |*expected, row_index| {
+        for (expected[0..2], result.row(row_index)[0..2]) |*want, *actual| try check(Db.compareCells(want, actual) == 0);
     }
 }
 
@@ -704,7 +704,7 @@ fn checkDimensionPivot(dense: bool, comptime reverse: bool) !void {
     try check(db.workspace.query.stream_stats.dimension_pivot_plans == 0);
     const groups = result.row_count;
     try check(groups != 0 and groups <= independent_groups.len);
-    for (independent_groups[0..groups], result.rows[0..groups]) |*expected, row| @memcpy(expected, row.cells[0..8]);
+    for (independent_groups[0..groups], 0..groups) |*expected, row_index| @memcpy(expected, result.row(row_index)[0..8]);
     try exec(prefix ++ joins ++ "WHERE s.id <> -1" ++ suffix);
     const stats = db.workspace.query.stream_stats;
     if (stats.dimension_pivot_plans != @intFromBool(dense)) {
@@ -712,8 +712,8 @@ fn checkDimensionPivot(dense: bool, comptime reverse: bool) !void {
     }
     try check(stats.dimension_pivot_plans == @intFromBool(dense));
     try check(result.row_count == groups);
-    for (independent_groups[0..groups], result.rows[0..groups]) |*expected, *row| {
-        for (expected, row.cells[0..8]) |*want, *actual| try check(Db.compareCells(want, actual) == 0);
+    for (independent_groups[0..groups], 0..groups) |*expected, row_index| {
+        for (expected, result.row(row_index)[0..8]) |*want, *actual| try check(Db.compareCells(want, actual) == 0);
     }
 }
 
@@ -731,7 +731,7 @@ fn projectedColumns(width: usize, group: i64, floor: i64) !void {
     var row: usize = 0;
     for (0..t.scan_high) |slot| {
         if (!live(t, slot) or grp.get(slot) != group or val.get(slot) <= floor) continue;
-        const cells = result.rows[row].cells;
+        const cells = result.row(row);
         try check(integerOf(&cells[0]) == Db.scanValue(t, 0, slot));
         if (width > 1) try check(integerOf(&cells[1]) == group);
         if (width > 2) try check(integerOf(&cells[2]) == val.get(slot));
@@ -766,7 +766,7 @@ fn checkListedRows(items: []const i64, negated: bool, floor: i64) !void {
     var row: usize = 0;
     for (0..t.scan_high) |slot| {
         if (!live(t, slot) or listed(items, grp.get(slot)) == negated or val.get(slot) <= floor) continue;
-        const cells = result.rows[row].cells;
+        const cells = result.row(row);
         try check(integerOf(&cells[0]) == Db.scanValue(t, 0, slot) and integerOf(&cells[1]) == val.get(slot));
         row += 1;
     }
@@ -776,7 +776,7 @@ fn checkListedRows(items: []const i64, negated: bool, floor: i64) !void {
 fn countWhere(source: []const u8, expected: i64) !void {
     try exec(source);
     try check(db.workspace.query.stream_stats.compact_plans == 1);
-    try check(result.row_count == 1 and integerOf(&result.rows[0].cells[0]) == expected);
+    try check(result.row_count == 1 and integerOf(&result.row(0)[0]) == expected);
 }
 
 /// Per-region rows and revenue of the facts whose discount is in (or not in)
@@ -802,7 +802,7 @@ fn regionsWhere(source: []const u8, items: []const i64, negated: bool) !void {
     var row: usize = 0;
     for (order) |region| {
         if (rows[region] == 0) continue;
-        const cells = result.rows[row].cells;
+        const cells = result.row(row);
         try check(std.mem.eql(u8, textOf(&cells[0]).?, regions[region - 1]));
         try check(integerOf(&cells[1]) == rows[region] and integerOf(&cells[2]) == revenue[region]);
         row += 1;
@@ -839,7 +839,7 @@ fn customersWhere(source: []const u8, items: []const i64, negated: bool) !void {
     var row: usize = 0;
     for (0..5) |segment| {
         if (customers[segment] == 0) continue;
-        const cells = result.rows[row].cells;
+        const cells = result.row(row);
         if (segment < 4) try check(std.mem.eql(u8, textOf(&cells[0]).?, segments[segment])) else try check(textOf(&cells[0]) == null);
         try check(integerOf(&cells[1]) == customers[segment] and integerOf(&cells[2]) == sales_count[segment] and integerOf(&cells[3]) == revenue[segment]);
         row += 1;
@@ -883,9 +883,9 @@ fn inListCases() !void {
     try exec("PREPARE count_above(int) AS SELECT COUNT(*) FROM t_filter WHERE $1 < val");
     try exec("EXECUTE count_above(990000)");
     try check(db.workspace.query.stream_stats.compact_plans == 1);
-    try check(result.row_count == 1 and integerOf(&result.rows[0].cells[0]) == above);
+    try check(result.row_count == 1 and integerOf(&result.row(0)[0]) == above);
     try exec("EXECUTE count_above(NULL)");
-    try check(result.row_count == 1 and integerOf(&result.rows[0].cells[0]) == 0);
+    try check(result.row_count == 1 and integerOf(&result.row(0)[0]) == 0);
     try exec("DEALLOCATE count_above");
 
     try regionsWhere("SELECT r.name, COUNT(*), SUM(s.amount_cents) FROM sales s JOIN stores st ON st.id = s.store_id JOIN regions r ON r.id = st.region_id WHERE s.discount_pct IN (0, 10) GROUP BY r.name ORDER BY r.name", &.{ 0, 10 }, false);
@@ -930,7 +930,7 @@ fn oracleTopN(descending: bool) !void {
     }
     try check(result.row_count == count);
     for (best[0..count], 0..) |slot, row| {
-        const cells = result.rows[row].cells;
+        const cells = result.row(row);
         try check(integerOf(&cells[0]) == Db.scanValue(t, 0, slot) and integerOf(&cells[1]) == val.get(slot));
     }
 }

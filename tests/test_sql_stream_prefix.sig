@@ -43,9 +43,9 @@ fn model(store:i64,changed:bool,own:bool,op:Op) !void {
     for(0..4) |group| {
         if(counts[group]==0) continue;
         try check(at<result.row_count);
-        try check(std.mem.eql(u8,result.rows[at].cells[0].text.slice(),try std.fmt.bufPrint(&label,"c{d}",.{group})));
-        try check(result.rows[at].cells[1].integer==counts[group]);
-        try check(result.rows[at].cells[2].integer==sums[group]);at+=1;
+        try check(std.mem.eql(u8,result.row(at)[0].text.slice(),try std.fmt.bufPrint(&label,"c{d}",.{group})));
+        try check(result.row(at)[1].integer==counts[group]);
+        try check(result.row(at)[2].integer==sums[group]);at+=1;
     }
     try check(result.row_count==at);
 }
@@ -63,18 +63,18 @@ fn rejected(text:[]const u8,expected:sql.Error) !void {
         try check(err==expected);
     }
     try check(result.row_count==before.row_count and result.column_count==before.column_count);
-    for(0..before.row_count) |row| for(0..before.column_count) |column| try check(DB.compareCells(&before.rows[row].cells[column],&result.rows[row].cells[column])==0);
+    for(0..before.row_count) |row| for(0..before.column_count) |column| try check(DB.compareCells(&before.row(row)[column],&result.row(row)[column])==0);
 }
 const date_query="SELECT id-id,MIN(day),MAX(day),COUNT(day),COUNT(*) FROM facts GROUP BY id-id";
 fn equalResult(expected:*const DB.Result) !void {
     try check(result.row_count==expected.row_count and result.column_count==expected.column_count);
     for(0..expected.row_count) |row| for(0..expected.column_count) |column|
-        try check(DB.compareCells(&expected.rows[row].cells[column],&result.rows[row].cells[column])==0);
+        try check(DB.compareCells(&expected.row(row)[column],&result.row(row)[column])==0);
 }
 fn dateProjection(expected_gathered:usize) !void {
     try database.execute(date_query,&result);
     try check(database.workspace.query.stream_stats.gathered_rows==expected_gathered);
-    try check(result.rows[0].cells[1]==.date and result.rows[0].cells[2]==.date);
+    try check(result.row(0)[1]==.date and result.row(0)[2]==.date);
     const expected=result;
     const valid=database.tables[0].summary.valid;database.tables[0].summary.valid=false;
     defer database.tables[0].summary.valid=valid;
@@ -108,19 +108,19 @@ pub fn main() !void {
     }
     buffer[literal_at]=')';literal_at+=1;try database.execute(buffer[0..literal_at],&result);
     var literal_expected:i64=0;for(0..n) |i| if(i%12<5) {literal_expected+=1;};
-    try check(result.row_count==1 and result.rows[0].cells[0].integer==literal_expected);
+    try check(result.row_count==1 and result.row(0)[0].integer==literal_expected);
     // Literal input validation already happens at binding, even behind FALSE.
     try rejected("SELECT COUNT(*) FROM facts WHERE store=999 AND day>DATE 'invalid'",error.InvalidDatetimeFormat);
     try rejected("SELECT COUNT(*) FROM facts WHERE store=0 AND day>DATE 'invalid'",error.InvalidDatetimeFormat);
     // A computed text-to-date cast is not prevalidated and must stay lazy.
     try database.execute("SELECT COUNT(*) FROM facts WHERE store=999 AND day>CAST(CAST('invalid' AS TEXT) AS DATE)",&result);
-    try check(result.rows[0].cells[0].integer==0);
+    try check(result.row(0)[0].integer==0);
     try rejected("SELECT COUNT(*) FROM facts WHERE store=0 AND day>CAST(CAST('invalid' AS TEXT) AS DATE)",error.InvalidDatetimeFormat);
     var implicit_control:sql.ExecutionControl=.{};database.session.control=&implicit_control;
     try database.execute("SELECT COUNT(*) FROM facts WHERE day>='2025-03-01' AND day<='2025-08-31'",&result);database.session.control=null;
     std.debug.print("literal-work implicit used={d}\n",.{implicit_control.used});
     var implicit_expected:i64=0;for(0..n) |i| if(i%12>=2 and i%12<=7) {implicit_expected+=1;};
-    try check(result.rows[0].cells[0].integer==implicit_expected);
+    try check(result.row(0)[0].integer==implicit_expected);
     for(0..8) |store| {
         var literal_control:sql.ExecutionControl=.{};database.session.control=&literal_control;
         try database.execute(try std.fmt.bufPrint(&buffer,query,.{store}),&result);
@@ -158,17 +158,17 @@ pub fn main() !void {
         const source=try std.fmt.bufPrint(&buffer,"SELECT COUNT(*) FROM facts f JOIN products p ON p.id=f.product JOIN categories c ON c.id=p.category WHERE f.store=3 AND f.day{s}DATE '2025-06-15'",.{symbols[index]});
         try database.execute(source,&result);var expected:i64=0;
         for(0..n) |i| if(i%8==3 and i%17!=0 and i%31!=0 and matches(@intCast(i%12+1),6,op)) {expected+=1;};
-        try check(result.row_count==1 and result.rows[0].cells[0].integer==expected);
+        try check(result.row_count==1 and result.row(0)[0].integer==expected);
     }
     try database.execute("SELECT c.label,COUNT(*),SUM(f.amount) FROM facts f JOIN products p ON p.id=f.product JOIN categories c ON c.id=p.category WHERE f.store>=0 AND f.day BETWEEN DATE '2025-03-01' AND DATE '2025-08-31' GROUP BY c.label ORDER BY c.label",&result);
     try model(0,false,false,.ge);try check(database.workspace.query.stream_stats.prefix_rejected==0);
     // A rejected leading conjunct must retain SQL's error short-circuit. A
     // computed leading operand must never be moved past a later false guard.
     const protected="SELECT COUNT(*) FROM facts f JOIN products p ON p.id=f.product JOIN categories c ON c.id=p.category WHERE f.store=99 AND 10/(f.amount-f.amount)>0";
-    try database.execute(protected,&result);try check(result.rows[0].cells[0].integer==0);
+    try database.execute(protected,&result);try check(result.row(0)[0].integer==0);
     try check(database.workspace.query.stream_stats.dimension_probes==0);
     const cascade_protected="SELECT COUNT(*) FROM facts f JOIN products p ON p.id=f.product JOIN categories c ON c.id=p.category WHERE f.store=0 AND f.day<DATE '1900-01-01' AND 10/(f.amount-f.amount)>0";
-    try database.execute(cascade_protected,&result);try check(result.rows[0].cells[0].integer==0);
+    try database.execute(cascade_protected,&result);try check(result.row(0)[0].integer==0);
     try rejected("SELECT COUNT(*) FROM facts f JOIN products p ON p.id=f.product JOIN categories c ON c.id=p.category WHERE f.store=0 AND 10/(f.amount-f.amount)>0 AND f.day<DATE '1900-01-01'",error.DivisionByZero);
     try database.execute("UPDATE facts SET day=NULL WHERE id=8",&result);
     try rejected(cascade_protected,error.DivisionByZero);
@@ -238,9 +238,9 @@ pub fn main() !void {
     }
     try check(result.row_count==4);
     for(0..4) |i| {
-        try check(result.rows[i].cells[1]==.numeric and result.rows[i].cells[2]==.numeric);
-        try check(result.rows[i].cells[1].numeric.coef()==expected_counts[i]);
-        try check(result.rows[i].cells[2].numeric.coef()==expected_sums[i]);
+        try check(result.row(i)[1]==.numeric and result.row(i)[2]==.numeric);
+        try check(result.row(i)[1].numeric.coef()==expected_counts[i]);
+        try check(result.row(i)[2].numeric.coef()==expected_sums[i]);
     }
     std.debug.print("plan-local gathered={d} expected={d}\n",.{database.workspace.query.stream_stats.gathered_rows,n-1});
     try check(database.workspace.query.stream_stats.gathered_rows==n-1);
@@ -256,8 +256,8 @@ pub fn main() !void {
         signed_sum+=if(positive) amount else -amount;
         if(i%17==0 or (i%31!=0 and i%16<=3)) filtered_sum+=amount;
     }
-    try check(result.row_count==1 and std.mem.eql(u8,result.rows[0].cells[0].text.slice(),"c0"));
-    try check(result.rows[0].cells[1].integer==signed_sum and result.rows[0].cells[2].integer==filtered_sum);
+    try check(result.row_count==1 and std.mem.eql(u8,result.row(0)[0].text.slice(),"c0"));
+    try check(result.row(0)[1].integer==signed_sum and result.row(0)[2].integer==filtered_sum);
     try check(database.workspace.query.stream_stats.gathered_rows==n-1);
     // DATE projection reconstructs the exact typed Cell, rather than returning
     // an integer with the same payload or fetching a full inline version.
@@ -270,7 +270,7 @@ pub fn main() !void {
     const date_writer=try database.begin();
     try database.statement(date_writer,"UPDATE facts SET day=DATE '2200-12-31' WHERE id=4",&result,.{});
     try database.statement(date_writer,date_query,&result,.{});
-    try check(database.workspace.query.stream_stats.gathered_rows==0 and DB.compareCells(&result.rows[0].cells[2],&committed_dates.rows[0].cells[2])>0);
+    try check(database.workspace.query.stream_stats.gathered_rows==0 and DB.compareCells(&result.row(0)[2],&committed_dates.row(0)[2])>0);
     database.abort(date_writer);try dateProjection(n-1);try equalResult(&committed_dates);
     date_before_flush=DB.scanValue(&database.tables[0],3,4);
     var used:usize=0;

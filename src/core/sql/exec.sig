@@ -48,7 +48,9 @@ pub fn Exec(comptime config: types.Config) type {
         pub const work_rows = types.workRows(config);
         pub const work_cells = work_rows * 2 * config.columns;
         pub const work_refs = work_rows * 4 * (config.relations + 4);
-        const integer_topk_capacity = if (config.external_workspace) 256 else types.workRows(config);
+        /// Integer top-K entries kept in the frame; larger OFFSET + LIMIT
+        /// take workspace cells (integerTopKSpill).
+        const integer_topk_capacity: usize = @min(256, types.workRows(config));
         const absent: u32 = 0xffffffff;
         /// projectedDimensionMap memo markers (never cell indices).
         const unresolved_label: u32 = 0xfffffffe;
@@ -67,7 +69,23 @@ pub fn Exec(comptime config: types.Config) type {
 
         const Tuples = struct { start: u32, count: u32, width: u32 };
         // A tuple keeps its sources live together while expressions evaluate.
-        const TupleRows = [config.relations]S.VersionRowScratch;
+        // Integral versions decode into these rows: workspace cells taken from
+        // the top for the holder's call (Work.takeRows), each row as wide as
+        // the widest table, so no frame holds a config.columns-sized row.
+        // Dense versions are lent in place and builds without integral banks
+        // take nothing.
+        const TupleRows = struct {
+            cells: []V.Cell = &.{},
+            width: usize = 0,
+            /// The workspace cell the rows start at.
+            at: usize = 0,
+
+            /// Empty (width 0) when nothing was taken.
+            fn get(self: *const TupleRows, index: usize) []V.Cell {
+                return self.cells[index * self.width ..][0..self.width];
+            }
+        };
+        const RowHole = struct { at: usize, len: usize };
 
         const CteRun = struct {
             state: enum { idle, iterating, done } = .idle,
@@ -416,6 +434,11 @@ pub fn Exec(comptime config: types.Config) type {
         /// materialized CTEs and uncorrelated subquery results are copied
         /// to the top and live for the statement.
         pub const Work = struct {
+            /// Rows a single-table SELECT can hold before ordering and
+            /// returning them (selectMode's matched-row capacity).
+            pub fn matchedCapacity(self: *const Work) usize {
+                return if (config.external_workspace) @min(self.refs.len / 2, self.cells.len / (2 * types.workRowCells(config))) else types.workRows(config);
+            }
             cells: if (config.external_workspace) []V.Cell else [work_cells]V.Cell = if (config.external_workspace) &.{} else undefined,
             cell_low: usize = 0,
             cell_high: usize = if (config.external_workspace) 0 else work_cells,
@@ -479,6 +502,56 @@ pub fn Exec(comptime config: types.Config) type {
             part_cells: [2]usize = .{ 0, 0 },
             part_refs: [2]usize = .{ 0, 0 },
             part_blocks: u8 = 0,
+            /// TupleRows given back while something kept cells below them
+            /// (persisted results): reused by the next takeRows of that size.
+            row_holes: [if (S.integral_enabled or S.compact_enabled) 8 else 0]RowHole = undefined,
+            row_hole_count: u8 = 0,
+
+            /// `count` decoded rows of the widest table's width from the top of
+            /// the workspace (TupleRows), given back with giveRows in reverse
+            /// order of taking (a defer right after the take).
+            fn takeRows(self: *Work, tables: []const S.Table, count: usize) Error!TupleRows {
+                return self.takeRowsIf(S.integral_enabled, tables, count);
+            }
+
+            /// takeRows where the build needs the rows (`enabled`), else none.
+            fn takeRowsIf(self: *Work, comptime enabled: bool, tables: []const S.Table, count: usize) Error!TupleRows {
+                if (comptime !enabled) return .{};
+                var width: usize = 0;
+                for (tables) |*table| width = @max(width, table.column_count);
+                const total = count * width;
+                if (total == 0) return .{};
+                var index: usize = 0;
+                while (index < self.row_hole_count) : (index += 1) {
+                    const hole = self.row_holes[index];
+                    // A hole below the top went back to the free cells.
+                    if (hole.at < self.cell_high) {
+                        self.row_hole_count -= 1;
+                        self.row_holes[index] = self.row_holes[self.row_hole_count];
+                        index -%= 1;
+                        continue;
+                    }
+                    if (hole.len != total) continue;
+                    self.row_hole_count -= 1;
+                    self.row_holes[index] = self.row_holes[self.row_hole_count];
+                    return .{ .cells = self.cells[hole.at..][0..total], .width = width, .at = hole.at };
+                }
+                if (self.cell_high - self.cell_low < total) return self.short(.work_cells);
+                self.cell_high -= total;
+                return .{ .cells = self.cells[self.cell_high..][0..total], .width = width, .at = self.cell_high };
+            }
+
+            fn giveRows(self: *Work, rows: *const TupleRows) void {
+                if (comptime !S.integral_enabled and !S.compact_enabled) return;
+                if (rows.cells.len == 0) return;
+                if (self.cell_high == rows.at) {
+                    self.cell_high += rows.cells.len;
+                    return;
+                }
+                if (rows.at < self.cell_high or self.row_hole_count == self.row_holes.len) return;
+                self.row_holes[self.row_hole_count] = .{ .at = rows.at, .len = rows.cells.len };
+                self.row_hole_count += 1;
+            }
 
             /// The statement value region: the bound scratch, else inline.
             pub fn valueBacking(self: *Work) []u8 {
@@ -524,6 +597,7 @@ pub fn Exec(comptime config: types.Config) type {
                 self.limit = .none;
                 self.holding = .none;
                 self.part_blocks = 0;
+                self.row_hole_count = 0;
                 for (&self.ctes) |*cte| cte.* = .{};
                 // Only the flags: the other fields are read once they say so.
                 for (&self.cache) |*entry| {
@@ -617,7 +691,7 @@ pub fn Exec(comptime config: types.Config) type {
         /// subqueries, CTEs, set operations). Every row is computed in the
         /// workspace first; `result` is written only after success.
         pub const Query = struct {
-            tables: *const [config.tables]S.Table,
+            tables: []const S.Table,
             source: []const u8,
             pool: *const Ast.Pool,
             plans: *const B.Plans,
@@ -753,6 +827,19 @@ pub fn Exec(comptime config: types.Config) type {
                 const at = work.cell_low;
                 work.cell_low += count;
                 return @intCast(at);
+            }
+
+            /// `count` values of `T` in workspace cells, for the rest of
+            /// the run (a block's per-column state, which stack arrays held
+            /// at projection_columns).
+            fn workScratch(self: *Query, comptime T: type, count: usize) Error![]T {
+                comptime {
+                    if (@alignOf(T) > @alignOf(V.Cell)) @compileError("workspace scratch must align");
+                }
+                if (count == 0) return &.{};
+                const at = try self.cells((count * @sizeOf(T) + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell));
+                const items: [*]T = @ptrCast(@alignCast(&self.work.cells[at]));
+                return items[0..count];
             }
 
             fn refs(self: *Query, count: usize) Error!u32 {
@@ -1148,8 +1235,9 @@ pub fn Exec(comptime config: types.Config) type {
                     const prepare = hook.prepare orelse return error.UnsupportedStatement;
                     if (!try prepare(hook.ptr, routine, &args, count, defaulted)) {
                         if (!call.boolean) {
-                            const nulls: [types.projectionColumns(config)]V.Cell = @splat(.null_value);
-                            try RoutineSink.emit(&sink, &nulls);
+                            const nulls = try self.workScratch(V.Cell, @max(p.width, 1));
+                            @memset(nulls, .null_value);
+                            try RoutineSink.emit(&sink, nulls.ptr);
                         }
                         return self.finish(p, sink.list);
                     }
@@ -1819,8 +1907,8 @@ pub fn Exec(comptime config: types.Config) type {
                 return list;
             }
 
-            fn rowOf(self: *const Query, source: *const B.Source, handle: u32, scratch: *S.VersionRowScratch) [*]const V.Cell {
-                if (source.table) |index| return S.borrowVersionRow(&self.tables[index], handle, scratch);
+            fn rowOf(self: *const Query, source: *const B.Source, handle: u32, scratch: []V.Cell) [*]const V.Cell {
+                if (source.table) |index| return S.borrowRow(&self.tables[index], handle, scratch);
                 return self.row(handle);
             }
 
@@ -1828,7 +1916,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const base = tuples.start + index * tuples.width;
                 for (0..tuples.width) |position| {
                     const handle = self.work.refs[base + position];
-                    ctx.tuple[position] = if (handle == absent) null else self.rowOf(&p.sources[position], handle, &rows[position]);
+                    ctx.tuple[position] = if (handle == absent) null else self.rowOf(&p.sources[position], handle, rows.get(position));
                 }
             }
 
@@ -1980,7 +2068,8 @@ pub fn Exec(comptime config: types.Config) type {
                 self.joining = p;
                 defer self.joining = enclosing;
                 var ctx = self.context(outer);
-                var tuple_rows: TupleRows = undefined;
+                var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
+                defer self.work.giveRows(&tuple_rows);
                 if (p.source_count == 0) {
                     const kept = try keep(&ctx, p.where, null);
                     return .{ .start = @intCast(self.work.ref_low), .count = @intFromBool(kept), .width = 0 };
@@ -2065,7 +2154,7 @@ pub fn Exec(comptime config: types.Config) type {
                                 while (S.scanNext(table, source.probe_index, &scan)) |version| {
                                     try self.session.checkpoint();
                                     if (S.visibleAt(table, table.versions[version].rowSlot(), self.snap) != version) continue;
-                                    ctx.tuple[stage] = S.borrowVersionRow(table, version, &tuple_rows[stage]);
+                                    ctx.tuple[stage] = S.borrowRow(table, version, tuple_rows.get(stage));
                                     if (source.on != none and (try E.truth(&ctx, source.on)) != true) continue;
                                     any = true;
                                     if (try self.joinKeep(&ctx, p.where, stage, last, early)) try self.emit(&next, current, index, version);
@@ -2073,7 +2162,7 @@ pub fn Exec(comptime config: types.Config) type {
                             } else if (key != .null_value) {
                                 const table = &self.tables[source.table.?];
                                 if (S.lookupKeyAt(table, &key, self.snap)) |slot| if (S.visibleAt(table, slot, self.snap)) |version| {
-                                    ctx.tuple[stage] = S.borrowVersionRow(table, version, &tuple_rows[stage]);
+                                    ctx.tuple[stage] = S.borrowRow(table, version, tuple_rows.get(stage));
                                     if (source.on == none or (try E.truth(&ctx, source.on)) == true) {
                                         any = true;
                                         if (try self.joinKeep(&ctx, p.where, stage, last, early)) try self.emit(&next, current, index, version);
@@ -2082,7 +2171,7 @@ pub fn Exec(comptime config: types.Config) type {
                             }
                         } else for (self.handles(rows), 0..) |handle, position| {
                             try self.session.checkpoint();
-                            ctx.tuple[stage] = self.rowOf(source, handle, &tuple_rows[stage]);
+                            ctx.tuple[stage] = self.rowOf(source, handle, tuple_rows.get(stage));
                             if (stage != 0 and source.on != none and (try E.truth(&ctx, source.on)) != true) continue;
                             any = true;
                             if (tracks) self.work.refs[matched + position] = 1;
@@ -2097,7 +2186,7 @@ pub fn Exec(comptime config: types.Config) type {
                         for (self.handles(rows), 0..) |handle, position| {
                             if (self.work.refs[matched + position] != 0) continue;
                             for (0..stage) |slot| ctx.tuple[slot] = null;
-                            ctx.tuple[stage] = self.rowOf(source, handle, &tuple_rows[stage]);
+                            ctx.tuple[stage] = self.rowOf(source, handle, tuple_rows.get(stage));
                             if (try self.joinKeep(&ctx, p.where, stage, last, early)) try self.emit(&next, current, null, handle);
                         }
                     }
@@ -2192,7 +2281,7 @@ pub fn Exec(comptime config: types.Config) type {
                 if (base.tracks) for (self.handles(base.rows), 0..) |handle, position| {
                     if (self.work.refs[base.matched + position] != 0) continue;
                     for (0..base.stage) |slot| ctx.tuple[slot] = null;
-                    ctx.tuple[base.stage] = self.rowOf(base.source, handle, &tuple_rows[base.stage]);
+                    ctx.tuple[base.stage] = self.rowOf(base.source, handle, tuple_rows.get(base.stage));
                     if (try self.joinKeep(ctx, base.p.where, base.stage, base.last, base.early)) try self.emit(&out, base.current, null, handle);
                 };
                 return out;
@@ -2216,7 +2305,7 @@ pub fn Exec(comptime config: types.Config) type {
                     var part: List = .{ .start = @intCast(self.work.ref_low) };
                     for (self.handles(base.rows)) |handle| {
                         try self.session.checkpoint();
-                        ctx.tuple[stage] = self.rowOf(base.source, handle, &tuple_rows[stage]);
+                        ctx.tuple[stage] = self.rowOf(base.source, handle, tuple_rows.get(stage));
                         const code = (try keyCode(ctx, keys.build[0..keys.count])) orelse continue;
                         if (partOf(code, parts) == class) try self.push(&part, handle);
                     }
@@ -2230,7 +2319,7 @@ pub fn Exec(comptime config: types.Config) type {
                         @memset(self.work.refs[visit.matched..][0..count], 0);
                         var found: usize = 0;
                         for (self.handles(base.rows), 0..) |handle, position| {
-                            ctx.tuple[stage] = self.rowOf(base.source, handle, &tuple_rows[stage]);
+                            ctx.tuple[stage] = self.rowOf(base.source, handle, tuple_rows.get(stage));
                             const code = (try keyCode(ctx, keys.build[0..keys.count])) orelse continue;
                             if (partOf(code, parts) != class) continue;
                             self.work.refs[positions + found] = @intCast(position);
@@ -2242,7 +2331,7 @@ pub fn Exec(comptime config: types.Config) type {
                     var position = count;
                     while (position != 0) {
                         position -= 1;
-                        ctx.tuple[stage] = self.rowOf(base.source, self.work.refs[part.start + position], &tuple_rows[stage]);
+                        ctx.tuple[stage] = self.rowOf(base.source, self.work.refs[part.start + position], tuple_rows.get(stage));
                         if (try keyCode(ctx, keys.build[0..keys.count])) |code| {
                             build.table.insert(self.work.refs[0..], @intCast(position), code);
                         } else build.table.skip(self.work.refs[0..], @intCast(position));
@@ -2328,14 +2417,15 @@ pub fn Exec(comptime config: types.Config) type {
                 const table = &self.tables[first.table.?];
                 const last = p.source_count == 2;
                 var ctx = self.context(outer);
-                var tuple_rows: TupleRows = undefined;
+                var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
+                defer self.work.giveRows(&tuple_rows);
                 const rows = try self.sourceRows(second, outer, false, 1, none);
                 // The second item's rows that its own conjuncts keep.
                 const kept: u32 = @intCast(self.work.ref_low);
                 var kept_count: u32 = 0;
                 for (self.handles(rows)) |handle| {
                     try self.session.checkpoint();
-                    ctx.tuple[1] = self.rowOf(second, handle, &tuple_rows[1]);
+                    ctx.tuple[1] = self.rowOf(second, handle, tuple_rows.get(1));
                     if (!try self.earlyKeepWithin(&ctx, p.where, 1, 1, false)) continue;
                     self.work.refs[try self.refs(1)] = handle;
                     kept_count += 1;
@@ -2348,13 +2438,13 @@ pub fn Exec(comptime config: types.Config) type {
                     try self.session.checkpoint();
                     const handle = self.work.refs[kept + index];
                     ctx.tuple[0] = null;
-                    ctx.tuple[1] = self.rowOf(second, handle, &tuple_rows[1]);
+                    ctx.tuple[1] = self.rowOf(second, handle, tuple_rows.get(1));
                     const key = try E.eval(&ctx, first.reverse);
                     if (key == .null_value) continue;
                     self.work.stream_stats.probes += 1;
                     const slot = S.lookupKeyAt(table, &key, self.snap) orelse continue;
                     const version = S.visibleAt(table, slot, self.snap) orelse continue;
-                    ctx.tuple[0] = S.borrowVersionRow(table, version, &tuple_rows[0]);
+                    ctx.tuple[0] = S.borrowRow(table, version, tuple_rows.get(0));
                     if (second.on != none and (try E.truth(&ctx, second.on)) != true) continue;
                     if (!try self.joinKeep(&ctx, p.where, 1, last, true)) continue;
                     const at = try self.refs(3);
@@ -2461,8 +2551,8 @@ pub fn Exec(comptime config: types.Config) type {
             }
 
             fn groupStates(self: *Query, p: *const B.Plan, ctx: *E.Context, groups: *Groups) Error![]Accumulator {
-                var computed: [config.columns]V.Cell = undefined;
-                var keys: [config.columns]*const V.Cell = undefined;
+                var computed: [config.list_keys]V.Cell = undefined;
+                var keys: [config.list_keys]*const V.Cell = undefined;
                 var code: usize = 2166136261;
                 for (p.keys[0..p.key_count], 0..) |key, column| {
                     keys[column] = try E.evalRef(ctx, key, &computed[column]);
@@ -2566,7 +2656,8 @@ pub fn Exec(comptime config: types.Config) type {
             noinline fn hashGroup(self: *Query, p: *const B.Plan, tuples: Tuples, outer: ?*const E.Context) Error!List {
                 var ctx = self.context(outer);
                 ctx.row = null;
-                var tuple_rows: TupleRows = undefined;
+                var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
+                defer self.work.giveRows(&tuple_rows);
                 var groups = try self.groupsOpen(p, tuples.count);
                 for (0..tuples.count) |index| {
                     self.setTuple(p, &ctx, &tuple_rows, tuples, index);
@@ -2647,7 +2738,8 @@ pub fn Exec(comptime config: types.Config) type {
                 const left = second.join == .left;
                 var ctx = self.context(outer);
                 ctx.row = null;
-                var tuple_rows: TupleRows = undefined;
+                var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
+                defer self.work.giveRows(&tuple_rows);
                 var groups = try self.groupsOpen(p, @as(usize, read.row_high) + kept.row_high);
                 const words: usize = if (left) (@as(usize, kept.row_high) + 31) / 32 else 0;
                 const matched = try self.refs(words);
@@ -2658,13 +2750,13 @@ pub fn Exec(comptime config: types.Config) type {
                         try self.session.checkpoint();
                         const version = S.visibleAt(read, slot, self.snap) orelse continue;
                         ctx.tuple[0] = null;
-                        ctx.tuple[1] = self.rowOf(second, version, &tuple_rows[1]);
+                        ctx.tuple[1] = self.rowOf(second, version, tuple_rows.get(1));
                         ctx.row = null;
                         const key = try E.eval(&ctx, first.fold);
                         if (key == .null_value) continue;
                         self.work.stream_stats.dimension_probes += 1;
                         const pair = S.lookupVersionAt(kept, &key, self.snap) orelse continue;
-                        ctx.tuple[0] = S.borrowVersionRow(kept, pair, &tuple_rows[0]);
+                        ctx.tuple[0] = S.borrowRow(kept, pair, tuple_rows.get(0));
                         if (second.on != none and (try E.truth(&ctx, second.on)) != true) continue;
                         if (left) {
                             const kept_slot = kept.versions[pair].rowSlot();
@@ -2682,7 +2774,7 @@ pub fn Exec(comptime config: types.Config) type {
                             try self.session.checkpoint();
                             if (self.work.refs[matched + slot / 32] & (@as(u32, 1) << @intCast(slot % 32)) != 0) continue;
                             const version = S.visibleAt(kept, slot, self.snap) orelse continue;
-                            ctx.tuple[0] = S.borrowVersionRow(kept, version, &tuple_rows[0]);
+                            ctx.tuple[0] = S.borrowRow(kept, version, tuple_rows.get(0));
                             if (!try keep(&ctx, p.where, null)) continue;
                             try self.groupAdd(p, &ctx, &groups);
                         }
@@ -2771,7 +2863,7 @@ pub fn Exec(comptime config: types.Config) type {
                     _ = try sort_module.mergeSort(self.work.refs[tickets..][0..found], self.work.refs[scratch..][0..found], &sorter);
                 }
                 var out: List = .{};
-                var states: [config.columns]Accumulator = undefined;
+                var states: [config.block_aggregates]Accumulator = undefined;
                 for (self.work.refs[tickets..][0..found]) |ticket| {
                     const index = self.work.refs[indexes + (ticket - rows_at) / @max(width, 1)];
                     for (shape.aggs[0..shape.agg_count], 0..) |agg, i| {
@@ -2867,7 +2959,7 @@ pub fn Exec(comptime config: types.Config) type {
                     while (position != 0) {
                         position -= 1;
                         try self.session.checkpoint();
-                        ctx.tuple[stage] = self.rowOf(source, self.work.refs[rows.start + position], &tuple_rows[stage]);
+                        ctx.tuple[stage] = self.rowOf(source, self.work.refs[rows.start + position], tuple_rows.get(stage));
                         if (try keyCode(ctx, keys.build[0..keys.count])) |code| {
                             out.table.insert(self.work.refs[0..], @intCast(position), code);
                         } else out.table.skip(self.work.refs[0..], @intCast(position));
@@ -2881,7 +2973,9 @@ pub fn Exec(comptime config: types.Config) type {
                 const scratch_mark = self.mark();
                 const scratch = try self.refs(n);
                 for (0..n) |position| self.work.refs[order + position] = @intCast(position);
-                var sorter: EquiKeySorter = .{ .query = self, .source = source, .rows = rows, .keys = keys.build[0..keys.count] };
+                const sorter_rows = try self.work.takeRows(self.tables, 2);
+                defer self.work.giveRows(&sorter_rows);
+                var sorter: EquiKeySorter = .{ .query = self, .source = source, .rows = rows, .keys = keys.build[0..keys.count], .scratch = sorter_rows };
                 _ = try sort_module.mergeSort(self.work.refs[order..][0..n], self.work.refs[scratch..][0..n], &sorter);
                 self.release(scratch_mark);
                 self.work.stream_stats.sorted_joins += 1;
@@ -2895,16 +2989,16 @@ pub fn Exec(comptime config: types.Config) type {
                 source: *const B.Source,
                 rows: List,
                 keys: []const u16,
-                left: S.VersionRowScratch = undefined,
-                right: S.VersionRowScratch = undefined,
+                /// Workspace rows of the holder (Work.takeRows, two rows).
+                scratch: TupleRows = .{},
 
-                fn cells(self: *EquiKeySorter, position: u32, scratch: *S.VersionRowScratch) [*]const V.Cell {
+                fn cells(self: *EquiKeySorter, position: u32, scratch: []V.Cell) [*]const V.Cell {
                     return self.query.rowOf(self.source, self.query.work.refs[self.rows.start + position], scratch);
                 }
 
                 pub fn order(self: *EquiKeySorter, a: u32, b: u32) Error!i8 {
-                    const left = self.cells(a, &self.left);
-                    const right = self.cells(b, &self.right);
+                    const left = self.cells(a, self.scratch.get(0));
+                    const right = self.cells(b, self.scratch.get(1));
                     for (self.keys) |id| {
                         const column = self.query.pool.nodes[id].column;
                         const c = V.compare(&left[column], &right[column]);
@@ -2915,7 +3009,7 @@ pub fn Exec(comptime config: types.Config) type {
 
                 /// Build position `a`'s key against probe values.
                 fn against(self: *EquiKeySorter, a: u32, probe: []const *const V.Cell) i8 {
-                    const left = self.cells(a, &self.left);
+                    const left = self.cells(a, self.scratch.get(0));
                     for (self.keys, probe) |id, value| {
                         const c = V.compare(&left[self.query.pool.nodes[id].column], value);
                         if (c != 0) return c;
@@ -2946,7 +3040,7 @@ pub fn Exec(comptime config: types.Config) type {
                     for (self.handles(base.rows), 0..) |handle, position| {
                         if (self.work.refs[base.matched + position] != 0) continue;
                         for (0..stage) |slot| ctx.tuple[slot] = null;
-                        ctx.tuple[stage] = self.rowOf(base.source, handle, &tuple_rows[stage]);
+                        ctx.tuple[stage] = self.rowOf(base.source, handle, tuple_rows.get(stage));
                         if (try self.joinKeep(ctx, p.where, stage, base.last, base.early)) try self.emit(&next, base.current, null, handle);
                     }
                 }
@@ -2975,7 +3069,9 @@ pub fn Exec(comptime config: types.Config) type {
                     probe[k] = try E.evalRef(ctx, id, &scratch);
                     if (probe[k].* == .null_value) return false;
                 }
-                var sorter: EquiKeySorter = .{ .query = self, .source = visit.source, .rows = visit.rows, .keys = build.keys.build[0..build.keys.count] };
+                const sorter_rows = try self.work.takeRows(self.tables, 2);
+                defer self.work.giveRows(&sorter_rows);
+                var sorter: EquiKeySorter = .{ .query = self, .source = visit.source, .rows = visit.rows, .keys = build.keys.build[0..build.keys.count], .scratch = sorter_rows };
                 var low: usize = 0;
                 var high: usize = build.count;
                 while (low < high) {
@@ -2995,7 +3091,7 @@ pub fn Exec(comptime config: types.Config) type {
             fn joinVisit(self: *Query, visit: *const JoinVisit, ctx: *E.Context, tuple_rows: *TupleRows, next: *Tuples, position: u32) Error!bool {
                 try self.session.checkpoint();
                 const handle = self.work.refs[visit.rows.start + position];
-                ctx.tuple[visit.stage] = self.rowOf(visit.source, handle, &tuple_rows[visit.stage]);
+                ctx.tuple[visit.stage] = self.rowOf(visit.source, handle, tuple_rows.get(visit.stage));
                 if (visit.source.on != none and (try E.truth(ctx, visit.source.on)) != true) return false;
                 if (visit.tracks) self.work.refs[visit.matched + position] = 1;
                 if (try self.joinKeep(ctx, visit.p.where, visit.stage, visit.last, visit.early)) try self.emit(next, visit.current, visit.index, handle);
@@ -3198,7 +3294,7 @@ pub fn Exec(comptime config: types.Config) type {
                     if (p.aggregate_required[index]) width += rangeWidth(agg);
                 }
                 var record: usize = cache.range_states + position * width;
-                var states: [config.columns]Accumulator = undefined;
+                var states: [config.block_aggregates]Accumulator = undefined;
                 for (p.aggs[0..p.agg_count], states[0..p.agg_count], 0..) |*agg, *state, index| {
                     state.* = .{};
                     if (!p.aggregate_required[index]) continue;
@@ -3347,7 +3443,8 @@ pub fn Exec(comptime config: types.Config) type {
                 const tuples = try self.join(p, null);
                 var ctx = self.context(null);
                 ctx.row = null;
-                var tuple_rows: TupleRows = undefined;
+                var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
+                defer self.work.giveRows(&tuple_rows);
                 const work = self.work;
                 const n: usize = tuples.count;
                 if (p.range.exists) {
@@ -3400,7 +3497,7 @@ pub fn Exec(comptime config: types.Config) type {
                 for (0..kept) |index| {
                     putBits(slots, sorted + index * 2, rangeBits(&work.cells[keys + slots[order + nulls + index]]) orelse return error.InternalError);
                 }
-                var running: [config.columns]RangeValue = undefined;
+                var running: [config.block_aggregates]RangeValue = undefined;
                 for (running[0..p.agg_count]) |*value| value.* = .{};
                 const below = p.range.op < 2;
                 // Below: record j holds the first j rows. Above: record j
@@ -3587,14 +3684,16 @@ pub fn Exec(comptime config: types.Config) type {
                 const low: usize = cache.part_refs[0];
                 const room: usize = cache.part_refs[1] - cache.part_refs[0];
                 const keys = &cache.memo_keys;
-                var row_scratch: S.VersionRowScratch = undefined;
+                const row_scratch_rows = try self.work.takeRows(self.tables, 1);
+                defer self.work.giveRows(&row_scratch_rows);
+                const row_scratch = row_scratch_rows.get(0);
                 var n: usize = 0;
                 var scan = S.PhysicalScan.init(table, false);
                 while (scan.next(table, table.row_high)) |range| {
                     for (range.start..range.end) |slot| {
                         try self.session.checkpoint();
                         const version = S.visibleAt(table, slot, self.snap) orelse continue;
-                        ctx.tuple[0] = self.rowOf(source, version, &row_scratch);
+                        ctx.tuple[0] = self.rowOf(source, version, row_scratch);
                         if (((try keysClass(cache, ctx, keys.build[0..keys.count])) orelse continue) != class) continue;
                         if (n == room) return false;
                         slots[low + n] = version;
@@ -3606,7 +3705,7 @@ pub fn Exec(comptime config: types.Config) type {
                 var position = n;
                 while (position != 0) {
                     position -= 1;
-                    ctx.tuple[0] = self.rowOf(source, slots[low + position], &row_scratch);
+                    ctx.tuple[0] = self.rowOf(source, slots[low + position], row_scratch);
                     if (try keyCode(ctx, keys.build[0..keys.count])) |code| {
                         hashed.insert(slots, @intCast(position), code);
                     } else hashed.skip(slots, @intCast(position));
@@ -4044,12 +4143,14 @@ pub fn Exec(comptime config: types.Config) type {
                 const hashed = JH.Table.init(work.refs[0..], work.ref_high + n, n);
                 var ctx = self.context(outer);
                 ctx.row = null;
-                var row_scratch: S.VersionRowScratch = undefined;
+                const row_scratch_rows = try self.work.takeRows(self.tables, 1);
+                defer self.work.giveRows(&row_scratch_rows);
+                const row_scratch = row_scratch_rows.get(0);
                 var position = n;
                 while (position != 0) {
                     position -= 1;
                     try self.session.checkpoint();
-                    ctx.tuple[0] = self.rowOf(source, work.refs[rows.start + position], &row_scratch);
+                    ctx.tuple[0] = self.rowOf(source, work.refs[rows.start + position], row_scratch);
                     if (try keyCode(&ctx, keys.build[0..keys.count])) |code| {
                         hashed.insert(work.refs[0..], @intCast(position), code);
                     } else hashed.skip(work.refs[0..], @intCast(position));
@@ -4070,7 +4171,9 @@ pub fn Exec(comptime config: types.Config) type {
             /// Heap sort of cell handles by V.compare (NULLs first), in
             /// place: no reference beyond the handles themselves.
             fn sortCells(self: *Query, items: []u32) Error!void {
-                const values = self.work.cells;
+                // A slice: an inline workspace copied by value would be the
+                // whole workspace on the stack.
+                const values = self.work.cells[0..];
                 var end = items.len;
                 var start = end / 2;
                 while (end > 1) {
@@ -4171,7 +4274,8 @@ pub fn Exec(comptime config: types.Config) type {
             /// tree. No probe, early filter or streamed path applies.
             fn joinGeneral(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!Tuples {
                 var ctx = self.context(outer);
-                var tuple_rows: TupleRows = undefined;
+                var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
+                defer self.work.giveRows(&tuple_rows);
                 const tree = try self.joinRange(p, &ctx, &tuple_rows, outer, 0, p.source_count - 1);
                 if (p.where == none) return tree;
                 var out: Tuples = .{ .start = @intCast(self.work.ref_low), .count = 0, .width = tree.width };
@@ -4236,7 +4340,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const base = tuples.start + index * tuples.width;
                 for (first..last + 1) |slot| {
                     const handle = self.work.refs[base + slot];
-                    ctx.tuple[slot] = if (handle == absent) null else self.rowOf(&p.sources[slot], handle, &rows[slot]);
+                    ctx.tuple[slot] = if (handle == absent) null else self.rowOf(&p.sources[slot], handle, rows.get(slot));
                 }
             }
 
@@ -4304,7 +4408,7 @@ pub fn Exec(comptime config: types.Config) type {
                         for (self.handles(rows)) |handle| {
                             try self.session.checkpoint();
                             self.setTuple(p, ctx, tuple_rows, left, li);
-                            ctx.tuple[j] = self.rowOf(source, handle, &tuple_rows[j]);
+                            ctx.tuple[j] = self.rowOf(source, handle, tuple_rows.get(j));
                             if (source.on != none and (try E.truth(ctx, source.on)) != true) continue;
                             any = true;
                             try self.emitPair(&out, left, li, left, null, width);
@@ -4351,7 +4455,8 @@ pub fn Exec(comptime config: types.Config) type {
 
             fn projectBody(self: *Query, p: *const B.Plan, tuples: Tuples, outer: ?*const E.Context) Error!List {
                 var ctx = self.context(outer);
-                var tuple_rows: TupleRows = undefined;
+                var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
+                defer self.work.giveRows(&tuple_rows);
                 var out: List = .{ .start = @intCast(self.work.ref_low) };
                 // Without sorting, stop once OFFSET + LIMIT rows exist.
                 const lazy = p.order_count == 0 and p.distinct == .none;
@@ -4392,7 +4497,7 @@ pub fn Exec(comptime config: types.Config) type {
                     }
                 };
                 const count = p.set_call_count;
-                var chains: [types.projectionColumns(config)]Chain = undefined;
+                const chains = try self.workScratch(Chain, count);
                 var longest: u64 = 0;
                 for (p.set_calls[0..count], 0..) |call, index| {
                     chains[index] = .{};
@@ -4400,8 +4505,8 @@ pub fn Exec(comptime config: types.Config) type {
                     try setRows(ctx, call, .{ .context = &collector, .row = Collector.row });
                     longest = @max(longest, chains[index].length);
                 }
-                var cursors: [types.projectionColumns(config)]u32 = undefined;
-                var slots: [types.projectionColumns(config)]E.SetValue = undefined;
+                const cursors = try self.workScratch(u32, count);
+                const slots = try self.workScratch(E.SetValue, count);
                 // The current values live in workspace cells (wide cells stay
                 // off the stack).
                 const current = try self.cells(count);
@@ -4492,7 +4597,8 @@ pub fn Exec(comptime config: types.Config) type {
 
             fn groupBody(self: *Query, p: *const B.Plan, tuples: Tuples, outer: ?*const E.Context) Error!List {
                 var ctx = self.context(outer);
-                var tuple_rows: TupleRows = undefined;
+                var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
+                defer self.work.giveRows(&tuple_rows);
                 const n = tuples.count;
                 const key_width: u32 = @intCast(p.key_count);
                 const keys = try self.cells(@as(usize, n) * key_width);
@@ -4739,7 +4845,7 @@ pub fn Exec(comptime config: types.Config) type {
 
             const DistinctDomain=struct {base:i64=0,span:usize=0,offset:usize=0,words:usize=0};
             const DistinctLayout=struct {
-                domains:[config.columns]DistinctDomain=@splat(.{}),words:usize=0,cells:usize=0,active:bool=false,
+                domains:[config.block_aggregates]DistinctDomain=@splat(.{}),words:usize=0,cells:usize=0,active:bool=false,
             };
             fn distinctLayout(self:*const Query,p:*const B.Plan) ?DistinctLayout {
                 var layout:DistinctLayout=.{};
@@ -4888,7 +4994,7 @@ pub fn Exec(comptime config: types.Config) type {
             const TopGroupSorter = top_n.TieBroken(RowSorter, V.Cell, V.compare);
 
             fn topGroupSorter(self: *const Query, p: *const B.Plan) TopGroupSorter {
-                return .{ .base = .{ .query = self, .keys = &p.order, .key_count = p.order_count },
+                return .{ .base = .{ .query = self, .keys = p.order.ptr, .key_count = p.order_count },
                     .cells = self.cellBase(), .tie_column = p.width, .tie_width = p.key_count };
             }
 
@@ -4993,7 +5099,7 @@ pub fn Exec(comptime config: types.Config) type {
                         }
                     }
                 }
-                var states: [config.columns]Accumulator = undefined;
+                var states: [config.block_aggregates]Accumulator = undefined;
                 try self.summaryStates(p, &columns, rows, states[0..p.agg_count]);
                 var out: List = .{};
                 const at = try self.cells(p.agg_count);
@@ -5056,7 +5162,8 @@ pub fn Exec(comptime config: types.Config) type {
 
                 var ctx = self.context(outer);
                 ctx.row = null;
-                var scratch: [2]S.VersionRowScratch = undefined;
+                const scratch_rows = try self.work.takeRows(self.tables, 2);
+                defer self.work.giveRows(&scratch_rows);
                 var groups = try self.groupsOpen(p, rollup.used);
                 var rows: usize = 0;
                 entries: for (rollup.groups[0..rollup.used]) |*entry| {
@@ -5069,7 +5176,7 @@ pub fn Exec(comptime config: types.Config) type {
                         const cell = if (probe.relation == 0) &entry.key else try E.evalRef(&ctx, source.probe, &value);
                         if (cell.* == .null_value) continue :entries;
                         const version = S.lookupVersionAt(dimension, cell, self.snap) orelse continue :entries;
-                        ctx.tuple[stage] = S.borrowVersionRow(dimension, version, &scratch[stage - 1]);
+                        ctx.tuple[stage] = S.borrowRow(dimension, version, scratch_rows.get(stage - 1));
                     }
                     const states = try self.groupStates(p, &ctx, &groups);
                     try self.addSummaryStates(p, entry.columns, entry.rows, states);
@@ -5109,7 +5216,7 @@ pub fn Exec(comptime config: types.Config) type {
                 };
                 const sorter: RollupSorter = .{ .rollup = rollup, .session = self.session };
                 _ = try sort_module.mergeSort(self.work.refs[order..][0..groups], self.work.refs[scratch..][0..groups], &sorter);
-                var states: [config.columns]Accumulator = undefined;
+                var states: [config.block_aggregates]Accumulator = undefined;
                 for (self.work.refs[order..][0..groups]) |index| {
                     const entry = &rollup.groups[index];
                     const at = try self.cells(1 + p.agg_count);
@@ -5153,7 +5260,7 @@ pub fn Exec(comptime config: types.Config) type {
                 return true;
             }
 
-            inline fn addTransitions(transitions: []const Transition, states: []Accumulator, source_cells: *const [config.columns]V.Cell) Error!void {
+            inline fn addTransitions(transitions: []const Transition, states: []Accumulator, source_cells: [*]const V.Cell) Error!void {
                 for (transitions, states) |item, *state| {
                     if (item.kind == .count_star) { state.count += 1; continue; }
                     const value = &source_cells[item.column];
@@ -5192,14 +5299,16 @@ pub fn Exec(comptime config: types.Config) type {
                 var groups: usize = 0;
                 var buckets: u32 = undefined;
                 var tickets: u32 = undefined;
-                var transitions: [config.columns]Transition = undefined;
+                var transitions: [config.block_aggregates]Transition = undefined;
                 const prepared = self.prepareTransitions(p, transitions[0..p.agg_count]);
-                var version_row: S.VersionRowScratch = undefined;
+                const version_row_rows = try self.work.takeRows(self.tables, 1);
+                defer self.work.giveRows(&version_row_rows);
+                const version_row = version_row_rows.get(0);
                 for (0..table.row_high) |slot| {
                     try self.session.checkpoint();
                     const version = S.visibleAt(table, slot, self.snap) orelse continue;
                     self.work.stream_stats.rows += 1;
-                    const source_cells = S.borrowVersionRow(table, version, &version_row);
+                    const source_cells = S.borrowRow(table, version, version_row);
                     ctx.tuple[0] = source_cells;
                     if (!try keep(&ctx, p.where, null)) continue;
                     if (groups == 0) {
@@ -5761,7 +5870,7 @@ pub fn Exec(comptime config: types.Config) type {
                 if (groups == 0) return try self.finish(p, out);
                 const tickets = try self.refs(groups);
                 var used: usize = 0;
-                var states: [config.columns]Accumulator = undefined;
+                var states: [config.block_aggregates]Accumulator = undefined;
                 // Retain the ordinary key sort/projection, HAVING and output
                 // validation. No result bytes are published by this scan.
                 for (present[0..size], 0..) |exists, bucket| {
@@ -5794,7 +5903,8 @@ pub fn Exec(comptime config: types.Config) type {
             /// Consume visible base-table versions directly. State grows with
             /// groups, not scanned rows. All output remains private until the
             const StreamCursor=struct {
-                version_rows: TupleRows = undefined,
+                /// Rows of the holder's takeRowsIf (StreamCursor.take).
+                version_rows: TupleRows = .{},
                 next:usize=0,
                 high:usize=0,
                 columns:?S.ColumnMask=null,
@@ -5806,10 +5916,19 @@ pub fn Exec(comptime config: types.Config) type {
                 cascade_count:usize=0,
                 all_live:bool=false,
                 all_nonnull:bool=false,
-                row:if(S.compact_enabled) [config.columns]V.Cell else [0]V.Cell=undefined,
+                /// The gathered compact row (the last of version_rows).
+                row: []V.Cell = &.{},
                 /// A joined top-N whose ORDER BY reads the fact row only:
                 /// rows that cannot enter its heap skip the dimension probes.
                 top:?*const TopGate=null,
+                /// Workspace rows for the plan's sources and the compact row;
+                /// the caller gives them back (Work.giveRows) when done.
+                fn take(cursor: *@This(), query: *Query, p: *const B.Plan) Error!TupleRows {
+                    const rows = try query.work.takeRowsIf(S.integral_enabled or S.compact_enabled, query.tables, @as(usize, p.source_count) + 1);
+                    cursor.version_rows = rows;
+                    cursor.row = rows.get(p.source_count);
+                    return rows;
+                }
             };
 
             fn prefixOperandSafe(self:*const Query,id:u16) bool {
@@ -5993,10 +6112,10 @@ pub fn Exec(comptime config: types.Config) type {
                         columns&=columns-1;
                     }
                     self.work.stream_stats.gathered_rows+=1;
-                    return &cursor.row;
+                    return cursor.row.ptr;
                 };
                 const version=S.visibleAt(table,slot,self.snap) orelse return null;
-                return S.borrowVersionRow(table, version, &cursor.version_rows[0]);
+                return S.borrowRow(table, version, cursor.version_rows.get(0));
             }
 
             /// Scan one fact row and resolve unique-key inner dimensions using
@@ -6065,7 +6184,7 @@ pub fn Exec(comptime config: types.Config) type {
                         const dimension=&self.tables[source.table.?];
                         self.work.stream_stats.dimension_probes+=1;
                         const visible=S.lookupVersionAt(dimension,key,self.snap) orelse {if(outer_join) continue;continue :scan;};
-                        ctx.tuple[stage]=S.borrowVersionRow(dimension,visible,&cursor.version_rows[stage]);
+                        ctx.tuple[stage]=S.borrowRow(dimension,visible,cursor.version_rows.get(stage));
                         if(source.on!=none and (try E.truth(ctx,source.on))!=true) {
                             if(!outer_join) continue :scan;
                             ctx.tuple[stage]=null;continue;
@@ -6164,7 +6283,9 @@ pub fn Exec(comptime config: types.Config) type {
                 if (!tested and dense and nonnull and try self.membershipSummary(table, target.column, predicates[0..used], bitmap, origin)) return false;
                 var ctx = self.context(null);
                 ctx.row = null;
-                var scratch: S.VersionRowScratch = undefined;
+                const scratch_rows = try self.work.takeRows(self.tables, 1);
+                defer self.work.giveRows(&scratch_rows);
+                const scratch = scratch_rows.get(0);
                 const base: u64 = @bitCast(origin);
                 var lane_stats: FactLaneStats = .{};
                 var has_null = false;
@@ -6195,7 +6316,7 @@ pub fn Exec(comptime config: types.Config) type {
                                 } else {
                                     if (row_cells == null) {
                                         const version = S.visibleAt(table, slot, self.snap) orelse return null;
-                                        row_cells = S.borrowVersionRow(table, version, &scratch);
+                                        row_cells = S.borrowRow(table, version, scratch);
                                         ctx.tuple[0] = row_cells;
                                     }
                                     const passes = (try E.truth(&ctx, test_.conjunct)) == true;
@@ -6210,7 +6331,7 @@ pub fn Exec(comptime config: types.Config) type {
                             if (generic_count == 0) continue;
                             if (row_cells == null) {
                                 const version = S.visibleAt(table, slot, self.snap) orelse return null;
-                                row_cells = S.borrowVersionRow(table, version, &scratch);
+                                row_cells = S.borrowRow(table, version, scratch);
                                 ctx.tuple[0] = row_cells;
                             }
                             for (generic[0..generic_count]) |id| {
@@ -6410,7 +6531,7 @@ pub fn Exec(comptime config: types.Config) type {
                 filter_stats: [max_scan_lanes]FactLaneStats = @splat(.{}),
                 low: i64,
                 span: usize,
-                sums: [config.columns]S.ScanColumn = undefined,
+                sums: [config.block_aggregates]S.ScanColumn = undefined,
                 sum_count: usize = 0,
                 main: [*]i64,
                 shadow: [*]u8,
@@ -6564,8 +6685,8 @@ pub fn Exec(comptime config: types.Config) type {
                 table: *const S.Table,
                 predicates: []const CompactPredicate,
                 transitions: []const Transition,
-                columns: [config.columns]S.ScanColumn = undefined,
-                bits: [config.columns]S.ColumnMask = undefined,
+                columns: [config.block_aggregates]S.ScanColumn = undefined,
+                bits: [config.block_aggregates]S.ColumnMask = undefined,
                 key: S.ScanColumn,
                 key_bit: S.ColumnMask,
                 key_nonnull: bool,
@@ -6638,13 +6759,13 @@ pub fn Exec(comptime config: types.Config) type {
             const DistinctScan = struct {
                 table: *const S.Table,
                 transitions: []const Transition,
-                columns: [config.columns]S.ScanColumn = undefined,
+                columns: [config.block_aggregates]S.ScanColumn = undefined,
                 /// Nonnull bit to test per channel; 0 when always present.
-                bits: [config.columns]S.ColumnMask = undefined,
-                distinct: [config.columns]bool = undefined,
-                domains: [config.columns]DistinctDomain = undefined,
+                bits: [config.block_aggregates]S.ColumnMask = undefined,
+                distinct: [config.block_aggregates]bool = undefined,
+                domains: [config.block_aggregates]DistinctDomain = undefined,
                 /// The column's published hull lies inside the DISTINCT domain.
-                inside: [config.columns]bool = @splat(false),
+                inside: [config.block_aggregates]bool = @splat(false),
                 key: S.ScanColumn,
                 key_bit: S.ColumnMask,
                 key_nonnull: bool,
@@ -7081,7 +7202,7 @@ pub fn Exec(comptime config: types.Config) type {
                     const dimension=&self.tables[p.sources[key.relation].table.?];
                     if(!S.summaryKeyType(dimension.columns[key.column].data_type)) return null;
                 }
-                var transitions:[config.columns]Transition=undefined;
+                var transitions:[config.block_aggregates]Transition=undefined;
                 if(!self.prepareTransitions(p,transitions[0..p.agg_count])) return null;
                 for(transitions[0..p.agg_count]) |transition| if(transition.kind==.sum_integer and table.summary.columns[transition.column].nonnull!=0) {
                     const amounts=table.integer_bounds[transition.column];if(!amounts.known) return null;
@@ -7116,7 +7237,7 @@ pub fn Exec(comptime config: types.Config) type {
                         break;
                     }
                 }
-                var sum_columns: [config.columns]u16 = undefined;
+                var sum_columns: [config.block_aggregates]u16 = undefined;
                 var sum_count: usize = 0;
                 if (narrow) for (transitions[0..p.agg_count]) |transition| {
                     if (transition.kind == .count_star) continue;
@@ -7184,13 +7305,16 @@ pub fn Exec(comptime config: types.Config) type {
                         }
                     }
                 }
-                var ctx=self.context(outer);var fact:[config.columns]V.Cell=undefined;
-                var tuple_rows: TupleRows = undefined;
-                var key_cells:[config.columns]*const V.Cell=undefined;
+                var ctx=self.context(outer);
+                // The fact row holds only its join key: one workspace row.
+                const fact_rows=try self.work.takeRowsIf(true,self.tables,1);defer self.work.giveRows(&fact_rows);const fact=fact_rows.get(0);
+                var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
+                defer self.work.giveRows(&tuple_rows);
+                var key_cells:[config.list_keys]*const V.Cell=undefined;
                 for(0..span) |key_index| {
                     const input=partial+key_index*stride;if(factorRows(input).*==0) continue;
                     self.work.stream_stats.factor_keys+=1;
-                    fact[join_key.column]=.{.integer=@intCast(@as(i128,bounds.low)+key_index)};ctx.row=null;ctx.tuple[0]=&fact;
+                    fact[join_key.column]=.{.integer=@intCast(@as(i128,bounds.low)+key_index)};ctx.row=null;ctx.tuple[0]=fact.ptr;
                     var matched=true;
                     for(p.sources[1..p.source_count],1..) |source,stage| {
                         try self.session.checkpoint();var temporary:V.Cell=undefined;
@@ -7199,7 +7323,7 @@ pub fn Exec(comptime config: types.Config) type {
                         self.work.stream_stats.dimension_probes+=1;
                         const dimension=&self.tables[source.table.?];
                         const visible=S.lookupVersionAt(dimension,key,self.snap) orelse {matched=false;break;};
-                        ctx.tuple[stage]=S.borrowVersionRow(dimension,visible,&tuple_rows[stage]);
+                        ctx.tuple[stage]=S.borrowRow(dimension,visible,tuple_rows.get(stage));
                         if(source.on!=none and (try E.truth(&ctx,source.on))!=true) {matched=false;break;}
                     }
                     if(!matched) continue;
@@ -7231,7 +7355,7 @@ pub fn Exec(comptime config: types.Config) type {
                 }
                 var out:List=.{};
                 for(self.work.refs[tickets..][0..groups]) |at| {
-                    const bytes_at:[*]u8=@ptrCast(&self.work.cells[at+p.key_count+p.agg_count]);var states:[config.columns]Accumulator=undefined;
+                    const bytes_at:[*]u8=@ptrCast(&self.work.cells[at+p.key_count+p.agg_count]);var states:[config.block_aggregates]Accumulator=undefined;
                     for(factorStates(bytes_at,p.agg_count),transitions[0..p.agg_count],states[0..p.agg_count]) |value,transition,*state| {
                         state.*=.{.count=value.count,.wide=value.total,.integer=if(transition.kind==.sum_integer) @intCast(value.total) else 0};
                     }
@@ -7531,7 +7655,7 @@ pub fn Exec(comptime config: types.Config) type {
                     var ctx = scan.context;
                     var producer_cells: [config.columns]V.Cell = undefined;
                     var dimension_row: S.VersionRowScratch = undefined;
-                    var key_cells: [config.columns]*const V.Cell = undefined;
+                    var key_cells: [config.list_keys]*const V.Cell = undefined;
                     keys: for (start..end) |key_index| {
                         scan.assign[key_index] = absent;
                         if (key_index + prefetch_keys < end and scan.partial[key_index + prefetch_keys].rows != 0)
@@ -7735,7 +7859,7 @@ pub fn Exec(comptime config: types.Config) type {
                     const group_key=self.pool.nodes[id];
                     if(group_key.kind!=.column or group_key.level!=0 or group_key.relation!=1 or !S.summaryKeyType(dimension.columns[group_key.column].data_type)) return null;
                 }
-                var inputs:[config.columns]NestedInput=undefined;
+                var inputs:[config.block_aggregates]NestedInput=undefined;
                 for(p.aggs[0..p.agg_count],0..) |agg,index| {
                     if(agg.distinct or agg.filter!=none) return null;
                     if(agg.kind==.count_star) {inputs[index]=.none;continue;}
@@ -7871,7 +7995,7 @@ pub fn Exec(comptime config: types.Config) type {
                     }
                     predicate_count = 1;
                 }
-                var ctx=self.context(outer);var producer_cells:[config.columns]V.Cell=undefined;var key_cells:[config.columns]*const V.Cell=undefined;
+                var ctx=self.context(outer);var producer_cells:[config.columns]V.Cell=undefined;var key_cells:[config.list_keys]*const V.Cell=undefined;
                 var dimension_row: S.VersionRowScratch = undefined;
                 var lane_groups: ?usize = null;
                 if (comptime S.compact_enabled) lane_groups = try self.projectedNestedGroups(p, partial, bounds.low, predicates[0..predicate_count],
@@ -7919,7 +8043,7 @@ pub fn Exec(comptime config: types.Config) type {
                 if(groups!=0) {const scratch=try self.refs(groups);const sorter:GroupSorter=.{.query=self,.width=p.key_count};if(self.topGroupRows(p)==null) _=try sort_module.mergeSort(self.work.refs[tickets..][0..groups],self.work.refs[scratch..][0..groups],&sorter);}
                 var out:List=.{};
                 for(self.work.refs[tickets..][0..groups]) |at| {
-                    const bytes:[*]u8=@ptrCast(&self.work.cells[at+p.key_count+p.agg_count]);var states:[config.columns]Accumulator=undefined;
+                    const bytes:[*]u8=@ptrCast(&self.work.cells[at+p.key_count+p.agg_count]);var states:[config.block_aggregates]Accumulator=undefined;
                     for(p.aggs[0..p.agg_count],nestedStates(bytes,p.agg_count),states[0..p.agg_count]) |agg,value,*state| {
                         state.*=.{.count=value.count,.wide=value.total};
                         if(value.count!=0) {
@@ -8045,7 +8169,7 @@ pub fn Exec(comptime config: types.Config) type {
 
             const PresentGroupMeasures = struct {
                 columns: [2]u16 = undefined,
-                aggregate_measures: [config.columns]?u8 = undefined,
+                aggregate_measures: [config.block_aggregates]?u8 = undefined,
                 count: usize = 0,
             };
 
@@ -8191,7 +8315,7 @@ pub fn Exec(comptime config: types.Config) type {
                     try self.session.checkpoint();
                     const group_at = try self.cells(1 + p.agg_count);
                     self.work.cells[group_at] = .{ .integer = @intCast(@as(i128, bounds.low) + index) };
-                    var states: [config.columns]Accumulator = undefined;
+                    var states: [config.block_aggregates]Accumulator = undefined;
                     for (measures.aggregate_measures[0..p.agg_count], states[0..p.agg_count]) |measure, *state| {
                         const total = if (measure) |which| bucket.totals[which] else 0;
                         state.* = .{ .count = bucket.rows, .integer = total, .wide = total };
@@ -8217,7 +8341,7 @@ pub fn Exec(comptime config: types.Config) type {
                 if(comptime config.numeric_digits<39) return null;
                 const key=self.pool.nodes[p.keys[0]];
                 if(key.kind!=.column or key.level!=0 or key.relation!=0 or !value_module.integral(key.ty)) return null;
-                var transitions:[config.columns]Transition=undefined;
+                var transitions:[config.block_aggregates]Transition=undefined;
                 if(!self.prepareTransitions(p,transitions[0..p.agg_count])) return null;
                 // Preserve canonical checked-i64 SUM semantics: every possible
                 // accumulation prefix must fit, not merely the final total.
@@ -8246,7 +8370,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const partial:[*]u8=@ptrCast(&self.work.cells[at]);@memset(partial[0..bytes],0);
                 const key_nonnull=table.summary.columns[key.column].nonnull==table.summary.rows;
                 const dense=table.summary.rows==@as(i64,@intCast(table.scan_high));
-                var nonnull:[config.columns]bool=undefined;
+                var nonnull:[config.block_aggregates]bool=undefined;
                 for(transitions[0..p.agg_count],0..) |item,index| nonnull[index]=item.kind==.count_star or table.summary.columns[item.column].nonnull==table.summary.rows;
                 var start:usize=0;
                 while(start<table.scan_high):(start+=64) {
@@ -8274,7 +8398,7 @@ pub fn Exec(comptime config: types.Config) type {
                     if(factorRows(state).*==0) continue;
                     try self.session.checkpoint();const group_at=try self.cells(1+p.agg_count);
                     self.work.cells[group_at]=if(bucket==span) .null_value else .{.integer=@intCast(@as(i128,bounds.low)+bucket)};
-                    var values:[config.columns]Accumulator=undefined;
+                    var values:[config.block_aggregates]Accumulator=undefined;
                     for(transitions[0..p.agg_count],factorStates(state,p.agg_count),values[0..p.agg_count]) |item,channel,*value| {
                         value.*=.{.count=channel.count,.wide=channel.total};
                         if(item.kind==.sum_integer) value.integer=@intCast(channel.total);
@@ -8335,13 +8459,13 @@ pub fn Exec(comptime config: types.Config) type {
 
             noinline fn filteredFold(self:*Query,p:*const B.Plan,outer:?*const E.Context,table:*const S.Table) Error!?List {
                 if(!self.committed_only or !table.summary.valid or table.summary.rows<0 or table.summary.csn>self.snap.csn or
-                    table.scan_high!=table.row_high or p.key_count>1 or p.agg_count==0 or p.agg_count>config.columns) return null;
+                    table.scan_high!=table.row_high or p.key_count>1 or p.agg_count==0 or p.agg_count>config.block_aggregates) return null;
                 if(comptime config.numeric_digits<39) return null;
                 var predicates:[config.predicates*2]CompactPredicate=undefined;var predicate_count:usize=0;
                 var programs:FoldPrograms=.{};
                 if(!try self.foldConjuncts(p.where,table,&predicates,&predicate_count,&programs)) return null;
                 for(predicates[0..predicate_count]) |predicate| if(predicate.membership!=null) return null;
-                var transitions:[config.columns]FoldItem=undefined;
+                var transitions:[config.block_aggregates]FoldItem=undefined;
                 if(!self.foldItems(p,table,transitions[0..p.agg_count],&programs)) return null;
                 // Without a filter or an expression, the proven-WHERE kernels apply.
                 if(predicate_count==0 and programs.count==0) return null;
@@ -8380,7 +8504,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const bytes=size*stride;
                 const at=try self.cells((bytes+@sizeOf(V.Cell)-1)/@sizeOf(V.Cell));
                 const partial:[*]u8=@ptrCast(&self.work.cells[at]);@memset(partial[0..bytes],0);
-                var nonnull:[config.columns]bool=undefined;
+                var nonnull:[config.block_aggregates]bool=undefined;
                 for(transitions[0..p.agg_count],0..) |item,index| nonnull[index]=item.kind==.count_star or (item.program==FoldItem.no_program and
                     table.summary.columns[item.column].nonnull==table.summary.rows);
                 const Fold=struct {
@@ -8458,7 +8582,7 @@ pub fn Exec(comptime config: types.Config) type {
                     if(having) |test_| if(!test_.passes(factorStates(state,p.agg_count)[test_.aggregate])) continue;
                     try self.session.checkpoint();const group_at=try self.cells(p.key_count+p.agg_count);
                     if(p.key_count==1) self.work.cells[group_at]=if(bucket==span) .null_value else .{.integer=@intCast(@as(i128,low)+bucket)};
-                    var values:[config.columns]Accumulator=undefined;
+                    var values:[config.block_aggregates]Accumulator=undefined;
                     for(transitions[0..p.agg_count],factorStates(state,p.agg_count),values[0..p.agg_count]) |item,channel,*value| {
                         value.*=.{.count=channel.count,.wide=channel.total};
                         if(item.kind==.sum_integer) value.integer=@intCast(channel.total);
@@ -8825,7 +8949,9 @@ pub fn Exec(comptime config: types.Config) type {
                 dimension.classes = 0;
                 var ctx = self.context(outer);
                 ctx.row = null;
-                var scratch: S.VersionRowScratch = undefined;
+                const scratch_rows = try self.work.takeRows(self.tables, 1);
+                defer self.work.giveRows(&scratch_rows);
+                const scratch = scratch_rows.get(0);
                 var record: [star_labels + star_max]V.Cell = undefined;
                 const keys = S.scanColumn(t, dimension.pk);
                 const dense = t.summary.rows == @as(i64, @intCast(t.scan_high));
@@ -8861,7 +8987,7 @@ pub fn Exec(comptime config: types.Config) type {
                             // A text code seen for the first time, or NULL.
                             if (row_cells == null) {
                                 const version = S.visibleAt(t, slot, self.snap) orelse continue :rows;
-                                row_cells = S.borrowVersionRow(t, version, &scratch);
+                                row_cells = S.borrowRow(t, version, scratch);
                                 ctx.tuple[index] = row_cells;
                             }
                             const passes = (try E.truth(&ctx, test_.conjunct)) == true;
@@ -8872,7 +8998,7 @@ pub fn Exec(comptime config: types.Config) type {
                         }
                         if (row_cells == null and (generic_count != 0 or dimension.label_count != 0)) {
                             const version = S.visibleAt(t, slot, self.snap) orelse continue;
-                            row_cells = S.borrowVersionRow(t, version, &scratch);
+                            row_cells = S.borrowRow(t, version, scratch);
                             ctx.tuple[index] = row_cells;
                         }
                         for (generic[0..generic_count]) |conjunct| {
@@ -9025,7 +9151,7 @@ pub fn Exec(comptime config: types.Config) type {
 
             noinline fn starGroup(self: *Query, p: *const B.Plan, outer: ?*const E.Context, table: *const S.Table) Error!?List {
                 if (comptime config.numeric_digits < 39) return null;
-                if (p.correlated or p.source_count < 2 or p.source_count > star_max or p.key_count == 0 or p.agg_count == 0 or p.agg_count > config.columns or
+                if (p.correlated or p.source_count < 2 or p.source_count > star_max or p.key_count == 0 or p.agg_count == 0 or p.agg_count > config.block_aggregates or
                     p.grouping_sets != none or p.rollup or !self.currentProjection(table)) return null;
                 var dims: [star_max]StarDimension = undefined;
                 for (1..p.source_count) |index| {
@@ -9070,7 +9196,7 @@ pub fn Exec(comptime config: types.Config) type {
                 }
                 for (predicates[0..predicate_count]) |predicate| if (predicate.membership != null) return null;
                 // Group keys: fact columns or dimension columns.
-                var keys: [config.columns]StarKey = undefined;
+                var keys: [config.list_keys]StarKey = undefined;
                 for (p.keys[0..p.key_count], 0..) |id, position| {
                     const key = self.pool.nodes[id];
                     if (key.kind != .column or key.level != 0 or key.relation >= p.source_count) return null;
@@ -9097,8 +9223,8 @@ pub fn Exec(comptime config: types.Config) type {
                     dimension.labels[dimension.label_count] = key.column;
                     dimension.label_count += 1;
                 }
-                var items: [config.columns]FoldItem = undefined;
-                var extras: [config.columns]StarExtra = undefined;
+                var items: [config.block_aggregates]FoldItem = undefined;
+                var extras: [config.block_aggregates]StarExtra = undefined;
                 var conditions: [16]CompactPredicate = undefined;
                 var condition_count: usize = 0;
                 if (!self.starItems(p, table, items[0..p.agg_count], extras[0..p.agg_count], &programs, &conditions, &condition_count,
@@ -9181,7 +9307,7 @@ pub fn Exec(comptime config: types.Config) type {
                     @memset(extra.bitmap[0..words], 0);
                     self.work.stream_stats.distinct_bitmap_bytes += words * 8;
                 };
-                var nonnull: [config.columns]bool = undefined;
+                var nonnull: [config.block_aggregates]bool = undefined;
                 for (items[0..p.agg_count], 0..) |item, position| nonnull[position] = item.kind == .count_star or (item.program == FoldItem.no_program and
                     table.summary.columns[item.column].nonnull == table.summary.rows);
                 var maps: [star_max][*]const u32 = undefined;
@@ -9197,9 +9323,9 @@ pub fn Exec(comptime config: types.Config) type {
                     root_spans[position] = dimension.span;
                     root_classes[position] = dimension.classes;
                 }
-                var fact_columns: [config.columns]u16 = undefined;
-                var fact_lows: [config.columns]i64 = undefined;
-                var fact_spans: [config.columns]usize = undefined;
+                var fact_columns: [config.list_keys]u16 = undefined;
+                var fact_lows: [config.list_keys]i64 = undefined;
+                var fact_spans: [config.list_keys]usize = undefined;
                 var fact_count: usize = 0;
                 for (keys[0..p.key_count]) |key| if (key.relation == 0) {
                     fact_columns[fact_count] = key.column;
@@ -9271,7 +9397,7 @@ pub fn Exec(comptime config: types.Config) type {
                                     mask &= valid[comparison.program] & compareBlock(&values[comparison.program], count, comparison.op, comparison.value);
                                 }
                             }
-                            var hits: [config.columns]u64 = undefined;
+                            var hits: [config.block_aggregates]u64 = undefined;
                             for (scan.extras, 0..) |extra, position| {
                                 if (extra.condition_count == 0) continue;
                                 var hit = mask;
@@ -9356,7 +9482,7 @@ pub fn Exec(comptime config: types.Config) type {
                     if (factorRows(partial + slot_group * stride).* != 0) occupied += 1;
                 }
                 const tickets = try self.refs(@max(occupied, 1));
-                var digits: [star_max + config.columns]usize = undefined;
+                var digits: [star_max + config.list_keys]usize = undefined;
                 for (0..groups) |slot_group| {
                     if (factorRows(partial + slot_group * stride).* == 0) continue;
                     try self.session.checkpoint();
@@ -9402,7 +9528,7 @@ pub fn Exec(comptime config: types.Config) type {
                 for (self.work.refs[tickets..][0..tickets_count]) |at| {
                     const slot_group: usize = @intCast(self.work.cells[at + record_width - 1].integer);
                     const state = partial + slot_group * stride;
-                    var values: [config.columns]Accumulator = undefined;
+                    var values: [config.block_aggregates]Accumulator = undefined;
                     for (items[0..p.agg_count], factorStates(state, p.agg_count), values[0..p.agg_count], extras[0..p.agg_count]) |item, channel, *value, extra| {
                         value.* = .{ .count = channel.count, .wide = channel.total };
                         if (extra.distinct) {
@@ -9471,7 +9597,11 @@ pub fn Exec(comptime config: types.Config) type {
                 // table answers for it (proofs stay syntactic).
                 const view_cells=(@sizeOf(S.Table)+@alignOf(S.Table)+@sizeOf(V.Cell)-1)/@sizeOf(V.Cell);
                 const live_cells=if(predicate_count==0) 0 else (table.scan_live.len+@sizeOf(V.Cell)-1)/@sizeOf(V.Cell);
-                if(self.work.cell_high-self.work.cell_low<live_cells+view_cells) return null;
+                // external_schema: the table's column summaries are a slice
+                // of its definition block, so the view takes its own.
+                const summary_cells=if(!S.dynamic_schema or predicate_count==0) 0 else
+                    (table.summary.columns.len*@sizeOf(S.ColumnSummary)+@alignOf(S.ColumnSummary)+@sizeOf(V.Cell)-1)/@sizeOf(V.Cell);
+                if(self.work.cell_high-self.work.cell_low<live_cells+view_cells+summary_cells) return null;
                 const view_address=@import("std").mem.alignForward(usize,@intFromPtr(&self.work.cells[try self.cells(view_cells)]),@alignOf(S.Table));
                 const view:*S.Table=@ptrFromInt(view_address);
                 view.*=table.*;
@@ -9496,7 +9626,11 @@ pub fn Exec(comptime config: types.Config) type {
                     view.summary.rows=@intCast(selected);
                     // Whole-table NULL counts only say whether a column has no
                     // NULLs; -1 marks "some" (neither none nor all selected).
-                    for(&view.summary.columns,table.summary.columns) |*column,full|
+                    if(comptime S.dynamic_schema) {
+                        const own=@import("std").mem.alignForward(usize,@intFromPtr(&self.work.cells[try self.cells(summary_cells)]),@alignOf(S.ColumnSummary));
+                        view.summary.columns=@as([*]S.ColumnSummary,@ptrFromInt(own))[0..table.summary.columns.len];
+                    }
+                    for(view.summary.columns[0..],table.summary.columns[0..]) |*column,full|
                         column.*=.{.nonnull=if(full.nonnull==table.summary.rows) view.summary.rows else if(full.nonnull==0) 0 else -1};
                 }
                 return self.selectedKernels(p,outer,view,at,stats);
@@ -9626,7 +9760,7 @@ pub fn Exec(comptime config: types.Config) type {
             /// shared mapping receives (lane << 16 | lane label) per key; the
             /// statement's thread then interns every lane label once.
             const MapLanes = struct {
-                tables: *const [config.tables]S.Table,
+                tables: []const S.Table,
                 pool: *const Ast.Pool,
                 sources: []const B.Source,
                 snap: storage.Snapshot,
@@ -9657,7 +9791,9 @@ pub fn Exec(comptime config: types.Config) type {
                     const labels = scan.laneLabels(index);
                     var ctx = scan.context;
                     var fact: [config.columns]V.Cell = undefined;
-                    var tuple_rows: TupleRows = undefined;
+                    var lane_rows: [config.relations]S.VersionRowScratch = undefined;
+                    const lane_width = @typeInfo(S.VersionRowScratch).array.len;
+                    const tuple_rows: TupleRows = .{ .cells = @as([*]V.Cell, @ptrCast(&lane_rows))[0 .. config.relations * lane_width], .width = lane_width };
                     var probes: usize = 0;
                     defer scan.probes[index] += probes;
                     const first = &scan.tables[scan.sources[1].table.?];
@@ -9674,7 +9810,7 @@ pub fn Exec(comptime config: types.Config) type {
                             probes += 1;
                             const dimension = &scan.tables[source.table.?];
                             const visible = S.lookupVersionAt(dimension, key, scan.snap) orelse continue :keys;
-                            ctx.tuple[stage] = S.borrowVersionRow(dimension, visible, &tuple_rows[stage]);
+                            ctx.tuple[stage] = S.borrowRow(dimension, visible, tuple_rows.get(stage));
                             switch (laneTruth(&ctx, scan.pool, source.on)) {
                                 .yes => {},
                                 .no, .unknown => continue :keys,
@@ -9788,10 +9924,10 @@ pub fn Exec(comptime config: types.Config) type {
                 count: usize = 0,
             };
 
-            fn dateGroupIndex(self: *Query, keys: *DateKeys, day_index: usize, value: V.Cell, expression: u16, column: *const ast.Node, ctx: *E.Context, row_values: *[config.columns]V.Cell) Error!usize {
+            fn dateGroupIndex(self: *Query, keys: *DateKeys, day_index: usize, value: V.Cell, expression: u16, column: *const ast.Node, ctx: *E.Context, row_values: []V.Cell) Error!usize {
                 const encoded = &self.work.refs[keys.days + day_index];
                 row_values[column.column] = value;
-                ctx.tuple[0] = row_values;
+                ctx.tuple[0] = row_values.ptr;
                 const formatted = try E.eval(ctx, expression);
                 self.work.stream_stats.dimension_date_keys += 1;
                 const hash = if (formatted == .null_value) @as(usize, 0x9e3779b9) else V.hash(&formatted);
@@ -9936,7 +10072,9 @@ pub fn Exec(comptime config: types.Config) type {
                 const dense = first.summary.rows == @as(i64, @intCast(first.scan_high));
                 const label_bit = S.columnBit(label.column);
                 const probe_bit = S.columnBit(second_probe);
-                var tuple_row: S.VersionRowScratch = undefined;
+                const tuple_row_rows = try self.work.takeRows(self.tables, 1);
+                defer self.work.giveRows(&tuple_row_rows);
+                const tuple_row = tuple_row_rows.get(0);
                 var block: usize = 0;
                 while (block < first.scan_high) : (block += 64) {
                     const count = @min(@as(usize, 64), first.scan_high - block);
@@ -9956,7 +10094,7 @@ pub fn Exec(comptime config: types.Config) type {
                                 const probe_key: V.Cell = .{ .integer = S.scanValue(first, second_probe, slot) };
                                 const visible = S.lookupVersionAt(dimension, &probe_key, self.snap);
                                 self.work.refs[at] = if (visible == null) absent else if (label.relation == 2) blk: {
-                                    const value = S.borrowVersionRow(dimension, visible.?, &tuple_row)[label.column];
+                                    const value = S.borrowRow(dimension, visible.?, tuple_row)[label.column];
                                     break :blk try self.internLabel(&value, capacity, record_cells, buckets, slots, dictionary, &group_ids);
                                 } else present_label;
                             }
@@ -10005,7 +10143,7 @@ pub fn Exec(comptime config: types.Config) type {
                 if (!self.currentProjection(dimension) or !keyColumn(dimension, pk) or !self.onIsProbe(p.sources[1], pk, 1)) return null;
 
                 const Column = struct { view: S.TextCodes, bit: S.ColumnMask, stride: usize };
-                var storage_columns: [config.columns]Column = undefined;
+                var storage_columns: [config.list_keys]Column = undefined;
                 const columns = storage_columns[0..labels.len];
                 var domain: usize = 1;
                 for (labels, columns) |id, *column| {
@@ -10092,9 +10230,12 @@ pub fn Exec(comptime config: types.Config) type {
                     if (try self.laneDimensionMap(p, labels[0], join_column, keys, key_span, capacity, record_cells, mapping, buckets, slots, dictionary)) |lane_map| return lane_map;
                 }
                 const first_record=self.work.cell_low;
-                var ctx=self.context(null);var fact:[config.columns]V.Cell=undefined;ctx.row=null;ctx.tuple[0]=&fact;
-                var tuple_rows: TupleRows = undefined;
-                var values: [config.columns]*const V.Cell = undefined;
+                var ctx=self.context(null);
+                // The fact row holds only its join key: one workspace row.
+                const fact_rows=try self.work.takeRowsIf(true,self.tables,1);defer self.work.giveRows(&fact_rows);const fact=fact_rows.get(0);ctx.row=null;ctx.tuple[0]=fact.ptr;
+                var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
+                defer self.work.giveRows(&tuple_rows);
+                var values: [config.list_keys]*const V.Cell = undefined;
                 // With a proven class dictionary only class representatives
                 // are evaluated; spreadClasses maps the other keys after.
                 const class_dictionary = try self.dimensionClassDictionary(p, labels, join_column, keys.low, key_span, branch);
@@ -10120,7 +10261,7 @@ pub fn Exec(comptime config: types.Config) type {
                         self.work.stream_stats.dimension_probes+=1;
                         const dimension=&self.tables[source.table.?];
                         const visible=S.lookupVersionAt(dimension,key,self.snap) orelse {matched=false;break;};
-                        ctx.tuple[stage]=S.borrowVersionRow(dimension,visible,&tuple_rows[stage]);
+                        ctx.tuple[stage]=S.borrowRow(dimension,visible,tuple_rows.get(stage));
                         if(source.on!=none and (try E.truth(&ctx,source.on))!=true) {matched=false;break;}
                     }
                     if(!matched) continue;
@@ -10300,7 +10441,7 @@ pub fn Exec(comptime config: types.Config) type {
                 for (mapping) |*record| if (record.* != absent) {
                     record.* = ranked[(record.* - map.first_record) / record_cells];
                 };
-                var columns: [config.columns]usize = undefined;
+                var columns: [config.block_aggregates]usize = undefined;
                 var column_count: usize = 0;
                 for (p.aggs[0..p.agg_count], 0..) |agg, channel| if (agg.distinct) {
                     columns[column_count] = channel;
@@ -10335,7 +10476,7 @@ pub fn Exec(comptime config: types.Config) type {
                     work_count = 0;
                 }
                 for (winners, 0..) |handle, rank| {
-                    var counts: [config.columns]i64 = undefined;
+                    var counts: [config.block_aggregates]i64 = undefined;
                     const words = bitmap[rank * layout.words ..][0..layout.words];
                     for (columns[0..column_count]) |channel| {
                         const domain = layout.domains[channel];
@@ -10369,7 +10510,7 @@ pub fn Exec(comptime config: types.Config) type {
                     if (label.kind != .column or label.level != 0 or label.relation == 0 or label.relation >= p.source_count or
                         !S.summaryKeyType(self.tables[p.sources[label.relation].table.?].columns[label.column].data_type)) return null;
                 }
-                var transitions:[config.columns]Transition=undefined;
+                var transitions:[config.block_aggregates]Transition=undefined;
                 if(!self.prepareTransitionsMode(p,transitions[0..p.agg_count],true,false)) return null;
                 const distinct=self.distinctLayout(p) orelse return null;if(!distinct.active) return null;
                 for(transitions[0..p.agg_count]) |item| if(item.kind==.sum_integer and table.summary.columns[item.column].nonnull!=0) {
@@ -10394,7 +10535,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const records_to=self.work.cell_low;
                 const key_nonnull=table.summary.columns[join_key.column].nonnull==table.summary.rows;
                 const dense=table.summary.rows==@as(i64,@intCast(table.scan_high));
-                var nonnull:[config.columns]bool=undefined;
+                var nonnull:[config.block_aggregates]bool=undefined;
                 for(transitions[0..p.agg_count],0..) |item,index| nonnull[index]=item.kind==.count_star or table.summary.columns[item.column].nonnull==table.summary.rows;
                 var distinct_scan: DistinctScan = .{ .table = table, .transitions = transitions[0..p.agg_count], .key = S.scanColumn(table, join_key.column),
                     .key_bit = S.columnBit(join_key.column), .key_nonnull = key_nonnull, .dense = dense, .low = @bitCast(keys.low),
@@ -10467,7 +10608,7 @@ pub fn Exec(comptime config: types.Config) type {
                 var out:List=.{};var groups:usize=0;
                 for(self.work.refs[map.dictionary..][0..map.groups]) |record| {
                     const bytes:[*]u8=@ptrCast(&self.work.cells[record+state_offset]);if(factorRows(bytes).*==0) continue;
-                    var values:[config.columns]Accumulator=undefined;
+                    var values:[config.block_aggregates]Accumulator=undefined;
                     const seen = self.distinctWords(record + @as(u32, @intCast(record_base)), distinct_words);
                     for (factorStates(bytes, p.agg_count), transitions[0..p.agg_count], p.aggs[0..p.agg_count], distinct.domains[0..p.agg_count], values[0..p.agg_count]) |channel, item, agg, domain, *value| {
                         value.*=.{.count=channel.count,.wide=channel.total,.integer=if(item.kind==.sum_integer) @intCast(channel.total) else 0};
@@ -10585,9 +10726,9 @@ pub fn Exec(comptime config: types.Config) type {
                     const Scan = @This();
                     table: *const S.Table,
                     channels: []const Transition,
-                    columns: [config.columns]S.ScanColumn = undefined,
+                    columns: [config.block_aggregates]S.ScanColumn = undefined,
                     /// Nonnull bit to test per channel; 0 when always present.
-                    bits: [config.columns]S.ColumnMask = undefined,
+                    bits: [config.block_aggregates]S.ColumnMask = undefined,
                     join: S.ScanColumn,
                     join_bit: S.ColumnMask,
                     join_nonnull: bool,
@@ -10959,14 +11100,17 @@ pub fn Exec(comptime config: types.Config) type {
             /// read labels without evaluating SQL. A failed pre-evaluation
             /// leaves the value for the lazy path to resolve in scan order.
             fn resolveDateKeys(self: *Query, keys: *DateKeys, input: *const DimensionTransitions, scan: DimensionScan) bool {
-                var date_values: [config.columns]V.Cell = undefined;
+                // One workspace row: dateGroupIndex sets only the date key.
+                const date_rows = self.work.takeRowsIf(true, self.tables, 1) catch return false;
+                defer self.work.giveRows(&date_rows);
+                const date_values = date_rows.get(0);
                 var date_context = self.context(null);
                 for (0..scan.fact_span) |index| {
                     if (self.work.refs[keys.days + index] != absent) continue;
                     const null_bucket = index == scan.fact_span - 1;
                     if (null_bucket and scan.fact_nonnull) continue;
                     const value: V.Cell = if (null_bucket) .null_value else dimensionMemoValue(input.fact_key, @intCast(@as(i128, scan.fact_low) + index));
-                    _ = self.dateGroupIndex(keys, index, value, input.fact_key_id, &input.fact_key, &date_context, &date_values) catch return false;
+                    _ = self.dateGroupIndex(keys, index, value, input.fact_key_id, &input.fact_key, &date_context, date_values) catch return false;
                 }
                 return true;
             }
@@ -11090,7 +11234,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const fact_column = input.fact_key.column;
                 if (table.scan_high < F.minimum_rows or scan.fact_span < 2 or fact_column == input.join_column or !self.currentProjection(table) or
                     !keyColumn(table, fact_column) or table.summary.rows != @as(i64, @intCast(table.scan_high))) return false;
-                var channels: [config.columns]IndependentAggregate = undefined;
+                var channels: [config.block_aggregates]IndependentAggregate = undefined;
                 var channel_count: usize = 0;
                 for (input.channels) |item| {
                     if (item.kind != .sum_integer and item.kind != .sum_wide) continue;
@@ -11108,7 +11252,10 @@ pub fn Exec(comptime config: types.Config) type {
                 const outer = &F.dictionaries[first];
                 const width = F.dictionaries[second].count;
                 const counts = entry.plane(0);
-                var date_values: [config.columns]V.Cell = undefined;
+                // One workspace row: dateGroupIndex sets only the date key.
+                const date_rows = try self.work.takeRowsIf(true, self.tables, 1);
+                defer self.work.giveRows(&date_rows);
+                const date_values = date_rows.get(0);
                 var date_context = self.context(null);
                 var grouped: usize = 0;
                 for (outer.representatives()[0..outer.count], 0..) |key, ordinal| {
@@ -11126,7 +11273,7 @@ pub fn Exec(comptime config: types.Config) type {
                             if (cached != absent) break :blk @as(usize, cached);
                             break :blk try self.dateGroupIndex(formatted_keys, fact_index,
                                 dimensionMemoValue(input.fact_key, @intCast(@as(i128, scan.fact_low) + fact_index)),
-                                input.fact_key_id, &input.fact_key, &date_context, &date_values);
+                                input.fact_key_id, &input.fact_key, &date_context, date_values);
                         } else fact_index;
                         const state = partial + value * scan.stride;
                         factorRows(state).* += rows;
@@ -11148,7 +11295,10 @@ pub fn Exec(comptime config: types.Config) type {
                 const join_column = input.join_column;
                 const fact_key = &input.fact_key;
                 const dense = table.summary.rows == @as(i64, @intCast(table.scan_high));
-                var date_values: [config.columns]V.Cell = undefined;
+                // One workspace row: dateGroupIndex sets only the date key.
+                const date_rows = try self.work.takeRowsIf(true, self.tables, 1);
+                defer self.work.giveRows(&date_rows);
+                const date_values = date_rows.get(0);
                 var date_context = self.context(null);
                 var start: usize = 0;
                 while (start < table.scan_high) : (start += 64) {
@@ -11173,7 +11323,7 @@ pub fn Exec(comptime config: types.Config) type {
                             const cached = self.work.refs[formatted_keys.days + fact_index];
                             if (cached != absent) break :blk @as(usize, cached);
                             break :blk try self.dateGroupIndex(formatted_keys, fact_index,
-                                if (has_key) dimensionMemoValue(fact_key.*, scalar) else .null_value, input.fact_key_id, fact_key, &date_context, &date_values);
+                                if (has_key) dimensionMemoValue(fact_key.*, scalar) else .null_value, input.fact_key_id, fact_key, &date_context, date_values);
                         } else fact_index;
                         const state = partial + value * scan.stride;
                         factorRows(state).* += 1;
@@ -11204,7 +11354,7 @@ pub fn Exec(comptime config: types.Config) type {
                 if(join_key.kind!=.column or join_key.level!=0 or join_key.relation!=0 or !value_module.integral(join_key.ty)) return null;
                 if (!self.dimensionChain(p, join_key.column)) return null;
                 var fact_index: ?usize = null;
-                var labels: [config.columns]u16 = undefined;
+                var labels: [config.list_keys]u16 = undefined;
                 var label_count: usize = 0;
                 for (p.keys[0..p.key_count], 0..) |id, position| {
                     const key = &self.pool.nodes[id];
@@ -11224,9 +11374,9 @@ pub fn Exec(comptime config: types.Config) type {
                 const fact_key = if (format_dates) (self.dateKeyMemoColumn(fact_key_id) orelse self.caseKeyMemoColumn(fact_key_id) orelse return null).* else self.pool.nodes[fact_key_id];
                 if (fact_key.kind != .column or fact_key.level != 0 or fact_key.relation != 0 or
                     (!format_dates and !value_module.integral(fact_key.ty))) return null;
-                var transitions:[config.columns]Transition=undefined;
+                var transitions:[config.block_aggregates]Transition=undefined;
                 if(!self.prepareTransitions(p,transitions[0..p.agg_count])) return null;
-                var aggregate_channels: [config.columns]u16 = undefined;
+                var aggregate_channels: [config.block_aggregates]u16 = undefined;
                 const channel_count = shareDimensionTransitions(transitions[0..p.agg_count], aggregate_channels[0..p.agg_count]);
                 const channels = transitions[0..channel_count];
                 var narrow = true;
@@ -11297,7 +11447,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const join_nonnull = table.summary.columns[join_column].nonnull == table.summary.rows;
                 const fact_nonnull = table.summary.columns[fact_key.column].nonnull == table.summary.rows;
                 var all_nonnull = join_nonnull and fact_nonnull;
-                var nonnull: [config.columns]bool = undefined;
+                var nonnull: [config.block_aggregates]bool = undefined;
                 for (input.channels, nonnull[0..channel_count]) |item, *present| {
                     present.* = item.kind == .count_star or table.summary.columns[item.column].nonnull == table.summary.rows;
                     all_nonnull = all_nonnull and present.*;
@@ -11318,7 +11468,7 @@ pub fn Exec(comptime config: types.Config) type {
                 }
                 var records:List=.{};
                 const bucket_count = if (format_dates) formatted_keys.count else fact_span;
-                var grand:[if(rollup) config.columns else 0]Aggregate=@splat(.{});
+                var grand:[if(rollup) config.block_aggregates else 0]Aggregate=@splat(.{});
                 var grand_rows: i64 = 0;
                 // Use separate bucket tags for the two synthetic levels.
                 if (rollup) try self.appendDimensionGroup(p, &records, input.fact_position, .null_value, null, fact_span + 1);
@@ -11371,7 +11521,7 @@ pub fn Exec(comptime config: types.Config) type {
                         @as([*]u8, @ptrCast(&self.work.cells[record + label_cells])) + bucket * stride;
                     const channels = if (state) |bytes| factorStatesFor(Aggregate, bytes, channel_count) else grand[0..channel_count];
                     const group_rows = if (state) |bytes| factorRows(bytes).* else grand_rows;
-                    var values:[config.columns]Accumulator=undefined;
+                    var values:[config.block_aggregates]Accumulator=undefined;
                     for (input.aggregate_channels, values[0..p.agg_count]) |channel_index, *value| {
                         const channel = channels[channel_index];
                         const item = input.channels[channel_index];
@@ -11971,7 +12121,9 @@ pub fn Exec(comptime config: types.Config) type {
                 const representatives = entry.representatives();
                 const ids = entry.classIds();
                 const class_ordinals = entry.classOrdinals();
-                var scratch: S.VersionRowScratch = undefined;
+                const scratch_rows = try self.work.takeRows(self.tables, 1);
+                defer self.work.giveRows(&scratch_rows);
+                const scratch = scratch_rows.get(0);
                 var count: usize = 0;
                 for (ordinals, 0..) |*ordinal, offset| {
                     if (offset % 256 == 0) try self.session.checkpoint();
@@ -11987,7 +12139,7 @@ pub fn Exec(comptime config: types.Config) type {
                         count += 1;
                         continue;
                     }
-                    const fact_row = S.versionValues(dimension, version, &scratch);
+                    const fact_row = S.versionValues(dimension, version, scratch);
                     var id: u64 = 0;
                     var row_digits: [F.max_class_columns]u8 = @splat(0);
                     for (class_columns[0..class_count], 0..) |column, position| {
@@ -12378,7 +12530,7 @@ pub fn Exec(comptime config: types.Config) type {
                 if (comptime !F.enabled) return false;
                 if (table.scan_high < F.minimum_rows or !self.currentProjection(table)) return false;
                 const dimension = &self.tables[p.sources[1].table orelse return false];
-                var channels: [config.columns]IndependentAggregate = undefined;
+                var channels: [config.block_aggregates]IndependentAggregate = undefined;
                 var channel_count: usize = 0;
                 for (transitions) |item| {
                     if (item.kind != .sum_integer and item.kind != .sum_wide) continue;
@@ -12392,8 +12544,8 @@ pub fn Exec(comptime config: types.Config) type {
                 defer F.unpin(&F.dictionary_state[unit]);
                 const held = (try self.factSummary(table, .{ first, unit }, null, channels[0..channel_count], false)) orelse return false;
                 defer F.unpin(&F.summary_state[held]);
-                var presences: [config.columns]usize = undefined;
-                var presence_domains: [config.columns]DistinctDomain = undefined;
+                var presences: [config.block_aggregates]usize = undefined;
+                var presence_domains: [config.block_aggregates]DistinctDomain = undefined;
                 var presence_count: usize = 0;
                 defer for (presences[0..presence_count]) |index| F.unpin(&F.summary_state[index]);
                 if (!late) for (p.aggs[0..p.agg_count], transitions, 0..) |agg, item, index| {
@@ -12441,7 +12593,7 @@ pub fn Exec(comptime config: types.Config) type {
                 if (table.summary.columns[join_key.column].nonnull != table.summary.rows) return false;
                 const first = (try self.chooseFactDictionary(table, join_key.column, low, mapping, dimension)) orelse return false;
                 defer F.unpin(&F.dictionary_state[first]);
-                var presences: [config.columns]usize = undefined;
+                var presences: [config.block_aggregates]usize = undefined;
                 var presence_count: usize = 0;
                 defer for (presences[0..presence_count]) |index| F.unpin(&F.summary_state[index]);
                 for (columns) |channel| {
@@ -12474,7 +12626,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const F = FactSummaries;
                 if (comptime !F.enabled) return false;
                 if (table.scan_high < F.minimum_rows or !self.currentProjection(table) or predicates.len == 0 or predicates.len > 2) return false;
-                var channels: [config.columns]IndependentAggregate = undefined;
+                var channels: [config.block_aggregates]IndependentAggregate = undefined;
                 var channel_count: usize = 0;
                 for (transitions) |item| {
                     if (item.kind == .count_star) continue;
@@ -12526,7 +12678,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const width = F.dictionaries[chosen[0]].count;
                 const depth = entry.depth;
                 const counts = entry.plane(0);
-                var planes: [config.columns][]const i64 = undefined;
+                var planes: [config.block_aggregates][]const i64 = undefined;
                 for (transitions, 0..) |item, index| {
                     planes[index] = if (item.kind == .sum_integer or item.kind == .sum_wide) entry.plane(entry.sum[item.column]) else &.{};
                 }
@@ -12593,7 +12745,7 @@ pub fn Exec(comptime config: types.Config) type {
                         }
                     }
                 }
-                var channels: [config.columns]IndependentAggregate = undefined;
+                var channels: [config.block_aggregates]IndependentAggregate = undefined;
                 if (sum_columns.len > channels.len) return false;
                 for (sum_columns, 0..) |column, index| channels[index] = .{ .kind = .sum, .column = column };
                 const first = (try self.factDictionary(table, key_column, low, span, null, false, F.full_mask)) orelse return false;
@@ -12655,7 +12807,7 @@ pub fn Exec(comptime config: types.Config) type {
                 defer self.release(scratch_mark);
                 const outer_groups = try self.ordinalGroups(&F.dictionaries[first], lows[0], maps[0]);
                 const inner_groups = try self.ordinalGroups(&F.dictionaries[second], lows[1], maps[1]);
-                var measures: [config.columns]lattice.Measure = undefined;
+                var measures: [config.block_aggregates]lattice.Measure = undefined;
                 var measure_count: usize = 0;
                 for (channels, 1..) |channel, at| {
                     if (channel.kind == .count) continue;
@@ -13253,8 +13405,8 @@ pub fn Exec(comptime config: types.Config) type {
 
             const PivotPlan = struct {
                 const Channel = union(enum) { count, distinct, total, conditional: usize };
-                channels: [config.columns]Channel = undefined,
-                conditions: [config.columns]u16 = undefined,
+                channels: [config.block_aggregates]Channel = undefined,
+                conditions: [config.block_aggregates]u16 = undefined,
                 condition_count: usize = 0,
                 amount: u16 = none,
                 member: u16 = none,
@@ -13464,7 +13616,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const sorter: GroupSorter = .{ .query = self, .width = p.key_count };
                 if (self.topGroupRows(p) == null) _ = try sort_module.mergeSort(records, self.work.refs[scratch..][0..entries], &sorter);
                 var output: List = .{};
-                var states: [config.columns]Accumulator = undefined;
+                var states: [config.block_aggregates]Accumulator = undefined;
                 for (records) |record| {
                     const ordinal = (record - maps[group_root].first_record) / group_size;
                     const bucket = totals[ordinal * row_words ..][0..row_words];
@@ -13524,9 +13676,9 @@ pub fn Exec(comptime config: types.Config) type {
                     root_count += 1;
                 }
                 if (root_count != roots.len) return null;
-                var labels: [2][config.columns]u16 = undefined;
+                var labels: [2][@max(config.list_keys, config.block_aggregates)]u16 = undefined;
                 var widths: [2]usize = .{ 0, 0 };
-                var positions: [config.columns]usize = undefined;
+                var positions: [config.list_keys]usize = undefined;
                 for (p.keys[0..p.key_count], positions[0..p.key_count]) |id, *position| {
                     const key = self.pool.nodes[id];
                     if (key.kind != .column or key.level != 0 or key.relation == 0 or key.relation >= p.source_count) return null;
@@ -13543,7 +13695,7 @@ pub fn Exec(comptime config: types.Config) type {
                 var filter_counts: [2]usize = .{ 0, 0 };
                 var predicates: [config.predicates * 2]CompactPredicate = undefined;
                 var predicate_count: usize = 0;
-                var channels: [config.columns]IndependentAggregate = undefined;
+                var channels: [config.block_aggregates]IndependentAggregate = undefined;
                 if (pivot_axis) |axis| {
                     pivot = self.pivotPlan(p, table, stages[0..p.source_count], axis) orelse return null;
                     widths[axis] = pivot.condition_count;
@@ -13613,7 +13765,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const gate = if (residual_count == 0) SparseDimension.choose(keys, lows, indexes) else null;
                 var measure_columns: [config.columns]S.ScanColumn = undefined;
                 var measure_count: usize = 0;
-                var sparse_measures: [config.columns]SparseMeasure = undefined;
+                var sparse_measures: [config.block_aggregates]SparseMeasure = undefined;
                 var sparse_count: usize = 0;
                 if (gate != null or residual_count != 0) {
                     var column_offsets: [config.columns]?usize = @splat(null);
@@ -13679,7 +13831,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const sorter: GroupSorter = .{ .query = self, .width = p.key_count };
                 if (self.topGroupRows(p) == null) _ = try sort_module.mergeSort(records, self.work.refs[sort_scratch..][0..entries], &sorter);
                 var output: List = .{};
-                var states: [config.columns]Accumulator = undefined;
+                var states: [config.block_aggregates]Accumulator = undefined;
                 for (records) |record| {
                     const ordinal: usize = @intCast(self.work.cells[record + p.key_count + p.agg_count].integer);
                     for (scan.channels, states[0..p.agg_count], 1..) |channel, *state, column| {
@@ -13771,9 +13923,11 @@ pub fn Exec(comptime config: types.Config) type {
                 // WHERE is judged on the complete row of an outer join.
                 const early=!outer_stream and p.source_count>1 and self.earlyAvailable(p.where,p.source_count-1) and self.prefixJoinsSafe(p);
                 var cursor:StreamCursor=.{.complete_filter=complete_filter};
+                const cursor_rows = try cursor.take(self, p);
+                defer self.work.giveRows(&cursor_rows);
                 self.prepareStreamCursor(p,&cursor,early);
                 if (p.key_count == 0) {
-                    var states: [config.columns]Accumulator = undefined;
+                    var states: [config.block_aggregates]Accumulator = undefined;
                     for (states[0..p.agg_count]) |*state| state.* = .{};
                     var bitmap_at:u32=0;
                     if(distinct.active) {
@@ -13782,7 +13936,7 @@ pub fn Exec(comptime config: types.Config) type {
                         self.work.stream_stats.distinct_bitmap_bytes+=distinct.words*8;
                     }
                     if (complete_filter.len == 0 and self.summaryEligible(p, table)) {
-                        try self.addSummaryStates(p, &table.summary.columns, table.summary.rows, states[0..p.agg_count]);
+                        try self.addSummaryStates(p, table.summary.columns[0..], table.summary.rows, states[0..p.agg_count]);
                         self.work.stream_stats.summary_rows += @intCast(table.summary.rows);
                         self.work.stream_stats.summary_plans += 1;
                     } else {
@@ -13813,8 +13967,8 @@ pub fn Exec(comptime config: types.Config) type {
                 var buckets: u32 = undefined;
                 var tickets: u32 = undefined;
                 var groups: usize = 0;
-                var computed_keys: [config.columns]V.Cell = undefined;
-                var keys: [config.columns]*const V.Cell = undefined;
+                var computed_keys: [config.list_keys]V.Cell = undefined;
+                var keys: [config.list_keys]*const V.Cell = undefined;
                 var date_memo: DateKeyMemo = .{};
                 var date_column: ?*const ast.Node = null;
                 var date_key: usize = 0;
@@ -14141,7 +14295,8 @@ pub fn Exec(comptime config: types.Config) type {
             /// DISTINCT runs collapsed, and the fold runs in order.
             fn collectAggregate(self: *Query, p: *const B.Plan, agg: *const B.Agg, tuples: Tuples, order: u32, first: usize, end: usize, outer: ?*const E.Context) Error!V.Cell {
                 var ctx = self.context(outer);
-                var tuple_rows: TupleRows = undefined;
+                var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
+                defer self.work.giveRows(&tuple_rows);
                 const at = self.mark();
                 defer self.release(at);
                 // Up to 24 values (a hypothetical-set aggregate's direct
@@ -14283,7 +14438,8 @@ pub fn Exec(comptime config: types.Config) type {
             fn aggregate(self: *Query, p: *const B.Plan, agg: *const B.Agg, tuples: Tuples, order: u32, first: usize, end: usize, outer: ?*const E.Context) Error!V.Cell {
                 if (ast.collectingAggregate(agg.kind) or self.inputNode(agg.arg)) return self.collectAggregate(p, agg, tuples, order, first, end, outer);
                 var ctx = self.context(outer);
-                var tuple_rows: TupleRows = undefined;
+                var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
+                defer self.work.giveRows(&tuple_rows);
                 var acc: Accumulator = .{};
                 const at = self.mark();
                 defer self.release(at);
@@ -14396,7 +14552,7 @@ pub fn Exec(comptime config: types.Config) type {
                     if (comparison != 0) return comparison;
                     // Match the materialized stable sort when every SQL
                     // sort key ties, regardless of heap slot reuse.
-                    const row_cells = self.sorter.query.work.cells;
+                    const row_cells = self.sorter.query.work.cells[0..];
                     return V.compare(&row_cells[a + self.ordinal_column], &row_cells[b + self.ordinal_column]);
                 }
             };
@@ -14500,7 +14656,7 @@ pub fn Exec(comptime config: types.Config) type {
                 var candidate = try self.cells((capacity + 1) * stride);
                 const heap_start = try self.refs(capacity);
                 const sorter: JoinedTopSorter = .{
-                    .sorter = .{ .query = self, .keys = &p.order, .key_count = p.order_count },
+                    .sorter = .{ .query = self, .keys = p.order.ptr, .key_count = p.order_count },
                     .ordinal_column = p.width,
                 };
                 const heap = self.work.refs[heap_start..][0..capacity];
@@ -14546,6 +14702,8 @@ pub fn Exec(comptime config: types.Config) type {
             fn streamProjection(self: *Query, p: *const B.Plan) Error!List {
                 var ctx = self.context(null);
                 var cursor: StreamCursor = .{};
+                const cursor_rows = try cursor.take(self, p);
+                defer self.work.giveRows(&cursor_rows);
                 // The admitted WHERE and join expressions can be checked
                 // early. Also allow a compact prefix to reject a whole
                 // block before the first tuple or dimension probe.
@@ -14734,7 +14892,8 @@ pub fn Exec(comptime config: types.Config) type {
             fn sortedGroupingSets(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!List {
                 const tuples = try self.join(p, outer);
                 var ctx = self.context(outer);
-                var tuple_rows: TupleRows = undefined;
+                var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
+                defer self.work.giveRows(&tuple_rows);
                 const n = tuples.count;
                 const key_width: u32 = @intCast(p.key_count);
                 const amount = @mulWithOverflow(@as(usize, n), @as(usize, key_width));
@@ -14822,20 +14981,22 @@ pub fn Exec(comptime config: types.Config) type {
                 var slots:usize=2;while(slots<capacity*2) slots*=2;
                 const buckets=try self.refs(slots);@memset(self.work.refs[buckets..][0..slots],absent);
                 const tickets=try self.refs(capacity);var groups:usize=0;
-                var keys:[config.columns]V.Cell=@splat(.null_value);
+                var keys:[config.list_keys]V.Cell=@splat(.null_value);
                 const total = try self.rollupRecord(p,keys[0..p.key_count],0,buckets,slots,tickets,&groups,capacity,record_cells,ordinary_cells,&distinct);
                 // PK joins admit at most one tuple per fact row. Exact wide
                 // sums and counts of these rows can be added in any order.
                 const fold = streamed and self.rollupCanFold(p);
                 const first_prefix = if (fold) p.key_count else 0;
                 var ctx=self.context(outer);var cursor:StreamCursor=.{};var row_index:usize=0;
+                const cursor_rows = try cursor.take(self, p);
+                defer self.work.giveRows(&cursor_rows);
                 const early=streamed and p.source_count>1 and self.earlyAvailable(p.where,p.source_count-1) and self.prefixJoinsSafe(p);
                 if(streamed) self.prepareStreamCursor(p,&cursor,early);
                 while(true) {
                     if(streamed) {if(!try self.nextStreamTuple(p,&ctx,&cursor,early,false)) break;}
                     else {if(row_index==tuples.count) break;try self.session.checkpoint();self.setTuple(p,&ctx,&cursor.version_rows,tuples,row_index);row_index+=1;}
                     for(p.keys[0..p.key_count],0..) |id,index| keys[index]=try E.eval(&ctx,id);
-                    var values:[config.columns]V.Cell=undefined;var allowed:[config.columns]bool=@splat(false);
+                    var values:[config.block_aggregates]V.Cell=undefined;var allowed:[config.block_aggregates]bool=@splat(false);
                     for(p.aggs[0..p.agg_count],0..) |agg,index| {
                         if(!p.aggregate_required[index]) continue;
                         if(agg.filter!=none and try E.truth(&ctx,agg.filter)!=true) continue;
@@ -14970,7 +15131,7 @@ pub fn Exec(comptime config: types.Config) type {
                 @memset(self.work.refs[buckets..][0..slots], absent);
                 const tickets = try self.refs(capacity);
                 var groups: usize = 0;
-                var keys: [config.columns]V.Cell = @splat(.null_value);
+                var keys: [config.list_keys]V.Cell = @splat(.null_value);
                 // Empty grouping sets yield their group even without input.
                 var set_node = p.grouping_sets;
                 var set: usize = 0;
@@ -14982,13 +15143,14 @@ pub fn Exec(comptime config: types.Config) type {
                     if (mask == 0) _ = try self.groupingSetRecord(p, keys[0..p.key_count], set, 0, buckets, slots, tickets, &groups, capacity, record_cells, ordinary_cells, &distinct);
                 }
                 var ctx = self.context(outer);
-                var tuple_rows: TupleRows = undefined;
+                var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
+                defer self.work.giveRows(&tuple_rows);
                 for (0..tuples.count) |row_index| {
                     try self.session.checkpoint();
                     self.setTuple(p, &ctx, &tuple_rows, tuples, row_index);
                     for (p.keys[0..p.key_count], 0..) |id, index| keys[index] = try E.eval(&ctx, id);
-                    var values: [config.columns]V.Cell = undefined;
-                    var allowed: [config.columns]bool = @splat(false);
+                    var values: [config.block_aggregates]V.Cell = undefined;
+                    var allowed: [config.block_aggregates]bool = @splat(false);
                     for (p.aggs[0..p.agg_count], 0..) |agg, index| {
                         if (!p.aggregate_required[index]) continue;
                         if (agg.filter != none and try E.truth(&ctx, agg.filter) != true) continue;
@@ -15071,9 +15233,9 @@ pub fn Exec(comptime config: types.Config) type {
                 const item=&self.work.cells[at+win.argument];
                 if(item.*!=.null_value) try self.accumulate(&win.aggregate,acc,item);
             }
-            fn windowPeers(self:*const Query,a:u32,b:u32,win:*const B.Window) Error!bool {
+            fn windowPeers(self:*const Query,p:*const B.Plan,a:u32,b:u32,win:*const B.Window) Error!bool {
                 try self.session.checkpoint();
-                for(win.order[0..win.order_count]) |key| if(V.compare(&self.work.cells[a+key.column],&self.work.cells[b+key.column])!=0) return false;
+                for(p.windowOrder(win)) |key| if(V.compare(&self.work.cells[a+key.column],&self.work.cells[b+key.column])!=0) return false;
                 return true;
             }
             fn frameOffset(self:*Query,bound:Ast.FrameBound,outer:?*const E.Context) Error!u64 {
@@ -15098,18 +15260,18 @@ pub fn Exec(comptime config: types.Config) type {
             fn frameSelected(index:usize,current:usize,peer_first:usize,peer_end:usize,exclude:Ast.Exclusion) bool {
                 return switch(exclude){.no_others=>true,.current_row=>index!=current,.group=>index<peer_first or index>=peer_end,.ties=>index==current or index<peer_first or index>=peer_end};
             }
-            fn rangePosition(self:*Query,win:*const B.Window,row_handles:[]const u32,bound:Ast.FrameBound,offset:u64,current:usize,
+            fn rangePosition(self:*Query,p:*const B.Plan,win:*const B.Window,row_handles:[]const u32,bound:Ast.FrameBound,offset:u64,current:usize,
                 first:usize,end:usize,nonnull_first:usize,nonnull_end:usize,peer_first:usize,peer_end:usize,ending:bool) Error!usize {
                 switch(bound.kind){.unbounded_preceding=>return first,.unbounded_following=>return end,.current_row=>return if(ending) peer_end else peer_first,else=>{}}
-                const key=&self.work.cells[row_handles[current]+win.order[0].column];
+                const key=&self.work.cells[row_handles[current]+p.windowOrder(win)[0].column];
                 if(key.*==.null_value) return if(ending) peer_end else peer_first;
-                const subtract=(bound.kind==.preceding)!=win.order[0].descending;
+                const subtract=(bound.kind==.preceding)!=p.windowOrder(win)[0].descending;
                 const target=@as(i128,key.integer)+(if(subtract) -@as(i128,offset) else @as(i128,offset));
                 var left=nonnull_first;var right=nonnull_end;
                 while(left<right) {
                     try self.session.checkpoint();self.work.stream_stats.window_range_probes+=1;
-                    const middle=left+(right-left)/2;const candidate=@as(i128,self.work.cells[row_handles[middle]+win.order[0].column].integer);
-                    const advance=if(win.order[0].descending) (if(ending) candidate>=target else candidate>target) else (if(ending) candidate<=target else candidate<target);
+                    const middle=left+(right-left)/2;const candidate=@as(i128,self.work.cells[row_handles[middle]+p.windowOrder(win)[0].column].integer);
+                    const advance=if(p.windowOrder(win)[0].descending) (if(ending) candidate>=target else candidate>target) else (if(ending) candidate<=target else candidate<target);
                     if(advance) left=middle+1 else right=middle;
                 }
                 return left;
@@ -15200,7 +15362,7 @@ pub fn Exec(comptime config: types.Config) type {
                 };
             }
 
-            fn boundedWindow(self:*Query,rows:List,win:*const B.Window,start_offset:u64,end_offset:u64,outer:?*const E.Context,demand:u64) Error!void {
+            fn boundedWindow(self:*Query,p:*const B.Plan,rows:List,win:*const B.Window,start_offset:u64,end_offset:u64,outer:?*const E.Context,demand:u64) Error!void {
                 if(rows.count==0) return;
                 const row_handles=self.handles(rows);
                 const demand_end:usize=if(win.offset_prefix) @intCast(@min(@as(u64,row_handles.len),demand)) else row_handles.len;
@@ -15228,11 +15390,11 @@ pub fn Exec(comptime config: types.Config) type {
                 while(first<row_handles.len) {
                     if(first>=demand_end) break;
                     var end=first+1;
-                    while(end<row_handles.len){try self.session.checkpoint();if(!self.equalColumns(row_handles[first],row_handles[end],win.partition[0..win.partition_count])) break;end+=1;}
+                    while(end<row_handles.len){try self.session.checkpoint();if(!self.equalColumns(row_handles[first],row_handles[end],p.windowPartition(win))) break;end+=1;}
                     var group_count:usize=1;
                     if(peer_needed) {
                         self.work.refs[peers]=@intCast(first);
-                        for(first+1..end) |index| if(!try self.windowPeers(row_handles[index-1],row_handles[index],win)) {
+                        for(first+1..end) |index| if(!try self.windowPeers(p,row_handles[index-1],row_handles[index],win)) {
                             self.work.refs[peers+group_count]=@intCast(index);group_count+=1;
                         };
                         self.work.refs[peers+group_count]=@intCast(end);
@@ -15240,8 +15402,8 @@ pub fn Exec(comptime config: types.Config) type {
                     const range_offsets=win.frame==.range and (win.start.offset!=none or win.end.offset!=none);
                     var nonnull_first=first;var nonnull_end=end;
                     if(range_offsets) {
-                        if(self.work.cells[row_handles[first]+win.order[0].column]==.null_value) nonnull_first=self.work.refs[peers+1];
-                        if(self.work.cells[row_handles[end-1]+win.order[0].column]==.null_value) nonnull_end=self.work.refs[peers+group_count-1];
+                        if(self.work.cells[row_handles[first]+p.windowOrder(win)[0].column]==.null_value) nonnull_first=self.work.refs[peers+1];
+                        if(self.work.cells[row_handles[end-1]+p.windowOrder(win)[0].column]==.null_value) nonnull_end=self.work.refs[peers+group_count-1];
                     }
                     if(fast) {
                         prefix[0]=.{};
@@ -15278,10 +15440,10 @@ pub fn Exec(comptime config: types.Config) type {
                         const peer_first:usize=if(peer_needed) self.work.refs[peers+peer_index] else current;
                         const peer_end:usize=if(peer_needed) self.work.refs[peers+peer_index+1] else current+1;
                         const a=if(win.frame==.rows) framePosition(win.start.kind,start_offset,current,first,end,false) else if(range_offsets)
-                            try self.rangePosition(win,row_handles,win.start,start_offset,current,first,end,nonnull_first,nonnull_end,peer_first,peer_end,false) else
+                            try self.rangePosition(p,win,row_handles,win.start,start_offset,current,first,end,nonnull_first,nonnull_end,peer_first,peer_end,false) else
                             self.work.refs[peers+framePosition(win.start.kind,start_offset,peer_index,0,group_count,false)];
                         const b=if(win.frame==.rows) framePosition(win.end.kind,end_offset,current,first,end,true) else if(range_offsets)
-                            try self.rangePosition(win,row_handles,win.end,end_offset,current,first,end,nonnull_first,nonnull_end,peer_first,peer_end,true) else
+                            try self.rangePosition(p,win,row_handles,win.end,end_offset,current,first,end,nonnull_first,nonnull_end,peer_first,peer_end,true) else
                             self.work.refs[peers+framePosition(win.end.kind,end_offset,peer_index,0,group_count,true)];
                         if(win.kind==.first_value or win.kind==.last_value or win.kind==.nth_value) {
                             self.work.cells[row_handles[current]+win.result]=try self.frameValue(win,row_handles,current,a,b,peer_first,peer_end,outer);
@@ -15331,12 +15493,16 @@ pub fn Exec(comptime config: types.Config) type {
                     const tuples:Tuples=.{.start=rows.start,.count=rows.count,.width=1};
                     return self.finish(p,try self.project(p,tuples,outer));
                 }
-                var sort_plan=p.*;var mapped=true;
-                for(p.order[0..p.order_count],0..) |key,index| {
+                // The copy sorts by input columns: its own keys (the plan's
+                // are a run of the statement's column pool, shared by a copy).
+                var sort_plan=p.*;var mapped=p.order_count<=config.list_keys;
+                var sort_keys:[config.list_keys]B.SortKey=undefined;
+                if(mapped) for(p.order[0..p.order_count],0..) |key,index| {
                     const target=self.pool.nodes[p.targets[key.column]];
                     if(target.kind!=.column or target.relation!=0 or target.level!=0){mapped=false;break;}
-                    sort_plan.order[index].column=target.column;
-                }
+                    sort_keys[index]=key;sort_keys[index].column=target.column;
+                };
+                sort_plan.order=sort_keys[0..@min(p.order_count,config.list_keys)];
                 // Only trivial projections can move across a sort without
                 // changing error timing. PG16 and PG18 themselves differ for
                 // unselected throwing expressions; retain the eager path.
@@ -15349,9 +15515,12 @@ pub fn Exec(comptime config: types.Config) type {
                     var projection=p.*;projection.order_count=0;projection.offset=0;projection.limit=0xffffffffffffffff;
                     return self.project(&projection,.{.start=selected.start,.count=selected.count,.width=1},outer);
                 }
-                var late=p.window_late;
-                for(p.order[0..p.order_count]) |key| late[key.column]=false;
-                var deferred=false;for(late[0..p.width]) |flag| deferred=deferred or flag;
+                // The plan's window_late, less its sort keys (a set: the
+                // plan's array is its own, in the statement's column pool).
+                var late:@import("std").StaticBitSet(2 * types.projectionColumns(config))=.empty;
+                for(p.window_late[0..p.width],0..) |flag,column| if(flag) late.set(column);
+                for(p.order[0..p.order_count]) |key| late.unset(key.column);
+                const deferred=late.count()!=0;
                 if(deferred) {
                     // Preserve input handles while sorting projected output.
                     // Contiguous output cells recover each selected input's
@@ -15362,13 +15531,13 @@ pub fn Exec(comptime config: types.Config) type {
                     for(inputs,0..) |at,index| {
                         try self.session.checkpoint();ctx.tuple[0]=self.row(at);
                         const target=base+index*p.width;
-                        for(p.targets[0..p.width],0..) |id,column| self.work.cells[target+column]=if(late[column]) .{.null_value={}} else try E.eval(&ctx,id);
+                        for(p.targets[0..p.width],0..) |id,column| self.work.cells[target+column]=if(late.isSet(column)) .{.null_value={}} else try E.eval(&ctx,id);
                         try self.push(&out,@intCast(target));
                     }
                     const selected=try self.finish(p,out);
                     for(self.handles(selected)) |at| {
                         try self.session.checkpoint();const index=(at-base)/p.width;ctx.tuple[0]=self.row(inputs[index]);
-                        for(p.targets[0..p.width],0..) |id,column| if(late[column]) {self.work.cells[at+column]=try E.eval(&ctx,id);};
+                        for(p.targets[0..p.width],0..) |id,column| if(late.isSet(column)) {self.work.cells[at+column]=try E.eval(&ctx,id);};
                     }
                     return selected;
                 }
@@ -15383,12 +15552,12 @@ pub fn Exec(comptime config: types.Config) type {
                     const scratch_mark=self.mark();defer self.release(scratch_mark);
                     const start_offset=if(win.kind==.aggregate or win.kind==.lag or win.kind==.lead or win.kind==.first_value or win.kind==.last_value or win.kind==.nth_value) try self.frameOffset(win.start,outer) else 0;
                     const end_offset=if(win.kind==.aggregate or win.kind==.lag or win.kind==.lead or win.kind==.first_value or win.kind==.last_value or win.kind==.nth_value) try self.frameOffset(win.end,outer) else 0;
-                    var order:[2 * types.projectionColumns(config)]B.SortKey=undefined;var count:usize=0;
-                    for(win.partition[0..win.partition_count]) |column| {order[count]=.{.column=column,.descending=false,.nulls_first=false};count+=1;}
-                    for(win.order[0..win.order_count]) |key| {order[count]=key;count+=1;}
+                    var order:[2 * config.window_keys]B.SortKey=undefined;var count:usize=0;
+                    for(p.windowPartition(win)) |column| {order[count]=.{.column=column,.descending=false,.nulls_first=false};count+=1;}
+                    for(p.windowOrder(win)) |key| {order[count]=key;count+=1;}
                     try self.sortRows(rows,order[0..count]);
                     if((win.kind==.aggregate or win.kind==.first_value or win.kind==.last_value or win.kind==.nth_value) and (win.frame==.rows or win.frame==.groups or win.frame==.range)) {
-                        try self.boundedWindow(rows,win,start_offset,end_offset,outer,p.offset+|p.limit);continue;
+                        try self.boundedWindow(p,rows,win,start_offset,end_offset,outer,p.offset+|p.limit);continue;
                     }
                     const row_handles=self.handles(rows);var first:usize=0;
                     const demand_end:usize=if(win.offset_prefix) @intCast(@min(@as(u64,row_handles.len),p.offset+|p.limit)) else row_handles.len;
@@ -15396,13 +15565,13 @@ pub fn Exec(comptime config: types.Config) type {
                         if((win.kind==.lag or win.kind==.lead or win.kind==.ntile) and first>=demand_end) break;
                         var end=first+1;
                         while(end<row_handles.len) {
-                            try self.session.checkpoint();if(!self.equalColumns(row_handles[first],row_handles[end],win.partition[0..win.partition_count])) break;end+=1;
+                            try self.session.checkpoint();if(!self.equalColumns(row_handles[first],row_handles[end],p.windowPartition(win))) break;end+=1;
                         }
                         if(win.kind==.cume_dist) {
                             var begin=first;
                             while(begin<end) {
                                 var peer_end=begin+1;
-                                while(peer_end<end and try self.windowPeers(row_handles[begin],row_handles[peer_end],win)) : (peer_end+=1) {}
+                                while(peer_end<end and try self.windowPeers(p,row_handles[begin],row_handles[peer_end],win)) : (peer_end+=1) {}
                                 const value:f64=@as(f64,@floatFromInt(peer_end-first))/@as(f64,@floatFromInt(end-first));
                                 for(row_handles[begin..peer_end]) |at| {try self.session.checkpoint();self.work.cells[at+win.result]=.{.float8=value};}
                                 begin=peer_end;
@@ -15452,7 +15621,7 @@ pub fn Exec(comptime config: types.Config) type {
                             var rank:usize=1;var dense:usize=1;
                             for(first..end) |i| {
                                 try self.session.checkpoint();
-                                if(i!=first and !try self.windowPeers(row_handles[i-1],row_handles[i],win)){rank=i-first+1;dense+=1;}
+                                if(i!=first and !try self.windowPeers(p,row_handles[i-1],row_handles[i],win)){rank=i-first+1;dense+=1;}
                                 self.work.cells[row_handles[i]+win.result]=if(win.kind==.percent_rank)
                                     .{.float8=if(end-first<=1) 0 else @as(f64,@floatFromInt(rank-1))/@as(f64,@floatFromInt(end-first-1))}
                                     else .{.integer=@intCast(switch(win.kind){.rank=>rank,.dense_rank=>dense,.row_number=>i-first+1,else=>unreachable})};
@@ -15468,7 +15637,7 @@ pub fn Exec(comptime config: types.Config) type {
                                 var begin=first;
                                 while(begin<end) {
                                     var peer_end=begin+1;
-                                    if(win.frame==.default) while(peer_end<end and try self.windowPeers(row_handles[begin],row_handles[peer_end],win)):(peer_end+=1) {};
+                                    if(win.frame==.default) while(peer_end<end and try self.windowPeers(p,row_handles[begin],row_handles[peer_end],win)):(peer_end+=1) {};
                                     for(row_handles[begin..peer_end]) |at| try self.windowAccumulate(win,&state,at,outer);
                                     const value=try self.finishAggregate(&win.aggregate,&state);
                                     for(row_handles[begin..peer_end]) |at| {try self.session.checkpoint();self.work.cells[at+win.result]=value;}
@@ -15639,7 +15808,8 @@ pub fn Exec(comptime config: types.Config) type {
             noinline fn lockedRows(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!List {
                 const tuples = try self.join(p, outer);
                 var ctx = self.context(outer);
-                var tuple_rows: TupleRows = undefined;
+                var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
+                defer self.work.giveRows(&tuple_rows);
                 const stride = p.width + p.carry_count + 1;
                 var list: List = .{ .start = @intCast(self.work.ref_low) };
                 for (0..tuples.count) |index| {
@@ -15786,7 +15956,8 @@ pub fn Exec(comptime config: types.Config) type {
                 }
                 if (c.function != none or c.values != none or c.correlated or c.decor.count != 0) return error.SerializationFailure;
                 var ctx = self.context(outer);
-                var tuple_rows: TupleRows = undefined;
+                var tuple_rows = try self.work.takeRows(self.tables, config.relations);
+                defer self.work.giveRows(&tuple_rows);
                 var cursor: usize = 0;
                 for (0..c.source_count) |index| {
                     const source = &c.sources[index];
@@ -15795,7 +15966,7 @@ pub fn Exec(comptime config: types.Config) type {
                         const cell = versions[cursor];
                         cursor += 1;
                         const version: u32 = if (cell == .integer) @truncate(@as(u64, @bitCast(cell.integer))) else 0;
-                        ctx.tuple[index] = if (cell == .integer) S.borrowVersionRow(&self.tables[table], version, &tuple_rows[index]) else null;
+                        ctx.tuple[index] = if (cell == .integer) S.borrowRow(&self.tables[table], version, tuple_rows.get(index)) else null;
                     } else {
                         const width = self.plans.items[source.plan].carry_count;
                         const row_at = (try self.rebuildRow(source.plan, versions[cursor..][0..width], outer)) orelse return null;
@@ -15893,7 +16064,8 @@ pub fn Exec(comptime config: types.Config) type {
                 const rows = try self.sourceRows(source, outer, false, 0, none);
                 const ids: []const u16 = if (child.decor.count != 0) child.decor.outer[0..child.decor.count] else cache.memo_keys.probe[0..cache.memo_keys.count];
                 var ctx = self.context(outer);
-                var tuple_rows: TupleRows = undefined;
+                var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
+                defer self.work.giveRows(&tuple_rows);
                 self.work.stream_stats.class_orders += 1;
                 // The first rows are read in table order until the subquery
                 // has built a class: only then is it known how many
@@ -15902,7 +16074,7 @@ pub fn Exec(comptime config: types.Config) type {
                 var settled: usize = 0;
                 while (settled < all.len and cache.part == no_part) : (settled += 1) {
                     try self.session.checkpoint();
-                    ctx.tuple[0] = self.rowOf(source, all[settled], &tuple_rows[0]);
+                    ctx.tuple[0] = self.rowOf(source, all[settled], tuple_rows.get(0));
                     ctx.row = null;
                     if (!try keep(&ctx, p.where, null)) continue;
                     self.groupAdd(p, &ctx, &groups) catch |err| return if (groups.full) null else err;
@@ -15912,7 +16084,7 @@ pub fn Exec(comptime config: types.Config) type {
                     const parts = cache.parts;
                     for (all[settled..]) |handle| {
                         try self.session.checkpoint();
-                        ctx.tuple[0] = self.rowOf(source, handle, &tuple_rows[0]);
+                        ctx.tuple[0] = self.rowOf(source, handle, tuple_rows.get(0));
                         ctx.row = null;
                         // The subquery's key for this row, as the subquery
                         // will read it; a NULL key asks nothing and goes
@@ -15981,7 +16153,8 @@ pub fn Exec(comptime config: types.Config) type {
                 const tuples = joined catch |err| return if (groups.full or self.reorderOf(p)) null else err;
                 var ctx = self.context(outer);
                 ctx.row = null;
-                var tuple_rows: TupleRows = undefined;
+                var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
+                defer self.work.giveRows(&tuple_rows);
                 for (0..tuples.count) |index| {
                     self.setTuple(p, &ctx, &tuple_rows, tuples, index);
                     self.groupAdd(p, &ctx, &groups) catch |err| return if (groups.full) null else err;
@@ -16021,7 +16194,9 @@ pub fn Exec(comptime config: types.Config) type {
             /// min / max of an index's first element: the first visible
             /// non-NULL entry from the end that holds it.
             fn indexExtreme(self: *Query, table: *const S.Table, agg: *const B.Agg, which: u8) Error!V.Cell {
-                var row_scratch: S.VersionRowScratch = undefined;
+                const row_scratch_rows = try self.work.takeRows(self.tables, 1);
+                defer self.work.giveRows(&row_scratch_rows);
+                const row_scratch = row_scratch_rows.get(0);
                 const index = &table.indexes[which];
                 const descending = index.options[0] & 1 != 0;
                 const backward = (agg.kind == .max) != descending;
@@ -16031,7 +16206,7 @@ pub fn Exec(comptime config: types.Config) type {
                 while (S.scanNext(table, which, &scan)) |version| {
                     try self.session.checkpoint();
                     if (S.visibleAt(table, table.versions[version].rowSlot(), self.snap) != version) continue;
-                    return S.borrowVersionRow(table, version, &row_scratch)[index.keys[0]];
+                    return S.borrowRow(table, version, row_scratch)[index.keys[0]];
                 }
                 return .null_value;
             }
@@ -16346,7 +16521,7 @@ pub fn Exec(comptime config: types.Config) type {
             /// depth (bigint) and the search columns (a record cell, B11
             /// wave 5 composite lane).
             noinline fn breadthRecord(self: *Query, definition: *const B.CteDef, row_cells: []const V.Cell, depth: i64) Error!V.Cell {
-                const tys = &self.plans.items[definition.plan].tys;
+                const tys = self.plans.items[definition.plan].tys;
                 var out: V.Text = .{};
                 var builder = try V.Records.Builder.begin(&out, types.record_oid);
                 try builder.append(.integer, -1, &.{ .integer = depth });
@@ -16361,7 +16536,7 @@ pub fn Exec(comptime config: types.Config) type {
             /// then this row's, so `o > ARRAY[ROW(1)]` and the other record[]
             /// operators behave as PostgreSQL's.
             noinline fn depthPath(self: *Query, definition: *const B.CteDef, row_cells: []V.Cell, parent: ?u32) Error!void {
-                const tys = &self.plans.items[definition.plan].tys;
+                const tys = self.plans.items[definition.plan].tys;
                 var element: V.Text = .{};
                 var builder = try V.Records.Builder.begin(&element, types.record_oid);
                 for (definition.search_columns[0..definition.search_count]) |column| {
@@ -16668,7 +16843,7 @@ pub fn Exec(comptime config: types.Config) type {
         }
 
         /// Runs the plan `root` and writes its rows into `result`.
-        pub fn runQuery(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, result: anytype, session: *const value_module.Session, work: *Work, committed_only: bool) Error!void {
+        pub fn runQuery(tables: []const S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, result: anytype, session: *const value_module.Session, work: *Work, committed_only: bool) Error!void {
             var settled: Settled = .{};
             defer settled.restore(pool);
             const literal = try settle(tables, source, pool, plans, root, snap, session, work, committed_only, &settled);
@@ -16681,14 +16856,14 @@ pub fn Exec(comptime config: types.Config) type {
             }
             const list = try executeSettled(tables, source, pool, plans, root, snap, session, work, committed_only, literal);
             const p = &plans.items[root];
-            if (list.count > result.rows.len) {
+            if (list.count > result.rowCapacityFor(p.count)) {
                 work.limit = .result_rows;
                 work.holding = .none;
                 return error.RowCapacity;
             }
             result.clear(0);
             result.command = .select;
-            result.column_count = p.count;
+            result.setColumns(p.count);
             result.non_null_columns = p.non_null_columns;
             for (0..p.count) |column| {
                 result.column_names[column] = p.names[column];
@@ -16707,7 +16882,7 @@ pub fn Exec(comptime config: types.Config) type {
                 result.nominal_types[column] = .{ .oid = target.nominal, .len = -1 };
             }
             for (work.refs[list.start..][0..list.count], 0..) |offset, index| {
-                const output = result.rows[index].cells[0..p.count];
+                const output = result.rowMut(index)[0..p.count];
                 const input = work.cells[offset..][0..p.count];
                 if (work.values.used != 0) try result.copyCells(output, input) else @memcpy(output, input);
             }
@@ -16725,7 +16900,7 @@ pub fn Exec(comptime config: types.Config) type {
             runner: Query = undefined,
             active: value_module.Session = undefined,
 
-            pub fn install(self: *StatementQueries, tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, fresh: bool, ctx: *E.Context) void {
+            pub fn install(self: *StatementQueries, tables: []const S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, fresh: bool, ctx: *E.Context) void {
                 if (fresh) {
                     work.reset();
                     self.active = work.setupValues(session);
@@ -16741,7 +16916,7 @@ pub fn Exec(comptime config: types.Config) type {
 
         /// Runs a bound general query and leaves its output rows in `work`
         /// (INSERT ... SELECT); read them with rowAt until the next reset.
-        pub fn queryRows(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work) Error!List {
+        pub fn queryRows(tables: []const S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work) Error!List {
             return executeQuery(tables, source, pool, plans, root, snap, session, work, false);
         }
 
@@ -16777,7 +16952,7 @@ pub fn Exec(comptime config: types.Config) type {
         /// its rows (sorting, grouping, DISTINCT, windows, LIMIT/OFFSET,
         /// set operations, right or full joins, data-modifying WITH, a
         /// first item that is not a base table or a series).
-        pub fn windowEnd(tables: *const [config.tables]S.Table, plans: *const B.Plans, root: u16) ?WindowShape {
+        pub fn windowEnd(tables: []const S.Table, plans: *const B.Plans, root: u16) ?WindowShape {
             if (plans.dml_len != 0) return null;
             if (blockWindowEnd(tables, plans, root, 0)) |end| return .{ .end = end };
             // ORDER BY over one base table, its sort keys evaluated
@@ -16796,7 +16971,7 @@ pub fn Exec(comptime config: types.Config) type {
         /// A derived first item (a subquery in FROM, a view's or a row
         /// security policy's expansion) passes the window on to its own
         /// first item when it, too, reads in windows.
-        fn blockWindowEnd(tables: *const [config.tables]S.Table, plans: *const B.Plans, root: u16, depth: usize) ?u64 {
+        fn blockWindowEnd(tables: []const S.Table, plans: *const B.Plans, root: u16, depth: usize) ?u64 {
             if (root == none or root >= plans.len or depth > 4) return null;
             const p = &plans.items[root];
             if (!windowFree(p)) return null;
@@ -16893,7 +17068,7 @@ pub fn Exec(comptime config: types.Config) type {
 
         /// The rows of one window of `root` (windowEnd), left in `work`
         /// like queryRows; `window.next` is where the next one starts.
-        pub fn queryWindow(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, window: *Window) Error!List {
+        pub fn queryWindow(tables: []const S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, window: *Window) Error!List {
             var settled: Settled = .{};
             defer settled.restore(pool);
             const literal = try settle(tables, source, pool, plans, root, snap, session, work, false, &settled);
@@ -16908,7 +17083,7 @@ pub fn Exec(comptime config: types.Config) type {
         /// A sorted window's first half: the slots of the rows of `root`'s
         /// one base table its WHERE keeps, in scan order, into `list` (at
         /// least the table's row high long). Needs repeatablePool.
-        pub fn collectWindow(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, list: []u32) Error!usize {
+        pub fn collectWindow(tables: []const S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, list: []u32) Error!usize {
             const p = &plans.items[root];
             const table = &tables[p.sources[0].table orelse return error.InternalError];
             work.reset();
@@ -16916,13 +17091,15 @@ pub fn Exec(comptime config: types.Config) type {
             var runner: Query = .{ .tables = tables, .source = source, .pool = pool, .plans = plans, .snap = snap, .session = &active, .work = work };
             runner.hook = .{ .ptr = &runner, .run = Query.subquery };
             var ctx = runner.context(null);
-            var scratch: S.VersionRowScratch = undefined;
+            const scratch_rows = try work.takeRows(tables, 1);
+            defer work.giveRows(&scratch_rows);
+            const scratch = scratch_rows.get(0);
             var found: usize = 0;
             const mark = work.values.used;
             for (0..table.row_high) |slot| {
                 try active.checkpoint();
                 const version = S.visibleAt(table, slot, snap) orelse continue;
-                ctx.tuple[0] = S.borrowVersionRow(table, version, &scratch);
+                ctx.tuple[0] = S.borrowRow(table, version, scratch);
                 const kept = try keep(&ctx, p.where, null);
                 work.values.used = mark;
                 if (!kept) continue;
@@ -16937,7 +17114,7 @@ pub fn Exec(comptime config: types.Config) type {
         /// put in the block's ORDER BY order by a stable merge sort, as
         /// the block's own sort orders rows read in scan order; each
         /// comparison evaluates the sort keys of its two rows.
-        pub fn sortWindow(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, items: []u32, scratch: []u32) Error!void {
+        pub fn sortWindow(tables: []const S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, items: []u32, scratch: []u32) Error!void {
             if (items.len < 2) return;
             const p = &plans.items[root];
             const table = &tables[p.sources[0].table orelse return error.InternalError];
@@ -16952,11 +17129,12 @@ pub fn Exec(comptime config: types.Config) type {
                 session: *const value_module.Session,
                 work: *Work,
                 ctx: *E.Context,
-                rows: *[2]S.VersionRowScratch,
+                /// Two workspace rows (Work.takeRows).
+                rows: *const TupleRows,
 
                 fn key(self: *const @This(), slot: u32, column: u16, which: usize) Error!V.Cell {
                     const version = S.visibleAt(self.table, slot, self.snap) orelse return error.InternalError;
-                    self.ctx.tuple[0] = S.borrowVersionRow(self.table, version, &self.rows[which]);
+                    self.ctx.tuple[0] = S.borrowRow(self.table, version, self.rows.get(which));
                     self.ctx.row = null;
                     return E.eval(self.ctx, self.p.targets[column]);
                 }
@@ -16981,25 +17159,26 @@ pub fn Exec(comptime config: types.Config) type {
                 }
             };
             var ctx = runner.context(null);
-            var rows: [2]S.VersionRowScratch = undefined;
+            const rows = try work.takeRows(tables, 2);
+            defer work.giveRows(&rows);
             const sorter: SlotSorter = .{ .p = p, .table = table, .snap = snap, .session = &active, .work = work, .ctx = &ctx, .rows = &rows };
             _ = try sort_module.mergeSort(items, scratch, &sorter);
         }
 
         /// Execute ordinary plan operators and observe the completed root.
-        pub fn observeQuery(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, committed_only: bool) Error!SelectObservation {
+        pub fn observeQuery(tables: []const S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, committed_only: bool) Error!SelectObservation {
             const list = try executeQuery(tables, source, pool, plans, root, snap, session, work, committed_only);
             return .{ .operation = .query_plan, .rows = list.count };
         }
 
-        fn executeQuery(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, committed_only: bool) Error!List {
+        fn executeQuery(tables: []const S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, committed_only: bool) Error!List {
             var settled: Settled = .{};
             defer settled.restore(pool);
             const literal = try settle(tables, source, pool, plans, root, snap, session, work, committed_only, &settled);
             return executeSettled(tables, source, pool, plans, root, snap, session, work, committed_only, literal);
         }
 
-        fn executeSettled(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, committed_only: bool, literal: bool) Error!List {
+        fn executeSettled(tables: []const S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, committed_only: bool, literal: bool) Error!List {
             work.reset();
             const active = work.setupValues(session);
             var runner: Query = .{ .tables = tables, .source = source, .pool = pool, .plans = plans, .snap = snap, .session = &active, .work = work, .committed_only = committed_only, .memo_allowed = true, .settled_root = if (literal) root else none };
@@ -17058,7 +17237,7 @@ pub fn Exec(comptime config: types.Config) type {
         /// literal. A subquery that fails here, or yields NULL or a value
         /// with no integer form, is left as it is: the block decides when
         /// (and whether) it is evaluated, as before.
-        fn settle(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, committed_only: bool, settled: *Settled) Error!bool {
+        fn settle(tables: []const S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, committed_only: bool, settled: *Settled) Error!bool {
             if (plans.constant_root != root or plans.constant_count == 0 or work.written_only) return false;
             work.reset();
             const active = work.setupValues(session);
@@ -17137,7 +17316,7 @@ pub fn Exec(comptime config: types.Config) type {
         }
 
         /// WHERE keeps a row only when the predicate is TRUE.
-        pub fn keep(ctx: *E.Context, where: u16, row: ?*const E.Row) Error!bool {
+        pub fn keep(ctx: *E.Context, where: u16, row: ?[*]const V.Cell) Error!bool {
             if (where == none) return true;
             ctx.row = row;
             return (try E.truth(ctx, where)) == true;
@@ -17212,7 +17391,7 @@ pub fn Exec(comptime config: types.Config) type {
                 };
                 const slot: u1 = 1 - memo.last;
                 memo.versions[slot] = empty;
-                sorter.ctx.row = S.borrowVersionRow(sorter.table, version, sorter.row_scratch);
+                sorter.ctx.row = S.borrowRow(sorter.table, version, sorter.row_scratch);
                 for (sorter.query.order[0..sorter.query.order_count], 0..) |*key, index| {
                     if (sorter.ctx.pool.nodes[key.expr].kind != .column) memo.cells[slot][index] = try E.eval(sorter.ctx, key.expr);
                 }
@@ -17226,7 +17405,7 @@ pub fn Exec(comptime config: types.Config) type {
             ctx: *E.Context,
             table: *const S.Table,
             query: *const B.Select,
-            row_scratch: *S.VersionRowScratch,
+            row_scratch: []V.Cell,
             memo: ?*KeyMemo = null,
 
             pub fn order(self: *const Sorter, left: u32, right: u32) Error!i8 {
@@ -17236,12 +17415,12 @@ pub fn Exec(comptime config: types.Config) type {
                     var av: V.Cell = undefined;
                     var bv: V.Cell = undefined;
                     const a: *const V.Cell = if (node.kind == .column) S.borrowVersionCell(self.table, left, node.column, &av) else if (self.memo) |memo| &(try memo.row(self, left))[index] else blk: {
-                        self.ctx.row = S.borrowVersionRow(self.table, left, self.row_scratch);
+                        self.ctx.row = S.borrowRow(self.table, left, self.row_scratch);
                         av = try E.eval(self.ctx, key.expr);
                         break :blk &av;
                     };
                     const b: *const V.Cell = if (node.kind == .column) S.borrowVersionCell(self.table, right, node.column, &bv) else if (self.memo) |memo| &(try memo.row(self, right))[index] else blk: {
-                        self.ctx.row = S.borrowVersionRow(self.table, right, self.row_scratch);
+                        self.ctx.row = S.borrowRow(self.table, right, self.row_scratch);
                         bv = try E.eval(self.ctx, key.expr);
                         break :blk &bv;
                     };
@@ -17278,7 +17457,7 @@ pub fn Exec(comptime config: types.Config) type {
 
         const IntegerKey = struct { rank: u64, null_rank: bool };
         const IntegerEntry = struct {
-            keys: [config.columns]IntegerKey = undefined,
+            keys: [config.list_keys]IntegerKey = undefined,
             version: u32,
             ordinal: u32,
         };
@@ -17302,6 +17481,9 @@ pub fn Exec(comptime config: types.Config) type {
         };
 
         fn integerOrder(pool: *const Ast.Pool, query: *const B.Select) bool {
+            // Entries hold a rank per key in a row-wide array: a longer
+            // list (a column repeated) sorts in the general path.
+            if (query.order_count > config.list_keys) return false;
             for (query.order[0..query.order_count]) |key| {
                 const node = &pool.nodes[key.expr];
                 if (node.kind != .column or !value_module.integral(node.ty)) return false;
@@ -17404,9 +17586,8 @@ pub fn Exec(comptime config: types.Config) type {
 
         /// Integer top-K entries for OFFSET + LIMIT past the inline capacity,
         /// taken from the free workspace cells (the caller restores
-        /// cell_low): empty when they do not fit or the workspace is inline.
+        /// cell_low): empty when they do not fit.
         fn integerTopKSpill(work: *Work, limit: u64) []IntegerEntry {
-            if (comptime !config.external_workspace) return &.{};
             const free = work.cell_high -| work.cell_low;
             const wanted: usize = @intCast(@min(limit, @as(u64, free)) + 1);
             const bytes = wanted * @sizeOf(IntegerEntry);
@@ -17420,13 +17601,13 @@ pub fn Exec(comptime config: types.Config) type {
         /// A NOT NULL integer sort key after the first, read in place.
         const LaterKey = struct { column: S.ScanColumn, descending: bool, nulls_first: bool };
 
-        noinline fn integerTopK(ctx: *E.Context, table: *const S.Table, row_scratch: *S.VersionRowScratch, query: *const B.Select, snap: storage.Snapshot, indices: []u32, committed_only: bool, stats: *ReadStats, comptime projected: bool,
+        noinline fn integerTopK(ctx: *E.Context, table: *const S.Table, row_scratch: []V.Cell, query: *const B.Select, snap: storage.Snapshot, indices: []u32, committed_only: bool, stats: *ReadStats, comptime projected: bool,
             spill: []IntegerEntry) Error!usize {
             var inline_entries: [integer_topk_capacity + 1]IntegerEntry = undefined;
             // Past the inline capacity the caller lends workspace storage.
             const entries: []IntegerEntry = if (query.limit <= integer_topk_capacity) inline_entries[0..] else spill;
             if (query.limit > integer_topk_capacity and spill.len < query.limit + 1) return error.InternalError;
-            var keys: [config.columns]IntegerOrder = undefined;
+            var keys: [config.list_keys]IntegerOrder = undefined;
             const current = committed_only and table.summary.valid and table.summary.csn <= snap.csn;
             for (query.order[0..query.order_count], 0..) |key, column| {
                 const index = ctx.pool.nodes[key.expr].column;
@@ -17444,7 +17625,7 @@ pub fn Exec(comptime config: types.Config) type {
             var predicates: [config.predicates]Query.CompactPredicate = undefined;
             var predicate_count: usize = 0;
             if (projected and !Query.compactPredicates(ctx.pool, query.where, table, &predicates, &predicate_count, ctx.session)) return error.InternalError;
-            var later: [config.columns]LaterKey = undefined;
+            var later: [config.list_keys]LaterKey = undefined;
             const later_count: usize = if (projected) query.order_count - 1 else 0;
             for (keys[1..][0..later_count], later[0..later_count]) |key, *item| item.* = .{ .column = S.scanColumn(table, key.column), .descending = key.descending, .nulls_first = key.nulls_first };
             if (projected) {
@@ -17473,7 +17654,7 @@ pub fn Exec(comptime config: types.Config) type {
                     break :blk @intCast(slot);
                 } else blk: {
                     const visible = S.visibleAt(table, slot, snap) orelse continue;
-                    if (!try keep(ctx, query.where, S.borrowVersionRow(table, visible, row_scratch))) continue;
+                    if (!try keep(ctx, query.where, S.borrowRow(table, visible, row_scratch))) continue;
                     break :blk visible;
                 };
                 const candidate: u32 = if (used < count) @intCast(used) else spare;
@@ -17544,7 +17725,7 @@ pub fn Exec(comptime config: types.Config) type {
             if (!S.hasCompactScan(table) or !committed_only or !table.summary.valid or
                 table.summary.csn > snap.csn or table.scan_high != table.row_high or
                 table.truncate_csn > snap.csn or snap.own(table.pending_truncate.owner) or
-                query.order_count == 0 or query.order_count > config.columns or !topKFilterable(pool, table, query.where, session)) return false;
+                query.order_count == 0 or query.order_count > config.list_keys or !topKFilterable(pool, table, query.where, session)) return false;
             for (query.order[0..query.order_count]) |key| {
                 const column = pool.nodes[key.expr].column;
                 if (!table.columns[column].not_null and table.summary.columns[column].nonnull != table.summary.rows) return false;
@@ -17591,7 +17772,7 @@ pub fn Exec(comptime config: types.Config) type {
         /// density, regardless of physical layout. Probe in ORDER BY direction.
         /// A bounded failed speculation retries the ordinary scan, charging all
         /// work already done. Only repeatable plans may take this path.
-        noinline fn densePrimaryScan(ctx: *E.Context, table: *const S.Table, row_scratch: *S.VersionRowScratch, query: *const B.Select, snap: storage.Snapshot, indices: []u32, committed_only: bool, stats: *ReadStats) Error!?usize {
+        noinline fn densePrimaryScan(ctx: *E.Context, table: *const S.Table, row_scratch: []V.Cell, query: *const B.Select, snap: storage.Snapshot, indices: []u32, committed_only: bool, stats: *ReadStats) Error!?usize {
             if (config.ordered_probe_rows == 0 or !committed_only or !table.summary.valid or table.summary.csn > snap.csn) return null;
             const column = table.primary_column orelse return null;
             const key = &ctx.pool.nodes[query.order[0].expr];
@@ -17615,7 +17796,7 @@ pub fn Exec(comptime config: types.Config) type {
                 probes += 1;stats.key_probes += 1;
                 const value: V.Cell = .{ .integer = @intCast(current) };
                 const version = S.lookupVersionAt(table, &value, snap) orelse { stats.key_fallbacks += 1; return null; };
-                if (!try keep(ctx, query.where, S.borrowVersionRow(table, version, row_scratch))) continue;
+                if (!try keep(ctx, query.where, S.borrowRow(table, version, row_scratch))) continue;
                 indices[found] = version;found += 1;
                 if (found >= query.limit) break;
             }
@@ -17939,7 +18120,7 @@ pub fn Exec(comptime config: types.Config) type {
         /// Walks one span, appending the visible versions WHERE keeps. A
         /// backward walk restores heap order within runs of equal keys (a
         /// stable sort's tie order); `stop` ends at LIMIT rows.
-        fn walkSpan(ctx: *E.Context, table: *const S.Table, row_scratch: *S.VersionRowScratch, path: *const B.IndexPath, where: u16, snap: storage.Snapshot, span: *const S.Span, indices: []u32, found: *usize, stop: u64, session: *const value_module.Session, stats: *ReadStats) Error!void {
+        fn walkSpan(ctx: *E.Context, table: *const S.Table, row_scratch: []V.Cell, path: *const B.IndexPath, where: u16, snap: storage.Snapshot, span: *const S.Span, indices: []u32, found: *usize, stop: u64, session: *const value_module.Session, stats: *ReadStats) Error!void {
             const which: usize = path.which;
             const backward = path.backward;
             var scan = S.indexScan(table, which, span, backward);
@@ -17948,7 +18129,7 @@ pub fn Exec(comptime config: types.Config) type {
                 try session.checkpoint();
                 stats.index_entries += 1;
                 if (S.visibleAt(table, table.versions[version].rowSlot(), snap) != version) continue;
-                if (!try keep(ctx, where, S.borrowVersionRow(table, version, row_scratch))) continue;
+                if (!try keep(ctx, where, S.borrowRow(table, version, row_scratch))) continue;
                 if (backward and found.* != run_start and !S.sameIndexKey(table, which, indices[found.* - 1], version)) {
                     reverseRun(indices[run_start..found.*]);
                     if (found.* >= stop) return;
@@ -18036,7 +18217,7 @@ pub fn Exec(comptime config: types.Config) type {
 
         /// Equality through a hash index: the chain's visible versions
         /// WHERE keeps, in heap order.
-        fn hashCandidates(ctx: *E.Context, table: *const S.Table, row_scratch: *S.VersionRowScratch, which: usize, where: u16, snap: storage.Snapshot, span: *const S.Span, indices: []u32, session: *const value_module.Session, stats: *ReadStats) Error!usize {
+        fn hashCandidates(ctx: *E.Context, table: *const S.Table, row_scratch: []V.Cell, which: usize, where: u16, snap: storage.Snapshot, span: *const S.Span, indices: []u32, session: *const value_module.Session, stats: *ReadStats) Error!usize {
             var cells: [config.columns]V.Cell = @splat(.null_value);
             cells[table.indexes[which].keys[0]] = span.cells[0];
             var scan = S.hashScan(table, which, &cells);
@@ -18045,7 +18226,7 @@ pub fn Exec(comptime config: types.Config) type {
                 try session.checkpoint();
                 stats.index_entries += 1;
                 if (S.visibleAt(table, table.versions[version].rowSlot(), snap) != version) continue;
-                if (!try keep(ctx, where, S.borrowVersionRow(table, version, row_scratch))) continue;
+                if (!try keep(ctx, where, S.borrowRow(table, version, row_scratch))) continue;
                 if (found == indices.len) return error.WorkspaceCapacity;
                 indices[found] = version;
                 found += 1;
@@ -18057,7 +18238,7 @@ pub fn Exec(comptime config: types.Config) type {
         /// Candidates of a bound index path: in index order when it serves
         /// ORDER BY, else in heap order (a scan's order). Null when a bound
         /// cannot be evaluated: the caller scans, as without the index.
-        fn indexCandidates(ctx: *E.Context, table: *const S.Table, row_scratch: *S.VersionRowScratch, query: *const B.Select, snap: storage.Snapshot, indices: []u32, locking: bool, session: *const value_module.Session, stats: *ReadStats) Error!?usize {
+        fn indexCandidates(ctx: *E.Context, table: *const S.Table, row_scratch: []V.Cell, query: *const B.Select, snap: storage.Snapshot, indices: []u32, locking: bool, session: *const value_module.Session, stats: *ReadStats) Error!?usize {
             // Only an ordered walk without row locks can stop at LIMIT.
             const stop: u64 = if (query.index.ordered and !locking) query.limit else 0xffffffffffffffff;
             return pathCandidates(ctx, table, row_scratch, &query.index, query.where, stop, snap, indices, session, stats);
@@ -18088,7 +18269,7 @@ pub fn Exec(comptime config: types.Config) type {
         /// Candidates of index path `path`, WHERE `where` applied: in index
         /// order when the path serves ORDER BY (stopping at `stop` rows),
         /// else in heap order. Null when a bound cannot be evaluated.
-        fn pathCandidates(ctx: *E.Context, table: *const S.Table, row_scratch: *S.VersionRowScratch, path: *const B.IndexPath, where: u16, stop: u64, snap: storage.Snapshot, indices: []u32, session: *const value_module.Session, stats: *ReadStats) Error!?usize {
+        fn pathCandidates(ctx: *E.Context, table: *const S.Table, row_scratch: []V.Cell, path: *const B.IndexPath, where: u16, stop: u64, snap: storage.Snapshot, indices: []u32, session: *const value_module.Session, stats: *ReadStats) Error!?usize {
             var span: S.Span = .{};
             ctx.row = null;
             // Bounds are row-independent; a bound that fails to evaluate
@@ -18182,11 +18363,11 @@ pub fn Exec(comptime config: types.Config) type {
         /// PostgreSQL's LockRows does: it returns the version to emit (the
         /// newest committed one, whose WHERE is re-checked here when it
         /// changed), null to skip the row, or WouldBlock to park.
-        pub fn select(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, snap: storage.Snapshot, result: anytype, locker: anytype, session: *const value_module.Session, committed_only: bool, stats: *ReadStats, work: *Work) Error!void {
+        pub fn select(tables: []const S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, snap: storage.Snapshot, result: anytype, locker: anytype, session: *const value_module.Session, committed_only: bool, stats: *ReadStats, work: *Work) Error!void {
             return selectMode(tables, source, pool, query, snap, result, locker, session, committed_only, stats, work, null, 0) catch |err| work.matched(err);
         }
 
-        pub fn observeSelect(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, snap: storage.Snapshot, locker: anytype, session: *const value_module.Session, committed_only: bool, stats: *ReadStats, work: *Work) Error!SelectObservation {
+        pub fn observeSelect(tables: []const S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, snap: storage.Snapshot, locker: anytype, session: *const value_module.Session, committed_only: bool, stats: *ReadStats, work: *Work) Error!SelectObservation {
             var observation: SelectObservation = .{ .operation = .limit };
             try selectMode(tables, source, pool, query, snap, {}, locker, session, committed_only, stats, work, &observation, 0);
             return observation;
@@ -18196,7 +18377,7 @@ pub fn Exec(comptime config: types.Config) type {
         /// returned (the OFFSET of a single-table twin, whose `query.limit`
         /// already counts them: the scan keeps OFFSET + LIMIT rows, never
         /// the whole input).
-        fn selectMode(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, snap: storage.Snapshot, result: anytype, locker: anytype, session: *const value_module.Session, committed_only: bool, stats: *ReadStats, work: *Work, observation: anytype, skip: u64) Error!void {
+        fn selectMode(tables: []const S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, snap: storage.Snapshot, result: anytype, locker: anytype, session: *const value_module.Session, committed_only: bool, stats: *ReadStats, work: *Work, observation: anytype, skip: u64) Error!void {
             const observing = @TypeOf(observation) != @TypeOf(null);
             try session.checkpoint();
             var ctx: E.Context = .{ .source = source, .pool = pool, .session = session };
@@ -18221,7 +18402,8 @@ pub fn Exec(comptime config: types.Config) type {
                 } else {
                     writeHeader(query, result);
                     if (produced) {
-                        const output = result.rows[0].cells[0..query.count];
+                        if (result.rowCapacity() == 0) return work.short(.result_rows);
+                        const output = result.rowMut(0)[0..query.count];
                         if (work.values.used != 0) try result.copyCells(output, row[0..query.count]) else @memcpy(output, row[0..query.count]);
                     }
                     result.row_count = @intFromBool(produced);
@@ -18232,7 +18414,7 @@ pub fn Exec(comptime config: types.Config) type {
             const table = &tables[table_index];
             const locking = @TypeOf(locker).active;
             var inline_indices: [if (config.external_workspace) 0 else types.workRows(config)]u32 = undefined;
-            const index_capacity = if (config.external_workspace) @min(work.refs.len / 2, work.cells.len / (2 * types.workRowCells(config))) else inline_indices.len;
+            const index_capacity = if (config.external_workspace) work.matchedCapacity() else inline_indices.len;
             work.limit_count = index_capacity;
             if (index_capacity == 0) return work.shortOf(.matched_rows, 0);
             const indices = if (config.external_workspace) work.refs[0..index_capacity] else inline_indices[0..];
@@ -18249,9 +18431,11 @@ pub fn Exec(comptime config: types.Config) type {
             // once as it is read, so a failing key fails the statement as
             // it does when every row is collected and sorted.
             const top_k = !locking and (column_order or repeatablePool(pool)) and query.order_count != 0 and query.limit <= indices.len and (query.limit < table.row_high / 2 or table.row_high > indices.len);
-            var row_scratch: S.VersionRowScratch = undefined;
+            const row_scratch_rows = try work.takeRows(tables, 1);
+            defer work.giveRows(&row_scratch_rows);
+            const row_scratch = row_scratch_rows.get(0);
             var key_memo: KeyMemo = .{};
-            const sorter: Sorter = .{ .ctx = &ctx, .table = table, .query = query, .row_scratch = &row_scratch, .memo = if (top_k and !column_order and query.order_count <= KeyMemo.width) &key_memo else null };
+            const sorter: Sorter = .{ .ctx = &ctx, .table = table, .query = query, .row_scratch = row_scratch, .memo = if (top_k and !column_order and query.order_count <= KeyMemo.width) &key_memo else null };
             const stable: StableSorter = .{ .base = &sorter };
             // `indices` hold live slots of a current projection, not versions.
             var slot_rows = false;
@@ -18262,7 +18446,7 @@ pub fn Exec(comptime config: types.Config) type {
                 .slot => |hit| {
                     if (comptime observing) observation.operation = .primary_lookup;
                     const version = hit.version;
-                    if (try keep(&ctx, query.where, S.borrowVersionRow(table, version, &row_scratch))) {
+                    if (try keep(&ctx, query.where, S.borrowRow(table, version, row_scratch))) {
                         indices[0] = version;
                         found = 1;
                     }
@@ -18274,7 +18458,7 @@ pub fn Exec(comptime config: types.Config) type {
                     stats.index_scans += 1;
                     if (comptime observing) observation.operation = .primary_lookup;
                     for (indices[0..count]) |version| {
-                        if (try keep(&ctx, query.where, S.borrowVersionRow(table, version, &row_scratch))) {
+                        if (try keep(&ctx, query.where, S.borrowRow(table, version, row_scratch))) {
                             indices[found] = version;
                             found += 1;
                         }
@@ -18282,7 +18466,7 @@ pub fn Exec(comptime config: types.Config) type {
                     break :scan;
                   }
                   if (query.index.which != B.no_index and S.hasIndexHash(table, query.index.which) and table.indexes[query.index.which].hash == query.index.hash) {
-                    if (try indexCandidates(&ctx, table, &row_scratch, query, snap, indices, locking, session, stats)) |count| {
+                    if (try indexCandidates(&ctx, table, row_scratch, query, snap, indices, locking, session, stats)) |count| {
                         if (comptime observing) observation.operation = indexOperation(&query.index);
                         found = count;
                         ordered = query.index.ordered;
@@ -18317,7 +18501,7 @@ pub fn Exec(comptime config: types.Config) type {
                         try session.checkpoint();
                         const slot = if (reverse) table.row_high - 1 - offset else offset;
                         const version = S.visibleAt(table, slot, snap) orelse continue;
-                        if (!try keep(&ctx, query.where, S.borrowVersionRow(table, version, &row_scratch))) continue;
+                        if (!try keep(&ctx, query.where, S.borrowRow(table, version, row_scratch))) continue;
                         if (found == indices.len) return work.shortOf(.matched_rows, indices.len);
                         indices[found] = version;
                         found += 1;
@@ -18326,7 +18510,7 @@ pub fn Exec(comptime config: types.Config) type {
                     break :scan;
                   }
                   if (!locking and column_order and query.order_count != 0 and query.limit <= indices.len) {
-                    if (try densePrimaryScan(&ctx, table, &row_scratch, query, snap, indices, committed_only, stats)) |count| {
+                    if (try densePrimaryScan(&ctx, table, row_scratch, query, snap, indices, committed_only, stats)) |count| {
                         if (comptime observing) observation.operation = .primary_walk;
                         found = count;ordered = true;break :scan;
                     }
@@ -18344,21 +18528,21 @@ pub fn Exec(comptime config: types.Config) type {
                   if (top_k and (query.limit <= integer_topk_capacity or spill.len != 0) and integerOrder(pool, query)) {
                     if (comptime observing) observation.operation = .integer_top_k;
                     found = if (canProjectIntegerTopK(table, pool, query, snap, committed_only, session))
-                        try integerTopK(&ctx, table, &row_scratch, query, snap, indices, committed_only, stats, true, spill)
+                        try integerTopK(&ctx, table, row_scratch, query, snap, indices, committed_only, stats, true, spill)
                     else
-                        try integerTopK(&ctx, table, &row_scratch, query, snap, indices, committed_only, stats, false, spill);
+                        try integerTopK(&ctx, table, row_scratch, query, snap, indices, committed_only, stats, false, spill);
                   } else {
                     var physical = S.PhysicalScan.init(table, synchronize_scan);
                     ranges: while (physical.next(table, table.row_high)) |range| {
                         for (range.start..range.end) |slot| {
                             try session.checkpoint();
                             const version = S.visibleAt(table, slot, snap) orelse continue;
-                            if (!try keep(&ctx, query.where, S.borrowVersionRow(table, version, &row_scratch))) continue;
+                            if (!try keep(&ctx, query.where, S.borrowRow(table, version, row_scratch))) continue;
                             if (top_k) {
                                 if (sorter.memo) |memo| {
                                     _ = try memo.row(&sorter, version);
                                 } else if (!column_order) {
-                                    ctx.row = S.borrowVersionRow(table, version, &row_scratch);
+                                    ctx.row = S.borrowRow(table, version, row_scratch);
                                     for (query.order[0..query.order_count]) |*key| if (!simple(pool, key.expr)) {
                                         _ = try E.eval(&ctx, key.expr);
                                     };
@@ -18387,7 +18571,7 @@ pub fn Exec(comptime config: types.Config) type {
                 // erroring key fails even when one row (or none) is compared.
                 for (query.order[0..query.order_count]) |*key| if (!simple(pool, key.expr)) {
                     for (indices[0..found]) |version| {
-                        ctx.row = S.borrowVersionRow(table, version, &row_scratch);
+                        ctx.row = S.borrowRow(table, version, row_scratch);
                         _ = try E.eval(&ctx, key.expr);
                     }
                 };
@@ -18407,7 +18591,7 @@ pub fn Exec(comptime config: types.Config) type {
                     if (kept >= query.limit) break;
                     const version = indices[position];
                     const newest = (try locker.lock(table_index, version)) orelse continue;
-                    if (newest != version and !try keep(&ctx, query.where, S.borrowVersionRow(table, newest, &row_scratch))) continue;
+                    if (newest != version and !try keep(&ctx, query.where, S.borrowRow(table, newest, row_scratch))) continue;
                     indices[kept] = newest;
                     kept += 1;
                 }
@@ -18416,14 +18600,14 @@ pub fn Exec(comptime config: types.Config) type {
             const limited: usize = if (query.limit < found) @intCast(query.limit) else found;
             const skipped: usize = @intCast(@min(skip, @as(u64, limited)));
             const rows: usize = limited - skipped;
-            if (comptime !observing) if (rows > result.rows.len) return work.short(.result_rows);
+            if (comptime !observing) if (rows > result.rowCapacityFor(query.count)) return work.short(.result_rows);
             // A cursor's DECLARE keeps each output row's source row (B11
             // wave 5, WHERE CURRENT OF).
             if (comptime @hasDecl(@TypeOf(locker), "capture")) try locker.capture(table_index, indices[skipped..][0..rows]);
             if (comptime observing) {
                 // Targets run once per output row, as they would publish.
                 if (!plain) for (indices[skipped..][0..rows]) |version| {
-                    ctx.row = S.borrowVersionRow(table, version, &row_scratch);
+                    ctx.row = S.borrowRow(table, version, row_scratch);
                     for (query.targets[0..query.count]) |id| _ = try E.eval(&ctx, id);
                 };
                 if (query.limit < 0xffffffffffffffff) observation.operation = .limit;
@@ -18439,9 +18623,9 @@ pub fn Exec(comptime config: types.Config) type {
             const width = query.count;
             if (slot_rows) {
                 writeHeader(query, result);
-                var views: [types.projectionColumns(config)]S.ScanColumn = undefined;
-                var dates: [types.projectionColumns(config)]bool = undefined;
-                var bits: [types.projectionColumns(config)]S.ColumnMask = undefined;
+                var views: [config.columns]S.ScanColumn = undefined;
+                var dates: [config.columns]bool = undefined;
+                var bits: [config.columns]S.ColumnMask = undefined;
                 for (query.targets[0..width], 0..) |id, column| {
                     const projected = pool.nodes[id].column;
                     views[column] = S.scanColumn(table, projected);
@@ -18452,7 +18636,7 @@ pub fn Exec(comptime config: types.Config) type {
                 }
                 for (0..rows) |row_index| {
                     const slot = indices[row_index];
-                    const cells = &result.rows[row_index].cells;
+                    const cells = result.rowMut(row_index);
                     for (0..width) |column| setProjectedCell(&cells[column], table, views[column], dates[column], bits[column], slot);
                 }
                 result.row_count = rows;
@@ -18461,8 +18645,9 @@ pub fn Exec(comptime config: types.Config) type {
             if (plain) {
                 writeHeader(query, result);
                 for (0..rows) |row_index| {
-                    const cells = S.borrowVersionRow(table, indices[skipped + row_index], &row_scratch);
-                    for (query.targets[0..width], 0..) |id, column| result.rows[row_index].cells[column] = cells[pool.nodes[id].column];
+                    const cells = S.borrowRow(table, indices[skipped + row_index], row_scratch);
+                    const output = result.rowMut(row_index);
+                    for (query.targets[0..width], 0..) |id, column| output[column] = cells[pool.nodes[id].column];
                 }
                 result.row_count = rows;
                 return;
@@ -18475,7 +18660,7 @@ pub fn Exec(comptime config: types.Config) type {
                 work.cell_low = base + rows * width;
                 defer work.cell_low = base;
                 for (0..rows) |row_index| {
-                    const cells = S.borrowVersionRow(table, indices[skipped + row_index], &row_scratch);
+                    const cells = S.borrowRow(table, indices[skipped + row_index], row_scratch);
                     ctx.row = cells;
                     for (query.targets[0..width], 0..) |id, column| {
                         const n = &pool.nodes[id];
@@ -18483,18 +18668,18 @@ pub fn Exec(comptime config: types.Config) type {
                     }
                 }
                 writeHeader(query, result);
-                for (0..rows) |row_index| @memcpy(result.rows[row_index].cells[0..width], free[row_index * width ..][0..width]);
+                for (0..rows) |row_index| @memcpy(result.rowMut(row_index)[0..width], free[row_index * width ..][0..width]);
                 result.row_count = rows;
                 return;
             }
             writeHeader(query, result);
             errdefer result.row_count = 0;
             for (0..rows) |row_index| {
-                const cells = S.borrowVersionRow(table, indices[skipped + row_index], &row_scratch);
+                const cells = S.borrowRow(table, indices[skipped + row_index], row_scratch);
                 ctx.row = cells;
                 for (query.targets[0..width], 0..) |id, column| {
                     const n = &pool.nodes[id];
-                    result.rows[row_index].cells[column] = if (n.kind == .column) cells[n.column] else try E.eval(&ctx, id);
+                    result.rowMut(row_index)[column] = if (n.kind == .column) cells[n.column] else try E.eval(&ctx, id);
                 }
                 result.row_count = row_index + 1;
             }
@@ -18504,7 +18689,7 @@ pub fn Exec(comptime config: types.Config) type {
         /// (result scans, Database.ResultOrderMemory) that `snap` sees and
         /// WHERE keeps, in heap order, in `list`. Null: more rows matched
         /// than `list` holds.
-        pub fn collectMatches(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, snap: storage.Snapshot, session: *const value_module.Session, list: []u32) Error!?usize {
+        pub fn collectMatches(tables: []const S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, snap: storage.Snapshot, session: *const value_module.Session, list: []u32) Error!?usize {
             try session.checkpoint();
             var ctx: E.Context = .{ .source = source, .pool = pool, .session = session };
             const table = &tables[query.table.?];
@@ -18513,7 +18698,7 @@ pub fn Exec(comptime config: types.Config) type {
             for (0..table.row_high) |slot| {
                 try session.checkpoint();
                 const version = S.visibleAt(table, slot, snap) orelse continue;
-                if (!try keep(&ctx, query.where, S.borrowVersionRow(table, version, &row_scratch))) continue;
+                if (!try keep(&ctx, query.where, S.borrowRow(table, version, &row_scratch))) continue;
                 if (found == list.len) return null;
                 list[found] = version;
                 found += 1;
@@ -18526,13 +18711,13 @@ pub fn Exec(comptime config: types.Config) type {
         /// as many entries as `items`. Sort keys are evaluated for every
         /// row first, as the bounded executor does, so a failing key fails
         /// the statement.
-        pub fn sortMatches(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, session: *const value_module.Session, items: []u32, scratch: []u32) Error!void {
+        pub fn sortMatches(tables: []const S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, session: *const value_module.Session, items: []u32, scratch: []u32) Error!void {
             var ctx: E.Context = .{ .source = source, .pool = pool, .session = session };
             const table = &tables[query.table.?];
             var row_scratch: S.VersionRowScratch = undefined;
             for (query.order[0..query.order_count]) |*key| if (!simple(pool, key.expr)) {
                 for (items) |version| {
-                    ctx.row = S.borrowVersionRow(table, version, &row_scratch);
+                    ctx.row = S.borrowRow(table, version, &row_scratch);
                     _ = try E.eval(&ctx, key.expr);
                 }
             };
@@ -18556,14 +18741,14 @@ pub fn Exec(comptime config: types.Config) type {
         /// returned row and its values copied into `result`; a row whose
         /// values do not fit there ends the batch before it (the next batch
         /// evaluates it again), unless it is the batch's first.
-        pub fn selectBatch(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, snap: storage.Snapshot, result: anytype, session: *const value_module.Session, cursor: anytype, ordered: bool, order: []const u32, maximum: usize) Error!void {
+        pub fn selectBatch(tables: []const S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, snap: storage.Snapshot, result: anytype, session: *const value_module.Session, cursor: anytype, ordered: bool, order: []const u32, maximum: usize) Error!void {
             try session.checkpoint();
             var ctx: E.Context = .{ .source = source, .pool = pool, .session = session };
             const table = &tables[query.table.?];
             var row_scratch: S.VersionRowScratch = undefined;
             const width = query.count;
-            const count = @min(result.rows.len, maximum);
             writeHeader(query, result);
+            const count = @min(result.rowCapacity(), maximum);
             var staged: E.Row = undefined;
             while (cursor.next < cursor.high and cursor.remaining != 0 and result.row_count < count) {
                 try session.checkpoint();
@@ -18572,7 +18757,7 @@ pub fn Exec(comptime config: types.Config) type {
                     cursor.next += 1;
                     continue;
                 };
-                const cells = S.borrowVersionRow(table, version, &row_scratch);
+                const cells = S.borrowRow(table, version, &row_scratch);
                 if (!ordered and !try keep(&ctx, query.where, cells)) {
                     cursor.next += 1;
                     continue;
@@ -18583,7 +18768,7 @@ pub fn Exec(comptime config: types.Config) type {
                     staged[column] = if (n.kind == .column and n.level == 0 and n.relation == 0) cells[n.column] else try E.eval(&ctx, id);
                 }
                 const values_start = result.values.used;
-                result.copyCells(result.rows[result.row_count].cells[0..width], staged[0..width]) catch |err| {
+                result.copyCells(result.rowMut(result.row_count)[0..width], staged[0..width]) catch |err| {
                     result.values.used = values_start;
                     if (err == error.WorkspaceCapacity and result.row_count != 0) return;
                     return err;
@@ -18604,12 +18789,12 @@ pub fn Exec(comptime config: types.Config) type {
         pub fn selectPrimaryKey(table: *const S.Table, query: *const B.Select, columns: []const u16, key: *const V.Cell, snap: storage.Snapshot, result: anytype, session: *const value_module.Session) Error!void {
             try session.checkpoint();
             const version = if (key.* == .null_value) null else S.lookupVersionAt(table, key, snap);
-            if (version != null and result.rows.len == 0) return error.WorkspaceCapacity;
+            if (version != null and result.rowCapacityFor(query.count) == 0) return error.WorkspaceCapacity;
             writeHeader(query, result);
             if (version) |entry| {
                 var scratch: V.Cell = undefined;
                 for (columns, 0..) |column, index| {
-                    result.rows[0].cells[index] = S.borrowVersionCell(table, entry, column, &scratch).*;
+                    result.rowMut(0)[index] = S.borrowVersionCell(table, entry, column, &scratch).*;
                 }
                 result.row_count = 1;
             }
@@ -18618,7 +18803,7 @@ pub fn Exec(comptime config: types.Config) type {
         pub fn writeHeader(query: *const B.Select, result: anytype) void {
             result.clear(0);
             result.command = .select;
-            result.column_count = query.count;
+            result.setColumns(query.count);
             result.non_null_columns = query.non_null_columns;
             if (query.has_nominal_types) result.setNominalTypes(query.nominal_types[0..query.count]);
             for (0..query.count) |index| {

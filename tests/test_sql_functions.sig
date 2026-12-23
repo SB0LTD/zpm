@@ -31,7 +31,7 @@ fn formatted(cell:*const DB.Cell,buffer:[]u8) ![]const u8 {
 fn cellIs(source:[]const u8,row_index:usize,column:usize,wanted:?[]const u8) void {
     assertions+=1;
     if(row_index>=r.row_count or column>=r.column_count) return fail(source,"no cell {d},{d} in {d}x{d}",.{row_index,column,r.row_count,r.column_count});
-    const cell=&r.rows[row_index].cells[column];
+    const cell=&r.row(row_index)[column];
     if(wanted) |text| {
         if(cell.*==.null_value) return fail(source,"NULL, expected {s}",.{text});
         var buffer:[DB.Io.format_bytes]u8=undefined;
@@ -67,7 +67,7 @@ fn rows(source:[]const u8,wanted:[]const []const u8) void {
         var joined:[1024]u8=undefined;var len:usize=0;
         for(0..r.column_count) |column| {
             if(column!=0) {joined[len]='|';len+=1;}
-            const cell=&r.rows[index].cells[column];
+            const cell=&r.row(index)[column];
             if(cell.*==.null_value) continue;
             var buffer:[DB.Io.format_bytes]u8=undefined;
             const text=formatted(cell,&buffer) catch "?";
@@ -537,9 +537,9 @@ fn indexKinds() void {
     assertions+=1;
     if(r.row_count!=2) fail("replica indexdef","{d} rows",.{r.row_count}) else {
         var buffer:[DB.Io.format_bytes]u8=undefined;
-        const first=DB.Io.format(&r.rows[0].cells[0],false,&replica.session,&buffer) catch "";
+        const first=DB.Io.format(&r.row(0)[0],false,&replica.session,&buffer) catch "";
         if(!std.mem.eql(u8,first,"CREATE INDEX lk_s ON public.lk USING btree (s text_pattern_ops)")) fail("replica indexdef","'{s}'",.{first});
-        const second=DB.Io.format(&r.rows[1].cells[0],false,&replica.session,&buffer) catch "";
+        const second=DB.Io.format(&r.row(1)[0],false,&replica.session,&buffer) catch "";
         if(!std.mem.eql(u8,second,"CREATE INDEX lk_t ON public.lk USING gin (t)")) fail("replica indexdef","'{s}'",.{second});
     }
     report("index-kinds",before);
@@ -619,7 +619,7 @@ fn extensionsSection() void {
     assertions+=1;
     if(r.row_count!=1) fail("replica select","{d} rows",.{r.row_count}) else {
         var buffer:[DB.Io.format_bytes]u8=undefined;
-        const shown=DB.Io.format(&r.rows[0].cells[0],false,&replica.session,&buffer) catch "";
+        const shown=DB.Io.format(&r.row(0)[0],false,&replica.session,&buffer) catch "";
         if(!std.mem.eql(u8,shown,"$1$ab$e2KlfqG5YBMTjSz7XF.Eu1")) fail("replica crypt","'{s}'",.{shown});
     }
     report("extensions",before);

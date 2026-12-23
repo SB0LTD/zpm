@@ -22,11 +22,11 @@ fn check(ok: bool) !void {
 fn same(query: []const u8, want: []const u8) !void {
     try reader.execute(&db, query, .{ .csn = db.csn }, &result);
     try check(result.row_count == 1);
-    const detached = result.rows[0].cells[0].text.slice();
+    const detached = result.row(0)[0].text.slice();
     if (!std.mem.eql(u8, detached, want)) std.debug.print("detached: {s}\n  want {s}\n", .{ detached, want });
     try check(std.mem.eql(u8, detached, want));
     try db.execute(query, &result);
-    try check(result.row_count == 1 and std.mem.eql(u8, result.rows[0].cells[0].text.slice(), want));
+    try check(result.row_count == 1 and std.mem.eql(u8, result.row(0)[0].text.slice(), want));
 }
 
 pub fn main(init: std.process.Init) !void {

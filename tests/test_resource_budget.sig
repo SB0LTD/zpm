@@ -105,6 +105,8 @@ fn ledgers() !void {
     try rejected(error.BudgetExceeded,ledger.acquire(1));
     try ledger.release(first);
     try check(ledger.stats().used==40 and !ledger.stats().pressure);
+    // Refused acquisitions are counted (monitoring); InvalidRequest is not one.
+    try check(ledger.stats().refused==2);
     const replacement=try ledger.acquire(10);
     try rejected(error.InvalidToken,ledger.release(first));
     var foreign:budget.Ledger=.{};var foreign_slots:[1]budget.Slot=undefined;
@@ -115,6 +117,7 @@ fn ledgers() !void {
     try ledger.resize(1000);
     const one=try ledger.acquire(1);const two=try ledger.acquire(1);
     try rejected(error.TokenCapacity,ledger.acquire(1));
+    try check(ledger.stats().refused==3);
     try ledger.release(one);try ledger.release(two);
     // Inject the representational endpoint to prove generations never wrap.
     foreign_slots[0].generation=std.math.maxInt(u64);

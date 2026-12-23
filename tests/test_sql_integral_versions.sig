@@ -132,22 +132,22 @@ fn replayReject(source: []const u8) !void {
 fn rows(database: *DB) !void {
     try execute(database, "SELECT id,grp,store,qty,discount,amount FROM facts WHERE id=-2");
     try check(result.row_count == 1);
-    const data = &result.rows[0].cells;
+    const data = result.row(0);
     try check(data[0].integer == -2 and data[1].integer == -2147483648 and data[2].integer == 4294967295);
     try check(data[3].integer == -3 and data[4] == .null_value and data[5].integer == -9223372036854775807);
     try execute(database, "SELECT id FROM facts WHERE day < DATE '1970-01-01' ORDER BY day");
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == -2);
+    try check(result.row_count == 1 and result.row(0)[0].integer == -2);
     try execute(database, "SELECT id FROM facts WHERE day = DATE 'infinity'");
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == 1);
+    try check(result.row_count == 1 and result.row(0)[0].integer == 1);
     try execute(database, "SELECT a.id,b.id,a.qty,b.qty FROM facts a JOIN facts b ON a.item=b.item WHERE a.id<>b.id ORDER BY a.id");
     try check(result.row_count == 2);
-    try check(result.rows[0].cells[0].integer == -2 and result.rows[0].cells[1].integer == 1 and
-        result.rows[0].cells[2].integer == -3 and result.rows[0].cells[3].integer == 5);
-    try check(result.rows[1].cells[0].integer == 1 and result.rows[1].cells[1].integer == -2);
+    try check(result.row(0)[0].integer == -2 and result.row(0)[1].integer == 1 and
+        result.row(0)[2].integer == -3 and result.row(0)[3].integer == 5);
+    try check(result.row(1)[0].integer == 1 and result.row(1)[1].integer == -2);
     try execute(database, "SELECT id FROM facts ORDER BY qty+1 DESC,id LIMIT 2");
-    try check(result.row_count == 2 and result.rows[0].cells[0].integer == 1 and result.rows[1].cells[0].integer == -2);
+    try check(result.row_count == 2 and result.row(0)[0].integer == 1 and result.row(1)[0].integer == -2);
     try execute(database, "SELECT label FROM labels WHERE id=1");
-    try check(result.row_count == 1 and std.mem.eql(u8, result.rows[0].cells[0].text.slice(), "dense"));
+    try check(result.row_count == 1 and std.mem.eql(u8, result.row(0)[0].text.slice(), "dense"));
 }
 
 fn packedNativePaths() !void {
@@ -156,14 +156,14 @@ fn packedNativePaths() !void {
     try change("UPDATE facts SET discount=4 OUTPUT deleted.discount AS old_value, " ++
         "inserted.discount AS new_value, deleted.id AS old_id, inserted.id AS new_id WHERE id=-2");
     try check(result.row_count == 1 and result.column_count == 4);
-    const projected = &result.rows[0].cells;
+    const projected = result.row(0);
     try check(projected[0] == .null_value and projected[1].integer == 4);
     try check(projected[2].integer == -2 and projected[3].integer == -2);
 
     db.dialect = .postgres;
     try change("UPDATE facts SET discount=NULL WHERE id=-2 RETURNING id,discount");
     try check(result.row_count == 1 and result.column_count == 2);
-    try check(result.rows[0].cells[0].integer == -2 and result.rows[0].cells[1] == .null_value);
+    try check(result.row(0)[0].integer == -2 and result.row(0)[1] == .null_value);
     try execute(&db, "ANALYZE facts");
     try check(db.tables[0].summary.rows == 2 and db.tables[0].summary.columns[5].total == 2);
     try check(db.tables[0].summary.columns[6].nonnull == 1);
@@ -225,15 +225,15 @@ fn remapSnapshot() !void {
         remap_target.tables[2].version_rows.ptr == dense_bank);
     for (&remap_target.tables, &remap_source.tables) |*target, *source| try check(target.oid == source.oid);
     try execute(&remap_target, "SELECT SUM(id) FROM small");
-    try check(result.rows[0].cells[0].integer == 6);
+    try check(result.row(0)[0].integer == 6);
     try execute(&remap_target, "SELECT label FROM labels WHERE id=5");
-    try check(std.mem.eql(u8, result.rows[0].cells[0].text.slice(), "copied"));
+    try check(std.mem.eql(u8, result.row(0)[0].text.slice(), "copied"));
 
     var used: usize = 0;
     try remap_source.executeChanges("UPDATE large SET amount=-11 WHERE id=-3", &result, &record, &used, null, null);
     try remap_target.applyChangeRecord(record[0..used], &replay);
     try execute(&remap_target, "SELECT amount FROM large WHERE id=-3");
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == -11);
+    try check(result.row_count == 1 and result.row(0)[0].integer == -11);
 
     try execute(&remap_small, "CREATE TABLE existing (label TEXT)");
     try execute(&remap_small, "INSERT INTO existing VALUES ('saved')");
@@ -242,7 +242,7 @@ fn remapSnapshot() !void {
     if (remap_small.copyFromInto(&remap_source)) |_| return error.UnfitCopyAccepted else |err| try check(err == error.WorkspaceCapacity);
     try check(remap_small.csn == old_csn and remap_small.tables[0].integral_rows.ptr == old_first);
     try execute(&remap_small, "SELECT label FROM existing");
-    try check(result.row_count == 1 and std.mem.eql(u8, result.rows[0].cells[0].text.slice(), "saved"));
+    try check(result.row_count == 1 and std.mem.eql(u8, result.row(0)[0].text.slice(), "saved"));
 
     const bytes = try DB.backingBytesFor(origin, refs);
     try remap_alias.bindMemoryFor(memory[4][0..bytes], origin, refs);
@@ -267,16 +267,16 @@ fn fixedCharacterVersions() !void {
     for ([_]*DB{ &db, &recovered, &copied, &dense_copy }) |database| {
         try execute(database, "SELECT label,mark FROM labels_bounded ORDER BY id");
         try check(result.row_count == 5);
-        const first = &result.rows[0].cells;
-        const second = &result.rows[1].cells;
-        const nulls = &result.rows[2].cells;
+        const first = result.row(0);
+        const second = result.row(1);
+        const nulls = result.row(2);
         try check(std.mem.eql(u8, first[0].text.slice(), "12345") and std.mem.eql(u8, first[1].bpchar.slice(), "   "));
         try check(std.mem.eql(u8, second[0].text.slice(), "\xf0\x9f\x8e\xb5Q") and std.mem.eql(u8, second[1].bpchar.slice(), "\xc3\xb6  "));
         try check(nulls[0] == .null_value and nulls[1] == .null_value);
-        try check(std.mem.eql(u8, result.rows[3].cells[1].bpchar.slice(), "\xff  "));
-        try check(std.mem.eql(u8, result.rows[4].cells[1].bpchar.slice(), "\x00   "));
+        try check(std.mem.eql(u8, result.row(3)[1].bpchar.slice(), "\xff  "));
+        try check(std.mem.eql(u8, result.row(4)[1].bpchar.slice(), "\x00   "));
         try execute(database, "SELECT id FROM labels_bounded WHERE mark = '\xc3\xb6'::char(1)");
-        try check(result.row_count == 1 and result.rows[0].cells[0].integer == 2);
+        try check(result.row_count == 1 and result.row(0)[0].integer == 2);
     }
     try change("DROP TABLE labels_bounded");
 }
@@ -329,16 +329,16 @@ fn mixedEveryKind() !void {
             "coalesce(list::text,'')||'|'||CASE WHEN id=2 THEN '' ELSE coalesce(doc::text,'') END||'|'||coalesce(host::text,'')||'|'||coalesce(at::text,'') FROM kinds ORDER BY id");
         try check(result.row_count == 3);
         for (expected, 0..) |want, row| {
-            const got = result.rows[row].cells[0].text.slice();
+            const got = result.row(row)[0].text.slice();
             if (!std.mem.eql(u8, got, want)) {
                 std.debug.print("row {d}: got {s}, want {s}\n", .{ row, got, want });
                 return error.MixedKindMismatch;
             }
         }
         try execute(store, "SELECT length(doc::text), doc::text FROM kinds WHERE id=2");
-        try check(result.rows[0].cells[0].integer == 123 and std.mem.endsWith(u8, result.rows[0].cells[1].text.slice(), ",7]"));
+        try check(result.row(0)[0].integer == 123 and std.mem.endsWith(u8, result.row(0)[1].text.slice(), ",7]"));
         try execute(store, "SELECT id FROM kinds WHERE u='a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AND n<0 AND host<<=inet '10.1.2.0/24'");
-        try check(result.row_count == 1 and result.rows[0].cells[0].integer == 1);
+        try check(result.row_count == 1 and result.row(0)[0].integer == 1);
     }
 }
 
@@ -429,7 +429,7 @@ fn typedSlots() !void {
     // A jsonb document whose text is longer than a cell holds inline
     // casts to text out of line.
     try execute(primary, "SELECT length(('{\"pad\": \"" ++ ("q" ** 150) ++ "\"}'::jsonb)::text), ('[" ++ ("1, " ** 40) ++ "2]'::jsonb)::text LIKE '[1, 1, %, 2]', length(('[" ++ ("1, " ** 40) ++ "2]'::jsonb)::json::text)");
-    try check(result.rows[0].cells[0].integer == 161 and result.rows[0].cells[1].boolean and result.rows[0].cells[2].integer == 123);
+    try check(result.row(0)[0].integer == 161 and result.row(0)[1].boolean and result.row(0)[2].integer == 123);
 
     // ALTER: the live copy takes a second slot of the new width, the old
     // one is returned at reclamation; replay relayouts in place.
@@ -442,11 +442,11 @@ fn typedSlots() !void {
     snapshot.collectValues();
     for ([_]*DB{ primary, replica, snapshot }) |store| {
         try execute(store, "SELECT count(*), sum(id) FROM orders WHERE id > 0 AND id < 10");
-        try check(result.rows[0].cells[0].integer == 2 and result.rows[0].cells[1].integer == 3);
+        try check(result.row(0)[0].integer == 2 and result.row(0)[1].integer == 3);
         try execute(store, "SELECT id::text||'|'||coalesce(total::text,'')||'|'||length(note)::text||'|'||coalesce(placed::text,'')||'|'||status||'|'||coalesce(items::text,'') FROM orders ORDER BY id");
         try check(result.row_count == 2);
-        try check(std.mem.eql(u8, result.rows[0].cells[0].text.slice(), "1|11.50|5|2026-01-02 00:00:00|open|"));
-        try check(std.mem.eql(u8, result.rows[1].cells[0].text.slice(), "2||90||open|{3,4}"));
+        try check(std.mem.eql(u8, result.row(0)[0].text.slice(), "1|11.50|5|2026-01-02 00:00:00|open|"));
+        try check(std.mem.eql(u8, result.row(1)[0].text.slice(), "2||90||open|{3,4}"));
     }
     var live_slots: usize = 0;
     for (&Fixtures.pools[1].used) |used| live_slots += @intFromBool(used);
@@ -457,7 +457,7 @@ fn typedSlots() !void {
     if (primary.execute("CREATE TABLE wide (a TEXT, b TEXT, c TEXT)", &result)) |_| return error.UnchargedTableAccepted else |err| try check(err == error.VersionCapacity);
     pool.limit = 2048;
     try execute(primary, "SELECT count(*) FROM pg_class WHERE relname = 'wide'");
-    try check(result.rows[0].cells[0].integer == 0);
+    try check(result.row(0)[0].integer == 0);
 
     // DROP returns the memory once no snapshot holds the table.
     try changeOn(primary, replica, "DROP TABLE orders");
@@ -514,9 +514,9 @@ fn typedSlots() !void {
     try execute(primary, "INSERT INTO wide_numbers VALUES (12345678901234567, 22345678901234567, 32345678901234567)");
     for (long_cases) |case| {
         try execute(primary, case.sql);
-        if (result.rows[0].cells[0] != .integer or result.rows[0].cells[0].integer != case.len)
-            std.debug.print("{s}: {any}\n", .{ case.sql, result.rows[0].cells[0] });
-        try check(result.rows[0].cells[0] == .integer and result.rows[0].cells[0].integer == case.len);
+        if (result.row(0)[0] != .integer or result.row(0)[0].integer != case.len)
+            std.debug.print("{s}: {any}\n", .{ case.sql, result.row(0)[0] });
+        try check(result.row(0)[0] == .integer and result.row(0)[0].integer == case.len);
     }
 
     // Arrays and records longer than a cell holds inline live out of line:
@@ -537,7 +537,9 @@ fn typedSlots() !void {
     snapshot.collectValues();
     for ([_]*DB{ primary, replica, snapshot }) |store| {
         try execute(store, "SELECT cardinality(tags), length(tags[1]), tags[3], tags[4] IS NULL, length(tags[7]), cardinality(nums), nums[41] FROM arrs WHERE id = 1");
-        const row = &result.rows[0].cells;
+        // Every query below reads its first row, which starts at cell 0
+        // whatever the statement's width (row(0) would keep this one's 7).
+        const row = result.cells[0..];
         try check(row[0].integer == 7 and row[1].integer == 100 and std.mem.eql(u8, row[2].text.slice(), "short") and row[3].boolean);
         try check(row[4].integer == 100 and row[5].integer == 41 and row[6].integer == 99);
         try execute(store, "SELECT length(tags::text), length(nums::text), tags[1] = repeat('x', 100) FROM arrs WHERE id = 1");
@@ -591,8 +593,8 @@ fn typedSlots() !void {
     for ([_]*DB{ primary, replica }) |store| {
         try execute(store, "SELECT length((p).x), (p).n, length(p::text) FROM recs ORDER BY id");
         try check(result.row_count == 2);
-        try check(result.rows[0].cells[0].integer == 201 and result.rows[0].cells[1].integer == 6 and result.rows[0].cells[2].integer == 205);
-        try check(result.rows[1].cells[0].integer == 1 and result.rows[1].cells[1].integer == 1);
+        try check(result.row(0)[0].integer == 201 and result.row(0)[1].integer == 6 and result.row(0)[2].integer == 205);
+        try check(result.row(1)[0].integer == 1 and result.row(1)[1].integer == 1);
     }
 }
 
@@ -629,9 +631,9 @@ fn mixedPayloads() !void {
     try primary.statement(writer, "UPDATE message SET body=repeat('z',137) WHERE id=2", &result, .{});
     primary.collectValues();
     try primary.statement(writer, "SELECT body FROM message WHERE id=2", &result, .{});
-    try check(result.rows[0].cells[0].text.slice().len == 137 and result.rows[0].cells[0].text.slice()[0] == 'z');
+    try check(result.row(0)[0].text.slice().len == 137 and result.row(0)[0].text.slice()[0] == 'z');
     try execute(primary, "SELECT body FROM message WHERE id=2");
-    try check(result.rows[0].cells[0].text.slice().len == 129 and result.rows[0].cells[0].text.slice()[0] == 'x');
+    try check(result.row(0)[0].text.slice().len == 129 and result.row(0)[0].text.slice()[0] == 'x');
     primary.abort(writer);
     try snapshot.copyFromInto(primary);
     try changeOn(primary, replica, "UPDATE message SET active=true WHERE id=2");
@@ -642,9 +644,9 @@ fn mixedPayloads() !void {
     for ([_]*DB{ primary, replica, snapshot }) |store| {
         try execute(store, "SELECT active,rate,score,seen,body,bytes FROM message ORDER BY id");
         try check(result.row_count == 3);
-        const first = &result.rows[0].cells;
-        const long = &result.rows[1].cells;
-        const empty = &result.rows[2].cells;
+        const first = result.row(0);
+        const long = result.row(1);
+        const empty = result.row(2);
         try check(first[0].boolean and first[1].float4 == 1.25 and first[2].float8 == 2.5 and first[3] == .timestamp);
         try check(std.mem.eql(u8, first[4].text.slice(), "short") and std.mem.eql(u8, first[5].bytea.slice(), "abc"));
         try check(long[0].boolean == (store != snapshot) and long[1] == .null_value);
@@ -656,7 +658,7 @@ fn mixedPayloads() !void {
     try changeOn(primary, replica, "DELETE FROM message WHERE id=2");
     primary.collectValues();
     try execute(snapshot, "SELECT body,bytes FROM message WHERE id=2");
-    try check(result.rows[0].cells[0].text.slice().len == 129 and result.rows[0].cells[1].bytea.slice().len == 96);
+    try check(result.row(0)[0].text.slice().len == 129 and result.row(0)[1].bytea.slice().len == 96);
 }
 
 pub fn main() !void {
@@ -712,7 +714,7 @@ pub fn main() !void {
     for ([_]*DB{ &db, &recovered, &copied, &dense_copy }) |database| {
         try rows(database);
         try execute(database, "SELECT value FROM flags ORDER BY id");
-        try check(result.row_count == 2 and result.rows[0].cells[0] == .null_value and result.rows[1].cells[0].integer == -32768);
+        try check(result.row_count == 2 and result.row(0)[0] == .null_value and result.row(1)[0].integer == -32768);
     }
     try remapSnapshot();
     try mixedPayloads();

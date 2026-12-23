@@ -45,8 +45,8 @@ fn compare(expected: usize) !void {
     try check(std.mem.eql(u8, result.column_names[0].slice(), "k"));
     try check(result.column_types[0] == .integer32 and result.column_types[1] == .integer);
     for (0..expected) |index| {
-        try check(result.rows[index].cells[0].integer == ordinary.rows[index].cells[0].integer);
-        try check(result.rows[index].cells[1].integer == ordinary.rows[index].cells[1].integer);
+        try check(result.row(index)[0].integer == ordinary.row(index)[0].integer);
+        try check(result.row(index)[1].integer == ordinary.row(index)[1].integer);
     }
 }
 
