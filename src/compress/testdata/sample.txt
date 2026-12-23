@@ -1,0 +1,149 @@
+<p align="center">
+  <img src="zpm.png" alt="zpm" width="180" />
+</p>
+
+<h1 align="center">zpm</h1>
+
+<p align="center">
+  <strong>The package manager for Sig.</strong><br/>
+  <sub>Zero allocations, all platforms — built by the Sig compiler itself.</sub>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/built%20with-Sig-5b6ee1?style=flat-square" alt="Built with Sig" />
+  <img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="License: MIT" />
+  <img src="https://img.shields.io/badge/platform-windows%20%7C%20macos%20%7C%20linux-lightgrey?style=flat-square" alt="Platform" />
+</p>
+
+<p align="center">
+  <code>Unapologetic</code> · <code>Opinionated</code> · <code>Familiar</code> · <code>Efficient</code>
+</p>
+
+<p align="center">
+  Written entirely in <a href="https://github.com/SB0LTD/sig"><strong>Sig</strong></a> and built with <code>sig build</code>.
+</p>
+
+---
+
+## Quick Start
+
+Build the CLI from current source with the complete SB0LTD Sig 0.5.9 release.
+The v0.3.0 release's `build` and `run`
+handlers only printed commands; current source launches Sig, forwards its
+arguments verbatim and returns its exit code. `SIG` selects an explicit compiler;
+otherwise ZPM uses `sig` on PATH. See [Contributing](CONTRIBUTING.md).
+
+```bash
+# Install zpm (or build from source — see Contributing)
+zpm --version
+
+# Scaffold a new project
+zpm init --template cli-app --name my-app
+cd my-app
+
+# Build and run. `sig build` reads build.sig.zon, fetches the declared zpm
+# dependency (a pinned github.com/SB0LTD/zpm tarball) into the Sig global
+# cache, verifies its SHA-256, and wires its modules — no separate install
+# step required for the scaffolded dependency.
+zpm run
+```
+
+> Package source: zpm modules are distributed as the
+> [github.com/SB0LTD/zpm](https://github.com/SB0LTD/zpm) source tree. Scaffolded
+> projects pin it as a `build.sig.zon` dependency (`.url` + `.hash`) that the
+> Sig toolchain fetches and verifies on build. A hosted package registry
+> (`registry.zpm.dev`) is planned but not yet deployed; the `install`/`search`/
+> `publish` commands target it and require `--registry` until then.
+
+---
+
+## Linux loopback socket redirection
+
+The optional pure-Sig probe redirects TCP traffic between processes in one
+dedicated cgroup v2. Both endpoints must be in that cgroup before opening
+sockets. The probe is scoped to the selected service port, the loopback
+address and its network namespace.
+
+Build the Linux probe with Sig 0.6.7 and run it from a process with permission
+to attach BPF programs to the dedicated cgroup.
+
+```sh
+sig build tcp-loopback-probe -Doptimize=ReleaseFast
+sig-out/bin/tcp-loopback-probe "$CGROUP_PATH" "$SERVICE_PORT" duplex
+```
+
+After the probe prints `ready`, start the listener and clients in that
+cgroup. Keep the probe's stdin open while the participants use the transport.
+Stop both endpoints before closing the probe's stdin. Supported modes are
+`duplex` and `replies`. RamSQL's verified scope is same-host plaintext PostgreSQL.
+
+## Commands
+
+| Command | Alias | Description |
+|---------|-------|-------------|
+| `zpm init` | | Scaffold a new project from a template |
+| `zpm install <pkg...>` | `i` | Install packages and resolve dependencies |
+| `zpm uninstall <pkg...>` | `rm` | Remove packages and orphaned transitive deps |
+| `zpm list` | `ls` | List installed zpm packages |
+| `zpm search <query>` | | Search the registry for packages |
+| `zpm publish` | `pub` | Publish a package to the registry |
+| `zpm validate` | `val` | Validate `zpm.pkg.zon` before publishing |
+| `zpm update [pkg...]` | `up` | Update packages to latest versions |
+| `zpm doctor` | | Check environment health |
+| `zpm run [args...]` | | Build and run via `sig build run` |
+| `zpm build [args...]` | | Build via `sig build` |
+
+### Global Flags
+
+| Flag | Short | Description |
+|------|-------|-------------|
+| `--verbose` | `-v` | Detailed output |
+| `--quiet` | `-q` | Suppress non-error output |
+| `--offline` | | No network requests |
+| `--registry <url>` | | Override registry URL |
+| `--transport quic` | | Use QUIC transport for registry ops |
+| `--help` | `-h` | Show help |
+| `--version` | `-V` | Show version |
+
+---
+
+## Templates
+
+`zpm init --template <name> --name <project>`
+
+| Template | Description |
+|----------|-------------|
+| `empty` | Minimal Sig project (default) |
+| `cli-app` | Cross-platform CLI with argument parsing |
+| `web-server` | Sig HTTP server project |
+| `gui-app` | Platform-abstracted window + GL rendering |
+| `library` | Reusable Sig module with `src/root.sig` and tests |
+| `package` | Library + `zpm.pkg.zon` manifest for publishing |
+| `window` | Native window creation with OpenGL context |
+| `gl-app` | OpenGL application with render loop |
+| `trading` | Trading application scaffold |
+
+---
+
+## Architecture
+
+Reusable native interaction logic lives in Layer 0 and is consumed directly
+from the resolved ZPM source tree, with named module imports:
+
+| Module | Contract |
+|--------|----------|
+| `ephemeral_scene` | Bounded SB0UI/1 scenes, turn leases, expiry, single-use actions |
+| `now_voice_output` | Committed reply ownership, complete text chunks, cancellation generations |
+| `device_control` | Typed operations dispatched through measured device adapters |
+| `english_phonemes` | Allocation-free English text frontend for learned speech |
+| `sig_text` | Bounded text splitting, ASCII helpers and UTF-8 validation |
+
+`sig build test-now` runs their executable contracts and an intentional assertion
+failure to verify the runner. Kernel queues, hardware access and rendering remain
+in the consumer. These modules do not implement ASR or conversational inference.
+
+Four layers, strictly ordered — lower layers never import from higher layers.
+
+```
+Layer 2: Render      Drawing primitives, text, icons (color, primitives, text, icon)
+Laye

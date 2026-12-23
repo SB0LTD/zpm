@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- **`@zpm/compress`: Apple's LZFSE and LZVN codecs** (`src/compress/`), for
+  reading Apple asset catalogs (`Assets.car`) and libcompression payloads:
+  - decoders for the whole LZFSE container (`bvx$`, `bvx-`, `bvxn`, `bvx1`,
+    `bvx2`, any number of blocks) and for raw LZVN streams, buffer in and
+    buffer out, with exact `Truncated` / `Corrupt` / `OutputTooSmall` errors
+    and `decodedSize` from the block headers;
+  - encoders for both (LZVN under 4 KiB, LZFSE above, stored when nothing
+    shrinks); LZFSE output is byte-identical to Apple's reference encoder;
+  - no allocator: decoder and encoder state are caller-provided scratch
+    structs (~48 KiB to decode, ~680 KiB to encode);
+  - ported from Apple's BSD-3-Clause reference (github.com/lzfse/lzfse),
+    whose notice the sources keep.
+
 ## 0.5.0 — 2026-12-04
 
 A minor release: everything that landed on main since 0.4.1, more than 1,500

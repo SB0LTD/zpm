@@ -331,7 +331,11 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     enum_first, enum_last, enum_range,
     // JSON_ARRAY(query) (round 11 json): a scalar_subquery aggregated as
     // JSON_ARRAYAGG(q.a ABSENT ON NULL RETURNING cast_type) over its rows.
-    json_array_subquery };
+    json_array_subquery,
+    // A call of a function the embedding program defines
+    // (value.HostFunctionHook): `integer` is the host's id, arguments `b`
+    // -> next; evaluation passes their values to the hook.
+    host_function };
 
 /// Nesting depth of JSON_TABLE NESTED PATH clauses (each level evaluates
 /// its own path on the stack); deeper is 54001.
@@ -643,7 +647,11 @@ pub const Agg = enum { none, count, count_star, sum, avg, min, max, bool_and, bo
     any_value,
     // A user aggregate (CREATE AGGREGATE, round 2 routines lane):
     // collecting; its support functions run through the routine hook.
-    user };
+    user,
+    // An aggregate the embedding program defines (value.HostFunctionHook):
+    // collecting, its group's rows go to the host's step one by one; the
+    // binder's grouped Agg keeps the host's id.
+    host };
 
 /// Aggregates that need their group's whole input (Exec.collectAggregate).
 pub fn collectingAggregate(agg: Agg) bool {

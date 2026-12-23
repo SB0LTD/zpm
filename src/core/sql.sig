@@ -155,6 +155,9 @@ const array_module = @import("sql/array.sig");
 const rel_settings = @import("sql/rel_settings.sig");
 const text_search_module = @import("sql/text_search.sig");
 const TSD = @import("sql/text_search_dict.sig");
+/// Full-text index (positional inverted index, Porter stemmer) for
+/// callers that keep text search outside SQL (Galaxy libsqlite3's FTS4).
+pub const fulltext = @import("sql/fulltext.sig");
 /// Client messages (B11 wave 6, messages lane).
 pub const messages = @import("sql/messages.sig");
 
@@ -181,6 +184,13 @@ const mem_init_module = @import("mem_init.sig");
 pub const LargeObjectFiles = large_object_file.Access;
 /// Per-statement session values (TimeZone, zone resolver, clocks).
 pub const Session = value_module.Session;
+/// Functions an embedding program defines (docs/SQL_HOST_FUNCTIONS.md;
+/// Database.setHostFunctions).
+pub const HostFunctionHook = value_module.HostFunctionHook;
+pub const HostFunction = value_module.HostFunction;
+pub const HostValue = value_module.HostValue;
+pub const HostResult = value_module.HostResult;
+pub const host_function_args = value_module.host_function_args;
 pub const bootstrap_role_name = CO.bootstrap_name;
 pub const DatabaseCatalogRow = catalog_module.DatabaseCatalogRow;
 pub const DatabaseCatalogProvider = catalog_module.DatabaseCatalogProvider;
@@ -4235,6 +4245,9 @@ pub fn Database(comptime config: Config) type {
         /// routine nesting depth (54001 beyond Config.routine_depth) and
         /// expression / trigger nesting (no statement may run inside one).
         routine_hook: value_module.RoutineHook = undefined,
+        /// Functions the embedding program defines (setHostFunctions);
+        /// every statement's session carries them.
+        host_functions: ?*const value_module.HostFunctionHook = null,
         /// Domain coercion (domains lane, B11 wave 6) and how deeply domain
         /// checks nest (54001 beyond Config.routine_depth).
         domain_hook: value_module.DomainHook = undefined,
@@ -4543,6 +4556,14 @@ pub fn Database(comptime config: Config) type {
         /// inline Database bytes: the embedder maps it to its share
         /// directory).
         const text_search_data = "tsearch_data";
+
+        /// Install the embedding program's own SQL functions (null: none).
+        /// The hook must outlive its installation; statements bind and call
+        /// through it (docs/SQL_HOST_FUNCTIONS.md).
+        pub fn setHostFunctions(self: *Self, hook: ?*const value_module.HostFunctionHook) void {
+            self.host_functions = hook;
+            self.session.host_functions = hook;
+        }
 
         /// current_setting / set_config of caller-owned parameters: `show`
         /// writes the value (null: unknown name); `set` applies it (false:
@@ -6626,6 +6647,7 @@ pub fn Database(comptime config: Config) type {
                 tx.mysql_first_generated = 0;
                 tx.mysql_explicit_insert_id = 0;
                 tx.statement_checks = false;
+                tx.fk_replica = self.replicationReplica();
                 self.modifying[slot] = .{};                snap = .{ .csn = self.csn, .slot = slot, .epoch = tx.epoch, .cid = tx.cid };
                 // The first statement that needs a snapshot fixes the
                 // transaction snapshot (REPEATABLE READ / SERIALIZABLE use it).
@@ -36620,6 +36642,16 @@ pub fn Database(comptime config: Config) type {
             return false;
         }
 
+        /// session_replication_role = replica in the current session: the
+        /// executor neither checks nor acts on foreign keys (PostgreSQL's
+        /// RI triggers are ordinary triggers, which fire only under origin
+        /// and local). PK, UNIQUE, CHECK, NOT NULL and EXCLUDE stay.
+        fn replicationReplica(self: *const Self) bool {
+            const state = self.session_state orelse &self.default_session_state;
+            const index = state.values.findCustom(&state.custom_text, "session_replication_role") orelse return false;
+            return Sess.sameInsensitive(state.customValue(&state.values.custom[index]), "replica");
+        }
+
         /// FOREIGN KEY checks of a new or updated referencing row (MATCH
         /// SIMPLE: a NULL member skips the check; MATCH FULL: only an
         /// all-NULL key does, a mix is 23503): the referenced row must be
@@ -36627,6 +36659,8 @@ pub fn Database(comptime config: Config) type {
         /// for this transaction. A row may reference itself. Deferred
         /// constraints are checked at COMMIT instead.
         fn checkReferences(self: *Self, slot: u16, table_index: usize, cells: *const E.Row, old: ?*const E.Row, snap: Snapshot) Error!void {
+            // session_replication_role = replica: no RI trigger fires.
+            if (self.txs[slot].fk_replica) return;
             const table = &self.tables[table_index];
             for (table.constraints[0..table.constraint_count]) |*constraint| {
                 if (constraint.kind != .foreign or constraint.not_enforced) continue;
@@ -36695,6 +36729,8 @@ pub fn Database(comptime config: Config) type {
         /// live writers are waited for; nothing is written before every wait
         /// of this row has passed (a resumed statement re-runs it).
         fn referencedChange(self: *Self, slot: u16, table_index: usize, old: *const E.Row, new: ?*const E.Row, snap: Snapshot) Error!void {
+            // session_replication_role = replica: no check, no action.
+            if (self.txs[slot].fk_replica) return;
             const parent = &self.tables[table_index];
             var relations: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.visibleRelations(snap, &relations);
@@ -37062,21 +37098,25 @@ pub fn Database(comptime config: Config) type {
                 if (!table.live or table.pending_drop) continue;
                 // The referenced side first: PostgreSQL's RI triggers fire
                 // in name order, RI_ConstraintTrigger_a_ (the key's) before
-                // RI_ConstraintTrigger_c_ (the reference's check).
-                if (entry.kind != .insert) {
+                // RI_ConstraintTrigger_c_ (the reference's check). A row
+                // written under session_replication_role = replica queued no
+                // RI event: its foreign keys stay unchecked even when the
+                // role is origin again by COMMIT; rows written under origin
+                // are checked whatever the role is then.
+                if (entry.kind != .insert and !entry.fk_replica) {
                     const new: ?*const E.Row = if (entry.kind == .update) S.borrowVersionRow(table, entry.new, &new_scratch) else null;
                     try self.deferredParent(slot, table, S.borrowVersionRow(table, entry.old, &row_scratch), new, immediate_only, statement_end, snap);
                 }
                 if (entry.kind != .delete) {
                     const version = &table.versions[entry.new];
-                    if (version.rowLink() != 0 and !version.hasDeletion()) try self.deferredRow(slot, table, S.borrowVersionRow(table, entry.new, &row_scratch), version.rowSlot(), immediate_only, statement_end, snap);
+                    if (version.rowLink() != 0 and !version.hasDeletion()) try self.deferredRow(slot, table, S.borrowVersionRow(table, entry.new, &row_scratch), version.rowSlot(), immediate_only, statement_end, entry.fk_replica, snap);
                 }
             }
         }
 
-        fn deferredRow(self: *Self, slot: u16, table: *const S.Table, cells: *const E.Row, row: u32, immediate_only: bool, statement_end: bool, snap: Snapshot) Error!void {
+        fn deferredRow(self: *Self, slot: u16, table: *const S.Table, cells: *const E.Row, row: u32, immediate_only: bool, statement_end: bool, fk_replica: bool, snap: Snapshot) Error!void {
             for (table.constraints[0..table.constraint_count], 0..) |*constraint, position| {
-                if (constraint.not_enforced) continue;
+                if (constraint.not_enforced or (fk_replica and constraint.kind == .foreign)) continue;
                 if (constraint.deferrable) {
                     if (immediate_only and self.deferredNow(slot, table, position)) continue;
                 } else if (constraint.kind != .foreign or !statement_end) continue;
@@ -38031,6 +38071,7 @@ pub fn Database(comptime config: Config) type {
                 _ = try self.copyOptions(&copy);
                 if (tx.sub_len >= M.sub_capacity) return error.SavepointCapacity;
                 tx.cid +%= 1;
+                tx.fk_replica = self.replicationReplica();
                 snap = .{ .csn = self.csn, .slot = slot, .epoch = tx.epoch, .cid = tx.cid };
                 if (tx.read_only) return error.ReadOnlyTransaction;
                 if (tx.snapshot_csn == null) {
@@ -38224,6 +38265,7 @@ pub fn Database(comptime config: Config) type {
             self.session.prng = &self.sessionState().prng;
             self.routine_hook = .{ .ptr = self, .call = &routineHookCall, .call_defaults = &routineHookDefaults, .prepare = &routineHookPrepare, .rows = &routineHookRows, .transition = &routineHookTransition, .polymorphic = &routineHookPolymorphic, .aggregate = &routineHookAggregate };
             self.session.routines = &self.routine_hook;
+            self.session.host_functions = self.host_functions;
             self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook, .enum_keys = &enumKeysHook, .enum_oid = &enumOidHook, .base_input = &baseInputHook };
             self.session.domains = &self.domain_hook;
             self.domain_depth = 0;
@@ -44044,6 +44086,10 @@ pub fn Database(comptime config: Config) type {
                 }
                 return 0;
             }
+            // A SET inside the routine reaches its later statements, as
+            // PostgreSQL reads session_replication_role when an RI trigger
+            // would fire.
+            tx.fk_replica = self.replicationReplica();
             if (routineExplainText(text)) return self.routineExplain(slot, frame, text, snap, capture, read_only, staging, portal);
             var parsed = try P.parse(text, self.workspace.pool(), .standard);
             // SET [LOCAL] runs in a volatile routine (the routine's own SET
@@ -53877,6 +53923,18 @@ pub fn Database(comptime config: Config) type {
         /// A parsed function call names a visible user function (bound
         /// later; built-in names a user function shadows count too).
         fn callsUserRoutine(self: *const Self, source: []const u8, snap: Snapshot) bool {
+            // Host functions (setHostFunctions) too: once per row, and a
+            // host aggregate the parser could not tell from a scalar.
+            if (self.host_functions) |hook| {
+                const pool = self.workspace.pool();
+                for (pool.nodes[0..pool.len]) |*n| {
+                    if (n.kind != .function or n.qualifier.len != 0 or n.name.span.len == 0 or n.name.span.start + n.name.span.len > source.len) continue;
+                    var count: usize = 0;
+                    var item = n.b;
+                    while (item != ast.none and count <= value_module.host_function_args) : (item = pool.nodes[item].next) count += 1;
+                    if (hook.resolve(hook.ptr, identName(source, n.name).slice(), count) != null) return true;
+                }
+            }
             var any = false;
             for (self.objects.routines[0..self.objects.routines_end]) |*routine| any = any or (routine.live and routine.kind == 'f');
             if (!any) return false;

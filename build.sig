@@ -246,9 +246,12 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     // Round 10 regress lane: PostgreSQL's regression-library functions as
     // test-only pure-Sig helpers (Config.regress_helpers).
     _ = try addContract(ctx, test_sql, "contract-sql-regress-helpers", "tests/test_sql_regress_helpers.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    // Functions the embedding program defines (docs/SQL_HOST_FUNCTIONS.md).
+    _ = try addContract(ctx, test_sql, "contract-sql-host-functions", "tests/test_sql_host_functions.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-json-agg", "tests/test_sql_json_agg.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-catalog-security", "tests/test_sql_catalog_security.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-text", "tests/test_sql_text.sig", &.{importEntry("sql", "src/core/sql.sig"), importEntry("pg_types", "src/db/pg_types.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-fulltext", "tests/test_sql_fulltext.sig", &.{importEntry("fulltext", "src/core/sql/fulltext.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-text-json", "tests/test_sql_text_json.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-text-json-time", "tests/test_sql_text_json_time.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try ctx.addModule("packed_integer", "src/core/packed_integer.sig");
@@ -705,10 +708,25 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     try wire(ctx, opus, "sig_mem", "src/core/sig_mem.sig");
     try wire(ctx, opus, "sig_testing", "src/core/sig_testing.sig");
 
+    // ── Apple LZFSE / LZVN codecs (Layer 0: pure computation) ──
+    // compress.sig is the root; lzfse.sig imports lzvn.sig by relative path.
+    _ = try ctx.addModule("compress", "src/compress/compress.sig");
+    _ = try ctx.addModule("lzfse", "src/compress/lzfse.sig");
+    _ = try ctx.addModule("lzvn", "src/compress/lzvn.sig");
+    _ = try addTest(ctx, test_all, "test-compress", "src/compress/compress.sig", &.{});
+
     // ── Image analysis + Elementor (Layer 0: pure computation) ──
     const png_decode = try ctx.addModule("png_decode", "src/image/png_decode.sig");
     try wire(ctx, png_decode, "inflate", "src/core/inflate.sig");
     _ = try addTest(ctx, test_all, "test-png-decode", "src/image/png_decode.sig", &.{
+        importEntry("inflate", "src/core/inflate.sig"),
+    });
+    // Apple asset catalogs (Assets.car). LZFSE/LZVN arrive through
+    // assetcar.Codecs; src/image/assetcar/whatsapp_test.sig is the
+    // real-catalog check (needs the compress module and local files).
+    const assetcar = try ctx.addModule("assetcar", "src/image/assetcar/assetcar.sig");
+    try wire(ctx, assetcar, "inflate", "src/core/inflate.sig");
+    _ = try addTest(ctx, test_all, "test-assetcar", "src/image/assetcar/assetcar.sig", &.{
         importEntry("inflate", "src/core/inflate.sig"),
     });
     _ = try ctx.addModule("image", "src/image/image.sig");
@@ -726,6 +744,18 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     // ── Fonts (Layer 0: pure computation) ──
     _ = try ctx.addModule("opentype", "src/font/opentype.sig");
     _ = try addTest(ctx, test_all, "test-font-opentype", "src/font/opentype.sig", &.{});
+    // ── Vector rasteriser + SVG renderer (Layer 0: pure computation) ──
+    _ = try ctx.addModule("vector", "src/image/vector/vector.sig");
+    _ = try addTest(ctx, test_all, "test-vector", "src/image/vector/vector.sig", &.{});
+    const svg = try ctx.addModule("svg", "src/image/svg/svg.sig");
+    try wire(ctx, svg, "vector", "src/image/vector/vector.sig");
+    try wire(ctx, svg, "png_decode", "src/image/png_decode.sig");
+    _ = try addTest(ctx, test_all, "test-svg", "src/image/svg/svg.sig", &.{
+        importEntry("vector", "src/image/vector/vector.sig"),
+        importEntry("png_decode", "src/image/png_decode.sig"),
+        importEntry("inflate", "src/core/inflate.sig"),
+        importEntry("sig_mem", "src/core/sig_mem.sig"),
+    });
     _ = try ctx.addModule("elementor_document", "src/elementor/document.sig");
     _ = try addTest(ctx, test_all, "test-elementor-document", "src/elementor/document.sig", &.{});
 

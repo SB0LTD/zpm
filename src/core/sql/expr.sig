@@ -448,6 +448,107 @@ pub fn Eval(comptime config: types.Config) type {
             note(hook.ptr, @intCast(n.integer), &arg_types, count);
         }
 
+        // ---- host functions (value.HostFunctionHook) ------------------------
+
+        const HostValue = value_module.HostValue;
+
+        /// A call of a host scalar function: its arguments evaluated in
+        /// order, handed to the hook, its value converted to the call's type.
+        fn hostCall(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
+            try stack_guard.check();
+            const hook = ctx.session.host_functions orelse return error.UndefinedFunction;
+            var cells: [value_module.host_function_args]V.Cell = undefined;
+            var values: [value_module.host_function_args]HostValue = undefined;
+            var count: usize = 0;
+            var item = n.b;
+            while (item != none) : (item = node(ctx, item).next) {
+                if (count == cells.len) return error.ColumnCapacity;
+                cells[count] = try eval(ctx, item);
+                count += 1;
+            }
+            for (cells[0..count], values[0..count]) |*cell, *slot| slot.* = try hostArgument(cell, ctx.session);
+            var out: value_module.HostResult = .{};
+            hook.call(hook.ptr, @intCast(n.integer), values[0..count], &out) catch |err| return hostFailure(ctx.session, err, &out);
+            return hostCell(out.value, n.ty, n.typmod, ctx.session);
+        }
+
+        /// `cell` as a host value. Types without their own kind pass their
+        /// text output: `cell` is replaced by that text, which the value's
+        /// slice reads (the caller keeps `cell` for the call).
+        pub fn hostArgument(cell: *V.Cell, session: *const Session) Error!HostValue {
+            switch (cell.*) {
+                .null_value => return .null_value,
+                .integer => |v| return .{ .integer = v },
+                .boolean => |v| return .{ .integer = @intFromBool(v) },
+                .float4 => |v| return .{ .float = v },
+                .float8 => |v| return .{ .float = v },
+                .text, .bpchar => |*t| return .{ .text = t.slice() },
+                .bytea => |*t| return .{ .bytes = t.slice() },
+                .numeric => {
+                    cell.* = try Io.toText(cell, false, session);
+                    return .{ .numeric = cell.text.slice() };
+                },
+                else => {
+                    cell.* = try Io.toText(cell, false, session);
+                    if (cell.* != .text) return .null_value;
+                    return .{ .text = cell.text.slice() };
+                },
+            }
+        }
+
+        /// A host's value as a cell of the call's type `ty` (text when the
+        /// call's type stayed unknown): numbers and bytes directly, else
+        /// through the type's input function.
+        pub fn hostCell(v: HostValue, ty_in: ast.Type, typmod: i32, session: *const Session) Error!V.Cell {
+            const ty: ast.Type = if (ty_in == .unknown) .text else ty_in;
+            var buffer: [64]u8 = undefined;
+            switch (v) {
+                .null_value => return .null_value,
+                .integer => |i| switch (ty) {
+                    .int2, .int4, .int8 => return .{ .integer = try checkRange(i, ty) },
+                    .float8 => return .{ .float8 = @floatFromInt(i) },
+                    .float4 => return .{ .float4 = @floatFromInt(i) },
+                    .boolean => return .{ .boolean = i != 0 },
+                    else => {
+                        const text = std.fmt.bufPrint(&buffer, "{d}", .{i}) catch return error.TextCapacity;
+                        return hostParse(ty, typmod, text, session);
+                    },
+                },
+                .float => |f| switch (ty) {
+                    .float8 => return .{ .float8 = f },
+                    .float4 => return .{ .float4 = @floatCast(f) },
+                    .int2, .int4, .int8 => {
+                        if (std.math.isNan(f) or @abs(f) >= 9.2e18) return error.IntegerOverflow;
+                        return .{ .integer = try checkRange(@intFromFloat(@round(f)), ty) };
+                    },
+                    else => {
+                        const text = std.fmt.bufPrint(&buffer, "{d}", .{f}) catch return error.TextCapacity;
+                        return hostParse(ty, typmod, text, session);
+                    },
+                },
+                .text, .numeric => |s| return hostParse(ty, typmod, s, session),
+                .bytes => |b| switch (ty) {
+                    .bytea => return .{ .bytea = try Io.textIn(b, session) },
+                    else => return hostParse(ty, typmod, b, session),
+                },
+            }
+        }
+
+        fn hostParse(ty: ast.Type, typmod: i32, text: []const u8, session: *const Session) Error!V.Cell {
+            return switch (ty) {
+                .text, .varchar, .name => .{ .text = try Io.textIn(text, session) },
+                else => Io.parse(ty, typmod, text, session),
+            };
+        }
+
+        /// A failing host call: its message reported with its error.
+        pub fn hostFailure(session: *const Session, err: Error, out: *const value_module.HostResult) Error {
+            if (out.message.len != 0) if (session.report) |report| {
+                _ = report.begin(err).message("{s}", .{out.message});
+            };
+            return err;
+        }
+
         const null_cell: V.Cell = .null_value;
 
         inline fn columnOwner(ctx: *const Context, n: *const ast.Node) *const Context {
@@ -2946,7 +3047,7 @@ pub fn Eval(comptime config: types.Config) type {
                         return .{ .text = pair };
                     }
                 },
-                .routine, .routine_param => unreachable,
+                .routine, .routine_param, .host_function => unreachable,
                 // Exec.collectAggregate / jsonTableRows read their members (B11).
                 .aggregate_input, .json_table, .json_table_passing, .json_table_column, .json_table_nested, .json_table_path_name => return error.UnsupportedStatement,
                 .none, .mysql_ifnull => unreachable,
@@ -3016,6 +3117,7 @@ pub fn Eval(comptime config: types.Config) type {
                     // A select-list set-returning call reads the row's value.
                     .routine => return if (n.boolean) error.UnsupportedStatement else routineCall(ctx, n),
                     .routine_param => return routineValue(ctx, n),
+                    .host_function => return hostCall(ctx, n),
                     .lo_import, .lo_export => return evalLargeObjectFile(ctx, n) catch |err| readOnlyCall(ctx, err, n),
                     .lo_open, .lo_close, .loread, .lowrite, .lo_lseek, .lo_lseek64, .lo_tell, .lo_tell64, .lo_put => return evalLargeObjectDescriptor(ctx, n) catch |err| readOnlyCall(ctx, err, n),
                     .lo_truncate, .lo_truncate64, .lo_from_bytea, .lo_get, .lo_create, .lo_creat, .lo_unlink => return evalLargeObject(ctx, n) catch |err| readOnlyCall(ctx, err, n),

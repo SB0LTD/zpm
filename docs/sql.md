@@ -404,7 +404,16 @@ else is bound into statement-scoped plans (`Config.subqueries` query blocks,
   `InvalidRowCountInLimit` (2201W) / `InvalidRowCountInResultOffset` (2201X).
 - WITH [RECURSIVE] CTEs are materialized once per statement; a recursive CTE
   (`non-recursive UNION [ALL] recursive`) iterates over the previous step's
-  rows until a step adds none (UNION drops rows already produced). UNION,
+  rows until a step adds none (UNION drops rows already produced).
+  LIMIT / OFFSET on the recursive body (`... UNION ALL SELECT ... FROM c
+  LIMIT n OFFSET m`) follow SQLite (lang_with.html, a superset: PostgreSQL
+  refuses them): the counts (constants, expressions or parameters) are
+  evaluated once per execution, the recursion stops once m + n rows were
+  made, and the first m rows feed the recursion but are not output (LIMIT 0:
+  no rows). ORDER BY on the recursive body (SQLite's queue order), FETCH ...
+  WITH TIES there, a count reading an outer query's column, and LIMIT /
+  OFFSET together with SEARCH / CYCLE are `UnsupportedStatement` (0A000). A
+  LIMIT is never ignored. UNION,
   INTERSECT and EXCEPT [ALL] use stable sorting and run multiplicities; their
   ORDER BY names result columns only (expressions are `UnsupportedStatement`).
 - Workspace: `Config.work_rows` (0 = rows_per_table) x 2 x columns cells and

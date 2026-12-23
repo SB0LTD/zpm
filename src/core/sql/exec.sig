@@ -15144,7 +15144,7 @@ pub fn Exec(comptime config: types.Config) type {
                     // Collecting aggregates have no fixed-size transition
                     // state: other operators reject them (B11, 0A000).
                     .array_agg, .string_agg, .json_agg, .jsonb_agg, .json_object_agg, .jsonb_object_agg,
-                    .percentile_cont, .percentile_disc, .mode, .hypothetical_rank, .hypothetical_dense_rank, .hypothetical_percent_rank, .hypothetical_cume_dist, .range_agg, .range_intersect_agg, .xmlagg, .user => return error.UnsupportedStatement,
+                    .percentile_cont, .percentile_disc, .mode, .hypothetical_rank, .hypothetical_dense_rank, .hypothetical_percent_rank, .hypothetical_cume_dist, .range_agg, .range_intersect_agg, .xmlagg, .user, .host => return error.UnsupportedStatement,
                     .corr, .covar_pop, .covar_samp, .regr_sxx, .regr_syy, .regr_sxy, .regr_avgx, .regr_avgy, .regr_slope, .regr_intercept, .regr_r2 => {
                         if (comptime config.text_bytes < 16) {
                             return error.WorkspaceCapacity;
@@ -15360,6 +15360,8 @@ pub fn Exec(comptime config: types.Config) type {
                         .hypothetical_rank, .hypothetical_dense_rank, .hypothetical_percent_rank, .hypothetical_cume_dist => false,
                         // A user aggregate's transition function decides.
                         .user => false,
+                        // A host aggregate sees every row (NULLs too).
+                        .host => false,
                         // Strict ordinary aggregates skip a NULL argument.
                         else => first_cell.* == .null_value,
                     };
@@ -15439,6 +15441,7 @@ pub fn Exec(comptime config: types.Config) type {
                     },
                     .mode => return C.mode(sorted, self.session),
                     .user => return self.userAggregate(agg, sorted.handles, members[direct..][0..width], layout.values),
+                    .host => return self.hostAggregate(agg, sorted.handles, layout.values),
                     .hypothetical_rank, .hypothetical_dense_rank, .hypothetical_percent_rank, .hypothetical_cume_dist => {
                         var keys: [24]C.Key = undefined;
                         for (0..layout.keys) |index| keys[index] = .{ .descending = (layout.descending >> @intCast(index)) & 1 != 0, .nulls_first = (layout.nulls_first >> @intCast(index)) & 1 != 0 };
@@ -15472,20 +15475,48 @@ pub fn Exec(comptime config: types.Config) type {
                 for (members[0..values], 0..) |id, index| arg_types[index] = polymorphic.known(self.pool.nodes[id].ty, self.pool.nodes[id].typmod);
                 var args: [32]V.Cell = undefined;
                 var state: V.Cell = .null_value;
-                try step(hook.ptr, agg.variant, 0, &args, 0, &arg_types, values, &state);
+                try step(hook.ptr, agg.host, 0, &args, 0, &arg_types, values, &state);
                 for (rows) |handle| {
                     try self.session.checkpoint();
                     args[0] = state;
                     for (0..values) |column| args[1 + column] = self.work.cells[handle + column];
                     var next: V.Cell = .null_value;
-                    try step(hook.ptr, agg.variant, 1, &args, values + 1, &arg_types, values, &next);
+                    try step(hook.ptr, agg.host, 1, &args, values + 1, &arg_types, values, &next);
                     state = next;
                 }
                 args[0] = state;
                 for (0..values) |column| args[1 + column] = .null_value;
                 var out: V.Cell = .null_value;
-                try step(hook.ptr, agg.variant, 2, &args, values + 1, &arg_types, values, &out);
+                try step(hook.ptr, agg.host, 2, &args, values + 1, &arg_types, values, &out);
                 return out;
+            }
+
+            /// One group of a host aggregate (value.HostFunctionHook): its
+            /// rows' values to `step` in order, then `final` (also after a
+            /// failing step, to release the host's state).
+            fn hostAggregate(self: *Query, agg: *const B.Agg, rows: []const u32, values: usize) Error!V.Cell {
+                const hook = self.session.host_functions orelse return error.UndefinedFunction;
+                const step = hook.step orelse return error.UndefinedFunction;
+                const final = hook.final orelse return error.UndefinedFunction;
+                if (values > value_module.host_function_args) return error.ColumnCapacity;
+                var host_cells: [value_module.host_function_args]V.Cell = undefined;
+                var args: [value_module.host_function_args]value_module.HostValue = undefined;
+                var state: u64 = 0;
+                var out: value_module.HostResult = .{};
+                for (rows) |handle| {
+                    for (0..values) |index| {
+                        host_cells[index] = self.work.cells[handle + index];
+                        args[index] = try E.hostArgument(&host_cells[index], self.session);
+                    }
+                    step(hook.ptr, agg.host, &state, args[0..values], &out) catch |err| {
+                        var ignored: value_module.HostResult = .{};
+                        final(hook.ptr, agg.host, &state, &ignored) catch {};
+                        return E.hostFailure(self.session, err, &out);
+                    };
+                }
+                out = .{};
+                final(hook.ptr, agg.host, &state, &out) catch |err| return E.hostFailure(self.session, err, &out);
+                return E.hostCell(out.value, agg.ty, agg.typmod, self.session);
             }
 
             fn aggregate(self: *Query, p: *const B.Plan, agg: *const B.Agg, tuples: Tuples, order: u32, first: usize, end: usize, outer: ?*const E.Context) Error!V.Cell {
@@ -16606,7 +16637,7 @@ pub fn Exec(comptime config: types.Config) type {
                     if(values==arg_types.len) return error.UnsupportedStatement;
                     arg_types[values]=polymorphic.known(self.pool.nodes[item].ty,self.pool.nodes[item].typmod);values+=1;
                 }
-                try call(hook.ptr,win.aggregate.variant,step,args.ptr,args.len,&arg_types,values,out);
+                try call(hook.ptr,win.aggregate.host,step,args.ptr,args.len,&arg_types,values,out);
             }
 
             /// FILTER, then the arguments into args[1..], at frame row `at`
@@ -17885,13 +17916,29 @@ pub fn Exec(comptime config: types.Config) type {
                     state.state = .done;
                     return state.rows;
                 }
+                // LIMIT / OFFSET on the recursive body (SQLite's meaning,
+                // lang_with.html): evaluated once, the recursion stops once
+                // OFFSET + LIMIT rows were made (the last step is cut to
+                // that), and the first OFFSET rows feed the recursion but
+                // are not output. The binder refuses them with SEARCH/CYCLE.
+                if (p.limit_expr != none or p.offset_expr != none) try self.resolveCounts(p, outer);
+                if (p.limit == 0) {
+                    state.rows = .{};
+                    state.state = .done;
+                    return state.rows;
+                }
+                const budget: u64 = p.offset +| p.limit;
                 var at = self.mark();
                 var seed = try self.run(p.left, outer);
                 if (!p.set_all) seed = try self.fresh(.{}, seed, width);
+                if (seed.count > budget) seed.count = @intCast(budget);
                 var result = try self.persist(seed, width);
                 self.release(at);
                 var working = result;
-                while (result.count < demand) {
+                // Stop at whichever comes first: the caller's demand (the
+                // skipped OFFSET rows are made too) or OFFSET + LIMIT.
+                const wanted: u64 = @min(budget, demand +| p.offset);
+                while (result.count < wanted) {
                     state.state = .iterating;
                     try self.session.checkpoint();
                     state.working = working;
@@ -17899,7 +17946,7 @@ pub fn Exec(comptime config: types.Config) type {
                     at = self.mark();
                     const right = &self.plans.items[p.right];
                     if (demand != 0xffffffffffffffff and p.set_all and right.set_op == .none and right.values == none and right.function == none)
-                        self.step_demand = demand - result.count;
+                        self.step_demand = wanted - result.count;
                     var step = self.run(p.right, outer) catch |err| {
                         self.step_demand = 0xffffffffffffffff;
                         return err;
@@ -17910,10 +17957,16 @@ pub fn Exec(comptime config: types.Config) type {
                         self.release(at);
                         break;
                     }
+                    const room = budget - result.count;
+                    if (step.count > room) step.count = @intCast(room);
                     const added = try self.persist(step, width);
                     self.release(at);
                     result = try self.concatPersistent(result, added);
                     working = added;
+                }
+                if (p.offset != 0) {
+                    const skipped: u32 = @intCast(@min(p.offset, result.count));
+                    result = .{ .start = result.start + skipped, .count = result.count - skipped };
                 }
                 state.rows = result;
                 state.state = if (p.correlated) .idle else .done;
