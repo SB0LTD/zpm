@@ -37014,7 +37014,7 @@ pub fn Database(comptime config: Config) type {
                     if (child.parent != parent.oid) continue;
                     if (child.partition.bound == .default) fallback = found.slot else if (S.partitionContains(&child.partition, key[0..n], hash)) chosen = found.slot;
                 }
-                current = chosen orelse fallback orelse return self.noPartitionForRow(current, key[0..n]);
+                current = chosen orelse fallback orelse return self.noPartitionForRow(current, key[0..n], snap);
                 try self.lockTable(slot, current, .row_exclusive);
             }
             return current;
@@ -37022,9 +37022,13 @@ pub fn Database(comptime config: Config) type {
 
         /// ExecFindPartition's 23514: `no partition of relation "p" found
         /// for row` with the key's columns (or expressions) and values.
-        noinline fn noPartitionForRow(self: *Self, index: usize, key: []const Cell) Error {
+        noinline fn noPartitionForRow(self: *Self, index: usize, key: []const Cell, snap: Snapshot) Error {
             const table = &self.tables[index];
             _ = self.raiseWith(error.CheckViolation).message("no partition of relation \"{s}\" found for row", .{table.name.slice()});
+            if (!self.partitionKeyShown(table, snap)) {
+                _ = self.amendFailure(error.CheckViolation).schema(self.namespaceName(table.namespace)).table(table.name.slice());
+                return error.CheckViolation;
+            }
             self.messages.put(.detail, "Partition key of the failing row contains (");
             self.appendPartitionKeyNames(table);
             self.messages.append(.detail, ") = (");
@@ -37035,6 +37039,21 @@ pub fn Database(comptime config: Config) type {
             self.messages.append(.detail, ").");
             _ = self.amendFailure(error.CheckViolation).schema(self.namespaceName(table.namespace)).table(table.name.slice());
             return error.CheckViolation;
+        }
+
+        /// ExecBuildSlotPartitionKeyDescription shows the key only when row
+        /// security does not apply to the relation and the role may SELECT
+        /// the table or every key column (an expression key: never).
+        fn partitionKeyShown(self: *const Self, table: *const S.Table, snap: Snapshot) bool {
+            if (self.privilegedRole(snap)) return true;
+            const role = self.session.role;
+            if (self.catalog_objects.rowSecurity(role, table.oid, snap)) return false;
+            if (self.catalog_objects.tablePrivileges(role, table.oid, CO.priv_select, snap)) return true;
+            for (table.partition.keyColumns()) |column| {
+                if (column == S.expression_key) return false;
+                if (self.catalog_objects.columnGrantMask(role, table.oid, column, snap) & CO.priv_select == 0) return false;
+            }
+            return true;
         }
 
         /// The partition key's elements: column names, expressions
@@ -46417,11 +46436,15 @@ pub fn Database(comptime config: Config) type {
             const given: [*]const V.Cell = @ptrCast(@alignCast(args_ptr));
             if (index >= config.routines) return error.UndefinedFunction;
             var poly_local: RC.Routine = undefined;
+            const pending = self.poly_pending;
             const routine = self.hookRoutine(index, &poly_local);
             // A select-list call of a routine with several OUT parameters
             // takes each row as one record (round 15, plpgsql lane).
             if (defaulted & value_module.routine_record_rows != 0) {
                 const inputs = defaulted & ~value_module.routine_record_rows;
+                // The nested call resolves a polymorphic signature again
+                // (hookRoutine consumed the call's argument types).
+                self.poly_pending = pending;
                 if (routine.out_count <= 1) return routineHookRows(ptr, index, args_ptr, count, inputs, sink, emit);
                 const AsRecord = struct {
                     host: *Self,

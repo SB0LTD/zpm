@@ -6594,10 +6594,14 @@ pub fn Parser(comptime config: types.Config) type {
                     item.column_aliases = try self.columnDefinitionList();
                 }
                 // Several functions: the calls chain through `next`
-                // (binder bindRowsFrom zips their rows).
+                // (binder bindRowsFrom zips their rows); each call's own
+                // column definition list is in its `a` (round 16).
                 var last = item.function;
                 while (try self.takeSymbol(.comma)) {
-                    if (item.column_aliases != none) return error.UnsupportedStatement;
+                    if (item.column_aliases != none) {
+                        self.pool.nodes[item.function].a = item.column_aliases;
+                        item.column_aliases = none;
+                    }
                     var name = try self.identifier();
                     var qualifier: ?ast.Ident = null;
                     if (try self.takeSymbol(.dot)) {
@@ -6609,7 +6613,10 @@ pub fn Parser(comptime config: types.Config) type {
                     if (qualifier) |schema| self.pool.nodes[call].qualifier = schema;
                     self.pool.nodes[last].next = call;
                     last = call;
-                    if (self.isWord("AS")) return error.UnsupportedStatement;
+                    if (self.isWord("AS")) {
+                        try self.advance();
+                        self.pool.nodes[call].a = try self.columnDefinitionList();
+                    }
                 }
                 try self.expectSymbol(.rparen);
                 self.pool.complex = true;

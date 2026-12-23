@@ -432,6 +432,65 @@ fn queryLane15() !void {
     try db.execute("DROP TABLE fp", &result);
 }
 
+/// Round 16 (query lane): a `t.*` item of a VALUES row expands into t's
+/// columns (transformExpressionList; select.sql nocols).
+fn queryLane16() !void {
+    try db.execute("CREATE TABLE nc16()", &result);
+    try db.execute("INSERT INTO nc16 DEFAULT VALUES", &result);
+    try db.execute("SELECT * FROM nc16 n, LATERAL (VALUES (n.*)) v", &result);
+    try check(result.row_count == 1 and result.column_count == 0);
+    try db.execute("DROP TABLE nc16", &result);
+    try rows("SELECT v.* FROM g, LATERAL (VALUES (g.*)) v(x, y, z) ORDER BY 1", &.{ "1|1|x", "2|1|y", "3|2|z" });
+    try rows("SELECT v.column3 FROM g, LATERAL (VALUES (g.*, 0)) v WHERE v.column1 = 2", &.{"y"});
+    // A SETOF record function without OUT parameters in a select list:
+    // one anonymous record per body row (rangefuncs.sql array_to_set).
+    try db.execute("CREATE FUNCTION a2s16(anyarray) RETURNS SETOF record AS $$ SELECT i AS \"index\", $1[i] AS \"value\" FROM generate_subscripts($1, 1) i $$ LANGUAGE sql STRICT IMMUTABLE", &result);
+    try rows("SELECT a2s16(ARRAY['one', 'two'])", &.{ "(1,one)", "(2,two)" });
+    try rows("SELECT * FROM a2s16(ARRAY['one', 'two']) AS t(f1 int, f2 text)", &.{ "1|one", "2|two" });
+    // check_sql_fn_retval: a listed type the body's column cannot be
+    // coerced to (42P13).
+    try fails("SELECT * FROM a2s16(ARRAY['one', 'two']) AS t(f1 point, f2 text)", "return type mismatch in function declared to return record", null, null);
+    try check(std.mem.eql(u8, db.messages.text(.detail), "Final statement returns integer instead of point at column 1."));
+    try db.execute("DROP FUNCTION a2s16(anyarray)", &result);
+    // check_agg_arguments: an outer-level aggregate reading a WITH query
+    // of its own block through a sub-select (with.sql cte1; 0A000).
+    try fails("SELECT a, (WITH c16(x) AS (SELECT 1) SELECT count((SELECT g.a FROM c16))) FROM g", "outer-level aggregate cannot use a nested CTE", "count((", null);
+    try check(std.mem.eql(u8, db.messages.text(.detail), "CTE \"c16\" is below the aggregate's semantic level."));
+    // A WITH query of the sub-select itself is its own.
+    try rows("SELECT (SELECT count((WITH c16(x) AS (SELECT 1) SELECT x FROM c16)) FROM g) AS n", &.{"3"});
+    // ROWS FROM: each function its own column definition list
+    // (rangefuncs.sql getrngfunc7 / vw_rngfunc).
+    try db.execute("CREATE FUNCTION rf16(int) RETURNS SETOF record AS $$ SELECT $1, 'a'::text UNION ALL SELECT $1 + 1, 'b' $$ LANGUAGE sql", &result);
+    try rows("SELECT * FROM ROWS FROM(rf16(1) AS (x int, y text), generate_series(1, 3)) WITH ORDINALITY AS t(a, b, c, n)", &.{ "1|a|1|1", "2|b|2|2", "NULL|NULL|3|3" });
+    try rows("SELECT y, x FROM ROWS FROM(generate_series(1, 2), rf16(5) AS (x int, y text))", &.{ "a|5", "b|6" });
+    try fails("SELECT * FROM ROWS FROM(generate_series(1, 2), generate_series(1, 3)) AS t(x int, y int)", "ROWS FROM() with multiple functions cannot have a column definition list", "x int", "Put a separate column definition list for each function inside ROWS FROM().");
+    try fails("SELECT * FROM ROWS FROM(generate_series(1, 2) AS (x int), rf16(1) AS (x int, y text))", "a column definition list is only allowed for functions returning \"record\"", "x int)", null);
+    try db.execute("CREATE VIEW rfv16 AS SELECT * FROM ROWS FROM(rf16(1) AS (x int, y text), generate_series(1, 3)) WITH ORDINALITY AS t(a, b, c, n)", &result);
+    try rows("SELECT a, c, n FROM rfv16 WHERE n = 2", &.{"2|2|2"});
+    try rows("SELECT pg_get_viewdef('rfv16')", &.{" SELECT a,\n    b,\n    c,\n    n\n   FROM ROWS FROM(rf16(1) AS (x integer, y text), generate_series(1, 3)) WITH ORDINALITY t(a, b, c, n);"});
+    try db.execute("DROP VIEW rfv16", &result);
+    try db.execute("DROP FUNCTION rf16(int)", &result);
+    // ARRAY[]::composite[]: the cast types the empty array (rangefuncs.sql
+    // rngfunc2).
+    try db.execute("CREATE TYPE ct16 AS (a int, b text)", &result);
+    try rows("SELECT cardinality(ARRAY[]::ct16[])", &.{"0"});
+    try db.execute("SELECT * FROM unnest(ARRAY[]::ct16[]) u", &result);
+    try check(result.row_count == 0 and result.column_count == 2);
+    try db.execute("DROP TYPE ct16", &result);
+    // resolve_unique_index_expr: a misspelled inference column is a
+    // ColumnRef at the clause's `(`, seen with EXCLUDED (insert_conflict.sql).
+    try db.execute("CREATE TABLE ic16 (key int PRIMARY KEY, fruit text)", &result);
+    try fails("INSERT INTO ic16 VALUES (1, 'Apple') ON CONFLICT (keyy) DO UPDATE SET fruit = excluded.fruit", "column \"keyy\" does not exist", "(keyy)", "Perhaps you meant to reference the column \"ic16.key\" or the column \"excluded.key\".");
+    try db.execute("DROP TABLE ic16", &result);
+    // pg_relation_size(regclass, fork) (insert.sql large_tuple_test): the
+    // main fork is the relation; RamSQL keeps no fsm, vm or init fork.
+    try db.execute("CREATE TABLE rs16 (a int)", &result);
+    try db.execute("INSERT INTO rs16 VALUES (1)", &result);
+    try rows("SELECT pg_relation_size('rs16'::regclass, 'main') = pg_relation_size('rs16'), pg_relation_size('rs16', 'fsm'), pg_relation_size(0, 'heap') IS NULL", &.{"t|0|t"});
+    try fails("SELECT pg_relation_size('rs16'::regclass, 'heap')", "invalid fork name", null, "Valid fork names are \"main\", \"fsm\", \"vm\", and \"init\".");
+    try db.execute("DROP TABLE rs16", &result);
+}
+
 pub fn main() !void {
     db.session.clock = &fixedClock;
     try grouping();
@@ -451,5 +510,6 @@ pub fn main() !void {
     try groupingSublinks();
     try closeLane();
     try queryLane15();
+    try queryLane16();
     std.debug.print("{{\"suite\":\"query-lane\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }

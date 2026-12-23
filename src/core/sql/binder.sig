@@ -2844,10 +2844,16 @@ pub fn Binder(comptime config: types.Config) type {
         /// scope (Levenshtein distance at most 3 and at most half the
         /// name's length, a qualifier's distance to the item's name added).
         noinline fn missingColumn(context: *const Context, scope: *const Scope, n: *const ast.Node) Error {
+            return missingColumnAt(context, scope, n, null);
+        }
+
+        /// missingColumn at `at` when given (a ColumnRef whose location is
+        /// not its name's).
+        noinline fn missingColumnAt(context: *const Context, scope: *const Scope, n: *const ast.Node, at: ?usize) Error {
             const wanted = toName(context, n.name);
             const qualified = n.qualifier.len != 0;
             const qualifier = if (qualified) toName(context, n.qualifier) else V.Name{};
-            const builder = failAt(context, error.ColumnNotFound, sourceIdentStart(context, if (qualified) n.qualifier else n.name));
+            const builder = failAt(context, error.ColumnNotFound, at orelse sourceIdentStart(context, if (qualified) n.qualifier else n.name));
             if (qualified) {
                 _ = builder.message("column {s}.{s} does not exist", .{ qualifier.slice(), wanted.slice() });
             } else _ = builder.message("column \"{s}\" does not exist", .{wanted.slice()});
@@ -4569,13 +4575,18 @@ pub fn Binder(comptime config: types.Config) type {
                 .pg_table_size, .pg_relation_size, .pg_total_relation_size, .pg_indexes_size => {
                     // A regclass argument: an untyped literal is a relation
                     // name (regclassin; 42P01 when missing).
-                    if (count == 1 and context.node(args[0]).ty == .unknown) {
+                    const forked = count == 2 and f == .pg_relation_size;
+                    if ((count == 1 or forked) and context.node(args[0]).ty == .unknown) {
+                        const following = context.node(args[0]).next;
                         try coerce(context, args[0], .text);
                         context.node(args[0]).next = none;
                         const lookup = try context.pool.add(.{ .kind = .function, .func = .regclass_in, .b = args[0], .ty = .oid, .typmod = -1, .reg = .regclass });
                         try context.pool.raise(lookup, args[0]);
+                        context.node(lookup).next = following;
                         args[0] = lookup;
                     }
+                    // pg_relation_size(regclass, text): one fork.
+                    if (forked) return builtinSignature(context, n, args[0..count], &[_]T{ .oid, .text }, .int8);
                     return builtinSignature(context, n, args[0..count], &[_]T{.oid}, .int8);
                 },
                 .pg_opfamily_is_visible, .pg_opclass_is_visible, .pg_operator_is_visible, .pg_conversion_is_visible,
@@ -5750,6 +5761,12 @@ pub fn Binder(comptime config: types.Config) type {
                 break :blk keys_level;
             } else @min(minimumLevel(context, n.a), minimumLevel(context, n.c));
             if (level == no_level) level = 0;
+            // check_agg_arguments: a WITH query of a level below the
+            // aggregate's, read by a sub-select of its arguments (0A000).
+            if (level != 0) if (nestedCteArgs(context, n.a, level) orelse nestedCteBelow(context, n.c, level)) |cte_id| {
+                return failAt(context, error.UnsupportedStatement, identStart(n.name)).message("outer-level aggregate cannot use a nested CTE", .{})
+                    .detail("CTE \"{s}\" is below the aggregate's semantic level.", .{plansOf(context).ctes[cte_id].name.slice()}).raise();
+            };
             if (direct != none) {
                 var item = direct;
                 for (0..direct_count) |_| {
@@ -5788,6 +5805,48 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         const no_level: u8 = 0xff;
+
+        /// check_agg_arguments_walker's RTE_CTE test: a WITH query a
+        /// sub-select in `id` reads that the aggregate's own block (or one
+        /// below `level`) holds; local WITH queries of the sub-select do
+        /// not count.
+        fn nestedCteArgs(context: *const Context, first: u16, level: u8) ?u8 {
+            var item = first;
+            while (item != none) : (item = context.node(item).next) if (nestedCteBelow(context, item, level)) |found| return found;
+            return null;
+        }
+
+        fn nestedCteBelow(context: *const Context, id: u16, level: u8) ?u8 {
+            if (id == none) return null;
+            const n = context.node(id);
+            switch (n.kind) {
+                .scalar_subquery, .exists_subquery, .in_subquery => {
+                    const plan_id: u16 = @intCast(n.integer);
+                    const plans = plansOf(context);
+                    if (plan_id < plans.len) {
+                        const sub = &plans.items[plan_id];
+                        // ctelevelsup seen from the aggregate's block (the
+                        // sub-select is one level below it); the
+                        // sub-select's own WITH queries (0) do not count.
+                        for (sub.sources[0..sub.source_count]) |*source| {
+                            if (source.cte == no_cte or source.cte_up == 0) continue;
+                            if (source.cte_up - 1 < level) return source.cte;
+                        }
+                    }
+                    if (n.kind == .in_subquery) return nestedCteBelow(context, n.a, level);
+                    return null;
+                },
+                else => {},
+            }
+            if (nestedCteBelow(context, n.a, level)) |found| return found;
+            if (nestedCteBelow(context, n.c, level)) |found| return found;
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = context.node(item).next) if (nestedCteBelow(context, item, level)) |found| return found;
+                return null;
+            }
+            return nestedCteBelow(context, n.b, level);
+        }
 
         /// locate_var_of_level: the first column of `id` at query `level`.
         fn columnOfLevel(context: *const Context, id: u16, level: u8) ?u16 {
@@ -10045,7 +10104,22 @@ pub fn Binder(comptime config: types.Config) type {
                     // table: PostgreSQL's plain "does not exist" (42703).
                     const column = columnIndex(context, entry, ident) catch |err| {
                         if (err != error.ColumnNotFound) return err;
-                        return fail(context, err).message("column \"{s}\" does not exist", .{toName(context, ident).slice()}).position(identStart(ident)).raise();
+                        // resolve_unique_index_expr: a ColumnRef at the
+                        // inference clause's `(`, over the target and (DO
+                        // UPDATE) EXCLUDED, which errorMissingColumn's HINT
+                        // reads.
+                        var scope = tableScope(context, index);
+                        if (table_alias) |name| {
+                            scope.rels[0].name = toName(context, name);
+                            scope.rels[0].aliased = true;
+                        }
+                        if (conflict.action == .update) {
+                            scope.rels[1] = .{ .table = index, .name = literalName("excluded") };
+                            scope.rel_count = 2;
+                        }
+                        const reference = try context.pool.add(.{ .kind = .column, .name = ident });
+                        const open = if (std.mem.indexOfScalarPos(u8, context.source, conflict.at, '(')) |found| found else identStart(ident);
+                        return missingColumnAt(context, &scope, context.node(reference), open);
                     };
                     used[column] = true;
                     // An inference element reads its column (SELECT).
@@ -15345,8 +15419,14 @@ pub fn Binder(comptime config: types.Config) type {
             // run time from an anonymous record.
             if (context.node(n.a).kind == .function and context.node(n.a).func == .array_constructor and context.node(n.a).b != none)
                 try typeRecordArrayUnderCast(context, scope, n.a, oid)
-            else
-                try typeExpr(context, scope, n.a);
+            else if (context.node(n.a).kind == .function and context.node(n.a).func == .array_constructor) {
+                // ARRAY[]::composite[]: the cast supplies the element type
+                // (transformArrayExpr; rangefuncs.sql rngfunc2).
+                const empty = context.node(n.a);
+                empty.ty = array_type;
+                empty.typmod = @intCast(oid);
+                empty.constant = true;
+            } else try typeExpr(context, scope, n.a);
             const inner = context.node(n.a);
             if (types.recordArray(inner.ty)) {
                 if (inner.typmod > 0 and inner.typmod != @as(i64, oid)) return error.CannotCoerce;
@@ -17152,7 +17232,9 @@ pub fn Binder(comptime config: types.Config) type {
             // a record of that type. Sets of records stay FROM items.
             // Several OUT parameters (RETURNS TABLE) make a set of anonymous
             // records whose fields `(f()).*` / `(f()).a` select (round 15).
-            if (!from and routine.retset and routine.out_count <= 1 and routine.return_oid == routine_catalog.record_oid) return error.UnsupportedStatement;
+            // SETOF record without OUT parameters is a set of anonymous
+            // records too, each the body's row (rangefuncs.sql
+            // array_to_set; round 16).
             // A domain or enum result (B11 wave 6, domain-routines lane):
             // the domain's value type and typmod (RowDescription reports
             // them; pg_typeof names the domain), an enum's own type.
@@ -18804,6 +18886,45 @@ pub fn Binder(comptime config: types.Config) type {
             return typmod == ast.int2vector_typmod or typmod == ast.oidvector_typmod;
         }
 
+        /// transformValuesClause reads each row with transformExpressionList,
+        /// which expands a `t.*` item into t's columns (`VALUES (n.*)` over a
+        /// zero-column n is a zero-column row). Rows without such an item
+        /// keep the parsed width.
+        fn valuesStarWidth(context: *const Context, scope: *const Scope, q: *const Ast.Select) Error!usize {
+            if (context.dialect != .postgres) return q.count;
+            var starred = false;
+            var row = q.values;
+            while (row != none and !starred) : (row = context.node(row).next) {
+                var item = context.node(row).b;
+                while (item != none) : (item = context.node(item).next) {
+                    const n = context.node(item);
+                    if (n.kind == .column and n.star and n.qualifier.len != 0) {
+                        starred = true;
+                        break;
+                    }
+                }
+            }
+            if (!starred) return q.count;
+            var width: usize = 0;
+            row = q.values;
+            while (row != none) : (row = context.node(row).next) {
+                try expandRowStars(context, scope, context.node(row));
+                var count: usize = 0;
+                var item = context.node(row).b;
+                while (item != none) : (item = context.node(item).next) count += 1;
+                if (count > config.columns) return error.ColumnCapacity;
+                if (row == q.values) {
+                    width = count;
+                } else if (count != width) {
+                    const offset = valuesItemOffset(context, row, 0);
+                    const builder = fail(context, error.Syntax).message("VALUES lists must all be the same length", .{});
+                    return (if (offset != 0) builder.position(offset) else builder).raise();
+                }
+                context.node(row).integer = @intCast(count);
+            }
+            return width;
+        }
+
         /// A VALUES block (PostgreSQL transformValuesClause): every column
         /// takes the common type of its items (text when all are untyped)
         /// and is named columnN. Items may be correlated; aggregates and
@@ -18813,7 +18934,7 @@ pub fn Binder(comptime config: types.Config) type {
             const plans = plansOf(context);
             const id = try newPlan(context);
             var scope: Scope = .{ .parent = parent, .plan = id, .ctes = env, .srf_clause = .values };
-            const width = q.count;
+            const width = try valuesStarWidth(context, &scope, q);
             var targets: [config.columns]ast.Type = @splat(.unknown);
             var typmods: [config.columns]i32 = @splat(-1);
             var enum_seen: [config.columns]bool = @splat(false);
@@ -18824,7 +18945,9 @@ pub fn Binder(comptime config: types.Config) type {
                 var item = context.node(row).b;
                 var column: usize = 0;
                 while (item != none) : (item = context.node(item).next) {
-                    try typeExpr(context, &scope, item);
+                    // Columns a `t.*` item expanded to are bound already.
+                    const pending = context.node(item);
+                    if (!(pending.kind == .column and pending.name.len == 0 and !pending.star)) try typeExpr(context, &scope, item);
                     const ty = context.node(item).ty;
                     try unifyInto(&targets[column], ty);
                     const typmod = outputTypmod(context, item);
@@ -22286,6 +22409,11 @@ pub fn Binder(comptime config: types.Config) type {
         /// in order, then ORDINALITY.
         fn bindRowsFrom(context: *const Context, scope: *Scope, item: *const Ast.FromItem, env: ?*const CteEnv) Error!u16 {
             const plans = plansOf(context);
+            // transformRangeFunction: one list for ROWS FROM's functions
+            // (before any function is analyzed).
+            if (item.column_aliases != none and context.node(item.column_aliases).boolean)
+                return failAt(context, error.Syntax, identStart(context.node(item.column_aliases).name)).message("ROWS FROM() with multiple functions cannot have a column definition list", .{})
+                    .hint("Put a separate column definition list for each function inside ROWS FROM().", .{}).raise();
             var children: [rows_from_functions]u16 = undefined;
             var count: usize = 0;
             var call = item.function;
@@ -22299,8 +22427,23 @@ pub fn Binder(comptime config: types.Config) type {
                 if (call != item.function) single.schema = if (context.node(call).qualifier.len != 0) context.node(call).qualifier else null;
                 single.ordinality = false;
                 single.alias = null;
-                single.column_aliases = none;
+                // The call's own column definition list (parser: its `a`).
+                single.column_aliases = context.node(call).a;
+                context.node(call).a = none;
                 children[count] = try bindTableFunction(context, scope, &single, env);
+                if (single.column_aliases != none) {
+                    const child = &plans.items[children[count]];
+                    // A column definition list belongs to a function
+                    // returning record only (42601, at the list).
+                    if (child.series != .json_set and !(child.series == .routine and anonymousRecordCall(context, child.function)))
+                        return failAt(context, error.Syntax, identStart(context.node(single.column_aliases).name)).message("a column definition list is only allowed for functions returning \"record\"", .{}).raise();
+                    var alias = single.column_aliases;
+                    var column: usize = 0;
+                    while (alias != none and column < child.count) : (alias = context.node(alias).next) {
+                        child.names[column] = toName(context, context.node(alias).name);
+                        column += 1;
+                    }
+                }
                 count += 1;
                 call = next;
             }

@@ -348,6 +348,37 @@ fn ownedViews() !void {
     try run("DROP ROLE pv_reader");
 }
 
+/// ExecBuildSlotPartitionKeyDescription (insert.sql key_desc): the
+/// failing row's key is shown only to a role that may SELECT the table
+/// or every key column; never for an expression key.
+fn partitionKeyDescription() !void {
+    try run("CREATE ROLE kd_user");
+    try run("CREATE TABLE kd (a INTEGER, b INTEGER) PARTITION BY LIST ((a + 0))");
+    try run("CREATE TABLE kd_1 PARTITION OF kd FOR VALUES IN (1) PARTITION BY RANGE (b)");
+    try run("GRANT SELECT (a) ON kd_1 TO kd_user");
+    try run("GRANT INSERT ON kd TO kd_user");
+    try as("kd_user");
+    try keyDetail("INSERT INTO kd VALUES (1, 1)", "no partition of relation \"kd_1\" found for row", "");
+    try as("ramsql");
+    try run("GRANT SELECT (b) ON kd_1 TO kd_user");
+    try as("kd_user");
+    try keyDetail("INSERT INTO kd VALUES (1, 1)", "no partition of relation \"kd_1\" found for row", "Partition key of the failing row contains (b) = (1).");
+    try keyDetail("INSERT INTO kd VALUES (2, 1)", "no partition of relation \"kd\" found for row", "");
+    try as("ramsql");
+    try keyDetail("INSERT INTO kd VALUES (2, 1)", "no partition of relation \"kd\" found for row", "Partition key of the failing row contains ((a + 0)) = (2).");
+    try run("REVOKE ALL ON kd FROM kd_user");
+    try run("REVOKE ALL ON kd_1 FROM kd_user");
+    try run("DROP TABLE kd");
+    try run("DROP ROLE kd_user");
+}
+
+fn keyDetail(source: []const u8, message: []const u8, detail: []const u8) !void {
+    try failsMessage(source, error.CheckViolation, message);
+    const report = db.errorReport(error.CheckViolation) orelse return error.CatalogSecurityContractFailed;
+    if (!std.mem.eql(u8, report.text(.detail), detail)) std.debug.print("{s}: detail \"{s}\" want \"{s}\"\n", .{ source, report.text(.detail), detail });
+    try check(std.mem.eql(u8, report.text(.detail), detail));
+}
+
 fn as(name: []const u8) !void {
     var source_buffer: [96]u8 = undefined;
     const source = if (std.mem.eql(u8, name, "ramsql")) "RESET ROLE" else try std.fmt.bufPrint(&source_buffer, "SET ROLE {s}", .{name});
@@ -2611,6 +2642,7 @@ pub fn main() !void {
     try eventTriggers();
     try regTypes();
     try ownedViews();
+    try partitionKeyDescription();
     try ownedMaterializedViews();
     try largeObjectDefaultPrivileges();
     try largeObjectAclValues();

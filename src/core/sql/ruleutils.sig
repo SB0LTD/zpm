@@ -1115,7 +1115,10 @@ pub fn Ruleutils(comptime config: types.Config) type {
         /// One function of a function entry: a call, or argument `arg` of
         /// a multi-argument unnest, which transformRangeFunction splits
         /// into one unnest per argument.
-        const RtFunc = struct { call: u16, arg: u16 = none, unnest: bool = false };
+        /// One function of a function entry; `coldefs` is its column
+        /// definition list (the item's for a lone call, else the call's
+        /// own inside ROWS FROM, parsed into its `a`).
+        const RtFunc = struct { call: u16, arg: u16 = none, unnest: bool = false, coldefs: u16 = none };
 
         /// A call to the built-in set-returning function `name`
         /// (unqualified or pg_catalog).
@@ -1145,7 +1148,8 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     continue;
                 }
                 if (count == out.len) return error.StatementTooComplex;
-                out[count] = .{ .call = call, .unnest = unnest };
+                const own = self.node(call).a;
+                out[count] = .{ .call = call, .unnest = unnest, .coldefs = if (own != none) own else if (rte.coldefs and call == rte.call) rte.aliases else none };
                 count += 1;
             }
             return count;
@@ -1189,19 +1193,19 @@ pub fn Ruleutils(comptime config: types.Config) type {
             try self.userFunction(f.call, out);
         }
 
-        fn rtFuncWidth(self: *const Self, rte: *const Rte, result: *const FromFunction) Error!usize {
+        fn rtFuncWidth(self: *const Self, f: RtFunc, result: *const FromFunction) Error!usize {
             // A column definition list is only for a function returning
             // record.
-            if (rte.coldefs and result.kind != .record) return error.UnsupportedStatement;
+            if (f.coldefs != none and result.kind != .record) return error.UnsupportedStatement;
             return switch (result.kind) {
                 .rowtype => result.rowtype.width,
                 .columns => result.count,
                 .scalar => 1,
                 .record => blk: {
-                    if (!rte.coldefs) return error.UnsupportedStatement;
+                    if (f.coldefs == none) return error.UnsupportedStatement;
                     var width: usize = 0;
-                    var alias = rte.aliases;
-                    while (alias != none) : (alias = self.node(alias).next) width += 1;
+                    var coldef = f.coldefs;
+                    while (coldef != none) : (coldef = self.node(coldef).next) width += 1;
                     break :blk width;
                 },
             };
@@ -1269,7 +1273,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
             for (funcs[0..count]) |f| {
                 var result: FromFunction = .{};
                 try self.rtFuncResult(f, &result);
-                width += try self.rtFuncWidth(rte, &result);
+                width += try self.rtFuncWidth(f, &result);
             }
             return width;
         }
@@ -1289,7 +1293,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
             for (funcs[0..count]) |f| {
                 var result: FromFunction = .{};
                 try self.rtFuncResult(f, &result);
-                const width = try self.rtFuncWidth(rte, &result);
+                const width = try self.rtFuncWidth(f, &result);
                 if (rest >= width) {
                     rest -= width;
                     continue;
@@ -1310,8 +1314,12 @@ pub fn Ruleutils(comptime config: types.Config) type {
                         }
                     },
                     .record => {
-                        const coldef = self.node(alias);
+                        var at = f.coldefs;
+                        for (0..rest) |_| at = self.node(at).next;
+                        const coldef = self.node(at);
                         out = .{ .oid = try castTarget(coldef), .typmod = castTypmod(coldef) };
+                        name.* = self.ident(coldef.name);
+                        out.name = name.slice();
                     },
                 }
                 break;
@@ -3992,7 +4000,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 try self.fromCall(printer, rte.call);
             } else {
                 var all_unnest = !rte.coldefs;
-                for (funcs[0..count]) |f| all_unnest = all_unnest and f.unnest;
+                for (funcs[0..count]) |f| all_unnest = all_unnest and f.unnest and f.coldefs == none;
                 if (all_unnest) {
                     try printer.add("UNNEST(");
                     for (funcs[0..count], 0..) |f, position| {
@@ -4009,9 +4017,9 @@ pub fn Ruleutils(comptime config: types.Config) type {
                             try printer.expr(f.arg, true);
                             try printer.out.byte(')');
                         } else try self.fromCall(printer, f.call);
-                        if (rte.coldefs) {
+                        if (f.coldefs != none) {
                             try printer.add(" AS ");
-                            try self.columnDefinitions(printer, null, rte, 0);
+                            try self.coldefList(printer, f.coldefs);
                         }
                     }
                     try printer.out.byte(')');
@@ -4306,6 +4314,21 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 try printer.out.byte(' ');
                 try formatType(try castTarget(coldef), castTypmod(coldef), printer.out);
                 column += 1;
+            }
+            try printer.out.byte(')');
+        }
+
+        /// get_from_clause_coldeflist inside ROWS FROM: a function's own
+        /// column definitions, named as written.
+        fn coldefList(self: *const Self, printer: *Printer, first: u16) Error!void {
+            try printer.out.byte('(');
+            var coldef = first;
+            while (coldef != none) : (coldef = self.node(coldef).next) {
+                if (coldef != first) try printer.add(", ");
+                const n = self.node(coldef);
+                try printer.quote(self.ident(n.name).slice());
+                try printer.out.byte(' ');
+                try formatType(try castTarget(n), castTypmod(n), printer.out);
             }
             try printer.out.byte(')');
         }

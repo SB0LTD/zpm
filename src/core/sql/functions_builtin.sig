@@ -1274,7 +1274,17 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                         .pg_indexes_size => .indexes,
                         else => .total,
                     };
-                    return if (size(hook.ptr, kind, @intCast(cells[0].integer & 0xffff_ffff))) |bytes| .{ .integer = bytes } else .null_value;
+                    const bytes = size(hook.ptr, kind, @intCast(cells[0].integer & 0xffff_ffff)) orelse return .null_value;
+                    // pg_relation_size(regclass, fork): forkname_to_number
+                    // after the relation opened. RamSQL keeps no free space
+                    // map, visibility map or init fork: those are empty.
+                    if (evaluated.count == 2) {
+                        const fork = cells[1].text.slice();
+                        if (std.mem.eql(u8, fork, "main")) return .{ .integer = bytes };
+                        if (std.mem.eql(u8, fork, "fsm") or std.mem.eql(u8, fork, "vm") or std.mem.eql(u8, fork, "init")) return .{ .integer = 0 };
+                        return describeHint(ctx, error.InvalidParameterValue, "invalid fork name", .{}, "Valid fork names are \"main\", \"fsm\", \"vm\", and \"init\".");
+                    }
+                    return .{ .integer = bytes };
                 },
                 else => {
                     const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
