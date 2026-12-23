@@ -15846,13 +15846,24 @@ pub fn Database(comptime config: Config) type {
             const name = table.columns[position].name.slice();
             const text = table.partition.expressions.slice();
             var at: usize = 0;
-            while (std.ascii.indexOfIgnoreCasePos(text, at, name)) |found| : (at = found + 1) {
+            while (indexOfIgnoreCaseFrom(text, at, name)) |found| : (at = found + 1) {
                 const before = found == 0 or !(std.ascii.isAlphanumeric(text[found - 1]) or text[found - 1] == '_');
                 const end = found + name.len;
                 const after = end >= text.len or !(std.ascii.isAlphanumeric(text[end]) or text[end] == '_' or text[end] == '(');
                 if (before and after) return true;
             }
             return false;
+        }
+
+        /// The first case-insensitive occurrence of `needle` in `text` at or
+        /// after `start`.
+        fn indexOfIgnoreCaseFrom(text: []const u8, start: usize, needle: []const u8) ?usize {
+            if (needle.len == 0 or needle.len > text.len) return null;
+            var at = start;
+            while (at + needle.len <= text.len) : (at += 1) {
+                if (std.ascii.eqlIgnoreCase(text[at..][0..needle.len], needle)) return at;
+            }
+            return null;
         }
 
         /// Whether the table has a row visible to the latest snapshot.
@@ -26967,8 +26978,8 @@ pub fn Database(comptime config: Config) type {
         fn alterSequenceIn(self: *Self, slot: u16, index: usize, options: sequence_module.Options, ownership: ?sequence_module.Ownership, rename: ?Name, namespace: ?u32, snap: Snapshot) Error!void {
             const tx = &self.txs[slot];
             const seq = &self.seqs[index];
-            if (namespace) |target| {
-                if (self.catalog.creatorIn(target, seq.name.slice(), snap)) |other| {
+            if (namespace) |to_namespace| {
+                if (self.catalog.creatorIn(to_namespace, seq.name.slice(), snap)) |other| {
                     var waits: L.Set = .{};
                     waits.add(other);
                     tx.fresh = tx.write_len == tx.subs[tx.sub_len - 1].write_start;
@@ -26977,8 +26988,8 @@ pub fn Database(comptime config: Config) type {
                 var latest = snap;
                 latest.csn = self.csn;
                 latest.cid +%= 1;
-                if (self.catalog.findIn(target, seq.name.slice(), latest) != null or self.catalog_objects.byName(.composite_type, target, seq.name.slice(), latest) != null)
-                    return self.raiseWith(error.TableExists).message("relation \"{s}\" already exists in schema \"{s}\"", .{ seq.name.slice(), self.namespaceName(target) }).raise();
+                if (self.catalog.findIn(to_namespace, seq.name.slice(), latest) != null or self.catalog_objects.byName(.composite_type, to_namespace, seq.name.slice(), latest) != null)
+                    return self.raiseWith(error.TableExists).message("relation \"{s}\" already exists in schema \"{s}\"", .{ seq.name.slice(), self.namespaceName(to_namespace) }).raise();
             }
             if (seq.pending_drop and seq.creator != slot) {
                 var waits: L.Set = .{};
@@ -27050,7 +27061,7 @@ pub fn Database(comptime config: Config) type {
             copy.* = seq.*;
             copy.spec = altered.spec;
             if (rename) |name| copy.name = name;
-            if (namespace) |target| copy.namespace = target;
+            if (namespace) |to_namespace| copy.namespace = to_namespace;
             if (ownership) |dependency| {
                 copy.owner = dependency.table;
                 copy.owner_column = @intCast(dependency.column);
@@ -34105,7 +34116,7 @@ pub fn Database(comptime config: Config) type {
             try self.lockTable(slot, alter.table, .access_exclusive);
             if (alter.partition_default) |default| try self.lockTable(slot, default, .access_exclusive);
             // AlterTableNamespace: owned sequences go along (AlterSeqNamespaces).
-            if (alter.namespace) |target| if (target != source.namespace) try self.moveOwnedSequences(slot, source.oid, target, snap);
+            if (alter.namespace) |to_namespace| if (to_namespace != source.namespace) try self.moveOwnedSequences(slot, source.oid, to_namespace, snap);
             // Views using a dropped or retyped column, and foreign keys of
             // other tables referencing a dropped column (ddl-alter, wave 5).
             try self.alterTriggerColumns(slot, alter, snap);
@@ -45842,7 +45853,7 @@ pub fn Database(comptime config: Config) type {
                 if (table.relkind != 'p') continue;
                 const text = table.partition.expressions.slice();
                 var at: usize = 0;
-                while (std.ascii.indexOfIgnoreCasePos(text, at, name)) |found| : (at = found + 1) {
+                while (indexOfIgnoreCaseFrom(text, at, name)) |found| : (at = found + 1) {
                     const before_ok = found == 0 or !(std.ascii.isAlphanumeric(text[found - 1]) or text[found - 1] == '_' or text[found - 1] == '.' or text[found - 1] == '"');
                     var after = found + name.len;
                     while (after < text.len and text[after] == ' ') after += 1;

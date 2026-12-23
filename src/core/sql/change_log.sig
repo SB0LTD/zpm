@@ -99,7 +99,9 @@
 //!                     security_invoker set. Views without them keep op 115
 //!                     byte for byte. An op-12 redefinition of a view may
 //!                     change its namespace (ALTER VIEW SET SCHEMA) to a live
-//!                     schema where its name is free; 126 stays reserved.
+//!                     schema where its name is free, and so may one of a
+//!                     plain table (ALTER TABLE SET SCHEMA, round 16: records
+//!                     older replicas refused); 126 stays reserved.
 //!    157 table_options (regression dml lane): oid u32, len u8 (1-120) and
 //!                     the table's storage parameters ("name=value" items,
 //!                     each ended by a zero byte), written after the
@@ -3479,7 +3481,9 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         try decodeDefinition(&reader, definition);
                         // ALTER VIEW SET SCHEMA (B11 wave 6): a view may move to
                         // another live schema where its name is free.
-                        if (definition.namespace != vt.namespace and vt.relkind == 'v' and definition.extras.relkind == 'v') {
+                        // ALTER TABLE SET SCHEMA of a plain table (round 16,
+                        // ddl lane) the same way.
+                        if (definition.namespace != vt.namespace and (vt.relkind == 'v' or vt.relkind == 'r') and definition.extras.relkind == vt.relkind) {
                             if (!knownNamespace(scratch, definition.namespace) or nameTaken(scratch, definition.name.slice(), definition.namespace)) return error.ChangeRecordConflict;
                             vt.namespace = definition.namespace;
                         }
@@ -4168,7 +4172,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
             table.primary_constraint_oid = definition.primary_constraint_oid;
             table.primary_index_oid = definition.primary_index_oid;
             // ALTER VIEW SET SCHEMA (B11 wave 6; validated above).
-            if (table.relkind == 'v') table.namespace = definition.namespace;
+            if (table.relkind == 'v' or table.relkind == 'r') table.namespace = definition.namespace;
             db.oid_counter = @max(db.oid_counter, indexOidWidth(&definition.extras), explicitPrimaryHighWater(&definition), constraintHighWater(&definition));
             S.rebuildCommitted(table, csn);
             try db.replayAlter((@intFromPtr(table) - @intFromPtr(&db.tables[0])) / @sizeOf(S.Table), old_count, csn);

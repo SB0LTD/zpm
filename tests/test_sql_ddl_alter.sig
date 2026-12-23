@@ -1756,6 +1756,14 @@ fn round16Partitions() !void {
         "The constraint \"nn\" on column \"a\" of table \"pp_nn_1\", marked NOT VALID, is incompatible with a primary key.",
         "SELECT count(*) FROM pg_constraint WHERE contype = 'p'", "0");
     try run("DROP TABLE pp_nn");
+    // create_table_like.sql: LIKE copies NO INHERIT constraints, which a
+    // partitioned table refuses.
+    try run("CREATE TABLE noinh (a int CHECK (a > 0) NO INHERIT, c int NOT NULL NO INHERIT)");
+    try rejectsSaying("CREATE TABLE noinh_p (LIKE noinh INCLUDING ALL) PARTITION BY LIST (a)", error.UnsupportedStatement,
+        "not-null constraints on partitioned tables cannot be NO INHERIT", null, "SELECT count(*) FROM pg_class WHERE relname = 'noinh_p'", "0");
+    try run("ALTER TABLE noinh ALTER COLUMN c DROP NOT NULL");
+    try rejectsSaying("CREATE TABLE noinh_p (LIKE noinh INCLUDING ALL) PARTITION BY LIST (a)", error.InvalidTableDefinition,
+        "cannot add NO INHERIT constraint to partitioned table \"noinh_p\"", null, "SELECT count(*) FROM pg_class WHERE relname = 'noinh_p'", "0");
     // identity.sql: an identity sequence of an unlogged table is unlogged.
     try run("CREATE UNLOGGED TABLE iu (a int GENERATED ALWAYS AS IDENTITY)");
     try expect("SELECT relname, relpersistence FROM pg_class WHERE relname LIKE 'iu%' ORDER BY 1", "iu|u;iu_a_seq|u");

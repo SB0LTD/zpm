@@ -5984,6 +5984,7 @@ pub fn Binder(comptime config: types.Config) type {
             var end = body.len;
             while (end > start and (std.ascii.isWhitespace(body[end - 1]) or body[end - 1] == ';')) end -= 1;
             if (end <= start) return false;
+            const low = context.pool.len;
             const id = P.parseExpressionAt(body, start, end, context.pool) catch return false;
             var variables: RoutineVariables = .{};
             for (0..routine.arg_count) |input| {
@@ -5994,6 +5995,9 @@ pub fn Binder(comptime config: types.Config) type {
             }
             variables.parameters = variables.count;
             variables.routine_name = routine.name;
+            // The body's own nodes see the parameters (RoutineVariables).
+            variables.node_low = low;
+            variables.node_high = context.pool.len;
             var inner = context.*;
             inner.source = body;
             inner.variables = &variables;
@@ -9473,6 +9477,9 @@ pub fn Binder(comptime config: types.Config) type {
                     // its path (jspIsMutable) and its operands.
                     .json_query_function => if (jsonPathMutable(context, n)) return false,
                     .json_table_passing, .json_table_column => {},
+                    // A routine parameter is a Param, no function call
+                    // (an inlined SQL body's arguments; round 16).
+                    .routine_param => {},
                     // A user routine counts when declared IMMUTABLE
                     // (contain_mutable_functions reads provolatile).
                     else => if (!ast.immutableFunction(n.func) and !immutableRoutine(context, n) and
@@ -25018,6 +25025,15 @@ pub fn Binder(comptime config: types.Config) type {
                     if (create.inherits != null) try bindInherits(context, create, out);
                     try bindNotNullElements(context, create, out);
                     try noInheritOnPartitioned(context, create, table_name.slice());
+                    // LIKE into a partitioned table: a copied NO INHERIT
+                    // NOT NULL (transformTableLikeClause, 0A000) or CHECK
+                    // (AddRelationNewConstraints, 42P16) is refused.
+                    if (create.like != null and create.partition_by != .none) {
+                        for (out.columns[0..out.count]) |*column| if (column.not_null and column.not_null_no_inherit)
+                            return fail(context, error.UnsupportedStatement).message("not-null constraints on partitioned tables cannot be NO INHERIT", .{}).raise();
+                        for (out.constraints[0..out.constraint_count]) |*constraint| if (constraint.kind == .check and constraint.no_inherit)
+                            return fail(context, error.InvalidTableDefinition).message("cannot add NO INHERIT constraint to partitioned table \"{s}\"", .{table_name.slice()}).raise();
+                    }
                     try bindTableConstraints(context, create.constraints[0..create.constraint_count], &createDraft(out), false);
                     // AddRelationNotNullConstraints: a PRIMARY KEY's NOT NULL
                     // is a local constraint under the child's own name,
@@ -27378,9 +27394,9 @@ pub fn Binder(comptime config: types.Config) type {
                             // columns (round 16, constraints cnn_uq).
                             if (definition.usingIndex(context.pool)) |ident| {
                                 const root = &context.tables[found.slot];
-                                const wanted = toName(context, ident);
-                                for (root.indexes[0..root.index_count]) |*index| if (types.same(index.name.slice(), wanted.slice())) {
-                                    for (index.keyColumns()) |column| {
+                                const index_name = toName(context, ident);
+                                for (root.indexes[0..root.index_count]) |*root_index| if (types.same(root_index.name.slice(), index_name.slice())) {
+                                    for (root_index.keyColumns()) |column| {
                                         const position = alterColumn(out, root.columns[column].name.slice()) orelse continue;
                                         try setNotNull(context, false, root, out, position, null, false, false, .set);
                                     }
