@@ -10037,6 +10037,16 @@ pub fn Binder(comptime config: types.Config) type {
         pub fn tableTypeUsage(context: *const Context, index: usize) Error!void {
             if (context.type_usage == null or context.dialect != .postgres) return;
             const entry = &context.tables[index];
+            // StorePartitionKey: the key's expressions.
+            if (entry.partition.strategy != .none and entry.partition.expressions.len != 0) {
+                var parts = std_split(entry.partition.expressions.slice());
+                for (entry.partition.keyColumns()) |key| {
+                    if (key != S.expression_key) continue;
+                    const part = parts.next() orelse break;
+                    const id = bindIndexText(context, part, index, false) catch continue;
+                    try typeUsage(context, id, false, false);
+                }
+            }
             for (entry.columns[0..entry.column_count], 0..) |*column, position| {
                 if (column.inherited) continue;
                 const table: ?usize = switch (column.default_kind) {

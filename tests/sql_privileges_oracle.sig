@@ -726,6 +726,8 @@ pub const programs = [_]Program{
         .{ .source = "REVOKE USAGE ON TYPE comp FROM w5p_a", .head = "C:REVOKE;Z:I", .rows = &.{} },
         .{ .source = "SET ROLE w5p_a", .head = "C:SET;Z:I", .rows = &.{} },
         .{ .source = "CREATE TABLE ta2(c comp)", .head = "E:42501;Z:I", .rows = &.{} },
+        // Round 17: StorePartitionKey checks the key expressions' types.
+        .{ .source = "CREATE TABLE tp17 (a INT) PARTITION BY RANGE ((a + ('(0,1)'::comp).p))", .head = "E:42501;Z:I", .rows = &.{} },
         .{ .source = "SELECT (c).p FROM ta", .head = "T:p/23/4/-1;C:SELECT 1;Z:I", .rows = &.{"1"} },
         .{ .source = "SELECT fa(c) FROM ta", .head = "T:fa/23/4/-1;C:SELECT 1;Z:I", .rows = &.{"1"} },
         .{ .source = "ALTER TABLE ta ADD COLUMN d INT", .head = "C:ALTER TABLE;Z:I", .rows = &.{} },
