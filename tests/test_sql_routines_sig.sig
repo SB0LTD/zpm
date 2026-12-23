@@ -1181,6 +1181,9 @@ fn routineDependencies() !void {
     try dependRun("CREATE FUNCTION dt2_plain() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM dt2'");
     try dependRun("DROP TABLE dt2");
     try dependExpect("SELECT count(*) FROM information_schema.routine_table_usage", "0");
+    // get_rule_expr: an empty ARRAY[] shows its type (polymorphism.out).
+    try dependRun("CREATE FUNCTION dfv(VARIADIC a int[] DEFAULT array[]::int[]) RETURNS int LANGUAGE sql AS 'SELECT 1'");
+    try dependExpect("SELECT pg_get_function_arguments('dfv'::regproc)", "VARIADIC a integer[] DEFAULT ARRAY[]::integer[]");
 }
 
 pub fn main() !void {
