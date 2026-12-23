@@ -7306,9 +7306,9 @@ pub fn Database(comptime config: Config) type {
                     }
                     var returned: MergeReturned = .{};
                     if (merge.returning.count != 0) {
-                        // Subqueries in a MERGE RETURNING list would reset
-                        // the workspace holding the source rows (0A000).
-                        if (self.returningQueries(&merge.returning)) return error.UnsupportedStatement;
+                        // Sub-selects of the RETURNING list run with the
+                        // statement's other sub-selects, above the joined
+                        // source rows (mergePass installs them).
                         const work = &self.workspace.query;
                         work.pinned_cells = 0;
                         returned = .{ .on = true, .top = work.cell_high };
@@ -7623,7 +7623,6 @@ pub fn Database(comptime config: Config) type {
             // The result's columns as the root binding names them.
             var out: Returned = .{};
             if (returns) {
-                if (self.returningQueries(&bound.merge.returning)) return error.UnsupportedStatement;
                 for (members[0..count]) |member| if (!sameLayout(&self.tables[member], &self.tables[root])) return error.UnsupportedStatement;
                 const list = &bound.merge.returning;
                 out.count = list.count;
@@ -38916,11 +38915,15 @@ pub fn Database(comptime config: Config) type {
 
         /// MERGE ... RETURNING rows, evaluated as each action runs (the
         /// source row is bound then) into the top of the query workspace,
-        /// pinned row by row: the newest row lowest.
+        /// pinned row by row: the newest row lowest. What the statement
+        /// holds there meanwhile (the joined source rows, decoded rows a
+        /// pass took, each family member's pass) may sit between rows, so
+        /// each row's cell after its values links to the row written before
+        /// it (-1 for the first); `last` is the newest row's first cell.
         /// `keyed` (familyMerge): each row carries one more cell, the
         /// source row's position, and the rows come out in that order (as
         /// PostgreSQL's single join over the family emits them).
-        const MergeReturned = struct { on: bool = false, top: usize = 0, rows: usize = 0, keyed: bool = false, key: i64 = 0 };
+        const MergeReturned = struct { on: bool = false, top: usize = 0, rows: usize = 0, keyed: bool = false, key: i64 = 0, last: i64 = -1 };
 
         /// One RETURNING row of a MERGE action: relation 0 the target's new
         /// image (old for DELETE), the sources as bound, OLD / NEW and the
@@ -38967,13 +38970,21 @@ pub fn Database(comptime config: Config) type {
             ctx.tuple[images + 2] = &action_row;
             const work = &self.workspace.query;
             const width = merge.returning.count;
-            const stride = width + @intFromBool(state.keyed);
+            const stride = width + 1 + @intFromBool(state.keyed);
             if (work.cell_high - work.cell_low < stride) return work.short(.work_cells);
+            // Reserve the row before evaluating it: the targets may take
+            // workspace cells from the top (decoded stored rows, sub-selects).
             const at = work.cell_high - stride;
-            for (merge.returning.targets[0..width], 0..) |id, column| work.cells[at + column] = try E.eval(ctx, id);
-            if (state.keyed) work.cells[at + width] = .{ .integer = state.key };
+            for (work.cells[at .. at + stride]) |*cell| cell.* = .null_value;
             work.cell_high = at;
             work.pinned_cells = work.cells.len - work.top_cells - work.cell_high;
+            work.cells[at + width] = .{ .integer = state.last };
+            if (state.keyed) work.cells[at + width + 1] = .{ .integer = state.key };
+            state.last = @intCast(at);
+            for (merge.returning.targets[0..width], 0..) |id, column| {
+                const value = try E.eval(ctx, id);
+                work.cells[at + column] = value;
+            }
             state.rows += 1;
         }
 
@@ -38982,29 +38993,39 @@ pub fn Database(comptime config: Config) type {
         fn mergeReturnedRows(self: *Self, merge: *const B.Merge, state: *const MergeReturned, result_cells: usize) Error!void {
             const work = &self.workspace.query;
             const width = merge.returning.count;
-            const stride = width + @intFromBool(state.keyed);
             const rows = state.rows;
             if (rows > result_cells / @max(width, 1)) return self.resultFull();
             const low = work.cell_low;
-            if (low + rows * width > state.top - rows * stride) return work.short(.work_cells);
-            for (0..rows) |row| {
-                var chosen = row;
-                if (state.keyed) {
-                    // The unused row with the lowest source position, the
-                    // earliest written first among equals.
-                    var best: ?i64 = null;
-                    for (0..rows) |candidate| {
-                        const key_cell = work.cells[state.top - (candidate + 1) * stride + width];
-                        if (key_cell != .integer) continue;
-                        if (best == null or key_cell.integer < best.?) {
-                            best = key_cell.integer;
-                            chosen = candidate;
-                        }
-                    }
-                    work.cells[state.top - (chosen + 1) * stride + width] = .null_value;
+            // Every row lies at or above the newest one.
+            if (rows != 0 and low + rows * width > @as(usize, @intCast(state.last))) return work.short(.work_cells);
+            if (!state.keyed) {
+                // Newest first along the links, into action order.
+                var at = state.last;
+                var row = rows;
+                while (row != 0) {
+                    row -= 1;
+                    const from: usize = @intCast(at);
+                    std.mem.copyForwards(Cell, work.cells[low + row * width ..][0..width], work.cells[from..][0..width]);
+                    at = work.cells[from + width].integer;
                 }
-                const from = state.top - (chosen + 1) * stride;
-                std.mem.copyForwards(Cell, work.cells[low + row * width ..][0..width], work.cells[from..][0..width]);
+            } else for (0..rows) |row| {
+                // The unused row with the lowest source position, the
+                // earliest written first among equals (the links run
+                // newest first, so a later equal key wins).
+                var best: ?i64 = null;
+                var chosen: usize = 0;
+                var at = state.last;
+                while (at >= 0) {
+                    const from: usize = @intCast(at);
+                    const key_cell = work.cells[from + width + 1];
+                    if (key_cell == .integer and (best == null or key_cell.integer <= best.?)) {
+                        best = key_cell.integer;
+                        chosen = from;
+                    }
+                    at = work.cells[from + width].integer;
+                }
+                work.cells[chosen + width + 1] = .null_value;
+                std.mem.copyForwards(Cell, work.cells[low + row * width ..][0..width], work.cells[chosen..][0..width]);
             }
             work.cell_low = low + rows * width;
             work.pinned_cells = 0;

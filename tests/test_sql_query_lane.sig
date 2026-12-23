@@ -540,6 +540,119 @@ fn mergeSubPartitions() !void {
     }
 }
 
+// MERGE ... RETURNING whose rows are written while the statement holds
+// workspace cells above them (round 17): a self-join source
+// (generated_stored.sql gtestm) and an UPDATE that moves the row to a
+// partition the statement had not scanned yet (merge.sql "update partition
+// key to partition not initially scanned"). Its own database.
+var merge_db2: MergeDB = .{};
+fn mergeLines(target: *MergeDB, source: []const u8, expected: []const []const u8) !void {
+    target.execute(source, &merge_result) catch |err| {
+        std.debug.print("{s}: {s}\n", .{ source, @errorName(err) });
+        return err;
+    };
+    if (merge_result.row_count != expected.len) std.debug.print("{s}: {d} rows, want {d}\n", .{ source, merge_result.row_count, expected.len });
+    try check(merge_result.row_count == expected.len);
+    for (expected, 0..) |wanted, i| {
+        var line: [512]u8 = undefined;
+        var used: usize = 0;
+        for (merge_result.row(i)[0..merge_result.column_count], 0..) |*cell, column| {
+            if (column != 0) {
+                line[used] = '|';
+                used += 1;
+            }
+            var buffer: [MergeDB.Io.format_bytes]u8 = undefined;
+            const text = if (cell.* == .null_value) "NULL" else try MergeDB.Io.format(cell, false, &target.session, &buffer);
+            @memcpy(line[used..][0..text.len], text);
+            used += text.len;
+        }
+        if (!std.mem.eql(u8, line[0..used], wanted)) std.debug.print("{s}: row {d} got {s} want {s}\n", .{ source, i, line[0..used], wanted });
+        try check(std.mem.eql(u8, line[0..used], wanted));
+    }
+}
+
+fn mergeReturningCells() !void {
+    merge_db2.execute("CREATE TABLE gtestm (a int PRIMARY KEY, b int GENERATED ALWAYS AS (a * 2) STORED)", &merge_result) catch |err| {
+        std.debug.print("gtestm setup: {s}\n", .{@errorName(err)});
+        return err;
+    };
+    merge_db2.execute("INSERT INTO gtestm (a) SELECT g FROM generate_series(1, 10) g", &merge_result) catch |err| {
+        std.debug.print("gtestm setup: {s}\n", .{@errorName(err)});
+        return err;
+    };
+    try mergeLines(&merge_db2, "MERGE INTO gtestm t USING gtestm AS s ON 2 * t.a = s.b WHEN MATCHED THEN DELETE RETURNING *", &.{
+        "1|2|1|2", "2|4|2|4", "3|6|3|6", "4|8|4|8", "5|10|5|10", "6|12|6|12", "7|14|7|14", "8|16|8|16", "9|18|9|18", "10|20|10|20",
+    });
+    try merge_db2.execute("DROP TABLE gtestm", &merge_result);
+    const setup = [_][]const u8{
+        "CREATE TABLE pa_target (tid integer, balance float, val text) PARTITION BY LIST (tid)",
+        "CREATE TABLE part1 PARTITION OF pa_target FOR VALUES IN (1,4)",
+        "CREATE TABLE part2 PARTITION OF pa_target FOR VALUES IN (2,5,6)",
+        "CREATE TABLE part3 PARTITION OF pa_target FOR VALUES IN (3,8,9)",
+        "CREATE TABLE part4 PARTITION OF pa_target DEFAULT",
+        "CREATE TABLE pa_source (sid integer, delta float)",
+        "INSERT INTO pa_source SELECT id, id * 10  FROM generate_series(1,14) AS id",
+        "INSERT INTO pa_target SELECT id, id * 100, 'initial' FROM generate_series(1,15,2) AS id",
+    };
+    for (setup) |text| merge_db2.execute(text, &merge_result) catch |err| {
+        std.debug.print("{s}: {s}\n", .{ text, @errorName(err) });
+        return err;
+    };
+    try mergeLines(&merge_db2, "MERGE INTO pa_target t USING pa_source s ON t.tid = s.sid AND t.tid = 1 WHEN MATCHED THEN UPDATE SET tid = tid + 1, balance = balance + delta, val = val || ' updated by merge' RETURNING merge_action(), old, new, t.*", &.{
+        "UPDATE|(1,100,initial)|(2,110,\"initial updated by merge\")|2|110|initial updated by merge",
+    });
+}
+
+// MERGE ... RETURNING with sub-selects (merge.sql "RETURNING"): each
+// returned row's sub-selects read merge_action(), OLD and NEW of its
+// action, under the statement's snapshot.
+var merge_db3: MergeDB = .{};
+fn mergeReturningSubqueries() !void {
+    const setup = [_][]const u8{
+        "CREATE TABLE sq_target (tid integer NOT NULL, balance integer)",
+        "CREATE TABLE sq_source (delta integer, sid integer, balance integer DEFAULT 0)",
+        "INSERT INTO sq_target(tid, balance) VALUES (1,100), (2,200), (3,300)",
+        "INSERT INTO sq_source(sid, delta) VALUES (1,10), (2,20), (4,40)",
+        "CREATE TABLE merge_actions(action text, abbrev text)",
+        "INSERT INTO merge_actions VALUES ('INSERT', 'ins'), ('UPDATE', 'upd'), ('DELETE', 'del')",
+    };
+    for (setup) |text| merge_db3.execute(text, &merge_result) catch |err| {
+        std.debug.print("{s}: {s}\n", .{ text, @errorName(err) });
+        return err;
+    };
+    try mergeLines(&merge_db3, "MERGE INTO sq_target t USING sq_source s ON tid = sid WHEN MATCHED AND tid >= 2 THEN UPDATE SET balance = t.balance + delta WHEN NOT MATCHED THEN INSERT (balance, tid) VALUES (balance + delta, sid) WHEN MATCHED AND tid < 2 THEN DELETE " ++
+        "RETURNING (SELECT abbrev FROM merge_actions WHERE action = merge_action()) AS action, old.tid AS old_tid, old.balance AS old_balance, new.tid AS new_tid, new.balance AS new_balance, (SELECT new.balance - old.balance AS delta_balance), " ++
+        "CASE merge_action() WHEN 'INSERT' THEN 'Inserted '||t WHEN 'UPDATE' THEN 'Added '||delta||' to balance' WHEN 'DELETE' THEN 'Removed '||t END AS description", &.{
+        "del|1|100|NULL|NULL|NULL|Removed (1,100)",
+        "upd|2|200|2|220|20|Added 20 to balance",
+        "ins|NULL|NULL|4|40|NULL|Inserted (4,40)",
+    });
+    // A sub-select is named after its only column (FigureColname).
+    try check(std.mem.eql(u8, merge_result.column_names[5].slice(), "delta_balance"));
+}
+
+/// Round 17 (query lane): UPDATE ... FROM / DELETE ... USING naming the
+/// target again (checkNameSpaceConflicts, join.sql: 42712 without a
+/// position); an alias keeps them apart.
+fn queryLane17() !void {
+    try db.execute("CREATE TABLE xx1 (x1 int, x2 int)", &result);
+    try db.execute("INSERT INTO xx1 VALUES (1, 0)", &result);
+    try fails("UPDATE xx1 SET x2 = f1 FROM xx1, LATERAL (SELECT * FROM (VALUES (1)) AS v(f1) WHERE f1 = x1) ss", "table name \"xx1\" specified more than once", null, null);
+    try fails("DELETE FROM xx1 USING xx1", "table name \"xx1\" specified more than once", null, null);
+    try fails("UPDATE xx1 AS t SET x2 = 1 FROM xx1 AS t", "table name \"t\" specified more than once", null, null);
+    try db.execute("UPDATE xx1 SET x2 = y.x1 + 1 FROM xx1 AS y WHERE y.x1 = xx1.x1", &result);
+    try rows("SELECT x1, x2 FROM xx1", &.{"1|2"});
+    // GROUP BY n counts the select list with its stars expanded
+    // (rangefuncs.sql: SELECT * FROM rngfunc() GROUP BY 1).
+    try rows("SELECT * FROM xx1 GROUP BY 1, 2", &.{"1|2"});
+    try rows("SELECT xx1.*, 7 FROM xx1 GROUP BY 3, 2, 1", &.{"1|2|7"});
+    try fails("SELECT * FROM xx1 GROUP BY 3", "GROUP BY position 3 is not in select list", "3", null);
+    try db.execute("CREATE FUNCTION rngfunc17() RETURNS TABLE(a varchar(5)) AS $$ SELECT 'hello'::varchar(5) $$ LANGUAGE sql STABLE", &result);
+    try rows("SELECT * FROM rngfunc17() GROUP BY 1", &.{"hello"});
+    try db.execute("DROP FUNCTION rngfunc17()", &result);
+    try db.execute("DROP TABLE xx1", &result);
+}
+
 pub fn main() !void {
     db.session.clock = &fixedClock;
     try grouping();
@@ -560,6 +673,9 @@ pub fn main() !void {
     try closeLane();
     try queryLane15();
     try queryLane16();
+    try queryLane17();
     try mergeSubPartitions();
+    try mergeReturningCells();
+    try mergeReturningSubqueries();
     std.debug.print("{{\"suite\":\"query-lane\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }
