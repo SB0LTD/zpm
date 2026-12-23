@@ -3259,6 +3259,10 @@ pub fn Database(comptime config: Config) type {
                     // domain (RETURNING it, ON EMPTY / ON ERROR coerced to it).
                     if (node.kind == .function and node.nominal != 0 and
                         (node.func == .json_query_function or node.func == .json_table_column)) return error.UnsupportedStatement;
+                    // A jsonpath constant whose .time(n) / .timestamp(n)
+                    // precision is above 6 sends anytime_typmod_check's
+                    // WARNING through the engine hook as it converts.
+                    if (jsonPathLiteralWarns(nodes, expanded, &node)) return error.UnsupportedStatement;
                     switch(node.func) {
                         // User type names, role names, deparsed expressions,
                         // privileges and ACLs: the serialized catalog hook.
@@ -3321,6 +3325,22 @@ pub fn Database(comptime config: Config) type {
                 if (types.typeByName(text.slice()) != null) return true;
                 _ = types.regtypeInput(text.slice()) catch return false;
                 return true;
+            }
+
+            /// A jsonpath literal (typed so, cast to jsonpath, or an SQL/JSON
+            /// function's PATH) whose evaluation may WARN.
+            fn jsonPathLiteralWarns(nodes: []const ast.Node, source: []const u8, node: *const ast.Node) bool {
+                var literal = node;
+                if (node.kind == .function and node.func == .json_query_function) {
+                    if (node.c == ast.none or nodes[node.c].a == ast.none) return false;
+                    literal = &nodes[nodes[node.c].a];
+                    if (literal.kind == .cast) literal = &nodes[literal.a];
+                } else if (node.kind == .cast and node.ty == .jsonpath) {
+                    literal = &nodes[node.a];
+                } else if (node.ty != .jsonpath) return false;
+                if (literal.kind != .text_literal or E.longLiteral(literal.text)) return false;
+                const text = E.literalText(source, literal.text);
+                return B.jsonPathTextWarns(text.slice());
             }
 
             fn directColumn(node: *const ast.Node, count: usize) bool {

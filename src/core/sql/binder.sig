@@ -9687,6 +9687,14 @@ pub fn Binder(comptime config: types.Config) type {
             return true;
         }
 
+        /// Whether a jsonpath literal's evaluation may send a precision
+        /// WARNING (a detached read has no engine to send it through).
+        pub noinline fn jsonPathTextWarns(text: []const u8) bool {
+            var path: jsonpath.Path(config.jsonpath_nodes, @max(config.text_bytes, 4096)) = .{};
+            path.parse(text, null) catch return false;
+            return path.warnsPrecision();
+        }
+
         /// A JSON_EXISTS / JSON_VALUE / JSON_QUERY path that is no
         /// constant, or whose datetime handling depends on the time zone
         /// (jspIsMutable over the PASSING variables' types).

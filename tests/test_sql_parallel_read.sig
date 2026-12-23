@@ -533,6 +533,16 @@ pub fn main(init:std.process.Init) !void {
     // as the statement's result.
     for ([_][]const u8{ "SELECT newsum(amount) FROM points", "SELECT newsum(amount) OVER () FROM points LIMIT 1" }) |statement|
         try rejected(error.UnsupportedStatement, context.prepare(db, statement, snapshot));
+    // A jsonpath .time(n) / .timestamp_tz(n) above 6 WARNs as it converts
+    // (anytime_typmod_check, jsonb_jsonpath.out): the serialized lane,
+    // which can send it, answers; precision 6 and below reads detached.
+    for ([_][]const u8{
+        "SELECT jsonb_path_query('\"12:34:56.789\"', '$.time(10)')",
+        "SELECT jsonb_path_query('\"2023-08-15 12:34:56.789012 +05:30\"', '$.timestamp_tz(8)')",
+        "SELECT jsonb '\"12:34:56\"' @? '$.time_tz(7)'::jsonpath",
+    }) |statement| try rejected(error.UnsupportedStatement, context.prepare(db, statement, snapshot));
+    try context.execute(db, "SELECT jsonb_path_query('\"12:34:56.789\"', '$.time(6)')::text", snapshot, result);
+    try check(std.mem.eql(u8, result.row(0)[0].text.slice(), "\"12:34:56.789\""));
     try db.execute("SELECT newsum(amount) FROM points", &main_result);
     try check(main_result.row_count == 1 and main_result.row(0)[0].integer == 53952);
     try context.execute(db, "SELECT 'integer'::regtype::text", snapshot, result);
