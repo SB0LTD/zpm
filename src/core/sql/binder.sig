@@ -467,6 +467,8 @@ pub fn Binder(comptime config: types.Config) type {
             generated: [config.columns]u16 = @splat(none),
             conflict: Conflict = .{},
             replace: bool = false,
+            /// SQLite's INSERT OR action (Session.sqlite_semantics).
+            or_action: ast.OrAction = .none,
             returning: Returning = .{},
             /// Bound CHECK expressions by constraint index (source: its text).
             checks: [config.table_constraints]u16 = @splat(none),
@@ -505,7 +507,9 @@ pub fn Binder(comptime config: types.Config) type {
             current_of: ?ast.Ident = null,
             /// Index walk over the target's rows (wave 6 planner): its
             /// candidates are visited in heap order, as a scan visits them.
-            index: IndexPath = .{} };
+            index: IndexPath = .{},
+            /// SQLite's UPDATE OR action (Session.sqlite_semantics).
+            or_action: ast.OrAction = .none };
 
         /// DELETE ... USING: like Update.from.
         pub const Delete = struct { table: usize, where: u16, key: u16, returning: Returning = .{}, using: u16 = none, offsets: [config.relations]u16 = @splat(0),
@@ -25711,7 +25715,10 @@ pub fn Binder(comptime config: types.Config) type {
                         targets.count = count;
                         for (0..count) |position| targets.columns[position] = mapping[position];
                     }
-                    bound.* = .{ .insert = .{ .table = index, .count = count, .rows = insert.rows, .row_count = insert.row_count, .replace = insert.replace } };
+                    // SQLite's INSERT OR action: a syntax error under
+                    // PostgreSQL's rules (OR is reserved there).
+                    if (insert.or_action != .none and !context.session.sqlite_semantics) return error.Syntax;
+                    bound.* = .{ .insert = .{ .table = index, .count = count, .rows = insert.rows, .row_count = insert.row_count, .replace = insert.replace, .or_action = insert.or_action } };
                     const out = &bound.insert;
                     for (0..count) |position| out.mapping[position] = @intCast(mapping[position]);
                     // `WITH ... INSERT ... VALUES`: the WITH queries are
@@ -25826,7 +25833,8 @@ pub fn Binder(comptime config: types.Config) type {
                     // An inheritance parent's UPDATE reaches its children
                     // through Database.familyMutation, one member at a time.
                     if (!family and !update.only and hasChildren(context, entry.oid)) return error.UnsupportedStatement;
-                    bound.* = .{ .update = .{ .table = index, .values = @splat(none), .where = none, .key = none } };
+                    if (update.or_action != .none and !context.session.sqlite_semantics) return error.Syntax;
+                    bound.* = .{ .update = .{ .table = index, .values = @splat(none), .where = none, .key = none, .or_action = update.or_action } };
                     const out = &bound.update;
                     var with_env: CteEnv = .{};
                     scope.ctes = try bindDmlWith(context, update.with, &with_env);

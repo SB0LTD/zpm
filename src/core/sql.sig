@@ -4409,6 +4409,9 @@ pub fn Database(comptime config: Config) type {
         merge_base: usize = 0,
         /// ON CONFLICT DO UPDATE of a routed partition row is running.
         conflict_routed: bool = false,
+        /// SQLite's OR FAIL: the constraint failure that stopped the running
+        /// statement, whose earlier rows stay (takeOrFail).
+        or_fail_error: ?Error = null,
         /// ON CONFLICT DO UPDATE's update of the conflicting row is running
         /// (its row-security checks are the UPDATE ones).
         conflict_updating: bool = false,
@@ -6239,6 +6242,15 @@ pub fn Database(comptime config: Config) type {
             self.wake_epoch +%= 1;
         }
 
+        /// SQLite's OR FAIL: the constraint failure (23505 / 23502 / 23514)
+        /// that stopped the statement just run, whose rows before it were
+        /// kept; null when it ran through. Reading it clears it.
+        pub fn takeOrFail(self: *Self) ?Error {
+            const err = self.or_fail_error;
+            self.or_fail_error = null;
+            return err;
+        }
+
         /// Aborts a parked statement's subtransaction (cancel, timeout,
         /// deadlock victim, disconnect). The transaction keeps what it held
         /// before the statement.
@@ -6686,6 +6698,7 @@ pub fn Database(comptime config: Config) type {
             self.statement_outside_block = options.implicit or options.outside_block;
             self.statement_control = options.transaction_control;
             self.call_commits = 0;
+            if (self.nested_depth == 0) self.or_fail_error = null;
             self.routine_atomic = 0;
             self.routine_fresh_transaction = false;
             // Other entry points (COPY rows, detached reads) never see them.
@@ -35358,7 +35371,20 @@ pub fn Database(comptime config: Config) type {
 
         fn insertProgress(self: *Self, slot: u16, ctx: *E.Context, insert: *const B.Insert, values: *const [config.columns]u16, derived: D.Derived, snap: Snapshot, position: usize) Error!void {
             try self.session.checkpoint();
-            const affected = try self.insertOne(slot, ctx, insert, values, derived, snap);
+            // INSERT OR IGNORE (SQLite): a row breaking a NOT NULL, CHECK,
+            // UNIQUE or PRIMARY KEY constraint is skipped (a foreign key
+            // still fails); nothing of it was written when it fails.
+            // OR FAIL: the statement stops there, the rows before it kept
+            // (the embedder reads the failure with takeOrFail).
+            const affected = if (insert.or_action == .fail and self.or_fail_error != null) 0 else self.insertOne(slot, ctx, insert, values, derived, snap) catch |err| blk: {
+                if (!ignorable(err)) return err;
+                switch (insert.or_action) {
+                    .ignore => self.messages.reset(),
+                    .fail => self.or_fail_error = err,
+                    else => return err,
+                }
+                break :blk 0;
+            };
             const tx = &self.txs[slot];
             tx.progress = position + 1;
             tx.progress_affected += affected;
@@ -35534,6 +35560,46 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
+        /// The constraint failures SQLite's IGNORE skips a row for.
+        fn ignorable(err: Error) bool {
+            return err == error.NotNullViolation or err == error.CheckViolation or err == error.PrimaryKeyViolation;
+        }
+
+        /// SQLite's REPLACE (lang_conflict.html): every existing row the new
+        /// one (`cells`; an UPDATE's own row slot `own`) would conflict with
+        /// on its PRIMARY KEY, a UNIQUE constraint or a unique index is
+        /// deleted first, whichever key it shares. No delete trigger runs
+        /// (SQLite fires them only under recursive_triggers, off here) and
+        /// the deletions do not count as changes.
+        fn replaceSqliteConflicts(self: *Self, slot: u16, table_index: usize, cells: *const E.Row, own: u32, old: ?*const E.Row, snap: Snapshot) Error!void {
+            const table = &self.tables[table_index];
+            // (each pass deletes one conflicting row; a row can conflict
+            // with as many rows as the table has keys)
+            var passes: usize = 0;
+            while (passes <= config.table_constraints + config.table_indexes + 1) : (passes += 1) {
+                var conflict: ?u32 = null;
+                if (table.primary_column) |column| switch (S.primaryKeyCheck(table, &cells[column], own, snap)) {
+                    .free => {},
+                    .taken => |version| conflict = version,
+                    .wait => |owner| {
+                        var waits: L.Set = .{};
+                        waits.add(owner);
+                        return self.park(slot, waits);
+                    },
+                };
+                if (conflict == null) conflict = try self.uniqueTaken(slot, table_index, cells, own, old, snap);
+                const version = conflict orelse return;
+                var waits: L.Set = .{};
+                const latest = switch (try self.target(slot, table_index, version, snap, .write, &waits)) {
+                    .ready => |newest| newest,
+                    .wait => return self.parkRow(slot, waits, table_index, version, .write),
+                    .skip, .authored => return error.SerializationFailure,
+                };
+                try self.placeDelete(slot, table_index, latest, snap);
+            }
+            return error.SerializationFailure;
+        }
+
         fn replaceMysqlConflict(self: *Self, slot: u16, table_index: usize, cells: *const E.Row, snap: Snapshot) Error!bool {
             const conflict = (try self.arbiterTaken(slot, table_index, .primary, cells, snap)) orelse return false;
             var waits: L.Set = .{};
@@ -35661,6 +35727,14 @@ pub fn Database(comptime config: Config) type {
                         return self.routedConflictUpdate(slot, ctx, table_index, &conflict.update, version, &cells, snap);
                     },
                 };
+            }
+            // SQLite's OR action for the conflicts an upsert left (its own
+            // target was handled above): REPLACE deletes the rows in the
+            // way, IGNORE skips this one.
+            switch (insert.or_action) {
+                .replace => try self.replaceSqliteConflicts(slot, table_index, &cells, 0xffffffff, null, snap),
+                .ignore => if (try self.arbiterTaken(slot, table_index, .any, &cells, snap)) |_| return 0,
+                else => {},
             }
             if (table.primary_column) |column| switch (S.primaryKeyCheck(table, &cells[column], 0xffffffff, snap)) {
                 .free => {},
@@ -39167,7 +39241,20 @@ pub fn Database(comptime config: Config) type {
                 old_cells = S.borrowVersionRow(table, goal, row_scratch);
                 if (!try self.keepJoined(ctx, update.where, joined, old_cells)) return 0;
             }
-            return @intFromBool(try self.updateOne(slot, ctx, update, row, goal, old_cells, snap));
+            // UPDATE OR IGNORE (SQLite): a NOT NULL or CHECK failure leaves
+            // the row as it was (nothing of it was written). OR FAIL: the
+            // statement stops at it, the rows changed before it kept.
+            if (update.or_action == .fail and self.or_fail_error != null) return 0;
+            const changed = self.updateOne(slot, ctx, update, row, goal, old_cells, snap) catch |err| blk: {
+                if (!ignorable(err)) return err;
+                switch (update.or_action) {
+                    .ignore => self.messages.reset(),
+                    .fail => self.or_fail_error = err,
+                    else => return err,
+                }
+                break :blk false;
+            };
+            return @intFromBool(changed);
         }
 
         /// Returns false when a BEFORE ROW trigger or a rule skipped the row.
@@ -39219,6 +39306,24 @@ pub fn Database(comptime config: Config) type {
                 if (err == error.CheckViolation) return self.partitionViolation(update.table, &cells);
                 return err;
             };
+            // SQLite's UPDATE OR REPLACE / OR IGNORE: the other rows holding
+            // a key the new row takes are deleted first, or this row is left.
+            switch (update.or_action) {
+                .replace => try self.replaceSqliteConflicts(slot, update.table, &cells, row, old_cells, snap),
+                .ignore => {
+                    if (table.primary_column) |column| if (update.values[column] != ast.none) switch (S.primaryKeyCheck(table, &cells[column], row, snap)) {
+                        .free => {},
+                        .taken => return false,
+                        .wait => |owner| {
+                            var waits: L.Set = .{};
+                            waits.add(owner);
+                            return self.park(slot, waits);
+                        },
+                    };
+                    if ((try self.uniqueTaken(slot, update.table, &cells, row, old_cells, snap)) != null) return false;
+                },
+                else => {},
+            }
             if (table.primary_column) |column| {
                 if (update.values[column] != ast.none) switch (S.primaryKeyCheck(table, &cells[column], row, snap)) {
                     .free => {},
