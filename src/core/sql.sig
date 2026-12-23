@@ -15531,7 +15531,7 @@ pub fn Database(comptime config: Config) type {
             const parsed = P.parseNested(text, 0, pool) catch return;
             // INSERT and UPDATE depend on each target column too.
             var assigned: [config.columns]ast.Ident = undefined;
-            const target: ?DependTarget = switch (parsed) {
+            const dml_target: ?DependTarget = switch (parsed) {
                 .insert => |*insert| blk: {
                     var leading: usize = 0;
                     if (!insert.explicit_columns) switch (insert.source) {
@@ -15558,7 +15558,7 @@ pub fn Database(comptime config: Config) type {
                 .delete => |*delete| .{ .schema = delete.schema, .name = delete.table },
                 else => null,
             };
-            self.collectDepends(text, mark.len, mark.query_len, target, own, pool, snap, out);
+            self.collectDepends(text, mark.len, mark.query_len, dml_target, own, pool, snap, out);
         }
 
         /// A DML body statement's target: its explicit columns, or the
@@ -15627,7 +15627,7 @@ pub fn Database(comptime config: Config) type {
         /// `first_query`): the FROM items' relations (CTE names excluded),
         /// the DML target, the columns read (`*` takes all), regclass
         /// literals and user routine calls.
-        fn collectDepends(self: *const Self, source: []const u8, first_node: usize, first_query: usize, target: ?DependTarget, own: u32, pool: *A.Pool, snap: Snapshot, out: *RoutineDepends) void {
+        fn collectDepends(self: *const Self, source: []const u8, first_node: usize, first_query: usize, dml_target: ?DependTarget, own: u32, pool: *A.Pool, snap: Snapshot, out: *RoutineDepends) void {
             const Item = struct { block: usize, slot: usize, entry: usize, label: Name };
             var items: [RoutineDepends.capacity]Item = undefined;
             var item_count: usize = 0;
@@ -15646,7 +15646,7 @@ pub fn Database(comptime config: Config) type {
                 items[item_count] = .{ .block = block, .slot = found.slot, .entry = entry, .label = if (item.alias) |alias| identName(source, alias) else name };
                 item_count += 1;
             };
-            if (target) |dml| if (self.dependRelation(source, dml.schema, dml.name, snap)) |found| if (found.kind != 'S') {
+            if (dml_target) |dml| if (self.dependRelation(source, dml.schema, dml.name, snap)) |found| if (found.kind != 'S') {
                 const table = &self.tables[found.slot];
                 if (out.relation(table.oid)) |entry| {
                     for (0..@min(dml.leading, table.column_count, 256)) |index| out.columns[entry] |= @as(u256, 1) << @intCast(index);

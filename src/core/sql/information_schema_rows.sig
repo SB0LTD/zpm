@@ -2530,8 +2530,8 @@ pub fn Rows(comptime config: types.Config) type {
                 /// members.
                 fn routineUsage(self: *Self, view: View) Error!void {
                     const Depends = @typeInfo(Db).pointer.child.RoutineDepends;
-                    const routines = &self.db.objects.routines;
-                    for (routines[0..self.db.objects.routines_end]) |*routine| {
+                    const slots = &self.db.objects.routines;
+                    for (slots[0..self.db.objects.routines_end]) |*routine| {
                         if (!routine.live or !routine.stamp.visible(self.snap)) continue;
                         if (routine.kind != 'f' and routine.kind != 'p') continue;
                         if (!@typeInfo(Db).pointer.child.routineHasDepends(routine)) continue;
@@ -2541,7 +2541,7 @@ pub fn Rows(comptime config: types.Config) type {
                         const head = [_]Cell{ try self.catalogName(), try self.text(schema), try self.specificName(routine.name.slice(), routine.oid),
                             try self.catalogName(), try self.text(schema), try self.text(routine.name.slice()) };
                         switch (view) {
-                            .routine_table_usage, .routine_column_usage => for (depends.relations[0..depends.relation_count], depends.columns[0..depends.relation_count]) |oid, columns| {
+                            .routine_table_usage, .routine_column_usage => for (depends.relations[0..depends.relation_count], depends.columns[0..depends.relation_count]) |oid, read_set| {
                                 const table = self.visibleTable(oid) orelse continue;
                                 switch (table.relkind) {
                                     'r', 'p', 'v', 'f' => {},
@@ -2554,7 +2554,7 @@ pub fn Rows(comptime config: types.Config) type {
                                     continue;
                                 }
                                 for (table.columns[0..table.column_count], 0..) |*column, index| {
-                                    if (index >= 256 or columns & (@as(u256, 1) << @intCast(index)) == 0) continue;
+                                    if (index >= 256 or read_set & (@as(u256, 1) << @intCast(index)) == 0) continue;
                                     try self.add(&.{ head[0], head[1], head[2], head[3], head[4], head[5], try self.catalogName(), try self.text(table_schema), try self.text(table.name.slice()), try self.text(column.name.slice()) });
                                 }
                             },
@@ -2568,7 +2568,7 @@ pub fn Rows(comptime config: types.Config) type {
                                 }
                             },
                             .routine_routine_usage => for (depends.routines[0..depends.routine_count]) |oid| {
-                                for (routines[0..self.db.objects.routines_end]) |*used| {
+                                for (slots[0..self.db.objects.routines_end]) |*used| {
                                     if (!used.live or used.oid != oid or !used.stamp.visible(self.snap)) continue;
                                     if ((used.kind != 'f' and used.kind != 'p') or !self.hasRole(used.owner)) break;
                                     try self.add(&.{ head[0], head[1], head[2], try self.catalogName(), try self.text(self.namespaceName(used.namespace)), try self.specificName(used.name.slice(), used.oid) });
