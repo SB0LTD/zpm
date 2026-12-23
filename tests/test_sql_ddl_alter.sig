@@ -1367,7 +1367,7 @@ fn coalesceUniqueKeys() !void {
     try run("INSERT INTO ic VALUES (1, 2) ON CONFLICT (coalesce(a, 0)) DO NOTHING");
     try run("INSERT INTO ic VALUES (1, 2) ON CONFLICT (b) WHERE coalesce(a, 1) > 0 DO NOTHING");
     try expect("SELECT a, b FROM ic", "1|2");
-    try rejectsSaying("INSERT INTO ic VALUES (NULL, 3), (0, 4)", error.UniqueViolation, "duplicate key value violates unique constraint \"ic1\"", null, "SELECT count(*) FROM ic", "1");
+    try rejectsSaying("INSERT INTO ic VALUES (NULL, 3), (0, 4)", error.PrimaryKeyViolation, "duplicate key value violates unique constraint \"ic1\"", null, "SELECT count(*) FROM ic", "1");
 }
 
 /// LIKE ... INCLUDING COMMENTS / ALL: column comments follow by name.
