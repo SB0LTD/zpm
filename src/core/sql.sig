@@ -3224,6 +3224,8 @@ pub fn Database(comptime config: Config) type {
                     // its XML scratch region.
                     switch (block.series) {
                         .acl_explode, .routine, .transition, .xml_table, .heap_rows => return error.UnsupportedStatement,
+                        // ts_stat runs its query through the xml_query hook.
+                        .text_search => if (self.workspace.nodes.nodes[block.function].integer == @intFromEnum(text_search_module.SetFunction.stat)) return error.UnsupportedStatement,
                         else => {},
                     }
                     // A user aggregate (CREATE AGGREGATE), plain or as a

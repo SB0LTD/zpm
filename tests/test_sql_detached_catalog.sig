@@ -137,6 +137,9 @@ pub fn main(init: std.process.Init) !void {
     // XPath and XMLEXISTS.
     try faithful("SELECT xpath('/a/text()', '<a>x</a>')::text");
     try faithful("SELECT xmlexists('//b' PASSING '<a><b/></a>')");
+    // ts_stat runs its query nested, through the database's query hook
+    // (PostgreSQL regression tsearch).
+    try faithful("SELECT word, ndoc, nentry FROM ts_stat('SELECT to_tsvector(''simple'', note) FROM people') ORDER BY ndoc DESC, word LIMIT 1");
     // Catalog views and information_schema answer on the detached lane,
     // in the read's own catalog scope (snapshot, node pool, session).
     for (catalog_reads) |query| try answered(query);
