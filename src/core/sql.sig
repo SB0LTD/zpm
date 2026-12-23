@@ -10394,8 +10394,18 @@ pub fn Database(comptime config: Config) type {
             if (self.catalog_objects.pendingReference(oid, snap)) |other| return self.objectPark(slot, other);
             var latest = snap;
             latest.csn = self.csn;
+            // A composite type's attribute comments name its relation OID
+            // (commentCompositeColumn; round 17, types lane).
+            var relation: ?u32 = null;
+            for (&self.catalog_objects.items) |*o| if (o.used and o.kind == .composite_type and o.oid == oid) {
+                relation = o.compositeRelationOid();
+                break;
+            };
             var count: usize = 0;
             for (&self.catalog_objects.items) |*o| {
+                if (relation) |relation_oid| if (o.kind == .comment and o.grantee == CO.class_relation and o.target == relation_oid and O.visible(o, snap) and o.xmax.epoch == 0) {
+                    count += 1;
+                };
                 if ((o.kind == .statistics or o.kind == .schema_acl or o.kind == .schema_acl_state or o.kind == .schema_owner or o.kind == .routine_default_acl or o.kind == .default_acl or o.kind == .sequence_acl or o.kind == .type_acl or CO.publicationMembership(o.kind)) and objectDependent(o, oid) and O.visible(o, latest) != O.visible(o, snap)) return error.SerializationFailure;
                 if (!O.visible(o, snap) or o.xmax.epoch != 0) continue;
                 if (objectDependent(o, oid)) count += 1;
@@ -10410,6 +10420,10 @@ pub fn Database(comptime config: Config) type {
             try self.reserveWrites(slot, count);
             for (&self.catalog_objects.items, 0..) |*o, index| {
                 if (!O.visible(o, snap) or o.xmax.epoch != 0) continue;
+                if (relation) |relation_oid| if (o.kind == .comment and o.grantee == CO.class_relation and o.target == relation_oid) {
+                    self.objectDelete(slot, index, snap);
+                    continue;
+                };
                 if (o.kind == .policy and o.target == oid) {
                     for (&self.catalog_objects.items, 0..) |*c, position| if (c.kind == .comment and c.grantee == CO.class_policy and c.target == o.oid and O.visible(c, snap) and c.xmax.epoch == 0) {
                         self.objectDelete(slot, position, snap);
@@ -13265,6 +13279,17 @@ pub fn Database(comptime config: Config) type {
                         const data_type = types.dataTypeOf(typed.ty);
                         if (data_type == .record or types.typeFromOid(types.typeOid(data_type)) == null or !types.validTypeTypmod(config, data_type, typed.typmod)) return error.UnsupportedStatement;
                         return .{ .name = "", .oid = types.typeOid(data_type), .typmod = typed.typmod, .domain = object.oid };
+                    }
+                    // A user base type attribute (round 17, types lane):
+                    // the base type's OID with its representation's marker
+                    // (types.baseFieldTypmod); a shell type is 42704
+                    // (typenameType).
+                    if (object.kind == .base_type) {
+                        if (object.xmax.epoch != 0 and !snap.own(object.xmax)) return error.SerializationFailure;
+                        const info = object.baseInfo() orelse return self.raiseWith(error.UndefinedObject).message("type \"{s}\" is only a shell", .{object.name.slice()}).raise();
+                        try self.needTypeUsage(object.oid, snap);
+                        const data = types.userBaseData(info.repr) orelse return error.UnsupportedStatement;
+                        return .{ .name = "", .oid = object.oid, .typmod = types.baseFieldTypmod(data).? };
                     }
                 };
                 const oid = (try self.dependedCompositeOid(&user, snap)) orelse {
@@ -21717,7 +21742,14 @@ pub fn Database(comptime config: Config) type {
             switch (comment.target) {
                 .table, .view, .materialized_view, .column => {
                     const table_slot = self.objectTable(slot, source, comment.object, .access_share, snap) catch |err| switch (err) {
-                        error.TableNotFound => return self.commentMissingRelation(source, comment.object),
+                        error.TableNotFound => {
+                            // A composite type's attribute (relkind 'c';
+                            // round 17, types lane).
+                            if (comment.target == .column) if (try self.commentTypeIndex(source, comment.object, snap)) |index| {
+                                if (self.catalog_objects.items[index].kind == .composite_type) return self.commentCompositeColumn(slot, source, comment, index, snap);
+                            };
+                            return self.commentMissingRelation(source, comment.object);
+                        },
                         else => return err,
                     };
                     const table = &self.tables[table_slot];
@@ -21934,20 +21966,47 @@ pub fn Database(comptime config: Config) type {
                     key.target = self.catalog_objects.items[index].oid;
                 },
             }
+            return self.storeComment(slot, source, comment, &key, snap);
+        }
+
+        /// The comment `key` names, set to the statement's text or removed.
+        fn storeComment(self: *Self, slot: u16, source: []const u8, comment: *const CO.Comment, key: *O.Object, snap: Snapshot) Error!void {
             if (comment.has_text) {
                 if (comment.text.len > O.text_capacity) return error.TextCapacity;
                 lexer.decodeQuoted(source, comment.text, key.text[0..comment.text.len]);
                 key.text_len = @intCast(comment.text.len);
             }
-            if (self.catalog_objects.pendingConflict(&key, snap)) |other| return self.objectPark(slot, other);
+            if (self.catalog_objects.pendingConflict(key, snap)) |other| return self.objectPark(slot, other);
             if (key.grantee != CO.class_relation and key.grantee != CO.class_namespace and key.grantee != CO.class_large_object) {
                 if (self.catalog_objects.pendingReference(key.target, snap)) |other| return self.objectPark(slot, other);
             }
             try self.reserveWrites(slot, 2);
-            if (self.catalog_objects.findKey(&key, snap)) |index| {
+            if (self.catalog_objects.findKey(key, snap)) |index| {
                 if (self.catalog_objects.items[index].xmax.epoch == 0) self.objectDelete(slot, index, snap);
             }
-            if (key.text_len != 0) _ = try self.objectInsert(slot, &key, false, snap);
+            if (key.text_len != 0) _ = try self.objectInsert(slot, key, false, snap);
+        }
+
+        /// COMMENT ON COLUMN of a composite type's attribute (round 17,
+        /// types lane): get_object_address_attribute on the type's pg_class
+        /// entry (42703 for a missing attribute), then the type's owner
+        /// (check_object_ownership). Stored on the type's relation OID with
+        /// the attribute number; DROP TYPE takes it along (dropObjectsOf).
+        fn commentCompositeColumn(self: *Self, slot: u16, source: []const u8, comment: *const CO.Comment, index: usize, snap: Snapshot) Error!void {
+            const object = &self.catalog_objects.items[index];
+            if (object.xmax.epoch != 0 and !snap.own(object.xmax)) return error.SerializationFailure;
+            const column_name = objectName(source, comment.column);
+            var fields = object.compositeFields();
+            var position: ?usize = null;
+            var at: usize = 0;
+            while (fields.next()) |field| : (at += 1) {
+                if (types.same(field.name, column_name.slice())) position = at;
+            }
+            const attribute = position orelse return self.raiseWith(error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ column_name.slice(), object.name.slice() }).raise();
+            if (!self.privilegedRole(snap) and !self.catalog_objects.memberOf(self.session.role, object.owner, true, snap)) return self.denied("must be owner of type {s}", .{object.name.slice()});
+            var key: O.Object = .{ .kind = .comment, .grantee = CO.class_relation, .target = object.compositeRelationOid(), .sub = @intCast(attribute + 1) };
+            if (self.catalog_objects.pendingReference(object.oid, snap)) |other| return self.objectPark(slot, other);
+            return self.storeComment(slot, source, comment, &key, snap);
         }
 
         const CommentIndex = struct { slot: usize, oid: u32 };

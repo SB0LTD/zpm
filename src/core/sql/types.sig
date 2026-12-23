@@ -1081,7 +1081,12 @@ pub fn recordTypeOid(typmod: i32) u32 {
 pub const OidType = struct { ty: Type, typmod: i32 };
 pub fn oidType(oid: u32, typmod: i32) ?OidType {
     if (typeFromOid(oid)) |data_type| return .{ .ty = typeOfData(data_type), .typmod = typmod };
-    if (oid >= 16384 and oid <= 0x7fffffff) return .{ .ty = .record, .typmod = @intCast(oid) };
+    if (oid >= 16384 and oid <= 0x7fffffff) {
+        // A composite field of a user base type (baseFieldTypmod): its
+        // value type with the base type's OID as typmod.
+        if (baseFieldData(typmod)) |data_type| return .{ .ty = typeOfData(data_type), .typmod = @intCast(oid) };
+        return .{ .ty = .record, .typmod = @intCast(oid) };
+    }
     return null;
 }
 const data_type_count = @typeInfo(DataType).@"enum".field_names.len;
@@ -1266,6 +1271,24 @@ pub fn userBaseReprType(ty: Type) Type {
 pub fn userBaseOid(data_type: DataType, typmod: i32) u32 {
     if (typmod <= 0) return 0;
     return @as(u32, @intCast(typmod)) + @intFromBool(elementData(data_type) != null);
+}
+
+/// A composite attribute of a user base type (round 17, types lane): the
+/// field names the base type's OID (atttypid) and marks its typmod with
+/// the representation, -2 - its index in user_base_reprs (a base type's
+/// representation never changes after CREATE TYPE). Composite and row
+/// type fields of other user OIDs keep typmod -1.
+pub fn baseFieldTypmod(data_type: DataType) ?i32 {
+    const raw = @intFromEnum(data_type);
+    if (raw < @intFromEnum(DataType.ub_int4) or raw > @intFromEnum(DataType.ub_bool)) return null;
+    return -2 - @as(i32, raw - @intFromEnum(DataType.ub_int4));
+}
+
+/// The user base value type a composite field's typmod marks (null: not
+/// a base type field).
+pub fn baseFieldData(typmod: i32) ?DataType {
+    if (typmod > -2 or typmod < -1 - @as(i32, user_base_reprs.len)) return null;
+    return @enumFromInt(@intFromEnum(DataType.ub_int4) + @as(u8, @intCast(-2 - typmod)));
 }
 
 /// pg_type OID of a user range value type whose typmod is the range type's

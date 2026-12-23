@@ -916,6 +916,54 @@ fn baseTypeDomains() !void {
     });
 }
 
+// ---- composites over user base types (create_type.sql, round 17) -------
+
+fn baseTypeComposites() !void {
+    reset();
+    for ([_][]const u8{
+        "CREATE TYPE int42",
+        "CREATE TYPE text_w_default",
+        "CREATE FUNCTION int42_in(cstring) RETURNS int42 AS 'int4in' LANGUAGE internal STRICT IMMUTABLE",
+        "CREATE FUNCTION int42_out(int42) RETURNS cstring AS 'int4out' LANGUAGE internal STRICT IMMUTABLE",
+        "CREATE FUNCTION text_w_default_in(cstring) RETURNS text_w_default AS 'textin' LANGUAGE internal STRICT IMMUTABLE",
+        "CREATE FUNCTION text_w_default_out(text_w_default) RETURNS cstring AS 'textout' LANGUAGE internal STRICT IMMUTABLE",
+        "CREATE TYPE int42 (internallength = 4, input = int42_in, output = int42_out, alignment = int4, default = 42, passedbyvalue)",
+        "CREATE TYPE text_w_default (internallength = variable, input = text_w_default_in, output = text_w_default_out, alignment = int4, default = 'zippo')",
+        "CREATE TABLE default_test (f1 text_w_default, f2 int42)",
+        "INSERT INTO default_test DEFAULT VALUES",
+        // A stand-alone composite type of base type attributes, and an SQL
+        // function returning its rows (create_type.out).
+        "CREATE TYPE default_test_row AS (f1 text_w_default, f2 int42)",
+        "CREATE FUNCTION get_default_test() RETURNS SETOF default_test_row AS ' SELECT * FROM default_test; ' LANGUAGE SQL",
+    }) |command| try run(command);
+    try expect("SELECT * FROM get_default_test()", "zippo|42");
+    // The attributes are of the base types (atttypid), typmod -1.
+    try expect("SELECT a.attname, t.typname, a.atttypmod FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid " ++
+        "WHERE a.attrelid = (SELECT typrelid FROM pg_type WHERE typname = 'default_test_row') ORDER BY a.attnum", "f1|text_w_default|-1;f2|int42|-1");
+    // record_in and the table's row type read the fields through the base types.
+    try expect("SELECT '(abc,7)'::default_test_row", "(abc,7)");
+    try expect("SELECT d FROM default_test d", "(zippo,42)");
+    // COMMENT ON COLUMN of an attribute (get_object_address_attribute).
+    try rejects("COMMENT ON COLUMN default_test_row.nope IS 'bad comment'", error.ColumnNotFound);
+    try check(std.mem.eql(u8, db.messages.text(.message), "column \"nope\" of relation \"default_test_row\" does not exist"));
+    try run("COMMENT ON TYPE default_test_row IS 'good comment'");
+    try run("COMMENT ON COLUMN default_test_row.f1 IS 'good comment'");
+    try expect("SELECT objsubid, description FROM pg_description WHERE objoid = (SELECT typrelid FROM pg_type WHERE typname = 'default_test_row')", "1|good comment");
+    try run("COMMENT ON COLUMN default_test_row.f1 IS NULL");
+    try expect("SELECT count(*) FROM pg_description WHERE objoid = (SELECT typrelid FROM pg_type WHERE typname = 'default_test_row')", "0");
+    // A base type an attribute names stays (2BP01); DROP TYPE takes the
+    // attribute's comment and the function along.
+    try rejects("DROP TYPE int42", error.DependentObjects);
+    try run("COMMENT ON COLUMN default_test_row.f2 IS 'kept until the drop'");
+    try run("DROP TYPE default_test_row CASCADE");
+    try expect("SELECT count(*) FROM pg_proc WHERE proname = 'get_default_test'", "0");
+    try expect("SELECT count(*) FROM pg_description WHERE objsubid <> 0", "0");
+    try sameState(&.{
+        "SELECT typname FROM pg_type WHERE typname IN ('int42', 'text_w_default', 'default_test_row') ORDER BY 1",
+        "SELECT * FROM default_test",
+    });
+}
+
 pub fn main(init: std.process.Init) !void {
     const sections = [_]struct { name: []const u8, run: *const fn () anyerror!void }{
         .{ .name = "create domain", .run = &createDomain },
@@ -930,6 +978,7 @@ pub fn main(init: std.process.Init) !void {
         .{ .name = "owned", .run = &owned },
         .{ .name = "alter type kinds", .run = &alterTypeKinds },
         .{ .name = "base type domains", .run = &baseTypeDomains },
+        .{ .name = "base type composites", .run = &baseTypeComposites },
         .{ .name = "crafted records", .run = &craftedRecords },
         .{ .name = "wire", .run = &wireContracts },
     };

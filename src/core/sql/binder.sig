@@ -28536,8 +28536,10 @@ pub fn Binder(comptime config: types.Config) type {
                 const column = &out.columns[position];
                 if (!types.same(column.name.slice(), field.name))
                     return fail(context, error.TypeMismatch).message("table has column \"{s}\" where type requires \"{s}\"", .{ column.name.slice(), field.name }).raise();
-                const user = column.data_type == .enum_value or column.data_type == .record or column.domain != 0;
-                const column_oid: u32 = if (column.domain != 0) column.domain else if (user) @intCast(@max(column.typmod, 0)) else types.typeOid(column.data_type);
+                // A base type column: the base type's OID (round 17).
+                const base = column.domain == 0 and types.userBaseValue(column.data_type);
+                const user = column.data_type == .enum_value or column.data_type == .record or column.domain != 0 or base;
+                const column_oid: u32 = if (column.domain != 0) column.domain else if (base) types.userBaseOid(column.data_type, column.typmod) else if (user) @intCast(@max(column.typmod, 0)) else types.typeOid(column.data_type);
                 const same_typmod = user or column.typmod == field.typmod or (column.typmod < 0 and field.typmod < 0);
                 if (column_oid != field.oid or !same_typmod)
                     return fail(context, error.TypeMismatch).message("table \"{s}\" has different type for column \"{s}\"", .{ entry.name.slice(), column.name.slice() }).raise();
