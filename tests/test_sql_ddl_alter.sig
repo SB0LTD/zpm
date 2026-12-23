@@ -1356,6 +1356,20 @@ fn temporalPartitioned() !void {
     try rejectsSaying("DELETE FROM tq WHERE id = '[-1,0)'", error.ForeignKeyViolation, "update or delete on table \"tq3\" violates foreign key constraint \"tqf_fk_3\" on table \"tqf\"", "Key (id, valid_at)=([-1,0), [2000-01-01,2001-01-01)) is still referenced from table \"tqf\".", "SELECT count(*) FROM tq", "3");
 }
 
+/// insert_conflict.out: a unique index over coalesce(bigint, 0) (the 0
+/// stays an integer) and a unique index with such a predicate are arbiters.
+fn coalesceUniqueKeys() !void {
+    reset();
+    try run("CREATE TABLE ic (a bigint, b bigint)");
+    try run("CREATE UNIQUE INDEX ic1 ON ic (coalesce(a, 0))");
+    try run("CREATE UNIQUE INDEX ic2 ON ic (b) WHERE coalesce(a, 1) > 0");
+    try run("INSERT INTO ic VALUES (1, 2) ON CONFLICT (coalesce(a, 0)) DO NOTHING");
+    try run("INSERT INTO ic VALUES (1, 2) ON CONFLICT (coalesce(a, 0)) DO NOTHING");
+    try run("INSERT INTO ic VALUES (1, 2) ON CONFLICT (b) WHERE coalesce(a, 1) > 0 DO NOTHING");
+    try expect("SELECT a, b FROM ic", "1|2");
+    try rejectsSaying("INSERT INTO ic VALUES (NULL, 3), (0, 4)", error.UniqueViolation, "duplicate key value violates unique constraint \"ic1\"", null, "SELECT count(*) FROM ic", "1");
+}
+
 /// LIKE ... INCLUDING COMMENTS / ALL: column comments follow by name.
 fn likeComments() !void {
     reset();
@@ -1803,6 +1817,7 @@ pub fn main() !void {
     try foreignKeyForms();
     try rowTypeInUse();
     try temporalPartitioned();
+    try coalesceUniqueKeys();
     try likeComments();
     try catalogAndArrayTypmod();
     try compositeArrayDomain();
