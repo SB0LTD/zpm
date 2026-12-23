@@ -1080,8 +1080,9 @@ fn fixedClock() ?i64 {
 
 // A user aggregate whose routine slot is past 255 (polymorphism.sql in the
 // full suite, round 16): the slot is 16 bits in the plan, so the aggregate
-// still calls its own support function, grouped and as a window.
-const ManyDB = sql.Database(.{ .tables = 2, .columns = 4, .rows_per_table = 8, .text_bytes = 128, .expr_nodes = 1024, .routines = 300 });
+// still calls its own support function, grouped and as a window. More than
+// 255 routines need 16-bit write-set slots (tables > 256), as RamSQL has.
+const ManyDB = sql.Database(.{ .tables = 257, .columns = 4, .rows_per_table = 8, .text_bytes = 128, .expr_nodes = 1024, .routines = 300 });
 var many_db: ManyDB = .{};
 var many_result: ManyDB.Result = .{};
 fn manyRoutineAggregates() !void {
