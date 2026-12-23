@@ -1979,9 +1979,9 @@ pub fn Ruleutils(comptime config: types.Config) type {
             const target = try castTarget(n);
             // transformTypeCast over ARRAY[...] (transformArrayExpr with the
             // cast's type): the elements are coerced to its element type
-            // and no cast remains.
+            // and no cast remains (an empty ARRAY[] takes the cast's type).
             const argument = self.node(n.a);
-            if (argument.kind == .function and argument.func == .array_constructor and argument.b != none and castTypmod(n) == -1 and !argument.collate_clause) {
+            if (argument.kind == .function and argument.func == .array_constructor and castTypmod(n) == -1 and !argument.collate_clause) {
                 if (R.arrayElement(target)) |element| {
                     var slot: *u16 = &argument.b;
                     while (slot.* != none) {
@@ -3207,7 +3207,13 @@ pub fn Ruleutils(comptime config: types.Config) type {
                             first = false;
                             try self.expr(item, true);
                         }
-                        return self.add("]");
+                        try self.add("]");
+                        // get_rule_expr: an empty ArrayExpr shows its type.
+                        if (n.b == none) {
+                            try self.add("::");
+                            try formatType(typeOf(n), -1, self.out);
+                        }
+                        return;
                     },
                     .array_any => {
                         if (!self.flags.paren) try self.out.byte('(');

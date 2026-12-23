@@ -9996,7 +9996,8 @@ pub fn Database(comptime config: Config) type {
                 }
             }
             for (self.objects.routines[0..self.objects.routines_end], 0..) |*routine, index| {
-                if (!routine.live or routine.namespace != drop.oid or !routine.stamp.visible(current)) continue;
+                // One a member's drop took with it (dropDependentRoutines).
+                if (!routine.live or routine.namespace != drop.oid or !routine.stamp.visible(current) or ownDropped(&routine.stamp, current)) continue;
                 for (self.objects.triggers[0..self.objects.triggers_end], 0..) |*trigger, position| {
                     if (trigger.live and trigger.function_oid == routine.oid and trigger.stamp.visible(current)) try self.dropObjectGone(slot, .trigger, position, current);
                 }
@@ -15466,6 +15467,371 @@ pub fn Database(comptime config: Config) type {
                 if (cast.live and typeDependent(&cast.stamp, snap) and (cast.source == oid or cast.target == oid)) return true;
             }
             return false;
+        }
+
+        /// The objects a routine's pg_depend rows name (ProcedureCreate's
+        /// recordDependencyOnExpr over its parameter defaults and its
+        /// SQL-standard body, prosqlbody): the relations it reads or writes
+        /// with the columns it reads, the sequences a regclass literal
+        /// names (`nextval('s')`) and the user routines it calls. A string
+        /// body (prosrc) records none. Names resolve as the body runs (the
+        /// search path); each object once.
+        pub const RoutineDepends = struct {
+            pub const capacity = 32;
+            relations: [capacity]u32 = undefined,
+            /// Per relation, the columns read (bit = attnum - 1).
+            columns: [capacity]u256 = undefined,
+            relation_count: usize = 0,
+            sequences: [capacity]u32 = undefined,
+            sequence_count: usize = 0,
+            routines: [capacity]u32 = undefined,
+            routine_count: usize = 0,
+
+            fn relation(self: *RoutineDepends, oid: u32) ?usize {
+                for (self.relations[0..self.relation_count], 0..) |known, at| if (known == oid) return at;
+                if (self.relation_count == capacity) return null;
+                self.relations[self.relation_count] = oid;
+                self.columns[self.relation_count] = 0;
+                self.relation_count += 1;
+                return self.relation_count - 1;
+            }
+
+            fn addOid(list: []u32, count: *usize, oid: u32) void {
+                if (std.mem.indexOfScalar(u32, list[0..count.*], oid) != null or count.* == list.len) return;
+                list[count.*] = oid;
+                count.* += 1;
+            }
+
+            pub fn readsRelation(self: *const RoutineDepends, oid: u32) bool {
+                return std.mem.indexOfScalar(u32, self.relations[0..self.relation_count], oid) != null;
+            }
+
+            pub fn namesSequence(self: *const RoutineDepends, oid: u32) bool {
+                return std.mem.indexOfScalar(u32, self.sequences[0..self.sequence_count], oid) != null;
+            }
+
+            pub fn callsRoutine(self: *const RoutineDepends, oid: u32) bool {
+                return std.mem.indexOfScalar(u32, self.routines[0..self.routine_count], oid) != null;
+            }
+        };
+
+        /// Whether a routine records dependencies (routineDepends).
+        pub fn routineHasDepends(routine: *const RC.Routine) bool {
+            if (routine.kind == 'a') return false;
+            return routine.default_count != 0 or (routine.sql_form != 0 and routine.language == 0);
+        }
+
+        /// The recorded dependencies of `routine` (RoutineDepends), parsed
+        /// into `pool` above its live nodes.
+        pub fn routineDepends(self: *const Self, routine: *const RC.Routine, pool: *A.Pool, snap: Snapshot, out: *RoutineDepends) void {
+            out.* = .{};
+            if (!routineHasDepends(routine)) return;
+            const own = routine.oid;
+            if (routine.default_count != 0 and routine.default_count <= routine.arg_count) {
+                for (routine.arg_count - routine.default_count..routine.arg_count) |position| {
+                    const text = routine.defaultText(position);
+                    if (text.len == 0) continue;
+                    const mark = markPool(pool);
+                    defer resetPool(pool, mark);
+                    _ = P.parseExpressionAt(text, 0, text.len, pool) catch continue;
+                    self.collectDepends(text, mark.len, mark.query_len, null, own, pool, snap, out);
+                }
+            }
+            if (routine.sql_form == 0 or routine.language != 0) return;
+            const source = routine.body.slice();
+            // The statements end at each `;` outside parentheses (as
+            // routineSqlBody splits them).
+            var tokens: lexer.Tokenizer = .{ .source = source, .text_limit = std.math.maxInt(usize) };
+            var depth: usize = 0;
+            var start: usize = 0;
+            var pending = false;
+            while (true) {
+                const token = tokens.next() catch return;
+                const last = token.kind == .end;
+                if (!last) {
+                    if (token.kind == .symbol and token.symbol == .lparen) depth += 1;
+                    if (token.kind == .symbol and token.symbol == .rparen and depth > 0) depth -= 1;
+                    if (!(token.kind == .symbol and token.symbol == .semicolon and depth == 0)) {
+                        pending = true;
+                        continue;
+                    }
+                }
+                if (pending) self.statementDepends(source, start, if (last) source.len else token.start, own, pool, snap, out);
+                if (last) return;
+                start = token.end;
+                pending = false;
+            }
+        }
+
+        /// One statement of a SQL-standard body (routineDepends).
+        fn statementDepends(self: *const Self, source: []const u8, start: usize, end: usize, own: u32, pool: *A.Pool, snap: Snapshot, out: *RoutineDepends) void {
+            {
+                const mark = markPool(pool);
+                defer resetPool(pool, mark);
+                if (P.parseQueryAt(source, start, end, pool)) |_| {
+                    self.collectDepends(source, mark.len, mark.query_len, null, own, pool, snap, out);
+                    return;
+                } else |_| {}
+            }
+            // INSERT / UPDATE / DELETE: the nested statement parser ends at
+            // a closing parenthesis (routineSqlBody's INSERT).
+            var closed: [config.text_bytes + 1]u8 = undefined;
+            if (end - start >= closed.len) return;
+            @memcpy(closed[0 .. end - start], source[start..end]);
+            closed[end - start] = ')';
+            const text = closed[0 .. end - start + 1];
+            const mark = markPool(pool);
+            defer resetPool(pool, mark);
+            const parsed = P.parseNested(text, 0, pool) catch return;
+            // INSERT and UPDATE depend on each target column too.
+            var assigned: [config.columns]ast.Ident = undefined;
+            const dml_target: ?DependTarget = switch (parsed) {
+                .insert => |*insert| blk: {
+                    var leading: usize = 0;
+                    if (!insert.explicit_columns) switch (insert.source) {
+                        .query => if (insert.query != ast.none) {
+                            leading = pool.queries[insert.query].count;
+                        },
+                        .values => if (insert.rows != ast.none) {
+                            var item = pool.nodes[insert.rows].b;
+                            while (item != ast.none) : (item = pool.nodes[item].next) leading += 1;
+                        },
+                        .default_values => {},
+                    };
+                    break :blk .{ .schema = insert.schema, .name = insert.table, .columns = pool.namesOf(insert.columns), .leading = leading };
+                },
+                .update => |*update| blk: {
+                    var count: usize = 0;
+                    for (pool.assignmentsOf(update.assignments)) |assignment| {
+                        if (count == assigned.len) break;
+                        assigned[count] = assignment.column;
+                        count += 1;
+                    }
+                    break :blk .{ .schema = update.schema, .name = update.table, .columns = assigned[0..count] };
+                },
+                .delete => |*delete| .{ .schema = delete.schema, .name = delete.table },
+                else => null,
+            };
+            self.collectDepends(text, mark.len, mark.query_len, dml_target, own, pool, snap, out);
+        }
+
+        /// A DML body statement's target: its explicit columns, or the
+        /// leading `leading` ones an INSERT without a column list fills.
+        const DependTarget = struct { schema: ?ast.Ident, name: ast.Ident, columns: []const ast.Ident = &.{}, leading: usize = 0 };
+
+        /// A relation a routine names: in its schema, else the first schema
+        /// of the search path holding it.
+        fn dependRelation(self: *const Self, source: []const u8, schema: ?ast.Ident, name_ident: ast.Ident, snap: Snapshot) ?K.Found {
+            const name = identName(source, name_ident);
+            if (schema) |qualifier| {
+                const schema_name = identName(source, qualifier);
+                const namespace = namespaceFor(&self.catalog, schema_name.slice(), snap) orelse return null;
+                return self.catalog.findIn(namespace, name.slice(), snap);
+            }
+            var path: [relation_path_capacity]u32 = undefined;
+            const count = self.relationPath(snap, &path);
+            for (path[0..count]) |namespace| if (self.catalog.findIn(namespace, name.slice(), snap)) |found| return found;
+            return null;
+        }
+
+        /// The user routine a call names (search path order; the argument
+        /// count within its parameters, defaults and VARIADIC).
+        fn dependRoutine(self: *const Self, source: []const u8, call: *const ast.Node, args: usize, own: u32, snap: Snapshot) ?u32 {
+            const name = identName(source, call.name);
+            var path: [routine_path_capacity]u32 = undefined;
+            var count: usize = 0;
+            if (call.qualifier.len != 0) {
+                const schema_name = identName(source, call.qualifier);
+                path[0] = namespaceFor(&self.catalog, schema_name.slice(), snap) orelse return null;
+                count = 1;
+            } else count = self.routinePath(snap, &path);
+            for (path[0..count]) |namespace| {
+                for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
+                    if (!routine.live or routine.oid == own or routine.namespace != namespace or !routine.stamp.visible(snap)) continue;
+                    if (!types.same(routine.name.slice(), name.slice())) continue;
+                    if (args > routine.arg_count and !routine.variadic()) continue;
+                    if (args + routine.default_count < routine.arg_count) continue;
+                    return routine.oid;
+                }
+            }
+            return null;
+        }
+
+        /// A regclass literal's relation (`'s'`, `'schema.s'`).
+        fn dependRegclass(self: *const Self, source: []const u8, literal: *const ast.Node, snap: Snapshot) ?K.Found {
+            if (literal.kind != .text_literal) return null;
+            const text = E.literalText(source, literal.text);
+            const raw = text.slice();
+            const whitespace = " \t\r\n";
+            const separator = regclassSeparator(raw);
+            const schema = if (separator) |dot| namespaceIdentifier(std.mem.trim(u8, raw[0..dot], whitespace)) catch return null else null;
+            const name = namespaceIdentifier(std.mem.trim(u8, raw[if (separator) |dot| dot + 1 else 0..], whitespace)) catch return null;
+            if (schema) |qualifier| {
+                const namespace = namespaceFor(&self.catalog, qualifier.slice(), snap) orelse return null;
+                return self.catalog.findIn(namespace, name.slice(), snap);
+            }
+            var path: [relation_path_capacity]u32 = undefined;
+            const count = self.relationPath(snap, &path);
+            for (path[0..count]) |namespace| if (self.catalog.findIn(namespace, name.slice(), snap)) |found| return found;
+            return null;
+        }
+
+        /// find_expr_references_walker over one parsed body statement or
+        /// default (nodes from `first_node`, query blocks from
+        /// `first_query`): the FROM items' relations (CTE names excluded),
+        /// the DML target, the columns read (`*` takes all), regclass
+        /// literals and user routine calls.
+        fn collectDepends(self: *const Self, source: []const u8, first_node: usize, first_query: usize, dml_target: ?DependTarget, own: u32, pool: *A.Pool, snap: Snapshot, out: *RoutineDepends) void {
+            const Item = struct { block: usize, slot: usize, entry: usize, label: Name };
+            var items: [RoutineDepends.capacity]Item = undefined;
+            var item_count: usize = 0;
+            const blocks = pool.queries[first_query..pool.query_len];
+            for (blocks, 0..) |*q, block| for (q.items[0..q.item_count]) |*item| {
+                if (item.query != ast.none or item.function != ast.none or item.name.len == 0) continue;
+                const name = identName(source, item.name);
+                if (item.schema == null and dependCte(source, blocks, name.slice())) continue;
+                const found = self.dependRelation(source, item.schema, item.name, snap) orelse continue;
+                if (found.kind == 'S') {
+                    RoutineDepends.addOid(&out.sequences, &out.sequence_count, self.seqs[found.slot].oid);
+                    continue;
+                }
+                const entry = out.relation(self.tables[found.slot].oid) orelse continue;
+                if (item_count == items.len) continue;
+                items[item_count] = .{ .block = block, .slot = found.slot, .entry = entry, .label = if (item.alias) |alias| identName(source, alias) else name };
+                item_count += 1;
+            };
+            if (dml_target) |dml| if (self.dependRelation(source, dml.schema, dml.name, snap)) |found| if (found.kind != 'S') {
+                const table = &self.tables[found.slot];
+                if (out.relation(table.oid)) |entry| {
+                    for (0..@min(dml.leading, table.column_count, 256)) |index| out.columns[entry] |= @as(u256, 1) << @intCast(index);
+                    for (dml.columns) |ident| {
+                        const name = identName(source, ident);
+                        for (table.columns[0..@min(table.column_count, 256)], 0..) |*column, index| {
+                            if (types.same(column.name.slice(), name.slice())) out.columns[entry] |= @as(u256, 1) << @intCast(index);
+                        }
+                    }
+                }
+            };
+            // `SELECT *` (a star target without a node) reads every column
+            // of its block's items.
+            for (blocks, 0..) |*q, block| for (q.targets[0..q.count]) |target_item| {
+                if (!target_item.star or target_item.expr != ast.none) continue;
+                for (items[0..item_count]) |*item| if (item.block == block) dependAllColumns(out, item.entry, &self.tables[item.slot]);
+            };
+            for (pool.nodes[first_node..pool.len]) |*node| switch (node.kind) {
+                .column => {
+                    const name = identName(source, node.name);
+                    const qualifier: ?Name = if (node.qualifier.len == 0) null else identName(source, node.qualifier);
+                    for (items[0..item_count]) |*item| {
+                        if (qualifier) |label| if (!types.same(label.slice(), item.label.slice())) continue;
+                        const table = &self.tables[item.slot];
+                        if (node.star) {
+                            if (qualifier != null) dependAllColumns(out, item.entry, table);
+                            continue;
+                        }
+                        for (table.columns[0..table.column_count], 0..) |*column, index| {
+                            if (index >= 256 or !types.same(column.name.slice(), name.slice())) continue;
+                            out.columns[item.entry] |= @as(u256, 1) << @intCast(index);
+                        }
+                    }
+                },
+                .cast => if (node.typmod == ast.regclass_typmod and node.a != ast.none) {
+                    const found = self.dependRegclass(source, &pool.nodes[node.a], snap) orelse continue;
+                    if (found.kind == 'S') {
+                        RoutineDepends.addOid(&out.sequences, &out.sequence_count, self.seqs[found.slot].oid);
+                    } else _ = out.relation(self.tables[found.slot].oid);
+                },
+                .function => {
+                    if (node.name.len == 0) continue;
+                    var args: usize = 0;
+                    var argument = node.b;
+                    while (argument != ast.none) : (argument = pool.nodes[argument].next) args += 1;
+                    const name = identName(source, node.name);
+                    const catalog_call = node.qualifier.len == 0 or types.same(identName(source, node.qualifier).slice(), "pg_catalog");
+                    // nextval / currval / setval: their regclass argument.
+                    if (catalog_call and node.b != ast.none and (types.same(name.slice(), "nextval") or types.same(name.slice(), "currval") or types.same(name.slice(), "setval"))) {
+                        if (self.dependRegclass(source, &pool.nodes[node.b], snap)) |found| if (found.kind == 'S')
+                            RoutineDepends.addOid(&out.sequences, &out.sequence_count, self.seqs[found.slot].oid);
+                    }
+                    if (self.dependRoutine(source, node, args, own, snap)) |oid| RoutineDepends.addOid(&out.routines, &out.routine_count, oid);
+                },
+                else => {},
+            };
+        }
+
+        fn dependCte(source: []const u8, blocks: anytype, name: []const u8) bool {
+            for (blocks) |*block| for (block.ctes[0..block.cte_count]) |*entry| {
+                if (types.same(identName(source, entry.name).slice(), name)) return true;
+            };
+            return false;
+        }
+
+        fn dependAllColumns(out: *RoutineDepends, entry: usize, table: *const S.Table) void {
+            for (0..@min(table.column_count, 256)) |index| out.columns[entry] |= @as(u256, 1) << @intCast(index);
+        }
+
+        /// A routine whose recorded dependencies (routineDepends) satisfy
+        /// `which` on `oid`: the first by OID above `after`, skipping
+        /// routines this statement dropped.
+        fn nextDependentRoutine(self: *Self, comptime which: enum { relation, sequence, routine }, oid: u32, after: u32, snap: Snapshot) ?usize {
+            const pool = self.workspace.pool();
+            var best: ?usize = null;
+            for (self.objects.routines[0..self.objects.routines_end], 0..) |*routine, index| {
+                if (!routine.live or routine.oid == oid or routine.oid <= after or !routine.stamp.visible(snap) or ownDropped(&routine.stamp, snap)) continue;
+                if (!routineHasDepends(routine)) continue;
+                if (best) |known| if (self.objects.routines[known].oid < routine.oid) continue;
+                var depends: RoutineDepends = undefined;
+                self.routineDepends(routine, pool, snap, &depends);
+                const hit = switch (which) {
+                    .relation => depends.readsRelation(oid),
+                    .sequence => depends.namesSequence(oid),
+                    .routine => depends.callsRoutine(oid),
+                };
+                if (hit) best = index;
+            }
+            return best;
+        }
+
+        /// DROP of a relation, sequence or routine (`label`): the routines
+        /// whose recorded dependencies name it (routineDepends). RESTRICT
+        /// is 2BP01 with a DETAIL line for each; CASCADE drops them (and
+        /// their own callers) in OID order, each a `drop cascades to
+        /// function` line.
+        noinline fn dropDependentRoutines(self: *Self, slot: u16, comptime which: enum { relation, sequence, routine }, oid: u32, label: []const u8, cascade: bool, snap: Snapshot) Error!void {
+            var last: u32 = 0;
+            var lines: usize = 0;
+            while (true) {
+                const index = switch (which) {
+                    .relation => self.nextDependentRoutine(.relation, oid, last, snap),
+                    .sequence => self.nextDependentRoutine(.sequence, oid, last, snap),
+                    .routine => self.nextDependentRoutine(.routine, oid, last, snap),
+                } orelse {
+                    if (lines != 0) return error.DependentObjects;
+                    return;
+                };
+                const routine = &self.objects.routines[index];
+                last = routine.oid;
+                var signature: [2 * type_text_bytes]u8 = undefined;
+                var writer: ContextWriter = .{ .out = &signature };
+                self.writeRoutineSignature(&writer, index);
+                // getObjectDescription: "function" for a procedure too.
+                const noun: []const u8 = "function";
+                if (!cascade) {
+                    // reportDependentObjects: every dependent in DETAIL.
+                    if (lines == 0) _ = self.raiseWith(error.DependentObjects).message("cannot drop {s} because other objects depend on it", .{label})
+                        .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{});
+                    if (lines != 0) self.messages.append(.detail, "\n");
+                    self.messages.appendPrint(.detail, "{s} {s} depends on {s}", .{ noun, signature[0..writer.len], label });
+                    lines += 1;
+                    continue;
+                }
+                self.noteCascade("{s} {s}", .{ noun, signature[0..writer.len] });
+                // What depends on it goes too (its callers).
+                var own_label: [2 * type_text_bytes + 16]u8 = undefined;
+                const nested: []const u8 = std.fmt.bufPrint(&own_label, "{s} {s}", .{ noun, signature[0..writer.len] }) catch label;
+                try self.dropDependentRoutines(slot, .routine, routine.oid, nested, true, snap);
+                try self.dropRoutineAt(slot, index, snap);
+            }
         }
 
         /// DROP of a relation ... CASCADE: the routines naming its row type
@@ -27096,6 +27462,11 @@ pub fn Database(comptime config: Config) type {
                 self.noteCascade("{f}", .{self.relationLabel(view)});
                 _ = try self.dropTable(slot, relation.slot, true, snap);
             }
+            // Routines whose parameter defaults or SQL-standard body name
+            // it in a regclass literal (`nextval('s')`).
+            var label: [config.name_bytes + 16]u8 = undefined;
+            const text: []const u8 = std.fmt.bufPrint(&label, "sequence {s}", .{self.seqs[index].name.slice()}) catch "sequence";
+            try self.dropDependentRoutines(slot, .sequence, self.seqs[index].oid, text, cascade, snap);
         }
 
         /// `reserved`: an OID taken before its table's (CREATE TABLE's
@@ -34296,6 +34667,14 @@ pub fn Database(comptime config: Config) type {
             // Other tables' policies whose expressions read it
             // (recordDependencyOnExpr): 2BP01, or dropped under CASCADE.
             try self.dropReadingPolicies(slot, index, cascade, snap);
+            // Routines whose SQL-standard body or parameter defaults name
+            // it (ProcedureCreate's recordDependencyOnExpr): 2BP01, or
+            // dropped under CASCADE.
+            {
+                var label: [3 * config.name_bytes + 32]u8 = undefined;
+                const text: []const u8 = std.fmt.bufPrint(&label, "{f}", .{self.relationLabel(table)}) catch table.name.slice();
+                try self.dropDependentRoutines(slot, .relation, table.oid, text, cascade, snap);
+            }
             // Its row type outlives no column, routine or cast (B11 wave 6,
             // records lane); CASCADE over them is not provided (0A000).
             if (row_types.hasRowType(table.relkind)) {
@@ -46451,6 +46830,13 @@ pub fn Database(comptime config: Config) type {
                 }
                 self.noteCascade("function {s}", .{signature[0..writer.len]});
                 try self.dropObjectGone(slot, .routine, position, snap);
+            }
+            // Routines whose parameter defaults or SQL-standard body call it.
+            {
+                var text: [2 * type_text_bytes]u8 = undefined;
+                var label: [2 * type_text_bytes + 16]u8 = undefined;
+                const described: []const u8 = std.fmt.bufPrint(&label, "function {s}", .{self.procedureText(routine, &text)}) catch "function";
+                try self.dropDependentRoutines(slot, .routine, routine.oid, described, drop.cascade, snap);
             }
             try self.dropObjectGone(slot, .routine, index, snap);
         }
