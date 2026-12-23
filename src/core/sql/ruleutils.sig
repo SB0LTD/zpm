@@ -1394,6 +1394,11 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 .coalesce => "coalesce",
                 .nullif => "nullif",
                 .exists_subquery => "exists",
+                // A_Indirection: the last field name.
+                .field_select => if (n.name.len != 0 and !n.star) blk: {
+                    scratch.* = self.ident(n.name);
+                    break :blk scratch.slice();
+                } else "?column?",
                 .aggregate => blk: {
                     scratch.* = self.ident(n.name);
                     break :blk scratch.slice();
@@ -1440,6 +1445,33 @@ pub fn Ruleutils(comptime config: types.Config) type {
         }
 
         const ColumnRef = struct { rte: u8 = 0, level: u8 = 0, column: u16 = 0, oid: u32 = 0, typmod: i32 = -1 };
+
+        /// The range table entry `name` of this level or an outer one a
+        /// whole-row reference reads (refnameNamespaceItem): a relation,
+        /// subquery, VALUES list, CTE, function or OLD / NEW entry.
+        fn wholeRowEntry(scope: *const Scope, name: []const u8, levels: u8, out: *ColumnRef) bool {
+            for (scope.rtes[0..scope.count], 0..) |*rte, at| {
+                if (!rte.rel_visible or rte.kind == .join or rte.kind == .table_func) continue;
+                if (!types.same(rte.refname.slice(), name)) continue;
+                out.* = .{ .rte = @intCast(at), .level = levels };
+                return true;
+            }
+            const parent = scope.parent orelse return false;
+            if (!scope.sealed) return wholeRowEntry(parent, name, levels + 1, out);
+            const grand = parent.parent orelse return false;
+            return wholeRowEntry(grand, name, levels + 2, out);
+        }
+
+        /// A whole-row Var (`name.*`, or a lone `name`): its entry, typed
+        /// as a record (the printer names a relation's row type).
+        fn wholeRow(self: *Self, scope: *const Scope, n: *ast.Node, name: []const u8) Error!void {
+            var entry: ColumnRef = .{};
+            if (!wholeRowEntry(scope, name, 0, &entry)) return error.UnsupportedStatement;
+            n.relation = entry.rte;
+            n.level = entry.level;
+            if (entry.level == 0) self.level_refs += 1;
+            return setType(n, R.RECORD, -1);
+        }
 
         /// sql_fn_resolve_param_name: `name` or `function.name` names
         /// parameter N (0-based).
@@ -1581,7 +1613,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                                 return setType(n, R.RECORD, -1);
                             }
                         }
-                        return error.UnsupportedStatement;
+                        return self.wholeRow(scope, n, qualifier.slice());
                     }
                     // A star-expanded column is bound already.
                     if (n.name.len == 0) return;
@@ -1589,6 +1621,16 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     var ref: ColumnRef = .{};
                     const wanted = self.ident(n.name);
                     if (!try self.lookupColumn(scope, if (qualifier) |q| q.slice() else null, wanted.slice(), 0, &ref)) {
+                        // transformColumnRef: a lone name that is no column
+                        // is a whole-row reference to the entry it names.
+                        if (qualifier == null) {
+                            var entry: ColumnRef = .{};
+                            if (wholeRowEntry(scope, wanted.slice(), 0, &entry)) {
+                                n.star = true;
+                                n.qualifier = n.name;
+                                return self.wholeRow(scope, n, wanted.slice());
+                            }
+                        }
                         // A table column wins over a parameter of the same name.
                         const position = self.functionParameter(if (qualifier) |q| q.slice() else null, wanted.slice()) orelse return error.ColumnNotFound;
                         n.kind = .param;
@@ -1697,16 +1739,15 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     try self.query(@intCast(n.integer), scope, false);
                     try setType(n, R.BOOL, -1);
                 },
-                .in_subquery => {
+                .in_subquery => try self.quantifiedSublink(scope, id),
+                .field_select => {
+                    // `(record).field` (FieldSelect) over a whole row.
+                    if (n.star or n.boolean or n.name.len == 0) return error.UnsupportedStatement;
                     try self.expr(scope, n.a);
-                    try self.query(@intCast(n.integer), scope, false);
-                    const block = self.outputBlock(@intCast(n.integer));
-                    if (block.count != 1 or isValuesBlock(block) or block.targets.len == 0 or block.targets[0].star) return error.UnsupportedStatement;
-                    const name = try opName(&.{ .op = quantifiedOp(n) });
-                    const signature = R.operator(name, typeOf(self.node(n.a)), typeOf(self.node(block.targets[0].expr))) orelse return error.UnsupportedStatement;
-                    if (signature.args[1] != typeOf(self.node(block.targets[0].expr))) return error.UnsupportedStatement;
-                    try self.coerce(&n.a, signature.args[0], -1);
-                    try setType(n, R.BOOL, -1);
+                    const wanted = self.ident(n.name);
+                    var scratch: Name = .{};
+                    const field = try self.recordField(scope, n.a, wanted.slice(), &scratch);
+                    try setType(n, field.oid, field.typmod);
                 },
                 else => return error.UnsupportedStatement,
             }
@@ -1746,6 +1787,98 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 .ge => .lt,
                 else => n.op,
             };
+        }
+
+        /// make_row_comparison_op / transformSubLink's test expression: a
+        /// row operand compares member by member with the subquery's
+        /// columns (each member coerced to its operator's input), a scalar
+        /// with its one column; two whole rows compare as records.
+        fn quantifiedSublink(self: *Self, scope: *const Scope, id: u16) Error!void {
+            const n = self.node(id);
+            try self.query(@intCast(n.integer), scope, false);
+            const block = self.outputBlock(@intCast(n.integer));
+            const values = isValuesBlock(block);
+            if (!values and (block.targets.len == 0 or block.targets[0].star)) return error.UnsupportedStatement;
+            var width: usize = block.count;
+            if (values) {
+                width = 0;
+                var item = self.node(block.values).b;
+                while (item != none) : (item = self.node(item).next) width += 1;
+            }
+            const name = try opName(&.{ .op = quantifiedOp(n) });
+            const left = self.node(n.a);
+            if (left.kind == .row_constructor) {
+                if (left.collate_clause) return error.UnsupportedStatement;
+                var slot: *u16 = &left.b;
+                var column: usize = 0;
+                while (slot.* != none) : (column += 1) {
+                    if (column >= width) return error.UnsupportedStatement;
+                    try self.expr(scope, slot.*);
+                    const right = typeOf(self.node(self.outputColumnExpr(block, column)));
+                    const signature = R.operator(name, typeOf(self.node(slot.*)), right) orelse return error.UnsupportedStatement;
+                    if (signature.args[1] != right) return error.UnsupportedStatement;
+                    try self.coerce(slot, signature.args[0], -1);
+                    slot = &self.node(slot.*).next;
+                }
+                if (column != width or column < 2) return error.UnsupportedStatement;
+                return setType(n, R.BOOL, -1);
+            }
+            if (width != 1) return error.UnsupportedStatement;
+            try self.expr(scope, n.a);
+            const right = typeOf(self.node(self.outputColumnExpr(block, 0)));
+            if (typeOf(self.node(n.a)) == R.RECORD and right == R.RECORD) {
+                // record_eq and friends: no casts.
+                switch (quantifiedOp(n)) {
+                    .eq, .ne, .lt, .le, .gt, .ge => return setType(n, R.BOOL, -1),
+                    else => return error.UnsupportedStatement,
+                }
+            }
+            const signature = R.operator(name, typeOf(self.node(n.a)), right) orelse return error.UnsupportedStatement;
+            if (signature.args[1] != right) return error.UnsupportedStatement;
+            try self.coerce(&n.a, signature.args[0], -1);
+            try setType(n, R.BOOL, -1);
+        }
+
+        /// Field `name` of the record expression `id`: a whole-row Var's
+        /// entry column, or, through a subquery or CTE column whose output
+        /// is a whole-row Var, that entry's column (the record's tuple
+        /// descriptor, get_expr_result_tupdesc).
+        fn recordField(self: *Self, scope: *const Scope, id: u16, name: []const u8, scratch: *Name) Error!Column {
+            const n = self.node(id);
+            if (n.kind != .column) return error.UnsupportedStatement;
+            var level_scope = scope;
+            var level = n.level;
+            while (level > 0) : (level -= 1) level_scope = level_scope.parent orelse return error.UnsupportedStatement;
+            if (n.star) return self.entryField(level_scope, n.relation, name, scratch);
+            // A join's column reads its input's (get_variable's walk).
+            var at: u8 = n.relation;
+            var column: usize = n.column;
+            while (level_scope.rtes[at].kind == .join) {
+                const source = (try self.joinSource(level_scope, at, column)) orelse return error.UnsupportedStatement;
+                at = source.rte;
+                column = source.column;
+            }
+            const rte = &level_scope.rtes[at];
+            if (rte.kind != .query and rte.kind != .cte) return error.UnsupportedStatement;
+            const block = self.outputBlock(rte.query);
+            if (isValuesBlock(block)) return error.UnsupportedStatement;
+            const output = self.outputColumnExpr(block, column);
+            if (output == none) return error.UnsupportedStatement;
+            const inner = self.node(output);
+            if (inner.kind != .column or !inner.star or inner.level != 0) return error.UnsupportedStatement;
+            var inner_scope: Scope = .{};
+            try self.blockScope(block, null, true, &inner_scope);
+            if (inner.relation >= inner_scope.count) return error.UnsupportedStatement;
+            return self.entryField(&inner_scope, inner.relation, name, scratch);
+        }
+
+        fn entryField(self: *const Self, scope: *const Scope, at: u8, name: []const u8, scratch: *Name) Error!Column {
+            const width = try self.rteWidth(&scope.rtes[at]);
+            for (0..width) |column| {
+                const info = try self.columnOf(scope, at, column, scratch);
+                if (types.same(info.name, name)) return info;
+            }
+            return error.UnsupportedStatement;
         }
 
         /// IN (list): one item is `a = item`; several become
@@ -2657,6 +2790,8 @@ pub fn Ruleutils(comptime config: types.Config) type {
             indent: i32 = 0,
             varprefix: bool = false,
             scope: ?*const Scope = null,
+            /// get_rule_expr_toplevel: a whole-row Var shows its type.
+            toplevel: bool = false,
 
             fn add(self: *Printer, bytes: []const u8) Error!void {
                 return self.out.add(bytes);
@@ -2725,6 +2860,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     .column, .param, .null_literal, .bool_literal, .int_literal, .text_literal, .decimal_literal => return true,
                     .function => return n.func != .array_any,
                     .at_zone => return true,
+                    .field_select => return true,
                     .coalesce, .nullif, .case_expr => return true,
                     .scalar_subquery => {},
                     .cast => {
@@ -2823,6 +2959,16 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     return;
                 }
                 return self.exprBody(id, show_implicit);
+            }
+
+            /// get_rule_expr_toplevel.
+            fn exprTop(self: *Printer, id: u16, show_implicit: bool) Error!void {
+                const n = self.node(id);
+                if (n.kind != .column or !n.star) return self.expr(id, show_implicit);
+                self.toplevel = true;
+                defer self.toplevel = false;
+                var attname: Name = .{};
+                return self.variable(n, &attname);
             }
 
             fn exprBody(self: *Printer, id: u16, show_implicit: bool) Error!void {
@@ -2936,6 +3082,18 @@ pub fn Ruleutils(comptime config: types.Config) type {
                         }
                     },
                     .scalar_subquery, .exists_subquery, .in_subquery => try self.sublink(id),
+                    .field_select => {
+                        // The argument is parenthesized unless it is a
+                        // subscript or another FieldSelect.
+                        const arg = self.node(n.a);
+                        const parens = !(arg.kind == .field_select or (arg.kind == .function and arg.func == .array_subscript));
+                        if (parens) try self.out.byte('(');
+                        try self.expr(n.a, true);
+                        if (parens) try self.out.byte(')');
+                        try self.out.byte('.');
+                        const field = self.rules.ident(n.name);
+                        try self.quote(field.slice());
+                    },
                     // SetToDefault (an INSERT VALUES item).
                     .default_value => try self.add("DEFAULT"),
                     else => return error.UnsupportedStatement,
@@ -3434,10 +3592,26 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 var scope = self.scope orelse return error.UnsupportedStatement;
                 var level = n.level;
                 while (level > 0) : (level -= 1) scope = scope.parent orelse return error.UnsupportedStatement;
-                // A whole-row Var: `refname.*`.
+                // A whole-row Var: `refname.*`, with its row type at the
+                // top level of a target list, VALUES row or ROW()
+                // (get_variable's istoplevel).
                 if (n.star) {
-                    try self.quote(displayName(&scope.rtes[n.relation]));
-                    return self.add(".*");
+                    const rte = &scope.rtes[n.relation];
+                    try self.quote(displayName(rte));
+                    try self.add(".*");
+                    if (!self.toplevel) return;
+                    try self.add("::");
+                    switch (rte.kind) {
+                        .relation, .old, .new => {
+                            if (!rte.relation.visible and rte.relation.schema.len != 0) {
+                                try self.quote(rte.relation.schema);
+                                try self.out.byte('.');
+                            }
+                            try self.quote(rte.relation.name);
+                        },
+                        else => try self.add("record"),
+                    }
+                    return;
                 }
                 var at: u8 = n.relation;
                 var column: usize = n.column;
@@ -3474,8 +3648,9 @@ pub fn Ruleutils(comptime config: types.Config) type {
 
             fn sublink(self: *Printer, id: u16) Error!void {
                 const n = self.node(id);
-                // NOT IN is NOT (= ANY).
-                const not_in = n.kind == .in_subquery and n.negated and n.op == .eq;
+                // NOT IN is NOT (= ANY); a written `<> ALL` (`boolean`)
+                // is stored alike.
+                const not_in = n.kind == .in_subquery and n.negated and n.op == .eq and !n.boolean;
                 if (not_in) {
                     if (!self.flags.paren) try self.out.byte('(');
                     try self.add("NOT ");
@@ -3485,11 +3660,26 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 switch (n.kind) {
                     .exists_subquery => try self.add("EXISTS "),
                     .in_subquery => {
-                        try self.exprParen(n.a, true, id);
-                        const op = quantifiedOp(n);
-                        if (op == .eq and (!n.negated or not_in)) {
+                        const left = self.node(n.a);
+                        if (left.kind == .row_constructor) {
+                            // get_sublink_expr: the test's left operands as
+                            // a parenthesized list.
+                            try self.out.byte('(');
+                            var member = left.b;
+                            var first = true;
+                            while (member != none) : (member = self.node(member).next) {
+                                if (!first) try self.add(", ");
+                                first = false;
+                                try self.expr(member, true);
+                            }
+                            try self.out.byte(')');
+                        } else try self.exprParen(n.a, true, id);
+                        if (n.op == .eq and (!n.negated or not_in)) {
                             try self.add(" IN ");
                         } else {
+                            // ALL is stored as NOT ANY of the opposite
+                            // comparison: print the written operator.
+                            const op: ast.Op = if (n.negated and n.op == .eq) .ne else quantifiedOp(n);
                             try self.add(" ");
                             try self.add(try opName(&.{ .op = op }));
                             try self.add(if (n.negated) " ALL " else " ANY ");
@@ -3832,7 +4022,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 while (item != none) : (item = self.node(item).next) {
                     if (!first) try printer.out.byte(',');
                     first = false;
-                    try printer.expr(item, false);
+                    try printer.exprTop(item, false);
                 }
                 try printer.out.byte(')');
             }
@@ -3859,7 +4049,10 @@ pub fn Ruleutils(comptime config: types.Config) type {
             defer printer.out.floor = floor;
             var attname: ?[]const u8 = null;
             var scratch: Name = .{};
-            if (n.kind == .column) {
+            if (n.kind == .column and n.star) {
+                // A whole-row Var has no attname (get_variable).
+                try printer.exprTop(id, true);
+            } else if (n.kind == .column) {
                 try printer.variable(n, &scratch);
                 attname = scratch.slice();
             } else {
@@ -3872,7 +4065,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     name_buffer = self.ident(written);
                     break :blk name_buffer.slice();
                 }
-                if (n.kind == .column) break :blk attname.?;
+                if (attname) |written| if (n.kind == .column) break :blk written;
                 break :blk self.figureColname(id, &name_buffer);
             };
             if (!self.is_return and colname.len != 0 and (attname == null or !std.mem.eql(u8, attname.?, colname))) {

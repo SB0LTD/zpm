@@ -7347,7 +7347,9 @@ pub fn Parser(comptime config: types.Config) type {
                 try self.expectSymbol(.rparen);
                 self.pool.complex = true;
                 const at: usize = if (op_at != 0) op_at - 1 else 0;
-                value = try self.pool.add(.{ .kind = .in_subquery, .op = comparison_op, .negated = all, .a = left, .integer = inner, .text = .{ .start = at, .end = at, .len = 0 } });
+                // `boolean`: written `<> ALL` (stored as NOT = ANY, which
+                // NOT IN is too; ruleutils prints the written form).
+                value = try self.pool.add(.{ .kind = .in_subquery, .op = comparison_op, .negated = all, .boolean = all and op == .ne, .a = left, .integer = inner, .text = .{ .start = at, .end = at, .len = 0 } });
             } else {
                 const array = try self.expression();
                 try self.expectSymbol(.rparen);

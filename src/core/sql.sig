@@ -6799,9 +6799,12 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
-        fn body(self: *Self, slot: u16, original: []const u8, parsed: *const A.Statement, snap: Snapshot, result: *Result, execution_options: BodyOptions) Error!void {
+        fn body(self: *Self, slot: u16, original: []const u8, parsed: *const A.Statement, statement_snap: Snapshot, result: *Result, execution_options: BodyOptions) Error!void {
             // Each wide frame on the nesting chain checks the stack.
             try stack_guard.check();
+            // A view's ALSO rule actions before the automatic update move it
+            // to a new command id (afterRuleActions).
+            var snap = statement_snap;
             const mode = execution_options.mode;
             const explain = execution_options.explain;
             self.workspace.query.read_stats = .{};
@@ -6922,7 +6925,10 @@ pub fn Database(comptime config: Config) type {
                     // EXPLAIN plans the automatic update alone.
                     if (explain == null and self.anyRuleFor(view, event, snap)) {
                         const returns = parsed.* == .insert and (parsed.insert.returning.targets.len != 0 or parsed.insert.conflict != null);
-                        if (event == tg.tg_insert and !returns) also_after = view else try self.viewModify(slot, original, parsed, snap, mode, view, true);
+                        if (event == tg.tg_insert and !returns) also_after = view else {
+                            try self.viewModify(slot, original, parsed, snap, mode, view, true);
+                            snap = self.afterRuleActions(slot, true, snap);
+                        }
                     }
                 }
                 var base_role: ?u32 = null;
@@ -7065,6 +7071,8 @@ pub fn Database(comptime config: Config) type {
             // RETURNING rows an INSTEAD rule's action produced (RuleReturn).
             var rule_staged: ViewStaging = .{};
             var rule_returned = false;
+            // The snapshot the statement itself ran under (afterRuleActions).
+            var ran_snap = snap;
             const affected: usize = switch (bound.*) {
                 .noop => 0,
                 .create_table => |create| blk: {
@@ -7189,9 +7197,11 @@ pub fn Database(comptime config: Config) type {
                         rule_returned = update_returns;
                         break :blk instead_affected;
                     }
-                    try self.statementTriggersOf(update.table, routine_catalog.tg_before, &.{routine_catalog.tg_update}, &update.values, snap);
-                    const affected = try self.updateRows(slot, source, update, snap);
-                    try self.afterEvents(slot, update.table, &update.values, &.{routine_catalog.tg_update}, snap);
+                    const original = self.afterRuleActions(slot, actions, snap);
+                    ran_snap = original;
+                    try self.statementTriggersOf(update.table, routine_catalog.tg_before, &.{routine_catalog.tg_update}, &update.values, original);
+                    const affected = try self.updateRows(slot, source, update, original);
+                    try self.afterEvents(slot, update.table, &update.values, &.{routine_catalog.tg_update}, original);
                     break :blk affected;
                 },
                 .delete => |*delete| blk: {
@@ -7210,9 +7220,11 @@ pub fn Database(comptime config: Config) type {
                         rule_returned = delete_returns;
                         break :blk instead_affected;
                     }
-                    try self.statementTriggers(delete.table, routine_catalog.tg_before, &.{routine_catalog.tg_delete}, snap);
-                    const affected = try self.deleteRows(slot, source, delete, snap);
-                    try self.afterEvents(slot, delete.table, null, &.{routine_catalog.tg_delete}, snap);
+                    const original = self.afterRuleActions(slot, actions, snap);
+                    ran_snap = original;
+                    try self.statementTriggers(delete.table, routine_catalog.tg_before, &.{routine_catalog.tg_delete}, original);
+                    const affected = try self.deleteRows(slot, source, delete, original);
+                    try self.afterEvents(slot, delete.table, null, &.{routine_catalog.tg_delete}, original);
                     break :blk affected;
                 },
                 .truncate => |*truncate| blk: {
@@ -7380,8 +7392,8 @@ pub fn Database(comptime config: Config) type {
             }
             switch (bound.*) {
                 .insert => |*insert| if (insert.returning.count != 0) try self.returnRows(slot, source, &insert.returning, insert.table, insert.plan == ast.none, result.cells.len, snap, null, if (insert.conflict.action == .update) .upsert else .insert),
-                .update => |*update| if (update.returning.count != 0) try self.returnRows(slot, source, &update.returning, update.table, true, result.cells.len, snap, .{ .root = update.from, .offsets = &update.offsets, .where = update.where }, .any),
-                .delete => |*delete| if (delete.returning.count != 0) try self.returnRows(slot, source, &delete.returning, delete.table, true, result.cells.len, snap, .{ .root = delete.using, .offsets = &delete.offsets, .where = delete.where }, .delete),
+                .update => |*update| if (update.returning.count != 0) try self.returnRows(slot, source, &update.returning, update.table, true, result.cells.len, ran_snap, .{ .root = update.from, .offsets = &update.offsets, .where = update.where }, .any),
+                .delete => |*delete| if (delete.returning.count != 0) try self.returnRows(slot, source, &delete.returning, delete.table, true, result.cells.len, ran_snap, .{ .root = delete.using, .offsets = &delete.offsets, .where = delete.where }, .delete),
                 .merge => |*merge| if (merge.returning.count != 0) {
                     var returned: Returned = .{ .count = merge.returning.count, .rows = self.merge_rows, .base = self.merge_base };
                     @memcpy(returned.names[0..returned.count], merge.returning.names[0..returned.count]);
@@ -23781,9 +23793,23 @@ pub fn Database(comptime config: Config) type {
         /// every collected condition TRUE (44000 for FALSE or NULL, as
         /// PostgreSQL's ExecWithCheckOptions), after its constraints.
         fn viewChecks(self: *Self, ctx: *const E.Context, table_slot: usize, cells: *const E.Row) Error!void {
-            if (self.workspace.view_check_count == 0 or table_slot != self.workspace.view_check_table) return;
+            if (self.workspace.view_check_count == 0) return;
+            const base = self.workspace.view_check_table;
+            // A row routed to a partition of the view's partitioned base:
+            // the conditions (and the failing row) read the base's column
+            // numbering (ExecWithCheckOptions after tuple routing maps the
+            // row back to the root's row type).
+            var base_cells: E.Row = undefined;
+            var row = cells;
+            if (table_slot != base) {
+                if (self.tables[base].relkind != 'p' or !self.descends(table_slot, base)) return;
+                if (sameLayout(&self.tables[table_slot], &self.tables[base])) {
+                    base_cells = cells.*;
+                } else remapRow(&self.tables[table_slot], &self.tables[base], cells, &base_cells);
+                row = &base_cells;
+            }
             var sub = ctx.*;
-            sub.row = cells;
+            sub.row = row;
             // Inner views' conditions first (rewriteTargetView prepends them).
             var at = self.workspace.view_check_count;
             while (at > 0) {
@@ -23793,7 +23819,7 @@ pub fn Database(comptime config: Config) type {
                 if (verdict != .boolean or !verdict.boolean) {
                     const view = &self.tables[self.workspace.view_check_views[at]];
                     _ = self.raiseWith(error.WithCheckOptionViolation).message("new row violates check option for view \"{s}\"", .{view.name.slice()});
-                    D.failingRow(&self.messages, &self.session, &self.tables[table_slot], cells, sub.modified_columns);
+                    D.failingRow(&self.messages, &self.session, &self.tables[base], row, sub.modified_columns);
                     return error.WithCheckOptionViolation;
                 }
             }
@@ -49429,17 +49455,25 @@ pub fn Database(comptime config: Config) type {
                 const builder = self.raiseWith(error.InvalidObjectDefinition).message("statement trigger's WHEN condition cannot reference column values", .{});
                 return (if (Place.of(at, offset)) |place| builder.position(place) else builder).raise();
             };
-            var frame: R.Frame = .{};
-            frame.variables.record_table = &self.tables[table_index];
-            frame.variables.node_low = mark.len;
-            frame.variables.node_high = pool.len;
-            var context = self.bindContext(text, .standard, self.routine_snap);
-            context.plans = null;
-            context.variables = &frame.variables;
-            const column: V.Column = .{ .data_type = .boolean };
-            _ = try B.bindRoutineExpression(&context, id, &column);
             var uses_new = false;
             var uses_old = false;
+            // A rule qualification may read other relations (transformRuleStmt
+            // allows sublinks; applyRuleActions runs it as `SELECT expr` with
+            // NEW / OLD). Its NEW / OLD references are the written ones.
+            if (!trigger and whereHasSubquery(pool, id)) {
+                uses_new = first_new != null;
+                uses_old = first_old != null;
+            } else {
+                var frame: R.Frame = .{};
+                frame.variables.record_table = &self.tables[table_index];
+                frame.variables.node_low = mark.len;
+                frame.variables.node_high = pool.len;
+                var context = self.bindContext(text, .standard, self.routine_snap);
+                context.plans = null;
+                context.variables = &frame.variables;
+                const column: V.Column = .{ .data_type = .boolean };
+                _ = try B.bindRoutineExpression(&context, id, &column);
+            }
             for (pool.nodes[mark.len..pool.len]) |*n| {
                 if (n.kind != .function or n.func != .routine_param) continue;
                 if (n.relation == 1) uses_new = true;
@@ -49643,6 +49677,10 @@ pub fn Database(comptime config: Config) type {
                 frame.old = if (old != null) &old_copy else null;
                 const column: V.Column = .{ .data_type = .boolean };
                 const text = rule.where.slice();
+                // A qualification reading tables runs as a statement nested
+                // in this one (it must not take the statement's workspace).
+                self.routine_nested += 1;
+                defer self.routine_nested -= 1;
                 const cell = try self.routineEvaluate(&frame, text, 0, text.len, &column);
                 if (cell == .boolean and cell.boolean) return true;
             }
@@ -50125,6 +50163,18 @@ pub fn Database(comptime config: Config) type {
             return true;
         }
 
+        /// The snapshot an UPDATE / DELETE runs under after its rule
+        /// actions: when an action statement ran, a new command id over the
+        /// same data snapshot (PortalRunMulti's CommandCounterIncrement
+        /// between the rewritten queries), so the original statement sees
+        /// and changes the rows the actions wrote.
+        fn afterRuleActions(self: *Self, slot: u16, actions: bool, snap: Snapshot) Snapshot {
+            const tx = &self.txs[slot];
+            if (!actions or tx.cid == snap.cid or tx.epoch != snap.epoch) return snap;
+            tx.cid +%= 1;
+            return .{ .csn = snap.csn, .slot = snap.slot, .epoch = snap.epoch, .cid = tx.cid };
+        }
+
         fn ruleLeave(self: *Self) void {
             self.rule_active_len -= 1;
         }
@@ -50186,6 +50236,9 @@ pub fn Database(comptime config: Config) type {
                     frame.old = if (old != null) &old_copy else null;
                     const column: V.Column = .{ .data_type = .boolean };
                     const where = rule.where.slice();
+                    // Nested, as ruleSkips's.
+                    self.routine_nested += 1;
+                    defer self.routine_nested -= 1;
                     const cell = try self.routineEvaluate(&frame, where, 0, where.len, &column);
                     if (cell != .boolean or !cell.boolean) continue;
                 }
