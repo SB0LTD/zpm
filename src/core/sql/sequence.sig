@@ -57,6 +57,9 @@ pub const Spec = struct {
     cycle: bool = false,
     /// Values a session preallocates per fetch (CACHE; PostgreSQL seqcache).
     cache: i64 = 1,
+    /// relpersistence set on the sequence itself ('u' / 'p'; 0: an owned
+    /// sequence follows its table, a standalone one is logged).
+    persistence: u8 = 0,
 };
 
 fn typeBounds(oid: u32) Error![2]i64 {

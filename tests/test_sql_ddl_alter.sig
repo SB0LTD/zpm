@@ -1802,12 +1802,37 @@ fn round16Partitions() !void {
     // identity.sql: an identity sequence of an unlogged table is unlogged.
     try run("CREATE UNLOGGED TABLE iu (a int GENERATED ALWAYS AS IDENTITY)");
     try expect("SELECT relname, relpersistence FROM pg_class WHERE relname LIKE 'iu%' ORDER BY 1", "iu|u;iu_a_seq|u");
+    // identity.sql / sequence.sql: ALTER SEQUENCE SET LOGGED | UNLOGGED
+    // and CREATE UNLOGGED SEQUENCE set the sequence's own relpersistence.
+    try run("ALTER SEQUENCE iu_a_seq SET LOGGED");
+    try run("CREATE UNLOGGED SEQUENCE su");
+    try run("CREATE SEQUENCE sl");
+    try run("ALTER SEQUENCE sl SET UNLOGGED");
+    const seq_persistence = "SELECT relname, relpersistence FROM pg_class WHERE relname IN ('iu', 'iu_a_seq', 'su', 'sl') ORDER BY 1";
+    try expect(seq_persistence, "iu|u;iu_a_seq|p;sl|u;su|u");
     // MERGE ... INSERT OVERRIDING SYSTEM | USER VALUE (identity.sql).
     try run("CREATE TABLE im (a int GENERATED ALWAYS AS IDENTITY, b text)");
     try run("MERGE INTO im t USING (SELECT 30 AS s_a, 'm' AS s_b) s ON t.a = s.s_a WHEN NOT MATCHED THEN INSERT (a, b) OVERRIDING USER VALUE VALUES (s.s_a, s.s_b)");
     try run("MERGE INTO im t USING (SELECT 30 AS s_a, 'm' AS s_b) s ON t.a = s.s_a WHEN NOT MATCHED THEN INSERT (a, b) OVERRIDING SYSTEM VALUE VALUES (s.s_a, s.s_b)");
     try expect("SELECT a, b FROM im ORDER BY a", "1|m;30|m");
-    try sameState(&.{ nn, "SELECT a, b FROM im ORDER BY a", "SELECT relname FROM pg_class WHERE relname LIKE 'p%' ORDER BY 1", "SELECT proname FROM pg_proc WHERE proname = 'retset'" });
+    try sameState(&.{ nn, seq_persistence, "SELECT a, b FROM im ORDER BY a", "SELECT relname FROM pg_class WHERE relname LIKE 'p%' ORDER BY 1", "SELECT proname FROM pg_proc WHERE proname = 'retset'" });
+}
+
+/// Round 17 (ddl lane).
+fn round17Ddl() !void {
+    reset();
+    // alter_table.sql: a tid column (ADD COLUMN l tid).
+    try run("CREATE TABLE tidcol (a int)");
+    try run("ALTER TABLE tidcol ADD COLUMN l tid");
+    try run("INSERT INTO tidcol VALUES (1, '(1,1)')");
+    try expect("SELECT a, l, pg_typeof(l) FROM tidcol", "1|(1,1)|tid");
+    try sameState(&.{"SELECT a, l FROM tidcol"});
+    // alter_table.sql: a whole-row reference in USING (0A000).
+    try run("CREATE TABLE test_type_diff2 (int_four int4)");
+    try rejectsSaying("ALTER TABLE test_type_diff2 ALTER COLUMN int_four TYPE int4 USING (pg_column_size(test_type_diff2))", error.UnsupportedStatement,
+        "cannot convert whole-row table reference", "USING expression contains a whole-row table reference.",
+        "SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'test_type_diff2'::regclass AND attnum = 1", "integer");
+    try run("ALTER TABLE test_type_diff2 ALTER COLUMN int_four TYPE int8 USING int_four::int8");
 }
 
 pub fn main() !void {
@@ -1842,5 +1867,6 @@ pub fn main() !void {
     try partitionedKeysAdded();
     try addColumnSerialAndKeys();
     try round16Partitions();
+    try round17Ddl();
     std.debug.print("contract-sql-ddl-alter: {d} assertions, {d} records replayed\n", .{ assertions, records_applied });
 }

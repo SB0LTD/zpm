@@ -428,7 +428,9 @@ pub fn Binder(comptime config: types.Config) type {
         /// sequence's current state when it runs).
         pub const AlterSequence = struct { slot: usize, options: sequence.Options, ownership: ?sequence.Ownership = null,
             /// RENAME TO (RenameRelation on a sequence).
-            rename: ?V.Name = null };
+            rename: ?V.Name = null,
+            /// SET LOGGED 'p' | SET UNLOGGED 'u' (0: unchanged).
+            persistence: u8 = 0 };
 
         pub const CreateSequence = struct { name: V.Name, namespace: u32, spec: sequence.Spec, ownership: sequence.Ownership = .{} };
 
@@ -9682,6 +9684,29 @@ pub fn Binder(comptime config: types.Config) type {
                 return Raise.at(context, base, error.GroupingError, callStart(n), "aggregate functions are not allowed in column generation expressions", .{});
             if (setReturningName(name.slice()))
                 return Raise.at(context, base, error.UnsupportedStatement, callStart(n), "set-returning functions are not allowed in column generation expressions", .{});
+        }
+
+        /// A whole-row reference to `table` in an unbound expression: its
+        /// bare name where no column has it, or `table.*` (round 17 ddl).
+        fn usingWholeRow(context: *const Context, id: u16, table: *const S.Table) bool {
+            if (id == none) return false;
+            const n = context.node(id);
+            if (n.kind == .column and n.name.len != 0) {
+                const name = toName(context, n.name);
+                if (n.qualifier.len == 0 and types.same(name.slice(), table.name.slice())) {
+                    for (table.columns[0..table.column_count]) |*column| {
+                        if (types.same(column.name.slice(), name.slice())) break;
+                    } else return true;
+                }
+            }
+            if (n.star and n.qualifier.len != 0 and types.same(toName(context, n.qualifier).slice(), table.name.slice())) return true;
+            if (usingWholeRow(context, n.a, table) or usingWholeRow(context, n.c, table)) return true;
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = context.node(item).next) if (usingWholeRow(context, item, table)) return true;
+                return false;
+            }
+            return usingWholeRow(context, n.b, table);
         }
 
         fn generatedSubqueries(context: *const Context, id: u16) Error!void {
@@ -25711,7 +25736,8 @@ pub fn Binder(comptime config: types.Config) type {
                         return described;
                     }
                     if (create.options.unknown_type_len != 0) try sequenceTypeExists(context, create.options);
-                    const spec = try sequence.resolveDescribed(create.options, context.report, false);
+                    var spec = try sequence.resolveDescribed(create.options, context.report, false);
+                    spec.persistence = create.persistence;
                     const ownership: sequence.Ownership = if (create.owned_by) |*owned_by| try sequenceOwnership(context, owned_by, namespace) else .{};
                     return setBound(bound, .create_sequence, .{ .name = name, .namespace = namespace, .spec = spec, .ownership = ownership });
                 },
@@ -26104,7 +26130,7 @@ pub fn Binder(comptime config: types.Config) type {
                         };
                         return fail(context, error.WrongObjectType).message("cannot open relation \"{s}\"", .{context.tables[found.slot].name.slice()}).detail("This operation is not supported for {s}.", .{noun}).raise();
                     }
-                    var sequence_binding: AlterSequence = .{ .slot = found.slot, .options = alter.options };
+                    var sequence_binding: AlterSequence = .{ .slot = found.slot, .options = alter.options, .persistence = alter.persistence };
                     if (alter.rename) |ident| sequence_binding.rename = toName(context, ident);
                     if (alter.owned_by) |*owned_by| sequence_binding.ownership = try sequenceOwnership(context, owned_by, null);
                     return setBound(bound, .alter_sequence, sequence_binding);
@@ -26762,6 +26788,9 @@ pub fn Binder(comptime config: types.Config) type {
                 const parsed = try P.parseExpression(sub.source, context.pool);
                 // "cannot use subquery in transform expression" (0A000).
                 try generatedSubqueries(&sub, parsed);
+                // ATPrepAlterColumnType: no whole-row reference (0A000).
+                if (usingWholeRow(&sub, parsed, entry)) return fail(context, error.UnsupportedStatement).message("cannot convert whole-row table reference", .{})
+                    .detail("USING expression contains a whole-row table reference.", .{}).raise();
                 const scope = tableScope(&sub, index);
                 // Aggregates (42803) and window functions (42P20) fail here.
                 try typeExpr(&sub, &scope, parsed);

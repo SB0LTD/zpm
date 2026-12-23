@@ -24,8 +24,9 @@
 //!     5 delete        oid u32, rowid u64
 //!     6 catalog_counters next_oid u32, count u8, (oid u32, next_rowid u64)*
 //!     7 create_sequence oid u32, name, type_oid u32, increment i64, min i64,
-//!                     max i64, start i64, cycle u8, owner table oid u32 (0
-//!                     none), owner column u8
+//!                     max i64, start i64, cycle u8 (bit 0 CYCLE; bits 1-2
+//!                     the sequence's own persistence, round 17: 1 logged, 2
+//!                     unlogged), owner table oid u32 (0 none), owner column u8
 //!     8 drop_sequence oid u32
 //!     9 sequence      oid u32, last_value i64, is_called u8 (log-ahead value)
 //!    (10 stays unassigned: existing contracts use it as the unknown-op probe)
@@ -1086,7 +1087,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
             try writer.int(i64, seq.spec.min);
             try writer.int(i64, seq.spec.max);
             try writer.int(i64, seq.spec.start);
-            try writer.int(u8, @intFromBool(seq.spec.cycle));
+            try writer.int(u8, cycleByte(seq.spec));
             try writer.int(u32, seq.owner);
             try writer.number(wide, seq.owner_column);
             if (scoped or seq.spec.cache != 1) try writer.int(i64, seq.spec.cache);
@@ -1115,7 +1116,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
             try writer.int(i64, seq.spec.min);
             try writer.int(i64, seq.spec.max);
             try writer.int(i64, seq.spec.start);
-            try writer.int(u8, @intFromBool(seq.spec.cycle));
+            try writer.int(u8, cycleByte(seq.spec));
             try writer.int(i64, seq.spec.cache);
             try writer.int(i64, seq.last_value);
             try writer.int(u8, @intFromBool(seq.is_called));
@@ -1790,8 +1791,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
             out.spec.max = try reader.int(i64);
             out.spec.start = try reader.int(i64);
             const cycle = try reader.int(u8);
-            if (cycle > 1) return error.InvalidChangeRecord;
-            out.spec.cycle = cycle == 1;
+            if (!validCycleByte(cycle)) return error.InvalidChangeRecord;
+            setCycleByte(&out.spec, cycle);
             out.owner = try reader.int(u32);
             out.owner_column = std.math.cast(Column, try reader.number(wide)) orelse return error.ChangeRecordConflict;
             if (tag == @intFromEnum(Op.create_sequence_cached)) {
@@ -1813,6 +1814,31 @@ pub fn ChangeLog(comptime config: types.Config) type {
             return out;
         }
 
+        /// The cycle byte of ops 7, 13, 14 and their kin: bit 0 CYCLE; bits
+        /// 1-2 the sequence's own persistence (round 17, additive: 1 logged,
+        /// 2 unlogged, 0 none set).
+        fn cycleByte(spec: sequence.Spec) u8 {
+            const persistence: u8 = switch (spec.persistence) {
+                'p' => 1,
+                'u' => 2,
+                else => 0,
+            };
+            return @as(u8, @intFromBool(spec.cycle)) | (persistence << 1);
+        }
+
+        fn validCycleByte(byte: u8) bool {
+            return byte & ~@as(u8, 7) == 0 and byte >> 1 != 3;
+        }
+
+        fn setCycleByte(spec: *sequence.Spec, byte: u8) void {
+            spec.cycle = byte & 1 == 1;
+            spec.persistence = switch (byte >> 1) {
+                1 => 'p',
+                2 => 'u',
+                else => 0,
+            };
+        }
+
         fn validSpec(spec: sequence.Spec) bool {
             return (spec.type_oid == 20 or spec.type_oid == 21 or spec.type_oid == 23) and spec.increment != 0 and spec.min < spec.max and
                 spec.start >= spec.min and spec.start <= spec.max and spec.cache >= 1;
@@ -1832,8 +1858,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
             out.spec.cache = try reader.int(i64);
             out.last_value = try reader.int(i64);
             const called = try reader.int(u8);
-            if (cycle > 1 or called > 1 or !validSpec(out.spec)) return error.InvalidChangeRecord;
-            out.spec.cycle = cycle == 1;
+            if (!validCycleByte(cycle) or called > 1 or !validSpec(out.spec)) return error.InvalidChangeRecord;
+            setCycleByte(&out.spec, cycle);
             out.is_called = called == 1;
             if (out.last_value < out.spec.min or out.last_value > out.spec.max) return error.InvalidChangeRecord;
             return out;

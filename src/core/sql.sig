@@ -7298,7 +7298,7 @@ pub fn Database(comptime config: Config) type {
                     break :blk 0;
                 },
                 .alter_sequence => |*alter| blk: {
-                    try self.alterSequenceNamed(slot, alter.slot, alter.options, alter.ownership, alter.rename, snap);
+                    try self.alterSequenceNamed(slot, alter.slot, alter.options, alter.ownership, alter.rename, alter.persistence, snap);
                     break :blk 0;
                 },
                 .create_schema => |*create| blk: {
@@ -7911,8 +7911,9 @@ pub fn Database(comptime config: Config) type {
                 try B.bindFlaggedChecks(&context, destination, &flags, &checks);
                 try D.checkRow(ctx, target_table, &checks, cells);
             }
-            // The old row leaves its partition (referencing rows see a delete).
-            try self.referencedChange(slot, update.table, old_cells, null, snap);
+            // The old row leaves its partition: the root's foreign keys see
+            // an update, the source's own ones a delete.
+            try self.movedReferences(slot, update.table, root, if (inserted) destination else null, old_cells, cells, snap);
             if (self.tables[update.table].versions[old].hasDeletion()) return true;
             try self.placeDelete(slot, update.table, old, snap);
             if (!inserted) return false;
@@ -27613,14 +27614,14 @@ pub fn Database(comptime config: Config) type {
         /// waits for it (PostgreSQL's lock); abort discards the copy. The
         /// own session forgets its cached values.
         fn alterSequence(self: *Self, slot: u16, index: usize, options: sequence_module.Options, ownership: ?sequence_module.Ownership, snap: Snapshot) Error!void {
-            return self.alterSequenceNamed(slot, index, options, ownership, null, snap);
+            return self.alterSequenceNamed(slot, index, options, ownership, null, 0, snap);
         }
 
         /// alterSequence with RENAME TO (RenameRelation): the copy takes the
         /// new name; a relation or composite type of that name in the
         /// sequence's schema is 42P07.
-        fn alterSequenceNamed(self: *Self, slot: u16, index: usize, options: sequence_module.Options, ownership: ?sequence_module.Ownership, rename: ?Name, snap: Snapshot) Error!void {
-            return self.alterSequenceIn(slot, index, options, ownership, rename, null, snap);
+        fn alterSequenceNamed(self: *Self, slot: u16, index: usize, options: sequence_module.Options, ownership: ?sequence_module.Ownership, rename: ?Name, persistence: u8, snap: Snapshot) Error!void {
+            return self.alterSequenceIn(slot, index, options, ownership, rename, null, persistence, snap);
         }
 
         /// AlterTableNamespace / AlterSeqNamespaces: the sequences a table
@@ -27632,7 +27633,7 @@ pub fn Database(comptime config: Config) type {
                 if (!seq.live or seq.owner != table_oid or seq.dead_csn != 0 or seq.namespace == namespace) continue;
                 if (seq.pending_create and seq.creator != slot) continue;
                 if (seq.pending_drop and seq.creator == slot) continue;
-                try self.alterSequenceIn(slot, index, .{}, null, null, namespace, snap);
+                try self.alterSequenceIn(slot, index, .{}, null, null, namespace, 0, snap);
             }
         }
 
@@ -27659,7 +27660,7 @@ pub fn Database(comptime config: Config) type {
 
         /// alterSequenceNamed, optionally into another schema (`namespace`):
         /// a relation or composite type of its name there is 42P07.
-        fn alterSequenceIn(self: *Self, slot: u16, index: usize, options: sequence_module.Options, ownership: ?sequence_module.Ownership, rename: ?Name, namespace: ?u32, snap: Snapshot) Error!void {
+        fn alterSequenceIn(self: *Self, slot: u16, index: usize, options: sequence_module.Options, ownership: ?sequence_module.Ownership, rename: ?Name, namespace: ?u32, persistence: u8, snap: Snapshot) Error!void {
             const tx = &self.txs[slot];
             const seq = &self.seqs[index];
             if (namespace) |to_namespace| {
@@ -27696,7 +27697,9 @@ pub fn Database(comptime config: Config) type {
                 if (self.catalog.findIn(seq.namespace, name.slice(), latest) != null or self.catalog_objects.byName(.composite_type, seq.namespace, name.slice(), latest) != null)
                     return self.raiseWith(error.TableExists).message("relation \"{s}\" already exists", .{name.slice()}).raise();
             }
-            const altered = try sequence_module.alterDescribed(seq.spec, seq.last_value, options, self.messageReport(), false);
+            var altered = try sequence_module.alterDescribed(seq.spec, seq.last_value, options, self.messageReport(), false);
+            // ALTER SEQUENCE SET LOGGED | UNLOGGED (AT_SetLogged).
+            if (persistence != 0) altered.spec.persistence = persistence;
             if (ownership) |dependency| {
                 var latest = snap;
                 latest.csn = self.csn;
@@ -30850,7 +30853,8 @@ pub fn Database(comptime config: Config) type {
                                 // An identity or serial sequence follows its
                                 // table's persistence (CREATE UNLOGGED TABLE,
                                 // ALTER TABLE SET [UN]LOGGED; round 16).
-                                .unlogged = seq.owner != 0 and self.unloggedTable(seq.owner) }),
+                                // ALTER SEQUENCE SET [UN]LOGGED overrides it.
+                                .unlogged = if (seq.spec.persistence != 0) seq.spec.persistence == 'u' else seq.owner != 0 and self.unloggedTable(seq.owner) }),
                         .pg_sequence => try sink.add(&.{ intCell(seq.oid), intCell(seq.spec.type_oid), intCell(seq.spec.start), intCell(seq.spec.increment), intCell(seq.spec.max), intCell(seq.spec.min), intCell(seq.spec.cache), boolCell(seq.spec.cycle) }),
                         else => {},
                     }
@@ -37332,6 +37336,61 @@ pub fn Database(comptime config: Config) type {
         /// live writers are waited for; nothing is written before every wait
         /// of this row has passed (a resumed statement re-runs it).
         fn referencedChange(self: *Self, slot: u16, table_index: usize, old: *const E.Row, new: ?*const E.Row, snap: Snapshot) Error!void {
+            return self.referencedChangeScoped(slot, table_index, old, new, false, snap);
+        }
+
+        /// ExecCrossPartitionUpdateForeignKey (round 17, ddl lane): a row an
+        /// UPDATE moves from partition `source` to `destination` (null: a
+        /// BEFORE INSERT trigger dropped the new row) under the statement's
+        /// target `root`. A foreign key into an ancestor between them is
+        /// 0A000; one into the source itself sees a delete; the keys of
+        /// `root` and its ancestors see an update of `root`'s row (their
+        /// clones' delete events on the source are skipped, as
+        /// AfterTriggerSaveEvent does for a cross-partition update).
+        noinline fn movedReferences(self: *Self, slot: u16, source: usize, root: usize, destination: ?usize, old: *const E.Row, new: *const E.Row, snap: Snapshot) Error!void {
+            if (self.txs[slot].fk_replica) return;
+            var current = source;
+            for (0..config.tables) |_| {
+                const table = &self.tables[current];
+                if (table.parent == 0 or table.partition.bound == .none) break;
+                const parent_index = self.visibleTableSlot(table.parent, snap) orelse break;
+                if (parent_index == root) break;
+                if (self.referencedDirectly(self.tables[parent_index].oid, snap)) {
+                    const ancestor = self.tables[parent_index].name.slice();
+                    const top = self.tables[root].name.slice();
+                    return self.raiseWith(error.UnsupportedStatement).message("cannot move tuple across partitions when a non-root ancestor of the source partition is directly referenced in a foreign key", .{})
+                        .detail("A foreign key points to ancestor \"{s}\" but not the root ancestor \"{s}\".", .{ ancestor, top })
+                        .hint("Consider defining the foreign key on table \"{s}\".", .{top}).raise();
+                }
+                current = parent_index;
+            }
+            try self.referencedChangeScoped(slot, source, old, null, true, snap);
+            const moved_to = destination orelse return;
+            var old_root: E.Row = undefined;
+            var new_root: E.Row = undefined;
+            remapRow(&self.tables[source], &self.tables[root], old, &old_root);
+            remapRow(&self.tables[moved_to], &self.tables[root], new, &new_root);
+            try self.referencedChangeScoped(slot, root, &old_root, &new_root, false, snap);
+        }
+
+        /// Whether a live, enforced foreign key references table `oid`
+        /// itself (not through a partitioned ancestor).
+        fn referencedDirectly(self: *const Self, oid: u32, snap: Snapshot) bool {
+            var relations: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(snap, &relations);
+            for (relations[0..count]) |found| {
+                if (found.kind == 'S') continue;
+                const child = &self.tables[found.slot];
+                for (child.constraints[0..child.constraint_count]) |*constraint| {
+                    if (constraint.kind == .foreign and !constraint.not_enforced and constraint.ref_oid == oid) return true;
+                }
+            }
+            return false;
+        }
+
+        /// `own_only`: only the foreign keys that reference the table itself
+        /// (not its partitioned ancestors').
+        fn referencedChangeScoped(self: *Self, slot: u16, table_index: usize, old: *const E.Row, new: ?*const E.Row, own_only: bool, snap: Snapshot) Error!void {
             // session_replication_role = replica: no check, no action.
             if (self.txs[slot].fk_replica) return;
             const parent = &self.tables[table_index];
@@ -37350,7 +37409,7 @@ pub fn Database(comptime config: Config) type {
                     var old_row = old;
                     var new_row = new;
                     if (constraint.ref_oid != parent.oid) {
-                        if (!self.partitionOf(table_index, constraint.ref_oid, snap)) continue;
+                        if (own_only or !self.partitionOf(table_index, constraint.ref_oid, snap)) continue;
                         const ancestor = &self.tables[self.visibleTableSlot(constraint.ref_oid, snap) orelse continue];
                         remapRow(parent, ancestor, old, &old_mapped);
                         old_row = &old_mapped;
@@ -37552,7 +37611,7 @@ pub fn Database(comptime config: Config) type {
                 try D.checkRow(&ctx, target_table, &checks, &cells);
                 var row_scratch: S.VersionRowScratch = undefined;
                 const old_cells = S.borrowVersionRow(child, goal, &row_scratch);
-                try self.referencedChange(slot, child_index, old_cells, null, snap);
+                try self.movedReferences(slot, child_index, root, destination, old_cells, &cells, snap);
                 if (child.versions[goal].hasDeletion()) return true;
                 try self.placeDelete(slot, child_index, goal, snap);
                 if (target_table.primary_column) |column| switch (S.primaryKeyCheck(target_table, &cells[column], 0xffffffff, snap)) {
@@ -37695,10 +37754,23 @@ pub fn Database(comptime config: Config) type {
             var new_scratch: S.VersionRowScratch = undefined;
             if (!tx.active or !(tx.deferred_checks or (statement_end and tx.statement_checks))) return;
             const snap: Snapshot = .{ .csn = self.csn, .slot = slot, .epoch = tx.epoch, .cid = tx.cid +% 1 };
-            for (tx.writes[start..tx.write_len]) |entry| {
+            for (tx.writes[start..tx.write_len], start..) |entry, position| {
                 if (entry.kind != .insert and entry.kind != .update and entry.kind != .delete) continue;
                 const table = &self.tables[entry.table];
                 if (!table.live or table.pending_drop) continue;
+                // A row an UPDATE moved to another partition (moveRow: the
+                // delete, then its insert): the keys of the partitioned
+                // tables holding both see an update of their row.
+                if (entry.kind == .delete and !entry.fk_replica and position + 1 < tx.write_len) {
+                    const next = tx.writes[position + 1];
+                    if (next.kind == .insert and next.table != entry.table and self.writeCid(next) == self.writeCid(entry)) {
+                        const destination = &self.tables[next.table];
+                        if (destination.live and destination.partition.bound != .none and table.partition.bound != .none) {
+                            try self.deferredParentMoved(slot, table, S.borrowVersionRow(table, entry.old, &row_scratch), destination, S.borrowVersionRow(destination, next.new, &new_scratch), immediate_only, statement_end, snap);
+                            continue;
+                        }
+                    }
+                }
                 // The referenced side first: PostgreSQL's RI triggers fire
                 // in name order, RI_ConstraintTrigger_a_ (the key's) before
                 // RI_ConstraintTrigger_c_ (the reference's check). A row
@@ -37772,12 +37844,49 @@ pub fn Database(comptime config: Config) type {
                             new_row = &new_mapped;
                         }
                     }
-                    try self.deferredParentConstraint(slot, table, referenced, child, constraint, position, old_row, new_row, immediate_only, statement_end, snap);
+                    try self.deferredParentConstraint(slot, table, referenced, child, constraint, position, old_row, new_row, false, immediate_only, statement_end, snap);
                 }
             }
         }
 
-        fn deferredParentConstraint(self: *Self, slot: u16, table: *const S.Table, referenced: *const S.Table, child: *const S.Table, constraint: *const S.Constraint, position: usize, old: *const E.Row, new: ?*const E.Row, immediate_only: bool, statement_end: bool, snap: Snapshot) Error!void {
+        /// deferredParent for a row an UPDATE moved from partition `table`
+        /// to partition `destination` (round 17, ddl lane): a foreign key
+        /// into `table` itself sees the delete; one into a partitioned table
+        /// holding both sees an update of its row and reports that table and
+        /// its own constraint (the root's RI trigger, not the clone's).
+        fn deferredParentMoved(self: *Self, slot: u16, table: *const S.Table, old: *const E.Row, destination: *const S.Table, new: *const E.Row, immediate_only: bool, statement_end: bool, snap: Snapshot) Error!void {
+            const own_slot = self.tableSlotOf(table);
+            const destination_slot = self.tableSlotOf(destination);
+            var relations: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(snap, &relations);
+            for (relations[0..count]) |found| {
+                if (found.kind == 'S') continue;
+                const child = &self.tables[found.slot];
+                for (child.constraints[0..child.constraint_count], 0..) |*constraint, position| {
+                    if (constraint.kind != .foreign or constraint.not_enforced) continue;
+                    if (constraint.ref_oid == table.oid) {
+                        try self.deferredParentConstraint(slot, table, table, child, constraint, position, old, null, false, immediate_only, statement_end, snap);
+                        continue;
+                    }
+                    if (!self.partitionOf(own_slot, constraint.ref_oid, snap)) continue;
+                    const referenced = &self.tables[self.visibleTableSlot(constraint.ref_oid, snap) orelse continue];
+                    var old_mapped: E.Row = undefined;
+                    remapRow(table, referenced, old, &old_mapped);
+                    if (!self.partitionOf(destination_slot, constraint.ref_oid, snap)) {
+                        try self.deferredParentConstraint(slot, table, referenced, child, constraint, position, &old_mapped, null, false, immediate_only, statement_end, snap);
+                        continue;
+                    }
+                    var new_mapped: E.Row = undefined;
+                    remapRow(destination, referenced, new, &new_mapped);
+                    try self.deferredParentConstraint(slot, table, referenced, child, constraint, position, &old_mapped, &new_mapped, true, immediate_only, statement_end, snap);
+                }
+            }
+        }
+
+        /// `moved`: an update of `referenced`'s row that moved it between
+        /// two of its partitions (reported as `referenced`'s).
+        fn deferredParentConstraint(self: *Self, slot: u16, table: *const S.Table, referenced: *const S.Table, child: *const S.Table, constraint: *const S.Constraint, position: usize, old: *const E.Row, new: ?*const E.Row, moved: bool, immediate_only: bool, statement_end: bool, snap: Snapshot) Error!void {
+            const removed = if (moved) referenced else table;
             const action = if (new == null) constraint.on_delete else constraint.on_update;
             switch (action) {
                 .cascade, .set_null, .set_default => return,
@@ -37804,11 +37913,11 @@ pub fn Database(comptime config: Config) type {
                 if (liveKey(table, constraint.refColumns(), old, constraint.refColumns(), snap) != .missing) return;
             } else if (self.referencedKey(self.tableSlotOf(referenced), constraint.refColumns(), old, constraint.refColumns(), snap).lookup != .missing) return;
             if (constraint.period == 'f') {
-                if (try self.temporalOrphan(child, self.tableSlotOf(referenced), constraint, old, action == .restrict, snap)) return self.referencedViolation(referenced, table, child, constraint, old, action == .restrict, snap);
+                if (try self.temporalOrphan(child, self.tableSlotOf(referenced), constraint, old, action == .restrict, snap)) return self.referencedViolation(referenced, removed, child, constraint, old, action == .restrict, snap);
                 return;
             }
             if (liveKey(child, constraint.keyColumns(), old, constraint.refColumns(), snap) != .missing)
-                return self.referencedViolation(referenced, table, child, constraint, old, action == .restrict, snap);
+                return self.referencedViolation(referenced, removed, child, constraint, old, action == .restrict, snap);
         }
 
         /// Whether constraint `position` of `table` is deferred now in the
