@@ -3256,9 +3256,15 @@ pub fn Database(comptime config: Config) type {
                     // CoerceToDomain checks through the database's domain hook.
                     if (node.domain_cast) return error.UnsupportedStatement;
                     // So do JSON_VALUE / JSON_QUERY / JSON_TABLE results of a
-                    // domain (RETURNING it, ON EMPTY / ON ERROR coerced to it).
+                    // domain (RETURNING it, ON EMPTY / ON ERROR coerced to it),
+                    // and JSON_OBJECT / JSON_ARRAY / JSON_SCALAR /
+                    // JSON_SERIALIZE RETURNING a domain.
                     if (node.kind == .function and node.nominal != 0 and
-                        (node.func == .json_query_function or node.func == .json_table_column)) return error.UnsupportedStatement;
+                        (node.func == .json_query_function or node.func == .json_table_column or node.func == .json_constructor)) return error.UnsupportedStatement;
+                    // A jsonpath constant whose .time(n) / .timestamp(n)
+                    // precision is above 6 sends anytime_typmod_check's
+                    // WARNING through the engine hook as it converts.
+                    if (jsonPathLiteralWarns(nodes, expanded, &node)) return error.UnsupportedStatement;
                     switch(node.func) {
                         // User type names, role names, deparsed expressions,
                         // privileges and ACLs: the serialized catalog hook.
@@ -3321,6 +3327,22 @@ pub fn Database(comptime config: Config) type {
                 if (types.typeByName(text.slice()) != null) return true;
                 _ = types.regtypeInput(text.slice()) catch return false;
                 return true;
+            }
+
+            /// A jsonpath literal (typed so, cast to jsonpath, or an SQL/JSON
+            /// function's PATH) whose evaluation may WARN.
+            fn jsonPathLiteralWarns(nodes: []const ast.Node, source: []const u8, node: *const ast.Node) bool {
+                var literal = node;
+                if (node.kind == .function and node.func == .json_query_function) {
+                    if (node.c == ast.none or nodes[node.c].a == ast.none) return false;
+                    literal = &nodes[nodes[node.c].a];
+                    if (literal.kind == .cast) literal = &nodes[literal.a];
+                } else if (node.kind == .cast and node.ty == .jsonpath) {
+                    literal = &nodes[node.a];
+                } else if (node.ty != .jsonpath) return false;
+                if (literal.kind != .text_literal or E.longLiteral(literal.text)) return false;
+                const text = E.literalText(source, literal.text);
+                return B.jsonPathTextWarns(text.slice());
             }
 
             fn directColumn(node: *const ast.Node, count: usize) bool {
@@ -36415,7 +36437,7 @@ pub fn Database(comptime config: Config) type {
             // the constraint's clone for it (addFkRecurseReferenced names
             // it `<name>_<n>`, depth-first over the partitions).
             var clone: Name = constraint.name;
-            if (removed != parent) if (self.cloneNumber(parent, removed, snap)) |number| {
+            if (removed != parent) if (self.cloneNumber(parent, removed, constraint.oid, snap)) |number| {
                 var digits: [21]u8 = undefined;
                 const suffix = std.fmt.bufPrint(&digits, "_{d}", .{number}) catch unreachable;
                 const base = @min(constraint.name.len, config.name_bytes - suffix.len);
@@ -36453,8 +36475,10 @@ pub fn Database(comptime config: Config) type {
 
         /// The number of a foreign key's clone for partition `removed` of
         /// the referenced partitioned table: its depth-first position among
-        /// the partitions, siblings in creation (OID) order.
-        fn cloneNumber(self: *const Self, referenced: *const S.Table, removed: *const S.Table, snap: Snapshot) ?usize {
+        /// the partitions (addFkRecurseReferenced), siblings that existed
+        /// when foreign key `key_oid` was made in PartitionDesc order, later
+        /// ones in creation (OID) order (CloneFkReferenced).
+        fn cloneNumber(self: *const Self, referenced: *const S.Table, removed: *const S.Table, key_oid: u32, snap: Snapshot) ?usize {
             const removed_slot = self.tableSlotOf(removed);
             var removed_path: [8]u32 = undefined;
             const wanted = self.partitionPath(removed_slot, referenced.oid, snap, &removed_path) orelse return null;
@@ -36465,9 +36489,87 @@ pub fn Database(comptime config: Config) type {
                 if (found.kind == 'S' or found.slot == removed_slot) continue;
                 var path: [8]u32 = undefined;
                 const other = self.partitionPath(found.slot, referenced.oid, snap, &path) orelse continue;
-                if (std.mem.order(u32, other, wanted) == .lt) number += 1;
+                if (self.partitionPathOrder(other, wanted, key_oid, snap) == .lt) number += 1;
             }
             return number;
+        }
+
+        /// Depth-first order of two partition paths: an ancestor first,
+        /// siblings in their parent's PartitionDesc order.
+        fn partitionPathOrder(self: *const Self, a: []const u32, b: []const u32, key_oid: u32, snap: Snapshot) std.math.Order {
+            for (a[0..@min(a.len, b.len)], b[0..@min(a.len, b.len)]) |x, y| {
+                if (x == y) continue;
+                if (x > key_oid or y > key_oid) return std.math.order(x, y);
+                return self.partitionDescOrder(x, y, snap);
+            }
+            return std.math.order(a.len, b.len);
+        }
+
+        /// partition_bounds_create's order of two partitions of one parent:
+        /// LIST by smallest value (a NULL-only partition after the others),
+        /// RANGE by lower bound, HASH by modulus then remainder, DEFAULT
+        /// last; OID order between equals.
+        fn partitionDescOrder(self: *const Self, a_oid: u32, b_oid: u32, snap: Snapshot) std.math.Order {
+            const by_oid = std.math.order(a_oid, b_oid);
+            const a_slot = self.visibleTableSlot(a_oid, snap) orelse return by_oid;
+            const b_slot = self.visibleTableSlot(b_oid, snap) orelse return by_oid;
+            const a = &self.tables[a_slot].partition;
+            const b = &self.tables[b_slot].partition;
+            const ranks = [2]u8{ descRank(a), descRank(b) };
+            if (ranks[0] != ranks[1]) return std.math.order(ranks[0], ranks[1]);
+            if (ranks[0] != 0 or a.bound != b.bound) return by_oid;
+            const cmp: i8 = switch (a.bound) {
+                .hash => if (a.modulus != b.modulus) (if (a.modulus < b.modulus) @as(i8, -1) else 1) else if (a.remainder < b.remainder) -1 else if (a.remainder > b.remainder) 1 else 0,
+                .range => blk: {
+                    const keys = @min(a.count / 2, b.count / 2, S.partition_keys);
+                    var lower_a: [S.partition_keys]Cell = undefined;
+                    var lower_b: [S.partition_keys]Cell = undefined;
+                    var at_a: usize = 0;
+                    var at_b: usize = 0;
+                    for (0..keys) |key| {
+                        lower_a[key] = S.PartitionBounds.decode(&a.data, &at_a);
+                        lower_b[key] = S.PartitionBounds.decode(&b.data, &at_b);
+                    }
+                    break :blk S.PartitionBounds.rangeBoundCompare(lower_a[0..keys], a.kinds[0..keys], true, lower_b[0..keys], b.kinds[0..keys], true);
+                },
+                .list => blk: {
+                    var least_a: Cell = undefined;
+                    var least_b: Cell = undefined;
+                    _ = leastListValue(a, &least_a);
+                    _ = leastListValue(b, &least_b);
+                    break :blk V.compare(&least_a, &least_b);
+                },
+                else => 0,
+            };
+            if (cmp < 0) return .lt;
+            if (cmp > 0) return .gt;
+            return by_oid;
+        }
+
+        /// 0: a partition with bound values; 1: a LIST partition of NULL
+        /// alone; 2: DEFAULT (or no bound).
+        fn descRank(partition: *const S.Partition) u8 {
+            return switch (partition.bound) {
+                .default, .none => 2,
+                .list => blk: {
+                    var least: Cell = undefined;
+                    break :blk if (leastListValue(partition, &least)) 0 else 1;
+                },
+                else => 0,
+            };
+        }
+
+        /// The smallest non-NULL value of a LIST bound (false: none).
+        fn leastListValue(partition: *const S.Partition, out: *Cell) bool {
+            var at: usize = 0;
+            var found = false;
+            for (0..partition.count) |_| {
+                const cell = S.PartitionBounds.decode(&partition.data, &at);
+                if (cell == .null_value) continue;
+                if (!found or V.compare(&cell, out) < 0) out.* = cell;
+                found = true;
+            }
+            return found;
         }
 
         /// ATRewriteTable's 23514 for a CHECK added over existing rows.

@@ -533,6 +533,22 @@ pub fn main(init:std.process.Init) !void {
     // as the statement's result.
     for ([_][]const u8{ "SELECT newsum(amount) FROM points", "SELECT newsum(amount) OVER () FROM points LIMIT 1" }) |statement|
         try rejected(error.UnsupportedStatement, context.prepare(db, statement, snapshot));
+    // A jsonpath .time(n) / .timestamp(n) above 6 WARNs as it converts
+    // (anytime_typmod_check, jsonb_jsonpath.out): the serialized lane,
+    // which can send it, answers; precision 6 and below reads detached.
+    for ([_][]const u8{
+        "SELECT jsonb_path_query('\"12:34:56.789\"', '$.time(10)')",
+        "SELECT jsonb_path_query('\"2023-08-15 12:34\"', '$.timestamp(8)')",
+        "SELECT jsonb '\"12:34:56\"' @? '$.time_tz(7)'::jsonpath",
+    }) |statement| try rejected(error.UnsupportedStatement, context.prepare(db, statement, snapshot));
+    // JSON_SERIALIZE RETURNING a domain checks it through the engine's
+    // domain hook (sqljson.out: 23514, not 0A000 from a detached read).
+    try db.execute("CREATE DOMAIN read_char2 AS char(2) CHECK (VALUE NOT IN ('12'))", &main_result);
+    try rejected(error.UnsupportedStatement, context.prepare(db, "SELECT JSON_SERIALIZE('12' RETURNING read_char2)", .{ .csn = db.csn }));
+    try rejected(error.CheckViolation, db.execute("SELECT JSON_SERIALIZE('12' RETURNING read_char2)", &main_result));
+    try db.execute("DROP DOMAIN read_char2", &main_result);
+    try context.execute(db, "SELECT jsonb_path_query('\"12:34:56.789\"', '$.time(6)')::text", snapshot, result);
+    try check(std.mem.eql(u8, result.row(0)[0].text.slice(), "\"12:34:56.789\""));
     try db.execute("SELECT newsum(amount) FROM points", &main_result);
     try check(main_result.row_count == 1 and main_result.row(0)[0].integer == 53952);
     try context.execute(db, "SELECT 'integer'::regtype::text", snapshot, result);

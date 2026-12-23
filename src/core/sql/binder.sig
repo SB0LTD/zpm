@@ -3106,6 +3106,35 @@ pub fn Binder(comptime config: types.Config) type {
             }
         }
 
+        /// range_in of a literal of a range type over a domain (typmod: the
+        /// range type's OID): each bound goes through the domain's input
+        /// (domain_in), so its constraints hold at the literal's position.
+        noinline fn rangeDomainLiteral(context: *const Context, n: *const ast.Node, target: ast.Type, typmod: i32) Error!void {
+            if (typmod <= 0 or context.describe_only or context.session.domains == null or E.longLiteral(n.text)) return;
+            const data = types.dataTypeOf(target);
+            if (types.isArray(target) or types.userMultirangeData(data) or !types.userRangeValue(data)) return;
+            const user_types = compositeCatalog(context) orelse return;
+            const range_index = user_types.byOid(.range_type, @intCast(typmod), context.snapshot) orelse return;
+            const subtype_oid = user_types.items[range_index].rangeInfo().subtype_oid;
+            if (user_types.byOid(.domain, subtype_oid, context.snapshot) == null) return;
+            const text = E.literalText(context.source, n.text);
+            const cell = try Io.parse(target, -1, text.slice(), context.session);
+            if (cell != .range) return;
+            const range = V.Ranges.decode(cell.range.slice());
+            if (range.empty) return;
+            for ([_]*const V.Ranges.Bound{ &range.lower, &range.upper }) |bound| {
+                if (bound.infinite) continue;
+                value.checkDomain(context.session, subtype_oid, &bound.value) catch |err| {
+                    const report = context.report orelse return err;
+                    if (report.active and report.err == err) {
+                        const quote = quotedStart(context.source, n.text);
+                        if (context.stored_source_start == 0 or quote < context.stored_source_start) report.at(quote);
+                    }
+                    return err;
+                };
+            }
+        }
+
         /// An untyped INTERVAL literal reads a bare number in the unit of
         /// its typmod's last field (interval_in(text, typmod)): the literal
         /// keeps the target typmod for coercion and evaluation.
@@ -3124,7 +3153,9 @@ pub fn Binder(comptime config: types.Config) type {
                 intervalLiteralTypmod(n, target, typmod);
                 // An enum type's identity reads the literal (domains lane).
                 if (types.enumType(target) or types.userBaseType(target)) n.typmod = typmod;
+                const literal = n.kind == .text_literal;
                 try coerce(context, id, target);
+                if (literal) try rangeDomainLiteral(context, n, target, typmod);
                 return id;
             }
             // Another enum type converts to none (domains lane).
@@ -9744,6 +9775,14 @@ pub fn Binder(comptime config: types.Config) type {
             return true;
         }
 
+        /// Whether a jsonpath literal's evaluation may send a precision
+        /// WARNING (a detached read has no engine to send it through).
+        pub noinline fn jsonPathTextWarns(text: []const u8) bool {
+            var path: jsonpath.Path(config.jsonpath_nodes, @max(config.text_bytes, 4096)) = .{};
+            path.parse(text, null) catch return false;
+            return path.warnsPrecision();
+        }
+
         /// A JSON_EXISTS / JSON_VALUE / JSON_QUERY path that is no
         /// constant, or whose datetime handling depends on the time zone
         /// (jspIsMutable over the PASSING variables' types).
@@ -13391,7 +13430,9 @@ pub fn Binder(comptime config: types.Config) type {
                 // A user base type's input routine is its typmod's (the
                 // type OID): the literal reads through it.
                 if (types.userBaseType(target) and context.node(id).kind == .text_literal) context.node(id).typmod = column.typmod;
+                const literal = context.node(id).kind == .text_literal;
                 try coerce(context, id, target);
+                if (literal) try rangeDomainLiteral(context, context.node(id), target, column.typmod);
                 return id;
             }
             if (target == .boolean and value.integral(ty) and context.booleanIntegers()) return id;

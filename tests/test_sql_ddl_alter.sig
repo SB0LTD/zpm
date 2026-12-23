@@ -1339,6 +1339,35 @@ fn temporalPartitioned() !void {
     try rejectsSaying("DELETE FROM tpr WHERE id = '[1,2)' AND valid_at = daterange('2000-02-01', '2000-03-01')", error.ForeignKeyViolation, "update or delete on table \"tp1\" violates foreign key constraint \"tfk_fk_1\" on table \"tfk\"", "Key (id, valid_at)=([1,2), [2000-02-01,2000-03-01)) is still referenced from table \"tfk\".", "SELECT count(*) FROM tpr", "3");
     try run("DELETE FROM tpr WHERE id = '[3,4)'");
     try expect("SELECT count(*) FROM tp2", "0");
+    // The clones are numbered over the partitions in PartitionDesc order
+    // (a LIST partition by its smallest value: tq2 first), a partition
+    // made after the key next (without_overlaps.out, _fk_2 on tp1).
+    try run("DROP TABLE tfk");
+    try run("DROP TABLE tpr");
+    try run("CREATE TABLE tq (id int4range, valid_at daterange, CONSTRAINT tq_pk PRIMARY KEY (id, valid_at WITHOUT OVERLAPS)) PARTITION BY LIST (id)");
+    try run("CREATE TABLE tq1 PARTITION OF tq FOR VALUES IN ('[3,4)', '[5,6)')");
+    try run("CREATE TABLE tq2 PARTITION OF tq FOR VALUES IN ('[0,1)', '[4,5)')");
+    try run("CREATE TABLE tqf (parent_id int4range, valid_at daterange, CONSTRAINT tqf_fk FOREIGN KEY (parent_id, PERIOD valid_at) REFERENCES tq (id, PERIOD valid_at))");
+    try run("CREATE TABLE tq3 PARTITION OF tq FOR VALUES IN ('[-1,0)')");
+    try run("INSERT INTO tq VALUES ('[3,4)', daterange('2000-01-01', '2001-01-01')), ('[0,1)', daterange('2000-01-01', '2001-01-01')), ('[-1,0)', daterange('2000-01-01', '2001-01-01'))");
+    try run("INSERT INTO tqf VALUES ('[3,4)', daterange('2000-02-01', '2000-03-01')), ('[0,1)', daterange('2000-02-01', '2000-03-01')), ('[-1,0)', daterange('2000-02-01', '2000-03-01'))");
+    try rejectsSaying("DELETE FROM tq WHERE id = '[3,4)'", error.ForeignKeyViolation, "update or delete on table \"tq1\" violates foreign key constraint \"tqf_fk_2\" on table \"tqf\"", "Key (id, valid_at)=([3,4), [2000-01-01,2001-01-01)) is still referenced from table \"tqf\".", "SELECT count(*) FROM tq", "3");
+    try rejectsSaying("DELETE FROM tq WHERE id = '[0,1)'", error.ForeignKeyViolation, "update or delete on table \"tq2\" violates foreign key constraint \"tqf_fk_1\" on table \"tqf\"", "Key (id, valid_at)=([0,1), [2000-01-01,2001-01-01)) is still referenced from table \"tqf\".", "SELECT count(*) FROM tq", "3");
+    try rejectsSaying("DELETE FROM tq WHERE id = '[-1,0)'", error.ForeignKeyViolation, "update or delete on table \"tq3\" violates foreign key constraint \"tqf_fk_3\" on table \"tqf\"", "Key (id, valid_at)=([-1,0), [2000-01-01,2001-01-01)) is still referenced from table \"tqf\".", "SELECT count(*) FROM tq", "3");
+}
+
+/// insert_conflict.out: a unique index over coalesce(bigint, 0) (the 0
+/// stays an integer) and a unique index with such a predicate are arbiters.
+fn coalesceUniqueKeys() !void {
+    reset();
+    try run("CREATE TABLE ic (a bigint, b bigint)");
+    try run("CREATE UNIQUE INDEX ic1 ON ic (coalesce(a, 0))");
+    try run("CREATE UNIQUE INDEX ic2 ON ic (b) WHERE coalesce(a, 1) > 0");
+    try run("INSERT INTO ic VALUES (1, 2) ON CONFLICT (coalesce(a, 0)) DO NOTHING");
+    try run("INSERT INTO ic VALUES (1, 2) ON CONFLICT (coalesce(a, 0)) DO NOTHING");
+    try run("INSERT INTO ic VALUES (1, 2) ON CONFLICT (b) WHERE coalesce(a, 1) > 0 DO NOTHING");
+    try expect("SELECT a, b FROM ic", "1|2");
+    try rejectsSaying("INSERT INTO ic VALUES (NULL, 3), (0, 4)", error.PrimaryKeyViolation, "duplicate key value violates unique constraint \"ic1\"", null, "SELECT count(*) FROM ic", "1");
 }
 
 /// LIKE ... INCLUDING COMMENTS / ALL: column comments follow by name.
@@ -1788,6 +1817,7 @@ pub fn main() !void {
     try foreignKeyForms();
     try rowTypeInUse();
     try temporalPartitioned();
+    try coalesceUniqueKeys();
     try likeComments();
     try catalogAndArrayTypmod();
     try compositeArrayDomain();

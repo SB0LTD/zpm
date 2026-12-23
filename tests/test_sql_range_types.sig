@@ -239,6 +239,17 @@ pub fn main() !void {
     try rejects("drop domain mydomain", error.DependentObjects, "cannot drop type mydomain because other objects depend on it", "type mydomainrange depends on type mydomain", null);
     try exec("drop domain mydomain cascade");
     try rejects("select '[1,2)'::mydomainrange", error.UndefinedObject, null, null, null);
+    // range_in reads each bound through the subtype's input: a domain's
+    // CHECK holds for a literal's bounds (without_overlaps.out).
+    try exec("create domain int4_d as integer check (value <> 10)");
+    try exec("create type int4_d_range as range (subtype = int4_d)");
+    try exec("create table rd (r int4_d_range)");
+    try rejects("insert into rd values ('[9,10)')", error.CheckViolation, "value for domain int4_d violates check constraint \"int4_d_check\"", null, null);
+    try rejects("insert into rd values ('[10,11)')", error.CheckViolation, "value for domain int4_d violates check constraint \"int4_d_check\"", null, null);
+    try exec("insert into rd values ('[1,9)'), ('[11,)'), ('empty')");
+    try rows("select count(*) from rd", "3");
+    try exec("drop table rd");
+    try exec("drop domain int4_d cascade");
 
     // Types lane (round 12): a range constructor of one argument of the
     // range type is a cast; the multirange follows its range's owner and
