@@ -1078,6 +1078,39 @@ fn fixedClock() ?i64 {
     return 850735620123456;
 }
 
+// A user aggregate whose routine slot is past 255 (polymorphism.sql in the
+// full suite, round 16): the slot is 16 bits in the plan, so the aggregate
+// still calls its own support function, grouped and as a window.
+const ManyDB = sql.Database(.{ .tables = 2, .columns = 4, .rows_per_table = 8, .text_bytes = 128, .expr_nodes = 1024, .routines = 300 });
+var many_db: ManyDB = .{};
+var many_result: ManyDB.Result = .{};
+fn manyRoutineAggregates() !void {
+    var text: [128]u8 = undefined;
+    for (0..270) |index| {
+        const statement = try std.fmt.bufPrint(&text, "CREATE FUNCTION filler{d}(int) RETURNS int AS 'SELECT $1' LANGUAGE sql", .{index});
+        try many_db.execute(statement, &many_result);
+    }
+    try many_db.execute("CREATE AGGREGATE late_accum(anyarray) (sfunc = array_larger, stype = anyarray, initcond = '{}')", &many_result);
+    const cases = [_][2][]const u8{
+        .{ "SELECT late_accum(i)::text FROM (VALUES (ARRAY[1, 2]), (ARRAY[3, 4])) AS t(i)", "{3,4}" },
+        .{ "SELECT late_accum(i) OVER (ORDER BY i)::text FROM (VALUES (ARRAY[1, 2]), (ARRAY[3, 4])) AS t(i) ORDER BY 1 DESC LIMIT 1", "{3,4}" },
+    };
+    for (cases) |item| {
+        many_db.execute(item[0], &many_result) catch |err| {
+            std.debug.print("{s}: {s}\n", .{ item[0], @errorName(err) });
+            return err;
+        };
+        if (many_result.row_count != 1) return error.RoutinesContractFailed;
+        var buffer: [ManyDB.Io.format_bytes]u8 = undefined;
+        const cell = &many_result.row(0)[0];
+        const got = if (cell.* == .null_value) "NULL" else try ManyDB.Io.format(cell, false, &many_db.session, &buffer);
+        if (!std.mem.eql(u8, got, item[1])) {
+            std.debug.print("{s}: got {s} want {s}\n", .{ item[0], got, item[1] });
+            return error.RoutinesContractFailed;
+        }
+    }
+}
+
 pub fn main() !void {
     try diagnostics();
     try schemas();
@@ -1093,6 +1126,7 @@ pub fn main() !void {
     try regTypeSignatures();
     try recordSetCalls();
     try sqlProcedureOutputs();
+    try manyRoutineAggregates();
     // ROWS FROM with one function is that function in FROM (round 2).
     try expect("SELECT * FROM ROWS FROM (generate_series(1, 3)) WITH ORDINALITY AS t(v, o)", "1|1;2|2;3|3");
     // Several functions zip their rows, the shorter NULL-padded.
