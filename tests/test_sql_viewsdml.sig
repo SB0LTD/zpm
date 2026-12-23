@@ -966,6 +966,53 @@ fn mergePartialTriggers() !void {
     try run("DROP FUNCTION r16_mv1_fn()");
 }
 
+/// Round 17 (views lane): sublinks over VALUES with a row operand, a
+/// written `<> ALL` and whole-row references in pg_get_viewdef
+/// (create_view's tt26v / tt17v); a rule qualification with EXISTS
+/// (updatable_views' base_tbl_ins_rule, rules' rule_and_refint_t3_ins);
+/// WITH CHECK OPTION over a partitioned base (updatable_views'
+/// uv_ptv_wco). Texts and values as PostgreSQL 18.7 prints them.
+fn round17Views() !void {
+    try run("create view r17_tt26v as select x + y + z as c1, (x * y) + z as c2, x + (y * z) as c3, (x + y) * z as c4, x * (y + z) as c5, x + (y + z) as c6, x + (y # z) as c7, " ++
+        "(x > y) AND (y > z OR x > z) as c8, (x > y) OR (y > z AND NOT (x > z)) as c9, (x,y) <> ALL (values(1,2),(3,4)) as c10, (x,y) <= ANY (values(1,2),(3,4)) as c11, " ++
+        "(x>0 OR y>0) IN (SELECT false) AS c12, (x < y) <> ALL (SELECT false) AS c13, true = (y = ANY (SELECT 1)) AS c14 from (values(1,2,3)) v(x,y,z)");
+    try expect("select pg_get_viewdef('r17_tt26v', true)", " SELECT x + y + z AS c1,\n    x * y + z AS c2,\n    x + y * z AS c3,\n    (x + y) * z AS c4,\n    x * (y + z) AS c5,\n    x + (y + z) AS c6,\n    x + (y # z) AS c7,\n" ++
+        "    x > y AND (y > z OR x > z) AS c8,\n    x > y OR y > z AND NOT x > z AS c9,\n    ((x, y) <> ALL ( VALUES (1,2), (3,4))) AS c10,\n    ((x, y) <= ANY ( VALUES (1,2), (3,4))) AS c11,\n" ++
+        "    ((x > 0 OR y > 0) IN ( SELECT false)) AS c12,\n    ((x < y) <> ALL ( SELECT false)) AS c13,\n    true = ((y IN ( SELECT 1))) AS c14\n   FROM ( VALUES (1,2,3)) v(x, y, z);");
+    try run("drop view r17_tt26v");
+    try run("create table r17_i8 (q1 int8, q2 int8)");
+    try run("insert into r17_i8 values (123, 456), (4567890123456789, -4567890123456789)");
+    try run("create view r17_tt17v as select * from r17_i8 i where i in (values(i))");
+    try expect("select pg_get_viewdef('r17_tt17v', true)", " SELECT q1,\n    q2\n   FROM r17_i8 i\n  WHERE (i.* IN ( VALUES (i.*::r17_i8)));");
+    try expect("select * from r17_tt17v order by q1", "123|456;4567890123456789|-4567890123456789");
+    try run("drop table r17_i8 cascade");
+
+    try run("CREATE TABLE r17_rb (id int PRIMARY KEY, data text, deleted boolean)");
+    try run("INSERT INTO r17_rb VALUES (1, 'Row 1', false), (2, 'Row 2', true)");
+    try run("CREATE RULE r17_rb_ins AS ON INSERT TO r17_rb WHERE EXISTS (SELECT 1 FROM r17_rb t WHERE t.id = new.id) DO INSTEAD UPDATE r17_rb SET data = new.data, deleted = false WHERE id = new.id");
+    try run("CREATE RULE r17_rb_del AS ON DELETE TO r17_rb DO INSTEAD UPDATE r17_rb SET deleted = true WHERE id = old.id");
+    try run("CREATE VIEW r17_rv WITH (security_barrier=true) AS SELECT id, data FROM r17_rb WHERE NOT deleted");
+    try expect("SELECT * FROM r17_rv", "1|Row 1");
+    try run("DELETE FROM r17_rv WHERE id = 1");
+    try run("INSERT INTO r17_rv VALUES (2, 'New row 2')");
+    try run("INSERT INTO r17_rv VALUES (3, 'Row 3')");
+    try expect("SELECT * FROM r17_rb ORDER BY id", "1|Row 1|t;2|New row 2|f;3|Row 3|NULL");
+    try run("DROP TABLE r17_rb CASCADE");
+
+    try run("create table r17_pt (a int, b int, v varchar) partition by range (a, b)");
+    try run("create table r17_pt1 (b int not null, v varchar, a int not null) partition by range (b)");
+    try run("create table r17_pt11 (like r17_pt1)");
+    try run("alter table r17_pt1 attach partition r17_pt11 for values from (2) to (5)");
+    try run("alter table r17_pt attach partition r17_pt1 for values from (1, 2) to (1, 10)");
+    try run("create view r17_ptv_wco as select * from r17_pt where a = 0 with check option");
+    try fails("insert into r17_ptv_wco values (1, 2)", "new row violates check option for view \"r17_ptv_wco\"", "Failing row contains (1, 2, null).", null);
+    try run("create view r17_ptv as select * from r17_pt");
+    try run("insert into r17_ptv values (1, 2)");
+    try expect("select tableoid::regclass::text, * from r17_pt", "r17_pt11|1|2|NULL");
+    try run("drop view r17_ptv, r17_ptv_wco");
+    try run("drop table r17_pt, r17_pt1, r17_pt11");
+}
+
 pub fn main() !void {
     try viewBelowInstead();
     try deparseRound13();
@@ -991,5 +1038,6 @@ pub fn main() !void {
     try rulesRound16();
     try wholeRowsRound16();
     try mergePartialTriggers();
+    try round17Views();
     std.debug.print("{{\"suite\":\"sql-viewsdml\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }

@@ -23762,9 +23762,23 @@ pub fn Database(comptime config: Config) type {
         /// every collected condition TRUE (44000 for FALSE or NULL, as
         /// PostgreSQL's ExecWithCheckOptions), after its constraints.
         fn viewChecks(self: *Self, ctx: *const E.Context, table_slot: usize, cells: *const E.Row) Error!void {
-            if (self.workspace.view_check_count == 0 or table_slot != self.workspace.view_check_table) return;
+            if (self.workspace.view_check_count == 0) return;
+            const base = self.workspace.view_check_table;
+            // A row routed to a partition of the view's partitioned base:
+            // the conditions (and the failing row) read the base's column
+            // numbering (ExecWithCheckOptions after tuple routing maps the
+            // row back to the root's row type).
+            var base_cells: E.Row = undefined;
+            var row = cells;
+            if (table_slot != base) {
+                if (self.tables[base].relkind != 'p' or !self.descends(table_slot, base)) return;
+                if (sameLayout(&self.tables[table_slot], &self.tables[base])) {
+                    base_cells = cells.*;
+                } else remapRow(&self.tables[table_slot], &self.tables[base], cells, &base_cells);
+                row = &base_cells;
+            }
             var sub = ctx.*;
-            sub.row = cells;
+            sub.row = row;
             // Inner views' conditions first (rewriteTargetView prepends them).
             var at = self.workspace.view_check_count;
             while (at > 0) {
@@ -23774,7 +23788,7 @@ pub fn Database(comptime config: Config) type {
                 if (verdict != .boolean or !verdict.boolean) {
                     const view = &self.tables[self.workspace.view_check_views[at]];
                     _ = self.raiseWith(error.WithCheckOptionViolation).message("new row violates check option for view \"{s}\"", .{view.name.slice()});
-                    D.failingRow(&self.messages, &self.session, &self.tables[table_slot], cells, sub.modified_columns);
+                    D.failingRow(&self.messages, &self.session, &self.tables[base], row, sub.modified_columns);
                     return error.WithCheckOptionViolation;
                 }
             }
@@ -49395,17 +49409,25 @@ pub fn Database(comptime config: Config) type {
                 const builder = self.raiseWith(error.InvalidObjectDefinition).message("statement trigger's WHEN condition cannot reference column values", .{});
                 return (if (Place.of(at, offset)) |place| builder.position(place) else builder).raise();
             };
-            var frame: R.Frame = .{};
-            frame.variables.record_table = &self.tables[table_index];
-            frame.variables.node_low = mark.len;
-            frame.variables.node_high = pool.len;
-            var context = self.bindContext(text, .standard, self.routine_snap);
-            context.plans = null;
-            context.variables = &frame.variables;
-            const column: V.Column = .{ .data_type = .boolean };
-            _ = try B.bindRoutineExpression(&context, id, &column);
             var uses_new = false;
             var uses_old = false;
+            // A rule qualification may read other relations (transformRuleStmt
+            // allows sublinks; applyRuleActions runs it as `SELECT expr` with
+            // NEW / OLD). Its NEW / OLD references are the written ones.
+            if (!trigger and whereHasSubquery(pool, id)) {
+                uses_new = first_new != null;
+                uses_old = first_old != null;
+            } else {
+                var frame: R.Frame = .{};
+                frame.variables.record_table = &self.tables[table_index];
+                frame.variables.node_low = mark.len;
+                frame.variables.node_high = pool.len;
+                var context = self.bindContext(text, .standard, self.routine_snap);
+                context.plans = null;
+                context.variables = &frame.variables;
+                const column: V.Column = .{ .data_type = .boolean };
+                _ = try B.bindRoutineExpression(&context, id, &column);
+            }
             for (pool.nodes[mark.len..pool.len]) |*n| {
                 if (n.kind != .function or n.func != .routine_param) continue;
                 if (n.relation == 1) uses_new = true;
