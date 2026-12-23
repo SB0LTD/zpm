@@ -496,7 +496,7 @@ pub fn Mvcc(comptime config: types.Config) type {
                         schema.pending_drop = false;
                         schema.dead_csn = csn;
                     },
-                    .create_object, .drop_object => db.stampObject(entry.kind == .create_object, entry.new, @intCast(entry.table), csn),
+                    .create_object, .drop_object => db.stampObject(entry.kind == .create_object, entry.new, entry.table, csn),
                     .object_insert => db.catalog_objects.stampInsert(entry.new, csn),
                     .object_delete => db.catalog_objects.stampDelete(entry.old, csn),
                     .large_object_page => {

@@ -54031,7 +54031,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// Mvcc.stamp: publish an object creation or deletion.
-        pub fn stampObject(self: *Self, creation: bool, class_value: u32, index: u8, csn: u64) void {
+        pub fn stampObject(self: *Self, creation: bool, class_value: u32, index: usize, csn: u64) void {
             const stamp = self.objects.stampOf(@enumFromInt(class_value), index);
             if (creation) stamp.xmin_csn = csn else stamp.xmax_csn = csn;
         }
