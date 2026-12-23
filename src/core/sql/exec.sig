@@ -17928,6 +17928,7 @@ pub fn Exec(comptime config: types.Config) type {
                     return state.rows;
                 }
                 const budget: u64 = p.offset +| p.limit;
+                if (p.order_count != 0) return self.queueCte(id, outer, budget);
                 var at = self.mark();
                 var seed = try self.run(p.left, outer);
                 if (!p.set_all) seed = try self.fresh(.{}, seed, width);
@@ -17970,6 +17971,112 @@ pub fn Exec(comptime config: types.Config) type {
                 }
                 state.rows = result;
                 state.state = if (p.correlated) .idle else .done;
+                return result;
+            }
+
+            /// A run of handles at the persistent top that grows by doubling
+            /// into a new run (an outgrown run stays unused until the
+            /// statement ends: under twice the final size in all).
+            const PersistentRun = struct {
+                start: u32 = 0,
+                len: u32 = 0,
+                cap: u32 = 0,
+
+                fn list(run_: *const PersistentRun) List {
+                    return .{ .start = run_.start, .count = run_.len };
+                }
+
+                fn at(run_: *const PersistentRun, query: *const Query, index: u32) *u32 {
+                    return &query.work.refs[run_.start + index];
+                }
+
+                /// Room for one more handle. The first `dead` entries are
+                /// no longer wanted (the queue's taken part) and may be
+                /// dropped; answers how many were (the caller's indexes
+                /// move down by that).
+                fn reserve(run_: *PersistentRun, query: *Query, dead: u32) Error!u32 {
+                    if (run_.len < run_.cap) return 0;
+                    const live = run_.len - dead;
+                    const work = query.work;
+                    if (dead != 0 and dead * 2 >= run_.cap) {
+                        // Mostly taken: the live part slides down in place.
+                        const refs_ = work.refs[run_.start..][0..run_.len];
+                        for (0..live) |k| refs_[k] = refs_[dead + k];
+                        run_.len = live;
+                        return dead;
+                    }
+                    const cap: u32 = @max(16, live * 2);
+                    if (work.ref_high - work.ref_low < cap) return work.short(.work_refs);
+                    work.ref_high -= cap;
+                    const start: u32 = @intCast(work.ref_high);
+                    @memcpy(work.refs[start..][0..live], work.refs[run_.start + dead ..][0..live]);
+                    run_.start = start;
+                    run_.len = live;
+                    run_.cap = cap;
+                    return dead;
+                }
+
+                fn append(run_: *PersistentRun, query: *Query, handle: u32) Error!void {
+                    _ = try run_.reserve(query, 0);
+                    run_.at(query, run_.len).* = handle;
+                    run_.len += 1;
+                }
+            };
+
+            /// A recursive WITH body with ORDER BY (Session.sqlite_semantics;
+            /// SQLite's lang_with.html, "queue"): the queue holds rows made
+            /// and not yet taken, in ORDER BY order (equal rows first in,
+            /// first out); the first is taken, added to the result and
+            /// becomes the only row the recursive term reads; its rows join
+            /// the queue (UNION: only rows never queued before). Ends when
+            /// the queue is empty or OFFSET + LIMIT rows were taken (the
+            /// first OFFSET taken rows feed the recursion, unreturned). A
+            /// recursion that never ends fills the workspace (54000).
+            fn queueCte(self: *Query, id: u8, outer: ?*const E.Context, budget: u64) Error!List {
+                const state = &self.work.ctes[id];
+                const definition = &self.plans.ctes[id];
+                const p = &self.plans.items[definition.plan];
+                const width = p.count;
+                const sorter: RowSorter = .{ .query = self, .keys = p.order.ptr, .key_count = p.order_count };
+                var queue: PersistentRun = .{};
+                var head: u32 = 0;
+                var seen: PersistentRun = .{};
+                var taken: PersistentRun = .{};
+                var mark_at = self.mark();
+                var rows = try self.run(p.left, outer);
+                if (!p.set_all) rows = try self.fresh(.{}, rows, width);
+                while (true) {
+                    const made = try self.persist(rows, width);
+                    self.release(mark_at);
+                    for (self.handles(made)) |handle| {
+                        if (!p.set_all) try seen.append(self, handle);
+                        head -= try queue.reserve(self, head);
+                        var pos = queue.len;
+                        while (pos > head and try sorter.order(queue.at(self, pos - 1).*, handle) > 0) pos -= 1;
+                        var move = queue.len;
+                        while (move > pos) : (move -= 1) queue.at(self, move).* = queue.at(self, move - 1).*;
+                        queue.at(self, pos).* = handle;
+                        queue.len += 1;
+                    }
+                    if (head == queue.len) break;
+                    try self.session.checkpoint();
+                    const next = queue.at(self, head).*;
+                    head += 1;
+                    try taken.append(self, next);
+                    if (taken.len >= budget) break;
+                    state.state = .iterating;
+                    state.working = .{ .start = taken.start + taken.len - 1, .count = 1 };
+                    mark_at = self.mark();
+                    rows = try self.run(p.right, outer);
+                    if (!p.set_all) rows = try self.fresh(seen.list(), rows, width);
+                }
+                var result = taken.list();
+                if (p.offset != 0) {
+                    const skipped: u32 = @intCast(@min(p.offset, result.count));
+                    result = .{ .start = result.start + skipped, .count = result.count - skipped };
+                }
+                state.rows = result;
+                state.state = .done;
                 return result;
             }
 
