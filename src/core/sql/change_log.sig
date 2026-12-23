@@ -3606,9 +3606,11 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         try validateDefaultOids(scratch, definition, index, sources[0..definition.count]);
                         noteIndexes(vt, definition, &next_oid);
                         vt.constraint_ids = ConstraintIdentities.from(definition.primary_constraint_oid, definition.constraints[0..definition.constraint_count]);
-                        // Identity sequences keep their column positions.
-                        for (&db.seqs) |*seq| {
-                            if (!seq.live or seq.owner != vt.oid or !vt.base) continue;
+                        // Identity sequences keep their column positions
+                        // (one an earlier record of the batch dropped, as
+                        // DROP COLUMN does its owned sequence, is gone).
+                        for (&db.seqs, &scratch.seqs) |*seq, *vs| {
+                            if (!seq.live or !vs.live or seq.owner != vt.oid or !vt.base) continue;
                             if (seq.owner_column >= definition.count or sources[seq.owner_column] != seq.owner_column) return error.ChangeRecordConflict;
                         }
                         vt.name = definition.name;

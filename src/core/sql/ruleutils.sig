@@ -1491,6 +1491,22 @@ pub fn Ruleutils(comptime config: types.Config) type {
             return error.UnsupportedStatement;
         }
 
+        /// array.Subscripts' layout word (ast array_subscript `integer`):
+        /// the count at bit 32, three flag bits per subscript.
+        const subscript_slice: u3 = 1;
+        const subscript_lower: u3 = 2;
+        const subscript_upper: u3 = 4;
+        const SubscriptLayout = struct { count: usize = 0, flags: [8]u3 = @splat(0), slice: bool = false };
+
+        fn subscriptLayout(word: i64) SubscriptLayout {
+            var out: SubscriptLayout = .{ .count = @min(@as(usize, @intCast((word >> 32) & 7)), 6) };
+            for (0..out.count) |index| {
+                out.flags[index] = @truncate(@as(u64, @bitCast(word)) >> @intCast(index * 3));
+                if (out.flags[index] & subscript_slice != 0) out.slice = true;
+            }
+            return out;
+        }
+
         fn opName(n: *const ast.Node) Error![]const u8 {
             return switch (n.op) {
                 .add => "+",
@@ -2038,6 +2054,26 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     return self.xmlExpr(scope, id);
                 },
                 .greatest, .least => return self.commonArgs(scope, id, n.b),
+                // transformContainerSubscripts over an array: int4
+                // subscripts, the element type (a slice: the array type).
+                .array_subscript => {
+                    try self.expr(scope, n.b);
+                    const base = self.node(n.b);
+                    const array = typeOf(base);
+                    const element = R.arrayElement(array) orelse return error.UnsupportedStatement;
+                    const layout = subscriptLayout(n.integer);
+                    var bounds: usize = 0;
+                    for (layout.flags[0..layout.count]) |flag| bounds += @as(usize, @intFromBool(flag & subscript_lower != 0)) + @intFromBool(flag & subscript_upper != 0);
+                    var slot: *u16 = &base.next;
+                    var seen: usize = 0;
+                    while (slot.* != none) : (seen += 1) {
+                        try self.expr(scope, slot.*);
+                        try self.coerce(slot, R.INT4, -1);
+                        slot = &self.node(slot.*).next;
+                    }
+                    if (seen != bounds or layout.count == 0) return error.UnsupportedStatement;
+                    return if (layout.slice) setType(n, array, typmodOf(base)) else setType(n, element, typmodOf(base));
+                },
                 .array_constructor => {
                     var inputs: [32]u32 = undefined;
                     var count: usize = 0;
@@ -2970,6 +3006,40 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 switch (n.func) {
                     .greatest => return self.call("GREATEST", n.b),
                     .least => return self.call("LEAST", n.b),
+                    // get_rule_expr's SubscriptingRef: the container
+                    // parenthesized unless a Var or FieldSelect, then
+                    // printSubscripts (a slice access gives every
+                    // subscript a lower bound: 1 when not written).
+                    .array_subscript => {
+                        const base = self.node(n.b);
+                        const parens = base.kind != .column and base.kind != .field_select;
+                        if (parens) try self.out.byte('(');
+                        try self.expr(n.b, false);
+                        if (parens) try self.out.byte(')');
+                        const layout = subscriptLayout(n.integer);
+                        var bound = base.next;
+                        for (layout.flags[0..layout.count]) |flag| {
+                            try self.out.byte('[');
+                            if (flag & subscript_slice == 0) {
+                                // One subscript (in a slice access: 1:n).
+                                if (layout.slice) try self.add("1:");
+                                try self.expr(bound, false);
+                                bound = self.node(bound).next;
+                            } else {
+                                if (flag & subscript_lower != 0) {
+                                    try self.expr(bound, false);
+                                    bound = self.node(bound).next;
+                                }
+                                try self.out.byte(':');
+                                if (flag & subscript_upper != 0) {
+                                    try self.expr(bound, false);
+                                    bound = self.node(bound).next;
+                                }
+                            }
+                            try self.out.byte(']');
+                        }
+                        return;
+                    },
                     .array_constructor => {
                         try self.add("ARRAY[");
                         var item = n.b;
@@ -4976,6 +5046,99 @@ pub fn Ruleutils(comptime config: types.Config) type {
             const flags: Flags = if (atomic) .{} else .{ .indent = false };
             var printer: Printer = .{ .rules = &self, .out = out, .flags = flags };
             try self.printQuery(&printer, index, null, false, null, false, if (atomic) 1 else 0);
+        }
+
+        /// A BEGIN ATOMIC body's `INSERT INTO t [(columns)] VALUES (...)`
+        /// (one row) or `INSERT INTO t [(columns)] SELECT ...`
+        /// (get_insert_query_def under print_function_sqlbody): the
+        /// target columns the values fill, listed; parameters print as
+        /// `function.name` (the INSERT level has a range table).
+        pub fn functionInsert(env: *const Env, pool: *Ast.Pool, source: []const u8, insert: *const Ast.Insert, body_fn: *const Function, out: *Out) Error!void {
+            var self: Self = .{ .env = env, .pool = pool, .source = source, .routine = body_fn };
+            if (insert.overriding != .none or insert.indirection != none or insert.with != none or insert.conflict != null or insert.alias != null) return error.UnsupportedStatement;
+            if (insert.returning.targets.len != 0 or insert.returning.output) return error.UnsupportedStatement;
+            var target: Relation = .{};
+            const schema = if (insert.schema) |qualifier| self.ident(qualifier) else Name{};
+            if (!env.relation(env.ptr, if (insert.schema != null) schema.slice() else null, self.ident(insert.table).slice(), &target)) return error.UnsupportedStatement;
+            // The INSERT level's range table: the target (its columns are
+            // not in the values' reach).
+            var scope: Scope = .{};
+            var entry: Rte = .{ .relation = target, .width = target.width, .rel_visible = false, .cols_visible = false };
+            entry.refname = relationName(target);
+            try addRte(&scope, entry);
+            scope.rtable = 1;
+            // How many values each row gives.
+            var width: usize = 0;
+            switch (insert.source) {
+                .values => {
+                    if (insert.rows == none or self.node(insert.rows).next != none) return error.UnsupportedStatement;
+                    var item = self.node(insert.rows).b;
+                    while (item != none) : (item = self.node(item).next) {
+                        if (self.node(item).kind == .default_value or (self.node(item).kind == .column and self.node(item).star)) return error.UnsupportedStatement;
+                        width += 1;
+                    }
+                },
+                .query => {
+                    const block = &self.pool.queries[insert.query];
+                    if (block.set_op != .none or block.values != none or block.count > block.targets.len) return error.UnsupportedStatement;
+                    for (block.targets[0..block.count]) |*item| if (item.star) return error.UnsupportedStatement;
+                    width = block.count;
+                },
+                .default_values => return error.UnsupportedStatement,
+            }
+            var columns: [config.columns]usize = undefined;
+            if (width == 0 or width > columns.len) return error.UnsupportedStatement;
+            var scratch: Name = .{};
+            for (0..width) |count| {
+                if (insert.explicit_columns) {
+                    if (count >= insert.columns.len) return error.UnsupportedStatement;
+                    const wanted = self.ident(self.pool.namesOf(insert.columns)[count]);
+                    var found: ?usize = null;
+                    for (0..target.width) |position| {
+                        if (types.same(self.rteColumn(&entry, position, &scratch).name, wanted.slice())) found = position;
+                    }
+                    columns[count] = found orelse return error.UnsupportedStatement;
+                } else {
+                    if (count >= target.width) return error.UnsupportedStatement;
+                    columns[count] = count;
+                }
+            }
+            if (insert.explicit_columns and insert.columns.len != width) return error.UnsupportedStatement;
+            if (insert.source == .values) {
+                var slot: *u16 = &self.node(insert.rows).b;
+                var position: usize = 0;
+                while (slot.* != none) : (position += 1) {
+                    try self.expr(&scope, slot.*);
+                    const column = env.column(env.ptr, &target, columns[position]);
+                    try self.coerceAs(slot, column.oid, column.typmod, true);
+                    slot = &self.node(slot.*).next;
+                }
+            } else try self.query(insert.query, &scope, true);
+            var printer: Printer = .{ .rules = &self, .out = out, .flags = .{}, .scope = &scope, .varprefix = true, .indent = 1 + indent_std };
+            try out.byte(' ');
+            try out.add("INSERT INTO ");
+            if (!target.visible) {
+                try printer.quote(target.schema);
+                try out.byte('.');
+            }
+            try printer.quote(target.name);
+            try out.add(" (");
+            for (columns[0..width], 0..) |column, index| {
+                if (index != 0) try out.add(", ");
+                try printer.quote(env.column(env.ptr, &target, column).name);
+            }
+            try out.add(") ");
+            if (insert.source == .values) {
+                try printer.keyword("VALUES (", -indent_std, indent_std, 2);
+                var item = self.node(insert.rows).b;
+                var first = true;
+                while (item != none) : (item = self.node(item).next) {
+                    if (!first) try out.add(", ");
+                    first = false;
+                    try printer.expr(item, false);
+                }
+                try out.byte(')');
+            } else try self.printQuery(&printer, insert.query, &scope, true, null, false, printer.indent);
         }
 
         /// A view's output column names (its tuple descriptor).
