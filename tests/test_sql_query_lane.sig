@@ -491,6 +491,55 @@ fn queryLane16() !void {
     try db.execute("DROP TABLE rs16", &result);
 }
 
+// MERGE ... RETURNING into a two-level partitioned table (merge.sql
+// "Sub-partitioning"): old, new and the target's columns of every row.
+// Its own database: the main one has no free table slots.
+const MergeDB = sql.Database(.{ .tables = 8, .columns = 8, .rows_per_table = 16, .text_bytes = 256, .expr_nodes = 1024, .work_rows = 64 });
+var merge_db: MergeDB = .{};
+var merge_result: MergeDB.Result = .{};
+fn mergeSubPartitions() !void {
+    const setup = [_][]const u8{
+        "CREATE TABLE pa_target (logts timestamp, tid integer, balance float, val text) PARTITION BY RANGE (logts)",
+        "CREATE TABLE part_m01 PARTITION OF pa_target FOR VALUES FROM ('2017-01-01') TO ('2017-02-01') PARTITION BY LIST (tid)",
+        "CREATE TABLE part_m01_odd PARTITION OF part_m01 FOR VALUES IN (1,3,5,7,9) WITH (autovacuum_enabled=off)",
+        "CREATE TABLE part_m01_even PARTITION OF part_m01 FOR VALUES IN (2,4,6,8) WITH (autovacuum_enabled=off)",
+        "CREATE TABLE part_m02 PARTITION OF pa_target FOR VALUES FROM ('2017-02-01') TO ('2017-03-01') PARTITION BY LIST (tid)",
+        "CREATE TABLE part_m02_odd PARTITION OF part_m02 FOR VALUES IN (1,3,5,7,9) WITH (autovacuum_enabled=off)",
+        "CREATE TABLE part_m02_even PARTITION OF part_m02 FOR VALUES IN (2,4,6,8) WITH (autovacuum_enabled=off)",
+        "CREATE TABLE pa_source (sid integer, delta float) WITH (autovacuum_enabled=off)",
+        "INSERT INTO pa_source SELECT id, id * 10  FROM generate_series(1,14) AS id",
+        "INSERT INTO pa_target SELECT '2017-01-31', id, id * 100, 'initial' FROM generate_series(1,9,3) AS id",
+        "INSERT INTO pa_target SELECT '2017-02-28', id, id * 100, 'initial' FROM generate_series(2,9,3) AS id",
+    };
+    for (setup) |text| try merge_db.execute(text, &merge_result);
+    const source = "MERGE INTO pa_target t USING (SELECT '2017-01-15' AS slogts, * FROM pa_source WHERE sid < 10) s ON t.tid = s.sid WHEN MATCHED THEN UPDATE SET balance = balance + delta, val = val || ' updated by merge' WHEN NOT MATCHED THEN INSERT VALUES (slogts::timestamp, sid, delta, 'inserted by merge') RETURNING merge_action(), old, new, t.*";
+    const expected = [_][]const u8{
+        "UPDATE|(\"2017-01-31 00:00:00\",1,100,initial)|(\"2017-01-31 00:00:00\",1,110,\"initial updated by merge\")|2017-01-31 00:00:00|1|110|initial updated by merge",
+    };
+    merge_db.execute(source, &merge_result) catch |err| {
+        std.debug.print("{s}: {s}\n", .{ source, @errorName(err) });
+        return err;
+    };
+    if (merge_result.row_count != 9) std.debug.print("merge returning: {d} rows\n", .{merge_result.row_count});
+    try check(merge_result.row_count == 9);
+    for (expected, 0..) |wanted, i| {
+        var line: [512]u8 = undefined;
+        var used: usize = 0;
+        for (merge_result.row(i)[0..merge_result.column_count], 0..) |*cell, column| {
+            if (column != 0) {
+                line[used] = '|';
+                used += 1;
+            }
+            var buffer: [MergeDB.Io.format_bytes]u8 = undefined;
+            const text = if (cell.* == .null_value) "NULL" else try MergeDB.Io.format(cell, false, &merge_db.session, &buffer);
+            @memcpy(line[used..][0..text.len], text);
+            used += text.len;
+        }
+        if (!std.mem.eql(u8, line[0..used], wanted)) std.debug.print("merge returning row {d} got {s} want {s}\n", .{ i, line[0..used], wanted });
+        try check(std.mem.eql(u8, line[0..used], wanted));
+    }
+}
+
 pub fn main() !void {
     db.session.clock = &fixedClock;
     try grouping();
@@ -511,5 +560,6 @@ pub fn main() !void {
     try closeLane();
     try queryLane15();
     try queryLane16();
+    try mergeSubPartitions();
     std.debug.print("{{\"suite\":\"query-lane\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }
