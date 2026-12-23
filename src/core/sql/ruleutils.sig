@@ -2721,6 +2721,8 @@ pub fn Ruleutils(comptime config: types.Config) type {
             fn isSimple(self: *const Printer, id: u16, parent: u16) bool {
                 const n = self.node(id);
                 const p = self.node(parent);
+                // A COLLATE clause is a CollateExpr, never simple.
+                if (n.collate_clause) return false;
                 switch (n.kind) {
                     .column, .param, .null_literal, .bool_literal, .int_literal, .text_literal, .decimal_literal => return true,
                     .function => return n.func != .array_any,
