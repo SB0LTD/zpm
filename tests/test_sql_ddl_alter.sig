@@ -1773,12 +1773,20 @@ fn round16Partitions() !void {
     // identity.sql: an identity sequence of an unlogged table is unlogged.
     try run("CREATE UNLOGGED TABLE iu (a int GENERATED ALWAYS AS IDENTITY)");
     try expect("SELECT relname, relpersistence FROM pg_class WHERE relname LIKE 'iu%' ORDER BY 1", "iu|u;iu_a_seq|u");
+    // identity.sql / sequence.sql: ALTER SEQUENCE SET LOGGED | UNLOGGED
+    // and CREATE UNLOGGED SEQUENCE set the sequence's own relpersistence.
+    try run("ALTER SEQUENCE iu_a_seq SET LOGGED");
+    try run("CREATE UNLOGGED SEQUENCE su");
+    try run("CREATE SEQUENCE sl");
+    try run("ALTER SEQUENCE sl SET UNLOGGED");
+    const seq_persistence = "SELECT relname, relpersistence FROM pg_class WHERE relname IN ('iu', 'iu_a_seq', 'su', 'sl') ORDER BY 1";
+    try expect(seq_persistence, "iu|u;iu_a_seq|p;sl|u;su|u");
     // MERGE ... INSERT OVERRIDING SYSTEM | USER VALUE (identity.sql).
     try run("CREATE TABLE im (a int GENERATED ALWAYS AS IDENTITY, b text)");
     try run("MERGE INTO im t USING (SELECT 30 AS s_a, 'm' AS s_b) s ON t.a = s.s_a WHEN NOT MATCHED THEN INSERT (a, b) OVERRIDING USER VALUE VALUES (s.s_a, s.s_b)");
     try run("MERGE INTO im t USING (SELECT 30 AS s_a, 'm' AS s_b) s ON t.a = s.s_a WHEN NOT MATCHED THEN INSERT (a, b) OVERRIDING SYSTEM VALUE VALUES (s.s_a, s.s_b)");
     try expect("SELECT a, b FROM im ORDER BY a", "1|m;30|m");
-    try sameState(&.{ nn, "SELECT a, b FROM im ORDER BY a", "SELECT relname FROM pg_class WHERE relname LIKE 'p%' ORDER BY 1", "SELECT proname FROM pg_proc WHERE proname = 'retset'" });
+    try sameState(&.{ nn, seq_persistence, "SELECT a, b FROM im ORDER BY a", "SELECT relname FROM pg_class WHERE relname LIKE 'p%' ORDER BY 1", "SELECT proname FROM pg_proc WHERE proname = 'retset'" });
 }
 
 pub fn main() !void {

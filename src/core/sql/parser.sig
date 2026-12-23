@@ -1466,6 +1466,20 @@ pub fn Parser(comptime config: types.Config) type {
                         dest.* = .{ .alter_sequence = out };
                         return;
                     }
+                    // ALTER SEQUENCE name SET LOGGED | UNLOGGED (gram.y's
+                    // AlterTableStmt on a sequence: AT_SetLogged).
+                    if (self.tokens.dialect == .postgres and self.isWord("SET")) {
+                        const next = try self.peek();
+                        const unlogged = wordIs(self.source, next, "unlogged");
+                        if (unlogged or wordIs(self.source, next, "logged")) {
+                            try self.advance();
+                            try self.advance();
+                            out.options.persistence = if (unlogged) 'u' else 'p';
+                            try self.finish();
+                            dest.* = .{ .alter_sequence = out };
+                            return;
+                        }
+                    }
                     try self.sequenceOptions(&out.options, &out.owned_by);
                     if (self.current.kind != .end and !self.isSymbol(.semicolon)) return error.UnsupportedStatement;
                     try self.finish();
@@ -4300,6 +4314,8 @@ pub fn Parser(comptime config: types.Config) type {
             const conditional = try self.ifNotExists();
             var out: Ast.CreateSequence = .{ .name = try self.qualifiedName(), .if_not_exists = conditional };
             try self.sequenceOptions(&out.options, &out.owned_by);
+            // CREATE UNLOGGED SEQUENCE (RELPERSISTENCE_UNLOGGED).
+            if (self.unlogged_prefix) out.options.persistence = 'u';
             try self.finish();
             return out;
         }

@@ -30352,7 +30352,8 @@ pub fn Database(comptime config: Config) type {
                                 // An identity or serial sequence follows its
                                 // table's persistence (CREATE UNLOGGED TABLE,
                                 // ALTER TABLE SET [UN]LOGGED; round 16).
-                                .unlogged = seq.owner != 0 and self.unloggedTable(seq.owner) }),
+                                // ALTER SEQUENCE SET [UN]LOGGED overrides it.
+                                .unlogged = if (seq.spec.persistence != 0) seq.spec.persistence == 'u' else seq.owner != 0 and self.unloggedTable(seq.owner) }),
                         .pg_sequence => try sink.add(&.{ intCell(seq.oid), intCell(seq.spec.type_oid), intCell(seq.spec.start), intCell(seq.spec.increment), intCell(seq.spec.max), intCell(seq.spec.min), intCell(seq.spec.cache), boolCell(seq.spec.cycle) }),
                         else => {},
                     }
