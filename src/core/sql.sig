@@ -4412,6 +4412,9 @@ pub fn Database(comptime config: Config) type {
         /// ON CONFLICT DO UPDATE's update of the conflicting row is running
         /// (its row-security checks are the UPDATE ones).
         conflict_updating: bool = false,
+        /// REFRESH MATERIALIZED VIEW's query is running as the view's
+        /// owner (SECURITY_RESTRICTED_OPERATION, InSecurityRestrictedOperation).
+        security_restricted: bool = false,
         /// DECLARE CURSOR of a simple single-table query (B11 wave 5): where
         /// the scan leaves each output row's rowid (WHERE CURRENT OF).
         cursor_capture: ?*CursorCapture = null,
@@ -12476,7 +12479,18 @@ pub fn Database(comptime config: Config) type {
             /// A version-2 domain's DEFAULT text (domains lane).
             domain_default: []const u8 };
 
+        /// DefineDomain / DefineEnum / DefineRange / DefineType: a type in
+        /// a temporary schema within a security-restricted operation
+        /// (REFRESH MATERIALIZED VIEW's query) is 42501.
+        fn restrictedTempType(self: *Self, source: []const u8, qualified: CO.Qualified) Error!void {
+            if (!self.security_restricted or !qualified.has_schema) return;
+            const schema = objectName(source, qualified.schema);
+            if (!std.mem.eql(u8, schema.slice(), "pg_temp") and !std.mem.startsWith(u8, schema.slice(), "pg_temp_")) return;
+            return self.raiseWith(error.InsufficientPrivilege).message("cannot create a type in a temporary schema within security-restricted operation", .{}).raise();
+        }
+
         fn createUserType(self: *Self, slot: u16, source: []const u8, qualified: CO.Qualified, object: *O.Object, payload: UserTypePayload, snap: Snapshot) Error!void {
+            try self.restrictedTempType(source, qualified);
             if (self.dialect != .postgres or self.routine_frame != null) return error.UnsupportedStatement;
             // Domains and types in pg_temp (PostgreSQL makes them) are
             // 0A000 here: never a durable type in a temporary schema (F531).
@@ -12862,6 +12876,7 @@ pub fn Database(comptime config: Config) type {
         /// The I/O functions must be LANGUAGE internal ones over a
         /// representation user_base_reprs holds (0A000 otherwise).
         noinline fn createBaseType(self: *Self, slot: u16, source: []const u8, create: *const CO.CreateBase, snap: Snapshot) Error!void {
+            try self.restrictedTempType(source, create.name);
             if (self.dialect != .postgres or self.routine_frame != null) return error.UnsupportedStatement;
             if (create.body.len == 0) {
                 var object: O.Object = .{ .kind = .base_type };
@@ -13039,6 +13054,9 @@ pub fn Database(comptime config: Config) type {
         /// are 0A000. A CANONICAL function is 0A000 (no C functions here);
         /// SUBTYPE_DIFF names a built-in subtraction over the subtype.
         noinline fn createRangeType(self: *Self, slot: u16, source: []const u8, create: *const CO.CreateRange, snap: Snapshot) Error!void {
+            // DefineRange checks the range's schema, then MULTIRANGE_TYPE_NAME's.
+            try self.restrictedTempType(source, create.name);
+            if (create.multirange) |given| try self.restrictedTempType(source, given);
             if (self.dialect != .postgres or self.routine_frame != null) return error.UnsupportedStatement;
             if (create.unknown.len != 0) {
                 var attribute: [64]u8 = undefined;
@@ -16399,6 +16417,7 @@ pub fn Database(comptime config: Config) type {
         /// NULL and CHECK constraints over VALUE, each a domain_constraint
         /// object named as PostgreSQL names it.
         noinline fn createDomain(self: *Self, slot: u16, source: []const u8, create: *const CO.CreateDomain, snap: Snapshot) Error!void {
+            try self.restrictedTempType(source, create.name);
             if (self.dialect != .postgres or self.routine_frame != null) return error.UnsupportedStatement;
             const pool = self.workspace.pool();
             const mark = poolMark(pool);
@@ -33800,7 +33819,16 @@ pub fn Database(comptime config: Config) type {
             }
             try self.truncateSlot(slot, index, snap, .refresh_rows);
             if (!refresh.with_data) return 0;
-            const count = try self.fillFromPlan(slot, index, source, refresh.plan, snap);
+            // refresh_matview: the query runs as the view's owner in a
+            // security-restricted operation (SetUserIdAndSecContext).
+            const saved_role = self.session.role;
+            const saved_restricted = self.security_restricted;
+            self.session.role = self.catalog_objects.owner(self.tables[index].oid, snap);
+            self.security_restricted = true;
+            const filled = self.fillFromPlan(slot, index, source, refresh.plan, snap);
+            self.session.role = saved_role;
+            self.security_restricted = saved_restricted;
+            const count = try filled;
             if (refresh.concurrently) {
                 // refresh_by_match_merge looks for the unique index after
                 // the query ran: a function in it may have dropped it.
@@ -42149,6 +42177,7 @@ pub fn Database(comptime config: Config) type {
         fn declareCursor(self: *Self, slot: u16, source: []const u8, declare: anytype, snap: Snapshot, result: *Result, mode: ParseMode) Error!void {
             const tx = &self.txs[slot];
             if (!declare.hold and self.statement_implicit) return self.raiseWith(error.NoActiveTransaction).message("DECLARE CURSOR can only be used in transaction blocks", .{}).raise();
+            if (declare.hold and self.security_restricted) return self.raiseWith(error.InsufficientPrivilege).message("cannot create a cursor WITH HOLD within security-restricted operation", .{}).raise();
             const state = self.sessionState();
             var name: ControlText = .{};
             try decodeIdent(source, declare.name, &name);
@@ -49025,8 +49054,13 @@ pub fn Database(comptime config: Config) type {
                     const trigger = &self.objects.triggers[position];
                     if (!self.triggerMatches(trigger, 0, true, event)) continue;
                     // A deferred constraint trigger fires at COMMIT or SET
-                    // CONSTRAINTS ... IMMEDIATE (B11 wave 5).
-                    if (self.triggerDeferred(slot, trigger)) continue;
+                    // CONSTRAINTS ... IMMEDIATE (B11 wave 5); never inside a
+                    // security-restricted operation (afterTriggerMarkEvents).
+                    if (self.triggerDeferred(slot, trigger)) {
+                        if (self.security_restricted and self.updateOfFires(trigger, event, assigned, scope.assigned_table orelse entry.table, new, old, entry.table, snap) and
+                            try self.triggerWhen(trigger, entry.table, new, old)) return self.raiseWith(error.InsufficientPrivilege).message("cannot fire deferred trigger within security-restricted operation", .{}).raise();
+                        continue;
+                    }
                     if (!self.updateOfFires(trigger, event, assigned, scope.assigned_table orelse entry.table, new, old, entry.table, snap)) continue;
                     if (!try self.triggerWhen(trigger, entry.table, new, old)) continue;
                     _ = try self.callTrigger(trigger, entry.table, 0, true, event, new, old, snap);
