@@ -541,6 +541,12 @@ pub fn main(init:std.process.Init) !void {
         "SELECT jsonb_path_query('\"2023-08-15 12:34:56.789012 +05:30\"', '$.timestamp_tz(8)')",
         "SELECT jsonb '\"12:34:56\"' @? '$.time_tz(7)'::jsonpath",
     }) |statement| try rejected(error.UnsupportedStatement, context.prepare(db, statement, snapshot));
+    // JSON_SERIALIZE RETURNING a domain checks it through the engine's
+    // domain hook (sqljson.out: 23514, not 0A000 from a detached read).
+    try db.execute("CREATE DOMAIN read_char2 AS char(2) CHECK (VALUE NOT IN ('12'))", &main_result);
+    try rejected(error.UnsupportedStatement, context.prepare(db, "SELECT JSON_SERIALIZE('12' RETURNING read_char2)", .{ .csn = db.csn }));
+    try rejected(error.CheckViolation, db.execute("SELECT JSON_SERIALIZE('12' RETURNING read_char2)", &main_result));
+    try db.execute("DROP DOMAIN read_char2", &main_result);
     try context.execute(db, "SELECT jsonb_path_query('\"12:34:56.789\"', '$.time(6)')::text", snapshot, result);
     try check(std.mem.eql(u8, result.row(0)[0].text.slice(), "\"12:34:56.789\""));
     try db.execute("SELECT newsum(amount) FROM points", &main_result);

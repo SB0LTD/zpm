@@ -3256,9 +3256,11 @@ pub fn Database(comptime config: Config) type {
                     // CoerceToDomain checks through the database's domain hook.
                     if (node.domain_cast) return error.UnsupportedStatement;
                     // So do JSON_VALUE / JSON_QUERY / JSON_TABLE results of a
-                    // domain (RETURNING it, ON EMPTY / ON ERROR coerced to it).
+                    // domain (RETURNING it, ON EMPTY / ON ERROR coerced to it),
+                    // and JSON_OBJECT / JSON_ARRAY / JSON_SCALAR /
+                    // JSON_SERIALIZE RETURNING a domain.
                     if (node.kind == .function and node.nominal != 0 and
-                        (node.func == .json_query_function or node.func == .json_table_column)) return error.UnsupportedStatement;
+                        (node.func == .json_query_function or node.func == .json_table_column or node.func == .json_constructor)) return error.UnsupportedStatement;
                     // A jsonpath constant whose .time(n) / .timestamp(n)
                     // precision is above 6 sends anytime_typmod_check's
                     // WARNING through the engine hook as it converts.
