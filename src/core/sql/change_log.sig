@@ -293,13 +293,22 @@ fn userRangeCode(data_type: types.DataType) u32 {
 fn userRangeFromCode(code: u32) ?types.DataType {
     if (code < user_range_type_base or code > user_range_type_base + 0xff) return null;
     const data_type: types.DataType = @enumFromInt(code - user_range_type_base);
-    return if (types.userRangeValue(types.elementData(data_type) orelse data_type)) data_type else null;
+    return if (ordinalCoded(data_type)) data_type else null;
 }
 
-/// A type code of a column or multirange value: a user range type's own
-/// code, else its PostgreSQL OID.
+/// Value types written by their DataType ordinal (user_range_type_base):
+/// user ranges and multiranges, and (round 17, types lane) user base
+/// types, whose four representations all have pg_type OID 0 (the typmod
+/// holds the base type's OID). Arrays of either too.
+fn ordinalCoded(data_type: types.DataType) bool {
+    const value = types.elementData(data_type) orelse data_type;
+    return types.userRangeValue(value) or types.baseFieldTypmod(value) != null;
+}
+
+/// A type code of a column, array element or multirange value: a user
+/// range or base type's own code, else its PostgreSQL OID.
 fn typeCode(data_type: types.DataType) u32 {
-    if (types.userRangeValue(types.elementData(data_type) orelse data_type)) return userRangeCode(data_type);
+    if (ordinalCoded(data_type)) return userRangeCode(data_type);
     return types.typeOid(data_type);
 }
 
@@ -906,7 +915,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
             const v11 = inheritanceDefinition(table);
             const wide = force_wide or wideDefinition(table);
             var v9 = wide;
-            for (table.columns[0..table.column_count]) |*column| v9 = v9 or enumColumn(column.data_type) or userRangeColumn(column.data_type);
+            for (table.columns[0..table.column_count]) |*column| v9 = v9 or enumColumn(column.data_type) or ordinalCoded(column.data_type);
             var v8 = v9;
             for (table.columns[0..table.column_count]) |*column| v8 = v8 or columnExtended(column);
             var v7 = v8;
