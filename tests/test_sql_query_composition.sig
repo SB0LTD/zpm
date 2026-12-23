@@ -272,9 +272,9 @@ fn joinTrees() !void {
     try rejects("SELECT * FROM tdd_a a JOIN (tdd_b b JOIN tdd_b c ON c.id=a.id) ON true", error.TableNotFound);
     try rejects("SELECT * FROM tdd_a a JOIN (tdd_b b JOIN tdd_b c ON c.id=g) ON true", error.ColumnNotFound);
     try rejects("SELECT * FROM tdd_a a JOIN (tdd_b b JOIN na ON na.k=b.id) USING (id)", error.AmbiguousColumn);
-    // An alias on a join tree is outside the subset; `(t)` is not a join.
-    try rejects("SELECT * FROM (tdd_a a JOIN tdd_b b ON a.id=b.id) j", error.UnsupportedStatement);
-    try rejects("SELECT * FROM (tdd_a a JOIN tdd_b b ON a.id=b.id) AS j", error.UnsupportedStatement);
+    // An alias on a join tree names the group (PostgreSQL accepts it); `(t)` is not a join.
+    try expect("SELECT * FROM (tdd_a a JOIN tdd_b b ON a.id=b.id) j ORDER BY 1", "1|1|10|1|11;3|2|30|3|33");
+    try expect("SELECT * FROM (tdd_a a JOIN tdd_b b ON a.id=b.id) AS j ORDER BY 1", "1|1|10|1|11;3|2|30|3|33");
     try rejects("SELECT * FROM (tdd_a a)", error.Syntax);
     try rejects("SELECT * FROM (tdd_a a, tdd_b b)", error.Syntax);
     try rejects("SELECT * FROM (tdd_a a JOIN tdd_b b ON true", error.Syntax);
@@ -557,7 +557,9 @@ fn lateralJoins() !void {
     try rejects("SELECT * FROM tdd_a a, (SELECT a.id) x", error.TableNotFound);
     try rejects("SELECT * FROM tdd_a a RIGHT JOIN LATERAL (SELECT a.id) x ON true", error.InvalidColumnReference);
     try rejects("SELECT * FROM tdd_a a FULL JOIN LATERAL (SELECT a.id) x ON true", error.InvalidColumnReference);
-    try rejects("SELECT * FROM tdd_a a JOIN (tdd_b b CROSS JOIN LATERAL (SELECT a.id) s) ON true", error.TableNotFound);
+    // transformFromClauseItem: the left side of every enclosing join is
+    // visible to LATERAL (join.out's ambiguous `x` case relies on it).
+    try expect("SELECT COUNT(*) = (SELECT COUNT(*) FROM tdd_a) * (SELECT COUNT(*) FROM tdd_b) FROM tdd_a a JOIN (tdd_b b CROSS JOIN LATERAL (SELECT a.id) s) ON true", "t");
     try rejects("SELECT * FROM tdd_a a, LATERAL tdd_b", error.Syntax);
     try rejects("SELECT * FROM tdd_a a, LATERAL (tdd_b b JOIN tdd_b c ON true)", error.Syntax);
     try rejects("SELECT * FROM tdd_a a, LATERAL (SELECT 1/(a.id-1)) x", error.DivisionByZero);
@@ -732,6 +734,13 @@ fn modifyingCtes() !void {
     // The same row twice in one statement: one modification takes place.
     try expect("WITH u1 AS (UPDATE m SET v=v+1 WHERE id=30 RETURNING v),u2 AS (UPDATE m SET v=v+10 WHERE id=30 RETURNING v) SELECT (SELECT COUNT(*) FROM u1)+(SELECT COUNT(*) FROM u2)", "1");
     try expect("WITH d AS (DELETE FROM m WHERE id<0 RETURNING id) SELECT COUNT(*) FROM d", "0");
+    // A main INSERT's RETURNING holds its own rows, not an entry's
+    // deletions from the same table (with.sql).
+    try run("CREATE TABLE wy(a INT)");
+    try run("INSERT INTO wy VALUES (1),(2),(3)");
+    try expectBag("WITH t AS (DELETE FROM wy WHERE a <= 2 RETURNING *) INSERT INTO wy SELECT -a FROM t RETURNING *", "-1;-2");
+    try expect("SELECT a FROM wy ORDER BY a", "-2;-1;3");
+    try run("DROP TABLE wy");
     try expect("SELECT id,v FROM m ORDER BY id", "1|11;2|21;21|11;22|21;30|1");
     // Atomicity: a failing main query or a failing entry undoes every entry.
     try rejects("WITH d AS (DELETE FROM m RETURNING id) SELECT 1/(SELECT COUNT(*)-COUNT(*) FROM d)", error.DivisionByZero);

@@ -748,7 +748,7 @@ fn ruleActions() !void {
         "ui2|3|t|CREATE RULE ui2 AS\n    ON INSERT TO public.u DO INSTEAD ( INSERT INTO log VALUES ('i1:' || new.id);\n INSERT INTO log VALUES ('i2:' || new.id);\n );;" ++
         "vd|4|t|CREATE RULE vd AS\n    ON DELETE TO public.vw DO INSTEAD  DELETE FROM t WHERE id = old.id;;" ++
         "vi|3|t|CREATE RULE vi AS\n    ON INSERT TO public.vw DO INSTEAD  INSERT INTO t (id, v)\n  VALUES (new.id, new.v);;" ++
-        "vu|2|t|CREATE RULE vu AS\n    ON UPDATE TO public.vw DO INSTEAD  UPDATE t SET v = new.v WHERE id = old.id;");
+        "vu|2|t|CREATE RULE vu AS\n    ON UPDATE TO public.vw DO INSTEAD  UPDATE t SET v = new.v\n  WHERE (t.id = old.id);");
     // The replica replays op 85 and its rules act alike.
     try sameState(&.{ rule_probe, "SELECT * FROM t ORDER BY id", "SELECT * FROM log ORDER BY what", "SELECT * FROM u ORDER BY id", "SELECT n FROM sl ORDER BY n" });
     try run("INSERT INTO vw VALUES (20, 'r')");
@@ -784,8 +784,9 @@ fn ruleRecords() !void {
     @memcpy(crafted[0..used], record[0..used]);
     crafted[at] = 0;
     if (replica.applyChangeRecord(crafted[0..used], &scratch)) |_| return error.InvalidRecordAccepted else |err| try check(err == error.InvalidChangeRecord);
-    try expect("SELECT count(*) FROM pg_rules", "1");
-    try same(try query(&replica, "SELECT count(*) FROM pg_rules"), "0");
+    // pg_rules also lists pg_settings' two system rules.
+    try expect("SELECT count(*) FROM pg_rules WHERE schemaname <> 'pg_catalog'", "1");
+    try same(try query(&replica, "SELECT count(*) FROM pg_rules WHERE schemaname <> 'pg_catalog'"), "0");
     try replica.applyChangeRecord(record[0..used], &scratch);
     records_applied += 1;
     try sameState(&.{rule_probe});

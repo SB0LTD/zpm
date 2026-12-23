@@ -50,8 +50,9 @@ fn copySources() !void {
     {
         const slot=try db.begin();defer db.abort(slot);
         const source="COPY de(id) FROM STDIN";
-        _=try db.copyBegin(slot,source,false);
-        if(db.copyBuild(slot,source,&.{"2"},&row)) |_|return error.CopyDefaultErrorLost else |err|try check(err==error.DivisionByZero);
+        // BeginCopyFrom plans the defaults it may use (expression_planner
+        // folds the constant 1/0): the COPY fails before its first row.
+        if(db.copyBegin(slot,source,false)) |_|return error.CopyDefaultErrorLost else |err|try check(err==error.DivisionByZero);
     }
 }
 pub fn main(init:std.process.Init) !void {

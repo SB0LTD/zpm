@@ -18,7 +18,11 @@ const types = @import("types.sig");
 const Error = types.Error;
 
 /// How a string token's raw span decodes.
-pub const QuoteForm = enum(u8) { standard, escape, dollar, unicode };
+/// `hex_bits` is X'...' (bit_in reads an x before the digits) and
+/// `bin_bits` B'...': standard quoting after a one-letter prefix.
+/// `backslash`: a plain '...' read with standard_conforming_strings off
+/// (backslash escapes, as E'...' without the prefix letter).
+pub const QuoteForm = enum(u8) { standard, escape, dollar, unicode, hex_bits, bin_bits, backslash };
 
 pub const Quoted = struct {
     /// First raw byte after the opening quote.
@@ -379,7 +383,89 @@ pub const Symbol = enum {
     star_le,
     star_gt,
     star_ge,
+    // tsquery's prefix !! (tsquery_not; jsontext lane).
+    bang_bang,
+    /// `^` exponentiation (PostgreSQL only; query lane).
+    caret,
+    // Numeric operators (types lane): prefix @ (abs), |/ (square root)
+    // and ||/ (cube root); binary ^ is query's caret above.
+    at_sign,
+    root,
+    cube_root,
+    // ~~ !~~ ~~* !~~* (LIKE / ILIKE as operators) and the text_pattern_ops
+    // operators ~<~ ~<=~ ~>=~ ~>~ (types lane).
+    like_op,
+    not_like_op,
+    ilike_op,
+    not_ilike_op,
+    pattern_lt,
+    pattern_le,
+    pattern_ge,
+    pattern_gt,
+    /// Any other PostgreSQL operator (scan.l's Op): the token's span is
+    /// its name (round 2, routines lane: CREATE OPERATOR).
+    user_op,
 };
+
+/// scan.l's op_chars.
+pub fn operatorChar(byte: u8) bool {
+    return switch (byte) {
+        '~', '!', '@', '#', '^', '&', '|', '`', '?', '+', '-', '*', '/', '%', '<', '>', '=' => true,
+        else => false,
+    };
+}
+
+/// The length of the operator scan.l reads at `start` ({operator}): the
+/// run of op_chars up to a comment start, without trailing + / - unless
+/// the name holds a character SQL operators never use.
+pub fn operatorLength(source: []const u8, start: usize) usize {
+    var end = start;
+    while (end < source.len and operatorChar(source[end])) : (end += 1) {
+        if (end + 1 < source.len and ((source[end] == '/' and source[end + 1] == '*') or (source[end] == '-' and source[end + 1] == '-'))) break;
+    }
+    var length = end - start;
+    if (length > 1 and (source[start + length - 1] == '+' or source[start + length - 1] == '-')) {
+        const special = for (source[start .. start + length - 1]) |byte| {
+            switch (byte) {
+                '~', '!', '@', '#', '^', '&', '|', '`', '?', '%' => break true,
+                else => {},
+            }
+        } else false;
+        if (!special) {
+            length -= 1;
+            while (length > 1 and (source[start + length - 1] == '+' or source[start + length - 1] == '-')) length -= 1;
+        }
+    }
+    return length;
+}
+
+fn sameBytes(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| if (x != y) return false;
+    return true;
+}
+
+/// The operators this tokenizer names (several characters long).
+const named_operators = [_]struct { []const u8, Symbol }{
+    .{ "*=", .star_eq },        .{ "*<>", .star_ne },        .{ "*<", .star_lt },       .{ "*<=", .star_le },
+    .{ "*>", .star_gt },        .{ "*>=", .star_ge },        .{ "?|", .question_pipe }, .{ "?||", .parallel },
+    .{ "?-", .horizontal },     .{ "?-|", .perpendicular },  .{ "?#", .intersects },    .{ "?&", .question_amp },
+    .{ "->", .arrow },          .{ "->>", .arrow_text },     .{ "-|-", .adjacent },     .{ "<->", .distance },
+    .{ "<=", .le },             .{ "<>", .ne },              .{ "<@", .contained },     .{ "<<", .shift_left },
+    .{ "<<=", .within_eq },     .{ "<<|", .strict_below },   .{ "<^", .below },         .{ ">=", .ge },
+    .{ ">^", .above },          .{ ">>", .shift_right },     .{ ">>=", .contains_eq },  .{ "!=", .ne },
+    .{ "!~", .not_regex },      .{ "!~*", .not_regex_icase }, .{ "||", .concat },       .{ "|>>", .strict_above },
+    .{ "|&>", .over_above },    .{ "&&", .overlap },         .{ "&<", .over_left },     .{ "&<|", .over_below },
+    .{ "&>", .over_right },     .{ "~=", .same },            .{ "~*", .regex_icase },   .{ "#>", .path },
+    .{ "#>>", .path_text },     .{ "#-", .hash_minus },      .{ "##", .closest },       .{ "@>", .contains },
+    .{ "@-@", .length },        .{ "@?", .at_question },     .{ "@@", .at_at },
+    // Other lanes' operators (merge of round 2): jsontext's !!, types'
+    // |/ ||/, the ~~ family and text_pattern_ops.
+    .{ "!!", .bang_bang },      .{ "|/", .root },            .{ "||/", .cube_root },
+    .{ "~~", .like_op },        .{ "!~~", .not_like_op },    .{ "~~*", .ilike_op },     .{ "!~~*", .not_ilike_op },
+    .{ "~<~", .pattern_lt },    .{ "~<=~", .pattern_le },    .{ "~>=~", .pattern_ge },  .{ "~>~", .pattern_gt },
+};
+
 
 pub const Token = struct {
     kind: Kind = .end,
@@ -445,7 +531,23 @@ fn lineCommentEnd(source: []const u8, first: usize) usize {
 
 /// Why scanning a token failed (B11 wave 6, messages lane: scan.l's
 /// "unterminated ..." errors; `token` is any other bad token).
-pub const ScanFailure = enum(u8) { none, token, unterminated_string, unterminated_identifier, unterminated_dollar, unterminated_comment };
+/// numeric_junk .. invalid_binary are scan.l's integer_junk / numeric_junk /
+/// real_junk / realfail, param_junk and hexfail / octfail / binfail; they
+/// end at `failure_end`.
+pub const ScanFailure = enum(u8) { none, token, unterminated_string, unterminated_identifier, unterminated_dollar, unterminated_comment, numeric_junk, parameter_junk, parameter_large, invalid_hexadecimal, invalid_octal, invalid_binary,
+    // Unicode escapes (scan.l / parser.c str_udeescape): failure_start is
+    // where PostgreSQL places the error; `_near` ones quote failure_start
+    // .. failure_end ("at or near").
+    unicode_escape, unicode_escape_e, surrogate_pair, surrogate_pair_near, escape_value, escape_value_near, uescape_literal, uescape_character,
+    // U&'...' with standard_conforming_strings off (0A000).
+    unsafe_unicode };
+
+/// Where a Unicode escape failed inside a literal body (offsets in it).
+pub const EscapeFailure = struct {
+    kind: ScanFailure = .none,
+    at: usize = 0,
+    end: usize = 0,
+};
 
 pub const Tokenizer = struct {
     source: []const u8,
@@ -457,6 +559,13 @@ pub const Tokenizer = struct {
     /// a syntax error (messages lane).
     token_start: usize = 0,
     failure: ScanFailure = .none,
+    /// Where a junk or fail token's text ends (numeric_junk ...).
+    failure_end: usize = 0,
+    /// Where a Unicode escape failure is reported (not the token start).
+    failure_start: ?usize = null,
+    /// standard_conforming_strings (PostgreSQL dialect): off reads '...'
+    /// with backslash escapes and refuses U&'...'.
+    standard_strings: bool = true,
 
     fn skip(self: *Tokenizer) Error!void {
         const source = self.source;
@@ -527,6 +636,13 @@ pub const Tokenizer = struct {
         return count;
     }
 
+    /// A junk or fail token of scan.l: its text ends at `end`.
+    fn junk(self: *Tokenizer, failure: ScanFailure, end: usize) Error {
+        self.failure = failure;
+        self.failure_end = end;
+        return error.Syntax;
+    }
+
     fn number(self: *Tokenizer) Error!Token {
         const source = self.source;
         const start = self.position;
@@ -539,7 +655,17 @@ pub const Tokenizer = struct {
         if (self.dialect == .postgres and (marker == 'x' or marker == 'o' or marker == 'b')) {
             // 0x / 0o / 0b integers (PostgreSQL 16); `0x` alone is hexfail.
             self.position = start + 2;
-            if (self.digitRun(if (marker == 'x') 16 else if (marker == 'o') 8 else 2, true, &magnitude, &overflow) == 0) return error.Syntax;
+            if (self.digitRun(if (marker == 'x') 16 else if (marker == 'o') 8 else 2, true, &magnitude, &overflow) == 0) {
+                // integer_junk ("0" and an identifier) when it is longer
+                // than hexfail / octfail / binfail (0x, 0x_).
+                const fail_end = if (start + 2 < source.len and source[start + 2] == '_') start + 3 else start + 2;
+                if (identifierEnd(source, start + 1) > fail_end) return self.junk(.numeric_junk, identifierEnd(source, start + 1));
+                return self.junk(switch (marker) {
+                    'x' => .invalid_hexadecimal,
+                    'o' => .invalid_octal,
+                    else => .invalid_binary,
+                }, fail_end);
+            }
         } else {
             _ = self.digitRun(10, false, &magnitude, &overflow);
             if (self.position < source.len and source[self.position] == '.') {
@@ -555,12 +681,18 @@ pub const Tokenizer = struct {
                 if (self.position < source.len and types.digit(source[self.position])) {
                     token.kind = .decimal;
                     _ = self.digitRun(10, false, &ignored, &ignored_overflow);
+                } else if (self.position > mark + 1 and self.dialect == .postgres) {
+                    // realfail: an exponent sign without digits.
+                    return self.junk(.numeric_junk, self.position);
                 } else self.position = mark;
             }
         }
         // Trailing junk after a numeric literal (an identifier start) is a
         // syntax error.
-        if (self.position < source.len and (types.letter(source[self.position]) or (self.dialect == .postgres and source[self.position] >= 0x80))) return error.Syntax;
+        if (self.position < source.len and (types.letter(source[self.position]) or (self.dialect == .postgres and source[self.position] >= 0x80))) {
+            if (self.dialect == .postgres) return self.junk(.numeric_junk, identifierEnd(source, self.position));
+            return error.Syntax;
+        }
         if (token.kind == .integer and overflow) token.kind = .decimal;
         token.integer = magnitude;
         token.end = self.position;
@@ -580,9 +712,25 @@ pub const Tokenizer = struct {
         var at = try escapedQuoteEnd(source, start);
         // A newline-separated continuation stays an escape string.
         while (PostgresStatements.continuedQuote(source, at + 1)) |open| at = try escapedQuoteEnd(source, open + 1);
-        const len = try self.sized(try decodeEscape(source[start..at], null));
+        var fail: EscapeFailure = .{};
+        const decoded = decodeEscapeFailure(source[start..at], null, &fail) catch |err| return self.escapeFailure(err, start, &fail);
+        const len = try self.sized(decoded);
         self.position = at + 1;
         return .{ .kind = .string, .form = .escape, .start = start, .end = at, .len = len, .prefix = 2, .suffix = 1 };
+    }
+
+    /// '...' with standard_conforming_strings off: E'...' rules, one-byte
+    /// prefix.
+    fn backslashString(self: *Tokenizer) Error!Token {
+        const source = self.source;
+        const start = self.position + 1;
+        var at = try escapedQuoteEnd(source, start);
+        while (PostgresStatements.continuedQuote(source, at + 1)) |open| at = try escapedQuoteEnd(source, open + 1);
+        var fail: EscapeFailure = .{};
+        const decoded = decodeEscapeFailure(source[start..at], null, &fail) catch |err| return self.escapeFailure(err, start, &fail);
+        const len = try self.sized(decoded);
+        self.position = at + 1;
+        return .{ .kind = .string, .form = .backslash, .start = start, .end = at, .len = len, .prefix = 1, .suffix = 1 };
     }
 
     /// `$tag$...$tag$` (dollar quoting): verbatim content. A `$` that does
@@ -624,7 +772,9 @@ pub const Tokenizer = struct {
         if (clause != 0) token.suffix = self.position - token.end;
         const escape: u8 = if (clause == 0) '\\' else clause;
         token.escape = escape;
-        token.len = try self.sized(try decodeUnicode(self.source[token.start..token.end], escape, null));
+        var fail: EscapeFailure = .{};
+        const decoded = decodeUnicodeFailure(self.source[token.start..token.end], escape, '\'', null, &fail) catch |err| return self.escapeFailure(err, token.start, &fail);
+        token.len = try self.sized(decoded);
         return token;
     }
 
@@ -647,6 +797,22 @@ pub const Tokenizer = struct {
         return token;
     }
 
+    fn uescapeRefusal(self: *Tokenizer, kind: ScanFailure, start: usize, end: usize) Error {
+        self.failure = kind;
+        self.failure_start = start;
+        self.failure_end = end;
+        return error.Syntax;
+    }
+
+    /// A Unicode escape's failure at `base` + its offsets in the body.
+    fn escapeFailure(self: *Tokenizer, err: Error, base: usize, fail: *const EscapeFailure) Error {
+        if (fail.kind == .none) return err;
+        self.failure = fail.kind;
+        self.failure_start = base + fail.at;
+        self.failure_end = base + fail.end;
+        return err;
+    }
+
     /// The `UESCAPE 'c'` after a U&'' / U&"" body, or 0 (position restored).
     fn uescapeClause(self: *Tokenizer) Error!u8 {
         const after = self.position;
@@ -660,12 +826,20 @@ pub const Tokenizer = struct {
         try self.skip();
         // UESCAPE takes a plain string constant (never another U&'').
         const lead = if (self.position < self.source.len) self.source[self.position] else 0;
-        if ((lead == 'u' or lead == 'U') and self.position + 1 < self.source.len and self.source[self.position + 1] == '&') return error.Syntax;
+        const literal_start = self.position;
+        if ((lead == 'u' or lead == 'U') and self.position + 1 < self.source.len and self.source[self.position + 1] == '&') return self.uescapeRefusal(.uescape_literal, literal_start, literal_start + 2);
+        if (lead != '\'') {
+            // Not a string constant: the next token is quoted.
+            var end = literal_start + 1;
+            while (end < self.source.len and !isSpace(self.source[end]) and self.source[end] != ';') end += 1;
+            return self.uescapeRefusal(.uescape_literal, literal_start, @min(end, self.source.len));
+        }
         const literal = try self.next();
-        if (literal.kind != .string or literal.len != 1) return error.Syntax;
+        if (literal.kind != .string or (literal.form != .standard and literal.form != .backslash)) return self.uescapeRefusal(.uescape_literal, literal_start, literal.end + literal.suffix);
         var byte: [1]u8 = undefined;
+        if (literal.len != 1) return self.uescapeRefusal(.uescape_character, literal_start, literal.end + literal.suffix);
         decodeQuoted(self.source, literal.quoted(), &byte);
-        if (!uescapeCharacter(byte[0])) return error.Syntax;
+        if (!uescapeCharacter(byte[0])) return self.uescapeRefusal(.uescape_character, literal_start, literal.end + literal.suffix);
         return byte[0];
     }
 
@@ -722,6 +896,11 @@ pub const Tokenizer = struct {
         const byte = source[start];
         if ((byte == 'e' or byte == 'E') and start + 1 < source.len and source[start + 1] == '\'') return self.escapeString();
         if ((byte == 'u' or byte == 'U') and start + 2 < source.len and source[start + 1] == '&') {
+            if (source[start + 2] == '\'' and !self.standard_strings and self.dialect == .postgres) {
+                // scan.l: "unsafe use of string constant with Unicode escapes".
+                self.failure = .unsafe_unicode;
+                return error.UnsupportedStatement;
+            }
             if (source[start + 2] == '\'') return self.unicodeString();
             if (source[start + 2] == '"' and self.dialect == .postgres) return self.unicodeIdentifier();
             if (source[start + 2] == '"') return error.Syntax;
@@ -735,6 +914,7 @@ pub const Tokenizer = struct {
             return token;
         }
         if (types.digit(byte) or (byte == '.' and start + 1 < source.len and types.digit(source[start + 1]))) return self.number();
+        if (byte == '\'' and !self.standard_strings and self.dialect == .postgres) return self.backslashString();
         if (byte == '\'') {
             self.position += 1;
             var token = try self.quotedForm('\'', self.text_limit, error.TextCapacity);
@@ -764,16 +944,43 @@ pub const Tokenizer = struct {
         if (byte == '$') {
             self.position += 1;
             var value: u64 = 0;
+            var large = false;
             while (self.position < source.len and types.digit(source[self.position])) : (self.position += 1) {
-                value = value * 10 + (source[self.position] - '0');
-                if (value > 65535) return error.Syntax;
+                if (!large) value = value * 10 + (source[self.position] - '0');
+                if (value > 2147483647) large = true;
             }
-            if (self.position == start + 1 or value == 0) return error.Syntax;
-            if (self.position < source.len and types.letter(source[self.position])) return error.Syntax;
+            if (self.position == start + 1) return error.Syntax;
+            // scan.l: param_junk (digits then an identifier) before param;
+            // a number past int32 is "parameter number too large".
+            if (self.position < source.len and (types.letter(source[self.position]) or (self.dialect == .postgres and source[self.position] >= 0x80))) {
+                if (self.dialect == .postgres) return self.junk(.parameter_junk, identifierEnd(source, self.position));
+                return error.Syntax;
+            }
+            if (large and self.dialect == .postgres) return self.junk(.parameter_large, self.position);
+            if (value == 0 or value > 65535) return error.Syntax;
             return .{ .kind = .parameter, .start = start, .end = self.position, .len = self.position - start, .integer = value };
+        }
+        // PostgreSQL reads the longest operator (scan.l): a name this
+        // tokenizer does not know is a user operator. `=>` stays `=` `>`
+        // (named arguments) and one character keeps its own symbol.
+        if (self.dialect == .postgres and operatorChar(byte)) {
+            const length = operatorLength(source, start);
+            const text = source[start .. start + length];
+            if (length > 1 and !sameBytes(text, "=>")) {
+                const symbol: Symbol = for (named_operators) |entry| {
+                    if (sameBytes(entry[0], text)) break entry[1];
+                } else .user_op;
+                self.position += length;
+                return .{ .kind = .symbol, .symbol = symbol, .start = start, .end = self.position, .len = length };
+            }
+            if (byte == '!' or byte == '`') {
+                self.position += 1;
+                return .{ .kind = .symbol, .symbol = .user_op, .start = start, .end = self.position, .len = 1 };
+            }
         }
         const following: u8 = if (start + 1 < source.len) source[start + 1] else 0;
         const third: u8 = if (start + 2 < source.len) source[start + 2] else 0;
+        const fourth: u8 = if (start + 3 < source.len) source[start + 3] else 0;
         var width: usize = 1;
         const symbol: Symbol = switch (byte) {
             ',' => .comma,
@@ -798,6 +1005,7 @@ pub const Tokenizer = struct {
             '+' => .plus,
             '/' => .slash,
             '%' => .percent,
+            '^' => if (self.dialect == .postgres and following != '@') .caret else return error.Syntax,
             '=' => .eq,
             '?' => if (following == '|') blk: {
                 const parallel = third == '|' and self.dialect == .postgres;
@@ -852,11 +1060,23 @@ pub const Tokenizer = struct {
             '!' => if (following == '=') blk: {
                 width = 2;
                 break :blk Symbol.ne;
+            } else if (following == '~' and third == '~' and self.dialect == .postgres) blk: {
+                width = if (fourth == '*') 4 else 3;
+                break :blk if (fourth == '*') Symbol.not_ilike_op else Symbol.not_like_op;
             } else if (following == '~') blk: {
                 width = if (third == '*') 3 else 2;
                 break :blk if (third == '*') Symbol.not_regex_icase else Symbol.not_regex;
+            } else if (following == '!' and self.dialect == .postgres) blk: {
+                width = 2;
+                break :blk Symbol.bang_bang;
             } else return error.Syntax,
-            '|' => if (following == '|') blk: {
+            '|' => if (following == '|' and third == '/' and self.dialect == .postgres) blk: {
+                width = 3;
+                break :blk Symbol.cube_root;
+            } else if (following == '/' and self.dialect == .postgres) blk: {
+                width = 2;
+                break :blk Symbol.root;
+            } else if (following == '|') blk: {
                 width = 2;
                 break :blk Symbol.concat;
             } else if (following == '>' and third == '>') blk: {
@@ -881,6 +1101,19 @@ pub const Tokenizer = struct {
             '~' => if (following == '=') blk: {
                 width = 2;
                 break :blk Symbol.same;
+            } else if (following == '~' and self.dialect == .postgres) blk: {
+                // ~~ ~~* (textlike / texticlike).
+                width = if (third == '*') 3 else 2;
+                break :blk if (third == '*') Symbol.ilike_op else Symbol.like_op;
+            } else if ((following == '<' or following == '>') and self.dialect == .postgres and
+                (third == '~' or (third == '=' and fourth == '~')))
+            blk: {
+                // ~<~ ~<=~ ~>=~ ~>~ (text_pattern_ops).
+                width = if (third == '~') 3 else 4;
+                break :blk if (following == '<')
+                    (if (third == '~') Symbol.pattern_lt else Symbol.pattern_le)
+                else
+                    (if (third == '~') Symbol.pattern_gt else Symbol.pattern_ge);
             } else if (following == '*') blk: {
                 width = 2;
                 break :blk Symbol.regex_icase;
@@ -911,13 +1144,25 @@ pub const Tokenizer = struct {
             } else if (following == '@') blk: {
                 width = 2;
                 break :blk Symbol.at_at;
-            } else return error.Syntax,
+            } else if (self.dialect == .postgres) .at_sign else return error.Syntax,
             else => return error.Syntax,
         };
         self.position += width;
         return .{ .kind = .symbol, .symbol = symbol, .start = start, .end = self.position, .len = width };
     }
 };
+
+/// The end of scan.l's {identifier} starting at `at` (ident_start then
+/// ident_cont: letters, digits, `_`, `$` and non-ASCII bytes).
+fn identifierEnd(source: []const u8, at: usize) usize {
+    var end = at;
+    while (end < source.len) : (end += 1) {
+        const byte = source[end];
+        const ok = types.letter(byte) or byte == '_' or byte >= 0x80 or (end > at and (types.digit(byte) or byte == '$'));
+        if (!ok) break;
+    }
+    return end;
+}
 
 /// A numeric literal written with decimal digits, a point and an exponent
 /// only (no 0x / 0o / 0b prefix, no underscores): float input reads it.
@@ -1266,9 +1511,14 @@ fn identifierQuote(open: u8) u8 {
 pub fn decodeQuoted(source: []const u8, quoted: Quoted, out: []u8) void {
     const raw = source[quoted.start..quoted.end];
     switch (quoted.form) {
-        .standard => decodeQuotedWith(source, quoted, '\'', out),
+        .standard, .bin_bits => decodeQuotedWith(source, quoted, '\'', out),
+        .hex_bits => {
+            out[0] = 'x';
+            decodeQuotedWith(source, quoted, '\'', out[1..]);
+        },
         .dollar => @memcpy(out[0..raw.len], raw),
-        .escape => _ = decodeEscape(raw, out[0..quoted.len]) catch {},
+        .escape, .backslash => _ = decodeEscape(raw, out[0..quoted.len]) catch {},
+
         .unicode => _ = decodeUnicode(raw, quoted.escape, out[0..quoted.len]) catch {},
     }
 }
@@ -1386,6 +1636,30 @@ fn hexDigits(raw: []const u8, at: usize, count: usize) ?u32 {
 /// escape produced NUL or a high-bit byte the result must be valid UTF-8
 /// (pg_verifymbstr, 22021). Returns the decoded length.
 pub fn decodeEscape(raw: []const u8, out: ?[]u8) Error!usize {
+    return decodeEscapeFailure(raw, out, null);
+}
+
+/// The xeu "token" at `at` for an "at or near" (an escape, else one
+/// character, else the closing quote).
+fn escapeNear(raw: []const u8, at: usize) usize {
+    if (at >= raw.len) return at + 1;
+    if (raw[at] == '\\' and at + 1 < raw.len) {
+        const width: usize = if (raw[at + 1] == 'u') 4 else if (raw[at + 1] == 'U') 8 else 0;
+        if (width != 0 and hexDigits(raw, at + 2, width) != null) return at + 2 + width;
+    }
+    const lead = raw[at];
+    const len: usize = if (lead < 0xc0) 1 else if (lead < 0xe0) 2 else if (lead < 0xf0) 3 else 4;
+    return @min(at + len, raw.len);
+}
+
+/// decodeEscape noting why and where a Unicode escape failed (scan.l xeu).
+pub fn decodeEscapeFailure(raw: []const u8, out: ?[]u8, fail: ?*EscapeFailure) Error!usize {
+    const Note = struct {
+        fn at(target: ?*EscapeFailure, kind: ScanFailure, start: usize, end: usize, err: Error) Error {
+            if (target) |f| f.* = .{ .kind = kind, .at = start, .end = end };
+            return err;
+        }
+    };
     var sink: Sink = .{ .out = out };
     var non_ascii = false;
     var pair: u32 = 0;
@@ -1393,7 +1667,7 @@ pub fn decodeEscape(raw: []const u8, out: ?[]u8) Error!usize {
     while (at < raw.len) {
         const byte = raw[at];
         // A high surrogate must be followed directly by its low surrogate.
-        if (pair != 0 and !(byte == '\\' and at + 1 < raw.len and (raw[at + 1] == 'u' or raw[at + 1] == 'U'))) return error.Syntax;
+        if (pair != 0 and !(byte == '\\' and at + 1 < raw.len and (raw[at + 1] == 'u' or raw[at + 1] == 'U'))) return Note.at(fail, .surrogate_pair_near, at, escapeNear(raw, at), error.Syntax);
         if (byte == '\'') {
             if (at + 1 < raw.len and raw[at + 1] == '\'') {
                 sink.byte('\'');
@@ -1438,16 +1712,19 @@ pub fn decodeEscape(raw: []const u8, out: ?[]u8) Error!usize {
             } else sink.byte('x'),
             'u', 'U' => {
                 const width: usize = if (kind == 'u') 4 else 8;
-                const code = hexDigits(raw, at + 2, width) orelse return error.InvalidEscapeSequence;
+                const escape_at = at;
+                const code = hexDigits(raw, at + 2, width) orelse return Note.at(fail, .unicode_escape_e, at, at, error.InvalidEscapeSequence);
                 at += 2 + width;
                 if (pair != 0) {
-                    if (!surrogateSecond(code)) return error.Syntax;
+                    if (!surrogateSecond(code)) return Note.at(fail, .surrogate_pair_near, escape_at, at, error.Syntax);
                     sink.scalar(0x10000 + ((pair & 0x3ff) << 10) + (code & 0x3ff));
                     pair = 0;
                 } else if (surrogateFirst(code)) {
                     pair = code;
-                } else if (surrogateSecond(code) or !validScalarValue(code)) {
-                    return error.Syntax;
+                } else if (!validScalarValue(code)) {
+                    return Note.at(fail, .escape_value_near, escape_at, at, error.Syntax);
+                } else if (surrogateSecond(code)) {
+                    return Note.at(fail, .surrogate_pair_near, escape_at, at, error.Syntax);
                 } else sink.scalar(code);
                 continue;
             },
@@ -1458,7 +1735,7 @@ pub fn decodeEscape(raw: []const u8, out: ?[]u8) Error!usize {
         }
         at += 2;
     }
-    if (pair != 0) return error.Syntax;
+    if (pair != 0) return Note.at(fail, .surrogate_pair_near, raw.len, raw.len + 1, error.Syntax);
     if (non_ascii and !sink.check.finish()) return error.CharacterNotInRepertoire;
     return sink.len;
 }
@@ -1500,23 +1777,36 @@ pub fn decodeUnicode(raw: []const u8, escape: u8, out: ?[]u8) Error!usize {
 }
 
 pub fn decodeUnicodeQuoted(raw: []const u8, escape: u8, quote: u8, out: ?[]u8) Error!usize {
+    return decodeUnicodeFailure(raw, escape, quote, out, null);
+}
+
+/// decodeUnicodeQuoted noting why and where it failed (str_udeescape's
+/// errors and their positions).
+pub fn decodeUnicodeFailure(raw: []const u8, escape: u8, quote: u8, out: ?[]u8, fail: ?*EscapeFailure) Error!usize {
     var sink: Sink = .{ .out = out };
     var plain: Plain = .{ .raw = raw, .quote = quote };
     var pair: u32 = 0;
+    const Note = struct {
+        fn at(target: ?*EscapeFailure, kind: ScanFailure, offset: usize) Error {
+            if (target) |f| f.* = .{ .kind = kind, .at = offset, .end = offset };
+            return error.Syntax;
+        }
+    };
     while (!plain.done()) {
         const byte = plain.peek(0).?;
         if (byte != escape) {
-            if (pair != 0) return error.Syntax;
+            if (pair != 0) return Note.at(fail, .surrogate_pair, plain.at);
             sink.byte(byte);
             plain.skip(1);
             continue;
         }
         if (plain.peek(1) == escape) {
-            if (pair != 0) return error.Syntax;
+            if (pair != 0) return Note.at(fail, .surrogate_pair, plain.at);
             sink.byte(escape);
             plain.skip(2);
             continue;
         }
+        const escape_at = plain.at;
         var code: u32 = 0;
         var width: usize = 4;
         var first: usize = 1;
@@ -1525,18 +1815,18 @@ pub fn decodeUnicodeQuoted(raw: []const u8, escape: u8, quote: u8, out: ?[]u8) E
             first = 2;
         }
         for (0..width) |index| {
-            const digit = plain.peek(first + index) orelse return error.Syntax;
-            code = code * 16 + (hexValue(digit) orelse return error.Syntax);
+            const digit = plain.peek(first + index) orelse return Note.at(fail, .unicode_escape, escape_at);
+            code = code * 16 + (hexValue(digit) orelse return Note.at(fail, .unicode_escape, escape_at));
         }
         plain.skip(first + width);
-        if (!validScalarValue(code)) return error.Syntax;
+        if (!validScalarValue(code) and !surrogateFirst(code) and !surrogateSecond(code)) return Note.at(fail, .escape_value, escape_at);
         if (pair != 0) {
-            if (!surrogateSecond(code)) return error.Syntax;
+            if (!surrogateSecond(code)) return Note.at(fail, .surrogate_pair, escape_at);
             code = 0x10000 + ((pair & 0x3ff) << 10) + (code & 0x3ff);
             pair = 0;
-        } else if (surrogateSecond(code)) return error.Syntax;
+        } else if (surrogateSecond(code)) return Note.at(fail, .surrogate_pair, escape_at);
         if (surrogateFirst(code)) pair = code else sink.scalar(code);
     }
-    if (pair != 0) return error.Syntax;
+    if (pair != 0) return Note.at(fail, .surrogate_pair, raw.len);
     return sink.len;
 }

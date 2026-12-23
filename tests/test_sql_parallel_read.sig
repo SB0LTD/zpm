@@ -469,6 +469,9 @@ pub fn main(init:std.process.Init) !void {
     var text:[256]u8=undefined;
     for(0..128) |id| try db.execute(try std.fmt.bufPrint(&text,"INSERT INTO points VALUES({d},{d},{d})",.{id,id%8,@as(i64,@intCast(id))*7-23}),&main_result);
     for(0..8) |id| try db.execute(try std.fmt.bufPrint(&text,"INSERT INTO products VALUES({d},{d})",.{id,10+id}),&main_result);
+    // A user aggregate (aggregates.sql's newsum over create_aggregate's
+    // definition) steps through the serialized routine hook.
+    try db.execute("CREATE AGGREGATE newsum (sfunc1 = int4pl, basetype = int4, stype1 = int4, initcond1 = '0')",&main_result);
     try storageOwnershipContracts();
     for(&contexts,0..) |*context,index| {
         try context.bindMemory(&scratch[index],512);try results[index].bindMemory(&output[index],32);
@@ -506,7 +509,7 @@ pub fn main(init:std.process.Init) !void {
     try result.bindMemory(&output[0],32);
     try context.execute(db,"SELECT COUNT(*) FROM points",snapshot,result);
     try check(result.row(0)[0].integer==128);
-    try context.execute(db,"SELECT COUNT(*) FROM pg_class",snapshot,result);
+    try context.execute(db,"SELECT COUNT(*) FROM pg_class WHERE relnamespace <> 11 AND relnamespace <> 99",snapshot,result);
     try check(result.row(0)[0].integer==4);
     for ([_][]const u8{
         "SELECT to_regclass('points')",
@@ -525,6 +528,13 @@ pub fn main(init:std.process.Init) !void {
         try rejected(error.InvalidParameterValue, context.run(result));
         try rejected(error.UnsupportedStatement, context.prepare(db, statement, snapshot));
     }
+    // A detached read cannot step a user aggregate: it is refused at
+    // prepare (the serialized lane answers), never "feature not supported"
+    // as the statement's result.
+    for ([_][]const u8{ "SELECT newsum(amount) FROM points", "SELECT newsum(amount) OVER () FROM points LIMIT 1" }) |statement|
+        try rejected(error.UnsupportedStatement, context.prepare(db, statement, snapshot));
+    try db.execute("SELECT newsum(amount) FROM points", &main_result);
+    try check(main_result.row_count == 1 and main_result.row(0)[0].integer == 53952);
     try context.execute(db, "SELECT 'integer'::regtype::text", snapshot, result);
     try check(std.mem.eql(u8, result.row(0)[0].text.slice(), "integer"));
     try context.execute(db,"SELECT COUNT(*) FROM points",snapshot,result);

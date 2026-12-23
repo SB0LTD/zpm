@@ -308,6 +308,17 @@ fn routines() !void {
     try run("CREATE FUNCTION three_out(n INT, OUT a INT, OUT b TEXT) LANGUAGE plpgsql AS $$BEGIN a := n; b := 'p' || n; END$$");
     try expectColumns("SELECT two_out(), (two_out()).b, three_out(7), (three_out(8)).a, pg_typeof(two_out())", "two_out,b,three_out,a,pg_typeof", &.{ 2249, 25, 2249, 23, 2206 }, "", "(1,x)|x|(7,p7)|8|record");
     try expectColumns("SELECT (three_out(9)).*", "a,b", &.{ 23, 25 }, "", "9|p9");
+    // An inlined set-operation body in FROM converts above the UNION to
+    // the composite's fields, typmods included (rangefuncs r11).
+    try run("CREATE TYPE num_pair AS (f1 NUMERIC(35,6), f2 NUMERIC(35,2))");
+    try run("CREATE FUNCTION pair_rows() RETURNS SETOF num_pair LANGUAGE SQL IMMUTABLE AS $$SELECT 1, 2 UNION SELECT 3, 4 ORDER BY 1$$");
+    try expect("SELECT * FROM pair_rows()", "1.000000|2.00;3.000000|4.00");
+    // addRangeTableEntryForFunction: a column definition list for a named
+    // composite result or OUT parameters is 42601.
+    try fails("SELECT * FROM pair_rows() AS t(f1 int8, f2 int8)", error.Syntax);
+    try fails("SELECT * FROM two_out() AS t(a int, b text)", error.Syntax);
+    try run("DROP FUNCTION pair_rows()");
+    try run("DROP TYPE num_pair");
     try sameState(&.{ "SELECT mk(3), (mk(4)).y, mk2(5), swap(ROW(6,'s')::pt)", "SELECT pt_label('(3,c)'), two_out(), three_out(7)" });
     // A composite type a routine uses stays (2BP01); a signature names it.
     try rejects("DROP TYPE doc", error.DependentObjects, "SELECT count(*) FROM shapes", "5");
@@ -395,6 +406,19 @@ fn casts() !void {
     try run("DROP CAST (text AS pair)");
     try run("DROP CAST (pair AS varchar)");
     try expect("SELECT count(*) FROM pg_cast WHERE oid >= 16384", "0");
+    // CreateCast over a domain (privileges.sql's castfunc): the function
+    // takes the domain's base type (IsBinaryCoercibleWithCast), the cast
+    // is kept (with a WARNING that it is ignored) and replays.
+    try run("CREATE DOMAIN dsrc AS int");
+    try run("CREATE DOMAIN ddst AS int");
+    try run("CREATE FUNCTION dcast(int) RETURNS ddst LANGUAGE SQL AS $$ SELECT $1::ddst $$");
+    try run("CREATE CAST (dsrc AS ddst) WITH FUNCTION dcast(int)");
+    try sameState(&.{"SELECT count(*) FROM pg_cast WHERE oid >= 16384"});
+    try run("DROP CAST (dsrc AS ddst)");
+    try fails("DROP CAST (dsrc AS ddst)", error.UndefinedObject);
+    try run("DROP FUNCTION dcast(int)");
+    try run("DROP DOMAIN ddst");
+    try run("DROP DOMAIN dsrc");
 }
 
 // ---- change-log validation ---------------------------------------------------
@@ -453,6 +477,11 @@ fn projectSet() !void {
     try expect("SELECT unnest(ARRAY[1,2]) AS u, generate_subscripts(ARRAY[5,6,7], 1) AS s", "1|1;2|2;NULL|3");
     try expect("SELECT regexp_matches('a1b2c3', '[0-9]', 'g'), generate_series(1,2)", "{1}|1;{2}|2;{3}|NULL");
     try expect("SELECT generate_series(1,0), 5", "");
+    // Under a LIMIT the calls are pulled only for the rows still wanted
+    // (nodeProjectSet under nodeLimit): an infinite series ends.
+    try expect("SELECT generate_series('2022-01-01'::timestamp, 'infinity'::timestamp, '1 month') LIMIT 3",
+        "2022-01-01 00:00:00;2022-02-01 00:00:00;2022-03-01 00:00:00");
+    try expect("SELECT generate_series(1, 9223372036854775807), generate_series(1, 2) LIMIT 3 OFFSET 1", "2|2;3|NULL;4|NULL");
     try expectColumns("SELECT generate_series(1.5, 3.5), generate_series('2024-01-01'::timestamp, '2024-01-03', '1 day')", "generate_series,generate_series", &.{ 1700, 1114 }, "",
         "1.5|2024-01-01 00:00:00;2.5|2024-01-02 00:00:00;3.5|2024-01-03 00:00:00");
     try run("CREATE TABLE srf_t(a INT, arr INT[])");
@@ -563,6 +592,26 @@ fn informationSchema() !void {
     try fails("CREATE TABLE ex AS SELECT information_schema._pg_expandarray(ARRAY[1]) AS e", error.InvalidTableDefinition);
 }
 
+/// Types lane (round 12): record fields through chained WITH queries and
+/// derived tables, tsvector unnest in the select list, ARRAY[ROW(..)]
+/// cast to a composite array, domains over a table's row type, and
+/// composite sort keys whose fields have no ordering.
+fn typesLane() !void {
+    try expect("WITH c(c) AS MATERIALIZED (SELECT ROW(1,2)), c2(c) AS (SELECT * FROM c) SELECT (c).f1 FROM c2", "1");
+    try expect("SELECT (s.c).f2 FROM (SELECT c FROM (SELECT ROW(1,'a') AS c) t) s", "a");
+    try expect("SELECT unnest('a:1A b'::tsvector)", "(a,{1},{A});(b,,)");
+    try expect("SELECT ARRAY[ROW(1,'q'), ROW(2,'r')]::pt[]", "{\"(1,q)\",\"(2,r)\"}");
+    try run("CREATE TABLE tl(a int, b int)");
+    try run("CREATE DOMAIN tl_d AS tl CHECK ((VALUE).a > 0)");
+    try expect("SELECT ROW(1,2)::tl_d", "(1,2)");
+    try fails("SELECT ROW(0,2)::tl_d", error.CheckViolation);
+    try run("DROP DOMAIN tl_d");
+    try run("DROP TABLE tl");
+    try run("CREATE TYPE ptpt AS (p point)");
+    try fails("SELECT ROW(point(1,1))::ptpt ORDER BY 1", error.UndefinedFunction);
+    try run("DROP TYPE ptpt");
+}
+
 fn contract() !void {
     try values();
     try columns();
@@ -573,6 +622,7 @@ fn contract() !void {
     try projectSet();
     try concurrency();
     try informationSchema();
+    try typesLane();
 }
 
 pub fn main(init: std.process.Init) !void {

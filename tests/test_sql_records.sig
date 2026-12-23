@@ -247,9 +247,16 @@ fn rowTypes() !void {
     try expect("SELECT x.* FROM t x", "1|x;2|NULL");
     try expect("SELECT 't'::regtype::text, '_t'::regtype::text, 't[]'::regtype::text, format_type('t'::regtype, NULL), format_type('_t'::regtype, NULL)", "t|t[]|t[]|t|t[]");
     try expect("SELECT row_to_json(t) FROM t", "{\"a\":1,\"b\":\"x\"};{\"a\":2,\"b\":null}");
+    // A reg type field prints its object (regclassout), in JSON as in
+    // record_out (json.out: row_to_json of oid::regclass).
+    try expect("SELECT row_to_json(r) FROM (SELECT relkind, oid::regclass AS name FROM pg_class WHERE relname = 'pg_class') r", "{\"relkind\":\"r\",\"name\":\"pg_class\"}");
+    try expect("SELECT r FROM (SELECT oid::regclass AS name, 1 AS k FROM pg_class WHERE relname = 'pg_class') r", "(pg_class,1)");
     try fails("SELECT t FROM t t1, t t2", error.ColumnNotFound);
     try expect("SELECT t1 FROM t t1 ORDER BY t1", "(1,x);(2,)");
     try expect("SELECT t FROM t WHERE t = ROW(1,'x')::t", "(1,x)");
+    // An untyped literal in a whole row's IN list reads as the row type
+    // (rowtypes: `i8 in (row(123,456)::int8_tbl, '(...)')`).
+    try expect("SELECT t FROM t WHERE t IN (ROW(9,'q')::t, '(1,x)') ORDER BY 1", "(1,x)");
     try expect("SELECT count(*) FROM t GROUP BY t ORDER BY 1", "1;1");
     try expect("SELECT t FROM t ORDER BY t DESC", "(2,);(1,x)");
     try expect("SELECT s FROM (SELECT 1 AS x, 'q' AS y) s", "(1,q)");
@@ -382,6 +389,17 @@ fn compositeResults() !void {
     try fails("CREATE FUNCTION rb9() RETURNS rpt LANGUAGE SQL AS $$SELECT 1$$", error.InvalidFunctionDefinition);
     try fails("CREATE FUNCTION rb10() RETURNS rpt LANGUAGE SQL AS $$SELECT 1, 2, 3$$", error.InvalidFunctionDefinition);
     try fails("CREATE FUNCTION rb11() RETURNS rpt LANGUAGE SQL AS $$SELECT 'a', 1$$", error.InvalidFunctionDefinition);
+    // One scalar column is the first field of a one-field composite result
+    // (check_sql_fn_retval; rowtypes.sql bug #5716 price_key).
+    try run("CREATE TYPE pk1 AS (id INT)");
+    try run("CREATE FUNCTION rb12(rpt) RETURNS pk1 LANGUAGE SQL AS $$SELECT $1.x$$");
+    try expect("SELECT rb12(ROW(3,'q')::rpt), (rb12(ROW(4,'r')::rpt)).id", "(3)|4");
+    try expect("SELECT rb12(r) = ROW(2)::pk1 FROM rb1(2) r", "f;t");
+    // A PREPARE body's composite literal casts as a plain SELECT's
+    // (rowtypes_alter.sql rta_const, PostgreSQL 18.7).
+    try run("PREPARE rpt_const AS SELECT '(5,five)'::rpt");
+    try expect("EXECUTE rpt_const", "(5,five)");
+    try run("DEALLOCATE rpt_const");
     try run("CREATE TABLE rt(a INT, b TEXT)");
     try run("INSERT INTO rt VALUES (1,'x'),(2,'y')");
     try run("CREATE FUNCTION rc3() RETURNS rt LANGUAGE plpgsql AS $$DECLARE r rt; BEGIN SELECT * INTO r FROM rt WHERE a = 1; RETURN r; END$$");
@@ -408,6 +426,10 @@ fn compositeResults() !void {
     try fails("SELECT rc5d()", error.InvalidTextRepresentation);
     try run("CREATE FUNCTION rc5e() RETURNS TEXT LANGUAGE plpgsql AS $$DECLARE r rpt; BEGIN r := ROW(7,'w')::rpt; RETURN r::text; END$$");
     try expect("SELECT rc5e()", "(7,w)");
+    // sql_fn_post_column_ref: `function.parameter.*` (rowtypes' fcompos3).
+    try run("CREATE FUNCTION rf1(v rpt) RETURNS INT LANGUAGE SQL AS $$SELECT (v).x$$");
+    try run("CREATE FUNCTION rf3(v rpt) RETURNS INT LANGUAGE SQL AS $$SELECT rf1(rf3.v.*)$$");
+    try expect("SELECT rf3(ROW(4,'q'))", "4");
     try sameState(&.{ "SELECT * FROM rb1(3)", "SELECT rb2(2)", "SELECT * FROM rd2()", "SELECT * FROM rc3()" });
 }
 
@@ -426,6 +448,9 @@ fn nestedRecords() !void {
     try expect("SELECT ROW(ROW(1,NULL::int),3) = ROW(ROW(1,NULL::int),3)", "t");
     try expect("SELECT ROW(ROW(NULL,NULL)) IS NULL, ROW(ROW(NULL,NULL)) IS NOT NULL", "f|t");
     try expect("SELECT row_to_json(ROW(ROW(1,2),3))", "{\"f1\":{\"f1\":1,\"f2\":2},\"f2\":3}");
+    // The whole row of a VALUES item with an anonymous record column
+    // (rowtypes: `r is null` over (values (1,row(1,2)), ...) r(a,b)).
+    try expect("SELECT r, r IS NULL, r IS NOT NULL FROM (VALUES (1,ROW(1,2)),(NULL,ROW(NULL,NULL)),(NULL,NULL)) r(a,b)", "(1,\"(1,2)\")|f|t;(,\"(,)\")|f|f;(,)|t|f");
     try run("CREATE TYPE npt AS (x INT, y TEXT)");
     try run("CREATE TYPE nwrap AS (p npt, n INT)");
     try expect("SELECT ROW(ROW(1,'a'), 2)::nwrap", "(\"(1,a)\",2)");
@@ -718,6 +743,16 @@ fn alterTypes() !void {
     try expect("SELECT ROW(1,2.5,3,'b')::at1", "(1,2.50,3,b)");
     try fails("ALTER TYPE at1 ADD ATTRIBUTE d INT, ADD ATTRIBUTE d TEXT", error.DuplicateColumn);
     try expect("SELECT ROW(1,2.5,3,'b')::at1", "(1,2.50,3,b)");
+    // A domain CHECK reading an attribute depends on it (domain.sql
+    // comptype / dcomptype c1, PostgreSQL 18.7: 2BP01 for r, i drops).
+    try run("CREATE TYPE atdom AS (r FLOAT8, i FLOAT8)");
+    try run("CREATE DOMAIN datdom AS atdom");
+    try run("ALTER DOMAIN datdom ADD CONSTRAINT c1 CHECK ((VALUE).r > 0)");
+    try fails("ALTER TYPE atdom DROP ATTRIBUTE r", error.DependentObjects);
+    try run("ALTER TYPE atdom DROP ATTRIBUTE i");
+    try expect("SELECT ROW(2)::datdom", "(2)");
+    try run("DROP DOMAIN datdom");
+    try run("DROP TYPE atdom");
     try run("ALTER TYPE at1 ALTER ATTRIBUTE b SET DATA TYPE VARCHAR(5) RESTRICT");
     try expect("SELECT pg_typeof((ROW(1,2.5,3,'b')::at1).b)", "character varying");
     try run("CREATE TABLE att(id INT, v at1)");

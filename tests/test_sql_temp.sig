@@ -530,6 +530,11 @@ const scenario = [_]Step{
         .{ 0, "CREATE TEMP TABLE tpart_temp PARTITION OF tpart_root FOR VALUES FROM (1) TO (10)", "C:CREATE TABLE" },
         .{ 0, "INSERT INTO tpart_root VALUES (3)", "C:INSERT 0 1" },
         .{ 0, "SELECT k FROM tpart_temp", "T:k;3 C:SELECT 1" },
+        // indexing.out: DROP INDEX CONCURRENTLY of a temporary partitioned
+        // index runs as a plain drop (RemoveRelations).
+        .{ 0, "CREATE INDEX ON tpart_root (k)", "C:CREATE INDEX" },
+        .{ 0, "DROP INDEX CONCURRENTLY tpart_root_k_idx", "C:DROP INDEX" },
+        .{ 0, "SELECT count(*) FROM pg_class WHERE relname = 'tpart_root_k_idx'", "T:count;0 C:SELECT 1" },
         // PREPARE TRANSACTION after touching a temporary object
         .{ 0, "BEGIN", "C:BEGIN" },
         .{ 0, "SELECT count(*) FROM tq", "T:count;2 C:SELECT 1" },
@@ -584,7 +589,9 @@ fn temporaryScenario() !void {
     try sameOnReplica("SELECT proname FROM pg_proc WHERE proname = 'upper_b'");
     try expectRows(&replica, "SELECT count(*) FROM pg_class WHERE relpersistence = 't'", "0");
     try expectRows(&replica, "SELECT count(*) FROM pg_trigger", "0");
-    try expectRows(&replica, "SELECT count(*) FROM pg_description", "0");
+    // User comments only: pg_description also holds initdb's built-in
+    // access-method and operator descriptions (91841ab4), as PostgreSQL's.
+    try expectRows(&replica, "SELECT count(*) FROM pg_description WHERE objoid >= 16384", "0");
     try journalLacks(&.{ "tq", "made_temp", "qualified_temp", "other_made", "oc_keep", "oc_del", "oc_parent", "oc_child", "tv_perm", "tv_auto", "tv_shadow", "ts1", "tser", "inh_temp", "tpart", "tq_upper", "temporary" });
 }
 
@@ -897,7 +904,10 @@ fn checkpointAndCopy() !void {
     restored.session_state = &copy_state;
     const slot = try restored.begin();
     try restored.statement(slot, "SELECT count(*) FROM pg_class WHERE relpersistence = 't'", &result, .{});
-    try check(result.row(0)[0].integer == 4);
+    // before_perm, its pkey, after_seq, after_perm, and before_perm's TOAST
+    // table and index (text column): PostgreSQL gives a temporary table's
+    // TOAST relations its persistence, so they count too.
+    try check(result.row(0)[0].integer == 6);
     if (restored.statement(slot, "SELECT * FROM before_perm", &result, .{})) |_| return error.OrphanVisible else |err| try check(err == error.TableNotFound);
     restored.abort(slot);
     const create = try restored.begin();
@@ -1233,6 +1243,16 @@ const collation_scenario = [_]Step{
         .{ 1, "SELECT count(*) FROM pg_description WHERE description = 'temp comment'", "T:count;0 C:SELECT 1" },
         .{ 0, "\\unchanged", "" },
         .{ 1, "DROP COLLATION ucoll", "C:DROP COLLATION" },
+        // temp.sql: pg_temp first in the path makes current_schema()
+        // create the temporary schema (fetch_search_path), and PREPARE
+        // TRANSACTION then refuses (XACT_FLAGS_ACCESSEDTEMPNAMESPACE).
+        .{ 2, "\\disconnect", "" },
+        .{ 2, "\\connect", "" },
+        .{ 2, "SET search_path TO 'pg_temp'", "C:SET" },
+        .{ 2, "BEGIN", "C:BEGIN" },
+        .{ 2, "SELECT current_schema() ~ 'pg_temp' AS is_temp_schema", "T:is_temp_schema;t C:SELECT 1" },
+        .{ 2, "PREPARE TRANSACTION 'twophase_search'", "E:0A000" },
+        .{ 2, "RESET search_path", "C:RESET" },
 };
 
 /// Collations in pg_temp (checked against native PostgreSQL 18.7): made
@@ -1279,17 +1299,24 @@ const row_type_scenario = [_]Step{
         .{ 0, "ALTER TABLE prow2 ADD COLUMN rs trow[]", "E:0A000" },
         .{ 0, "CREATE TYPE crow AS (x pg_temp.trow)", "E:0A000" },
         .{ 0, "CREATE DOMAIN drow AS trow", "E:0A000" },
-        .{ 0, "CREATE FUNCTION frow(r pg_temp.trow) RETURNS int LANGUAGE sql AS 'SELECT 1'", "E:0A000" },
-        // Unqualified composite fields and routine arguments do not search
-        // the temporary schema (42704; PostgreSQL finds the type there).
-        .{ 0, "CREATE TYPE crow AS (x trow)", "E:42704" },
-        .{ 0, "CREATE FUNCTION frow(r trow) RETURNS int LANGUAGE sql AS 'SELECT 1'", "E:42704" },
+        // A routine naming a temporary row type is created, as in
+        // PostgreSQL, and is temporary itself: never durable, dropped with
+        // the temporary schema (PostgreSQL's pg_depend on the type).
+        .{ 0, "CREATE FUNCTION frow(r pg_temp.trow) RETURNS int LANGUAGE sql AS 'SELECT 1'", "C:CREATE FUNCTION" },
+        .{ 0, "SELECT frow(ROW(1, 'x')::trow)", "T:frow;1 C:SELECT 1" },
+        // Unqualified composite fields and routine arguments find the
+        // temporary schema's type, as PostgreSQL does.
+        .{ 0, "CREATE TYPE crow AS (x trow)", "E:0A000" },
+        .{ 0, "CREATE FUNCTION frow2() RETURNS SETOF trow LANGUAGE sql AS 'SELECT * FROM trow'", "C:CREATE FUNCTION" },
+        .{ 0, "SELECT * FROM frow2()", "T:a,b;1|x C:SELECT 1" },
+        .{ 0, "SELECT count(*) FROM pg_proc WHERE proname IN ('frow', 'frow2')", "T:count;2 C:SELECT 1" },
         .{ 0, "CREATE VIEW vrow AS SELECT ROW(1, 'q')::trow AS r", "E:0A000" },
         .{ 0, "SELECT count(*) FROM pg_class WHERE relname IN ('prow', 'vrow')", "T:count;0 C:SELECT 1" },
         .{ 0, "SELECT count(*) FROM pg_attribute WHERE attrelid = 'prow2'::regclass AND attnum > 0", "T:count;1 C:SELECT 1" },
         .{ 0, "\\mark", "" },
         .{ 0, "\\disconnect", "" },
         .{ 1, "SELECT count(*) FROM pg_type WHERE typname IN ('trow', 'trow_holder')", "T:count;0 C:SELECT 1" },
+        .{ 1, "SELECT count(*) FROM pg_proc WHERE proname IN ('frow', 'frow2')", "T:count;0 C:SELECT 1" },
         .{ 0, "\\unchanged", "" },
 };
 
@@ -1301,6 +1328,47 @@ fn temporaryRowTypes() !void {
     try steps(&row_type_scenario);
     try expectRows(&replica, "SELECT count(*) FROM pg_type WHERE typname LIKE 'trow%'", "0");
     try journalLacks(&.{"trow"});
+}
+
+// ---- Routines and operators in pg_temp (round 16, security lane; temp.sql)
+
+const temp_routine_scenario = [_]Step{
+        .{ 0, "CREATE FUNCTION whoami() RETURNS text LANGUAGE sql AS $$ SELECT 'public'::text $$", "C:CREATE FUNCTION" },
+        .{ 0, "\\mark", "" },
+        .{ 0, "CREATE FUNCTION pg_temp.whoami() RETURNS text LANGUAGE sql AS $$ SELECT 'temp'::text $$", "C:CREATE FUNCTION" },
+        .{ 0, "SET search_path = pg_temp, public", "C:SET" },
+        // Functions are never found in pg_temp unqualified.
+        .{ 0, "SELECT whoami()", "T:whoami;public C:SELECT 1" },
+        .{ 0, "SELECT pg_temp.whoami()", "T:whoami;temp C:SELECT 1" },
+        .{ 0, "RESET search_path", "C:RESET" },
+        .{ 0, "SELECT count(*) FROM pg_proc WHERE proname = 'whoami' AND pronamespace = pg_my_temp_schema()", "T:count;1 C:SELECT 1" },
+        .{ 0, "BEGIN", "C:BEGIN" },
+        .{ 0, "CREATE FUNCTION pg_temp.twophase_func() RETURNS void LANGUAGE sql AS $$ SELECT '2pc_func'::text $$", "C:CREATE FUNCTION" },
+        .{ 0, "PREPARE TRANSACTION 'twophase_func'", "E:0A000" },
+        .{ 0, "CREATE FUNCTION pg_temp.twophase_func() RETURNS void LANGUAGE sql AS $$ SELECT '2pc_func'::text $$", "C:CREATE FUNCTION" },
+        .{ 0, "BEGIN", "C:BEGIN" },
+        .{ 0, "DROP FUNCTION pg_temp.twophase_func()", "C:DROP FUNCTION" },
+        .{ 0, "PREPARE TRANSACTION 'twophase_func'", "E:0A000" },
+        .{ 0, "BEGIN", "C:BEGIN" },
+        .{ 0, "CREATE OPERATOR pg_temp.@@ (leftarg = int4, rightarg = int4, procedure = int4mi)", "C:CREATE OPERATOR" },
+        .{ 0, "PREPARE TRANSACTION 'twophase_operator'", "E:0A000" },
+        .{ 0, "CREATE OPERATOR pg_temp.@@ (leftarg = int4, rightarg = int4, procedure = int4mi)", "C:CREATE OPERATOR" },
+        .{ 0, "\\unchanged", "" },
+        // The session end drops them and publishes nothing.
+        .{ 0, "\\disconnect", "" },
+        .{ 1, "SELECT count(*) FROM pg_proc WHERE proname IN ('whoami', 'twophase_func')", "T:count;1 C:SELECT 1" },
+        .{ 1, "SELECT count(*) FROM pg_operator WHERE oprname = '@@' AND oprnamespace >= 16384", "T:count;0 C:SELECT 1" },
+        .{ 0, "\\unchanged", "" },
+};
+
+/// Routines and operators created in pg_temp (temp.sql): explicitly
+/// qualified calls only, PREPARE TRANSACTION refused, never durable,
+/// dropped with the session.
+fn temporaryRoutineObjects() !void {
+    try reset();
+    try steps(&temp_routine_scenario);
+    try expectRows(&replica, "SELECT count(*) FROM pg_proc WHERE proname = 'whoami'", "1");
+    try journalLacks(&.{ "twophase_func", "'temp'" });
 }
 
 fn namespaceRollback() !void {
@@ -1386,5 +1454,6 @@ pub fn main() !void {
     try temporaryCollations();
     try claimRollback();
     try temporaryRowTypes();
+    try temporaryRoutineObjects();
     std.debug.print("temp contract: {d} assertions, {d} records replayed\n", .{ assertions, replayed });
 }

@@ -303,6 +303,22 @@ fn maintenanceCommands() !void {
     const t = try db.begin();
     try failsOn(t, "VACUUM m1", error.ActiveSqlTransaction, "VACUUM cannot run inside a transaction block");
     db.abort(t);
+    // ReindexPartitions: a partitioned table or index refuses a block.
+    try exec("CREATE INDEX mp_b ON mp (b)");
+    const partitioned_index = try db.begin();
+    try failsOn(partitioned_index, "REINDEX INDEX mp_b", error.ActiveSqlTransaction, "REINDEX INDEX cannot run inside a transaction block");
+    try same(db.errorReport(error.ActiveSqlTransaction).?.text(.context), "while reindexing partitioned index \"public.mp_b\"");
+    db.abort(partitioned_index);
+    const partitioned_table = try db.begin();
+    try failsOn(partitioned_table, "REINDEX TABLE mp", error.ActiveSqlTransaction, "REINDEX TABLE cannot run inside a transaction block");
+    db.abort(partitioned_table);
+    try tagged("REINDEX INDEX mp_b", .reindex);
+    // An exclusion constraint's index: no concurrent rebuild (0A000); a
+    // table's REINDEX CONCURRENTLY skips it with a WARNING.
+    try exec("CREATE TABLE mx (c1 int, c2 int4range, EXCLUDE USING gist (c2 WITH &&))");
+    try fails("REINDEX INDEX CONCURRENTLY mx_c2_excl", error.UnsupportedStatement, "concurrent index creation for exclusion constraints is not supported");
+    try tagged("REINDEX INDEX mx_c2_excl", .reindex);
+    try tagged("REINDEX TABLE CONCURRENTLY mx", .reindex);
     const u = try db.begin();
     try failsOn(u, "REINDEX TABLE CONCURRENTLY m1", error.ActiveSqlTransaction, "REINDEX CONCURRENTLY cannot run inside a transaction block");
     db.abort(u);
@@ -510,6 +526,16 @@ fn smallForms() !void {
     try exec("CREATE MATERIALIZED VIEW mv2 AS SELECT a FROM t1 WITH NO DATA");
     try exec("CREATE UNIQUE INDEX mv2_a ON mv2 (a)");
     try fails("REFRESH MATERIALIZED VIEW CONCURRENTLY mv2", error.UnsupportedStatement, "CONCURRENTLY cannot be used when the materialized view is not populated");
+    // The unique index is looked for after the query ran (matview.sql:
+    // the view's own query drops it).
+    try exec("CREATE FUNCTION mv3_drop() RETURNS bool AS $$ BEGIN EXECUTE 'DROP INDEX IF EXISTS mv3_i'; RETURN true; END; $$ LANGUAGE plpgsql");
+    try exec("CREATE MATERIALIZED VIEW mv3 AS SELECT 1 AS i WHERE mv3_drop()");
+    try exec("CREATE UNIQUE INDEX mv3_i ON mv3 (i)");
+    try fails("REFRESH MATERIALIZED VIEW CONCURRENTLY mv3", error.UnsupportedStatement, "could not find suitable unique index on materialized view \"mv3\"");
+    // A comparison is an index key element (a boolean).
+    try exec("CREATE MATERIALIZED VIEW mv4 AS SELECT sum(a) AS total FROM t1");
+    try exec("CREATE UNIQUE INDEX mv4_e ON mv4 ((total > 0))");
+    try expect("SELECT count(*) FROM pg_indexes WHERE indexname = 'mv4_e'", "1");
     // UPDATE ... SET (a, b) = (SELECT ...): uncorrelated and correlated.
     try exec("UPDATE t1 SET (a, b) = (SELECT 10, 20) WHERE a = 1");
     try exec("UPDATE t1 SET (a, b) = (SELECT x.a + 1, x.b + 1 FROM t1 x WHERE x.a = t1.a) WHERE a = 3");
@@ -553,13 +579,18 @@ fn explainForms() !void {
     try exec("CREATE TABLE eb (id INT PRIMARY KEY, a_id INT, w TEXT)");
     try expect("EXPLAIN (COSTS OFF) SELECT 1", "Result");
     try expect("EXPLAIN (COSTS OFF) SELECT * FROM ea", "Seq Scan on ea");
-    try expect("EXPLAIN (COSTS OFF) SELECT * FROM ea WHERE id = 1", "Index Scan using ea_pkey on ea");
+    try expect("EXPLAIN (COSTS OFF) SELECT * FROM ea WHERE id = 1", "Index Scan using ea_pkey on ea;  Index Cond: (id = 1)");
     try expect("EXPLAIN (COSTS OFF) SELECT g, count(*) FROM ea GROUP BY g", "HashAggregate;  Group Key: g;  ->  Seq Scan on ea");
     try expect("EXPLAIN (COSTS OFF) SELECT count(*) FROM ea", "Aggregate;  ->  Seq Scan on ea");
-    try expect("EXPLAIN (COSTS OFF) SELECT * FROM ea UNION ALL SELECT * FROM ea", "Append;  ->  Seq Scan on ea;  ->  Seq Scan on ea");
-    try expect("EXPLAIN (COSTS OFF) SELECT ea.id FROM ea JOIN eb ON eb.a_id = ea.id ORDER BY 1 LIMIT 3", "Limit;  ->  Sort;        Sort Key: id;        ->  Nested Loop;              ->  Seq Scan on ea;              ->  Seq Scan on eb");
-    try expect("EXPLAIN (COSTS OFF) SELECT * FROM ea JOIN eb ON eb.a_id = ea.id FOR UPDATE", "LockRows;  ->  Nested Loop;        ->  Seq Scan on ea;        ->  Seq Scan on eb");
-    try expect("EXPLAIN SELECT * FROM ea", "Seq Scan on ea  (cost=0.00..0.00 rows=0 width=12)");
+    try expect("EXPLAIN (COSTS OFF) SELECT * FROM ea UNION ALL SELECT * FROM ea", "Append;  ->  Seq Scan on ea;  ->  Seq Scan on ea ea_1");
+    // EXPLAIN prints the executor's join (49c2867c): left-deep in FROM
+    // order, the later source (eb) hashed and probed by ea's rows.
+    try expect("EXPLAIN (COSTS OFF) SELECT ea.id FROM ea JOIN eb ON eb.a_id = ea.id ORDER BY 1 LIMIT 3", "Limit;  ->  Sort;        Sort Key: ea.id;        ->  Hash Join;              Hash Cond: (eb.a_id = ea.id);              ->  Seq Scan on ea;              ->  Hash;                    ->  Seq Scan on eb");
+    try expect("EXPLAIN (COSTS OFF) SELECT * FROM ea JOIN eb ON eb.a_id = ea.id FOR UPDATE", "LockRows;  ->  Hash Join;        Hash Cond: (eb.a_id = ea.id);        ->  Seq Scan on ea;        ->  Hash;              ->  Seq Scan on eb");
+    // EXPLAIN shows what RamSQL really executes (49c2867c), and RamSQL has
+    // no cost model: the costs print as zero. PostgreSQL prints
+    // cost=0.00..30.40 here (10 assumed pages of a never-analysed table).
+    try expect("EXPLAIN SELECT * FROM ea", "Seq Scan on ea  (cost=0.00..0.00 rows=2040 width=12)");
     try exec("INSERT INTO ea VALUES (1, 1, 1), (2, 2, 1)");
     try expect("EXPLAIN ANALYZE SELECT * FROM ea", "Seq Scan on ea  (cost=0.00..0.00 rows=2 width=12) (actual time=0.000..0.000 rows=2.00 loops=1);Planning Time: 0.000 ms;Execution Time: 0.000 ms");
     try expect("EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF, BUFFERS) SELECT g FROM ea WHERE v > 1", "Seq Scan on ea (actual time=0.000..0.000 rows=1.00 loops=1)");
@@ -593,7 +624,7 @@ fn dropLists() !void {
     try fails("SELECT g1()", error.UndefinedFunction, null);
     try exec("CREATE INDEX dc_i ON dc (id)");
     try exec("CREATE INDEX dc_j ON dc (p)");
-    try fails("DROP INDEX CONCURRENTLY dc_i, dc_j", error.UnsupportedStatement, null);
+    try fails("DROP INDEX CONCURRENTLY dc_i, dc_j", error.UnsupportedStatement, "DROP INDEX CONCURRENTLY does not support dropping multiple objects");
     try exec("DROP INDEX dc_i, dc_j");
     try exec("CREATE VIEW v1 AS SELECT * FROM dc");
     try exec("CREATE VIEW v2 AS SELECT * FROM v1");
@@ -604,6 +635,27 @@ fn dropLists() !void {
     try expect("SELECT count(*) FROM dc", "0");
     try exec("DROP TABLE dp, dc");
     try empty();
+    // A partitioned table whose foreign key references itself, dropped with
+    // its partition in either order (PostgreSQL collects the listed objects
+    // first; one already being deleted is no error). The partition alone
+    // stays 2BP01: the key's clone depends on it.
+    for ([_][]const u8{ "DROP TABLE sfp, sfc1", "DROP TABLE sfc1, sfp" }) |drop| {
+        try exec("CREATE TABLE sfp (a INT PRIMARY KEY, f INT REFERENCES sfp) PARTITION BY LIST (a)");
+        try exec("CREATE TABLE sfc1 PARTITION OF sfp FOR VALUES IN (1)");
+        try fails("DROP TABLE sfc1", error.DependentObjects, "cannot drop table sfc1 because other objects depend on it");
+        try exec(drop);
+        try fails("SELECT * FROM sfp", error.TableNotFound, null);
+        try fails("SELECT * FROM sfc1", error.TableNotFound, null);
+        try empty();
+    }
+    // Inheritance children listed after or before their parent.
+    for ([_][]const u8{ "DROP TABLE ip2, ic2", "DROP TABLE ic2, ip2" }) |drop| {
+        try exec("CREATE TABLE ip2 (a INT)");
+        try exec("CREATE TABLE ic2 () INHERITS (ip2)");
+        try exec(drop);
+        try fails("SELECT * FROM ic2", error.TableNotFound, null);
+        try empty();
+    }
 }
 
 /// SERIAL in a table created unqualified in the search path's schema:

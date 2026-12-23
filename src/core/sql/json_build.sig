@@ -20,6 +20,7 @@ const types = @import("types.sig");
 const ast = @import("ast.sig");
 const value_module = @import("value.sig");
 const array_module = @import("array.sig");
+const temporal = @import("temporal.sig");
 const Error = types.Error;
 const Type = types.Type;
 
@@ -116,9 +117,12 @@ pub fn JsonBuild(comptime config: types.Config) type {
             // PostgreSQL; its text form is not that (T133, wave 5).
             if (types.pseudoRecord(ty)) return error.UnsupportedStatement;
             const kind = category(ty);
+            // jsonb is JSONTYPE_JSON for a json result (json_categorize_type).
             if (key) switch (kind) {
-                .array, .json, .composite => return error.InvalidParameterValue,
-                .jsonb => if (jsonb) return error.InvalidParameterValue,
+                .array, .json, .composite, .jsonb => {
+                    if (session.report) |report| _ = report.begin(error.InvalidParameterValue).message("key value must be scalar, not array, composite, or json", .{});
+                    return error.InvalidParameterValue;
+                },
                 else => {},
             };
             switch (kind) {
@@ -136,8 +140,17 @@ pub fn JsonBuild(comptime config: types.Config) type {
                     try out.byte('"');
                 },
                 .date, .timestamp, .timestamptz => {
+                    // JsonEncodeDateTime always writes ISO (USE_XSD_DATES),
+                    // whatever the session's DateStyle.
                     var buffer: [Io.format_bytes]u8 = undefined;
-                    try xsdDateTime(out, try Io.format(cell, false, session, &buffer));
+                    const iso: temporal.Style = .{ .style = .iso, .order = session.date_style.order };
+                    const text = switch (cell.*) {
+                        .date => |v| temporal.formatDateStyle(v, iso, &buffer),
+                        .timestamp => |v| temporal.formatTimestampStyle(v, null, iso, &buffer),
+                        .timestamptz => |v| temporal.formatTimestampStyle(v, &session.zone, iso, &buffer),
+                        else => try Io.format(cell, false, session, &buffer),
+                    };
+                    try xsdDateTime(out, text);
                 },
                 .json => try out.append(cell.text.slice()),
                 .jsonb => {
@@ -175,6 +188,8 @@ pub fn JsonBuild(comptime config: types.Config) type {
             const bytes = cell.record.slice();
             const oid = V.Records.typeOf(bytes);
             var names: @import("catalog_objects.sig").CompositeFields = .{ .bytes = if (oid == types.record_oid) &.{} else value_module.compositeLayout(session, oid) orelse &.{} };
+            // An anonymous whole-row record's column names (its trailer).
+            var labels = V.Records.names(bytes);
             var reader = V.Records.Reader.init(bytes);
             var item: V.Records.Field = .{};
             try out.byte('{');
@@ -182,11 +197,23 @@ pub fn JsonBuild(comptime config: types.Config) type {
                 if (reader.index > 1) try out.append(if (pretty) ",\n " else ",");
                 if (names.next()) |field| {
                     try escaped(out, field.name);
+                } else if (labels.next()) |label| {
+                    try escaped(out, label);
                 } else {
                     var label: [8]u8 = undefined;
                     try escaped(out, @import("std").fmt.bufPrint(&label, "f{d}", .{reader.index}) catch return error.TextCapacity);
                 }
                 try out.byte(':');
+                // A reg type field (oid::regclass) is its output text
+                // (json_categorize_type: JSONTYPE_OTHER).
+                const reg = ast.regKind(item.typmod);
+                if (reg != .none and item.cell == .integer and item.cell.integer >= 0 and item.cell.integer <= 0xffffffff) {
+                    var buffer: [Io.format_bytes]u8 = undefined;
+                    if (try value_module.regOutput(session, reg, @intCast(item.cell.integer), &buffer)) |length| {
+                        try escaped(out, buffer[0..length]);
+                        continue;
+                    }
+                }
                 try append(out, &item.cell, types.typeOfData(item.data_type), false, jsonb, session);
             }
             try out.byte('}');

@@ -35,6 +35,8 @@ const materialize = "SELECT CAST(f.id AS INT) AS id,p.category,s.region,f.amount
 const order = " ORDER BY s.region DESC,f.amount DESC NULLS LAST LIMIT 20 OFFSET 4";
 const all_best = select ++ order;
 const narrow_where = " WHERE f.id>=393";
+/// `order`'s keys as result columns: s.region, f.amount.
+const order_keys = [_]usize{ 2, 3 };
 
 fn check(ok: bool) !void {
     assertions += 1;
@@ -55,6 +57,48 @@ fn same() !void {
     for (0..expected.row_count) |row| for (0..expected.column_count) |column| {
         try check(DB.compareCells(&result.row(row)[column], &expected.row(row)[column]) == 0);
     };
+}
+
+fn sameRow(a: []const DB.Cell, b: []const DB.Cell) bool {
+    for (a, b) |*x, *y| if (DB.compareCells(x, y) != 0) return false;
+    return true;
+}
+
+fn sameKey(a: []const DB.Cell, b: []const DB.Cell, keys: []const usize) bool {
+    for (keys) |key| if (DB.compareCells(&a[key], &b[key]) != 0) return false;
+    return true;
+}
+
+/// `same` for an ORDER BY ... LIMIT / OFFSET whose keys (`keys`, result
+/// columns) tie: PostgreSQL promises the keys in order and the same rows,
+/// except which rows equal to a page boundary's key fill the page
+/// (4d78b422, sql_tie_order). Metadata and keys stay exact.
+fn sameTied(keys: []const usize, bounded: bool, offset: bool) !void {
+    try check(result.command == expected.command and result.affected_rows == expected.affected_rows);
+    try check(result.row_count == expected.row_count and result.column_count == expected.column_count);
+    for (0..expected.column_count) |column| {
+        try check(result.column_types[column] == expected.column_types[column]);
+        try check(result.column_typmods[column] == expected.column_typmods[column]);
+        try check(std.mem.eql(u8, result.column_names[column].slice(), expected.column_names[column].slice()));
+    }
+    const n = expected.row_count;
+    const width = expected.column_count;
+    for (0..n) |row| try check(sameKey(result.row(row)[0..width], expected.row(row)[0..width], keys));
+    if (n == 0) return;
+    var used: [64]bool = @splat(false);
+    try check(n <= used.len);
+    for (0..n) |row| {
+        const want = expected.row(row)[0..width];
+        if (bounded and sameKey(want, expected.row(n - 1)[0..width], keys)) continue;
+        if (offset and sameKey(want, expected.row(0)[0..width], keys)) continue;
+        var found = false;
+        for (0..n) |candidate| if (!used[candidate] and sameRow(result.row(candidate)[0..width], want)) {
+            used[candidate] = true;
+            found = true;
+            break;
+        };
+        try check(found);
+    }
 }
 
 fn reference(text: []const u8) !void {
@@ -103,17 +147,18 @@ pub fn main() !void {
     try check(expected.row_count == 20);
     try reject(materialize ++ narrow_where ++ order, error.WorkspaceCapacity);
     try db.execute(select ++ narrow_where ++ order, &result);
-    try same();
+    try sameTied(&order_keys, true, true);
     try check(db.workspace.query.stream_stats.joined_topk_plans == 1);
     try check(db.workspace.query.stream_stats.prefix_rejected > 300);
     try check(db.workspace.query.stream_stats.dimension_probes <= 256);
 
     // Hundreds of candidates, ties, NULL keys and missed dimension joins.
-    // A stable top-K must agree with a full projection and stable sort.
+    // The top-K agrees with a full projection and sort on the keys and,
+    // away from the page's boundary keys, on the rows.
     try reference(materialize ++ order);
     try check(expected.row_count == 20);
     try db.execute(all_best, &result);
-    try same();
+    try sameTied(&order_keys, true, true);
     try check(db.workspace.query.stream_stats.joined_projection_plans == 1);
     try check(db.workspace.query.stream_stats.joined_topk_plans == 1);
     try check(db.workspace.query.cell_low <= 25 * 5);
@@ -122,7 +167,7 @@ pub fn main() !void {
     const nulls = " ORDER BY f.amount ASC NULLS FIRST LIMIT 9 OFFSET 3";
     try reference(materialize ++ nulls);
     try db.execute(select ++ nulls, &result);
-    try same();
+    try sameTied(&.{3}, true, true);
     for (0..result.row_count) |row_index| try check(result.row(row_index)[3] == .null_value);
 
     const hidden = " ORDER BY f.store DESC,f.id LIMIT 9";
@@ -134,7 +179,7 @@ pub fn main() !void {
     const few = " WHERE f.id>=510 ORDER BY f.amount LIMIT 900";
     try reference(materialize ++ few);
     try db.execute(select ++ few, &result);
-    try same();
+    try sameTied(&.{3}, true, false);
     try check(db.workspace.query.stream_stats.joined_projection_plans == 1);
     try check(db.workspace.query.stream_stats.joined_topk_plans == 0);
 
@@ -159,7 +204,7 @@ pub fn main() !void {
     db.session.control = &control;
     try reject(all_best, error.QueryWorkLimit);
     db.session.control = null;
-    try same();
+    try sameTied(&order_keys, true, true);
 
     const reader = try db.begin();
     const old: DB.Snapshot = .{ .csn = db.csn };
@@ -168,7 +213,7 @@ pub fn main() !void {
     try db.execute("UPDATE facts SET amount=500 WHERE id=17", &result);
     read.workspace.query.refs = &snapshot_refs;
     try read.execute(&db, all_best, old, &result);
-    try same();
+    try sameTied(&order_keys, true, true);
     try check(read.workspace.query.stream_stats.joined_topk_plans == 1);
     try check(read.workspace.query.stream_stats.gathered_rows == 0);
     db.abort(reader);

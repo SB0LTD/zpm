@@ -32,7 +32,16 @@ pub fn main(init:std.process.Init) !void {
     // per level in the image: about 7.6 KiB each at this shape. Each frame
     // also holds CREATE TABLE ... WITH (...) storage parameters (120 bytes),
     // which wait there until the nested statement runs.
-    try check(@sizeOf(DB)<1105*1024);
+    // pg_prepared_statements (viewsdml lane) keeps each prepared
+    // statement's result types, PREPARE time and statement start in the
+    // embedded session state (64 entries), and MERGE ... RETURNING its row
+    // count: about 0.8 KiB. The psqlcopy lane's from_sql flag (named
+    // protocol statements) sits in Prepared's padding. The round-2 lanes
+    // together (viewsdml +1536 bytes, security +640, query +320, psqlcopy
+    // +192, planner +128, tableddl with partitioning -640 against base
+    // 1187a782's 1130816) put the image at 1133184 bytes; with types and routines it is
+    // 1133248 bytes, hence 1107 KiB.
+    try check(@sizeOf(DB)<1107*1024);
     try check(try DB.queryWorkspaceBytes(1000000)==1000000*2*cfg.columns*@sizeOf(DB.Cell));
     if(DB.queryWorkspaceBytes(0)) |_| return error.ZeroAccepted else |err| try check(err==error.InvalidParameterValue);
     try check(asymmetric_bytes<bytes);

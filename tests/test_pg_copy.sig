@@ -865,6 +865,420 @@ fn copyFramesStartClean() !void {
     try quiet(store);
 }
 
+/// Field `kind` of the `index`-th NoticeResponse (null: none).
+fn noticeField(bytes: []const u8, index: usize, kind: u8) ?[]const u8 {
+    var frames: Frames = .{ .bytes = bytes };
+    var seen: usize = 0;
+    while (frames.next() catch return null) |f| if (f.tag == 'N') {
+        defer seen += 1;
+        if (seen != index) continue;
+        var i: usize = 0;
+        while (i < f.body.len and f.body[i] != 0) {
+            const field = f.body[i];
+            i += 1;
+            const begin = i;
+            while (i < f.body.len and f.body[i] != 0) : (i += 1) {}
+            if (field == kind) return f.body[begin..i];
+            i += 1;
+        }
+    };
+    return null;
+}
+
+/// A COPY FROM STDIN of `rows` (one CopyData, then CopyDone); returns
+/// every response after the CopyInResponse.
+fn copyIn(client: *Client, statement: []const u8, rows: []const u8) ![]const u8 {
+    var buffer: [512]u8 = undefined;
+    @memcpy(buffer[5..][0..statement.len], statement);
+    buffer[5 + statement.len] = 0;
+    var reply = try client.handle(frame(&buffer, 'Q', buffer[5..][0 .. statement.len + 1]));
+    var frames: Frames = .{ .bytes = output[0..reply.written] };
+    try check((try frames.next()).?.tag == 'G');
+    reply = try client.data(rows);
+    if (reply.written != 0) {
+        // The COPY failed on a row: the rest of the stream is discarded.
+        const failed = output[0..reply.written];
+        @memcpy(saved[0..failed.len], failed);
+        _ = try client.done();
+        return saved[0..failed.len];
+    }
+    return client.done();
+}
+
+var saved: [64 * 1024]u8 = undefined;
+
+fn expectError(bytes: []const u8, state: []const u8, text: []const u8, context: ?[]const u8) !void {
+    try check(equal(sqlstate(bytes) orelse "", state));
+    try check(equal(messageOf(bytes) orelse "", text));
+    if (context) |wanted| try check(equal(errorField(bytes, 'W') orelse "", wanted));
+}
+
+/// PostgreSQL 18's COPY semantics (psqlcopy lane): ProcessCopyOptions'
+/// errors, CopyFromErrorCallback's CONTEXT lines, HEADER MATCH, the
+/// end-of-copy marker, ON_ERROR IGNORE / LOG_VERBOSITY / REJECT_LIMIT,
+/// DEFAULT markers, FORCE_NULL / FORCE_NOT_NULL, WHERE, FREEZE, views,
+/// and CREATE TABLE ... AS VALUES plus psql's catalog helpers.
+fn postgresSemantics() !void {
+    const store = &struct { var static_fixture: Store = undefined; }.static_fixture;
+    store.* = .{};
+    const a = &struct { var static_fixture: Client = undefined; }.static_fixture;
+    a.* = .{ .connection = .{ .store = store, .id = 1 } };
+    try a.startup();
+    _ = try a.query("CREATE TABLE t (id INTEGER, label TEXT DEFAULT 'dflt', n INTEGER)");
+    // Option errors, first error of the option list, with positions.
+    var bytes = try a.query("COPY t FROM STDIN (format CSV, FORMAT CSV)");
+    try expectError(bytes, "42601", "conflicting or redundant options", null);
+    try check(equal(errorField(bytes, 'P') orelse "", "32"));
+    try expectError(try a.query("COPY t FROM STDIN (on_error unsupported)"), "22023", "COPY ON_ERROR \"unsupported\" not recognized", null);
+    try expectError(try a.query("COPY t FROM STDIN (reject_limit 1)"), "22023", "COPY REJECT_LIMIT requires ON_ERROR to be set to IGNORE", null);
+    try expectError(try a.query("COPY t FROM STDIN (format TEXT, force_quote *)"), "0A000", "COPY FORCE_QUOTE requires CSV mode", null);
+    try expectError(try a.query("COPY t TO STDOUT (format CSV, force_null (id))"), "22023", "COPY FORCE_NULL cannot be used with COPY TO", null);
+    try expectError(try a.query("COPY t FROM STDIN (format BINARY, null 'x')"), "42601", "cannot specify NULL in BINARY mode", null);
+    try expectError(try a.query("COPY t FROM STDIN (DELIMITER 'a')"), "22023", "COPY delimiter cannot be \"a\"", null);
+    try expectError(try a.query("COPY t TO STDOUT (header match)"), "0A000", "cannot use \"match\" with HEADER in COPY TO", null);
+    try expectError(try a.query("COPY t (id, id) FROM STDIN"), "42701", "column \"id\" specified more than once", null);
+    try expectError(try a.query("COPY t (nope) FROM STDIN"), "42703", "column \"nope\" of relation \"t\" does not exist", null);
+    try expectError(try a.query("COPY t TO STDOUT WHERE id = 1"), "0A000", "WHERE clause not allowed with COPY TO", null);
+    try expectError(try a.query("COPY t FROM STDIN WHERE id = max(n)"), "42803", "aggregate functions are not allowed in COPY FROM WHERE conditions", null);
+    try expectError(try a.query("COPY t FROM STDIN WHERE id IN (SELECT 1)"), "0A000", "cannot use subquery in COPY FROM WHERE condition", null);
+    try expectError(try a.query("COPY (SELECT id FROM t INTO x) TO STDOUT"), "0A000", "COPY (SELECT INTO) is not supported", null);
+    // Data errors and their CONTEXT lines.
+    try expectError(try copyIn(a, "COPY t FROM STDIN", "1\tx\t2\nzz\ty\t3\n"), "22P02", "invalid input syntax for type integer: \"zz\"", "COPY t, line 2, column id: \"zz\"");
+    try expectError(try copyIn(a, "COPY t FROM STDIN", "1\tx\n"), "22P04", "missing data for column \"n\"", "COPY t, line 1: \"1\tx\"");
+    try expectError(try copyIn(a, "COPY t FROM STDIN", "1\tx\t2\t3\n"), "22P04", "extra data after last expected column", "COPY t, line 1: \"1\tx\t2\t3\"");
+    try expectError(try copyIn(a, "COPY t FROM STDIN", "1\tx\t2\nfoo\\.\n"), "22P04", "end-of-copy marker is not alone on its line", "COPY t, line 2");
+    try expectError(try copyIn(a, "COPY t FROM STDIN (header match)", "id\tlabel\tm\n"), "22P04", "column name mismatch in header line field 3: got \"m\", expected \"n\"", "COPY t, line 1: \"id\tlabel\tm\"");
+    try expectError(try copyIn(a, "COPY t FROM STDIN (header match)", "id\tlabel\n"), "22P04", "wrong number of fields in header line: got 2, expected 3", null);
+    try expectError(try copyIn(a, "COPY t FROM STDIN (default '\\D')", "\\D\tx\t1\n"), "22P04", "unexpected default marker in COPY data", "COPY t, line 1: \"\\D\tx\t1\"");
+    try check(equal(errorField(try copyIn(a, "COPY t FROM STDIN (default '\\D')", "\\D\tx\t1\n"), 'D') orelse "", "Column \"id\" has no default value."));
+    try check(try a.count("t") == 0);
+    // DEFAULT marker on a column with a default; header match accepted.
+    bytes = try copyIn(a, "COPY t FROM STDIN (header match, default '\\D')", "id\tlabel\tn\n1\t\\D\t10\n");
+    try check(equal(tagOf(bytes) orelse "", "COPY 1"));
+    _ = try a.query("SELECT label FROM t WHERE id = 1");
+    try check(equal(a.session.result.row(0)[0].text.slice(), "dflt"));
+    // ON_ERROR IGNORE: verbose NOTICEs, the summary, then COPY n.
+    bytes = try copyIn(a, "COPY t FROM STDIN (on_error ignore, log_verbosity verbose)", "2\ta\t1\nx\tb\t2\n3\tc\ty\n4\td\t4\n");
+    try check(equal(tagOf(bytes) orelse "", "COPY 2"));
+    try check(equal(noticeField(bytes, 0, 'M') orelse "", "skipping row due to data type incompatibility at line 2 for column \"id\": \"x\""));
+    try check(equal(noticeField(bytes, 0, 'W') orelse "", "COPY t"));
+    try check(equal(noticeField(bytes, 1, 'M') orelse "", "skipping row due to data type incompatibility at line 3 for column \"n\": \"y\""));
+    try check(equal(noticeField(bytes, 2, 'M') orelse "", "2 rows were skipped due to data type incompatibility"));
+    bytes = try copyIn(a, "COPY t FROM STDIN (on_error ignore, log_verbosity silent)", "x\tb\t2\n");
+    try check(equal(tagOf(bytes) orelse "", "COPY 0") and noticeField(bytes, 0, 'M') == null);
+    try expectError(try copyIn(a, "COPY t FROM STDIN (on_error ignore, reject_limit 1)", "x\tb\t2\ny\tb\t2\n"), "22P02", "skipped more than REJECT_LIMIT (1) rows due to data type incompatibility", "COPY t, line 2: \"y\tb\t2\"");
+    try check(try a.count("t") == 3);
+    // FORCE_NOT_NULL / FORCE_NULL (CSV) and WHERE.
+    bytes = try copyIn(a, "COPY t FROM STDIN (format csv, force_not_null (label))", "5,,5\n");
+    try check(equal(tagOf(bytes) orelse "", "COPY 1"));
+    _ = try a.query("SELECT label IS NULL, label FROM t WHERE id = 5");
+    try check(!a.session.result.row(0)[0].boolean and a.session.result.row(0)[1].text.slice().len == 0);
+    bytes = try copyIn(a, "COPY t FROM STDIN (format csv, force_null (label))", "6,\"\",6\n");
+    _ = try a.query("SELECT label IS NULL FROM t WHERE id = 6");
+    try check(a.session.result.row(0)[0].boolean);
+    try expectError(try a.query("COPY t (id) FROM STDIN (format csv, force_null (label))"), "42P10", "FORCE_NULL column \"label\" not referenced by COPY", null);
+    bytes = try copyIn(a, "COPY t FROM STDIN WHERE n > 100", "7\ta\t1\n8\tb\t200\n");
+    try check(equal(tagOf(bytes) orelse "", "COPY 1"));
+    try check(try a.count("t") == 6);
+    // FREEZE: only after CREATE or TRUNCATE in the subtransaction.
+    try expectError(try copyIn(a, "COPY t FROM STDIN (freeze)", "9\ta\t1\n"), "55000", "cannot perform COPY FREEZE because the table was not created or truncated in the current subtransaction", null);
+    _ = try a.query("BEGIN");
+    _ = try a.query("TRUNCATE t");
+    try check(equal(tagOf(try copyIn(a, "COPY t FROM STDIN (freeze)", "9\ta\t1\n")) orelse "", "COPY 1"));
+    _ = try a.query("COMMIT");
+    try check(try a.count("t") == 1);
+    // Views: COPY TO and COPY FROM without INSTEAD OF triggers.
+    _ = try a.query("CREATE VIEW v AS SELECT id FROM t");
+    bytes = try a.query("COPY v TO STDOUT");
+    try expectError(bytes, "42809", "cannot copy from view \"v\"", null);
+    try check(equal(errorField(bytes, 'H') orelse "", "Try the COPY (SELECT ...) TO variant."));
+    try expectError(try copyIn(a, "COPY v FROM STDIN", "1\n"), "42809", "cannot copy to view \"v\"", null);
+    // CREATE TABLE ... AS VALUES and psql's catalog helpers.
+    _ = try a.query("CREATE TABLE c (x, y) AS VALUES (1, 'a'), (2, 'b')");
+    try check(try a.count("c") == 2);
+    bytes = try a.query("SELECT pg_size_pretty(10240::bigint), pg_char_to_encoding('latin1'), pg_char_to_encoding('none')");
+    try check(sqlstate(bytes) == null);
+    var row = a.session.result.row(0);
+    try check(equal(row[0].text.slice(), "10 kB") and row[1].integer == 8 and row[2].integer == -1);
+    bytes = try a.query("SELECT pg_notification_queue_usage(), pg_table_size('t'::regclass), pg_size_pretty(0::bigint)");
+    try check(sqlstate(bytes) == null);
+    row = a.session.result.row(0);
+    // One stored row: one 8192-byte block; a view has no storage.
+    try check(row[0].float8 == 0 and row[1].integer == 8192 and equal(row[2].text.slice(), "0 bytes"));
+    bytes = try a.query("SELECT pg_relation_size('v'::regclass), pg_relation_size(0) IS NULL, pg_total_relation_size('c'::regclass)");
+    try check(sqlstate(bytes) == null);
+    row = a.session.result.row(0);
+    try check(row[0].integer == 0 and row[1].boolean and row[2].integer == 8192);
+    bytes = try a.query("SELECT pg_opfamily_is_visible(f.oid), pg_opfamily_is_visible(0) IS NULL, pg_collation_is_visible(100) FROM pg_opfamily f LIMIT 1");
+    try check(sqlstate(bytes) == null);
+    row = a.session.result.row(0);
+    try check(row[0].boolean and row[1].boolean and row[2].boolean);
+    try quiet(store);
+}
+
+/// Sends extended-protocol frames whole (a handler stops after an error
+/// and leaves the rest), returning the first error's SQLSTATE.
+fn extended(client: *Client, bytes: []const u8, state: *[5]u8) !bool {
+    var at: usize = 0;
+    var failed = false;
+    while (at < bytes.len) {
+        const reply = try client.handle(bytes[at..]);
+        try check(!reply.blocked and reply.consumed != 0);
+        if (!failed) if (sqlstate(output[0..reply.written])) |code| {
+            @memcpy(state, code[0..5]);
+            failed = true;
+        };
+        at += reply.consumed;
+    }
+    return failed;
+}
+
+/// A RowDescription body parses to exactly its length.
+fn wellFormedRowDescription(body: []const u8) !void {
+    try check(body.len >= 2);
+    const fields = @as(usize, body[0]) << 8 | body[1];
+    var at: usize = 2;
+    for (0..fields) |_| {
+        const end = std.mem.indexOfScalarPos(u8, body, at, 0) orelse return error.CopyContractFailed;
+        at = end + 1 + 18;
+    }
+    try check(at == body.len);
+}
+
+/// psql_pipeline: a Bind that fails (wrong parameter count), Sync, then
+/// the same statement bound right: one error, then a clean result.
+fn pipelineAfterFailedBind() !void {
+    const store = &struct { var static_fixture: Store = undefined; }.static_fixture;
+    store.* = .{};
+    const a = &struct { var static_fixture: Client = undefined; }.static_fixture;
+    a.* = .{ .connection = .{ .store = store, .id = 1 } };
+    try a.startup();
+    var buffer: [512]u8 = undefined;
+    var used: usize = 0;
+    used += frame(buffer[used..], 'P', "\x00SELECT $1\x00\x00\x00").len;
+    used += frame(buffer[used..], 'B', "\x00\x00\x00\x00\x00\x00\x00\x00").len;
+    used += frame(buffer[used..], 'D', "P\x00").len;
+    used += frame(buffer[used..], 'E', "\x00\x00\x00\x00\x00").len;
+    used += frame(buffer[used..], 'S', "").len;
+    used += frame(buffer[used..], 'P', "\x00SELECT $1\x00\x00\x00").len;
+    used += frame(buffer[used..], 'B', "\x00\x00\x00\x00\x00\x01\x00\x00\x00\x011\x00\x00").len;
+    used += frame(buffer[used..], 'D', "P\x00").len;
+    used += frame(buffer[used..], 'E', "\x00\x00\x00\x00\x00").len;
+    used += frame(buffer[used..], 'S', "").len;
+    var at: usize = 0;
+    var errors: usize = 0;
+    var rows: usize = 0;
+    var descriptions: usize = 0;
+    while (at < used) {
+        const reply = try a.handle(buffer[at..used]);
+        try check(reply.consumed != 0);
+        var frames: Frames = .{ .bytes = output[0..reply.written] };
+        while (try frames.next()) |f| switch (f.tag) {
+            'E' => errors += 1,
+            'T' => {
+                try wellFormedRowDescription(f.body);
+                descriptions += 1;
+            },
+            'D' => {
+                try check(descriptions == 1);
+                rows += 1;
+            },
+            else => {},
+        };
+        at += reply.consumed;
+    }
+    try check(errors == 1 and descriptions == 1 and rows == 1);
+}
+
+const PipelineOutcome = struct { errors: usize = 0, notices: usize = 0, message: [128]u8 = undefined, message_len: usize = 0, rows: usize = 0 };
+
+/// Each statement as psql's \bind \sendpipeline (Parse, Bind, Describe
+/// portal, Execute), then one Sync.
+fn pipeline(a: *Client, statements: []const []const u8) !PipelineOutcome {
+    var buffer: [2048]u8 = undefined;
+    var used: usize = 0;
+    for (statements) |statement| {
+        var body: [256]u8 = undefined;
+        body[0] = 0;
+        @memcpy(body[1..][0..statement.len], statement);
+        @memcpy(body[1 + statement.len ..][0..3], "\x00\x00\x00");
+        used += frame(buffer[used..], 'P', body[0 .. statement.len + 4]).len;
+        used += frame(buffer[used..], 'B', "\x00\x00\x00\x00\x00\x00\x00\x00").len;
+        used += frame(buffer[used..], 'D', "P\x00").len;
+        used += frame(buffer[used..], 'E', "\x00\x00\x00\x00\x00").len;
+    }
+    used += frame(buffer[used..], 'S', "").len;
+    var out: PipelineOutcome = .{};
+    var at: usize = 0;
+    while (at < used) {
+        const reply = try a.handle(buffer[at..used]);
+        try check(reply.consumed != 0);
+        const bytes = output[0..reply.written];
+        var frames: Frames = .{ .bytes = bytes };
+        while (try frames.next()) |f| switch (f.tag) {
+            'E' => {
+                if (out.errors == 0) if (errorField(bytes, 'M')) |text| {
+                    out.message_len = @min(text.len, out.message.len);
+                    @memcpy(out.message[0..out.message_len], text[0..out.message_len]);
+                };
+                out.errors += 1;
+            },
+            'N' => out.notices += 1,
+            'D' => out.rows += 1,
+            else => {},
+        };
+        at += reply.consumed;
+    }
+    return out;
+}
+
+/// psql_pipeline's transaction-block rules: the first statement of a
+/// pipeline runs outside a block, later ones inside (XACT_FLAGS_PIPELINING).
+fn pipelineBlocks() !void {
+    const store = &struct { var static_fixture: Store = undefined; }.static_fixture;
+    store.* = .{};
+    const a = &struct { var static_fixture: Client = undefined; }.static_fixture;
+    a.* = .{ .connection = .{ .store = store, .id = 1 } };
+    try a.startup();
+    _ = try a.query("CREATE TABLE pp (x INTEGER)");
+    var got = try pipeline(a, &.{ "LOCK pp", "SELECT 2" });
+    try check(got.errors == 1 and equal(got.message[0..got.message_len], "LOCK TABLE can only be used in transaction blocks"));
+    got = try pipeline(a, &.{ "SELECT 1", "LOCK pp", "SELECT 2" });
+    try check(got.errors == 0 and got.rows == 2);
+    got = try pipeline(a, &.{"VACUUM pp"});
+    try check(got.errors == 0);
+    got = try pipeline(a, &.{ "SELECT 1", "VACUUM pp" });
+    try check(got.errors == 1 and equal(got.message[0..got.message_len], "VACUUM cannot run inside a transaction block"));
+    got = try pipeline(a, &.{ "SET LOCAL statement_timeout='1h'", "SHOW statement_timeout" });
+    try check(got.errors == 0 and got.notices == 1 and got.rows == 1);
+    got = try pipeline(a, &.{ "SHOW statement_timeout", "SET LOCAL statement_timeout='2h'", "SHOW statement_timeout" });
+    try check(got.errors == 0 and got.notices == 0 and got.rows == 2);
+    try quiet(store);
+}
+
+/// COPY FROM ... ENCODING: LATIN1 bytes become UTF-8; invalid EUC_JP is
+/// 22021 with the line's CONTEXT.
+fn copyEncodings() !void {
+    const store = &struct { var static_fixture: Store = undefined; }.static_fixture;
+    store.* = .{};
+    const a = &struct { var static_fixture: Client = undefined; }.static_fixture;
+    a.* = .{ .connection = .{ .store = store, .id = 1 } };
+    try a.startup();
+    _ = try a.query("CREATE TABLE enc (t TEXT)");
+    var bytes = try copyIn(a, "COPY enc FROM STDIN (ENCODING 'LATIN1')", "caf\xe9\n");
+    try check(equal(tagOf(bytes) orelse "", "COPY 1"));
+    _ = try a.query("SELECT t FROM enc");
+    try check(equal(a.session.result.row(0)[0].text.slice(), "caf\xc3\xa9"));
+    bytes = try copyIn(a, "COPY enc FROM STDIN (FORMAT csv, ENCODING 'EUC_JP')", "\xe3\x81\x82\n");
+    try expectError(bytes, "22021", "invalid byte sequence for encoding \"EUC_JP\": 0xe3 0x81", "COPY enc, line 1");
+    bytes = try copyIn(a, "COPY enc FROM STDIN (ENCODING 'EUC_JP')", "abc\n");
+    try check(equal(tagOf(bytes) orelse "", "COPY 1"));
+    try check(try a.count("enc") == 2);
+    // A partitioned target without a partition for the row (23514).
+    _ = try a.query("CREATE TABLE pt (a INTEGER, b TEXT) PARTITION BY LIST (a)");
+    _ = try a.query("CREATE TABLE pt1 PARTITION OF pt FOR VALUES IN (1)");
+    bytes = try copyIn(a, "COPY pt FROM STDIN", "1\tx\n2\ty\n");
+    try expectError(bytes, "23514", "no partition of relation \"pt\" found for row", "COPY pt, line 2: \"2\ty\"");
+    try check(equal(errorField(bytes, 'D') orelse "", "Partition key of the failing row contains (a) = (2)."));
+    try quiet(store);
+}
+
+/// pg_prepared_statements lists PREPAREd and named protocol statements
+/// (one namespace); Close and DEALLOCATE remove them.
+fn preparedStatements() !void {
+    const store = &struct { var static_fixture: Store = undefined; }.static_fixture;
+    store.* = .{};
+    const a = &struct { var static_fixture: Client = undefined; }.static_fixture;
+    a.* = .{ .connection = .{ .store = store, .id = 1 } };
+    try a.startup();
+    var bytes = try a.query("SELECT count(*) FROM pg_prepared_statements");
+    try check(sqlstate(bytes) == null and a.session.result.row(0)[0].integer == 0);
+    _ = try a.query("PREPARE q1(int) AS SELECT $1 + 1 AS a, 'x'::text AS b;");
+    bytes = try a.query("SELECT name, statement, from_sql FROM pg_prepared_statements");
+    try check(sqlstate(bytes) == null and a.session.result.row_count == 1);
+    var row = a.session.result.row(0);
+    try check(equal(row[0].text.slice(), "q1") and equal(row[1].text.slice(), "PREPARE q1(int) AS SELECT $1 + 1 AS a, 'x'::text AS b;") and row[2].boolean);
+    bytes = try a.query("SELECT parameter_types::text, result_types::text FROM pg_prepared_statements");
+    try check(sqlstate(bytes) == null);
+    row = a.session.result.row(0);
+    try check(equal(row[0].text.slice(), "{integer}") and equal(row[1].text.slice(), "{integer,text}"));
+    // \gdesc of EXECUTE: Describe gives the prepared statement's columns.
+    var buffer: [256]u8 = undefined;
+    var state: [5]u8 = undefined;
+    var used: usize = 0;
+    used += frame(buffer[used..], 'P', "\x00EXECUTE q1(1)\x00\x00\x00").len;
+    used += frame(buffer[used..], 'D', "S\x00").len;
+    used += frame(buffer[used..], 'S', "").len;
+    var described: ?u16 = null;
+    var at: usize = 0;
+    while (at < used) {
+        const reply = try a.handle(buffer[at..used]);
+        var frames: Frames = .{ .bytes = output[0..reply.written] };
+        while (try frames.next()) |f| if (f.tag == 'T') {
+            described = @as(u16, f.body[0]) << 8 | f.body[1];
+        };
+        try check(sqlstate(output[0..reply.written]) == null);
+        at += reply.consumed;
+    }
+    try check(described != null and described.? == 2);
+    // A named Parse joins the list; the unnamed one does not.
+    used = 0;
+    used += frame(buffer[used..], 'P', "stmt1\x00SELECT 2\x00\x00\x00").len;
+    used += frame(buffer[used..], 'P', "\x00SELECT 3\x00\x00\x00").len;
+    used += frame(buffer[used..], 'S', "").len;
+    try check(!try extended(a, buffer[0..used], &state));
+    bytes = try a.query("SELECT name, statement, from_sql FROM pg_prepared_statements ORDER BY name");
+    try check(a.session.result.row_count == 2);
+    row = a.session.result.row(1);
+    try check(equal(row[0].text.slice(), "stmt1") and equal(row[1].text.slice(), "SELECT 2") and !row[2].boolean);
+    // EXECUTE runs a protocol statement; PREPARE of its name is 42P05,
+    // and so is a Parse of a PREPAREd name.
+    bytes = try a.query("EXECUTE stmt1");
+    try check(sqlstate(bytes) == null and a.session.result.row(0)[0].integer == 2);
+    try check(equal(sqlstate(try a.query("PREPARE stmt1 AS SELECT 1")) orelse "", "42P05"));
+    used = frame(&buffer, 'P', "q1\x00SELECT 4\x00\x00\x00").len;
+    used += frame(buffer[used..], 'S', "").len;
+    try check(try extended(a, buffer[0..used], &state) and equal(&state, "42P05"));
+    used = frame(&buffer, 'C', "Sstmt1\x00").len;
+    used += frame(buffer[used..], 'S', "").len;
+    try check(!try extended(a, buffer[0..used], &state));
+    try check(sqlstate(try a.query("DEALLOCATE q1")) == null);
+    _ = try a.query("SELECT count(*) FROM pg_prepared_statements");
+    try check(a.session.result.row(0)[0].integer == 0);
+    try quiet(store);
+    try sequenceDescribe(a);
+}
+
+/// The three catalog queries psql 18 sends for \d of a sequence (the
+/// table-info one split for this contract's 4-column projection limit).
+fn sequenceDescribe(a: *Client) !void {
+    _ = try a.query("create table psql_serial_tab (id serial)");
+    _ = try a.query("CREATE SEQUENCE sequence_test4");
+    const qs = [_][]const u8{
+        "SELECT c.oid, n.nspname, c.relname FROM pg_catalog.pg_class c\n     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\nWHERE c.relname OPERATOR(pg_catalog.~) '^(psql_serial_tab_id_seq)$' COLLATE pg_catalog.default\n  AND pg_catalog.pg_table_is_visible(c.oid)\nORDER BY 2, 3;",
+        "SELECT c.relchecks, c.relkind, c.relhasindex, c.relhasrules FROM pg_catalog.pg_class c\n LEFT JOIN pg_catalog.pg_class tc ON (c.reltoastrelid = tc.oid)\nLEFT JOIN pg_catalog.pg_am am ON (c.relam = am.oid)\nWHERE c.oid = 'psql_serial_tab_id_seq'::regclass;",
+        "SELECT c.relhastriggers, c.relrowsecurity, c.relforcerowsecurity, false AS relhasoids FROM pg_catalog.pg_class c WHERE c.oid = 'psql_serial_tab_id_seq'::regclass",
+        "SELECT c.relispartition, '', c.reltablespace, CASE WHEN c.reloftype = 0 THEN '' ELSE c.reloftype::pg_catalog.regtype::pg_catalog.text END FROM pg_catalog.pg_class c WHERE c.oid = 'psql_serial_tab_id_seq'::regclass",
+        "SELECT c.relpersistence, c.relreplident, am.amname FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_am am ON (c.relam = am.oid) WHERE c.oid = 'psql_serial_tab_id_seq'::regclass",
+        "SELECT pg_catalog.format_type(seqtypid, NULL) AS \"Type\", seqstart AS \"Start\", seqmin AS \"Minimum\", seqmax AS \"Maximum\" FROM pg_catalog.pg_sequence WHERE seqrelid = 'psql_serial_tab_id_seq'::regclass",
+        "SELECT seqincrement AS \"Increment\", CASE WHEN seqcycle THEN 'yes' ELSE 'no' END AS \"Cycles?\", seqcache AS \"Cache\" FROM pg_catalog.pg_sequence WHERE seqrelid = 'psql_serial_tab_id_seq'::regclass",
+        "SELECT pg_catalog.quote_ident(nspname) || '.' ||\n   pg_catalog.quote_ident(relname) || '.' ||\n   pg_catalog.quote_ident(attname),\n   d.deptype\nFROM pg_catalog.pg_class c\nINNER JOIN pg_catalog.pg_depend d ON c.oid=d.refobjid\nINNER JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace\nINNER JOIN pg_catalog.pg_attribute a ON (\n a.attrelid=c.oid AND\n a.attnum=d.refobjsubid)\nWHERE d.classid='pg_catalog.pg_class'::pg_catalog.regclass\n AND d.refclassid='pg_catalog.pg_class'::pg_catalog.regclass\n AND d.objid='psql_serial_tab_id_seq'::regclass\n AND d.deptype IN ('a', 'i')",
+        "SELECT pg_catalog.format_type(seqtypid, NULL) FROM pg_catalog.pg_sequence WHERE seqrelid = 'sequence_test4'::regclass",
+    };
+    _ = try a.query("SELECT 'psql_serial_tab_id_seq'::regclass::oid");
+    const oid = a.session.result.row(0)[0].integer;
+    var qb: [512]u8 = undefined;
+    // psql's quoted-literal OIDs.
+    var bytes = try a.query(try std.fmt.bufPrint(&qb, "SELECT pg_catalog.format_type(seqtypid, NULL) FROM pg_catalog.pg_sequence WHERE seqrelid = '{d}';", .{oid}));
+    try check(sqlstate(bytes) == null and a.session.result.row_count == 1 and equal(a.session.result.row(0)[0].text.slice(), "integer"));
+    bytes = try a.query(try std.fmt.bufPrint(&qb, "SELECT d.deptype FROM pg_catalog.pg_depend d WHERE d.classid='pg_catalog.pg_class'::pg_catalog.regclass AND d.objid='{d}' AND d.deptype IN ('a', 'i')", .{oid}));
+    try check(sqlstate(bytes) == null and a.session.result.row_count == 1);
+    for (qs) |q| {
+        bytes = try a.query(q);
+        try check(sqlstate(bytes) == null and a.session.result.row_count == 1);
+    }
+}
+
 /// COPY FROM into a table slot past 255 (temporary tables take the last
 /// slots): the open COPY keeps its target's whole slot index.
 const WideRaw = sql.Database(.{ .tables = 300, .columns = 2, .rows_per_table = 4, .text_bytes = 16, .transactions = 2 });
@@ -920,6 +1334,11 @@ pub fn main(init: std.process.Init) !void {
     try files();
     try copyFramesStartClean();
     try wideSlots();
+    try postgresSemantics();
+    try preparedStatements();
+    try pipelineAfterFailedBind();
+    try pipelineBlocks();
+    try copyEncodings();
     var report: [256]u8 = undefined;
     const line = try std.fmt.bufPrint(&report, "{{\"suite\":\"pg-copy\",\"pass\":true,\"assertions\":{d},\"session_bytes\":{d}}}\n", .{ assertions, @sizeOf(Session) });
     try std.Io.File.stdout().writeStreamingAll(init.io, line);

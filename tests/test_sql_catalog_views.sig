@@ -25,7 +25,7 @@ const pg = @import("postgres");
 const cases = @import("test_sql_catalog_views_cases.sig");
 
 const DB = sql.Database(.{ .tables = 16, .columns = 16, .projection_columns = 96, .rows_per_table = 64, .name_bytes = 63, .text_bytes = 256,
-    .nulls_first_ascending = false, .integer_bits = 32, .expr_nodes = 2048, .work_rows = 512, .result_rows = 256,
+    .nulls_first_ascending = false, .integer_bits = 32, .expr_nodes = 2048, .work_rows = 1024, .result_rows = 256,
     .relations = 8, .subqueries = 32, .ctes = 8, .schemas = 8, .transactions = 4, .predicates = 32,
     .routines = 32, .triggers = 16, .rules = 8, .catalog_objects = 128, .cursors = 8, .cursor_rows = 128 });
 const Store = @import("db_store").Store(DB);

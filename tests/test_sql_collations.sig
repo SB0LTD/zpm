@@ -373,11 +373,59 @@ fn craftedRecords() !void {
     try sameState(&.{ "SELECT count(*), min(collname COLLATE \"C\"), max(collcollate) FROM pg_collation WHERE oid >= 16384", "SELECT count(*) FROM information_schema.collations" });
 }
 
+/// The statement fails with `wanted`, PostgreSQL's message and position
+/// (byte offset + 1).
+fn failsAt(source: []const u8, wanted: anyerror, message: []const u8, position: u32) !void {
+    var result: DB.Result = .{};
+    if (db.execute(source, &result)) |_| {
+        std.debug.print("accepted: {s}\n", .{source});
+        return check(false);
+    } else |err| {
+        if (err != wanted) std.debug.print("{s}: {s}\n", .{ source, @errorName(err) });
+        try check(err == wanted);
+        const report = db.errorReport(err) orelse return check(false);
+        const text = report.text(.message);
+        if (!std.mem.eql(u8, text, message) or report.position != position)
+            std.debug.print("{s}\n  got  {s} @{d}\n  want {s} @{d}\n", .{ source, text, report.position, message, position });
+        try check(std.mem.eql(u8, text, message) and report.position == position);
+    }
+}
+
+/// Near lane (round 11): an aggregate's ORDER BY keys take no part in its
+/// collation; a quoted unknown CREATE COLLATION attribute is located at
+/// its quote.
+fn nearLane() !void {
+    try failsAt("SELECT string_agg(x COLLATE \"C\", y COLLATE \"POSIX\") FROM (VALUES ('a', 'b')) v(x, y)", error.CollationMismatch,
+        "collation mismatch between explicit collations \"C\" and \"POSIX\"", 36);
+    try expect("SELECT array_agg(x COLLATE \"C\" ORDER BY y COLLATE \"POSIX\") FROM (VALUES ('a', 'b')) v(x, y)", "{a}");
+    try failsAt("CREATE COLLATION case_coll (\"Lc_Collate\" = \"POSIX\", \"Lc_Ctype\" = \"POSIX\")", error.Syntax,
+        "collation attribute \"Lc_Collate\" not recognized", 29);
+}
+
+/// Round 14 (close lane, collate.sql): a row NOT IN whose field pairs
+/// have conflicting implicit collations fails when the hashed subquery
+/// compares a value; an index column's COLLATE on a non-collatable type
+/// fails without a position (ComputeIndexAttrs), the expression form at
+/// its COLLATE.
+fn closeLane() !void {
+    try run("CREATE TABLE cl_t10 (a int, x text COLLATE \"C\", y text COLLATE \"POSIX\")");
+    try run("INSERT INTO cl_t10 VALUES (1, 'hij', 'hij'), (2, 'HIJ', 'HIJ')");
+    try failsAt("SELECT * FROM cl_t10 WHERE (x, y) NOT IN (SELECT y, x FROM cl_t10)", error.IndeterminateCollation,
+        "could not determine which collation to use for string hashing", 0);
+    try expect("SELECT count(*) FROM cl_t10 WHERE (x COLLATE \"POSIX\", y COLLATE \"C\") NOT IN (SELECT y, x FROM cl_t10)", "0");
+    try run("CREATE TABLE cl_t1 (a int, b text)");
+    try failsAt("CREATE INDEX cl_t1_i5 ON cl_t1 (a COLLATE \"POSIX\")", error.TypeMismatch, "collations are not supported by type integer", 0);
+    const expression = "CREATE INDEX cl_t1_i6 ON cl_t1 ((a COLLATE \"POSIX\"))";
+    try failsAt(expression, error.TypeMismatch, "collations are not supported by type integer", @intCast(std.mem.indexOf(u8, expression, "COLLATE").? + 1));
+}
+
 pub fn main() !void {
     try recorded();
     try transactions();
     try craftedRecords();
     try ddlObjects();
+    try nearLane();
+    try closeLane();
     std.debug.print("contract-sql-collations: {d} assertions, {d} records replayed\n", .{ assertions, records_applied });
 }
 
@@ -829,7 +877,7 @@ const indexes_steps = [_]Step{
     .{ .sql = "CREATE TABLE u(a text, b text, n int)", .want = "" },
     .{ .sql = "INSERT INTO u VALUES ('b', 'B', 1), ('A', 'a', 2)", .want = "" },
     .{ .sql = "CREATE INDEX ui ON u(a COLLATE \"C\")", .want = "" },
-    .{ .sql = "CREATE INDEX ui2 ON u(a COLLATE \"C\" DESC)", .want = "" },
+    .{ .sql = "CREATE INDEX ui2 ON u(a collate \"C\" DESC)", .want = "" },
     .{ .sql = "CREATE INDEX ui3 ON u((a || b) COLLATE \"POSIX\")", .want = "" },
     .{ .sql = "CREATE INDEX ui5 ON u(a COLLATE \"default\")", .want = "" },
     .{ .sql = "CREATE INDEX ui6 ON u(b COLLATE mc)", .want = "" },
@@ -948,7 +996,8 @@ const ddl_object_steps = [_]Step{
     .{ .sql = "CREATE TEXT SEARCH DICTIONARY td1 (template = simple, stopwords = english)", .want = "" },
     .{ .sql = "CREATE TEXT SEARCH DICTIONARY td1 (template = simple)", .want = "!PrimaryKeyViolation" },
     .{ .sql = "CREATE TEXT SEARCH DICTIONARY td2 (stopwords = english)", .want = "!InvalidParameterValue" },
-    .{ .sql = "CREATE TEXT SEARCH DICTIONARY td2 (template = ispell)", .want = "!UndefinedObject" },
+    // The ispell template exists now: dispell_init's 22023 "missing AffFile parameter".
+    .{ .sql = "CREATE TEXT SEARCH DICTIONARY td2 (template = ispell)", .want = "!InvalidParameterValue" },
     .{ .sql = "CREATE TEXT SEARCH CONFIGURATION tc1 (copy = english)", .want = "" },
     .{ .sql = "CREATE TEXT SEARCH CONFIGURATION tc2 (parser = default)", .want = "" },
     .{ .sql = "CREATE TEXT SEARCH CONFIGURATION tc3 (parser = default, copy = english)", .want = "!Syntax" },

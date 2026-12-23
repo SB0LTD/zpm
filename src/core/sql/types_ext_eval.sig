@@ -5,6 +5,7 @@
 //! `integer` is the ast.Op and whose arguments are the operands (one for
 //! a prefix operator); they are named ?column? like PostgreSQL's.
 //! `TypesExt(config, E)` is instantiated by expr.sig's `Eval` (`E`).
+const std = @import("std");
 const types = @import("types.sig");
 const ast = @import("ast.sig");
 const value = @import("value.sig");
@@ -13,6 +14,8 @@ const geometry = @import("geometry.sig");
 const geo_ops = @import("geo_ops.sig");
 const multirange = @import("multirange.sig");
 const xml_publish = @import("xml_publish.sig");
+const xml_decl = @import("xml.sig");
+const temporal = @import("temporal.sig");
 const lexer = @import("lexer.sig");
 const Error = types.Error;
 const none = ast.none;
@@ -53,7 +56,7 @@ pub fn TypesExt(comptime config: types.Config, comptime E: type) type {
             const b = &args.cells[1];
             if (n.func == .ext_op or n.func == .geo_call) if (geo_ops.decode(n.integer)) |which| return geoOps(ctx, which, &args);
             return switch (n.func) {
-                .ext_op => if (a.* == .multirange or b.* == .multirange) multirangeOperator(@enumFromInt(n.integer), a, b) else operator(@enumFromInt(n.integer), a, b, args.count, n.ty),
+                .ext_op => if (a.* == .multirange or b.* == .multirange) multirangeOperator(@enumFromInt(n.integer), a, b) else operator(@enumFromInt(n.integer), a, b, args.count, n.ty) catch |err| return networkFailure(ctx, err, @enumFromInt(n.integer), a),
                 .geo_call => geometryCall(ctx, @enumFromInt(n.integer), &args),
                 .multirange_of => value.Io(config).multirangeOf(a, n.ty),
                 .range_merge => blk: {
@@ -85,9 +88,12 @@ pub fn TypesExt(comptime config: types.Config, comptime E: type) type {
                     var buffer: [64]u8 = undefined;
                     break :blk textCell(if (a.inet.cidr) network.abbrevCidr(&a.inet, &buffer) else network.format(&a.inet, false, &buffer));
                 },
-                .set_masklen => .{ .inet = try network.setMasklen(&a.inet, b.integer) },
+                .set_masklen => .{ .inet = network.setMasklen(&a.inet, b.integer) catch |err| {
+                    if (ctx.session.report) |report| _ = report.begin(err).message("invalid mask length: {d}", .{b.integer});
+                    return err;
+                } },
                 .hostmask => .{ .inet = network.hostmask(&a.inet) },
-                .inet_merge => .{ .inet = try network.merge(&a.inet, &b.inet) },
+                .inet_merge => .{ .inet = network.merge(&a.inet, &b.inet) catch |err| return described(ctx, err, error.InvalidParameterValue, "cannot merge addresses from different families") },
                 .inet_same_family => .{ .boolean = a.inet.family == b.inet.family },
                 .macaddr8_set7bit => blk: {
                     var out = a.macaddr8;
@@ -127,6 +133,13 @@ pub fn TypesExt(comptime config: types.Config, comptime E: type) type {
         /// timestamps in XML Schema form, bytea in base64, arrays as
         /// <element> sequences, everything else its output text (escaped
         /// when `escape`).
+        /// map_sql_value_to_xml_value's 22008 for an infinite date or
+        /// timestamp.
+        noinline fn xmlInfinite(session: *const value.Session, what: []const u8) Error {
+            if (session.report) |report| _ = report.begin(error.DatetimeFieldOverflow).message("{s} out of range", .{what}).detail("XML does not support infinite {s} values.", .{what});
+            return error.DatetimeFieldOverflow;
+        }
+
         fn xmlValue(cell: *const V.Cell, escape: bool, session: *const value.Session, out: *P.Out) Error!void {
             switch (cell.*) {
                 .null_value => {},
@@ -174,20 +187,23 @@ pub fn TypesExt(comptime config: types.Config, comptime E: type) type {
                 .text => |*value_text| if (escape) try P.text(value_text.slice(), out) else try out.add(value_text.slice()),
                 else => {
                     var buffer: [Io.format_bytes]u8 = undefined;
-                    var shown = try Io.format(cell, false, session, &buffer);
-                    if (cell.* == .timestamp or cell.* == .timestamptz) {
-                        // XML Schema dateTime: 'T' between date and time,
-                        // and a +hh offset as +hh:mm.
-                        for (buffer[0..shown.len]) |*c| if (c.* == ' ') {
-                            c.* = 'T';
-                        };
-                        if (cell.* == .timestamptz and shown.len >= 3 and (shown[shown.len - 3] == '+' or shown[shown.len - 3] == '-')) {
-                            buffer[shown.len] = ':';
-                            buffer[shown.len + 1] = '0';
-                            buffer[shown.len + 2] = '0';
-                            shown = buffer[0 .. shown.len + 3];
-                        }
-                    }
+                    // Dates and timestamps in XML Schema form whatever the
+                    // DateStyle; infinite ones are 22008.
+                    const shown = switch (cell.*) {
+                        .date => |days| blk: {
+                            if (days == std.math.minInt(i32) or days == std.math.maxInt(i32)) return xmlInfinite(session, "date");
+                            break :blk temporal.formatXsdDate(days, &buffer);
+                        },
+                        .timestamp => |us| blk: {
+                            if (us == std.math.minInt(i64) or us == std.math.maxInt(i64)) return xmlInfinite(session, "timestamp");
+                            break :blk temporal.formatXsdTimestamp(us, null, &buffer);
+                        },
+                        .timestamptz => |us| blk: {
+                            if (us == std.math.minInt(i64) or us == std.math.maxInt(i64)) return xmlInfinite(session, "timestamp");
+                            break :blk temporal.formatXsdTimestamp(us, &session.zone, &buffer);
+                        },
+                        else => try Io.format(cell, false, session, &buffer),
+                    };
                     if (escape) try P.text(shown, out) else try out.add(shown);
                 },
             }
@@ -292,13 +308,54 @@ pub fn TypesExt(comptime config: types.Config, comptime E: type) type {
                     return any;
                 },
                 .xmlconcat => {
+                    // xmlconcat: each value's declaration is dropped; one is
+                    // printed for their common version and standalone
+                    // (print_xml_decl) in front of the values.
                     var any = false;
+                    const start = out.len;
+                    var global_standalone: i8 = 1;
+                    var version_buffer: [64]u8 = undefined;
+                    var version_len: ?usize = null;
+                    var version_no_value = false;
                     var item = n.b;
                     while (item != none) : (item = node(ctx, item).next) {
                         const cell = try heldEval(ctx, item, result, evaluating);
                         if (cell == .null_value) continue;
                         any = true;
-                        try out.add(cell.xml.slice());
+                        const text = cell.xml.slice();
+                        const declared = xml_decl.declaration(text) orelse xml_decl.Declaration{};
+                        const standalone: i8 = if (declared.standalone) |yes| @intFromBool(yes) else -1;
+                        if (standalone == 0 and global_standalone == 1) global_standalone = 0;
+                        if (standalone < 0) global_standalone = -1;
+                        if (declared.version_len == 0) {
+                            version_no_value = true;
+                        } else {
+                            const version = text[declared.version_start..][0..declared.version_len];
+                            if (version_len) |len| {
+                                if (!std.mem.eql(u8, version_buffer[0..len], version)) version_no_value = true;
+                            } else {
+                                if (version.len > version_buffer.len) return error.TextCapacity;
+                                @memcpy(version_buffer[0..version.len], version);
+                                version_len = version.len;
+                            }
+                        }
+                        try out.add(text[declared.len..]);
+                    }
+                    const version: ?[]const u8 = if (!version_no_value and version_len != null) version_buffer[0..version_len.?] else null;
+                    if ((version != null and !std.mem.eql(u8, version.?, "1.0")) or global_standalone != -1) {
+                        var header_buffer: [128]u8 = undefined;
+                        var header: P.Out = .{ .bytes = &header_buffer };
+                        try header.add("<?xml version=\"");
+                        try header.add(version orelse "1.0");
+                        try header.byte('"');
+                        if (global_standalone == 1) try header.add(" standalone=\"yes\"");
+                        if (global_standalone == 0) try header.add(" standalone=\"no\"");
+                        try header.add("?>");
+                        const length = header.len;
+                        const body_end = out.len;
+                        try out.add(header_buffer[0..length]);
+                        std.mem.copyBackwards(u8, out.bytes[start + length .. body_end + length], out.bytes[start..body_end]);
+                        @memcpy(out.bytes[start..][0..length], header_buffer[0..length]);
                     }
                     return any;
                 },
@@ -308,7 +365,7 @@ pub fn TypesExt(comptime config: types.Config, comptime E: type) type {
                     // xmltext(text) shares the node: its text, escaped.
                     var called: [16]u8 = undefined;
                     if (types.same(try identText(ctx, n.name, &called), "xmltext")) {
-                        try P.text(cell.text.slice(), out);
+                        try P.specialChars(cell.text.slice(), out);
                         return true;
                     }
                     try P.comment(cell.text.slice(), out);
@@ -323,12 +380,15 @@ pub fn TypesExt(comptime config: types.Config, comptime E: type) type {
                         cell = try heldEval(ctx, content_id, result, evaluating);
                         if (cell == .null_value) {
                             // The target is still checked (2200T).
-                            if (types.keyword(target, "xml")) return error.InvalidXmlProcessingInstruction;
+                            if (types.keyword(target, "xml")) return invalidPi(ctx, true);
                             return false;
                         }
                         content = cell.text.slice();
                     }
-                    try P.processingInstruction(target, content, out);
+                    P.processingInstruction(target, content, out) catch |err| {
+                        if (err == error.InvalidXmlProcessingInstruction) return invalidPi(ctx, types.keyword(target, "xml"));
+                        return err;
+                    };
                     return true;
                 },
                 .xmlroot => {
@@ -343,6 +403,8 @@ pub fn TypesExt(comptime config: types.Config, comptime E: type) type {
                     const standalone: ?bool = switch ((n.integer >> 1) & 3) {
                         1 => true,
                         2 => false,
+                        // STANDALONE omitted keeps the original's (xmlroot).
+                        0 => if (xml_decl.declaration(cell.xml.slice())) |declared| declared.standalone else null,
                         else => null,
                     };
                     try P.root(cell.xml.slice(), version, standalone, out);
@@ -350,6 +412,19 @@ pub fn TypesExt(comptime config: types.Config, comptime E: type) type {
                 },
                 else => return error.UnsupportedStatement,
             }
+        }
+
+        /// xmlpi's 2200T with its DETAIL (the target named xml, or "?>"
+        /// in the content).
+        noinline fn invalidPi(ctx: *const E.Context, target_xml: bool) Error {
+            const err = error.InvalidXmlProcessingInstruction;
+            if (ctx.session.report) |report| {
+                const builder = report.begin(err).message("invalid XML processing instruction", .{});
+                if (target_xml) {
+                    _ = builder.detail("XML processing instruction target name cannot be \"xml\".", .{});
+                } else _ = builder.detail("XML processing instruction cannot contain \"?>\".", .{});
+            }
+            return err;
         }
 
         /// XMLAGG: the concatenation of the non-NULL inputs.
@@ -380,6 +455,22 @@ pub fn TypesExt(comptime config: types.Config, comptime E: type) type {
             var set: V.Text = .{};
             var scratch: V.Text = .{};
             M.empty(range_type, &set);
+            if (n.integer == multirange.variadic_count) {
+                // multirange_constructor2 over a VARIADIC array (strict).
+                const array = try E.eval(ctx, n.b);
+                if (array == .null_value) return .null_value;
+                var reader = V.Arrays.Reader.init(array.array.slice());
+                var element: V.Cell = undefined;
+                while (reader.next(&element)) {
+                    if (element == .null_value) {
+                        if (ctx.session.report) |report| _ = report.begin(error.NullValueNotAllowed).message("multirange values cannot contain null members", .{});
+                        return error.NullValueNotAllowed;
+                    }
+                    const range = R.decode(element.range.slice());
+                    try M.add(&set, &range, &scratch);
+                }
+                return .{ .multirange = set };
+            }
             var item = n.b;
             while (item != none) : (item = node(ctx, item).next) {
                 const cell = try E.eval(ctx, item);
@@ -604,7 +695,25 @@ pub fn TypesExt(comptime config: types.Config, comptime E: type) type {
             }
         }
 
+        /// network.c's messages for the inet / macaddr operators.
+        noinline fn networkFailure(ctx: *const E.Context, err: Error, op: ast.Op, a: *const V.Cell) Error {
+            const report = ctx.session.report orelse return err;
+            if (report.describes(err)) return err;
+            if (a.* != .inet) return err;
+            switch (err) {
+                error.NumericValueOutOfRange => _ = report.begin(err).message("result is out of range", .{}),
+                error.InvalidParameterValue => _ = report.begin(err).message("{s}", .{switch (op) {
+                    .bit_and => "cannot AND inet values of different sizes",
+                    .bit_or => "cannot OR inet values of different sizes",
+                    else => "cannot subtract inet values of different sizes",
+                }}),
+                else => {},
+            }
+            return err;
+        }
+
         /// `err`, with PostgreSQL's message when it is `which`.
+
         fn described(ctx: *const E.Context, err: Error, which: Error, comptime message: []const u8) Error {
             if (err == which) if (ctx.session.report) |report| {
                 _ = report.begin(err).message(message, .{});

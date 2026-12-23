@@ -811,6 +811,279 @@ fn section_view_temp_schema() !void {
 }
 
 // GENERATED-END
+/// Round 11 (plpgsql lane): RETURNS record, composite RETURN / RETURN NEXT
+/// of record values by position (convert_tuples_by_position), rows assigned
+/// to composite variables (exec_move_row), $n and record.field[...]
+/// targets, FOREACH into several targets, record shapes reused across
+/// loops, unknown statements, reg values into string variables and
+/// ROW(t.*) in row-wise comparisons.
+fn section_r11_records() !void {
+    try reset();
+    try steps(0, &.{
+        .{ "CREATE TYPE pair AS (a int, b text)", "C:CREATE TYPE" },
+        .{ "CREATE FUNCTION r1() RETURNS pair LANGUAGE plpgsql AS $$\nDECLARE r record;\nBEGIN\n  SELECT 1 AS x, 'q'::text AS y INTO r;\n  RETURN r;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "SELECT * FROM r1()", "T:a/23,b/25;1|q C:SELECT 1" },
+        .{ "CREATE FUNCTION r1b() RETURNS pair LANGUAGE plpgsql AS $$\nDECLARE r record;\nBEGIN\n  SELECT 1 AS x, 2 AS y INTO r;\n  RETURN r;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "SELECT * FROM r1b()", "E:42804" },
+        .{ "CREATE FUNCTION r1c() RETURNS pair LANGUAGE plpgsql AS $$\nBEGIN\n  RETURN 1;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "SELECT * FROM r1c()", "E:42804" },
+        .{ "CREATE FUNCTION r2() RETURNS record LANGUAGE plpgsql AS $$\nBEGIN\n  RETURN (1, 'x'::text);\nEND $$", "C:CREATE FUNCTION" },
+        .{ "SELECT r2()", "T:r2/2249;(1,x) C:SELECT 1" },
+        .{ "CREATE FUNCTION r3() RETURNS SETOF pair LANGUAGE plpgsql AS $$\nDECLARE r record;\nBEGIN\n  FOR r IN SELECT * FROM (VALUES (1, 'u'::text), (2, 'v')) v(a, b) ORDER BY a LOOP\n    RETURN NEXT r;\n  END LOOP;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "SELECT * FROM r3()", "T:a/23,b/25;1|u;2|v C:SELECT 2" },
+        .{ "CREATE FUNCTION r4() RETURNS text LANGUAGE plpgsql AS $$\nDECLARE p pair;\nBEGIN\n  p := ROW(5, 'z');\n  RETURN p.a || p.b;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "SELECT r4()", "T:r4/25;5z C:SELECT 1" },
+        .{ "CREATE FUNCTION p1(int) RETURNS int LANGUAGE plpgsql AS $$\nBEGIN\n  $1 := $1 + 1;\n  RETURN $1;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "SELECT p1(4)", "T:p1/23;5 C:SELECT 1" },
+        .{ "CREATE FUNCTION p2() RETURNS text LANGUAGE plpgsql AS $$\nDECLARE r record;\nBEGIN\n  SELECT ARRAY[1,2,3] AS ar INTO r;\n  r.ar[2] := 9;\n  RETURN r.ar::text;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "SELECT p2()", "T:p2/25;{1,9,3} C:SELECT 1" },
+        .{ "CREATE FUNCTION e1() RETURNS text LANGUAGE plpgsql AS $$\nDECLARE x int; y text; acc text := '';\nBEGIN\n  FOREACH x, y IN ARRAY ARRAY[ROW(1, 'a')::pair, ROW(2, 'b')::pair] LOOP\n    acc := acc || x || y;\n  END LOOP;\n  RETURN acc;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "SELECT e1()", "T:e1/25;1a2b C:SELECT 1" },
+        .{ "CREATE FUNCTION e2() RETURNS text LANGUAGE plpgsql AS $$\nDECLARE x int; y int;\nBEGIN\n  FOREACH x, y IN ARRAY ARRAY[1, 2] LOOP\n    RETURN 'loop';\n  END LOOP;\n  RETURN 'none';\nEND $$", "C:CREATE FUNCTION" },
+        .{ "SELECT e2()", "E:42804" },
+        .{ "CREATE FUNCTION l1() RETURNS int LANGUAGE plpgsql AS $$\nDECLARE n int := 0; r record;\nBEGIN\n  FOR k IN 1..6 LOOP\n    FOR r IN SELECT i AS a, 'x'::text AS b FROM generate_series(1, 2) i LOOP\n      n := n + r.a;\n    END LOOP;\n  END LOOP;\n  RETURN n;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "SELECT l1()", "T:l1/23;18 C:SELECT 1" },
+        .{ "CREATE FUNCTION b1() RETURNS int LANGUAGE plpgsql AS $$\nBEGIN\n  foo bar;\n  RETURN 1;\nEND $$", "E:42601" },
+        .{ "CREATE TABLE rr (a int, b text)", "C:CREATE TABLE" },
+        .{ "INSERT INTO rr VALUES (1, 'x'), (2, NULL)", "C:INSERT 0 2" },
+        .{ "CREATE FUNCTION g1() RETURNS text LANGUAGE plpgsql AS $$\nDECLARE s text;\nBEGIN\n  s := 'rr'::regclass;\n  RETURN s;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "SELECT g1()", "T:g1/25;rr C:SELECT 1" },
+        .{ "SELECT p.a, ROW(p.*) = ROW(q.*) FROM rr p JOIN rr q ON p.a = q.a ORDER BY p.a", "T:a/23,?column?/16;1|t;2|\\N C:SELECT 2" },
+    });
+}
+
+
+/// Near lane (round 11, portals_inflight): the portal an OPEN sets up is
+/// visible to the statements its query runs (pg_cursors) and cannot be
+/// closed by them (PortalDrop, 24000).
+fn section_portal_setup() !void {
+    try reset();
+    try steps(0, &.{
+        .{ "CREATE TABLE cl_p (a int)", "C:CREATE TABLE" },
+        .{ "INSERT INTO cl_p SELECT generate_series(0, 19)", "C:INSERT 0 20" },
+        .{ "CREATE FUNCTION cl_run(stmt text, late bool) RETURNS int LANGUAGE plpgsql VOLATILE AS $$ BEGIN\n  IF NOT late OR EXISTS (SELECT 1 FROM pg_cursors WHERE name IN ('c', '')) THEN\n    EXECUTE stmt;\n  END IF;\n  RETURN 1;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "CREATE FUNCTION cl_stab(stmt text, late bool) RETURNS int LANGUAGE sql STABLE AS $$ SELECT cl_run(stmt, late) $$", "C:CREATE FUNCTION" },
+        .{ "BEGIN", "C:BEGIN" },
+        .{ "DO $$\nDECLARE r refcursor := 'c';\nBEGIN\n  OPEN r FOR SELECT * FROM cl_p WHERE a < cl_stab('CLOSE c', true) + 5;\nEND $$", "E:24000" },
+        .{ "ROLLBACK", "C:ROLLBACK" },
+        .{ "BEGIN", "C:BEGIN" },
+        .{ "DO $$\nDECLARE r refcursor := 'c';\nBEGIN\n  OPEN r FOR SELECT * FROM cl_p WHERE a < cl_stab('CLOSE c', false) + 5;\nEND $$", "E:24000" },
+        .{ "ROLLBACK", "C:ROLLBACK" },
+    });
+}
+
+/// Round 13 (plpgsql lane): a bound cursor's arguments in the error
+/// context as read_cursor_args' one query, RETURN of a row with an untyped
+/// literal (unknown) under "while casting return value", EXECUTE INTO a
+/// composite variable, regclass input of a missing schema (42P01, regclassin), an event
+/// trigger's own expressions reading the table_rewrite state, and the
+/// commands CREATE SCHEMA collects (pg_event_trigger_ddl_commands order).
+fn section_r13() !void {
+    try reset();
+    try steps(0, &.{
+        .{ "CREATE TABLE r13c (a int)", "C:CREATE TABLE" },
+        .{ "CREATE FUNCTION r13_cur() RETURNS text LANGUAGE plpgsql AS $$\nDECLARE c1 CURSOR (p1 int, p2 int) FOR SELECT * FROM r13c WHERE a = p1 AND a = p2; c text;\nBEGIN\n  OPEN c1 (p2 := 77, p1 := 42/0);\n  RETURN 'opened';\nEXCEPTION WHEN division_by_zero THEN\n  GET STACKED DIAGNOSTICS c = PG_EXCEPTION_CONTEXT;\n  RETURN c;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "SELECT r13_cur()", "T:r13_cur/25;PL/pgSQL expression \"42/0 AS p1, 77 AS p2\"\nPL/pgSQL function r13_cur() line 4 at OPEN C:SELECT 1" },
+        .{ "CREATE TYPE r13ct AS (x int, y varchar)", "C:CREATE TYPE" },
+        .{ "CREATE FUNCTION r13_comp() RETURNS r13ct LANGUAGE plpgsql AS $$\nBEGIN\n  RETURN (1, 'hello');\nEND $$", "C:CREATE FUNCTION" },
+        .{ "CREATE FUNCTION r13_try(q text) RETURNS text LANGUAGE plpgsql AS $$\nDECLARE d text; c text;\nBEGIN\n  EXECUTE q;\n  RETURN 'ok';\nEXCEPTION WHEN OTHERS THEN\n  GET STACKED DIAGNOSTICS d = PG_EXCEPTION_DETAIL, c = PG_EXCEPTION_CONTEXT;\n  RETURN d || '|' || split_part(c, E'\\n', 1);\nEND $$", "C:CREATE FUNCTION" },
+        .{ "SELECT r13_try('SELECT r13_comp()')", "T:r13_try/25;Returned type unknown does not match expected type character varying in column \"y\" (position 2).|PL/pgSQL function r13_comp() while casting return value to function's return type C:SELECT 1" },
+        .{ "CREATE FUNCTION r13_poly(x anyelement) RETURNS anyelement LANGUAGE sql AS $$\n  select x + 1\n$$", "C:CREATE FUNCTION" },
+        .{ "SELECT r13_poly(41)", "T:r13_poly/23;42 C:SELECT 1" },
+        .{ "SELECT r13_try('SELECT r13_poly(point(3,4))')", "T:r13_try/25;|SQL function \"r13_poly\" during inlining C:SELECT 1" },
+        .{ "CREATE TABLE r13w (a int)", "C:CREATE TABLE" },
+        .{ "INSERT INTO r13w VALUES (1)", "C:INSERT 0 1" },
+        .{ "CREATE TABLE r13wlog (n int)", "C:CREATE TABLE" },
+        .{ "CREATE FUNCTION r13_wt() RETURNS trigger LANGUAGE plpgsql AS $$\nBEGIN\n  INSERT INTO r13wlog VALUES (NEW.a);\n  RETURN NULL;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "CREATE TRIGGER r13_wt AFTER UPDATE ON r13w FOR EACH ROW WHEN (new.tableoid = old.tableoid AND new.tableoid <> 0) EXECUTE FUNCTION r13_wt()", "C:CREATE TRIGGER" },
+        .{ "UPDATE r13w SET a = a + 1", "C:UPDATE 1" },
+        .{ "SELECT n FROM r13wlog", "T:n/23;2 C:SELECT 1" },
+        .{ "CREATE TABLE r13n (k int, v int NOT NULL)", "C:CREATE TABLE" },
+        .{ "CREATE FUNCTION r13_nt() RETURNS trigger LANGUAGE plpgsql AS $$\nBEGIN\n  RETURN ROW(NEW.k, NEW.v + 1)::r13n;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "CREATE TRIGGER r13_nt BEFORE INSERT ON r13n FOR EACH ROW EXECUTE FUNCTION r13_nt()", "C:CREATE TRIGGER" },
+        .{ "INSERT INTO r13n VALUES (1, 10) RETURNING *", "T:k/23,v/23;1|11 C:INSERT 0 1" },
+        .{ "CREATE FUNCTION r13_nt2() RETURNS trigger LANGUAGE plpgsql AS $$\nBEGIN\n  RETURN ROW(NEW.a, 1);\nEND $$", "C:CREATE FUNCTION" },
+        .{ "CREATE TRIGGER r13_nt2 BEFORE INSERT ON r13w FOR EACH ROW EXECUTE FUNCTION r13_nt2()", "C:CREATE TRIGGER" },
+        .{ "INSERT INTO r13w VALUES (5)", "E:42804" },
+        .{ "CREATE TABLE r13e (i int, y int)", "C:CREATE TABLE" },
+        .{ "INSERT INTO r13e VALUES (10, 15)", "C:INSERT 0 1" },
+        .{ "CREATE TYPE r13et AS (i int, y int)", "C:CREATE TYPE" },
+        .{ "CREATE FUNCTION r13_ex() RETURNS text LANGUAGE plpgsql AS $$\nDECLARE rt r13e%rowtype; v r13et;\nBEGIN\n  EXECUTE 'SELECT * FROM r13e LIMIT 1' INTO rt;\n  EXECUTE 'SELECT 1, 2' INTO v;\n  RETURN rt.i || ',' || rt.y || ',' || v::text;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "SELECT r13_ex()", "T:r13_ex/25;10,15,(1,2) C:SELECT 1" },
+        .{ "SELECT 'r13_nonexistent.stuffs'::regclass", "E:42P01" },
+        // text_regclass (a text value): the missing schema first (3F000).
+        .{ "SELECT 'r13_nonexistent.stuffs'::text::regclass", "E:3F000" },
+        .{ "SELECT 'public.r13_nonexistent'::text::regclass", "E:42P01" },
+        .{ "CREATE FUNCTION r14_error1(text) RETURNS text LANGUAGE sql AS $$ SELECT relname::text FROM pg_class c WHERE c.oid = $1::regclass $$", "C:CREATE FUNCTION" },
+        .{ "SELECT r14_error1('r13_nonexistent.stuffs')", "E:3F000" },
+        // guc.sql's myfunc: a routine's SET clause and SET LOCAL end with
+        // the call; a plain SET inside it survives (AtEOXact_GUC).
+        .{ "SET work_mem = '3MB'", "C:SET" },
+        .{ "CREATE FUNCTION r14_gf(int) RETURNS text LANGUAGE plpgsql SET work_mem = '1MB' AS $$\nBEGIN\n  SET LOCAL work_mem = '2MB';\n  RETURN current_setting('work_mem');\nEND $$", "C:CREATE FUNCTION" },
+        .{ "SELECT r14_gf(0), current_setting('work_mem')", "T:r14_gf/25,current_setting/25;2MB|3MB C:SELECT 1" },
+        .{ "CREATE OR REPLACE FUNCTION r14_gf(int) RETURNS text LANGUAGE plpgsql SET work_mem = '1MB' AS $$\nBEGIN\n  SET work_mem = '2MB';\n  RETURN current_setting('work_mem');\nEND $$", "C:CREATE FUNCTION" },
+        .{ "SELECT r14_gf(0), current_setting('work_mem')", "T:r14_gf/25,current_setting/25;2MB|2MB C:SELECT 1" },
+        .{ "SELECT current_setting('work_mem')", "T:current_setting/25;2MB C:SELECT 1" },
+        .{ "RESET work_mem", "C:RESET" },
+        // guc.sql: check_output_plugin_libraries splits the value as a list.
+        .{ "SELECT set_config('output_plugin_libraries', 'pgoutput,', true)", "E:22023" },
+        .{ "SELECT set_config('output_plugin_libraries', 'pgoutput, \"a b\"', true)", "T:set_config/25;pgoutput, \"a b\" C:SELECT 1" },
+        .{ "CREATE FUNCTION r13_rw() RETURNS event_trigger LANGUAGE plpgsql AS $$\nBEGIN\n  RAISE NOTICE 'rewriting % %', pg_event_trigger_table_rewrite_oid()::regclass, pg_event_trigger_table_rewrite_reason();\nEND $$", "C:CREATE FUNCTION" },
+        .{ "CREATE EVENT TRIGGER r13_rw ON table_rewrite EXECUTE FUNCTION r13_rw()", "C:CREATE EVENT TRIGGER" },
+        .{ "CREATE TABLE r13rw (a int)", "C:CREATE TABLE" },
+        .{ "ALTER TABLE r13rw ALTER COLUMN a TYPE bigint", "C:ALTER TABLE" },
+        .{ "DROP EVENT TRIGGER r13_rw", "C:DROP EVENT TRIGGER" },
+        // fast_default.sql (round 16): a virtual column rewrites nothing;
+        // an added stored one is AT_REWRITE_DEFAULT_VAL (2).
+        .{ "CREATE TABLE r16rwlog (n serial, r int)", "C:CREATE TABLE" },
+        .{ "CREATE FUNCTION r16_rw() RETURNS event_trigger LANGUAGE plpgsql AS $$\nBEGIN\n  INSERT INTO r16rwlog (r) VALUES (pg_event_trigger_table_rewrite_reason());\nEND $$", "C:CREATE FUNCTION" },
+        .{ "CREATE EVENT TRIGGER r16_rw ON table_rewrite EXECUTE FUNCTION r16_rw()", "C:CREATE EVENT TRIGGER" },
+        .{ "CREATE TABLE r16v (a int, b int)", "C:CREATE TABLE" },
+        .{ "INSERT INTO r16v VALUES (1, 2)", "C:INSERT 0 1" },
+        .{ "ALTER TABLE r16v ADD COLUMN v int GENERATED ALWAYS AS (a + 1) VIRTUAL", "C:ALTER TABLE" },
+        .{ "ALTER TABLE r16v ALTER COLUMN v TYPE bigint", "C:ALTER TABLE" },
+        .{ "ALTER TABLE r16v ADD COLUMN s int GENERATED ALWAYS AS (55) STORED", "C:ALTER TABLE" },
+        .{ "ALTER TABLE r16v ALTER COLUMN b TYPE bigint", "C:ALTER TABLE" },
+        .{ "DROP EVENT TRIGGER r16_rw", "C:DROP EVENT TRIGGER" },
+        .{ "SELECT string_agg(r::text, ',' ORDER BY n) FROM r16rwlog", "T:string_agg/25;2,4 C:SELECT 1" },
+        .{ "CREATE TABLE r13log (n serial, line text)", "C:CREATE TABLE" },
+        .{ "CREATE FUNCTION r13_end() RETURNS event_trigger LANGUAGE plpgsql AS $$\nDECLARE r record;\nBEGIN\n  FOR r IN SELECT * FROM pg_event_trigger_ddl_commands() LOOP\n    INSERT INTO r13log (line) VALUES (r.command_tag || ' ' || r.object_identity);\n  END LOOP;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "CREATE EVENT TRIGGER r13_end ON ddl_command_end EXECUTE FUNCTION r13_end()", "C:CREATE EVENT TRIGGER" },
+        .{ "CREATE SCHEMA r13s CREATE TABLE one (a serial PRIMARY KEY, b text) CREATE INDEX one_b ON one (b) CREATE TABLE two (c int REFERENCES one)", "C:CREATE SCHEMA" },
+        .{ "DROP EVENT TRIGGER r13_end", "C:DROP EVENT TRIGGER" },
+        .{ "SELECT string_agg(line, ';' ORDER BY n) FROM r13log", "T:string_agg/25;CREATE SCHEMA r13s;CREATE SEQUENCE r13s.one_a_seq;CREATE TABLE r13s.one;CREATE INDEX r13s.one_pkey;ALTER SEQUENCE r13s.one_a_seq;CREATE TABLE r13s.two;ALTER TABLE r13s.two;CREATE INDEX r13s.one_b C:SELECT 1" },
+    });
+}
+
+/// Round 14 (plpgsql lane): standard_conforming_strings off inside
+/// PL/pgSQL (plpgsql.sql strtest), a user concat(text, VARIADIC anyarray)
+/// before the built-in, a polymorphic DEFAULT's type (polymorphism.sql).
+fn section_r14() !void {
+    try reset();
+    try steps(0, &.{
+        .{ "SET standard_conforming_strings = off", "C:SET" },
+        .{ "CREATE FUNCTION r14_str() RETURNS text AS $$\nbegin\n  raise notice 'foo\\\\bar\\041baz';\n  return 'foo\\\\bar\\041baz';\nend\n$$ LANGUAGE plpgsql", "C:CREATE FUNCTION" },
+        .{ "SELECT r14_str()", "T:r14_str/25;foo\\bar!baz C:SELECT 1" },
+        .{ "SET standard_conforming_strings = on", "C:SET" },
+        .{ "CREATE FUNCTION concat(text, VARIADIC anyarray) RETURNS text AS $$ select array_to_string($2, $1); $$ LANGUAGE sql IMMUTABLE STRICT", "C:CREATE FUNCTION" },
+        .{ "SELECT concat('%', 1, 2, 3, 4, 5)", "T:concat/25;1%2%3%4%5 C:SELECT 1" },
+        .{ "SELECT concat('|', 'a'::text, 'b', 'c')", "T:concat/25;a|b|c C:SELECT 1" },
+        .{ "SELECT concat('|', VARIADIC array[1,2,33])", "T:concat/25;1|2|33 C:SELECT 1" },
+        .{ "DROP FUNCTION concat(text, anyarray)", "C:DROP FUNCTION" },
+        .{ "SELECT concat('|', 'a', 'b')", "T:concat/25;|ab C:SELECT 1" },
+        .{ "CREATE FUNCTION r14_dfunc(anyelement = 'World'::text) RETURNS text AS $$ select 'Hello, ' || $1::text; $$ LANGUAGE sql", "C:CREATE FUNCTION" },
+        .{ "SELECT r14_dfunc()", "T:r14_dfunc/25;Hello, World C:SELECT 1" },
+        .{ "SELECT r14_dfunc(0)", "T:r14_dfunc/25;Hello, 0 C:SELECT 1" },
+        .{ "SET check_function_bodies = off", "C:SET" },
+        .{ "CREATE FUNCTION r14_empty(anyelement) RETURNS anyarray LANGUAGE sql AS ''", "C:CREATE FUNCTION" },
+        .{ "SELECT r14_empty(0)", "E:42P13" },
+        .{ "RESET check_function_bodies", "C:RESET" },
+        .{ "CREATE FUNCTION r14_v5(a int) RETURNS SETOF void LANGUAGE sql AS $$ SELECT generate_series(1, a) $$ STABLE", "C:CREATE FUNCTION" },
+        .{ "SELECT * FROM r14_v5(3)", "T:r14_v5/2278 C:SELECT 0" },
+        // suppress_redundant_updates_trigger (triggers.sql min_updates;
+        // a 34-byte name: here, where names hold 63 bytes).
+        .{ "CREATE TABLE r14_min (f1 text, f2 int, f3 int)", "C:CREATE TABLE" },
+        .{ "INSERT INTO r14_min VALUES ('a', 1, 2), ('b', '2', null)", "C:INSERT 0 2" },
+        .{ "CREATE TRIGGER z_min_update BEFORE UPDATE ON r14_min FOR EACH ROW EXECUTE PROCEDURE suppress_redundant_updates_trigger()", "C:CREATE TRIGGER" },
+        .{ "UPDATE r14_min SET f1 = f1", "C:UPDATE 0" },
+        .{ "UPDATE r14_min SET f2 = f2 + 1", "C:UPDATE 2" },
+        .{ "UPDATE r14_min SET f3 = 2 WHERE f3 is null", "C:UPDATE 1" },
+        .{ "SELECT * FROM r14_min ORDER BY f1", "T:f1/25,f2/23,f3/23;a|2|2;b|3|2 C:SELECT 2" },
+        .{ "SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'z_min_update'", "T:pg_get_triggerdef/25;CREATE TRIGGER z_min_update BEFORE UPDATE ON public.r14_min FOR EACH ROW EXECUTE FUNCTION suppress_redundant_updates_trigger() C:SELECT 1" },
+        .{ "CREATE TRIGGER r14_after AFTER UPDATE ON r14_min FOR EACH ROW EXECUTE FUNCTION suppress_redundant_updates_trigger()", "C:CREATE TRIGGER" },
+        .{ "UPDATE r14_min SET f2 = f2 + 1", "E:39P01" },
+        .{ "DROP TABLE r14_min", "C:DROP TABLE" },
+        .{ "CREATE TABLE r14ev1 (id int PRIMARY KEY)", "C:CREATE TABLE" },
+        .{ "CREATE TABLE r14ev (a int, b text DEFAULT 'x', c int CHECK (c > 0) REFERENCES r14ev1 DEFAULT 42)", "C:CREATE TABLE" },
+        .{ "CREATE INDEX r14ev_idx ON r14ev (b)", "C:CREATE INDEX" },
+        .{ "CREATE TABLE r14evlog (n serial, line text)", "C:CREATE TABLE" },
+        .{ "CREATE FUNCTION r14_drop() RETURNS event_trigger LANGUAGE plpgsql AS $$\nDECLARE r record;\nBEGIN\n  FOR r IN SELECT * FROM pg_event_trigger_dropped_objects() LOOP\n    IF r.original OR r.normal THEN\n      INSERT INTO r14evlog (line) VALUES (r.object_type || ':' || r.object_identity || ':' || r.original || ':' || r.normal);\n    END IF;\n  END LOOP;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "CREATE EVENT TRIGGER r14_drop ON sql_drop EXECUTE FUNCTION r14_drop()", "C:CREATE EVENT TRIGGER" },
+        .{ "ALTER TABLE r14ev DROP COLUMN c", "C:ALTER TABLE" },
+        .{ "ALTER TABLE r14ev ALTER COLUMN b DROP DEFAULT", "C:ALTER TABLE" },
+        .{ "DROP INDEX r14ev_idx", "C:DROP INDEX" },
+        .{ "ALTER TABLE r14ev ADD COLUMN d int", "C:ALTER TABLE" },
+        .{ "DROP EVENT TRIGGER r14_drop", "C:DROP EVENT TRIGGER" },
+        .{ "SELECT string_agg(line, ';' ORDER BY n) FROM r14evlog", "T:string_agg/25;table column:public.r14ev.c:true:false;table constraint:r14ev_c_check on public.r14ev:false:true;default value:for public.r14ev.b:true:false;index:public.r14ev_idx:true:false C:SELECT 1" },
+    });
+}
+
+/// Round 15 (plpgsql lane): a DROP run inside an sql_drop event trigger
+/// fires the event triggers again (event_trigger.sql's 2nd-level
+/// recursive invocation), and DROP SCHEMA a, b lists the schemas in
+/// reverse statement order, each before its members in creation order,
+/// as PostgreSQL 18.7.
+fn section_r15() !void {
+    try reset();
+    try steps(0, &.{
+        .{ "CREATE SCHEMA r15a", "C:CREATE SCHEMA" },
+        .{ "CREATE SCHEMA r15b", "C:CREATE SCHEMA" },
+        .{ "CREATE SCHEMA r15aud", "C:CREATE SCHEMA" },
+        .{ "CREATE TABLE r15a.t1 (a int)", "C:CREATE TABLE" },
+        .{ "CREATE TABLE r15a.t2 (a int)", "C:CREATE TABLE" },
+        .{ "CREATE TABLE r15b.t3 (a int)", "C:CREATE TABLE" },
+        .{ "CREATE TABLE r15aud.r15b_t3 (v text)", "C:CREATE TABLE" },
+        .{ "ALTER TABLE r15a.t1 ADD COLUMN b int", "C:ALTER TABLE" },
+        .{ "CREATE TABLE r15log (n serial, line text)", "C:CREATE TABLE" },
+        .{ "CREATE FUNCTION r15_drop() RETURNS event_trigger LANGUAGE plpgsql AS $$\nDECLARE r record;\nBEGIN\n  FOR r IN SELECT * FROM pg_event_trigger_dropped_objects() LOOP\n    IF r.object_type = 'table' THEN\n      EXECUTE format('DROP TABLE IF EXISTS r15aud.%I', r.schema_name || '_' || r.object_name);\n    END IF;\n    IF r.object_type IN ('schema', 'table') THEN\n      INSERT INTO r15log (line) VALUES (r.object_type || ':' || r.object_identity);\n    END IF;\n  END LOOP;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "CREATE EVENT TRIGGER r15_drop ON sql_drop WHEN TAG IN ('DROP SCHEMA', 'DROP TABLE') EXECUTE FUNCTION r15_drop()", "C:CREATE EVENT TRIGGER" },
+        .{ "DROP SCHEMA r15a, r15b CASCADE", "C:DROP SCHEMA" },
+        .{ "DROP EVENT TRIGGER r15_drop", "C:DROP EVENT TRIGGER" },
+        .{ "SELECT string_agg(line, ';' ORDER BY n) FROM r15log", "T:string_agg/25;schema:r15b;table:r15aud.r15b_t3;table:r15b.t3;schema:r15a;table:r15a.t1;table:r15a.t2 C:SELECT 1" },
+        .{ "SELECT count(*) FROM pg_tables WHERE schemaname = 'r15aud'", "T:count/20;0 C:SELECT 1" },
+    });
+}
+
+/// Round 16 (plpgsql lane), as PostgreSQL 18.7: ALTER TABLE DROP COLUMN
+/// drops the column's owned sequence (its default reported through it),
+/// an identity column's SET DATA TYPE reports ALTER SEQUENCE, CREATE
+/// OPERATOR CLASS without FAMILY reports the family first
+/// (event_trigger.sql); a BEFORE ROW trigger's row routed to a partition
+/// meets the partition's NOT NULL (triggers.sql trignulldiff); MERGE into
+/// a partition of another column order (triggers.sql merge_conv_table);
+/// a BEGIN ATOMIC INSERT and a RETURN subscript deparsed
+/// (create_function_sql.sql functest_s_16, functest_s_2).
+fn section_r16() !void {
+    try reset();
+    try steps(0, &.{
+        .{ "CREATE TABLE r16one (a int, c serial)", "C:CREATE TABLE" },
+        .{ "CREATE TABLE r16id (d int GENERATED BY DEFAULT AS IDENTITY)", "C:CREATE TABLE" },
+        .{ "CREATE TABLE r16log (n serial, line text)", "C:CREATE TABLE" },
+        .{ "CREATE FUNCTION r16_end() RETURNS event_trigger LANGUAGE plpgsql AS $$\nDECLARE r record;\nBEGIN\n  FOR r IN SELECT * FROM pg_event_trigger_ddl_commands() LOOP\n    INSERT INTO r16log (line) VALUES ('END:' || r.command_tag || ':' || r.object_identity);\n  END LOOP;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "CREATE FUNCTION r16_drop() RETURNS event_trigger LANGUAGE plpgsql AS $$\nDECLARE r record;\nBEGIN\n  FOR r IN SELECT * FROM pg_event_trigger_dropped_objects() LOOP\n    IF r.original OR r.normal THEN\n      INSERT INTO r16log (line) VALUES ('DROP:' || r.object_type || ':' || r.object_identity || ':' || r.original || ':' || r.normal);\n    END IF;\n  END LOOP;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "CREATE EVENT TRIGGER r16_end ON ddl_command_end EXECUTE FUNCTION r16_end()", "C:CREATE EVENT TRIGGER" },
+        .{ "CREATE EVENT TRIGGER r16_drop ON sql_drop EXECUTE FUNCTION r16_drop()", "C:CREATE EVENT TRIGGER" },
+        .{ "ALTER TABLE r16one DROP COLUMN c", "C:ALTER TABLE" },
+        .{ "ALTER TABLE r16id ALTER COLUMN d SET DATA TYPE bigint", "C:ALTER TABLE" },
+        .{ "CREATE OPERATOR CLASS r16opc FOR TYPE int USING btree AS STORAGE int", "C:CREATE OPERATOR CLASS" },
+        .{ "DROP EVENT TRIGGER r16_end", "C:DROP EVENT TRIGGER" },
+        .{ "DROP EVENT TRIGGER r16_drop", "C:DROP EVENT TRIGGER" },
+        .{ "SELECT string_agg(line, ';' ORDER BY n) FROM r16log", "T:string_agg/25;DROP:table column:public.r16one.c:true:false;DROP:default value:for public.r16one.c:false:true;END:ALTER TABLE:public.r16one;END:ALTER SEQUENCE:public.r16id_d_seq;END:ALTER TABLE:public.r16id;END:CREATE OPERATOR FAMILY:public.r16opc USING btree;END:CREATE OPERATOR CLASS:public.r16opc USING btree C:SELECT 1" },
+        .{ "SELECT count(*) FROM pg_class WHERE relname = 'r16one_c_seq'", "T:count/20;0 C:SELECT 1" },
+        .{ "CREATE TABLE r16np (key int, childnotnull int, parentnotnull int NOT NULL) PARTITION BY LIST (key)", "C:CREATE TABLE" },
+        .{ "CREATE TABLE r16np1 PARTITION OF r16np FOR VALUES IN (1, 2)", "C:CREATE TABLE" },
+        .{ "ALTER TABLE r16np1 ALTER COLUMN childnotnull SET NOT NULL", "C:ALTER TABLE" },
+        .{ "CREATE FUNCTION r16_ret() RETURNS trigger LANGUAGE plpgsql AS $$\nBEGIN\n  RETURN ROW(NEW.key, NEW.childnotnull, NEW.parentnotnull)::r16np;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "CREATE TRIGGER r16_ret BEFORE INSERT ON r16np FOR EACH ROW EXECUTE FUNCTION r16_ret()", "C:CREATE TRIGGER" },
+        .{ "INSERT INTO r16np VALUES (1, 11, 111)", "C:INSERT 0 1" },
+        .{ "INSERT INTO r16np VALUES (2, NULL, 111)", "E:23502" },
+        .{ "INSERT INTO r16np VALUES (2, 33, NULL)", "E:23502" },
+        .{ "SELECT count(*) FROM r16np", "T:count/20;1 C:SELECT 1" },
+        .{ "CREATE TABLE r16mp (a int, b text) PARTITION BY LIST (a)", "C:CREATE TABLE" },
+        .{ "CREATE TABLE r16mp1 (b text, a int)", "C:CREATE TABLE" },
+        .{ "ALTER TABLE r16mp ATTACH PARTITION r16mp1 FOR VALUES IN (1)", "C:ALTER TABLE" },
+        .{ "CREATE TABLE r16src (a int, b text)", "C:CREATE TABLE" },
+        .{ "INSERT INTO r16src VALUES (1, 'x')", "C:INSERT 0 1" },
+        .{ "MERGE INTO r16mp t USING r16src s ON t.a = s.a WHEN NOT MATCHED THEN INSERT VALUES (s.a, s.b)", "C:MERGE 1" },
+        .{ "SELECT a, b FROM r16mp", "T:a/23,b/25;1|x C:SELECT 1" },
+        .{ "CREATE TABLE r16f (i int)", "C:CREATE TABLE" },
+        .{ "CREATE FUNCTION r16_ins(a int, b int) RETURNS void LANGUAGE sql BEGIN ATOMIC INSERT INTO r16f SELECT a + b; END", "C:CREATE FUNCTION" },
+        .{ "SELECT pg_get_function_sqlbody('r16_ins'::regproc)", "T:pg_get_function_sqlbody/25;BEGIN ATOMIC\n INSERT INTO r16f (i)  SELECT (r16_ins.a + r16_ins.b);\nEND C:SELECT 1" },
+        .{ "CREATE FUNCTION r16_sub(a text[]) RETURNS int LANGUAGE sql RETURN a[1]::int", "C:CREATE FUNCTION" },
+        .{ "SELECT pg_get_function_sqlbody('r16_sub'::regproc)", "T:pg_get_function_sqlbody/25;RETURN ((a)[1])::integer C:SELECT 1" },
+        .{ "SELECT r16_sub(ARRAY['7'])", "T:r16_sub/23;7 C:SELECT 1" },
+    });
+}
 
 pub fn main() !void {
     try section_cursors();
@@ -827,6 +1100,12 @@ pub fn main() !void {
     try section_rules();
     try section_var_star();
     try section_view_temp_schema();
+    try section_portal_setup();
+    try section_r11_records();
+    try section_r13();
+    try section_r14();
+    try section_r15();
+    try section_r16();
     try check(replayed != 0);
     std.debug.print("plpgsql contract: {d} assertions, {d} records replayed\n", .{ assertions, replayed });
 }

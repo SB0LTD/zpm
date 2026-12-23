@@ -35,7 +35,15 @@ const uuid_ossp = @import("ext_uuid_ossp.sig");
 const pg_trgm = @import("ext_pg_trgm.sig");
 const text_search_rank = @import("text_search_rank.sig");
 const text_search = @import("text_search.sig");
+const text_search_dict = @import("text_search_dict.sig");
+const text_search_headline = @import("text_search_headline.sig");
+const text_search_rewrite = @import("text_search_rewrite.sig");
+const messages = @import("messages.sig");
 const sequence_data = @import("sequence_data.sig");
+const catalog = @import("catalog.sig");
+const catalog_ids = @import("catalog_ids.sig");
+const guc_flags = @import("guc_flags.sig");
+const functions_types = @import("functions_types.sig");
 const Error = types.Error;
 const none = ast.none;
 
@@ -45,6 +53,8 @@ pub const Fn = enum(u8) {
     jsonb_extract_path, jsonb_extract_path_text, json_extract_path, json_extract_path_text,
     random, random_normal, setseed, gen_random_uuid, uuidv7, uuid_extract_version, uuid_extract_timestamp,
     pg_sleep, pg_sleep_for, pg_sleep_until, txid_current, txid_current_if_assigned, pg_current_xact_id, pg_current_xact_id_if_assigned,
+    // timeofday() (round 2, routines lane).
+    timeofday,
     // Extension functions (extensions.sig): pgcrypto (ext_pgcrypto.sig),
     // uuid-ossp (ext_uuid_ossp.sig) and pg_trgm (ext_pg_trgm.sig). They
     // resolve only while their extension is installed.
@@ -69,11 +79,87 @@ pub const Fn = enum(u8) {
     getdatabaseencoding,
     // json_strip_nulls(json [, boolean]) (json lane).
     json_strip_nulls,
+    // pg_column_size("any") -> int4 (jsontext lane): the datum's bytes.
+    pg_column_size,
+    // ts_headline([regconfig,] text | json | jsonb, tsquery [, text])
+    // (jsontext lane; text_search_headline.sig).
+    ts_headline,
+    // ts_rewrite(tsquery, tsquery, tsquery) and ts_rewrite(tsquery, text)
+    // (jsontext lane; text_search_rewrite.sig).
+    ts_rewrite,
+    // psql's catalog queries (psqlcopy lane): pg_notification_queue_usage(),
+    // pg_char_to_encoding(name), pg_size_pretty(bigint), the relation sizes
+    // (RamSQL keeps no relation files: 0 bytes), and the *_is_visible tests
+    // of catalogs whose objects all live in pg_catalog.
+    pg_notification_queue_usage, pg_char_to_encoding, pg_size_pretty,
+    pg_table_size, pg_relation_size, pg_total_relation_size, pg_indexes_size,
+    pg_opfamily_is_visible, pg_opclass_is_visible, pg_operator_is_visible, pg_conversion_is_visible,
+    pg_ts_config_is_visible, pg_ts_dict_is_visible, pg_ts_parser_is_visible, pg_ts_template_is_visible,
+    pg_statistics_obj_is_visible, pg_collation_is_visible,
+    // pg_basetype(regtype) (types lane round 5).
+    pg_basetype,
+    // The aggregate support functions
+    // the aggregates test calls directly: float8_accum,
+    // float8_regr_accum, float8_combine, float8_regr_combine (Youngs-
+    // Cramer states) and booland_statefunc / boolor_statefunc (query lane;
+    // erf / erfc are the types lane's, in its range below).
+    float8_accum, float8_regr_accum, float8_combine, float8_regr_combine, booland_statefunc, boolor_statefunc,
+    // Transaction snapshots and ids (xid8funcs.c, txid.c; catalog_ids.sig):
+    // the *_xip calls return the in-progress ids as an array, which the
+    // select list unnests (binder selectSetBuiltin).
+    pg_snapshot_xmin, pg_snapshot_xmax, pg_snapshot_xip, pg_visible_in_snapshot, pg_current_snapshot,
+    txid_snapshot_xmin, txid_snapshot_xmax, txid_snapshot_xip, txid_visible_in_snapshot, txid_current_snapshot,
+    pg_xact_status, txid_status, xid8cmp,
+    // pg_settings_get_flags(text) -> text[] (guc_funcs.c; guc_flags.sig).
+    pg_settings_get_flags,
+    // pg_describe_object(oid, oid, integer) -> text (objectaddress.c).
+    pg_describe_object,
+    // pg_get_statisticsobjdef(oid) -> text (ruleutils.c; views lane r15).
+    pg_get_statisticsobjdef,
+    // pg_get_acl(classid, objid, objsubid) -> aclitem[] (acl.c, PG 18).
+    pg_get_acl,
+    // Object identities (objectaddress.c): records.
+    pg_identify_object, pg_identify_object_as_address, pg_get_object_address,
+    // table_rewrite event trigger state (event_trigger.c).
+    pg_event_trigger_table_rewrite_oid, pg_event_trigger_table_rewrite_reason,
+    // WAL file names (xlogfuncs.c): records.
+    pg_split_walfile_name, pg_walfile_name_offset,
+    // pg_sequence_parameters(oid) -> record (sequence.c; sequence_data.sig).
+    pg_sequence_parameters,
+    // pg_relation_is_updatable(regclass, boolean) -> int4 and
+    // pg_column_is_updatable(regclass, int2, boolean) -> boolean (misc.c).
+    pg_relation_is_updatable, pg_column_is_updatable,
+    // gist_translate_cmptype_common(int4) -> int2 (gistutil.c; query lane
+    // r11, misc_functions).
+    gist_translate_cmptype_common,
+    // textcat(text, text) -> text (varlena.c; textcat is `||`'s
+    // function, strict; near lane r13, create_index's functional index).
+    textcat,
+    // int4mul(int4, int4) -> int4 (int.c; `*`'s function, strict; query
+    // lane r14, tsrf's int4mul(generate_series(1,2), 10)).
+    int4mul,
+    // The session's committed LISTEN channels as text[] (async.c's
+    // pg_listening_channels, setof text): no name entry; the select list
+    // unnests it (binder selectSetBuiltin; r15 security).
+    pg_listening_channels,
+    // Types lane (functions_types.sig): bit strings, bytea bits and bytes,
+    // float specials, bool and money support, parse_ident and the hash
+    // functions (type_hash: the family in `integer` bits 16-24). Keep
+    // varbit_length first and type_hash last (functions_types.owns).
+    varbit_length, varbit_octet_length, varbit_bit_length, varbit_substring, varbit_overlay, varbit_position,
+    get_bit, set_bit, bit_count, get_byte, set_byte, varbit_and, varbit_or, varbit_xor, varbit_not, varbit_shift_left, varbit_shift_right, varbit_concat,
+    float4send, float8send, erf, erfc, gamma, lgamma,
+    booleq, boolne, boollt, boolgt, boolle, boolge, cashlarger, cashsmaller, int2larger, int2smaller, int4larger, int4smaller, int8larger, int8smaller, parse_ident,
+    type_cast, cash_words, unistr, unicode_assigned, unicode_version, bytea_reverse, bytea_position, bytea_substring, bytea_overlay, bytea_btrim, bytea_ltrim, bytea_rtrim, to_bin, to_oct, crc32, crc32c, pg_lsn_numeric, convert_to, convert_from, convert_bytes,
+    type_hash,
     _,
 };
 
 /// `integer` bit 8: the last argument is a VARIADIC array.
 pub const variadic_flag: i64 = 0x100;
+/// `integer` bit 12 of ts_headline: no configuration argument (the
+/// session's default_text_search_config).
+pub const default_config_flag: i64 = 0x1000;
 
 const Entry = struct { name: []const u8, f: Fn };
 const entries = [_]Entry{
@@ -96,6 +182,7 @@ const entries = [_]Entry{
     .{ .name = "txid_current_if_assigned", .f = .txid_current_if_assigned },
     .{ .name = "pg_current_xact_id", .f = .pg_current_xact_id },
     .{ .name = "pg_current_xact_id_if_assigned", .f = .pg_current_xact_id_if_assigned },
+    .{ .name = "timeofday", .f = .timeofday },
     .{ .name = "ts_rank", .f = .ts_rank },                 .{ .name = "ts_rank_cd", .f = .ts_rank_cd },
     .{ .name = "websearch_to_tsquery", .f = .websearch_to_tsquery },
     .{ .name = "pg_get_sequence_data", .f = .pg_get_sequence_data },
@@ -108,12 +195,80 @@ const entries = [_]Entry{
     .{ .name = "json_object", .f = .json_object },         .{ .name = "jsonb_object", .f = .jsonb_object },
     .{ .name = "getdatabaseencoding", .f = .getdatabaseencoding },
     .{ .name = "json_strip_nulls", .f = .json_strip_nulls },
+    .{ .name = "pg_column_size", .f = .pg_column_size },
+    .{ .name = "ts_headline", .f = .ts_headline },
+    .{ .name = "ts_rewrite", .f = .ts_rewrite },
+    .{ .name = "pg_notification_queue_usage", .f = .pg_notification_queue_usage },
+    .{ .name = "pg_char_to_encoding", .f = .pg_char_to_encoding },
+    .{ .name = "pg_size_pretty", .f = .pg_size_pretty },
+    .{ .name = "pg_table_size", .f = .pg_table_size },
+    .{ .name = "pg_relation_size", .f = .pg_relation_size },
+    .{ .name = "pg_total_relation_size", .f = .pg_total_relation_size },
+    .{ .name = "pg_indexes_size", .f = .pg_indexes_size },
+    .{ .name = "pg_opfamily_is_visible", .f = .pg_opfamily_is_visible },
+    .{ .name = "pg_opclass_is_visible", .f = .pg_opclass_is_visible },
+    .{ .name = "pg_operator_is_visible", .f = .pg_operator_is_visible },
+    .{ .name = "pg_conversion_is_visible", .f = .pg_conversion_is_visible },
+    .{ .name = "pg_ts_config_is_visible", .f = .pg_ts_config_is_visible },
+    .{ .name = "pg_ts_dict_is_visible", .f = .pg_ts_dict_is_visible },
+    .{ .name = "pg_ts_parser_is_visible", .f = .pg_ts_parser_is_visible },
+    .{ .name = "pg_ts_template_is_visible", .f = .pg_ts_template_is_visible },
+    .{ .name = "pg_statistics_obj_is_visible", .f = .pg_statistics_obj_is_visible },
+    .{ .name = "pg_collation_is_visible", .f = .pg_collation_is_visible },
+    .{ .name = "pg_basetype", .f = .pg_basetype },
+    .{ .name = "float8_accum", .f = .float8_accum },       .{ .name = "float8_regr_accum", .f = .float8_regr_accum },
+    .{ .name = "float8_combine", .f = .float8_combine },   .{ .name = "float8_regr_combine", .f = .float8_regr_combine },
+    .{ .name = "booland_statefunc", .f = .booland_statefunc }, .{ .name = "boolor_statefunc", .f = .boolor_statefunc },
+    .{ .name = "pg_snapshot_xmin", .f = .pg_snapshot_xmin },   .{ .name = "pg_snapshot_xmax", .f = .pg_snapshot_xmax },
+    .{ .name = "pg_snapshot_xip", .f = .pg_snapshot_xip },     .{ .name = "pg_visible_in_snapshot", .f = .pg_visible_in_snapshot },
+    .{ .name = "pg_current_snapshot", .f = .pg_current_snapshot },
+    .{ .name = "txid_snapshot_xmin", .f = .txid_snapshot_xmin }, .{ .name = "txid_snapshot_xmax", .f = .txid_snapshot_xmax },
+    .{ .name = "txid_snapshot_xip", .f = .txid_snapshot_xip }, .{ .name = "txid_visible_in_snapshot", .f = .txid_visible_in_snapshot },
+    .{ .name = "txid_current_snapshot", .f = .txid_current_snapshot },
+    .{ .name = "pg_xact_status", .f = .pg_xact_status },       .{ .name = "txid_status", .f = .txid_status },
+    .{ .name = "xid8cmp", .f = .xid8cmp },
+    .{ .name = "pg_settings_get_flags", .f = .pg_settings_get_flags },
+    .{ .name = "pg_describe_object", .f = .pg_describe_object },
+    .{ .name = "pg_get_statisticsobjdef", .f = .pg_get_statisticsobjdef },
+    .{ .name = "pg_get_acl", .f = .pg_get_acl },
+    .{ .name = "pg_identify_object", .f = .pg_identify_object },
+    .{ .name = "pg_identify_object_as_address", .f = .pg_identify_object_as_address },
+    .{ .name = "pg_get_object_address", .f = .pg_get_object_address },
+    .{ .name = "pg_event_trigger_table_rewrite_oid", .f = .pg_event_trigger_table_rewrite_oid },
+    .{ .name = "pg_event_trigger_table_rewrite_reason", .f = .pg_event_trigger_table_rewrite_reason },
+    .{ .name = "pg_split_walfile_name", .f = .pg_split_walfile_name },
+    .{ .name = "pg_walfile_name_offset", .f = .pg_walfile_name_offset },
+    .{ .name = "pg_sequence_parameters", .f = .pg_sequence_parameters },
+    .{ .name = "pg_relation_is_updatable", .f = .pg_relation_is_updatable },
+    .{ .name = "pg_column_is_updatable", .f = .pg_column_is_updatable },
+    .{ .name = "gist_translate_cmptype_common", .f = .gist_translate_cmptype_common },
+    .{ .name = "textcat", .f = .textcat },
+    .{ .name = "int4mul", .f = .int4mul },
 };
 
 /// The built-in of an (unqualified or pg_catalog-qualified) call name.
 pub fn lookup(name: []const u8) ?Fn {
     for (entries) |entry| if (types.same(name, entry.name)) return entry.f;
-    return null;
+    return functions_types.lookup(name);
+}
+
+/// A field of a built-in's record result (its pg_proc OUT parameters).
+pub const RecordField = sequence_data.ParameterField;
+
+
+/// The OUT parameters of the built-ins returning a record whose fields
+/// bind by name ((f()).*, f().field) and become the columns in FROM.
+pub fn recordFields(f: Fn) ?[]const RecordField {
+    const text_array = comptime types.arrayType(.text).?;
+    return switch (f) {
+        .pg_identify_object => &.{ .{ .name = "type", .ty = .text }, .{ .name = "schema", .ty = .text }, .{ .name = "name", .ty = .text }, .{ .name = "identity", .ty = .text } },
+        .pg_identify_object_as_address => &.{ .{ .name = "type", .ty = .text }, .{ .name = "object_names", .ty = text_array }, .{ .name = "object_args", .ty = text_array } },
+        .pg_get_object_address => &.{ .{ .name = "classid", .ty = .oid }, .{ .name = "objid", .ty = .oid }, .{ .name = "objsubid", .ty = .int4 } },
+        .pg_split_walfile_name => &.{ .{ .name = "segment_number", .ty = .numeric }, .{ .name = "timeline_id", .ty = .int8 } },
+        .pg_walfile_name_offset => &.{ .{ .name = "file_name", .ty = .text }, .{ .name = "file_offset", .ty = .int4 } },
+        .pg_sequence_parameters => &sequence_data.parameter_fields,
+        else => null,
+    };
 }
 
 /// The Fn of a bound call node.
@@ -126,11 +281,24 @@ pub fn of(n: *const ast.Node) Fn {
 pub fn volatility(f: Fn) u8 {
     return switch (f) {
         .format, .array_to_json, .txid_current, .txid_current_if_assigned, .pg_current_xact_id, .pg_current_xact_id_if_assigned => 's',
-        .random, .random_normal, .setseed, .gen_random_uuid, .uuidv7, .pg_sleep, .pg_sleep_for, .pg_sleep_until => 'v',
+        .random, .random_normal, .setseed, .gen_random_uuid, .uuidv7, .pg_sleep, .pg_sleep_for, .pg_sleep_until, .timeofday => 'v',
         .gen_random_bytes, .gen_salt, .uuid_generate_v1, .uuid_generate_v1mc, .uuid_generate_v4, .set_limit => 'v',
         .show_limit, .similarity_op => 's',
         .pg_get_sequence_data => 'v',
-        .pg_input_is_valid, .pg_input_error_info, .getdatabaseencoding => 's',
+        .pg_input_is_valid, .pg_input_error_info, .getdatabaseencoding, .pg_column_size => 's',
+        .ts_rewrite => 'v',
+        .pg_notification_queue_usage, .pg_listening_channels, .pg_table_size, .pg_relation_size, .pg_total_relation_size, .pg_indexes_size => 'v',
+        .pg_opfamily_is_visible, .pg_opclass_is_visible, .pg_operator_is_visible, .pg_conversion_is_visible,
+        .pg_ts_config_is_visible, .pg_ts_dict_is_visible, .pg_ts_parser_is_visible, .pg_ts_template_is_visible,
+        .pg_statistics_obj_is_visible, .pg_collation_is_visible, .pg_char_to_encoding, .pg_basetype => 's',
+        .pg_current_snapshot, .txid_current_snapshot => 's',
+        .pg_xact_status, .txid_status => 'v',
+        .pg_walfile_name_offset => 'v',
+        // pg_proc.dat: provolatile 's'; recordFields' FROM expansion and
+        // field selection read stable or volatile calls.
+        .pg_split_walfile_name, .pg_sequence_parameters => 's',
+        .pg_relation_is_updatable, .pg_column_is_updatable => 's',
+        .pg_settings_get_flags, .pg_describe_object, .pg_get_statisticsobjdef, .pg_get_acl, .pg_identify_object, .pg_identify_object_as_address, .pg_get_object_address, .pg_event_trigger_table_rewrite_oid, .pg_event_trigger_table_rewrite_reason => 's',
         else => 'i',
     };
 }
@@ -399,10 +567,16 @@ pub fn uuidTimestamp(id: *const [16]u8) ?i64 {
 /// generate_uuidv7 at `ns` nanoseconds since the Unix epoch, with the
 /// 12-bit sub-millisecond fraction (RFC 9562 method 3) and 64 random bits.
 pub fn uuidV7(ns: i64, random_tail: *const [8]u8) [16]u8 {
+    return uuidV7At(@divFloor(ns, 1000000), @mod(ns, 1000000), random_tail);
+}
+
+/// generate_uuidv7(unix_ts_ms, sub_ms): the millisecond and its
+/// nanoseconds apart, so dates past 2262 (an i64 of nanoseconds) fit.
+pub fn uuidV7At(unix_ms: i64, sub_ms_ns: i64, random_tail: *const [8]u8) [16]u8 {
     var id: [16]u8 = undefined;
-    const ms: u64 = @bitCast(@divFloor(ns, 1000000));
+    const ms: u64 = @bitCast(unix_ms);
     for (0..6) |index| id[index] = @truncate(ms >> @intCast(8 * (5 - index)));
-    const fraction: u32 = @intCast(@divFloor(@mod(ns, 1000000) * 4096, 1000000));
+    const fraction: u32 = @intCast(@divFloor(sub_ms_ns * 4096, 1000000));
     id[6] = @truncate(fraction >> 8);
     id[7] = @truncate(fraction);
     @memcpy(id[8..16], random_tail);
@@ -635,6 +809,228 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             return &ctx.pool.nodes[id];
         }
 
+        /// pg_settings_get_flags: the reported GUC_* flags of a parameter
+        /// as text[] ('{}' without any), NULL for no such parameter.
+        fn settingsFlags(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            var cells: [1]V.Cell = undefined;
+            const args = try arguments(ctx, n, &cells);
+            if (args.any_null or args.count != 1) return .null_value;
+            const entry = guc_flags.find(textOf(&cells[0])) orelse return .null_value;
+            const count: u32 = @popCount(entry.flags);
+            var shape: array_module.Shape = .{ .element = .text, .ndim = if (count == 0) 0 else 1 };
+            shape.dims[0] = count;
+            var out: V.Text = .{};
+            var writer = try V.Arrays.Writer.begin(&out, &shape);
+            for (guc_flags.flag_names, 0..) |flag, bit| {
+                if (entry.flags & (@as(u8, 1) << @intCast(bit)) == 0) continue;
+                const element = try E.textCell(flag);
+                try writer.append(&element);
+            }
+            return .{ .array = out };
+        }
+
+        /// pg_describe_object(classid, objid, objsubid): the catalog's
+        /// getObjectDescription text, NULL for an unknown object.
+        fn describeObject(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            var cells: [3]V.Cell = undefined;
+            const args = try arguments(ctx, n, &cells);
+            if (args.any_null or args.count != 3) return .null_value;
+            const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+            const text_fn = hook.catalog_text orelse return error.UnsupportedStatement;
+            if (cells[0].integer < 0 or cells[0].integer > 0xffffffff or cells[1].integer < 0 or cells[1].integer > 0xffffffff) return .null_value;
+            var buffer: [config.text_bytes]u8 = undefined;
+            const length = (try text_fn(hook.ptr, .object_description, @intCast(cells[1].integer), @intCast(cells[0].integer), @intCast(std.math.clamp(cells[2].integer, -0x80000000, 0x7fffffff)), &buffer)) orelse return .null_value;
+            return E.textCell(buffer[0..length]);
+        }
+
+        /// pg_get_statisticsobjdef(oid): the statistics object's CREATE
+        /// STATISTICS command; NULL for an OID that names none.
+        fn statisticsDefinition(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            var cells: [1]V.Cell = undefined;
+            const args = try arguments(ctx, n, &cells);
+            if (args.any_null or args.count != 1) return .null_value;
+            const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+            const text_fn = hook.catalog_text orelse return error.UnsupportedStatement;
+            if (cells[0].integer < 0 or cells[0].integer > 0xffffffff) return .null_value;
+            var buffer: [config.text_bytes]u8 = undefined;
+            const length = (try text_fn(hook.ptr, .statistics_definition, @intCast(cells[0].integer), 0, 0, &buffer)) orelse return .null_value;
+            return E.textCell(buffer[0..length]);
+        }
+
+        /// pg_get_acl(classid, objid, objsubid): the object's stored ACL
+        /// (a column's for objsubid > 0 of a relation), NULL for an object
+        /// without one or none at all.
+        fn objectAcl(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            var cells: [3]V.Cell = undefined;
+            const args = try arguments(ctx, n, &cells);
+            if (args.any_null or args.count != 3) return .null_value;
+            const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+            const text_fn = hook.catalog_text orelse return error.UnsupportedStatement;
+            if (cells[0].integer < 0 or cells[0].integer > 0xffffffff or cells[1].integer < 0 or cells[1].integer > 0xffffffff) return .null_value;
+            var buffer: [@max(config.text_bytes, 2048)]u8 = undefined;
+            const length = (try text_fn(hook.ptr, .object_acl, @intCast(cells[1].integer), @intCast(cells[0].integer), @intCast(std.math.clamp(cells[2].integer, -0x80000000, 0x7fffffff)), &buffer)) orelse return .null_value;
+            return .{ .array = try Io.textIn(buffer[0..length], ctx.session) };
+        }
+
+        /// pg_identify_object(_as_address)(classid, objid, objsubid): the
+        /// catalog's identity fields (type, schema, name, identity; or
+        /// type, object_names, object_args) as a record; NULL fields for an
+        /// unknown object.
+        fn identifyObject(ctx: *const E.Context, n: *const ast.Node, address: bool) Error!V.Cell {
+            var cells: [3]V.Cell = undefined;
+            const args = try arguments(ctx, n, &cells);
+            if (args.any_null or args.count != 3) return .null_value;
+            const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+            const text_fn = hook.catalog_text orelse return error.UnsupportedStatement;
+            var buffer: [@max(config.text_bytes, 2048)]u8 = undefined;
+            var parts: [6][]const u8 = @splat("");
+            var known = false;
+            if (cells[0].integer >= 0 and cells[0].integer <= 0xffffffff and cells[1].integer >= 0 and cells[1].integer <= 0xffffffff) {
+                if (try text_fn(hook.ptr, .object_identity, @intCast(cells[1].integer), @intCast(cells[0].integer), @intCast(std.math.clamp(cells[2].integer, -0x80000000, 0x7fffffff)), &buffer)) |length| {
+                    var split = std.mem.splitScalar(u8, buffer[0..length], 0);
+                    for (&parts) |*part| part.* = split.next() orelse "";
+                    known = true;
+                }
+            }
+            // An undefined object keeps its class's type (getObjectTypeDescription
+            // with missing_ok); the other fields are NULL.
+            const missing_type: ?[]const u8 = if (known) null else undefinedObjectType(cells[0].integer, cells[2].integer);
+            var out: V.Text = .{};
+            var builder = try V.Records.Builder.begin(&out, types.record_oid);
+            const fields = recordFields(if (address) .pg_identify_object_as_address else .pg_identify_object).?;
+            const text_oid = types.dataTypeOf(.text);
+            if (!address) {
+                for (0..4) |index| {
+                    const cell: V.Cell = if (!known) (if (index == 0 and missing_type != null) try E.textCell(missing_type.?) else .null_value) else if (parts[index].len == 0 and index != 0) .null_value else try E.textCell(parts[index]);
+                    try builder.append(text_oid, -1, &cell);
+                }
+                return .{ .record = out };
+            }
+            const type_cell: V.Cell = if (known) try E.textCell(parts[0]) else if (missing_type) |name| try E.textCell(name) else .null_value;
+            try builder.append(text_oid, -1, &type_cell);
+            for ([_][]const u8{ parts[4], parts[5] }) |list| {
+                const cell: V.Cell = if (known) try textArray(list) else .null_value;
+                try builder.append(types.dataTypeOf(fields[1].ty), -1, &cell);
+            }
+            return .{ .record = out };
+        }
+
+        /// getObjectTypeDescription of an object that does not exist, by
+        /// its catalog (objectaddress.c's fallbacks); null for a class
+        /// that is not a catalog.
+        fn undefinedObjectType(classid: i64, sub: i64) ?[]const u8 {
+            return switch (classid) {
+                1259 => if (sub != 0) "table column" else "relation",
+                1255 => "routine",
+                1247 => "type",
+                2605 => "cast",
+                3456 => "collation",
+                2606 => "constraint",
+                2607 => "conversion",
+                2604 => "default value",
+                2612 => "language",
+                2613 => "large object",
+                2617 => "operator",
+                2616 => "operator class",
+                2753 => "operator family",
+                2601 => "access method",
+                2602 => "operator of access method",
+                2603 => "function of access method",
+                2618 => "rule",
+                2620 => "trigger",
+                2615 => "schema",
+                3381 => "statistics object",
+                3601 => "text search parser",
+                3600 => "text search dictionary",
+                3764 => "text search template",
+                3602 => "text search configuration",
+                1260 => "role",
+                1261 => "role membership",
+                1262 => "database",
+                1213 => "tablespace",
+                2328 => "foreign-data wrapper",
+                1417 => "server",
+                1418 => "user mapping",
+                826 => "default acl",
+                3079 => "extension",
+                3466 => "event trigger",
+                6243 => "parameter ACL",
+                3256 => "policy",
+                6104 => "publication",
+                6237 => "publication namespace",
+                6106 => "publication relation",
+                6100 => "subscription",
+                3576 => "transform",
+                else => null,
+            };
+        }
+
+        /// A text[] of the 0x1f-separated elements (empty: no elements).
+        fn textArray(list: []const u8) Error!V.Cell {
+            var count: u32 = 0;
+            if (list.len != 0) count = @intCast(std.mem.count(u8, list, "\x1f") + 1);
+            var shape: array_module.Shape = .{ .element = .text, .ndim = if (count == 0) 0 else 1 };
+            shape.dims[0] = count;
+            var out: V.Text = .{};
+            var writer = try V.Arrays.Writer.begin(&out, &shape);
+            if (count != 0) {
+                var split = std.mem.splitScalar(u8, list, 0x1f);
+                while (split.next()) |item| {
+                    const element = try E.textCell(item);
+                    try writer.append(&element);
+                }
+            }
+            return .{ .array = out };
+        }
+
+        /// pg_get_object_address(type, object_names, object_args): the
+        /// record (classid, objid, objsubid). NULL list elements are 22004.
+        fn objectAddress(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            var cells: [3]V.Cell = undefined;
+            const args = try arguments(ctx, n, &cells);
+            if (args.any_null or args.count != 3) return .null_value;
+            const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+            const text_fn = hook.catalog_text orelse return error.UnsupportedStatement;
+            var buffer: [@max(config.text_bytes, 2048)]u8 = undefined;
+            var length: usize = 2;
+            const object_type = textOf(&cells[0]);
+            if (object_type.len + 3 > buffer.len) return error.TextCapacity;
+            @memcpy(buffer[length..][0..object_type.len], object_type);
+            length += object_type.len;
+            buffer[length] = 0;
+            length += 1;
+            for (cells[1..3], 0..) |*list, which| {
+                var reader = V.Arrays.Reader.init(list.array.slice());
+                var element: V.Cell = .null_value;
+                var count: usize = 0;
+                while (reader.next(&element)) {
+                    if (element == .null_value) {
+                        if (ctx.session.report) |report| _ = report.begin(error.NullValueNotAllowed).message("name or argument lists may not contain nulls", .{});
+                        return error.NullValueNotAllowed;
+                    }
+                    const item = textOf(&element);
+                    if (length + item.len + 1 > buffer.len or count == 255) return error.TextCapacity;
+                    @memcpy(buffer[length..][0..item.len], item);
+                    length += item.len;
+                    buffer[length] = 0;
+                    length += 1;
+                    count += 1;
+                }
+                buffer[which] = @intCast(count);
+            }
+            const answer = (try text_fn(hook.ptr, .object_address, @intCast(length), 0, 0, &buffer)) orelse return .null_value;
+            if (answer != 12) return error.UnsupportedStatement;
+            var out: V.Text = .{};
+            var builder = try V.Records.Builder.begin(&out, types.record_oid);
+            const classid: V.Cell = .{ .integer = std.mem.readInt(u32, buffer[0..4], .little) };
+            const objid: V.Cell = .{ .integer = std.mem.readInt(u32, buffer[4..8], .little) };
+            const objsubid: V.Cell = .{ .integer = std.mem.readInt(i32, buffer[8..12], .little) };
+            try builder.append(types.dataTypeOf(.oid), -1, &classid);
+            try builder.append(types.dataTypeOf(.oid), -1, &objid);
+            try builder.append(types.dataTypeOf(.int4), -1, &objsubid);
+            return .{ .record = out };
+        }
+
         fn textOf(cell: *const V.Cell) []const u8 {
             return switch (cell.*) {
                 .bpchar => |*value| value.slice(),
@@ -657,6 +1053,77 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             return .{ .bytea = text };
         }
 
+        /// wal_segment_size (a server constant; guc_catalog's 16MB) and
+        /// XLogSegmentsPerXLogId for it.
+        const wal_segment_size: u64 = 16 * 1024 * 1024;
+        const wal_segments_per_id: u64 = 0x100000000 / wal_segment_size;
+
+        /// pg_split_walfile_name(text): a WAL file name's segment number
+        /// and timeline (XLogFromFileName); 22023 unless the name is 24
+        /// hexadecimal digits (IsXLogFileName, either case).
+        fn splitWalfileName(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            var cells: [1]V.Cell = undefined;
+            const args = try arguments(ctx, n, &cells);
+            if (args.any_null or args.count != 1) return .null_value;
+            const name = (try E.toText(&cells[0], false, ctx.session)).text;
+            const text = name.slice();
+            var valid = text.len == 24;
+            if (valid) for (text) |byte| {
+                if (!std.ascii.isHex(byte)) valid = false;
+            };
+            if (!valid) return describe(ctx, error.InvalidParameterValue, "invalid WAL file name \"{s}\"", .{text});
+            const timeline = std.fmt.parseInt(u64, text[0..8], 16) catch unreachable;
+            const log = std.fmt.parseInt(u64, text[8..16], 16) catch unreachable;
+            const seg = std.fmt.parseInt(u64, text[16..24], 16) catch unreachable;
+            const segno: i64 = @bitCast(log *% wal_segments_per_id +% seg);
+            var out: V.Text = .{};
+            var builder = try V.Records.Builder.begin(&out, types.record_oid);
+            const number: V.Cell = .{ .numeric = NOps.fromInt(segno) };
+            const tli: V.Cell = .{ .integer = @intCast(timeline) };
+            try builder.append(types.dataTypeOf(.numeric), -1, &number);
+            try builder.append(types.dataTypeOf(.int8), -1, &tli);
+            return .{ .record = out };
+        }
+
+        /// pg_walfile_name_offset(pg_lsn): the WAL file name holding the
+        /// location on timeline 1 (XLogFileName) and the byte offset in it.
+        fn walfileNameOffset(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            var cells: [1]V.Cell = undefined;
+            const args = try arguments(ctx, n, &cells);
+            if (args.any_null or args.count != 1 or cells[0] != .pg_lsn) return .null_value;
+            const location: u64 = cells[0].pg_lsn;
+            const segno = location / wal_segment_size;
+            var name: [24]u8 = undefined;
+            _ = std.fmt.bufPrint(&name, "{X:0>8}{X:0>8}{X:0>8}", .{ @as(u64, 1), segno / wal_segments_per_id, segno % wal_segments_per_id }) catch unreachable;
+            var out: V.Text = .{};
+            var builder = try V.Records.Builder.begin(&out, types.record_oid);
+            const file: V.Cell = try E.textCell(&name);
+            const offset: V.Cell = .{ .integer = @intCast(location % wal_segment_size) };
+            try builder.append(types.dataTypeOf(.text), -1, &file);
+            try builder.append(types.dataTypeOf(.int4), -1, &offset);
+            return .{ .record = out };
+        }
+
+        /// gist_translate_cmptype_common(int4): the GiST strategy number
+        /// of a CompareType (cmptype.h, stratnum.h); InvalidStrategy (0)
+        /// for the others.
+        fn gistStrategy(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            var cells: [1]V.Cell = undefined;
+            const args = try arguments(ctx, n, &cells);
+            if (args.any_null or args.count != 1) return .null_value;
+            const strategy: i64 = switch (cells[0].integer) {
+                3 => 18, // COMPARE_EQ: RTEqualStrategyNumber
+                1 => 20, // COMPARE_LT: RTLessStrategyNumber
+                2 => 21, // COMPARE_LE: RTLessEqualStrategyNumber
+                5 => 22, // COMPARE_GT: RTGreaterStrategyNumber
+                4 => 23, // COMPARE_GE: RTGreaterEqualStrategyNumber
+                7 => 3, // COMPARE_OVERLAP: RTOverlapStrategyNumber
+                8 => 8, // COMPARE_CONTAINED_BY: RTContainedByStrategyNumber
+                else => 0,
+            };
+            return .{ .integer = strategy };
+        }
+
         /// void_out's empty text.
         fn voidCell() V.Cell {
             return .{ .text = .{} };
@@ -667,9 +1134,240 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             return err;
         }
 
+        /// erf/erfc and the float8 / bool aggregate transition functions
+        /// (float.c float8_accum, float8_regr_accum, float8_combine,
+        /// float8_regr_combine; bool.c booland/boolor_statefunc). All strict.
+        noinline fn aggregateSupport(ctx: *const E.Context, n: *const ast.Node, f: Fn) Error!V.Cell {
+            var cells: [3]V.Cell = undefined;
+            const evaluated = try arguments(ctx, n, &cells);
+            if (evaluated.any_null) return .null_value;
+            switch (f) {
+                .booland_statefunc => return .{ .boolean = cells[0].boolean and cells[1].boolean },
+                .boolor_statefunc => return .{ .boolean = cells[0].boolean or cells[1].boolean },
+                else => {},
+            }
+            const regr = f == .float8_regr_accum or f == .float8_regr_combine;
+            const width: usize = if (regr) 6 else 3;
+            const name: []const u8 = switch (f) {
+                .float8_accum => "float8_accum",
+                .float8_regr_accum => "float8_regr_accum",
+                .float8_combine => "float8_combine",
+                else => "float8_regr_combine",
+            };
+            var t: [6]f64 = undefined;
+            try float8State(ctx, &cells[0], width, name, &t);
+            var out: [6]f64 = t;
+            switch (f) {
+                .float8_accum => {
+                    const value = cells[1].float8;
+                    out[0] = t[0] + 1.0;
+                    out[1] = t[1] + value;
+                    if (t[0] > 0.0) {
+                        const tmp = value * out[0] - out[1];
+                        out[2] = t[2] + tmp * tmp / (out[0] * t[0]);
+                        if (std.math.isInf(out[1]) or std.math.isInf(out[2])) {
+                            if (!std.math.isInf(t[1]) and !std.math.isInf(value)) return error.NumericValueOutOfRange;
+                            out[2] = std.math.nan(f64);
+                        }
+                    } else if (std.math.isNan(value) or std.math.isInf(value)) out[2] = std.math.nan(f64);
+                },
+                .float8_regr_accum => {
+                    const y = cells[1].float8;
+                    const x = cells[2].float8;
+                    out[0] = t[0] + 1.0;
+                    out[1] = t[1] + x;
+                    out[3] = t[3] + y;
+                    if (t[0] > 0.0) {
+                        const tmp_x = x * out[0] - out[1];
+                        const tmp_y = y * out[0] - out[3];
+                        const scale = 1.0 / (out[0] * t[0]);
+                        out[2] = t[2] + tmp_x * tmp_x * scale;
+                        out[4] = t[4] + tmp_y * tmp_y * scale;
+                        out[5] = t[5] + tmp_x * tmp_y * scale;
+                        if (std.math.isInf(out[1]) or std.math.isInf(out[2]) or std.math.isInf(out[3]) or std.math.isInf(out[4]) or std.math.isInf(out[5])) {
+                            if ((std.math.isInf(out[1]) and !std.math.isInf(t[1]) and !std.math.isInf(x)) or
+                                (std.math.isInf(out[3]) and !std.math.isInf(t[3]) and !std.math.isInf(y)) or
+                                (std.math.isInf(out[2]) and !std.math.isInf(t[2])) or
+                                (std.math.isInf(out[4]) and !std.math.isInf(t[4])) or
+                                (std.math.isInf(out[5]) and !std.math.isInf(t[5]))) return error.NumericValueOutOfRange;
+                            if (std.math.isInf(out[2])) out[2] = std.math.nan(f64);
+                            if (std.math.isInf(out[4])) out[4] = std.math.nan(f64);
+                            if (std.math.isInf(out[5])) out[5] = std.math.nan(f64);
+                        }
+                    } else {
+                        if (std.math.isNan(x) or std.math.isInf(x)) {
+                            out[2] = std.math.nan(f64);
+                            out[5] = std.math.nan(f64);
+                        }
+                        if (std.math.isNan(y) or std.math.isInf(y)) {
+                            out[4] = std.math.nan(f64);
+                            out[5] = std.math.nan(f64);
+                        }
+                    }
+                },
+                else => {
+                    var u: [6]f64 = undefined;
+                    try float8State(ctx, &cells[1], width, name, &u);
+                    if (t[0] == 0.0) {
+                        out = u;
+                    } else if (u[0] != 0.0) {
+                        const count = t[0] + u[0];
+                        out[0] = count;
+                        out[1] = t[1] + u[1];
+                        if (std.math.isInf(out[1]) and !std.math.isInf(t[1]) and !std.math.isInf(u[1])) return error.NumericValueOutOfRange;
+                        const tmp_x = t[1] / t[0] - u[1] / u[0];
+                        out[2] = t[2] + u[2] + t[0] * u[0] * tmp_x * tmp_x / count;
+                        if (regr) {
+                            out[3] = t[3] + u[3];
+                            if (std.math.isInf(out[3]) and !std.math.isInf(t[3]) and !std.math.isInf(u[3])) return error.NumericValueOutOfRange;
+                            const tmp_y = t[3] / t[0] - u[3] / u[0];
+                            out[4] = t[4] + u[4] + t[0] * u[0] * tmp_y * tmp_y / count;
+                            out[5] = t[5] + u[5] + t[0] * u[0] * tmp_x * tmp_y / count;
+                        }
+                    }
+                },
+            }
+            var layout: array_module.Shape = .{ .element = .double, .ndim = 1 };
+            layout.dims[0] = @intCast(width);
+            var text: V.Text = .{};
+            var writer = try Io.arrayWriter(&text, &layout, ctx.session);
+            for (out[0..width]) |item| {
+                const cell: V.Cell = .{ .float8 = item };
+                try writer.append(&cell);
+            }
+            try Io.finishArray(&writer, ctx.session);
+            return .{ .array = text };
+        }
+
+        /// check_float8_array: a one-dimensional float8 array of `width`
+        /// non-NULL elements (XX000 otherwise).
+        fn float8State(ctx: *const E.Context, cell: *const V.Cell, width: usize, name: []const u8, out: *[6]f64) Error!void {
+            const shape = V.Arrays.shape(cell.array.slice());
+            if (shape.ndim != 1 or shape.dims[0] != width or shape.has_nulls)
+                return describe(ctx, error.InternalError, "{s}: expected {d}-element float8 array", .{ name, width });
+            var reader = V.Arrays.Reader.init(cell.array.slice());
+            var item: V.Cell = undefined;
+            var index: usize = 0;
+            while (reader.next(&item)) : (index += 1) out[index] = item.float8;
+        }
+
         fn describeHint(ctx: *const E.Context, err: Error, comptime format_text: []const u8, args: anytype, comptime hint_text: []const u8) Error {
             if (ctx.session.report) |report| _ = report.begin(err).message(format_text, args).hint(hint_text, .{});
             return err;
+        }
+
+        /// psql's catalog helpers (strict).
+        fn catalogCall(ctx: *const E.Context, n: *const ast.Node, f: Fn) Error!V.Cell {
+            var cells: [2]V.Cell = undefined;
+            const evaluated = try arguments(ctx, n, &cells);
+            if (evaluated.any_null) return .null_value;
+            switch (f) {
+                // pg_char_to_encoding: -1 for a name no encoding has.
+                .pg_char_to_encoding => return .{ .integer = if (catalog.encodingId(cells[0].text.slice())) |id| id else -1 },
+                .pg_size_pretty => return sizePretty(cells[0].integer),
+                .pg_table_size, .pg_relation_size, .pg_total_relation_size, .pg_indexes_size => {
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    const size = hook.relation_size orelse return error.UnsupportedStatement;
+                    const kind: value_module.SizeKind = switch (f) {
+                        .pg_table_size => .table,
+                        .pg_relation_size => .relation,
+                        .pg_indexes_size => .indexes,
+                        else => .total,
+                    };
+                    const bytes = size(hook.ptr, kind, @intCast(cells[0].integer & 0xffff_ffff)) orelse return .null_value;
+                    // pg_relation_size(regclass, fork): forkname_to_number
+                    // after the relation opened. RamSQL keeps no free space
+                    // map, visibility map or init fork: those are empty.
+                    if (evaluated.count == 2) {
+                        const fork = cells[1].text.slice();
+                        if (std.mem.eql(u8, fork, "main")) return .{ .integer = bytes };
+                        if (std.mem.eql(u8, fork, "fsm") or std.mem.eql(u8, fork, "vm") or std.mem.eql(u8, fork, "init")) return .{ .integer = 0 };
+                        return describeHint(ctx, error.InvalidParameterValue, "invalid fork name", .{}, "Valid fork names are \"main\", \"fsm\", \"vm\", and \"init\".");
+                    }
+                    return .{ .integer = bytes };
+                },
+                else => {
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    const visible = hook.object_visible orelse return error.UnsupportedStatement;
+                    const kind: value_module.VisibleKind = switch (f) {
+                        .pg_opfamily_is_visible => .opfamily,
+                        .pg_opclass_is_visible => .opclass,
+                        .pg_operator_is_visible => .operator,
+                        .pg_conversion_is_visible => .conversion,
+                        .pg_ts_config_is_visible => .ts_config,
+                        .pg_ts_dict_is_visible => .ts_dict,
+                        .pg_ts_parser_is_visible => .ts_parser,
+                        .pg_ts_template_is_visible => .ts_template,
+                        .pg_statistics_obj_is_visible => .statistics_obj,
+                        else => .collation,
+                    };
+                    return if (visible(hook.ptr, kind, @intCast(cells[0].integer & 0xffff_ffff))) |found| .{ .boolean = found } else .null_value;
+                },
+            }
+        }
+
+        /// pg_relation_is_updatable(reloid, include_triggers): the events
+        /// (1 << CMD_UPDATE | INSERT | DELETE) the relation supports, 0
+        /// for no relation; pg_column_is_updatable(reloid, attnum,
+        /// include_triggers): UPDATE and DELETE both, never for a system
+        /// column (misc.c). Strict.
+        fn relationUpdatable(ctx: *const E.Context, n: *const ast.Node, f: Fn) Error!V.Cell {
+            var cells: [3]V.Cell = undefined;
+            const evaluated = try arguments(ctx, n, &cells);
+            if (evaluated.any_null) return .null_value;
+            const column: i64 = if (f == .pg_column_is_updatable) cells[1].integer else 0;
+            const triggers = (if (f == .pg_column_is_updatable) cells[2] else cells[1]).boolean;
+            if (f == .pg_column_is_updatable and column <= 0) return .{ .boolean = false };
+            const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+            const text_fn = hook.catalog_text orelse return error.UnsupportedStatement;
+            var buffer: [4]u8 = undefined;
+            const len = (try text_fn(hook.ptr, .relation_updatable, @intCast(cells[0].integer & 0xffff_ffff), @intFromBool(triggers), @intCast(column), &buffer)) orelse 0;
+            const events: i32 = if (len == 4) std.mem.readInt(i32, &buffer, .little) else 0;
+            if (f == .pg_relation_is_updatable) return .{ .integer = events };
+            // REQ_EVENTS: (1 << CMD_UPDATE) | (1 << CMD_DELETE).
+            return .{ .boolean = events & 20 == 20 };
+        }
+
+        /// pg_basetype(regtype): the domain chain's base type; NULL for an
+        /// OID that is no type.
+        fn baseType(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            var cells: [1]V.Cell = undefined;
+            const evaluated = try arguments(ctx, n, &cells);
+            if (evaluated.any_null) return .null_value;
+            const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+            const text_fn = hook.catalog_text orelse return error.UnsupportedStatement;
+            var buffer: [4]u8 = undefined;
+            const len = (try text_fn(hook.ptr, .domain_base_type, @intCast(cells[0].integer & 0xffff_ffff), 0, 0, &buffer)) orelse return .null_value;
+            if (len != 4) return .null_value;
+            return .{ .integer = std.mem.readInt(u32, &buffer, .little) };
+        }
+
+        /// dbsize.c pg_size_pretty(bigint): bytes below 10 kB, then kB,
+        /// MB, GB, TB and PB below 20 * 1024 - 1, half rounded.
+        fn sizePretty(size_in: i64) Error!V.Cell {
+            const Unit = struct { name: []const u8, limit: u64, round: bool, bits: u8 };
+            const units = [_]Unit{
+                .{ .name = "bytes", .limit = 10 * 1024, .round = false, .bits = 0 },
+                .{ .name = "kB", .limit = 20 * 1024 - 1, .round = true, .bits = 10 },
+                .{ .name = "MB", .limit = 20 * 1024 - 1, .round = true, .bits = 20 },
+                .{ .name = "GB", .limit = 20 * 1024 - 1, .round = true, .bits = 30 },
+                .{ .name = "TB", .limit = 20 * 1024 - 1, .round = true, .bits = 40 },
+                .{ .name = "PB", .limit = 20 * 1024 - 1, .round = true, .bits = 50 },
+            };
+            var size = size_in;
+            var buffer: [48]u8 = undefined;
+            for (units, 0..) |unit, index| {
+                const magnitude: u64 = if (size < 0) 0 -% @as(u64, @bitCast(size)) else @intCast(size);
+                if (index + 1 == units.len or magnitude < unit.limit) {
+                    if (unit.round) size = @divTrunc(size + @as(i64, if (size < 0) -1 else 1), 2);
+                    const text = std.fmt.bufPrint(&buffer, "{d} {s}", .{ size, unit.name }) catch unreachable;
+                    return E.textCell(text);
+                }
+                const next = units[index + 1];
+                const bits: u6 = @intCast(next.bits - unit.bits - @as(u8, @intFromBool(next.round)) + @as(u8, @intFromBool(unit.round)));
+                size = @divTrunc(size, @as(i64, 1) << bits);
+            }
+            unreachable;
         }
 
         /// Evaluates every argument (strict: any NULL makes the result NULL).
@@ -686,10 +1384,38 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             return .{ .count = count, .any_null = any_null };
         }
 
+        /// pg_column_size: a fixed-length type's typlen; a varlena's
+        /// payload plus its header (1 byte below 127 bytes of payload,
+        /// the short form PostgreSQL stores, else 4). Our binary encodings
+        /// of json, jsonb, arrays and records stand in for PostgreSQL's.
+        fn columnSize(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            const arg = node(ctx, n.b);
+            const cell = try E.eval(ctx, n.b);
+            if (cell == .null_value) return .null_value;
+            const info = types.typeInfo(types.dataTypeOf(arg.ty));
+            if (info.len > 0) return .{ .integer = info.len };
+            var payload: usize = 0;
+            switch (cell) {
+                .text => |*v| payload = v.slice().len,
+                .bpchar => |*v| payload = v.slice().len,
+                .bytea => |*v| payload = v.slice().len,
+                .jsonb => |*v| payload = v.slice().len,
+                .array => |*v| payload = v.slice().len,
+                .record => |*v| payload = v.slice().len,
+                else => {
+                    var buffer: [Io.format_bytes]u8 = undefined;
+                    payload = (try Io.format(&cell, false, ctx.session, &buffer)).len;
+                },
+            }
+            if (info.len == -2) payload += 1;
+            return .{ .integer = @intCast(payload + @as(usize, if (payload + 1 <= 127) 1 else 4)) };
+        }
+
         pub noinline fn call(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
             // A strict call with a syntactic NULL argument (binder).
             if (n.planned_null) return .null_value;
             const f = of(n);
+            if (functions_types.owns(f)) return functions_types.Eval(config, E).call(ctx, n, f);
             switch (f) {
                 .format => return format(ctx, n),
                 .num_nulls, .num_nonnulls => return countNulls(ctx, n, f == .num_nulls),
@@ -698,11 +1424,48 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .random, .random_normal, .setseed => return randomCall(ctx, n, f),
                 .gen_random_uuid, .uuidv7 => return uuidCall(ctx, n, f),
                 .pg_sleep, .pg_sleep_for, .pg_sleep_until => return sleepCall(ctx, n, f),
+                .timeofday => return timeOfDay(ctx),
                 .txid_current, .txid_current_if_assigned, .pg_current_xact_id, .pg_current_xact_id_if_assigned => return xactCall(ctx, n, f),
                 .array_to_json => return arrayToJson(ctx, n),
                 .json_object, .jsonb_object => return jsonObject(ctx, n, f == .jsonb_object),
                 .getdatabaseencoding => return E.textCell("UTF8"),
+                .pg_notification_queue_usage => return .{ .float8 = 0 },
+                .pg_listening_channels => return listeningChannels(ctx),
+                .pg_char_to_encoding, .pg_size_pretty, .pg_table_size, .pg_relation_size, .pg_total_relation_size, .pg_indexes_size,
+                .pg_opfamily_is_visible, .pg_opclass_is_visible, .pg_operator_is_visible, .pg_conversion_is_visible,
+                .pg_ts_config_is_visible, .pg_ts_dict_is_visible, .pg_ts_parser_is_visible, .pg_ts_template_is_visible,
+                .pg_statistics_obj_is_visible, .pg_collation_is_visible => return catalogCall(ctx, n, f),
+                .pg_settings_get_flags => return settingsFlags(ctx, n),
+                .pg_basetype => return baseType(ctx, n),
+                .pg_describe_object => return describeObject(ctx, n),
+                .pg_get_statisticsobjdef => return statisticsDefinition(ctx, n),
+                .pg_get_acl => return objectAcl(ctx, n),
+                .pg_identify_object => return identifyObject(ctx, n, false),
+                .pg_identify_object_as_address => return identifyObject(ctx, n, true),
+                .pg_get_object_address => return objectAddress(ctx, n),
+                .pg_split_walfile_name => return splitWalfileName(ctx, n),
+                .pg_walfile_name_offset => return walfileNameOffset(ctx, n),
+                .pg_sequence_parameters => {
+                    var cells: [1]V.Cell = undefined;
+                    const args = try arguments(ctx, n, &cells);
+                    return sequence_data.Eval(config, E).parameters(ctx, n, cells[0..args.count]);
+                },
+
+                .pg_relation_is_updatable, .pg_column_is_updatable => return relationUpdatable(ctx, n, f),
+                .gist_translate_cmptype_common => return gistStrategy(ctx, n),
+                .pg_event_trigger_table_rewrite_oid, .pg_event_trigger_table_rewrite_reason => {
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    const text_fn = hook.catalog_text orelse return error.UnsupportedStatement;
+                    var buffer: [8]u8 = undefined;
+                    const which: u32 = @intFromBool(f == .pg_event_trigger_table_rewrite_reason);
+                    _ = (try text_fn(hook.ptr, .event_rewrite, 0, which, 0, &buffer)) orelse return .null_value;
+                    return .{ .integer = if (which == 0) std.mem.readInt(u32, buffer[0..4], .little) else std.mem.readInt(i32, buffer[0..4], .little) };
+                },
                 .json_strip_nulls => return stripNulls(ctx, n),
+                .pg_column_size => return columnSize(ctx, n),
+                .ts_headline => return headlineCall(ctx, n),
+                .ts_rewrite => return rewriteCall(ctx, n),
+                .float8_accum, .float8_regr_accum, .float8_combine, .float8_regr_combine, .booland_statefunc, .boolor_statefunc => return aggregateSupport(ctx, n, f),
                 .digest, .hmac, .gen_random_bytes, .crypt, .gen_salt, .uuid_nil, .uuid_ns_dns, .uuid_ns_url, .uuid_ns_oid, .uuid_ns_x500,
                 .uuid_generate_v1, .uuid_generate_v1mc, .uuid_generate_v3, .uuid_generate_v4, .uuid_generate_v5 => return extensionCall(ctx, n, f),
                 .similarity, .show_trgm, .show_limit, .set_limit, .similarity_op, .similarity_dist => return trigramCall(ctx, n, f),
@@ -711,6 +1474,8 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .tsquery_and, .tsquery_or, .tsquery_not, .tsquery_phrase, .tsq_mcontains, .tsq_mcontained, .ts_lexize => return tsqueryCall(ctx, n, f),
                 .pg_get_sequence_data => return sequence_data.Eval(config, E).call(ctx, n),
                 .pg_input_is_valid, .pg_input_error_info => return E.inputCheck(ctx, n, f == .pg_input_error_info),
+                .pg_snapshot_xmin, .pg_snapshot_xmax, .pg_snapshot_xip, .pg_visible_in_snapshot, .pg_current_snapshot, .txid_snapshot_xmin, .txid_snapshot_xmax,
+                .txid_snapshot_xip, .txid_visible_in_snapshot, .txid_current_snapshot, .pg_xact_status, .txid_status, .xid8cmp => return snapshotCall(ctx, n, f),
                 else => {},
             }
             var cells: [7]V.Cell = undefined;
@@ -740,7 +1505,11 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                     return .{ .text = result };
                 },
                 .encode, .decode => return encoding(ctx, f, textOf(&cells[0]), cells[1].text.slice()),
-                .make_interval => return makeInterval(&cells, evaluated.count),
+                .make_interval => return makeInterval(&cells, evaluated.count) catch |err| {
+                    // float8_mul's overflow check on secs * 1e6 (22003).
+                    if (err == error.NumericValueOutOfRange) return describe(ctx, err, "value out of range: overflow", .{});
+                    return err;
+                },
                 .json_typeof => {
                     const inspected = try J.inspectJson(cells[0].text.slice(), control);
                     return E.textCell(switch (inspected.tag) {
@@ -757,6 +1526,20 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                     const length = (try J.jsonArrayLength(cells[0].text.slice(), control, &scalar_root)) orelse
                         return describe(ctx, error.InvalidParameterValue, "cannot get array length of a {s}", .{if (scalar_root) "scalar" else "non-array"});
                     return .{ .integer = length };
+                },
+                .textcat => {
+                    // Text longer than a cell is out of line (Io.Growing).
+                    var text: Io.Growing = undefined;
+                    text.init(ctx.session);
+                    text.out.add(textOf(&cells[0])) catch |err| return text.failure(err);
+                    text.out.add(textOf(&cells[1])) catch |err| return text.failure(err);
+                    return .{ .text = try text.finish(ctx.session) };
+                },
+                .int4mul => {
+                    // int4mul: "integer out of range" (22003) on overflow.
+                    const product = @as(i64, cells[0].integer) * @as(i64, cells[1].integer);
+                    if (product < -2147483648 or product > 2147483647) return describe(ctx, error.IntegerOverflow, "integer out of range", .{});
+                    return .{ .integer = product };
                 },
                 .uuid_extract_version => return if (uuidVersion(&cells[0].uuid)) |version| .{ .integer = version } else .null_value,
                 .uuid_extract_timestamp => return if (uuidTimestamp(&cells[0].uuid)) |us| .{ .timestamptz = us } else .null_value,
@@ -1121,7 +1904,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             const as_text = f == .jsonb_extract_path_text or f == .json_extract_path_text;
             if (f == .json_extract_path or f == .json_extract_path_text) {
                 var out: J.Buffer = .{};
-                if (!try J.extractJsonSteps(document.text.slice(), steps[0..count], as_text, &out, ctx.session.control)) return .null_value;
+                if (!(J.extractJsonSteps(document.text.slice(), steps[0..count], as_text, &out, ctx.session.control) catch |err| return Io.jsonOperandFailure(ctx.session, err, document.text.slice()))) return .null_value;
                 return E.textCell(out.bytes[0..out.len]);
             }
             const bytes = document.jsonb.slice();
@@ -1414,14 +2197,50 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 if (state.previous_ns + uuidv7_step_ns >= ns) ns = state.previous_ns + uuidv7_step_ns;
                 state.previous_ns = ns;
             }
+            var tail: [8]u8 = undefined;
             if (shift) |span| {
+                // uuidv7(interval): infinite shifts and times outside the
+                // 48-bit millisecond field are 22008.
+                if (!temporal.finiteInterval(span)) {
+                    if (ctx.session.report) |report| _ = report.begin(error.DatetimeFieldOverflow).message("interval out of range for UUID version 7", .{}).detail("UUID version 7 does not support infinite intervals.", .{});
+                    return error.DatetimeFieldOverflow;
+                }
                 const us = @divFloor(ns, 1000) - unix_days * usecs_per_day;
                 const moved = try temporal.timestamptzPlus(us, span, &ctx.session.zone);
-                ns = (moved + unix_days * usecs_per_day) * 1000 + @mod(ns, 1000);
+                const unix_us = moved + unix_days * usecs_per_day;
+                if (unix_us < 0 or @divFloor(unix_us, 1000) > (1 << 48) - 1) {
+                    if (ctx.session.report) |report| _ = report.begin(error.DatetimeFieldOverflow).message("timestamp out of range for UUID version 7", .{}).detail("UUID version 7 supports timestamps from 1970-01-01 to approximately year 10889.", .{});
+                    return error.DatetimeFieldOverflow;
+                }
+                try strongRandom(ctx, &tail);
+                return .{ .uuid = uuidV7At(@divFloor(unix_us, 1000), @mod(unix_us, 1000) * 1000 + @mod(ns, 1000), &tail) };
             }
-            var tail: [8]u8 = undefined;
             try strongRandom(ctx, &tail);
             return .{ .uuid = uuidV7(ns, &tail) };
+        }
+
+        /// timeofday(): the current wall-clock time as text, PostgreSQL's
+        /// "%a %b %d %H:%M:%S.%06d %Y %Z" in the session time zone.
+        noinline fn timeOfDay(ctx: *const E.Context) Error!V.Cell {
+            const clock = ctx.session.clock orelse return error.ClockUnavailable;
+            const now = clock() orelse return error.ClockUnavailable;
+            var zone_name: @import("tzif.sig").Name = .{};
+            temporal.zoneAbbrev(&ctx.session.zone, now, &zone_name);
+            const offset = temporal.offsetAt(&ctx.session.zone, now);
+            const local = now + @as(i64, offset) * temporal.usecs_per_second;
+            const days = @divFloor(local, temporal.usecs_per_day);
+            const in_day: u64 = @intCast(local - days * temporal.usecs_per_day);
+            const civil = temporal.civilOf(days);
+            // Day 0 of the PostgreSQL epoch (2000-01-01) was a Saturday.
+            const day_names = [_][]const u8{ "Sat", "Sun", "Mon", "Tue", "Wed", "Thu", "Fri" };
+            const month_names = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+            const seconds = in_day / 1000000;
+            var buffer: [128]u8 = undefined;
+            const text = std.fmt.bufPrint(&buffer, "{s} {s} {d:0>2} {d:0>2}:{d:0>2}:{d:0>2}.{d:0>6} {d} {s}", .{
+                day_names[@intCast(@mod(days, 7))], month_names[@intCast(civil.month - 1)], @as(u64, @intCast(civil.day)),
+                seconds / 3600, (seconds / 60) % 60, seconds % 60, in_day % 1000000, civil.year, zone_name.slice(),
+            }) catch return error.TextCapacity;
+            return E.textCell(text);
         }
 
         noinline fn sleepCall(ctx: *const E.Context, n: *const ast.Node, f: Fn) Error!V.Cell {
@@ -1664,8 +2483,23 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .tsq_mcontained => return .{ .boolean = try TS.queryContains(cells[1].tsquery.slice(), cells[0].tsquery.slice()) },
                 .ts_lexize => {
                     const name = cells[0].text.slice();
-                    const dictionary = text_search.dictionaryByName(name) orelse
-                        return describe(ctx, error.UndefinedObject, "text search dictionary \"{s}\" does not exist", .{name});
+                    const dictionary = text_search.dictionaryByName(name) orelse {
+                        // A dictionary of the user's own (types lane round 5).
+                        const ts_catalog = E.textSearchCatalog(ctx) orelse
+                            return describe(ctx, error.UndefinedObject, "text search dictionary \"{s}\" does not exist", .{name});
+                        const oid = (try ts_catalog.dictionary_oid(ts_catalog.ptr, name, true)) orelse
+                            return describe(ctx, error.UndefinedObject, "text search dictionary \"{s}\" does not exist", .{name});
+                        var registry: text_search_dict.Registry = .{ .catalog = ts_catalog };
+                        var lexemes: text_search_dict.Lexemes = .{};
+                        if (!try registry.lexizeOnce(oid, cells[1].text.slice(), &lexemes)) return .null_value;
+                        var result: V.Text = .{};
+                        var writer = try V.Arrays.Writer.begin(&result, &.{ .element = .text, .ndim = if (lexemes.count == 0) 0 else 1, .dims = .{ @intCast(lexemes.count), 0, 0, 0, 0, 0 } });
+                        for (0..lexemes.count) |index| {
+                            const cell = try E.textCell(lexemes.text(index));
+                            try writer.append(&cell);
+                        }
+                        return .{ .array = result };
+                    };
                     var buffer: TS.WordBuffer = undefined;
                     var stemmed: TS.StemBuffer = undefined;
                     const lexeme = try TS.lexizeWord(dictionary, cells[1].text.slice(), &buffer, &stemmed);
@@ -1687,6 +2521,131 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
 
         /// websearch_to_tsquery([config,] text): one argument uses
         /// default_text_search_config.
+        /// ts_headline (wparser.c ts_headline_byid_opt and its json /
+        /// jsonb forms): the options parse (and fail) before the document
+        /// is read; a json or jsonb document keeps its shape with every
+        /// string value replaced by its headline.
+        noinline fn headlineCall(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            const TS = Io.TextSearch;
+            const H = text_search_headline.Headline(TS);
+            var cells: [4]V.Cell = undefined;
+            const evaluated = try arguments(ctx, n, &cells);
+            if (evaluated.any_null) return .null_value;
+            const default_config = n.integer & default_config_flag != 0;
+            const first: usize = if (default_config) 0 else 1;
+            const ts_config: TS.Configuration = if (default_config)
+                (if (ctx.session.text_search_config == 0) .simple else .english)
+            else
+                try TS.configByName(cells[0].text.slice());
+            var doc_id = n.b;
+            for (0..first) |_| doc_id = node(ctx, doc_id).next;
+            const doc_type = node(ctx, doc_id).ty;
+            var query: TS.Query = .{};
+            try TS.readQuery(cells[first + 1].tsquery.slice(), &query, .as_is);
+            var option_bytes: [TS.text_capacity]u8 = undefined;
+            const options = if (evaluated.count > first + 2)
+                try text_search_headline.parseOptions(cells[first + 2].text.slice(), &option_bytes, ctx.session.report)
+            else
+                text_search_headline.Options{};
+            var prs: H.Parsed = undefined;
+            const control = ctx.session.control;
+            if (doc_type == .jsonb or doc_type == .json) {
+                var unescaped: [TS.text_capacity]u8 = undefined;
+                var scratch: [2 * TS.text_capacity]u8 = undefined;
+                var run: H.Run = .{ .prs = &prs, .query = &query, .config = ts_config, .options = options, .control = control, .unescaped = &unescaped, .scratch = &scratch };
+                if (doc_type == .jsonb) {
+                    var claim: Io.TopClaim = .{};
+                    defer claim.release();
+                    var out: J.Buffer = .{ .wide = claim.take(ctx.session, 2) };
+                    try H.jsonb(J, &run, cells[first].jsonb.slice(), 0, &out);
+                    const bytes = out.written();
+                    if (bytes.len <= config.text_bytes) {
+                        var text: V.Text = .{ .len = bytes.len };
+                        @memcpy(text.bytes[0..bytes.len], bytes);
+                        return .{ .jsonb = text };
+                    }
+                    return .{ .jsonb = try Io.textIn(bytes, ctx.session) };
+                }
+                var result: Io.Growing = undefined;
+                result.init(ctx.session);
+                H.jsonText(&run, cells[first].text.slice(), &result.out) catch |err| return result.failure(err);
+                return .{ .text = try result.finish(ctx.session) };
+            }
+            var result: Io.Growing = undefined;
+            result.init(ctx.session);
+            H.headline(&prs, textOf(&cells[first]), &query, ts_config, options, &result.out, control) catch |err| return result.failure(err);
+            return .{ .text = try result.finish(ctx.session) };
+        }
+
+        /// ts_rewrite (tsquery_rewrite.c): the 3-argument form substitutes
+        /// one target; the query form runs its text as a nested read-only
+        /// statement and substitutes every row's (target, substitute)
+        /// pair in turn, re-preparing the tree after each.
+        noinline fn rewriteCall(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            const TS = Io.TextSearch;
+            const RW = text_search_rewrite.Rewrite(TS);
+            var cells: [3]V.Cell = undefined;
+            const evaluated = try arguments(ctx, n, &cells);
+            if (evaluated.any_null) return .null_value;
+            var query: TS.Query = .{};
+            try TS.readQuery(cells[0].tsquery.slice(), &query, .as_is);
+            if (query.root == null) return cells[0];
+            var t: RW.Tree = .{ .control = ctx.session.control };
+            var root: ?u16 = (try RW.fromQuery(&t, &query)).?;
+            try RW.prepare(&t, root.?);
+            if (evaluated.count == 3) {
+                var target: TS.Query = .{};
+                try TS.readQuery(cells[1].tsquery.slice(), &target, .as_is);
+                if (target.root == null) return cells[0];
+                const ex = (try RW.fromQuery(&t, &target)).?;
+                try RW.prepare(&t, ex);
+                var replacement: TS.Query = .{};
+                try TS.readQuery(cells[2].tsquery.slice(), &replacement, .as_is);
+                const subs = try RW.fromQuery(&t, &replacement);
+                root = try RW.substitute(&t, root.?, ex, subs, false);
+            } else {
+                const sequences = ctx.session.sequences orelse return error.UnsupportedStatement;
+                const hook = sequences.xml_query orelse return error.UnsupportedStatement;
+                const Sink = struct {
+                    tree: *RW.Tree,
+                    root: ?u16,
+                    report: ?*messages.Report,
+
+                    fn columns(raw: *anyopaque, count: usize, _: *const anyopaque, tys: [*]const types.Type, _: [*]const i32) Error!void {
+                        const self: *@This() = @ptrCast(@alignCast(raw));
+                        if (count != 2 or tys[0] != .tsquery or tys[1] != .tsquery) {
+                            if (self.report) |r| _ = r.begin(error.InvalidParameterValue).message("ts_rewrite query must return two tsquery columns", .{});
+                            return error.InvalidParameterValue;
+                        }
+                    }
+
+                    fn row(raw: *anyopaque, cells_raw: *const anyopaque) Error!void {
+                        const self: *@This() = @ptrCast(@alignCast(raw));
+                        const current = self.root orelse return;
+                        const row_cells: [*]const V.Cell = @ptrCast(@alignCast(cells_raw));
+                        if (row_cells[0] == .null_value or row_cells[1] == .null_value) return;
+                        var target: TS.Query = .{};
+                        try TS.readQuery(row_cells[0].tsquery.slice(), &target, .as_is);
+                        if (target.root == null) return;
+                        const ex = (try RW.fromQuery(self.tree, &target)).?;
+                        try RW.prepare(self.tree, ex);
+                        var replacement: TS.Query = .{};
+                        try TS.readQuery(row_cells[1].tsquery.slice(), &replacement, .as_is);
+                        const subs = try RW.fromQuery(self.tree, &replacement);
+                        self.root = try RW.substitute(self.tree, current, ex, subs, true);
+                    }
+                };
+                var sink: Sink = .{ .tree = &t, .root = root, .report = ctx.session.report };
+                try hook(sequences.ptr, cells[1].text.slice(), &.{ .context = &sink, .columns = &Sink.columns, .row = &Sink.row });
+                root = sink.root;
+            }
+            var result: TS.Query = .{};
+            try RW.toQuery(&t, root, &result);
+            var out: TS.Out = .{};
+            try TS.writeQuery(&result, &out);
+            return .{ .tsquery = try Io.textIn(out.slice(), ctx.session) };
+        }
+
         noinline fn webSearchCall(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
             const TS = Io.TextSearch;
             var cells: [2]V.Cell = undefined;
@@ -1698,8 +2657,95 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             else
                 try TS.configByName(cells[0].text.slice());
             var out: TS.Out = .{};
-            try TS.webQuery(cells[if (default_config) 0 else 1].text.slice(), ts_config, &out);
+            const text = cells[if (default_config) 0 else 1].text.slice();
+            E.textSearchNotice(ctx, try TS.webQuery(text, ts_config, &out), text);
             return .{ .tsquery = try Io.textIn(out.slice(), ctx.session) };
+        }
+
+        /// pg_snapshot / txid_snapshot functions, pg_xact_status /
+        /// txid_status and xid8cmp (xid8funcs.c).
+        noinline fn snapshotCall(ctx: *const E.Context, n: *const ast.Node, f: Fn) Error!V.Cell {
+            if (f == .pg_current_snapshot or f == .txid_current_snapshot) {
+                const hook = ctx.session.engine orelse return error.UnsupportedStatement;
+                var out: [1024]u8 = undefined;
+                const reply = try hook.call(hook.ptr, .current_snapshot, "", "", 0, 0, 0, &out);
+                return .{ .text = try Io.textIn(out[0..reply.len], ctx.session) };
+            }
+            var cells: [2]V.Cell = undefined;
+            const evaluated = try arguments(ctx, n, &cells);
+            if (evaluated.any_null) return .null_value;
+            const txid = switch (f) {
+                .txid_snapshot_xmin, .txid_snapshot_xmax, .txid_snapshot_xip, .txid_visible_in_snapshot, .txid_status => true,
+                else => false,
+            };
+            switch (f) {
+                .xid8cmp => return .{ .integer = switch (std.math.order(cells[0].xid8, cells[1].xid8)) {
+                    .lt => -1,
+                    .eq => 0,
+                    .gt => 1,
+                } },
+                .pg_xact_status, .txid_status => {
+                    const xid: u64 = if (txid) @bitCast(cells[0].integer) else cells[0].xid8;
+                    const hook = ctx.session.engine orelse return error.UnsupportedStatement;
+                    var scratch: [1]u8 = undefined;
+                    const reply = try hook.call(hook.ptr, .xact_status, "", "", @bitCast(xid), 0, 0, &scratch);
+                    if (reply.null_value) return .null_value;
+                    return E.textCell(switch (reply.integer) {
+                        0 => "committed",
+                        1 => "aborted",
+                        else => "in progress",
+                    });
+                },
+                else => {},
+            }
+            const snapshot_cell = &cells[evaluated.count - 1];
+            const snap = catalog_ids.Snapshot.of(snapshot_cell.text.slice());
+            switch (f) {
+                .pg_snapshot_xmin => return .{ .xid8 = snap.xmin },
+                .pg_snapshot_xmax => return .{ .xid8 = snap.xmax },
+                .txid_snapshot_xmin => return .{ .integer = @bitCast(snap.xmin) },
+                .txid_snapshot_xmax => return .{ .integer = @bitCast(snap.xmax) },
+                .pg_visible_in_snapshot => return .{ .boolean = snap.visible(cells[0].xid8) },
+                .txid_visible_in_snapshot => return .{ .boolean = snap.visible(@bitCast(cells[0].integer)) },
+                .pg_snapshot_xip, .txid_snapshot_xip => {
+                    var count: usize = 0;
+                    var at: usize = 0;
+                    while (snap.nextXip(&at)) |_| count += 1;
+                    var shape: array_module.Shape = .{ .element = if (txid) .integer else .xid8, .ndim = if (count == 0) 0 else 1 };
+                    shape.dims[0] = @intCast(count);
+                    var out: V.Text = .{};
+                    var writer = try Io.arrayWriter(&out, &shape, ctx.session);
+                    at = 0;
+                    while (snap.nextXip(&at)) |xid| {
+                        const element: V.Cell = if (txid) .{ .integer = @bitCast(xid) } else .{ .xid8 = xid };
+                        try writer.append(&element);
+                    }
+                    try Io.finishArray(&writer, ctx.session);
+                    return .{ .array = out };
+                },
+                else => unreachable,
+            }
+        }
+
+        /// pg_listening_channels' channels (Exec_ListenCommit order) as a
+        /// text[]; the select list unnests it.
+        noinline fn listeningChannels(ctx: *const E.Context) Error!V.Cell {
+            const hook = ctx.session.engine orelse return error.UnsupportedStatement;
+            var name: [config.name_bytes]u8 = undefined;
+            var count: usize = 0;
+            while (!(try hook.call(hook.ptr, .listening_channel, "", "", @intCast(count), 0, 0, &name)).null_value) count += 1;
+            var shape: array_module.Shape = .{ .element = .text, .ndim = if (count == 0) 0 else 1 };
+            shape.dims[0] = @intCast(count);
+            var out: V.Text = .{};
+            var writer = try Io.arrayWriter(&out, &shape, ctx.session);
+            for (0..count) |index| {
+                const reply = try hook.call(hook.ptr, .listening_channel, "", "", @intCast(index), 0, 0, &name);
+                if (reply.null_value) return error.UnsupportedStatement;
+                const element = try E.textCell(name[0..reply.len]);
+                try writer.append(&element);
+            }
+            try Io.finishArray(&writer, ctx.session);
+            return .{ .array = out };
         }
 
         noinline fn xactCall(ctx: *const E.Context, n: *const ast.Node, f: Fn) Error!V.Cell {

@@ -24,6 +24,17 @@ pub const Options = struct {
     null_string: []const u8 = "\\N",
     quote: u8 = '"',
     escape: u8 = '"',
+    /// DEFAULT 'marker' (COPY FROM): a field whose raw text equals it
+    /// (unquoted in CSV) is marked to take its column's default.
+    default_string: ?[]const u8 = null,
+};
+
+/// splitFields' result: the fields (at most out.len), whether the line
+/// had more (PostgreSQL's "extra data after last expected column"), and
+/// which fields were the DEFAULT marker.
+pub const Split = struct {
+    count: usize,
+    extra: bool = false,
 };
 
 pub const signature = "PGCOPY\n\xff\r\n\x00";
@@ -160,11 +171,24 @@ fn hexValue(byte: u8) ?u8 {
 /// `scratch`. Returns the field count; more than `out.len` fields is
 /// BadCopyFormat ("extra data after last expected column").
 pub fn textFields(options: *const Options, line: []const u8, scratch: []u8, out: []?[]const u8) Error!usize {
+    const split = try textSplit(options, line, scratch, out, null);
+    if (split.extra) return error.BadCopyFormat;
+    return split.count;
+}
+
+/// Splits a line (terminator stripped) of either text format into at most
+/// out.len fields; `marks` (out.len entries) flags DEFAULT-marker fields.
+pub fn splitFields(options: *const Options, line: []const u8, scratch: []u8, out: []?[]const u8, marks: ?[]bool) Error!Split {
+    if (marks) |flags| @memset(flags, false);
+    return if (options.format == .csv) csvSplit(options, line, scratch, out, marks) else textSplit(options, line, scratch, out, marks);
+}
+
+fn textSplit(options: *const Options, line: []const u8, scratch: []u8, out: []?[]const u8, marks: ?[]bool) Error!Split {
     var count: usize = 0;
     var index: usize = 0;
     var used: usize = 0;
     while (true) {
-        if (count == out.len) return error.BadCopyFormat;
+        if (count == out.len) return .{ .count = count, .extra = true };
         const raw_start = index;
         const start = used;
         while (index < line.len and line[index] != options.delimiter) {
@@ -209,21 +233,30 @@ pub fn textFields(options: *const Options, line: []const u8, scratch: []u8, out:
         }
         const raw = line[raw_start..index];
         out[count] = if (equal(raw, options.null_string)) null else scratch[start..used];
+        if (marks) |flags| if (options.default_string) |marker| {
+            flags[count] = out[count] != null and equal(raw, marker);
+        };
         count += 1;
         if (index == line.len) break;
         index += 1;
     }
-    return count;
+    return .{ .count = count };
 }
 
 /// Splits a CSV record (terminator stripped; may contain quoted newlines).
 /// An unterminated quoted field is BadCopyFormat.
 pub fn csvFields(options: *const Options, line: []const u8, scratch: []u8, out: []?[]const u8) Error!usize {
+    const split = try csvSplit(options, line, scratch, out, null);
+    if (split.extra) return error.BadCopyFormat;
+    return split.count;
+}
+
+fn csvSplit(options: *const Options, line: []const u8, scratch: []u8, out: []?[]const u8, marks: ?[]bool) Error!Split {
     var count: usize = 0;
     var index: usize = 0;
     var used: usize = 0;
     while (true) {
-        if (count == out.len) return error.BadCopyFormat;
+        if (count == out.len) return .{ .count = count, .extra = true };
         const raw_start = index;
         const start = used;
         var saw_quote = false;
@@ -257,11 +290,30 @@ pub fn csvFields(options: *const Options, line: []const u8, scratch: []u8, out: 
         }
         const raw = line[raw_start..index];
         out[count] = if (!saw_quote and equal(raw, options.null_string)) null else scratch[start..used];
+        if (marks) |flags| if (options.default_string) |marker| {
+            flags[count] = !saw_quote and out[count] != null and equal(raw, marker);
+        };
         count += 1;
         if (index >= line.len) break;
         index += 1;
     }
-    return count;
+    return .{ .count = count };
+}
+
+/// PostgreSQL CopyReadLineText's end-of-copy marker check on a text
+/// line (terminator stripped): `\.` alone ends the data (.end); an
+/// unescaped `\.` after other data is .not_alone.
+pub const Marker = enum { none, end, not_alone };
+
+pub fn endMarker(line: []const u8) Marker {
+    var index: usize = 0;
+    while (index < line.len) : (index += 1) {
+        if (line[index] != '\\') continue;
+        if (index + 1 >= line.len) return .none;
+        if (line[index + 1] == '.') return if (index == 0 and line.len == 2) .end else .not_alone;
+        index += 1;
+    }
+    return .none;
 }
 
 fn equal(a: []const u8, b: []const u8) bool {

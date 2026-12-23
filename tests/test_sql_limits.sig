@@ -231,8 +231,10 @@ fn workspace() !void {
     // INSERT ... SELECT reads a plain source in windows (sourceRowBatches,
     // tests/test_sql_dml_stream.sig); a LIMIT still holds the block whole.
     try refused("INSERT INTO big SELECT id + 1000, v, w FROM big LIMIT 100000", error.WorkspaceCapacity, &.{ "to hold a query block's rows", work });
+    // ORDER BY sorts its rows in place (PostgreSQL's qsort, sort.sig):
+    // a block whose rows fit needs no further references to sort them.
     phase = "work rows: order";
-    try refused("SELECT count(*) FROM (SELECT id FROM big ORDER BY id DESC OFFSET 0) q", error.WorkspaceCapacity, &.{ "896 row references", "to sort its rows", work });
+    try run("SELECT count(*) FROM (SELECT id FROM big ORDER BY id DESC OFFSET 0) q");
     phase = "work rows: with query";
     try refused("WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 2000) SELECT count(*) FROM s", error.WorkspaceCapacity, &.{ "896 row references", "to hold the rows of a WITH query", work });
     phase = "work rows: subquery";
@@ -317,7 +319,6 @@ fn readContext() !void {
     try detached("SELECT count(*) FROM (SELECT DISTINCT id, v, w FROM big) q", error.WorkspaceCapacity, "to hold the groups of a GROUP BY or DISTINCT");
     try detached("SELECT count(*) FROM (SELECT v, w, id, count(*) FROM big GROUP BY ROLLUP (v, w, id)) q", error.WorkspaceCapacity, "to hold the groups of a GROUP BY or DISTINCT");
     try detached("SELECT count(*) FROM (SELECT id FROM big ORDER BY w, v, id OFFSET 0) q", error.WorkspaceCapacity, "to hold a query block's rows");
-    try detached("SELECT count(*) FROM (SELECT id FROM big ORDER BY id DESC OFFSET 0) q", error.WorkspaceCapacity, "to sort its rows");
     try detached("WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 2000) SELECT count(*) FROM s", error.WorkspaceCapacity, "to hold the rows of a WITH query");
     try detached("SELECT count(*) FROM big x JOIN big y ON x.v = y.v", error.WorkspaceCapacity, " did not fit the query workspace of 384 value cells and 896 row references");
     try detached("SELECT count(*) FROM mid x WHERE EXISTS (SELECT 1 FROM mid y, mid z WHERE y.w = x.w AND z.w = y.v)", error.WorkspaceCapacity, "for 16 outer rows");

@@ -27,6 +27,12 @@ pub const Config = struct {
     /// hash probes) in Storage.path_stats, for contracts that keep the
     /// point-read path proven. Off in production builds: no code at all.
     path_stats: bool = false,
+    /// TEST BUILDS ONLY (RamSQL -Dregress-helpers): LANGUAGE C functions of
+    /// PostgreSQL's regression-test library (`.../regress.so`) run the
+    /// pure-Sig helpers of regress_helpers.sig, after src/test/regress/
+    /// regress.c. Off in every product build: no code at all, and LANGUAGE
+    /// C stays 58P01 as without it.
+    regress_helpers: bool = false,
     /// Caller supplies row/version/index buffers and query reference workspace.
     /// Stored-row capacity then comes from those buffers, not rows_per_table.
     /// Cells/results/schema/transaction capacities remain separately budgeted.
@@ -440,8 +446,9 @@ pub const Config = struct {
     /// Instructions of one compiled regular expression (regex.sig, B11
     /// text): bounds expand into copies; a larger program is
     /// ProgramLimitExceeded (54000). Bracket sets and their non-ASCII
-    /// ranges are sized from it.
-    regex_states: usize = 512,
+    /// ranges are sized from it. 1024 holds PostgreSQL's regex test of
+    /// five nested capturing `(...)+` (each copies its atom once).
+    regex_states: usize = 1024,
     /// Statements running inside an executing statement at once (B11 wave
     /// 4, nested.sig): the SQL of trigger functions and of functions called
     /// from expressions, and rule actions. Deeper is StackDepthExceeded
@@ -494,6 +501,11 @@ pub const Config = struct {
     /// longer than text_bytes lives out of line; without bound value memory
     /// it stays TextCapacity (54000) as before.
     max_value_bytes: usize = 1 << 30,
+    /// Declarative partitioning (round 2, partitioning lane): bytes of one
+    /// partition's encoded bound values (FOR VALUES IN / FROM ... TO, each
+    /// value a tag and its payload; partition_key.sig). A bound needing
+    /// more is ProgramLimitExceeded (54000) at CREATE / ATTACH.
+    partition_bound_bytes: usize = 256,
 };
 
 pub fn workRows(comptime config: Config) usize {
@@ -518,6 +530,14 @@ pub fn ColumnNumber(comptime config: Config) type {
 /// byte up to 256 tables, 16 bits beyond.
 pub fn TableSlot(comptime config: Config) type {
     return if (config.tables <= 256) u8 else u16;
+}
+
+/// The slot a write-set entry names (mvcc.Write.table): a table, sequence,
+/// schema, catalog relation or catalog object slot. A byte while tables and
+/// sequences fit one, 16 bits otherwise (more than 255 sequences, SERIAL and
+/// IDENTITY columns included).
+pub fn WriteSlot(comptime config: Config) type {
+    return if (config.tables <= 256 and config.sequences <= 256) u8 else u16;
 }
 
 pub fn projectionColumns(comptime config: Config) usize {
@@ -992,7 +1012,18 @@ pub const DataType = enum(u8) { integer, integer32, boolean, text, smallint, num
     // multirange value type per supported subtype (user_range_subtypes);
     // the typmod holds the range type's OID.
     ur_int2, ur_int4, ur_int8, ur_numeric, ur_float4, ur_float8, ur_text, ur_varchar, ur_bpchar, ur_name, ur_oid, ur_date, ur_timestamp, ur_timestamptz, ur_time, ur_timetz, ur_interval, ur_uuid, ur_inet, ur_bit, ur_varbit, ur_bytea, ur_money, ur_macaddr,
-    umr_int2, umr_int4, umr_int8, umr_numeric, umr_float4, umr_float8, umr_text, umr_varchar, umr_bpchar, umr_name, umr_oid, umr_date, umr_timestamp, umr_timestamptz, umr_time, umr_timetz, umr_interval, umr_uuid, umr_inet, umr_bit, umr_varbit, umr_bytea, umr_money, umr_macaddr, _ };
+    umr_int2, umr_int4, umr_int8, umr_numeric, umr_float4, umr_float8, umr_text, umr_varchar, umr_bpchar, umr_name, umr_oid, umr_date, umr_timestamp, umr_timestamptz, umr_time, umr_timetz, umr_interval, umr_uuid, umr_inet, umr_bit, umr_varbit, umr_bytea, umr_money, umr_macaddr,
+    // Transaction snapshots (xid8funcs.c / txid.c): canonical text cells.
+    pg_snapshot, txid_snapshot,
+    // User base types (CREATE TYPE name (INPUT = ..., OUTPUT = ...)): one
+    // value type per built-in representation its I/O functions read and
+    // write (user_base_reprs); the typmod holds the base type's OID.
+    ub_int4, ub_int8, ub_text, ub_bool,
+    // System column ctid (tid.c): a heap block and line pointer.
+    tid,
+    // User ranges and multiranges over user_range_extra_subtypes (round 15,
+    // types lane): appended so the stored ordinals above stay as they are.
+    ur_record, ur_int4array, umr_record, umr_int4array, _ };
 
 /// Bound expression type. `unknown` is an untyped string or NULL literal
 /// that has not been resolved by context yet. Unnamed values are array
@@ -1007,7 +1038,18 @@ pub const Type = enum(u8) { unknown, int2, int4, int8, numeric, float4, float8, 
     enum_value,
     refcursor,
     ur_int2, ur_int4, ur_int8, ur_numeric, ur_float4, ur_float8, ur_text, ur_varchar, ur_bpchar, ur_name, ur_oid, ur_date, ur_timestamp, ur_timestamptz, ur_time, ur_timetz, ur_interval, ur_uuid, ur_inet, ur_bit, ur_varbit, ur_bytea, ur_money, ur_macaddr,
-    umr_int2, umr_int4, umr_int8, umr_numeric, umr_float4, umr_float8, umr_text, umr_varchar, umr_bpchar, umr_name, umr_oid, umr_date, umr_timestamp, umr_timestamptz, umr_time, umr_timetz, umr_interval, umr_uuid, umr_inet, umr_bit, umr_varbit, umr_bytea, umr_money, umr_macaddr, _ };
+    umr_int2, umr_int4, umr_int8, umr_numeric, umr_float4, umr_float8, umr_text, umr_varchar, umr_bpchar, umr_name, umr_oid, umr_date, umr_timestamp, umr_timestamptz, umr_time, umr_timetz, umr_interval, umr_uuid, umr_inet, umr_bit, umr_varbit, umr_bytea, umr_money, umr_macaddr,
+    // Transaction snapshots (xid8funcs.c / txid.c): canonical text cells.
+    pg_snapshot, txid_snapshot,
+    // User base types (CREATE TYPE name (INPUT = ..., OUTPUT = ...)): one
+    // value type per built-in representation its I/O functions read and
+    // write (user_base_reprs); the typmod holds the base type's OID.
+    ub_int4, ub_int8, ub_text, ub_bool,
+    // System column ctid (tid.c): a heap block and line pointer.
+    tid,
+    // User ranges and multiranges over user_range_extra_subtypes (round 15,
+    // types lane): appended so the stored ordinals above stay as they are.
+    ur_record, ur_int4array, umr_record, umr_int4array, _ };
 
 /// Array types set this bit over the element type's ordinal.
 pub const array_bit: u8 = 0x80;
@@ -1128,12 +1170,26 @@ pub fn unorderable(ty: Type) bool {
 /// the order of the ur_* / umr_* value types. A user range over a domain
 /// takes its base type.
 pub const user_range_subtypes = [_]DataType{ .smallint, .integer32, .integer, .numeric, .real, .double, .text, .varchar, .bpchar, .name, .oid, .date, .timestamp, .timestamptz, .time, .timetz, .interval, .uuid, .inet, .bit, .varbit, .bytea, .money, .macaddr };
-pub const user_range_count = user_range_subtypes.len;
+/// More subtypes (round 15, types lane), whose value types follow tid:
+/// composite types (`record`; the bounds' composite type is the range
+/// type's subtype OID) and int4[].
+pub const user_range_extra_subtypes = [_]DataType{ .record, arrayData(.integer32).? };
+pub const user_range_count = user_range_subtypes.len + user_range_extra_subtypes.len;
+
+/// The subtype of user range value types at `index` (userRangeIndex).
+pub fn userRangeSubtype(index: usize) DataType {
+    if (index < user_range_subtypes.len) return user_range_subtypes[index];
+    return user_range_extra_subtypes[index - user_range_subtypes.len];
+}
 
 /// The user range value type (`multi`: multirange) over `subtype`.
 pub fn userRangeData(subtype: DataType, multi: bool) ?DataType {
     for (user_range_subtypes, 0..) |candidate, index| if (candidate == subtype) {
         const first = if (multi) @intFromEnum(DataType.umr_int2) else @intFromEnum(DataType.ur_int2);
+        return @enumFromInt(first + index);
+    };
+    for (user_range_extra_subtypes, 0..) |candidate, index| if (candidate == subtype) {
+        const first = if (multi) @intFromEnum(DataType.umr_record) else @intFromEnum(DataType.ur_record);
         return @enumFromInt(first + index);
     };
     return null;
@@ -1145,6 +1201,8 @@ pub fn userRangeIndex(data_type: DataType) ?usize {
     const raw = @intFromEnum(data_type);
     if (raw >= @intFromEnum(DataType.ur_int2) and raw <= @intFromEnum(DataType.ur_macaddr)) return raw - @intFromEnum(DataType.ur_int2);
     if (raw >= @intFromEnum(DataType.umr_int2) and raw <= @intFromEnum(DataType.umr_macaddr)) return raw - @intFromEnum(DataType.umr_int2);
+    if (raw >= @intFromEnum(DataType.ur_record) and raw <= @intFromEnum(DataType.ur_int4array)) return user_range_subtypes.len + raw - @intFromEnum(DataType.ur_record);
+    if (raw >= @intFromEnum(DataType.umr_record) and raw <= @intFromEnum(DataType.umr_int4array)) return user_range_subtypes.len + raw - @intFromEnum(DataType.umr_record);
     return null;
 }
 
@@ -1161,7 +1219,53 @@ pub fn userRangeType(ty: Type) bool {
 
 pub fn userMultirangeData(data_type: DataType) bool {
     const raw = @intFromEnum(data_type);
-    return raw >= @intFromEnum(DataType.umr_int2) and raw <= @intFromEnum(DataType.umr_macaddr);
+    return (raw >= @intFromEnum(DataType.umr_int2) and raw <= @intFromEnum(DataType.umr_macaddr)) or
+        (raw >= @intFromEnum(DataType.umr_record) and raw <= @intFromEnum(DataType.umr_int4array));
+}
+
+/// The built-in representations of user base types (ub_int4 ...): the
+/// value types of the internal I/O functions a base type may name.
+pub const user_base_reprs = [_]DataType{ .integer32, .integer, .text, .boolean };
+
+/// The user base value type stored like `repr` (null: none).
+pub fn userBaseData(repr: DataType) ?DataType {
+    for (user_base_reprs, 0..) |candidate, index| if (candidate == repr) return @enumFromInt(@intFromEnum(DataType.ub_int4) + index);
+    return null;
+}
+
+/// A user base value type (not an array of one): its representation.
+pub fn userBaseRepr(data_type: DataType) ?DataType {
+    const raw = @intFromEnum(data_type);
+    if (raw >= @intFromEnum(DataType.ub_int4) and raw <= @intFromEnum(DataType.ub_bool)) return user_base_reprs[raw - @intFromEnum(DataType.ub_int4)];
+    return null;
+}
+
+pub fn userBaseValue(data_type: DataType) bool {
+    return userBaseRepr(data_type) != null;
+}
+
+/// A user base value type or an array of one; its typmod is the base
+/// type's OID.
+pub fn userBaseType(ty: Type) bool {
+    return userBaseValue(dataTypeOf(elementType(ty) orelse ty));
+}
+
+/// The built-in value type a user base value is stored as (itself
+/// otherwise; arrays map their elements).
+pub fn userBaseReprType(ty: Type) Type {
+    if (elementType(ty)) |element| {
+        const repr = userBaseRepr(dataTypeOf(element)) orelse return ty;
+        return arrayType(typeOfData(repr)) orelse ty;
+    }
+    const repr = userBaseRepr(dataTypeOf(ty)) orelse return ty;
+    return typeOfData(repr);
+}
+
+/// pg_type OID of a user base value type whose typmod is the base type's
+/// OID: the type and its array type take two consecutive OIDs.
+pub fn userBaseOid(data_type: DataType, typmod: i32) u32 {
+    if (typmod <= 0) return 0;
+    return @as(u32, @intCast(typmod)) + @intFromBool(elementData(data_type) != null);
 }
 
 /// pg_type OID of a user range value type whose typmod is the range type's
@@ -1180,6 +1284,8 @@ pub fn rangeSubtype(ty: Type) ?Type {
         const raw = @intFromEnum(ty);
         if (raw >= @intFromEnum(Type.ur_int2) and raw <= @intFromEnum(Type.ur_macaddr))
             return typeOfData(user_range_subtypes[raw - @intFromEnum(Type.ur_int2)]);
+        if (raw >= @intFromEnum(Type.ur_record) and raw <= @intFromEnum(Type.ur_int4array))
+            return typeOfData(user_range_extra_subtypes[raw - @intFromEnum(Type.ur_record)]);
     }
     return switch (ty) {
         .int4range => .int4,
@@ -1214,6 +1320,8 @@ pub fn dataTypeOf(ty: Type) DataType {
         const raw = @intFromEnum(ty);
         if (raw >= @intFromEnum(Type.ur_int2) and raw <= @intFromEnum(Type.umr_macaddr))
             return @enumFromInt(raw - @intFromEnum(Type.ur_int2) + @intFromEnum(DataType.ur_int2));
+        if (raw >= @intFromEnum(Type.ur_record) and raw <= @intFromEnum(Type.umr_int4array))
+            return @enumFromInt(raw - @intFromEnum(Type.ur_record) + @intFromEnum(DataType.ur_record));
     }
     return switch (ty) {
         catalog_anyarray => catalog_anyarray_data,
@@ -1282,6 +1390,13 @@ pub fn dataTypeOf(ty: Type) DataType {
         .record => .record,
         .enum_value => .enum_value,
         .refcursor => .refcursor,
+        .pg_snapshot => .pg_snapshot,
+        .txid_snapshot => .txid_snapshot,
+        .ub_int4 => .ub_int4,
+        .ub_int8 => .ub_int8,
+        .ub_text => .ub_text,
+        .ub_bool => .ub_bool,
+        .tid => .tid,
         else => if (elementType(ty)) |element| arrayData(dataTypeOf(element)).? else .text,
     };
 }
@@ -1291,6 +1406,8 @@ pub fn typeOfData(data_type: DataType) Type {
         const raw = @intFromEnum(data_type);
         if (raw >= @intFromEnum(DataType.ur_int2) and raw <= @intFromEnum(DataType.umr_macaddr))
             return @enumFromInt(raw - @intFromEnum(DataType.ur_int2) + @intFromEnum(Type.ur_int2));
+        if (raw >= @intFromEnum(DataType.ur_record) and raw <= @intFromEnum(DataType.umr_int4array))
+            return @enumFromInt(raw - @intFromEnum(DataType.ur_record) + @intFromEnum(Type.ur_record));
     }
     return switch (data_type) {
         catalog_anyarray_data => catalog_anyarray,
@@ -1358,7 +1475,14 @@ pub fn typeOfData(data_type: DataType) Type {
         .tstzmultirange => .tstzmultirange,
         .record => .record,
         .enum_value => .enum_value,
+        .pg_snapshot => .pg_snapshot,
+        .txid_snapshot => .txid_snapshot,
         .refcursor => .refcursor,
+        .ub_int4 => .ub_int4,
+        .ub_int8 => .ub_int8,
+        .ub_text => .ub_text,
+        .ub_bool => .ub_bool,
+        .tid => .tid,
         else => if (elementData(data_type)) |element| arrayType(typeOfData(element)).? else .text,
     };
 }
@@ -1377,7 +1501,7 @@ pub const NominalColumnType = struct {
     /// regclass / regtype / regnamespace: an OID value that prints as the
     /// object's name; vector: an int2vector / oidvector array (catalog
     /// lane, B11 wave 6).
-    representation: enum(u8) { scalar, flat_record, regclass, regtype, regnamespace, vector, regprocedure, regrole } = .scalar,
+    representation: enum(u8) { scalar, flat_record, regclass, regtype, regnamespace, vector, regprocedure, regrole, regoper, regoperator, regcollation, regconfig, regdictionary } = .scalar,
 };
 
 /// The durable typmod constraints shared by table and composite definitions.
@@ -1396,7 +1520,7 @@ pub fn validTypeTypmod(comptime config: Config, data_type: DataType, typmod: i32
         .bit, .varbit => bit_string.validTypmod(typmod),
         // A composite column's typmod is its type's OID (composite lane);
         // so is an enum column's (domains lane).
-        .record, .enum_value => typmod > 0,
+        .record, .enum_value, .ub_int4, .ub_int8, .ub_text, .ub_bool => typmod > 0,
         else => typmod == -1 or (userRangeValue(elementData(data_type) orelse data_type) and typmod > 0),
     };
 }
@@ -1438,6 +1562,7 @@ fn baseInfo(data_type: DataType) TypeInfo {
         .integer32 => .{ .oid = 23, .name = "int4", .len = 4, .category = 'N', .array = 1007 },
         .text => .{ .oid = 25, .name = "text", .len = -1, .category = 'S', .array = 1009 },
         .xid => .{ .oid = 28, .name = "xid", .len = 4, .category = 'U', .array = 1011 },
+        .tid => .{ .oid = 27, .name = "tid", .len = 6, .category = 'U', .array = 1010, .alignment = 's' },
         .oid => .{ .oid = 26, .name = "oid", .len = 4, .category = 'N', .array = 1028 },
         .json => .{ .oid = 114, .name = "json", .len = -1, .category = 'U', .array = 199 },
         .real => .{ .oid = 700, .name = "float4", .len = 4, .category = 'N', .array = 1021 },
@@ -1497,6 +1622,14 @@ fn baseInfo(data_type: DataType) TypeInfo {
         // OID is the typmod. Arrays of them have none either.
         .enum_value => .{ .oid = anyenum_oid, .name = "anyenum", .len = 4, .category = 'E', .array = 0 },
         .refcursor => .{ .oid = 1790, .name = "refcursor", .len = -1, .category = 'U', .array = 2201 },
+        .pg_snapshot => .{ .oid = 5038, .name = "pg_snapshot", .len = -1, .category = 'U', .array = 5039, .alignment = 'd' },
+        .txid_snapshot => .{ .oid = 2970, .name = "txid_snapshot", .len = -1, .category = 'U', .array = 2949, .alignment = 'd' },
+        // User base values: no identity of their own; the base type's OID
+        // is the typmod (userBaseOid).
+        .ub_int4 => .{ .oid = 0, .name = "", .len = 4, .category = 'U', .array = 0 },
+        .ub_int8 => .{ .oid = 0, .name = "", .len = 8, .category = 'U', .array = 0, .alignment = 'd' },
+        .ub_text => .{ .oid = 0, .name = "", .len = -1, .category = 'U', .array = 0 },
+        .ub_bool => .{ .oid = 0, .name = "", .len = 1, .category = 'U', .array = 0, .alignment = 'c' },
         // User range values: pseudo identities; the range type's OID is
         // the typmod (userRangeOid).
         else => if (userRangeIndex(data_type) != null)
@@ -1550,6 +1683,7 @@ fn baseSqlName(data_type: DataType) []const u8 {
         .name => "name",
         .oid => "oid",
         .xid => "xid",
+        .tid => "tid",
         .date => "date",
         .timestamp => "timestamp without time zone",
         .timestamptz => "timestamp with time zone",
@@ -1602,6 +1736,8 @@ fn baseSqlName(data_type: DataType) []const u8 {
         .record => "record",
         .enum_value => "anyenum",
         .refcursor => "refcursor",
+        .pg_snapshot => "pg_snapshot",
+        .txid_snapshot => "txid_snapshot",
         else => if (userRangeIndex(data_type) != null) (if (userMultirangeData(data_type)) "anymultirange" else "anyrange") else "",
     };
 }
@@ -1620,6 +1756,7 @@ pub fn typeInputName(data_type: DataType) []const u8 {
         .name => "namein",
         .oid => "oidin",
         .xid => "xidin",
+        .tid => "tidin",
         .date => "date_in",
         .timestamp => "timestamp_in",
         .timestamptz => "timestamptz_in",
@@ -1662,6 +1799,8 @@ pub fn typeInputName(data_type: DataType) []const u8 {
         .record => "record_in",
         .enum_value => "enum_in",
         .refcursor => "textin",
+        .pg_snapshot => "pg_snapshot_in",
+        .txid_snapshot => "txid_snapshot_in",
         else => if (userRangeIndex(data_type) != null) (if (userMultirangeData(data_type)) "multirange_in" else "range_in") else "array_in",
     };
 }
@@ -1695,7 +1834,7 @@ pub fn typeByCatalogName(name: []const u8) ?DataType {
     const base = if (array) name[1..] else name;
     inline for (@typeInfo(DataType).@"enum".field_names) |field| {
         const data_type = @field(DataType, field);
-        if (data_type != .mysql_bigint_unsigned and data_type != .enum_value and !userRangeValue(data_type) and same(base, typeInfo(data_type).name)) {
+        if (data_type != .mysql_bigint_unsigned and data_type != .enum_value and !userRangeValue(data_type) and !userBaseValue(data_type) and same(base, typeInfo(data_type).name)) {
             return if (array) arrayData(data_type) else data_type;
         }
     }
@@ -1739,7 +1878,7 @@ fn scalarByName(input: []const u8) ?DataType {
     inline for (@typeInfo(DataType).@"enum".field_names) |field| {
         const data_type = @field(DataType, field);
         // anyenum is a pseudo-type, not a cast target (domains lane).
-        if (comptime (data_type == .enum_value or userRangeValue(data_type))) continue;
+        if (comptime (data_type == .enum_value or userRangeValue(data_type) or userBaseValue(data_type))) continue;
         if (same(name, typeInfo(data_type).name)) return data_type;
         // `_element`: the array type's typname.
         if (name.len > 1 and name[0] == '_' and same(name[1..], typeInfo(data_type).name)) return arrayData(data_type);
@@ -1760,6 +1899,16 @@ pub fn regtypeName(oid: u32) ?[]const u8 {
         4089 => return "regnamespace",
         2202 => return "regprocedure",
         4096 => return "regrole",
+        2203 => return "regoper",
+        2204 => return "regoperator",
+        4191 => return "regcollation",
+        3734 => return "regconfig",
+        3769 => return "regdictionary",
+        2208 => return "regoper[]",
+        2209 => return "regoperator[]",
+        4192 => return "regcollation[]",
+        3735 => return "regconfig[]",
+        3770 => return "regdictionary[]",
         // Catalog-only types (B11 wave 6, catalog lane).
         22 => return "int2vector",
         27 => return "tid",
@@ -1774,9 +1923,29 @@ pub fn regtypeName(oid: u32) ?[]const u8 {
         4090 => return "regnamespace[]",
         2207 => return "regprocedure[]",
         4097 => return "regrole[]",
+        // Pseudo-types of routine results.
+        2278 => return "void",
+        2279 => return "trigger",
+        3838 => return "event_trigger",
         else => {},
     }
-    const data_type = typeFromOid(oid) orelse return null;
+    const data_type = typeFromOid(oid) orelse return switch (oid) {
+        // Pseudo-types of routine and aggregate signatures (round 2).
+        2275 => "cstring",
+        2276 => "\"any\"",
+        2281 => "internal",
+        2283 => "anyelement",
+        2776 => "anynonarray",
+        3500 => "anyenum",
+        3831 => "anyrange",
+        4537 => "anymultirange",
+        4538 => "anycompatiblemultirange",
+        5077 => "anycompatible",
+        5078 => "anycompatiblearray",
+        5079 => "anycompatiblenonarray",
+        5080 => "anycompatiblerange",
+        else => null,
+    };
     return sqlTypeName(data_type);
 }
 
@@ -1793,12 +1962,26 @@ pub fn regtypeInput(input: []const u8) error{ UndefinedObject, NumericValueOutOf
         }
     }
     if (input.len == 1 and input[0] == '-') return 0;
+    // pg_catalog's types qualified (psql's 'pg_catalog.trigger'::regtype).
+    const qualifier = "pg_catalog.";
+    if (input.len > qualifier.len and std.ascii.eqlIgnoreCase(input[0..qualifier.len], qualifier)) {
+        const rest = input[qualifier.len..];
+        if (std.mem.indexOfScalar(u8, rest, '.') == null and rest[0] != '"') return regtypeInput(rest);
+    }
     if (keyword(input, "unknown")) return 705;
     if (keyword(input, "regclass")) return 2205;
     if (keyword(input, "anyarray")) return catalog_anyarray_oid;
     if (keyword(input, "regnamespace")) return 4089;
     if (keyword(input, "regprocedure")) return 2202;
     if (keyword(input, "regrole")) return 4096;
+    if (keyword(input, "regoper")) return 2203;
+    if (keyword(input, "regoperator")) return 2204;
+    if (keyword(input, "regcollation")) return 4191;
+    if (keyword(input, "regconfig")) return 3734;
+    if (keyword(input, "regdictionary")) return 3769;
+    if (keyword(input, "void")) return 2278;
+    if (keyword(input, "trigger")) return 2279;
+    if (keyword(input, "event_trigger")) return 3838;
     const data_type = typeByName(input) orelse return error.UndefinedObject;
     return typeOid(data_type);
 }
@@ -1821,7 +2004,7 @@ pub const CommandTag = enum { none, select, insert, update, delete, create_table
     // Catalog objects (B11 wave 3).
     create_role, alter_role, drop_role, grant, revoke, grant_role, revoke_role, create_policy, alter_policy, drop_policy, comment,
     alter_default_privileges,
-    create_foreign_data_wrapper, drop_foreign_data_wrapper, create_server, drop_server, create_publication, drop_publication, create_extension, explain, create_domain, drop_domain, vacuum, analyze, create_type, drop_type, create_statistics, alter_statistics, drop_statistics, alter_schema, alter_large_object,
+    create_foreign_data_wrapper, drop_foreign_data_wrapper, create_tablespace, drop_tablespace, create_server, drop_server, create_publication, drop_publication, create_extension, explain, create_domain, drop_domain, vacuum, analyze, create_type, drop_type, create_statistics, alter_statistics, drop_statistics, alter_schema, alter_large_object,
     prepare_transaction, commit_prepared, rollback_prepared, alter_function, alter_procedure,
     // B11 wave 5 (composite lane).
     create_cast, drop_cast,
@@ -1841,7 +2024,20 @@ pub const CommandTag = enum { none, select, insert, update, delete, create_table
     // B11 wave 7 (functions lane).
     drop_extension,
     // DDL-objects lane.
-    create_operator_family, alter_operator_family, drop_operator_family, create_operator_class, alter_operator_class, drop_operator_class, create_text_search_parser, alter_text_search_parser, drop_text_search_parser, create_text_search_template, alter_text_search_template, drop_text_search_template, create_text_search_dictionary, alter_text_search_dictionary, drop_text_search_dictionary, create_text_search_configuration, alter_text_search_configuration, drop_text_search_configuration, create_conversion, alter_conversion, drop_conversion, create_language, alter_language, drop_language };
+    create_operator_family, alter_operator_family, drop_operator_family, create_operator_class, alter_operator_class, drop_operator_class, create_text_search_parser, alter_text_search_parser, drop_text_search_parser, create_text_search_template, alter_text_search_template, drop_text_search_template, create_text_search_dictionary, alter_text_search_dictionary, drop_text_search_dictionary, create_text_search_configuration, alter_text_search_configuration, drop_text_search_configuration, create_conversion, alter_conversion, drop_conversion, create_language, alter_language, drop_language,
+    // Event triggers.
+    create_event_trigger, alter_event_trigger, drop_event_trigger,
+    // Round 2 (routines lane).
+    alter_trigger, create_aggregate, drop_aggregate, alter_aggregate, create_operator, drop_operator, alter_operator,
+    // Round 5 (errors lane): DROP DATABASE outside a cluster.
+    drop_database, drop_access_method, create_access_method,
+    // Round 6 (catalog lane).
+    alter_foreign_data_wrapper, alter_server, alter_publication, create_user_mapping, alter_user_mapping, drop_user_mapping,
+    create_subscription, alter_subscription, drop_subscription,
+    // Round 11 (deps lane).
+    drop_foreign_table,
+    // Round 15 (security lane).
+    load };
 
 pub fn lower(byte: u8) u8 {
     return if (byte >= 'A' and byte <= 'Z') byte + ('a' - 'A') else byte;
@@ -2016,7 +2212,9 @@ pub fn Values(comptime config: Config) type {
             // B11 wave 5 (composite lane): record.sig layout.
             record,
             // B11 wave 6 (domains lane): enum values.
-            enum_value };
+            enum_value,
+            // ctid (tid.c): block << 16 | line pointer.
+            tid };
 
         pub const Cell = union(CellTag) {
             null_value: void,
@@ -2075,6 +2273,9 @@ pub fn Values(comptime config: Config) type {
             record: Text,
             /// Enum values: type and label sort key (domains lane).
             enum_value: EnumValue,
+            /// tid: the block number in the high 32 bits, the line pointer
+            /// (OffsetNumber) in the low 16: orders as tid's comparisons.
+            tid: u64,
         };
 
         /// Range values of these cells (range.sig).
@@ -2139,19 +2340,29 @@ pub fn Values(comptime config: Config) type {
             /// because a parent has it (pg_attribute.attislocal false).
             /// attinhcount is derived from the current parents.
             inherited: bool = false,
+            /// NOT NULL ... NO INHERIT (pg_constraint.connoinherit).
+            not_null_no_inherit: bool = false,
+            /// conislocal / convalidated of the NOT NULL constraint, packed
+            /// into one byte (the column keeps its 128-byte size).
+            not_null_state: NotNullState = .{},
+        };
+
+        pub const NotNullState = packed struct(u8) {
             /// The NOT NULL constraint exists only because a parent's is
             /// inherited (pg_constraint.conislocal false; coninhcount is
             /// derived from the current parents).
-            not_null_inherited_only: bool = false,
-            /// NOT NULL ... NO INHERIT (pg_constraint.connoinherit).
-            not_null_no_inherit: bool = false,
+            inherited_only: bool = false,
+            /// NOT NULL ... NOT VALID (pg_constraint.convalidated false):
+            /// new rows are checked, existing ones not yet.
+            invalid: bool = false,
+            _: u6 = 0,
         };
 
         pub fn cellTag(data_type: DataType) CellTag {
             return switch (data_type) {
                 .integer, .integer32, .smallint, .oid, .xid => .integer,
                 .boolean => .boolean,
-                .text, .name, .json, .varchar, .jsonpath, .aclitem, .refcursor => .text,
+                .text, .name, .json, .varchar, .jsonpath, .aclitem, .refcursor, .pg_snapshot, .txid_snapshot => .text,
                 .real => .float4,
                 .double => .float8,
                 .numeric, .mysql_bigint_unsigned => .numeric,
@@ -2187,6 +2398,10 @@ pub fn Values(comptime config: Config) type {
                 .int4multirange, .int8multirange, .nummultirange, .datemultirange, .tsmultirange, .tstzmultirange => .multirange,
                 .record => .record,
                 .enum_value => .enum_value,
+                .ub_int4, .ub_int8 => .integer,
+                .ub_text => .text,
+                .ub_bool => .boolean,
+                .tid => .tid,
                 else => if (userRangeIndex(data_type) != null) (if (userMultirangeData(data_type)) CellTag.multirange else CellTag.range) else .array,
             };
         }
@@ -2221,6 +2436,7 @@ pub fn Values(comptime config: Config) type {
                 .bits => |*value| BitString.compare(value, &right.bits),
                 .money => |value| order(i64, value, right.money),
                 .pg_lsn => |value| order(u64, value, right.pg_lsn),
+                .tid => |value| order(u64, value, right.tid),
                 .xid8 => |value| order(u64, value, right.xid8),
                 .array => |*value| Arrays.compare(value.slice(), right.array.slice()),
                 .range => |*value| Ranges.compare(value.slice(), right.range.slice()),
@@ -2308,7 +2524,7 @@ pub fn Values(comptime config: Config) type {
                 },
                 .date => |days| return wordHash(@bitCast(@as(i64, days)), tag),
                 .timestamp, .timestamptz, .time, .money => |us| return wordHash(@bitCast(us), tag),
-                .pg_lsn, .xid8 => |word| return wordHash(word, tag),
+                .pg_lsn, .xid8, .tid => |word| return wordHash(word, tag),
                 .regtype, .regproc => |oid| return wordHash(oid, tag),
                 .array => |*items| return wordHash(Arrays.hash(items.slice()), tag),
                 .range => |*span| return wordHash(Ranges.hash(span.slice()), tag),

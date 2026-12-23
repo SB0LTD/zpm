@@ -20,6 +20,7 @@ const lexer = @import("lexer.sig");
 const temporal = @import("temporal.sig");
 const time_of_day = @import("time_of_day.sig");
 const network = @import("network.sig");
+const array_input = @import("array_input.sig");
 
 const Error = types.Error;
 
@@ -64,6 +65,11 @@ pub const Report = struct {
     /// Positions name the client's statement only while it is the one
     /// being bound (nested routine statements bind their own text).
     positions: bool = true,
+    /// A position in nested text (byte offset + 1; 0: none) and the
+    /// address of the text being bound: the routine context turns it into
+    /// the internal position and query (_SPI_error_callback).
+    nested_position: u32 = 0,
+    nested_base: usize = 0,
     /// Namespace OID of the `table` field when the raiser could not name
     /// the schema itself (the Database fills `schema` from it).
     namespace: u32 = 0,
@@ -79,6 +85,7 @@ pub const Report = struct {
         self.has_state = false;
         self.position = 0;
         self.internal_position = 0;
+        self.nested_position = 0;
         self.namespace = 0;
         self.used = 0;
         self.spans = @splat(.{});
@@ -162,7 +169,10 @@ pub const Report = struct {
     /// Statement position of `offset` bytes into `source` (the statement
     /// text the engine runs; the codec maps it onto the client's text).
     pub fn at(self: *Report, offset: usize) void {
-        if (!self.positions) return;
+        if (!self.positions) {
+            self.nested_position = @intCast(@min(offset, std.math.maxInt(u32) - 1) + 1);
+            return;
+        }
         self.position = @intCast(@min(offset, std.math.maxInt(u32) - 1) + 1);
     }
 };
@@ -239,7 +249,8 @@ pub const Builder = struct {
 pub fn scalarInput(ty: types.Type) bool {
     return switch (ty) {
         .int2, .int4, .int8, .oid, .xid, .numeric, .float4, .float8, .boolean, .uuid, .date, .time, .timetz,
-        .timestamp, .timestamptz, .interval, .money, .inet, .cidr, .macaddr, .macaddr8, .bytea, .pg_lsn, .xid8 => true,
+        .timestamp, .timestamptz, .interval, .money, .inet, .cidr, .macaddr, .macaddr8, .bytea, .pg_lsn, .xid8, .tid => true,
+        .pg_snapshot, .txid_snapshot => true,
         .point, .lseg, .line, .box, .path, .polygon, .circle => true,
         else => false,
     };
@@ -249,6 +260,7 @@ pub fn scalarInput(ty: types.Type) bool {
 /// (int4in, numeric_in, float8in, date_in ...); other errors and types
 /// are left undescribed.
 pub noinline fn describeInput(report: *Report, err: Error, ty: types.Type, input: []const u8) void {
+    if (types.elementType(ty)) |element| return describeArrayInput(report, err, element, input);
     // jsonpath_in describes its own failures (value.sig jsonpathFailure).
     if (ty == .jsonpath and report.describes(err)) return;
     if (describeOwnInput(report, err, ty, input)) return;
@@ -309,6 +321,8 @@ pub fn inputTypeName(ty: types.Type) []const u8 {
     return switch (ty) {
         .time => "time",
         .timestamp => "timestamp",
+        // txid_snapshot_in is pg_snapshot_in (txid.c's names are aliases).
+        .txid_snapshot => "pg_snapshot",
         else => types.sqlTypeName(types.dataTypeOf(ty)),
     };
 }
@@ -469,16 +483,32 @@ pub noinline fn describeTypmod(report: *Report, err: Error, ty: types.Type, typm
             _ = report.begin(err).message("bit string length {d} does not match type bit({d})", .{ bits, typmod });
         },
         error.NumericValueOutOfRange, error.IntegerOverflow => if (ty == .numeric and typmod >= 4) {
-            const precision: i32 = ((typmod - 4) >> 16) & 0xffff;
-            const scale: i32 = (typmod - 4) & 0xffff;
-            const digits = precision - scale;
             _ = report.begin(err).message("numeric field overflow", .{});
-            if (digits > 0) {
-                report.print(.detail, "A field with precision {d}, scale {d} must round to an absolute value less than 10^{d}.", .{ precision, scale, digits });
-            } else report.print(.detail, "A field with precision {d}, scale {d} must round to an absolute value less than 1.", .{ precision, scale });
+            numericFieldDetail(report, typmod);
         },
         else => {},
     }
+}
+
+/// apply_typmod's DETAIL for NUMERIC(p,s) (typmod + 4; s is an 11-bit
+/// signed field): "less than 10^(p-s)", or 1 when p equals s.
+pub fn numericFieldDetail(report: *Report, typmod: i32) void {
+    const raw = typmod - 4;
+    const precision: i32 = (raw >> 16) & 0xffff;
+    const scale: i32 = ((raw & 0x7ff) ^ 1024) - 1024;
+    const digits = precision - scale;
+    if (digits != 0) {
+        report.print(.detail, "A field with precision {d}, scale {d} must round to an absolute value less than 10^{d}.", .{ precision, scale, digits });
+    } else report.print(.detail, "A field with precision {d}, scale {d} must round to an absolute value less than 1.", .{ precision, scale });
+}
+
+/// apply_typmod's refusal of an infinite value for NUMERIC(p,s).
+pub fn numericInfiniteOverflow(report: *Report, err: Error, typmod: i32) void {
+    const raw = typmod - 4;
+    const precision: i32 = (raw >> 16) & 0xffff;
+    const scale: i32 = ((raw & 0x7ff) ^ 1024) - 1024;
+    _ = report.begin(err).message("numeric field overflow", .{});
+    report.print(.detail, "A field with precision {d}, scale {d} cannot hold an infinite value.", .{ precision, scale });
 }
 
 /// pg_input_error_info's OUT parameters (all text).
@@ -626,7 +656,13 @@ pub const Notice = struct {
     /// Raised while the statement was parsed (before a query's rows are
     /// described: PostgreSQL sends it ahead of RowDescription).
     parse_time: bool = false,
+    /// Statement position + 1 (0: none; scan.l's warnings).
+    position: u32 = 0,
+    /// Raised once the statement's rows were produced (its AFTER
+    /// triggers): COPY (query) TO sends it after the data.
+    after_rows: bool = false,
 };
+
 
 /// Notices a statement's binding decided on (IF [NOT] EXISTS skips), sent
 /// when the statement runs: at most `entries`, with `capacity` bytes of
@@ -692,4 +728,21 @@ pub fn Pending(comptime entries: usize, comptime capacity: usize) type {
             return self.bytes[item.start + item.len ..][0..item.detail_len];
         }
     };
+}
+
+/// array_in's message for a rejected array literal: an element's own
+/// failure stands; otherwise the structural one (array_input.sig).
+noinline fn describeArrayInput(report: *Report, err: Error, element: types.Type, input: []const u8) void {
+    if (report.describes(err)) return;
+    switch (array_input.check(input, if (element == .box) ';' else ',')) {
+        .none => {},
+        .malformed => |detail| _ = report.begin(err).message("malformed array literal: \"{s}\"", .{input}).detail("{s}", .{detail}),
+        .bounds => |bound| _ = switch (bound) {
+            .lower_above_upper => report.begin(err).message("upper bound cannot be less than lower bound", .{}),
+            .upper_too_large => |upper| report.begin(err).message("array upper bound is too large: {d}", .{upper}),
+            .out_of_range => report.begin(err).message("array bound is out of integer range", .{}),
+            .too_many_dims => report.begin(err).message("number of array dimensions exceeds the maximum allowed ({d})", .{array_input.max_dims}),
+            .size_too_large => report.begin(err).message("array size exceeds the maximum allowed (134217727)", .{}),
+        },
+    }
 }

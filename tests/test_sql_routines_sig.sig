@@ -13,7 +13,7 @@
 const std = @import("std");
 const sql = @import("sql");
 
-const DB = sql.Database(.{ .tables = 6, .columns = 8, .rows_per_table = 32, .name_bytes = 32, .text_bytes = 128, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .sequences = 2, .expr_nodes = 1024, .routines = 64, .triggers = 2, .rules = 1, .routine_args = 6, .routine_bytes = 768, .schemas = 4, .work_rows = 512 });
+const DB = sql.Database(.{ .tables = 8, .columns = 8, .rows_per_table = 32, .name_bytes = 32, .text_bytes = 128, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .sequences = 2, .expr_nodes = 1024, .routines = 96, .triggers = 2, .rules = 1, .routine_args = 6, .routine_bytes = 768, .schemas = 4, .work_rows = 512 });
 
 var assertions: usize = 0;
 var db: DB = .{};
@@ -292,7 +292,10 @@ fn diagnostics() !void {
     try run("CREATE FUNCTION nullmsg() RETURNS TEXT LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION USING MESSAGE = NULL; END$$");
     try fails("SELECT nullmsg()", error.NullValueNotAllowed);
     // Definition errors (PostgreSQL compiles the body at CREATE).
-    try fails("CREATE FUNCTION usemsg() RETURNS TEXT LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'x' USING MESSAGE = 'y'; END$$", error.Syntax);
+    // MESSAGE beside a format string is 42601 when the RAISE runs
+    // (exec_stmt_raise's SET_RAISE_OPTION_TEXT; r7 types lane).
+    try run("CREATE FUNCTION usemsg() RETURNS TEXT LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'x' USING MESSAGE = 'y'; END$$");
+    try failsWith("SELECT usemsg()", error.Syntax, "RAISE option already specified: MESSAGE");
     // ERRCODE is evaluated when the RAISE runs (B11 wave 6, native 18.7).
     try run("CREATE FUNCTION unk() RETURNS TEXT LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION USING ERRCODE = 'no_such_condition'; END$$");
     try fails("SELECT unk()", error.UndefinedObject);
@@ -609,6 +612,506 @@ fn transactionControl() !void {
     try sameState(&.{"SELECT v FROM tc"});
 }
 
+/// The statement fails with `wanted` and PostgreSQL's message text.
+fn failsWith(source: []const u8, wanted: anyerror, message: []const u8) !void {
+    var result: DB.Result = .{};
+    if (db.execute(source, &result)) |_| {
+        std.debug.print("accepted: {s}\n", .{source});
+        return error.InvalidStatementAccepted;
+    } else |err| {
+        if (err != wanted) std.debug.print("{s}: {s} (wanted {s})\n", .{ source, @errorName(err), @errorName(wanted) });
+        try check(err == wanted);
+        const report = db.errorReport(err) orelse return error.ErrorNotDescribed;
+        try same(report.text(.message), message);
+    }
+}
+
+fn failsWithDetail(source: []const u8, wanted: anyerror, message: []const u8, detail: []const u8) !void {
+    try failsWith(source, wanted, message);
+    var result: DB.Result = .{};
+    if (db.execute(source, &result)) |_| return error.InvalidStatementAccepted else |err| {
+        const report = db.errorReport(err) orelse return error.ErrorNotDescribed;
+        try same(report.text(.detail), detail);
+    }
+}
+
+fn failsWithHint(source: []const u8, wanted: anyerror, message: []const u8, hint: []const u8) !void {
+    try failsWith(source, wanted, message);
+    var result: DB.Result = .{};
+    if (db.execute(source, &result)) |_| return error.InvalidStatementAccepted else |err| {
+        const report = db.errorReport(err) orelse return error.ErrorNotDescribed;
+        try same(report.text(.hint), hint);
+    }
+}
+
+/// Polymorphic signatures (round 2, routines lane): family-1 agreement,
+/// family-2 common types, unknown inputs, resolution errors, CREATE
+/// checks, SQL and PL/pgSQL bodies bound per call, sets in FROM and replay.
+fn polymorphism() !void {
+    try run("CREATE FUNCTION polyf(x anyelement) RETURNS anyelement AS $$ SELECT x + 1 $$ LANGUAGE sql");
+    try expect("SELECT polyf(42), polyf(4.5)", "43|5.5");
+    try expectColumns("SELECT polyf(41) AS v", "v", &.{23}, "42");
+    try run("DROP FUNCTION polyf(x anyelement)");
+    try run("CREATE FUNCTION polyf(x anyelement) RETURNS anyarray AS $$ SELECT ARRAY[x + 1, x + 2] $$ LANGUAGE sql");
+    try expect("SELECT polyf(42), polyf(4.5)", "{43,44}|{5.5,6.5}");
+    try run("DROP FUNCTION polyf(anyelement)");
+    try run("CREATE FUNCTION polyf(x anyarray) RETURNS anyelement AS $$ SELECT x[1] $$ LANGUAGE sql");
+    try expect("SELECT polyf(ARRAY[2,4]), polyf(ARRAY[4.5, 7.7])", "2|4.5");
+    try run("DROP FUNCTION polyf(anyarray)");
+    try failsWith("CREATE FUNCTION polyf(x anyelement) RETURNS anyrange AS $$ SELECT NULL $$ LANGUAGE sql", error.InvalidFunctionDefinition, "cannot determine result data type");
+    try run("CREATE FUNCTION polyf(x anycompatible, y anycompatible) RETURNS anycompatiblearray AS $$ SELECT ARRAY[x, y] $$ LANGUAGE sql");
+    try expect("SELECT polyf(2, 4), polyf(2, 4.5)", "{2,4}|{2,4.5}");
+    try failsWith("SELECT polyf(2, point(1,2))", error.UndefinedFunction, "function polyf(integer, point) does not exist");
+    try expect("SELECT polyf('a', 'b')", "{a,b}");
+    try run("DROP FUNCTION polyf(anycompatible, anycompatible)");
+    try run("CREATE FUNCTION polyf(anyrange) RETURNS anymultirange AS 'SELECT multirange($1)' LANGUAGE sql");
+    try expect("SELECT polyf(int4range(1,10))", "{[1,10)}");
+    try failsWith("SELECT polyf(NULL)", error.TypeMismatch, "could not determine polymorphic type because input has type unknown");
+    try run("DROP FUNCTION polyf(anyrange)");
+    try run("CREATE FUNCTION polyf(anycompatiblerange) RETURNS anycompatiblemultirange AS 'SELECT multirange($1)' LANGUAGE sql");
+    try failsWith("SELECT polyf(NULL)", error.TypeMismatch, "could not determine polymorphic type anycompatiblerange because input has type unknown");
+    try run("DROP FUNCTION polyf(anycompatiblerange)");
+    // Family 1 must agree exactly.
+    try run("CREATE FUNCTION polyg(a anyelement, b anyelement) RETURNS anyelement AS 'SELECT $1' LANGUAGE sql");
+    try failsWith("SELECT polyg(1, 2.5)", error.UndefinedFunction, "function polyg(integer, numeric) does not exist");
+    try expect("SELECT polyg(1, '2')", "1");
+    try run("DROP FUNCTION polyg(anyelement, anyelement)");
+    // PL/pgSQL bodies, VARIADIC and sets in FROM.
+    try run("CREATE FUNCTION polyp(x anyelement) RETURNS anyarray AS $$ BEGIN RETURN ARRAY[x, x]; END $$ LANGUAGE plpgsql");
+    try expect("SELECT polyp(3), polyp('x'::text)", "{3,3}|{x,x}");
+    try run("CREATE FUNCTION polyv(VARIADIC anyarray) RETURNS anyelement AS 'SELECT $1[array_upper($1, 1)]' LANGUAGE sql");
+    try expect("SELECT polyv(1, 2, 3), polyv('a'::text, 'b')", "3|b");
+    try run("CREATE FUNCTION polys(a anyelement, n int) RETURNS SETOF anyelement AS $$ BEGIN FOR i IN 1..n LOOP RETURN NEXT a; END LOOP; END $$ LANGUAGE plpgsql");
+    try expect("SELECT * FROM polys(7, 2)", "7;7");
+    // COMMENT ON FUNCTION (round 2): replayed, dropped with the function.
+    try run("CREATE FUNCTION cmtf(a int) RETURNS int AS 'SELECT $1' LANGUAGE sql");
+    try run("COMMENT ON FUNCTION cmtf(integer) IS 'doubled'");
+    try expect("SELECT count(*) FROM pg_description WHERE classoid = 1255 AND description = 'doubled'", "1");
+    try failsWith("COMMENT ON FUNCTION cmtf(text) IS 'x'", error.UndefinedFunction, "function cmtf(text) does not exist");
+    try run("DROP FUNCTION cmtf(int)");
+    try expect("SELECT count(*) FROM pg_description WHERE classoid = 1255", "0");
+    // A PL/pgSQL expression may carry FROM and WHERE (it is SELECT expr).
+    try run("CREATE FUNCTION fromexpr(n int) RETURNS boolean AS $$ BEGIN IF count(*) = n FROM pg_namespace WHERE nspname = 'public' THEN RETURN true; END IF; RETURN false; END $$ LANGUAGE plpgsql");
+    try expect("SELECT fromexpr(1), fromexpr(2)", "t|f");
+    // Select-list set-returning calls refused in PostgreSQL's words.
+    try failsWith("SELECT CASE WHEN true THEN generate_series(1, 3) ELSE 0 END", error.UnsupportedStatement, "set-returning functions are not allowed in CASE");
+    try failsWith("SELECT coalesce(generate_series(1, 3), 0)", error.UnsupportedStatement, "set-returning functions are not allowed in COALESCE");
+    try failsWith("SELECT min(generate_series(1, 3))", error.UnsupportedStatement, "aggregate function calls cannot contain set-returning function calls");
+    // Signature errors in PostgreSQL's words (round 2).
+    try failsWith("CREATE FUNCTION sigf(a int = 1, b int) RETURNS int AS 'SELECT 1' LANGUAGE sql", error.InvalidFunctionDefinition, "input parameters after one with a default value must also have defaults");
+    try failsWith("CREATE FUNCTION sigf(OUT int = 20) RETURNS int AS 'SELECT 1' LANGUAGE sql", error.InvalidFunctionDefinition, "only input parameters can have default values");
+    try failsWith("CREATE FUNCTION sigf(a int, a int) RETURNS int AS 'SELECT 1' LANGUAGE sql", error.InvalidFunctionDefinition, "parameter name \"a\" used more than once");
+    try failsWith("CREATE PROCEDURE sigp(a VARIADIC int[], b OUT int) LANGUAGE sql AS 'SELECT 1'", error.InvalidFunctionDefinition, "VARIADIC parameter must be the last parameter");
+    try failsWith("CREATE FUNCTION sigf(IN f1 int, OUT f2 int) RETURNS float AS 'SELECT $1 + 1' LANGUAGE sql", error.InvalidFunctionDefinition, "function result type must be integer because of OUT parameters");
+    try failsWith("CREATE FUNCTION sigf(int) RETURNS int AS 'SELECT ''a''::text' LANGUAGE sql", error.InvalidFunctionDefinition, "return type mismatch in function declared to return integer");
+    try run("CREATE FUNCTION sigf(a int) RETURNS int AS 'SELECT $1' LANGUAGE sql");
+    try failsWith("CREATE OR REPLACE FUNCTION sigf(b int) RETURNS int AS 'SELECT $1' LANGUAGE sql", error.InvalidFunctionDefinition, "cannot change name of input parameter \"a\"");
+    try failsWith("CREATE OR REPLACE FUNCTION sigf(a int) RETURNS text AS 'SELECT ''x''' LANGUAGE sql", error.InvalidFunctionDefinition, "cannot change return type of existing function");
+    try run("DROP FUNCTION sigf(int)");
+    try run("CREATE FUNCTION anyctest(anycompatible, anycompatible) RETURNS anycompatible AS $$ SELECT greatest($1, $2) $$ LANGUAGE sql");
+    try expect("SELECT x, pg_typeof(x) FROM anyctest(11, 12.3) x", "12.3|numeric");
+    try expect("SELECT x, pg_typeof(x) FROM anyctest('11', '12.3') x", "12.3|text");
+}
+
+/// CREATE / DROP / ALTER / COMMENT ON AGGREGATE and user aggregate calls
+/// (round 2, routines lane).
+fn aggregates() !void {
+    // Built-in support functions (old and new syntax).
+    try run("CREATE AGGREGATE newsum (sfunc1 = int4pl, basetype = int4, stype1 = int4, initcond1 = '0')");
+    try expect("SELECT newsum(a) FROM (VALUES (1, 10::int8, 1.5::float8), (2, 20, 2.5), (3, NULL, NULL), (NULL, 40, 4.0)) aggt(a, b, f)", "6");
+    try run("CREATE AGGREGATE newcnt (*) (sfunc = int8inc, stype = int8, initcond = '0', parallel = safe)");
+    try expect("SELECT newcnt(*) FROM (VALUES (1, 10::int8, 1.5::float8), (2, 20, 2.5), (3, NULL, NULL), (NULL, 40, 4.0)) aggt(a, b, f)", "4");
+    try run("CREATE AGGREGATE newavg (sfunc = int4_avg_accum, basetype = int4, stype = _int8, finalfunc = int8_avg, initcond1 = '{0,0}')");
+    try expect("SELECT newavg(a) FROM (VALUES (1, 10::int8, 1.5::float8), (2, 20, 2.5), (3, NULL, NULL), (NULL, 40, 4.0)) aggt(a, b, f)", "2.0000000000000000");
+    try run("CREATE AGGREGATE newcnt (\"any\") (sfunc = int8inc_any, stype = int8, initcond = '0')");
+    try expect("SELECT newcnt(b), newcnt(a) FROM (VALUES (1, 10::int8, 1.5::float8), (2, 20, 2.5), (3, NULL, NULL), (NULL, 40, 4.0)) aggt(a, b, f)", "3|3");
+    // Old-style basetype 'ANY' is a zero-argument aggregate (create_aggregate's
+    // oldcnt); the other user aggregates still run beside it (aggregates.sql).
+    try run("CREATE AGGREGATE oldcnt (sfunc = int8inc, basetype = 'ANY', stype = int8, initcond = '0')");
+    try expect("SELECT oldcnt(*) FROM (VALUES (1, 10::int8, 1.5::float8), (2, 20, 2.5), (3, NULL, NULL), (NULL, 40, 4.0)) aggt(a, b, f)", "4");
+    try expect("SELECT newavg(a), newsum(a), newcnt(a), newcnt(*) FROM (VALUES (1, 10::int8, 1.5::float8), (2, 20, 2.5), (3, NULL, NULL), (NULL, 40, 4.0)) aggt(a, b, f)", "2.0000000000000000|6|3|4");
+    try run("CREATE TABLE aggonek (unique1 int PRIMARY KEY, four int)");
+    try run("INSERT INTO aggonek SELECT g, g % 4 FROM generate_series(1, 20) g");
+    try run("CREATE INDEX aggonek_four ON aggonek (four)");
+    try run("ANALYZE aggonek");
+    try expect("SELECT newavg(four) AS avg_1 FROM aggonek", "1.5000000000000000");
+    try expect("SELECT newsum(four) AS sum_1500 FROM aggonek", "30");
+    try expect("SELECT newcnt(four) AS cnt_1000 FROM aggonek", "20");
+    try expect("SELECT newcnt(*) AS cnt_1000 FROM aggonek", "20");
+    try expect("SELECT oldcnt(*) AS cnt_1000 FROM aggonek", "20");
+    try run("DROP TABLE aggonek");
+    try expect("SELECT newavg(four) AS avg_1 FROM (SELECT g % 4 AS four FROM generate_series(1, 20) g) onek", "1.5000000000000000");
+    try expect("SELECT newsum(four) AS sum_1500 FROM (SELECT g % 4 AS four FROM generate_series(1, 20) g) onek", "30");
+    try expect("SELECT newcnt(four) AS cnt_1000 FROM (SELECT g % 4 AS four FROM generate_series(1, 20) g) onek", "20");
+    try expect("SELECT newcnt(*) AS cnt_1000 FROM (SELECT g % 4 AS four FROM generate_series(1, 20) g) onek", "20");
+    try expect("SELECT oldcnt(*) AS cnt_1000 FROM (SELECT g % 4 AS four FROM generate_series(1, 20) g) onek", "20");
+    try expect("SELECT newsum(a) FROM (VALUES (1, 10::int8, 1.5::float8), (2, 20, 2.5), (3, NULL, NULL), (NULL, 40, 4.0)) aggt(a, b, f) GROUP BY b IS NULL ORDER BY 1", "3;3");
+    // Strict transition without INITCOND starts from the first input.
+    try run("CREATE AGGREGATE mymax (int) (sfunc = int4larger, stype = int)");
+    try expect("SELECT mymax(a) FROM (VALUES (1, 10::int8, 1.5::float8), (2, 20, 2.5), (3, NULL, NULL), (NULL, 40, 4.0)) aggt(a, b, f)", "3");
+    try expect("SELECT prokind, prosrc FROM pg_proc WHERE proname = 'newsum'", "a|aggregate_dummy");
+    // SQL support functions, polymorphic state and a final function.
+    try run("CREATE FUNCTION aggtf(anyarray, anyelement) RETURNS anyarray AS 'SELECT array_append($1, $2)' LANGUAGE sql");
+    try run("CREATE FUNCTION aggff(anyarray) RETURNS int AS 'SELECT array_length($1, 1)' LANGUAGE sql");
+    try run("CREATE AGGREGATE collect (anyelement) (sfunc = aggtf, stype = anyarray, initcond = '{}')");
+    try expect("SELECT collect(a ORDER BY a DESC) FROM (VALUES (1, 10::int8, 1.5::float8), (2, 20, 2.5), (3, NULL, NULL), (NULL, 40, 4.0)) aggt(a, b, f)", "{NULL,3,2,1}");
+    try expect("SELECT collect(b) FILTER (WHERE b > 10) FROM (VALUES (1, 10::int8, 1.5::float8), (2, 20, 2.5), (3, NULL, NULL), (NULL, 40, 4.0)) aggt(a, b, f)", "{20,40}");
+    try run("CREATE AGGREGATE collectn (anyelement) (sfunc = aggtf, stype = anyarray, finalfunc = aggff, initcond = '{}')");
+    try expect("SELECT collectn(f) FROM (VALUES (1, 10::int8, 1.5::float8), (2, 20, 2.5), (3, NULL, NULL), (NULL, 40, 4.0)) aggt(a, b, f)", "4");
+    // A VARIADIC aggregate called with VARIADIC array (aggregates.sql's
+    // least_agg / cleast_agg): the array is its variadic argument.
+    try run("CREATE FUNCTION vleast_accum(anyelement, VARIADIC anyarray) RETURNS anyelement LANGUAGE sql AS 'SELECT least($1, min($2[i])) FROM generate_subscripts($2, 1) g(i)'");
+    try run("CREATE AGGREGATE vleast_agg(VARIADIC items anyarray) (stype = anyelement, sfunc = vleast_accum)");
+    try expect("SELECT vleast_agg(b, b + 1) FROM (VALUES (1, 10::int8, 1.5::float8), (2, 20, 2.5)) aggt(a, b, f)", "10");
+    try expect("SELECT vleast_agg(VARIADIC ARRAY[b, b - 15]) FROM (VALUES (1, 10::int8, 1.5::float8), (2, 20, 2.5)) aggt(a, b, f)", "-5");
+    try run("DROP AGGREGATE vleast_agg(anyarray)");
+    try run("DROP FUNCTION vleast_accum(anyelement, anyarray)");
+    // Errors in PostgreSQL's words.
+    try failsWith("CREATE AGGREGATE bad (int) (sfunc = int4pl)", error.InvalidFunctionDefinition, "aggregate stype must be specified");
+    try failsWith("CREATE AGGREGATE bad (int) (stype = int)", error.InvalidFunctionDefinition, "aggregate sfunc must be specified");
+    try failsWith("CREATE AGGREGATE bad (numeric) (stype = internal, sfunc = numeric_avg_accum, serialfunc = numeric_avg_serialize)", error.InvalidFunctionDefinition, "must specify both or neither of serialization and deserialization functions");
+    try failsWith("CREATE AGGREGATE bad (numeric) (stype = internal, sfunc = numeric_avg_accum, finalfunc = numeric_avg, serialfunc = numeric_avg_deserialize, deserialfunc = numeric_avg_deserialize)", error.UndefinedFunction, "function numeric_avg_deserialize(internal) does not exist");
+    try failsWith("CREATE AGGREGATE bad (int) (stype = int, sfunc = int4pl, parallel = pear)", error.InvalidParameterValue, "parameter \"parallel\" must be SAFE, RESTRICTED, or UNSAFE");
+    try failsWith("CREATE AGGREGATE bad (*) (sfunc = aggtf, stype = anyarray, initcond = '{}')", error.InvalidFunctionDefinition, "cannot determine transition data type");
+    try failsWith("CREATE AGGREGATE bad (BASETYPE = anyelement, SFUNC = aggtf, STYPE = int[], INITCOND = '{}')", error.UndefinedFunction, "function aggtf(integer[], anyelement) does not exist");
+    try run("CREATE FUNCTION least_accum(int8, int8) RETURNS int8 LANGUAGE sql AS 'SELECT least($1, $2)'");
+    try failsWith("CREATE AGGREGATE least_agg(int4) (stype = int8, sfunc = least_accum)", error.TypeMismatch, "function least_accum(bigint, bigint) requires run-time type coercion");
+    try run("CREATE FUNCTION float8mi_n(float8, float8) RETURNS float8 AS 'SELECT $1 - $2' LANGUAGE sql");
+    try failsWith("CREATE AGGREGATE bad (float8) (stype = float8, sfunc = float8pl, mstype = float8, msfunc = float8pl, minvfunc = float8mi_n)", error.InvalidFunctionDefinition, "strictness of aggregate's forward and inverse transition functions must match");
+    try failsWith("CREATE AGGREGATE bad (\"Sfunc1\" = int4pl, \"Basetype\" = int4, \"Stype1\" = int4)", error.InvalidFunctionDefinition, "aggregate stype must be specified");
+    // OR REPLACE, kinds and DROP.
+    try run("CREATE AGGREGATE myavg (numeric) (stype = internal, sfunc = numeric_avg_accum, finalfunc = numeric_avg, serialfunc = numeric_avg_serialize, deserialfunc = numeric_avg_deserialize, combinefunc = numeric_avg_combine, finalfunc_modify = shareable)");
+    // pg_aggregate and the argument text psql's \\da prints.
+    try expect("SELECT aggfnoid::text, aggtransfn, aggcombinefn, aggtranstype::regtype::text, aggserialfn, aggdeserialfn, aggfinalmodify FROM pg_aggregate WHERE aggfnoid::text = 'myavg'",
+        "myavg|numeric_avg_accum|numeric_avg_combine|internal|numeric_avg_serialize|numeric_avg_deserialize|s");
+    try expect("SELECT aggkind, aggnumdirectargs, agginitval, aggfinalfn FROM pg_aggregate WHERE aggfnoid::text = 'newavg'", "n|0|{0,0}|int8_avg");
+    try run("CREATE AGGREGATE my_percentile_disc (float8 ORDER BY anyelement) (stype = internal, sfunc = ordered_set_transition, finalfunc = percentile_disc_final, finalfunc_extra = true, finalfunc_modify = read_write)");
+    try run("CREATE AGGREGATE my_rank (VARIADIC \"any\" ORDER BY VARIADIC \"any\") (stype = internal, sfunc = ordered_set_transition_multi, finalfunc = rank_final, finalfunc_extra = true, hypothetical)");
+    try expect("SELECT aggfnoid::text, pg_get_function_arguments(aggfnoid), aggkind, aggnumdirectargs FROM pg_aggregate WHERE aggfnoid::text LIKE 'my\\_%' ORDER BY 1",
+        "my_percentile_disc|double precision ORDER BY anyelement|o|1;my_rank|VARIADIC \"any\" ORDER BY VARIADIC \"any\"|h|1");
+    try expect("SELECT aggfnoid::text, pg_get_function_arguments(aggfnoid) FROM pg_aggregate WHERE aggfnoid::text LIKE '%newcnt' ORDER BY 2", "public.newcnt|;public.newcnt|\"any\"");
+    try run("DROP AGGREGATE my_percentile_disc (float8 ORDER BY anyelement)");
+    try run("DROP AGGREGATE my_rank (VARIADIC \"any\" ORDER BY VARIADIC \"any\")");
+    try run("CREATE OR REPLACE AGGREGATE myavg (numeric) (stype = numeric, sfunc = numeric_add)");
+    try failsWith("CREATE OR REPLACE AGGREGATE myavg (numeric) (stype = numeric, sfunc = numeric_add, finalfunc = numeric_out)", error.InvalidFunctionDefinition, "cannot change return type of existing function");
+    try failsWith("CREATE OR REPLACE AGGREGATE myavg (ORDER BY numeric) (stype = numeric, sfunc = numeric_add)", error.WrongObjectType, "cannot change routine kind");
+    try run("CREATE FUNCTION sum3x(int8, int8, int8) RETURNS int8 AS 'SELECT $1 + $2 + $3' LANGUAGE sql STRICT");
+    try failsWith("CREATE OR REPLACE AGGREGATE least_accum (int8, int8) (stype = int8, sfunc = sum3x)", error.WrongObjectType, "cannot change routine kind");
+    try failsWith("DROP FUNCTION myavg(numeric)", error.WrongObjectType, "myavg(numeric) is an aggregate function");
+    try failsWith("DROP AGGREGATE least_accum(int8, int8)", error.WrongObjectType, "function least_accum(bigint, bigint) is not an aggregate");
+    try failsWith("COMMENT ON AGGREGATE nosuchagg (*) IS 'x'", error.UndefinedFunction, "aggregate nosuchagg(*) does not exist");
+    try run("COMMENT ON AGGREGATE newcnt (*) IS 'an agg(*) comment'");
+    try expect("SELECT count(*) FROM pg_description WHERE description = 'an agg(*) comment'", "1");
+    try run("ALTER AGGREGATE newcnt (*) RENAME TO newcount");
+    try expect("SELECT newcount(*) FROM (VALUES (1, 10::int8, 1.5::float8), (2, 20, 2.5), (3, NULL, NULL), (NULL, 40, 4.0)) aggt(a, b, f)", "4");
+    try run("DROP AGGREGATE myavg (numeric)");
+    try run("DROP AGGREGATE IF EXISTS myavg (numeric)");
+    try failsWith("DROP AGGREGATE myavg (numeric)", error.UndefinedFunction, "aggregate myavg(numeric) does not exist");
+    // Leave the shared catalog as it was.
+    for ([_][]const u8{ "DROP AGGREGATE newsum(int4)", "DROP AGGREGATE newcount(*)", "DROP AGGREGATE newavg(int4)", "DROP AGGREGATE newcnt(\"any\")", "DROP AGGREGATE mymax(int)",
+        "DROP AGGREGATE collect(anyelement)", "DROP AGGREGATE collectn(anyelement)", "DROP FUNCTION aggtf(anyarray, anyelement)", "DROP FUNCTION aggff(anyarray)",
+        "DROP FUNCTION least_accum(int8, int8)", "DROP FUNCTION float8mi_n(float8, float8)", "DROP FUNCTION sum3x(int8, int8, int8)" }) |text| try run(text);
+    try expect("SELECT count(*) FROM pg_proc WHERE proname = 'collect'", "0");
+}
+
+/// User operators (round 2, routines lane): CREATE / ALTER / DROP
+/// OPERATOR as DefineOperator and OperatorCreate do them (shells for
+/// commutators and negators, link checks, estimators), the lexer's
+/// operator names, binding by operand types, pg_operator rows and replay.
+fn operators() !void {
+    // A prefix operator over a built-in function; a binary one over a
+    // user function.
+    try run("CREATE OPERATOR @#@ (rightarg = int8, procedure = factorial)");
+    try expect("SELECT @#@ 24", "620448401733239439360000");
+    try expect("SELECT @#@ 5::int8, pg_typeof(@#@ 5)", "120|numeric");
+    try run("CREATE OPERATOR !=- (rightarg = int8, procedure = factorial)");
+    try expect("SELECT !=- 10", "3628800");
+    try expect("SELECT 2 !=/**/ 1, 2 !=/**/ 2", "t|f");
+    try expect("SELECT true<>-1 BETWEEN 1 AND 1, false<=-1 BETWEEN 1 AND 1", "t|t");
+    try run("CREATE FUNCTION opadd(int, int) RETURNS int AS 'SELECT $1 * 10 + $2' LANGUAGE sql IMMUTABLE");
+    try run("CREATE OPERATOR <+> (leftarg = int, rightarg = int, function = opadd)");
+    try expect("SELECT 4 <+> 2, '7' <+> 1, x <+> x FROM (VALUES (3)) v(x)", "42|71|33");
+    try failsWith("SELECT 1.5 <+> 2", error.UndefinedFunction, "operator does not exist: numeric <+> integer");
+    try failsWith("SELECT ###### 1", error.UndefinedFunction, "operator does not exist: ###### integer");
+    // DefineOperator's checks, in its order.
+    try failsWith("CREATE OPERATOR #%# (leftarg = int8, procedure = factorial)", error.InvalidFunctionDefinition, "operator right argument type must be specified");
+    try failsWith("CREATE OPERATOR #@%# (procedure = factorial)", error.InvalidFunctionDefinition, "operator argument types must be specified");
+    try failsWith("CREATE OPERATOR #@%# (rightarg = int8)", error.InvalidFunctionDefinition, "operator function must be specified");
+    try failsWith("CREATE OPERATOR #*# (leftarg = SETOF int8, procedure = factorial)", error.InvalidFunctionDefinition, "SETOF type not allowed for operator argument");
+    try failsWith("CREATE OPERATOR #*# (rightarg = int4, procedure = factorial)", error.UndefinedFunction, "function factorial(integer) does not exist");
+    try failsWith("CREATE OPERATOR => (rightarg = int8, procedure = factorial)", error.Syntax, "syntax error at or near \"=>\"");
+    try failsWith("CREATE OPERATOR @#@ (rightarg = int8, procedure = factorial)", error.DuplicateFunction, "operator @#@ already exists");
+    try failsWith("CREATE OPERATOR === (leftarg = integer, rightarg = integer, procedure = int4eq, negator = ===)", error.InvalidFunctionDefinition, "operator cannot be its own negator");
+    try failsWith("CREATE OPERATOR === (leftarg = integer, rightarg = integer, procedure = int4eq, commutator = <<)", error.InvalidFunctionDefinition, "commutator operator << does not return the same data type as operator ===");
+    try failsWith("CREATE OPERATOR === (leftarg = integer, rightarg = integer, procedure = int4eq, commutator = =)", error.InvalidFunctionDefinition, "commutator operator = is already the commutator of operator =");
+    try failsWith("CREATE OPERATOR === (leftarg = integer, rightarg = integer, procedure = int4eq, negator = <>)", error.InvalidFunctionDefinition, "negator operator <> is already the negator of operator =");
+    try failsWith("CREATE OPERATOR === (leftarg = integer, rightarg = integer, procedure = int4pl, negator = !===)", error.InvalidFunctionDefinition, "only boolean operators can have negators");
+    try failsWith("CREATE OPERATOR === (leftarg = integer, rightarg = integer, procedure = int4eq, restrict = eqjoinsel)", error.UndefinedFunction, "function eqjoinsel(internal, oid, internal, integer) does not exist");
+    try failsWith("CREATE OPERATOR === (rightarg = integer, procedure = int4um, hashes)", error.InvalidFunctionDefinition, "only binary operators can hash");
+    // Shells: a negator not yet defined, then filled in with its links.
+    try run("CREATE FUNCTION fn_op2(boolean, boolean) RETURNS boolean AS 'SELECT $1 = $2' LANGUAGE sql IMMUTABLE");
+    try run("CREATE OPERATOR ===== (LEFTARG = boolean, RIGHTARG = boolean, PROCEDURE = fn_op2, COMMUTATOR = =====, NEGATOR = !====, RESTRICT = contsel, JOIN = contjoinsel, SORT1, HASHES, MERGES)");
+    try expect("SELECT oprname, oprcode::text, oprresult::regtype::text, oprcom = oid, oprnegate <> 0 FROM pg_operator WHERE oprname IN ('=====', '!====') ORDER BY 1",
+        "!====|-|-|f|t;=====|fn_op2|boolean|t|t");
+    try expect("SELECT oprname, oprcanmerge, oprcanhash, oprrest::text, oprjoin::text FROM pg_operator WHERE oprname IN ('=====', '!====') ORDER BY 1",
+        "!====|f|f|-|-;=====|t|t|contsel|contjoinsel");
+    try expect("SELECT o.oprname FROM pg_operator o JOIN pg_operator n ON o.oprnegate = n.oid WHERE n.oprname = '====='", "!====");
+    try failsWith("SELECT true !==== false", error.UndefinedFunction, "operator is only a shell: boolean !==== boolean");
+    try run("CREATE OPERATOR !==== (LEFTARG = boolean, RIGHTARG = boolean, PROCEDURE = fn_op2, COMMUTATOR = !====)");
+    try expect("SELECT oprname, oprcode::text, oprcom = oid FROM pg_operator WHERE oprname IN ('=====', '!====') ORDER BY 1", "!====|fn_op2|t;=====|fn_op2|t");
+    try expect("SELECT count(*) FROM pg_operator a JOIN pg_operator b ON a.oprnegate = b.oid AND b.oprnegate = a.oid WHERE a.oprname IN ('=====', '!====')", "2");
+    try expect("SELECT true ===== true, true !==== false", "t|f");
+    try failsWith("CREATE OPERATOR =====!!! (leftarg = boolean, rightarg = boolean, procedure = fn_op2, negator = =====)", error.InvalidFunctionDefinition, "negator operator ===== is already the negator of operator !====");
+    // ALTER OPERATOR.
+    try run("ALTER OPERATOR <+> (int, int) SET (RESTRICT = NONE)");
+    try failsWith("ALTER OPERATOR <+> (int, int) SET (leftarg = int8)", error.Syntax, "operator attribute \"leftarg\" cannot be changed");
+    try failsWith("ALTER OPERATOR <+> (int, int) SET (wrong = 1)", error.Syntax, "operator attribute \"wrong\" not recognized");
+    try failsWith("ALTER OPERATOR <+> (int, int) SET (HASHES)", error.InvalidFunctionDefinition, "only boolean operators can hash");
+    try failsWith("ALTER OPERATOR <+> (int, int8) SET (RESTRICT = NONE)", error.UndefinedFunction, "operator does not exist: integer <+> bigint");
+    try run("ALTER OPERATOR ===== (boolean, boolean) SET (RESTRICT = eqsel, JOIN = eqjoinsel)");
+    try expect("SELECT oprrest::text, oprjoin::text FROM pg_operator WHERE oprname = '====='", "eqsel|eqjoinsel");
+    try failsWith("ALTER OPERATOR ===== (boolean, boolean) SET (MERGES = false)", error.InvalidFunctionDefinition, "operator attribute \"merges\" cannot be changed if it has already been set");
+    try run("CREATE SCHEMA opschema");
+    try run("ALTER OPERATOR <+> (int, int) SET SCHEMA opschema");
+    try failsWith("SELECT 4 <+> 2", error.UndefinedFunction, "operator does not exist: integer <+> integer");
+    try expect("SELECT 4 OPERATOR(opschema.<+>) 2", "42");
+    try failsWith("SELECT 4 OPERATOR(public.<+>) 2", error.UndefinedFunction, "operator does not exist: integer <+> integer");
+    try run("ALTER OPERATOR opschema.<+> (int, int) SET SCHEMA public");
+    try expect("SELECT 4 <+> 2", "42");
+    // COMMENT ON OPERATOR resolves the signature as DROP does.
+    try failsWith("COMMENT ON OPERATOR ###### (NONE, int4) IS 'bad prefix'", error.UndefinedFunction, "operator does not exist: ###### integer");
+    try failsWith("COMMENT ON OPERATOR ###### (int4, NONE) IS 'bad postfix'", error.Syntax, "postfix operators are not supported");
+    try failsWith("COMMENT ON OPERATOR ###### (int4, int8) IS 'bad infix'", error.UndefinedFunction, "operator does not exist: integer ###### bigint");
+    try run("COMMENT ON OPERATOR @#@ (NONE, int8) IS 'factorial, prefix'");
+    // User operators only: initdb describes built-in ones too (r7 psqlmisc lane).
+    try expect("SELECT d.description FROM pg_description d JOIN pg_operator o ON d.objoid = o.oid WHERE d.classoid = 2617 AND o.oid >= 16384", "factorial, prefix");
+    // DROP OPERATOR clears the links that point at it.
+    try failsWith("DROP OPERATOR ###### (NONE, int4)", error.UndefinedFunction, "operator does not exist: ###### integer");
+    try failsWith("DROP OPERATOR ###### (int4, NONE)", error.Syntax, "postfix operators are not supported");
+    try failsWith("DROP OPERATOR ###### (int4, int8)", error.UndefinedFunction, "operator does not exist: integer ###### bigint");
+    try run("DROP OPERATOR IF EXISTS ###### (int4, int8)");
+    try failsWith("DROP OPERATOR = (int4, int4)", error.DependentObjects, "cannot drop operator =(integer,integer) because it is required by the database system");
+    try failsWith("DROP FUNCTION opadd(int, int)", error.DependentObjects, "cannot drop function opadd(integer,integer) because other objects depend on it");
+    try run("CREATE FUNCTION opmul(int, int) RETURNS int AS 'SELECT $1 * $2' LANGUAGE sql");
+    try run("CREATE OPERATOR <*> (leftarg = int, rightarg = int, function = opmul)");
+    try run("DROP FUNCTION opmul(int, int) CASCADE");
+    try failsWith("SELECT 2 <*> 3", error.UndefinedFunction, "operator does not exist: integer <*> integer");
+    try run("DROP OPERATOR !==== (boolean, boolean)");
+    try expect("SELECT oprcom <> 0, oprnegate FROM pg_operator WHERE oprname = '====='", "t|0");
+    try expect("SELECT count(*) FROM pg_operator WHERE oid >= 16384 AND (oprnegate <> 0 OR oprname = '!====')", "0");
+    // Leave the shared catalog as it was.
+    for ([_][]const u8{ "DROP OPERATOR ===== (boolean, boolean)", "DROP OPERATOR <+> (int, int)", "DROP OPERATOR @#@ (NONE, int8)", "DROP OPERATOR !=- (NONE, int8)",
+        "DROP FUNCTION fn_op2(boolean, boolean)", "DROP FUNCTION opadd(int, int)", "DROP SCHEMA opschema" }) |text| try run(text);
+    try expect("SELECT count(*) FROM pg_operator WHERE oid >= 16384", "0");
+    try expect("SELECT count(*) FROM pg_description WHERE classoid = 2617 AND objoid >= 16384", "0");
+}
+
+/// ALTER OPERATOR FAMILY ... ADD / DROP (round 2, routines lane):
+/// AlterOpFamilyAdd / AlterOpFamilyDrop with assignOperTypes,
+/// assignProcTypes and addFamilyMember's checks; members are pg_amop /
+/// pg_amproc rows that go with their family.
+fn opFamilyMembers() !void {
+    try run("CREATE OPERATOR FAMILY of4 USING btree");
+    try run("ALTER OPERATOR FAMILY of4 USING btree ADD OPERATOR 1 < (int4, int2), OPERATOR 2 <= (int4, int2), OPERATOR 3 = (int4, int2), OPERATOR 4 >= (int4, int2), OPERATOR 5 > (int4, int2), FUNCTION 1 btint42cmp(int4, int2)");
+    try expect("SELECT amopstrategy, amoplefttype::regtype::text, amoprighttype::regtype::text, amoppurpose FROM pg_amop WHERE amopfamily = (SELECT oid FROM pg_opfamily WHERE opfname = 'of4') ORDER BY 1",
+        "1|integer|smallint|s;2|integer|smallint|s;3|integer|smallint|s;4|integer|smallint|s;5|integer|smallint|s");
+    try expect("SELECT oprname FROM pg_operator WHERE oid IN (SELECT amopopr FROM pg_amop WHERE amopfamily = (SELECT oid FROM pg_opfamily WHERE opfname = 'of4')) AND oprleft = 23 AND oprright = 21 ORDER BY 1",
+        "<;<=;=;>;>=");
+    try expect("SELECT amprocnum, amproc::text, amproclefttype::regtype::text, amprocrighttype::regtype::text FROM pg_amproc WHERE amprocfamily = (SELECT oid FROM pg_opfamily WHERE opfname = 'of4')", "1|btint42cmp|integer|smallint");
+    try failsWith("ALTER OPERATOR FAMILY of4 USING btree ADD OPERATOR 1 < (int4, int2)", error.DuplicateObject, "operator 1(integer,smallint) already exists in operator family \"of4\"");
+    try failsWith("ALTER OPERATOR FAMILY of4 USING btree ADD FUNCTION 1 btint42cmp(int4, int2)", error.DuplicateObject, "function 1(integer,smallint) already exists in operator family \"of4\"");
+    try failsWith("ALTER OPERATOR FAMILY of4 USING btree ADD FUNCTION 4 (int4, int2) btequalimage(oid)", error.InvalidObjectDefinition, "ordering equal image functions must not be cross-type");
+    try failsWith("ALTER OPERATOR FAMILY of4 USING btree ADD FUNCTION 6 (int4, int2) btint4skipsupport(internal)", error.InvalidObjectDefinition, "btree skip support functions must not be cross-type");
+    try run("ALTER OPERATOR FAMILY of4 USING btree ADD FUNCTION 4 (int4) btequalimage(oid)");
+    try run("ALTER OPERATOR FAMILY of4 USING btree DROP OPERATOR 1 (int4, int2), OPERATOR 2 (int4, int2), FUNCTION 1 (int4, int2)");
+    try expect("SELECT count(*) FROM pg_amop WHERE amopfamily = (SELECT oid FROM pg_opfamily WHERE opfname = 'of4')", "3");
+    try failsWith("ALTER OPERATOR FAMILY of4 USING btree DROP OPERATOR 1 (int4, int2)", error.UndefinedObject, "operator 1(integer,smallint) does not exist in operator family \"of4\"");
+    try failsWith("ALTER OPERATOR FAMILY of4 USING btree DROP FUNCTION 2 (int4, int4)", error.UndefinedObject, "function 2(integer,integer) does not exist in operator family \"of4\"");
+    try failsWith("ALTER OPERATOR FAMILY of4 USING btree DROP OPERATOR 1 (int4, int2, int8)", error.Syntax, "one or two argument types must be specified");
+    // AlterOpFamily's checks, in its order.
+    try failsWith("ALTER OPERATOR FAMILY of4 USING nosuch ADD OPERATOR 1 < (int4, int2)", error.UndefinedObject, "access method \"nosuch\" does not exist");
+    try failsWith("ALTER OPERATOR FAMILY of9 USING btree ADD OPERATOR 1 < (int4, int2)", error.UndefinedObject, "operator family \"of9\" does not exist for access method \"btree\"");
+    try failsWith("ALTER OPERATOR FAMILY of4 USING btree ADD OPERATOR 6 < (int4, int2)", error.InvalidObjectDefinition, "invalid operator number 6, must be between 1 and 5");
+    try failsWith("ALTER OPERATOR FAMILY of4 USING btree ADD OPERATOR 0 < (int4, int2)", error.InvalidObjectDefinition, "invalid operator number 0, must be between 1 and 5");
+    try failsWith("ALTER OPERATOR FAMILY of4 USING btree ADD OPERATOR 1 <", error.Syntax, "operator argument types must be specified in ALTER OPERATOR FAMILY");
+    try failsWith("ALTER OPERATOR FAMILY of4 USING btree ADD FUNCTION 7 btint42cmp(int4, int2)", error.InvalidObjectDefinition, "invalid function number 7, must be between 1 and 6");
+    try failsWith("ALTER OPERATOR FAMILY of4 USING btree ADD STORAGE int4", error.Syntax, "STORAGE cannot be specified in ALTER OPERATOR FAMILY");
+    try failsWith("ALTER OPERATOR FAMILY of4 USING btree ADD OPERATOR 1 < (int4, int4), OPERATOR 1 < (int4, int4)", error.InvalidObjectDefinition, "operator number 1 for (integer,integer) appears more than once");
+    try failsWith("ALTER OPERATOR FAMILY of4 USING btree ADD OPERATOR 1 < (int4, int4) FOR ORDER BY float_ops", error.InvalidObjectDefinition, "access method \"btree\" does not support ordering operators");
+    try failsWith("ALTER OPERATOR FAMILY of4 USING btree ADD OPERATOR 1 + (int4, int4)", error.InvalidObjectDefinition, "index search operators must return boolean");
+    try failsWith("ALTER OPERATOR FAMILY of4 USING btree ADD FUNCTION 5 (int4) btint42cmp(int4, int2)", error.InvalidObjectDefinition, "invalid operator class options parsing function");
+    try failsWith("ALTER OPERATOR FAMILY of4 USING btree ADD FUNCTION 5 (int4, int2) btint42cmp(int4, int2)", error.InvalidObjectDefinition, "left and right associated data types for operator class options parsing functions must match");
+    // assignProcTypes for btree and hash; gist needs explicit types.
+    try run("CREATE FUNCTION fn_of12(int4, int2) RETURNS bigint AS 'SELECT NULL::bigint' LANGUAGE sql");
+    try run("CREATE FUNCTION fn_of14(int4) RETURNS int AS 'SELECT 0' LANGUAGE sql");
+    try failsWith("ALTER OPERATOR FAMILY of4 USING btree ADD FUNCTION 1 fn_of12(int4, int2)", error.InvalidObjectDefinition, "ordering comparison functions must return integer");
+    try failsWith("ALTER OPERATOR FAMILY of4 USING btree ADD FUNCTION 1 fn_of14(int4)", error.InvalidObjectDefinition, "ordering comparison functions must have two arguments");
+    try run("CREATE OPERATOR FAMILY of13 USING hash");
+    try failsWith("ALTER OPERATOR FAMILY of13 USING hash ADD FUNCTION 1 fn_of12(int4, int2)", error.InvalidObjectDefinition, "hash function 1 must have one argument");
+    try run("ALTER OPERATOR FAMILY of13 USING hash ADD FUNCTION 1 fn_of14(int4)");
+    try expect("SELECT amproclefttype::regtype::text, amprocrighttype::regtype::text FROM pg_amproc WHERE amprocfamily = (SELECT oid FROM pg_opfamily WHERE opfname = 'of13')", "integer|integer");
+    try run("CREATE OPERATOR FAMILY of16 USING gist");
+    try failsWith("ALTER OPERATOR FAMILY of16 USING gist ADD FUNCTION 1 btint42cmp(int4, int2)", error.InvalidObjectDefinition, "associated data types must be specified for index support function");
+    try run("ALTER OPERATOR FAMILY of16 USING gist ADD OPERATOR 1 < (int4, int4) FOR ORDER BY float_ops");
+    try expect("SELECT amoppurpose, amopsortfamily, amopmethod FROM pg_amop WHERE amopfamily = (SELECT oid FROM pg_opfamily WHERE opfname = 'of16')", "o|1970|783");
+    try run("ALTER OPERATOR FAMILY of16 USING gist DROP OPERATOR 1 (int4, int4)");
+    // Only superusers alter families.
+    try run("CREATE ROLE of_user NOSUPERUSER");
+    try run("SET ROLE of_user");
+    try failsWith("ALTER OPERATOR FAMILY of4 USING btree ADD OPERATOR 1 < (int4, int2)", error.InsufficientPrivilege, "must be superuser to alter an operator family");
+    try run("RESET ROLE");
+    // Members go with their family.
+    for ([_][]const u8{ "DROP OPERATOR FAMILY of4 USING btree", "DROP OPERATOR FAMILY of13 USING hash", "DROP OPERATOR FAMILY of16 USING gist",
+        "DROP FUNCTION fn_of12(int4, int2)", "DROP FUNCTION fn_of14(int4)", "DROP ROLE of_user" }) |text| try run(text);
+    try expect("SELECT count(*) FROM pg_amop WHERE oid >= 16384", "0");
+    try expect("SELECT count(*) FROM pg_amproc", "0");
+}
+
+/// User aggregates as window functions (round 2, routines lane):
+/// nodeWindowAgg.c's eval_windowaggregates over the frame rows, with the
+/// moving-aggregate functions (msfunc / minvfunc / mfinalfunc) when the
+/// frame head moves and the inputs are not volatile.
+fn windowAggregates() !void {
+    try run("CREATE FUNCTION wlog_s(text, anyelement) RETURNS text AS $$ SELECT COALESCE($1, '') || '*' || quote_nullable($2) $$ LANGUAGE sql IMMUTABLE");
+    try run("CREATE FUNCTION wlog_ms(text, anyelement) RETURNS text AS $$ SELECT COALESCE($1, '') || '+' || quote_nullable($2) $$ LANGUAGE sql IMMUTABLE");
+    try run("CREATE FUNCTION wlog_mi(text, anyelement) RETURNS text AS $$ SELECT $1 || '-' || quote_nullable($2) $$ LANGUAGE sql IMMUTABLE");
+    try run("CREATE AGGREGATE wlog (anyelement) (stype = text, sfunc = wlog_s, mstype = text, msfunc = wlog_ms, minvfunc = wlog_mi)");
+    try run("CREATE AGGREGATE wlog_init (anyelement) (stype = text, sfunc = wlog_s, mstype = text, msfunc = wlog_ms, minvfunc = wlog_mi, initcond = 'I', minitcond = 'MI')");
+    try run("CREATE FUNCTION wlog_ss(text, anyelement) RETURNS text AS $$ SELECT $1 || '*' || quote_nullable($2) $$ LANGUAGE sql STRICT IMMUTABLE");
+    try run("CREATE FUNCTION wlog_mss(text, anyelement) RETURNS text AS $$ SELECT $1 || '+' || quote_nullable($2) $$ LANGUAGE sql STRICT IMMUTABLE");
+    try run("CREATE FUNCTION wlog_mis(text, anyelement) RETURNS text AS $$ SELECT $1 || '-' || quote_nullable($2) $$ LANGUAGE sql STRICT IMMUTABLE");
+    try run("CREATE AGGREGATE wlog_strict (text) (stype = text, sfunc = wlog_ss, mstype = text, msfunc = wlog_mss, minvfunc = wlog_mis)");
+    try run("CREATE AGGREGATE wlog_strict_init (anyelement) (stype = text, sfunc = wlog_ss, mstype = text, msfunc = wlog_mss, minvfunc = wlog_mis, initcond = 'I', minitcond = 'MI')");
+    const data = " FROM (VALUES (1, 1, NULL), (1, 2, 'a'), (1, 3, 'b'), (1, 4, NULL), (1, 5, NULL), (1, 6, 'c'), (2, 1, NULL), (2, 2, 'x'), (3, 1, 'z')) AS t(p, i, v) WINDOW w AS (PARTITION BY p ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY p, i";
+    // Moving mode: the inverse transition removes the row leaving the
+    // frame; a strict aggregate whose last value leaves restarts.
+    try expect("SELECT wlog(v) OVER w, wlog_init(v) OVER w" ++ data,
+        "+NULL|MI+NULL;+NULL+'a'|MI+NULL+'a';+NULL+'a'-NULL+'b'|MI+NULL+'a'-NULL+'b';+NULL+'a'-NULL+'b'-'a'+NULL|MI+NULL+'a'-NULL+'b'-'a'+NULL;" ++
+            "+NULL+'a'-NULL+'b'-'a'+NULL-'b'+NULL|MI+NULL+'a'-NULL+'b'-'a'+NULL-'b'+NULL;+NULL+'a'-NULL+'b'-'a'+NULL-'b'+NULL-NULL+'c'|MI+NULL+'a'-NULL+'b'-'a'+NULL-'b'+NULL-NULL+'c';" ++
+            "+NULL|MI+NULL;+NULL+'x'|MI+NULL+'x';+'z'|MI+'z'");
+    try expect("SELECT wlog_strict(v::text) OVER w, wlog_strict_init(v) OVER w" ++ data,
+        "NULL|MI;a|MI+'a';a+'b'|MI+'a'+'b';a+'b'-'a'|MI+'a'+'b'-'a';NULL|MI;c|MI+'c';NULL|MI;x|MI+'x';z|MI+'z'");
+    // FILTER applies to the added and the removed rows alike.
+    try expect("SELECT wlog(v) FILTER (WHERE f) OVER w, wlog_strict(v::text) FILTER (WHERE f) OVER w FROM (VALUES (1, 1, true, NULL), (1, 2, false, 'a'), (1, 3, true, 'b'), (1, 4, false, NULL), (1, 5, false, NULL)) AS t(p, i, f, v) WINDOW w AS (PARTITION BY p ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY i",
+        "+NULL|NULL;+NULL|NULL;+'b'|b;+'b'|b;NULL|NULL");
+    // Volatile inputs, a frame head that never moves and frames that do
+    // not overlap use the plain transition function.
+    const abc = " FROM (VALUES (1, 'a'), (2, 'b'), (3, 'c')) AS t(i, v) ";
+    try expect("SELECT wlog_strict(v::text) OVER w" ++ abc ++ "WINDOW w AS (ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY i", "a;a+'b';a+'b'-'a'+'c'");
+    try expect("SELECT wlog_strict(v::text || CASE WHEN random() < 0 THEN '?' ELSE '' END) OVER w" ++ abc ++ "WINDOW w AS (ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY i", "a;a*'b';b*'c'");
+    try expect("SELECT wlog_strict(v::text) OVER (ORDER BY i)" ++ abc ++ "ORDER BY i", "a;a*'b';a*'b'*'c'");
+    try expect("SELECT wlog_strict(v::text) OVER ()" ++ abc ++ "ORDER BY i", "a*'b'*'c';a*'b'*'c';a*'b'*'c'");
+    try expect("SELECT wlog_strict(v::text) OVER (ORDER BY i ROWS BETWEEN CURRENT ROW AND CURRENT ROW)" ++ abc ++ "ORDER BY i", "a;b;c");
+    // An exclusion restarts every frame.
+    try expect("SELECT wlog_strict(v::text) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW)" ++ abc ++ "ORDER BY i", "b;a+'c';b");
+    // A plain aggregate with no moving functions, and a final function.
+    try run("CREATE FUNCTION wsum_s(int8, int4) RETURNS int8 AS $$ SELECT $1 + $2 $$ LANGUAGE sql IMMUTABLE");
+    try run("CREATE FUNCTION wsum_final(int8) RETURNS text AS $$ SELECT 'total ' || $1 $$ LANGUAGE sql IMMUTABLE");
+    try run("CREATE AGGREGATE wsum (int4) (stype = int8, sfunc = wsum_s, finalfunc = wsum_final, initcond = '0')");
+    try expect("SELECT i, wsum(i) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING), wsum(i) OVER (PARTITION BY i % 2)  FROM generate_series(1, 4) i ORDER BY i",
+        "1|total 3|total 4;2|total 6|total 6;3|total 9|total 4;4|total 7|total 6");
+    // A final function that modifies its state cannot run as a window
+    // function (0A000).
+    try run("CREATE AGGREGATE wsum_rw (int4) (stype = int8, sfunc = wsum_s, finalfunc = wsum_final, finalfunc_modify = read_write)");
+    try failsWith("SELECT wsum_rw(i) OVER () FROM generate_series(1, 2) i", error.UnsupportedStatement, "aggregate function wsum_rw(integer) does not support use as a window function");
+    // A moving transition function must not return NULL (22004).
+    try run("CREATE FUNCTION wnull_ms(int8, int4) RETURNS int8 AS $$ SELECT NULL::int8 $$ LANGUAGE sql IMMUTABLE");
+    try run("CREATE FUNCTION wnull_mi(int8, int4) RETURNS int8 AS $$ SELECT $1 - $2 $$ LANGUAGE sql IMMUTABLE");
+    try run("CREATE AGGREGATE wnull (int4) (stype = int8, sfunc = wsum_s, mstype = int8, msfunc = wnull_ms, minvfunc = wnull_mi, minitcond = '0')");
+    try failsWith("SELECT wnull(i) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM generate_series(1, 2) i", error.NullValueNotAllowed, "moving-aggregate transition function must not return null");
+    for ([_][]const u8{ "DROP AGGREGATE wlog(anyelement)", "DROP AGGREGATE wlog_init(anyelement)", "DROP AGGREGATE wlog_strict(text)", "DROP AGGREGATE wlog_strict_init(anyelement)",
+        "DROP AGGREGATE wsum(int4)", "DROP AGGREGATE wsum_rw(int4)", "DROP AGGREGATE wnull(int4)",
+        "DROP FUNCTION wlog_s(text, anyelement)", "DROP FUNCTION wlog_ms(text, anyelement)", "DROP FUNCTION wlog_mi(text, anyelement)",
+        "DROP FUNCTION wlog_ss(text, anyelement)", "DROP FUNCTION wlog_mss(text, anyelement)", "DROP FUNCTION wlog_mis(text, anyelement)",
+        "DROP FUNCTION wsum_final(int8)", "DROP FUNCTION wsum_s(int8, int4)", "DROP FUNCTION wnull_ms(int8, int4)", "DROP FUNCTION wnull_mi(int8, int4)" }) |text| try run(text);
+}
+
+/// Reg type parameters, OUT parameters and results (round 15, plpgsql
+/// lane; truncate.sql tp_chk_data, plpgsql.sql current_function): OIDs
+/// that print as their objects, as in PostgreSQL 18.7.
+fn regTypeSignatures() !void {
+    try run("CREATE TABLE rt_tab (a int)");
+    try run("INSERT INTO rt_tab VALUES (2), (1)");
+    try run("CREATE FUNCTION rt_chk(OUT tb regclass, OUT v int) RETURNS SETOF record LANGUAGE plpgsql AS $$BEGIN RETURN QUERY SELECT r.tableoid::regclass, r.a FROM rt_tab r ORDER BY 2; END$$");
+    try expect("SELECT tb::text, v FROM rt_chk()", "rt_tab|1;rt_tab|2");
+    try run("CREATE FUNCTION rt_cur(text) RETURNS regprocedure AS $$DECLARE f regprocedure; BEGIN GET DIAGNOSTICS f = pg_routine_oid; RETURN f; END$$ LANGUAGE plpgsql");
+    try expect("SELECT rt_cur('foo')::text", "rt_cur(text)");
+    try expect("SELECT prorettype::regtype::text FROM pg_proc WHERE proname = 'rt_cur'", "regprocedure");
+    try run("CREATE FUNCTION rt_rel(r regclass) RETURNS text LANGUAGE sql AS 'SELECT relname::text FROM pg_class WHERE oid = r'");
+    try expect("SELECT rt_rel('rt_tab')", "rt_tab");
+    try run("DROP FUNCTION rt_rel(regclass), rt_cur(text), rt_chk()");
+    try run("DROP TABLE rt_tab");
+}
+
+/// A select-list call of a function with several OUT parameters
+/// (RETURNS TABLE): a set of records whose fields `(f()).*` and `(f()).y`
+/// select (round 15, plpgsql lane; polymorphism.sql dfunc), as in
+/// PostgreSQL 18.7.
+fn recordSetCalls() !void {
+    try run("CREATE FUNCTION rs_sql(a int, b int, c int = 0) RETURNS TABLE (x int, y int, z int) AS $$ SELECT $1, $2, $3 $$ LANGUAGE sql");
+    try expect("SELECT (rs_sql(1, 2)).*", "1|2|0");
+    try expect("SELECT (rs_sql(1, 2, 3)).y", "2");
+    try expect("SELECT rs_sql(4, 5)", "(4,5,0)");
+    try run("CREATE FUNCTION rs_pl(n int) RETURNS TABLE (i int, sq int) LANGUAGE plpgsql AS $$BEGIN FOR k IN 1..n LOOP i := k; sq := k * k; RETURN NEXT; END LOOP; END$$");
+    try expect("SELECT (rs_pl(3)).*", "1|1;2|4;3|9");
+    try run("DROP FUNCTION rs_sql(int, int, int), rs_pl(int)");
+}
+
+/// SQL procedures' outputs (create_procedure.sql ptest4b / ptest4c) and
+/// array_larger as an aggregate's state function (polymorphism.sql
+/// array_larger_accum), as in PostgreSQL 18.7 (round 15, plpgsql lane).
+fn sqlProcedureOutputs() !void {
+    try run("CREATE PROCEDURE pt4a(INOUT a int, INOUT b int) LANGUAGE SQL AS $$SELECT 1, 2$$");
+    try runRows("CALL pt4a(NULL, NULL)", "1|2");
+    try failsWith("CREATE PROCEDURE pt4b(INOUT b int, INOUT a int) LANGUAGE SQL AS $$CALL pt4a(a, b)$$", error.UnsupportedStatement, "calling procedures with output arguments is not supported in SQL functions");
+    try run("CREATE TYPE pt4_pair AS (q1 int8, q2 int8)");
+    try run("CREATE PROCEDURE pt4c(INOUT comp pt4_pair) LANGUAGE SQL AS $$SELECT ROW(1, 2)$$");
+    try runRows("CALL pt4c(NULL)", "(1,2)");
+    try run("DROP PROCEDURE pt4a, pt4c");
+    try run("DROP TYPE pt4_pair");
+    try run("CREATE AGGREGATE al_accum(anyarray) (sfunc = array_larger, stype = anyarray, initcond = '{}')");
+    try expect("SELECT al_accum(i)::text FROM (VALUES (ARRAY[1, 2]), (ARRAY[3, 4])) AS t(i)", "{3,4}");
+    try run("DROP AGGREGATE al_accum(anyarray)");
+}
+
+fn fixedClock() ?i64 {
+    return 850735620123456;
+}
+
+// A user aggregate whose routine slot is past 255 (polymorphism.sql in the
+// full suite, round 16): the slot is 16 bits in the plan, so the aggregate
+// still calls its own support function, grouped and as a window. More than
+// 255 routines need 16-bit write-set slots (tables > 256), as RamSQL has.
+const ManyDB = sql.Database(.{ .tables = 257, .columns = 4, .rows_per_table = 8, .text_bytes = 128, .expr_nodes = 1024, .routines = 300 });
+var many_db: ManyDB = .{};
+var many_result: ManyDB.Result = .{};
+fn manyRoutineAggregates() !void {
+    var text: [128]u8 = undefined;
+    for (0..270) |index| {
+        const create_text = try std.fmt.bufPrint(&text, "CREATE FUNCTION filler{d}(int) RETURNS int AS 'SELECT $1' LANGUAGE sql", .{index});
+        try many_db.execute(create_text, &many_result);
+    }
+    try many_db.execute("CREATE AGGREGATE late_accum(anyarray) (sfunc = array_larger, stype = anyarray, initcond = '{}')", &many_result);
+    const cases = [_][2][]const u8{
+        .{ "SELECT late_accum(i)::text FROM (VALUES (ARRAY[1, 2]), (ARRAY[3, 4])) AS t(i)", "{3,4}" },
+        .{ "SELECT late_accum(i) OVER (ORDER BY i)::text FROM (VALUES (ARRAY[1, 2]), (ARRAY[3, 4])) AS t(i) ORDER BY 1 DESC LIMIT 1", "{3,4}" },
+    };
+    for (cases) |item| {
+        many_db.execute(item[0], &many_result) catch |err| {
+            std.debug.print("{s}: {s}\n", .{ item[0], @errorName(err) });
+            return err;
+        };
+        if (many_result.row_count != 1) return error.RoutinesContractFailed;
+        var buffer: [ManyDB.Io.format_bytes]u8 = undefined;
+        const cell = &many_result.row(0)[0];
+        const got = if (cell.* == .null_value) "NULL" else try ManyDB.Io.format(cell, false, &many_db.session, &buffer);
+        if (!std.mem.eql(u8, got, item[1])) {
+            std.debug.print("{s}: got {s} want {s}\n", .{ item[0], got, item[1] });
+            return error.RoutinesContractFailed;
+        }
+    }
+}
+
 pub fn main() !void {
     try diagnostics();
     try schemas();
@@ -616,5 +1119,118 @@ pub fn main() !void {
     try definers();
     try setFunctions();
     try transactionControl();
+    try polymorphism();
+    try aggregates();
+    try operators();
+    try opFamilyMembers();
+    try windowAggregates();
+    try regTypeSignatures();
+    try recordSetCalls();
+    try sqlProcedureOutputs();
+    try manyRoutineAggregates();
+    // ROWS FROM with one function is that function in FROM (round 2).
+    try expect("SELECT * FROM ROWS FROM (generate_series(1, 3)) WITH ORDINALITY AS t(v, o)", "1|1;2|2;3|3");
+    // Several functions zip their rows, the shorter NULL-padded.
+    try expect("SELECT * FROM ROWS FROM (generate_series(1, 2), generate_series(10, 13)) WITH ORDINALITY AS t(a, b, o)", "1|10|1;2|11|2;NULL|12|3;NULL|13|4");
+    // Set-returning calls outside a select list name their clause (tsrf).
+    try failsWith("UPDATE tc SET v = generate_series(4, 9)", error.UnsupportedStatement, "set-returning functions are not allowed in UPDATE");
+    try failsWith("INSERT INTO tc VALUES (1) RETURNING generate_series(1, 3)", error.UnsupportedStatement, "set-returning functions are not allowed in RETURNING");
+    try failsWith("VALUES (1, generate_series(1, 2))", error.UnsupportedStatement, "set-returning functions are not allowed in VALUES");
+    try failsWith("SELECT 1 LIMIT generate_series(1, 3)", error.UnsupportedStatement, "set-returning functions are not allowed in LIMIT");
+    try failsWith("SELECT 1 OFFSET generate_series(1, 3)", error.UnsupportedStatement, "set-returning functions are not allowed in OFFSET");
+    try failsWith("SELECT * FROM generate_series(1, generate_series(1, 3))", error.UnsupportedStatement, "set-returning functions must appear at top level of FROM");
+    try expect("SELECT 1 LIMIT (SELECT count(*) FROM (SELECT generate_series(1, 3)) s)", "1");
+    // User ordered-set / hypothetical aggregates over orderedsetaggs.c's
+    // support functions run as those algorithms.
+    try run("CREATE AGGREGATE my_percentile_disc(float8 ORDER BY anyelement) (stype = internal, sfunc = ordered_set_transition, finalfunc = percentile_disc_final, finalfunc_extra = true, finalfunc_modify = read_write)");
+    try run("CREATE AGGREGATE my_rank(VARIADIC \"any\" ORDER BY VARIADIC \"any\") (stype = internal, sfunc = ordered_set_transition_multi, finalfunc = rank_final, finalfunc_extra = true, hypothetical)");
+    try expect("SELECT my_rank(3) WITHIN GROUP (ORDER BY x) FROM (VALUES (1), (1), (2), (2), (3), (3), (4)) v(x)", "5");
+    try expect("SELECT my_percentile_disc(0.5) WITHIN GROUP (ORDER BY x) FROM generate_series(1, 10) x", "5");
+    try expect("SELECT g, my_percentile_disc(0.25) WITHIN GROUP (ORDER BY x DESC) FROM generate_series(1, 8) x, (VALUES (1), (2)) v(g) GROUP BY g ORDER BY g", "1|7;2|7");
+    try failsWith("SELECT my_rank(3) FROM (VALUES (1)) v(x)", error.WrongObjectType, "WITHIN GROUP is required for ordered-set aggregate my_rank");
+    try run("DROP AGGREGATE my_rank(VARIADIC \"any\" ORDER BY VARIADIC \"any\")");
+    try run("DROP AGGREGATE my_percentile_disc(float8 ORDER BY anyelement)");
+    try failsWith("SELECT 1 WHERE generate_series(1, 2) > 1", error.UnsupportedStatement, "set-returning functions are not allowed in WHERE");
+    try failsWith("SELECT 1 HAVING generate_series(1, 2) > 1", error.UnsupportedStatement, "set-returning functions are not allowed in HAVING");
+    try expect("SELECT 1 WHERE EXISTS (SELECT generate_series(1, 2))", "1");
+    try failsWith("SELECT 1 FROM (VALUES (1)) a(x) JOIN (VALUES (2)) b(y) ON generate_series(1, 2) = x", error.UnsupportedStatement, "set-returning functions are not allowed in JOIN conditions");
+    try failsWith("SELECT x FROM (VALUES (1)) a(x) WHERE generate_series(1, 2) > x", error.UnsupportedStatement, "set-returning functions are not allowed in WHERE");
+    try expect("SELECT b, a FROM ROWS FROM (unnest(ARRAY['x', 'y', 'z']), generate_series(1, 2)) AS t(a, b) WHERE a <> 'x'", "2|y;NULL|z");
+    try expect("SELECT x, t.* FROM (VALUES (1), (2)) v(x), LATERAL ROWS FROM (generate_series(1, x), generate_series(5, 5)) AS t(a, b) ORDER BY 1, 2", "1|1|5;2|1|5;2|2|NULL");
+    // STRICT INTO: P0003 with exec_stmt_execsql's HINT; P0002 without.
+    try run("CREATE FUNCTION stricttest(n int) RETURNS int AS $$DECLARE x int; BEGIN SELECT a INTO STRICT x FROM generate_series(1, n) a; RETURN x; END$$ LANGUAGE plpgsql");
+    try failsWithHint("SELECT stricttest(2)", error.TooManyRows, "query returned more than one row", "Make sure the query returns a single row, or use LIMIT 1.");
+    try failsWith("SELECT stricttest(0)", error.NoDataFound, "query returned no rows");
+    try expect("SELECT stricttest(1)", "1");
+    try run("DROP FUNCTION stricttest(int)");
+    // plpgsql.print_strict_params and #print_strict_params: the DETAIL
+    // lists the variables the statement reads, or EXECUTE's USING values.
+    try run("SET plpgsql.print_strict_params TO true");
+    try run("CREATE FUNCTION strictp(n int) RETURNS int AS $$DECLARE x int; p1 int := 2; p3 text := 'it''s'; BEGIN SELECT a INTO STRICT x FROM generate_series(1, 3) a WHERE a > p1 + n OR p3 = 'x' /* p9 */; RETURN x; END$$ LANGUAGE plpgsql");
+    try failsWithDetail("SELECT strictp(5)", error.NoDataFound, "query returned no rows", "parameters: n = '5', p1 = '2', p3 = 'it''s'");
+    try failsWithDetail("SELECT strictp(-2)", error.TooManyRows, "query returned more than one row", "parameters: n = '-2', p1 = '2', p3 = 'it''s'");
+    try expect("SELECT strictp(0)", "3");
+    try run("CREATE FUNCTION strictq(n int) RETURNS int AS $$DECLARE x int; BEGIN EXECUTE 'SELECT a FROM generate_series(1, 3) a WHERE a > $1 AND $2 IS NULL' USING n, NULL::text INTO STRICT x; RETURN x; END$$ LANGUAGE plpgsql");
+    try failsWithDetail("SELECT strictq(1)", error.TooManyRows, "query returned more than one row", "parameters: $1 = '1', $2 = NULL");
+    try run("CREATE OR REPLACE FUNCTION strictq(n int) RETURNS int AS $$DECLARE x int; BEGIN SELECT a INTO STRICT x FROM generate_series(1, 3) a; RETURN x; END$$ LANGUAGE plpgsql");
+    try failsWithDetail("SELECT strictq(1)", error.TooManyRows, "query returned more than one row", "");
+    try run("CREATE OR REPLACE FUNCTION strictp(n int) RETURNS int AS $$\n-- the body's own choice\n#print_strict_params off\nDECLARE x int; BEGIN SELECT a INTO STRICT x FROM generate_series(1, 3) a WHERE a > n; RETURN x; END$$ LANGUAGE plpgsql");
+    try failsWithDetail("SELECT strictp(5)", error.NoDataFound, "query returned no rows", "");
+    try run("RESET plpgsql.print_strict_params");
+    try run("CREATE OR REPLACE FUNCTION strictp(n int) RETURNS int AS $$#print_strict_params on\nDECLARE x int; BEGIN SELECT a INTO STRICT x FROM generate_series(1, 3) a WHERE a > n; RETURN x; END$$ LANGUAGE plpgsql");
+    try failsWithDetail("SELECT strictp(5)", error.NoDataFound, "query returned no rows", "parameters: n = '5'");
+    try run("DROP FUNCTION strictp(int)");
+    try run("DROP FUNCTION strictq(int)");
+    // plpgsql.extra_warnings / extra_errors run-time checks.
+    try run("CREATE FUNCTION extrac(n int) RETURNS int AS $$DECLARE x int; y int; BEGIN SELECT v INTO x FROM generate_series(1, n) v; SELECT 1 INTO x, y; SELECT 1, 2, 3 INTO x, y; RETURN coalesce(y, 0) * 10 + x; END$$ LANGUAGE plpgsql");
+    try expect("SELECT extrac(2)", "21");
+    try run("SET plpgsql.extra_warnings TO 'too_many_rows'");
+    try expect("SELECT extrac(2)", "21");
+    try run("SET plpgsql.extra_errors TO 'too_many_rows'");
+    try failsWithHint("SELECT extrac(2)", error.TooManyRows, "query returned more than one row", "Make sure the query returns a single row, or use LIMIT 1.");
+    try expect("SELECT extrac(1)", "21");
+    try run("SET plpgsql.extra_errors TO 'strict_multi_assignment'");
+    try failsWithDetail("SELECT extrac(1)", error.TypeMismatch, "number of source and target fields in assignment does not match", "strict_multi_assignment check of extra_errors is active.");
+    try run("SET plpgsql.extra_errors TO 'none'");
+    try run("SET plpgsql.extra_warnings TO 'all'");
+    try expect("SELECT extrac(3)", "21");
+    try run("CREATE TYPE extrapair AS (a int, b int)");
+    try run("SET plpgsql.extra_errors TO 'all'");
+    try run("CREATE FUNCTION extrat(n int) RETURNS int AS $$DECLARE t extrapair; BEGIN IF n = 2 THEN SELECT 1, 2 INTO t; ELSE SELECT 1, 2, 3 INTO t; END IF; RETURN t.b; END$$ LANGUAGE plpgsql");
+    try expect("SELECT extrat(2)", "2");
+    try failsWith("SELECT extrat(3)", error.TypeMismatch, "number of source and target fields in assignment does not match");
+    try run("SET plpgsql.extra_errors TO 'shadowed_variables'");
+    try failsWith("CREATE FUNCTION shadowtest(f1 int) RETURNS boolean AS $$DECLARE f1 int; BEGIN RETURN 1; END$$ LANGUAGE plpgsql", error.DuplicateAlias, "variable \"f1\" shadows a previously defined variable");
+    {
+        // parser_errposition: the declaration's name in the statement.
+        const shadow = "CREATE FUNCTION shadowtest(f1 int) RETURNS boolean AS $$DECLARE f1 int; BEGIN RETURN 1; END$$ LANGUAGE plpgsql";
+        var result: DB.Result = .{};
+        if (db.execute(shadow, &result)) |_| return error.InvalidStatementAccepted else |err| {
+            const report = db.errorReport(err) orelse return error.ErrorNotDescribed;
+            try check(report.position == std.mem.indexOf(u8, shadow, "DECLARE f1").? + 8 + 1);
+        }
+    }
+    try failsWith("CREATE FUNCTION shadowtest() RETURNS void AS $$DECLARE f1 int; BEGIN DECLARE f1 int; BEGIN END; END$$ LANGUAGE plpgsql", error.DuplicateAlias, "variable \"f1\" shadows a previously defined variable");
+    try run("CREATE FUNCTION shadowtest() RETURNS void AS $$DECLARE f1 int; BEGIN DECLARE f2 int; BEGIN END; END$$ LANGUAGE plpgsql");
+    try run("DROP FUNCTION shadowtest()");
+    try run("SET plpgsql.extra_errors TO 'none'");
+    try run("SET plpgsql.extra_warnings TO 'shadowed_variables'");
+    try run("CREATE FUNCTION shadowtest(f1 int) RETURNS boolean AS $$DECLARE f1 int; BEGIN RETURN 1; END$$ LANGUAGE plpgsql");
+    try expect("SELECT shadowtest(1)", "t");
+    try run("DROP FUNCTION shadowtest(int)");
+    try run("RESET plpgsql.extra_errors");
+    try run("RESET plpgsql.extra_warnings");
+    try run("DROP FUNCTION extrat(int)");
+    try run("DROP TYPE extrapair");
+    try run("DROP FUNCTION extrac(int)");
+    // infinite_recurse: the stack depth guard's 54001.
+    try run("CREATE FUNCTION infinite_recurse() RETURNS int AS 'SELECT infinite_recurse()' LANGUAGE sql");
+    try failsWith("SELECT infinite_recurse()", error.StackDepthExceeded, "stack depth limit exceeded");
+    try run("DROP FUNCTION infinite_recurse()");
+    // timeofday(): PostgreSQL's "%a %b %d %H:%M:%S.%06d %Y %Z" text of
+    // the wall clock (a fixed clock here: 2026-12-16 11:27:00.123456 UTC).
+    db.session.clock = &fixedClock;
+    try expect("SELECT timeofday(), pg_typeof(timeofday())", "Wed Dec 16 11:27:00.123456 2026 UTC|text");
+    db.session.clock = null;
     std.debug.print("routines-sig: {d} assertions, {d} records replayed\n", .{ assertions, records_applied });
 }

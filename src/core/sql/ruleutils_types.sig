@@ -50,6 +50,7 @@ pub const ANYARRAY: u32 = 2277;
 pub const ANYELEMENT: u32 = 2283;
 pub const UUID: u32 = 2950;
 pub const JSONB: u32 = 3802;
+pub const JSONPATH: u32 = 4072;
 pub const REGNAMESPACE: u32 = 4089;
 pub const REGPROCEDURE: u32 = 2202;
 pub const REGROLE: u32 = 4096;
@@ -410,6 +411,9 @@ pub const functions = [_]Function{
     .{ .name = "character_length", .args = &.{TEXT}, .result = INT4 },
     .{ .name = "octet_length", .args = &.{TEXT}, .result = INT4 },
     .{ .name = "md5", .args = &.{TEXT}, .result = TEXT },
+    .{ .name = "xmlcomment", .args = &.{TEXT}, .result = XML },
+    .{ .name = "xmltext", .args = &.{TEXT}, .result = XML },
+    .{ .name = "textcat", .args = &.{ TEXT, TEXT }, .result = TEXT },
     .{ .name = "btrim", .args = &.{TEXT}, .result = TEXT },
     .{ .name = "ltrim", .args = &.{TEXT}, .result = TEXT },
     .{ .name = "rtrim", .args = &.{TEXT}, .result = TEXT },
@@ -448,6 +452,12 @@ pub const functions = [_]Function{
     .{ .name = "uuid_extract_timestamp", .args = &.{UUID}, .result = TIMESTAMPTZ },
     .{ .name = "txid_current", .args = &.{}, .result = INT8 },
     .{ .name = "txid_current_if_assigned", .args = &.{}, .result = INT8 },
+    .{ .name = "int2larger", .args = &.{ INT2, INT2 }, .result = INT2 },
+    .{ .name = "int2smaller", .args = &.{ INT2, INT2 }, .result = INT2 },
+    .{ .name = "int4larger", .args = &.{ INT4, INT4 }, .result = INT4 },
+    .{ .name = "int4smaller", .args = &.{ INT4, INT4 }, .result = INT4 },
+    .{ .name = "int8larger", .args = &.{ INT8, INT8 }, .result = INT8 },
+    .{ .name = "int8smaller", .args = &.{ INT8, INT8 }, .result = INT8 },
     .{ .name = "abs", .args = &.{INT2}, .result = INT2 },
     .{ .name = "abs", .args = &.{INT4}, .result = INT4 },
     .{ .name = "abs", .args = &.{INT8}, .result = INT8 },
@@ -475,6 +485,19 @@ pub const functions = [_]Function{
     .{ .name = "date_trunc", .args = &.{ TEXT, TIMESTAMP }, .result = TIMESTAMP },
     .{ .name = "date_trunc", .args = &.{ TEXT, TIMESTAMPTZ }, .result = TIMESTAMPTZ },
     .{ .name = "date_trunc", .args = &.{ TEXT, INTERVAL }, .result = INTERVAL },
+    // `x AT TIME ZONE z` is timezone(z, x), `x AT LOCAL` timezone(x)
+    // (parse_expr.c transformAExprOp / transformAtLocal).
+    .{ .name = "timezone", .args = &.{ TEXT, TIMESTAMPTZ }, .result = TIMESTAMP },
+    .{ .name = "timezone", .args = &.{ TEXT, TIMESTAMP }, .result = TIMESTAMPTZ },
+    .{ .name = "timezone", .args = &.{ TEXT, TIMETZ }, .result = TIMETZ },
+    .{ .name = "timezone", .args = &.{ INTERVAL, TIMESTAMPTZ }, .result = TIMESTAMP },
+    .{ .name = "timezone", .args = &.{ INTERVAL, TIMESTAMP }, .result = TIMESTAMPTZ },
+    .{ .name = "timezone", .args = &.{ INTERVAL, TIMETZ }, .result = TIMETZ },
+    .{ .name = "timezone", .args = &.{TIMESTAMPTZ}, .result = TIMESTAMP },
+    .{ .name = "timezone", .args = &.{TIMESTAMP}, .result = TIMESTAMPTZ },
+    .{ .name = "timezone", .args = &.{TIMETZ}, .result = TIMETZ },
+    .{ .name = "current_setting", .args = &.{TEXT}, .result = TEXT },
+    .{ .name = "current_setting", .args = &.{ TEXT, BOOL }, .result = TEXT },
     .{ .name = "to_char", .args = &.{ TIMESTAMP, TEXT }, .result = TEXT },
     .{ .name = "to_char", .args = &.{ TIMESTAMPTZ, TEXT }, .result = TEXT },
     .{ .name = "to_char", .args = &.{ NUMERIC, TEXT }, .result = TEXT },

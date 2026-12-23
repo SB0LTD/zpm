@@ -342,6 +342,28 @@ fn capacityAndReuse() !void {
     cases += 1;
 }
 
+/// ADD PRIMARY KEY (a, b) validates the key in the copy slot's key bank:
+/// a slot reused from a dropped table with a scalar key still holds that
+/// table's entries, which are stale, not a full index (was 54000).
+fn compositeKeyOnReusedSlot() !void {
+    var db: DB = .{};
+    var result: DB.Result = .{};
+    try execute(&db, &result, "CREATE TABLE keyed (id INT PRIMARY KEY)");
+    try execute(&db, &result, "INSERT INTO keyed VALUES (1)");
+    try execute(&db, &result, "INSERT INTO keyed VALUES (2)");
+    try execute(&db, &result, "INSERT INTO keyed VALUES (3)");
+    try execute(&db, &result, "DROP TABLE keyed");
+    try execute(&db, &result, "CREATE TABLE pair (a INT, b INT)");
+    try execute(&db, &result, "INSERT INTO pair VALUES (1, 1)");
+    try execute(&db, &result, "INSERT INTO pair VALUES (1, 2)");
+    try execute(&db, &result, "ALTER TABLE pair ADD PRIMARY KEY (a, b)");
+    try rejects(&db, &result, "INSERT INTO pair VALUES (1, 2)", null);
+    try execute(&db, &result, "INSERT INTO pair VALUES (2, 2)");
+    try execute(&db, &result, "SELECT a FROM pair");
+    try check(result.row_count == 3);
+    cases += 1;
+}
+
 fn lexerAndOwnership() !void {
     var db: DB = .{};
     var result: DB.Result = .{};
@@ -685,9 +707,45 @@ fn refused(outcome: anyerror!void) bool {
 /// the names reg* values print as) needs the database's catalog hooks:
 /// the detached read refuses it, so the serialized path answers, for
 /// every join shape and every reg* output.
+/// One workspace serves statement after statement (a reactor's detached
+/// read context serves all its connections; the database its sessions).
+/// A statement refused for want of room leaves the region used up; the
+/// next single-table SELECT must find it free again, not fail with
+/// "needs more than the N value cells" (the round-5 timestamptz failure:
+/// timestamp.sql's generate_series to infinity on the same reactor).
+fn workspaceRefused(outcome: anyerror!void) bool {
+    outcome catch |err| return err == error.WorkspaceCapacity;
+    return false;
+}
+
+fn workspaceReuseAfterRefusal() !void {
+    cases += 1;
+    const SmallDB = sql.Database(.{ .tables = 2, .columns = 4, .rows_per_table = 16, .work_rows = 16, .text_bytes = 16, .transactions = 2 });
+    const S = struct {
+        var db: SmallDB = .{};
+        var result: SmallDB.Result = .{};
+        var reader: SmallDB.ReadContext = .{};
+    };
+    try S.db.execute("CREATE TABLE tz (d INT, e INT, f INT, g INT)", &S.result);
+    for (0..8) |_| try S.db.execute("INSERT INTO tz VALUES (1, 2, 3, 4)", &S.result);
+    const exhaust = "SELECT generate_series(1, 1000000) FROM tz";
+    const simple = "SELECT d, e, f, g FROM tz WHERE d > 0";
+    for (0..2) |_| {
+        // The detached path: the same context, statement after statement.
+        try check(workspaceRefused(S.reader.execute(&S.db, exhaust, .{ .csn = S.db.csn }, &S.result)));
+        try check(S.reader.workspace.query.cell_high - S.reader.workspace.query.cell_low < 4);
+        try S.reader.execute(&S.db, simple, .{ .csn = S.db.csn }, &S.result);
+        try check(S.result.row_count == 8 and S.result.row(7)[3].integer == 4);
+        // The serialized path.
+        try check(workspaceRefused(S.db.execute(exhaust, &S.result)));
+        try S.db.execute(simple, &S.result);
+        try check(S.result.row_count == 8);
+    }
+}
+
 fn detachedCatalogHooks() !void {
     cases += 1;
-    const CatalogDB = sql.Database(.{ .tables = 4, .columns = 8, .rows_per_table = 8, .work_rows = 64, .name_bytes = 64, .text_bytes = 128, .transactions = 4 });
+    const CatalogDB = sql.Database(.{ .tables = 4, .columns = 8, .rows_per_table = 8, .work_rows = 192, .name_bytes = 64, .text_bytes = 128, .transactions = 4 });
     const S = struct {
         var db: CatalogDB = .{};
         var result: CatalogDB.Result = .{};
@@ -734,9 +792,10 @@ fn detachedCatalogHooks() !void {
     try check(refused(S.reader.execute(&S.db, enum_count, .{ .csn = S.db.csn }, &S.result)));
     try S.db.execute(enum_count, &S.result);
     try check(S.result.row_count == 1 and S.result.row(0)[0].integer == 2);
-    // regtype output goes through the catalog hook (zpm#442 refuses it
-    // detached, built-in names included); the serialized path answers.
-    try check(refused(S.reader.execute(&S.db, "SELECT 'integer'::regtype::text", .{ .csn = S.db.csn }, &S.result)));
+    // A built-in type's name and its text need no hook: the detached read
+    // answers what the serialized path does (contract-parallel-read).
+    try S.reader.execute(&S.db, "SELECT 'integer'::regtype::text", .{ .csn = S.db.csn }, &S.result);
+    try same(S.result.row(0)[0].text.slice(), "integer");
     try S.db.execute("SELECT 'integer'::regtype::text", &S.result);
     try same(S.result.row(0)[0].text.slice(), "integer");
     // In an IN list a string literal is the reg type's input (a name).
@@ -934,6 +993,7 @@ pub fn main(init: std.process.Init) !void {
     try malformedDoesNotMutate();
     try namesAndTypeErrors();
     try capacityAndReuse();
+    try compositeKeyOnReusedSlot();
     try lexerAndOwnership();
     try integerBounds();
     try parserAndSortEdges();
@@ -944,6 +1004,7 @@ pub fn main(init: std.process.Init) !void {
     try commitBoundary();
     try preparsedStatements();
     try detachedCatalogHooks();
+    try workspaceReuseAfterRefusal();
     try dateStyles();
     var buffer: [256]u8 = undefined;
     const report = try std.fmt.bufPrint(&buffer, "{{\"suite\":\"sql\",\"pass\":true,\"cases\":{d},\"assertions\":{d},\"statements\":{d},\"fuzz_inputs\":{d},\"database_bytes\":{d}}}\n", .{ cases, assertions, statements, fuzz_inputs, @sizeOf(DB) });

@@ -102,8 +102,46 @@ pub fn cutoff(percent: f32) u64 {
 
 /// Whether row slot `slot` is in the sample.
 pub fn keep(method: u8, slot: usize, seed: u32, threshold: u64) bool {
-    const block: u32 = @truncate(slot / page_rows);
+    return keepAt(method, @truncate(slot / page_rows), @truncate(slot % page_rows + 1), seed, threshold);
+}
+
+/// Whether the tuple at heap `block`, line pointer `offset` is in the sample.
+pub fn keepAt(method: u8, block: u32, offset: u32, seed: u32, threshold: u64) bool {
     if (method == 2) return hash2(block, seed) < threshold;
-    const offset: u32 = @truncate(slot % page_rows + 1);
     return hash3(block, offset, seed) < threshold;
 }
+
+/// PostgreSQL's heap pages as a never-updated table fills them
+/// (RelationGetBufferForTuple): a tuple goes on the current page while its
+/// MAXALIGNed length plus the fillfactor's reserve fits the page's free
+/// space less a line pointer, else on a new page.
+pub const HeapFill = struct {
+    block: u32 = 0,
+    offset: u32 = 0,
+    /// pd_upper - pd_lower of the current page.
+    gap: u32 = block_size - page_header,
+    /// BLCKSZ * (100 - fillfactor) / 100.
+    reserve: u32 = 0,
+
+    pub const block_size: u32 = 8192;
+    pub const page_header: u32 = 24;
+    const max_tuples: u32 = 291;
+
+    pub fn init(fillfactor: u32) HeapFill {
+        return .{ .reserve = block_size * (100 - @min(fillfactor, 100)) / 100 };
+    }
+
+    /// Places a tuple of `bytes` (header included) and returns nothing;
+    /// `block` / `offset` are then its ctid.
+    pub fn place(self: *HeapFill, bytes: u32) void {
+        const len = (bytes + 7) & ~@as(u32, 7);
+        const free = if (self.gap >= 4 and self.offset < max_tuples) self.gap - 4 else 0;
+        if (self.offset != 0 and len + self.reserve > free) {
+            self.block += 1;
+            self.offset = 0;
+            self.gap = block_size - page_header;
+        }
+        self.offset += 1;
+        self.gap -|= len + 4;
+    }
+};

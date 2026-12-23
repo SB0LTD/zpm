@@ -33,6 +33,8 @@ var replay_scratch: DB.ReplayScratch = .{};
 var record: [1 << 18]u8 = undefined;
 var text_buffer: [1 << 16]u8 = undefined;
 var saved_buffer: [1 << 16]u8 = undefined;
+var keyed_buffer: [1024]u8 = undefined;
+const tie_order = @import("sql_tie_order.sig");
 /// Index walks of the last statement `modify` ran on `with`.
 var last_walks: usize = 0;
 
@@ -122,13 +124,28 @@ fn indexEntries(target: anytype) usize {
     return target.workspace.query.read_stats.index_entries;
 }
 
-/// The same rows, in the same order, with and without the indexes.
+/// The same rows, in the same order, with and without the indexes; where
+/// ORDER BY keys tie, what PostgreSQL promises (sql_tie_order): the same
+/// keys in order and the same rows, whatever order the plan gives equal
+/// keys.
 fn agree(source: []const u8) !void {
     const left = try query(&with, source, &text_buffer);
     @memcpy(saved_buffer[0..left.len], left);
     const right = try query(&without, source, &text_buffer);
-    if (!std.mem.eql(u8, saved_buffer[0..left.len], right)) std.debug.print("index path differs: {s}\n  with    {s}\n  without {s}\n", .{ source, saved_buffer[0..left.len], right });
-    try check(std.mem.eql(u8, saved_buffer[0..left.len], right));
+    if (std.mem.eql(u8, saved_buffer[0..left.len], right)) return check(true);
+    if (tie_order.keyed(source, &keyed_buffer)) |k| {
+        const keyed_left = try query(&with, k.text, &text_buffer);
+        @memcpy(saved_buffer[0..keyed_left.len], keyed_left);
+        const keyed_right = try query(&without, k.text, &text_buffer);
+        const ok = tie_order.sameKeyed(saved_buffer[0..keyed_left.len], keyed_right, k.keys, k.bounded, k.offset);
+        if (!ok) std.debug.print("index path differs beyond ties: {s}\n  with    {s}\n  without {s}\n", .{ k.text, saved_buffer[0..keyed_left.len], keyed_right });
+        // The statement itself ran last on `with`: callers read its
+        // index statistics.
+        _ = try query(&with, source, &text_buffer);
+        return check(ok);
+    }
+    std.debug.print("index path differs: {s}\n  with    {s}\n  without {s}\n", .{ source, saved_buffer[0..left.len], right });
+    try check(false);
 }
 
 /// The same answer with and without indexes, and the index path taken
@@ -671,8 +688,9 @@ fn uniqueExpressions() !void {
     try valid(&with, "ux");
     try valid(&replica, "ux");
     try agreeIndexed("SELECT id FROM ux WHERE lower(email) = 'same@x'", true);
-    // An expression outside the key-program subset cannot be checked.
-    try rejects(&with, "CREATE UNIQUE INDEX ux_len ON ux (length(email))", error.UnsupportedStatement);
+    // length() is checked now: the rows' duplicate lengths ('b@x', 'd@x')
+    // fail the build as PostgreSQL's (23505, "could not create unique index").
+    try rejects(&with, "CREATE UNIQUE INDEX ux_len ON ux (length(email))", error.PrimaryKeyViolation);
 }
 
 /// Names of unnamed expression indexes (PostgreSQL ChooseIndexColumnNames)

@@ -21,7 +21,7 @@ fn same() !void {
 }
 fn execute(source:[]const u8) !void {
     fast.execute(source,&fr) catch |err| {std.debug.print("dimension fast {s}: {s}\n",.{@errorName(err),source});return err;};
-    try slow.execute(source,&sr);try same();
+    try slow.execute(source,&sr);same() catch |err| {std.debug.print("dimension differs: {s}\n",.{source});return err;};
 }
 fn reject(source:[]const u8,wanted:sql.Error) !void {
     const before=fr;

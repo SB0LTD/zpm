@@ -13,8 +13,9 @@
 //! - column references of the indexed table (with a COLLATE clause too:
 //!   every supported collation orders by code point, collation.sig);
 //! - integer, boolean, NULL and text constants;
-//! - casts among int2, int4, int8, numeric, text, varchar and bpchar
-//!   (Io.cast; none of them reads a session setting);
+//! - casts among int2, int4, int8, numeric, text, varchar and bpchar, and
+//!   boolean to text or varchar (Io.cast; none of them reads a session
+//!   setting);
 //! - unary minus and + - * / % over integers and numeric (expr.arithmetic,
 //!   Io.arithmetic, Io.negate);
 //! - `||` of text with text or integers (Io.appendCell);
@@ -91,6 +92,19 @@ pub fn Keys(comptime config: types.Config) type {
             md5,
             /// jsonb `op` (arrow / arrow_text) of the top two values.
             json_get,
+            // Round 2 (partitioning lane): partition key expressions.
+            /// abs() of an integer of type `ty`.
+            abs,
+            /// char_length() / length() of text.
+            char_length,
+            /// substring(text, start [, count]): `arg` 1 when a count is on
+            /// the stack.
+            substring,
+            /// btrim (`arg` 0), ltrim (1), rtrim (2) of the characters on top.
+            trim_set,
+            /// [NOT] [I]LIKE of the top two values in a predicate: `arg`
+            /// bit 0 NOT, bit 1 ILIKE (no ESCAPE).
+            like,
         };
 
         pub const Op = struct {
@@ -242,6 +256,25 @@ pub fn Keys(comptime config: types.Config) type {
                             stack[top - 1] = .null_value;
                         } else stack[top - 1] = .{ .boolean = !decisive };
                     },
+                    .like => {
+                        top -= 1;
+                        const left = &stack[top - 1];
+                        const right = &stack[top];
+                        if (left.* == .null_value or right.* == .null_value) {
+                            left.* = .null_value;
+                        } else {
+                            const input = switch (left.*) {
+                                .bpchar => |*text| text.slice(),
+                                else => left.text.slice(),
+                            };
+                            const pattern = switch (right.*) {
+                                .bpchar => |*text| text.slice(),
+                                else => right.text.slice(),
+                            };
+                            const matched = try expr.like(input, pattern, op.arg & 2 != 0);
+                            left.* = .{ .boolean = matched != (op.arg & 1 != 0) };
+                        }
+                    },
                     .compare => {
                         top -= 1;
                         const left = &stack[top - 1];
@@ -286,6 +319,60 @@ pub fn Keys(comptime config: types.Config) type {
                             var out: strings.Out = .{ .bytes = &result.bytes };
                             try functions_builtin.hexEncode(digest[0..length], &out);
                             result.len = out.len;
+                            value.* = .{ .text = result };
+                        }
+                    },
+                    .abs => {
+                        const value = &stack[top - 1];
+                        if (value.* == .integer) {
+                            if (value.integer == (-0x7fffffffffffffff - 1)) return error.IntegerOverflow;
+                            value.* = .{ .integer = try expr.arithmetic(.sub, op.ty, 0, if (value.integer < 0) value.integer else -value.integer) };
+                        }
+                    },
+                    .char_length => {
+                        const value = &stack[top - 1];
+                        if (value.* != .null_value) {
+                            const input = switch (value.*) {
+                                .bpchar => |*text| text.slice(),
+                                else => value.text.slice(),
+                            };
+                            value.* = .{ .integer = @intCast(try strings.charLength(input, null)) };
+                        }
+                    },
+                    .substring => {
+                        const counted = op.arg == 1;
+                        const count_cell: V.Cell = if (counted) stack[top - 1] else .null_value;
+                        if (counted) top -= 1;
+                        top -= 1;
+                        const start_cell = stack[top];
+                        const value = &stack[top - 1];
+                        if (value.* == .null_value or start_cell == .null_value or (counted and count_cell == .null_value)) {
+                            value.* = .null_value;
+                        } else {
+                            const input = switch (value.*) {
+                                .bpchar => |*text| text.slice(),
+                                else => value.text.slice(),
+                            };
+                            const part = try strings.substring(input, start_cell.integer, if (counted) count_cell.integer else null, null);
+                            var result: V.Text = .{ .len = part.len };
+                            @memcpy(result.bytes[0..part.len], part);
+                            value.* = .{ .text = result };
+                        }
+                    },
+                    .trim_set => {
+                        top -= 1;
+                        const set = stack[top];
+                        const value = &stack[top - 1];
+                        if (value.* == .null_value or set == .null_value) {
+                            value.* = .null_value;
+                        } else {
+                            const input = switch (value.*) {
+                                .bpchar => |*text| text.slice(),
+                                else => value.text.slice(),
+                            };
+                            const trimmed = try strings.trim(input, set.text.slice(), op.arg != 2, op.arg != 1, null);
+                            var result: V.Text = .{ .len = trimmed.len };
+                            @memcpy(result.bytes[0..trimmed.len], trimmed);
                             value.* = .{ .text = result };
                         }
                     },
@@ -378,6 +465,24 @@ pub fn Keys(comptime config: types.Config) type {
             };
         }
 
+        /// The wider of two numeric operand types (int2 < int4 < int8 <
+        /// numeric), or null when either is not numeric.
+        fn numericRank(a: ast.Type, b: ast.Type) ?ast.Type {
+            const ra = rank(a) orelse return null;
+            const rb = rank(b) orelse return null;
+            return if (ra >= rb) a else b;
+        }
+
+        fn rank(ty: ast.Type) ?u2 {
+            return switch (ty) {
+                .int2 => 0,
+                .int4 => 1,
+                .int8 => 2,
+                .numeric => 3,
+                else => null,
+            };
+        }
+
         fn arithmeticType(ty: ast.Type) bool {
             return switch (ty) {
                 .int2, .int4, .int8, .numeric => true,
@@ -435,6 +540,17 @@ pub fn Keys(comptime config: types.Config) type {
                         if (!self.emit(pool, source, n.a, depth, nesting + 1)) return false;
                         return self.push(.{ .tag = .is_null, .arg = @intFromBool(n.test_kind == .is_not_null) });
                     },
+                    // `text [NOT] [I]LIKE pattern` in a predicate (no ESCAPE).
+                    .like => {
+                        if (!self.predicate or n.op == .regex_match or n.c != none) return false;
+                        for ([_]u16{ n.a, n.b }) |side| {
+                            const ty = pool.nodes[side].ty;
+                            if (ty != .text and ty != .varchar and !(side == n.b and ty == .unknown)) return false;
+                        }
+                        if (!self.emit(pool, source, n.a, depth, nesting + 1) or !self.emit(pool, source, n.b, depth, nesting + 1)) return false;
+                        depth.* -= 1;
+                        return self.push(.{ .tag = .like, .arg = @as(u16, @intFromBool(n.negated)) | @as(u16, @intFromBool(n.insensitive)) << 1, .ty = .boolean });
+                    },
                     .not_op => {
                         if (!self.predicate or pool.nodes[n.a].ty != .boolean) return false;
                         if (!self.emit(pool, source, n.a, depth, nesting + 1)) return false;
@@ -448,7 +564,9 @@ pub fn Keys(comptime config: types.Config) type {
                     },
                     .cast => {
                         const from = pool.nodes[n.a].ty;
-                        if (n.typmod == ast.mysql_integer_cast_typmod or !keyType(from) or !keyType(n.cast_type)) return false;
+                        // boolean to text is booltext's 'true' / 'false'.
+                        const boolean_text = from == .boolean and (n.cast_type == .text or n.cast_type == .varchar);
+                        if (n.typmod == ast.mysql_integer_cast_typmod or !(keyType(from) or boolean_text) or !keyType(n.cast_type)) return false;
                         if (!self.emit(pool, source, n.a, depth, nesting + 1)) return false;
                         return self.push(.{ .tag = .cast, .from = from, .ty = n.cast_type, .typmod = n.typmod });
                     },
@@ -471,12 +589,20 @@ pub fn Keys(comptime config: types.Config) type {
                             depth.* -= 1;
                             return self.push(.{ .tag = .concat, .ty = .text });
                         },
-                        // Comparisons in a predicate (B11 wave 7): operands of
-                        // one type whose order V.compare gives.
+                        // Comparisons in a predicate (B11 wave 7), and as a
+                        // boolean key element (`((total > 0))`, matview.sql):
+                        // operands of one type whose order V.compare gives.
                         .eq, .ne, .lt, .le, .gt, .ge => {
                             const left_ty = pool.nodes[n.a].ty;
-                            if (!self.predicate or left_ty != pool.nodes[n.b].ty or !comparableType(left_ty)) return false;
-                            if (!self.emit(pool, source, n.a, depth, nesting + 1) or !self.emit(pool, source, n.b, depth, nesting + 1)) return false;
+                            const right_ty = pool.nodes[n.b].ty;
+                            // Mixed numeric operands meet at the wider type
+                            // (the binder leaves `bigint > 0` uncast).
+                            const ty = if (left_ty == right_ty) left_ty else numericRank(left_ty, right_ty) orelse return false;
+                            if (!comparableType(ty)) return false;
+                            if (!self.emit(pool, source, n.a, depth, nesting + 1)) return false;
+                            if (left_ty != ty and !self.push(.{ .tag = .cast, .from = left_ty, .ty = ty, .typmod = -1 })) return false;
+                            if (!self.emit(pool, source, n.b, depth, nesting + 1)) return false;
+                            if (right_ty != ty and !self.push(.{ .tag = .cast, .from = right_ty, .ty = ty, .typmod = -1 })) return false;
                             depth.* -= 1;
                             return self.push(.{ .tag = .compare, .op = n.op, .ty = .boolean });
                         },
@@ -494,6 +620,82 @@ pub fn Keys(comptime config: types.Config) type {
                         else => return false,
                     },
                     .function => {
+                        // Round 2 (partitioning lane): abs of an integer,
+                        // char_length, substring and trims of a character set.
+                        switch (n.func) {
+                            .abs => {
+                                const argument = n.b;
+                                if (argument == none or pool.nodes[argument].next != none) return false;
+                                switch (n.ty) {
+                                    .int2, .int4, .int8 => {},
+                                    else => return false,
+                                }
+                                if (pool.nodes[argument].ty != n.ty or !self.emit(pool, source, argument, depth, nesting + 1)) return false;
+                                return self.push(.{ .tag = .abs, .ty = n.ty });
+                            },
+                            .char_length => {
+                                const argument = n.b;
+                                if (argument == none or pool.nodes[argument].next != none) return false;
+                                switch (pool.nodes[argument].ty) {
+                                    .text, .varchar => {},
+                                    else => return false,
+                                }
+                                if (!self.emit(pool, source, argument, depth, nesting + 1)) return false;
+                                return self.push(.{ .tag = .char_length, .ty = .int4 });
+                            },
+                            .substring => {
+                                const argument = n.b;
+                                if (argument == none) return false;
+                                const start = pool.nodes[argument].next;
+                                if (start == none) return false;
+                                const count = pool.nodes[start].next;
+                                if (count != none and pool.nodes[count].next != none) return false;
+                                switch (pool.nodes[argument].ty) {
+                                    .text, .varchar => {},
+                                    else => return false,
+                                }
+                                if (pool.nodes[start].ty != .int4 or (count != none and pool.nodes[count].ty != .int4)) return false;
+                                if (!self.emit(pool, source, argument, depth, nesting + 1) or !self.emit(pool, source, start, depth, nesting + 1)) return false;
+                                if (count != none and !self.emit(pool, source, count, depth, nesting + 1)) return false;
+                                depth.* -= if (count != none) 2 else 1;
+                                return self.push(.{ .tag = .substring, .ty = .text, .arg = @intFromBool(count != none) });
+                            },
+                            .btrim, .ltrim, .rtrim => if (n.b != none and pool.nodes[n.b].next != none) {
+                                const argument = n.b;
+                                const set = pool.nodes[argument].next;
+                                if (pool.nodes[set].next != none) return false;
+                                switch (pool.nodes[argument].ty) {
+                                    .text, .varchar => {},
+                                    else => return false,
+                                }
+                                switch (pool.nodes[set].ty) {
+                                    .text, .varchar, .unknown => {},
+                                    else => return false,
+                                }
+                                if (!self.emit(pool, source, argument, depth, nesting + 1) or !self.emit(pool, source, set, depth, nesting + 1)) return false;
+                                depth.* -= 1;
+                                return self.push(.{ .tag = .trim_set, .ty = .text, .arg = switch (n.func) {
+                                    .btrim => 0,
+                                    .ltrim => 1,
+                                    else => 2,
+                                } });
+                            },
+                            else => {},
+                        }
+                        // textcat(text, text): the `||` program (both strict).
+                        if (n.func == .builtin_immutable and functions_builtin.of(n) == .textcat) {
+                            const left = n.b;
+                            if (left == none) return false;
+                            const right = pool.nodes[left].next;
+                            if (right == none or pool.nodes[right].next != none) return false;
+                            for ([_]u16{ left, right }) |side| switch (pool.nodes[side].ty) {
+                                .text, .varchar, .bpchar => {},
+                                else => return false,
+                            };
+                            if (!self.emit(pool, source, left, depth, nesting + 1) or !self.emit(pool, source, right, depth, nesting + 1)) return false;
+                            depth.* -= 1;
+                            return self.push(.{ .tag = .concat, .ty = .text });
+                        }
                         // B11 wave 7: btrim / ltrim / rtrim of one argument
                         // and md5(text).
                         if (n.func == .btrim or n.func == .ltrim or n.func == .rtrim or
@@ -530,8 +732,10 @@ pub fn Keys(comptime config: types.Config) type {
                         const ascii = switch (n.input_ctype) {
                             .utf8 => false,
                             .c => true,
-                            .indeterminate => return false,
+                            // pg_c_utf8's mapping runs in the evaluator.
+                            .indeterminate, .builtin_utf8, .unicode_fast => return false,
                         };
+
                         if (!self.emit(pool, source, argument, depth, nesting + 1)) return false;
                         return self.push(.{ .tag = tag, .ty = .text, .arg = @intFromBool(ascii) });
                     },

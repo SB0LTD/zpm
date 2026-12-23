@@ -7,7 +7,9 @@
 //! Expected values come from native PostgreSQL 18.7 (C.UTF-8, TimeZone
 //! UTC), recorded by the lane's oracle scripts.
 const std=@import("std");const sql=@import("sql");
-const DB=sql.Database(.{.tables=8,.columns=8,.rows_per_table=64,.text_bytes=256,.expr_nodes=1024,.work_rows=128,.result_rows=128,.nulls_first_ascending=false});
+// work_rows 192: pg_class lists the system catalogs and pg_toast relations
+// (round 10), more than 128 rows for the index-kinds pg_index JOIN pg_class.
+const DB=sql.Database(.{.tables=8,.columns=8,.rows_per_table=64,.text_bytes=256,.expr_nodes=1024,.work_rows=192,.result_rows=128,.nulls_first_ascending=false});
 var db:DB=.{};var r:DB.Result=.{};
 var replica:DB=.{};var replay_scratch:DB.ReplayScratch=.{};
 var assertions:usize=0;var failures:usize=0;var section:[]const u8="";
@@ -433,6 +435,9 @@ fn uniquePartial() void {
     rejects("INSERT INTO pu VALUES (11,'c','2020-01-01',NULL,'{\"k\":\"x\"}')",error.PrimaryKeyViolation,"duplicate key value violates unique constraint \"pu_doc\"");
     setup(&.{"CREATE UNIQUE INDEX pu_trim ON pu(btrim(status)) WHERE id > 100"});
     rejects("INSERT INTO pu VALUES (101,'d',NULL,' t ',NULL),(102,'d','2020-01-01','t',NULL)",error.PrimaryKeyViolation,"duplicate key value violates unique constraint \"pu_trim\"");
+    // BuildIndexValueDescription: an expression key's deparsed text and value (PostgreSQL 18.7).
+    assertions+=1;
+    if(!std.mem.eql(u8,db.messages.text(.detail),"Key (btrim(status))=(t) already exists.")) fail("pu_trim detail","detail '{s}'",.{db.messages.text(.detail)});
     setup(&.{"DROP INDEX pu_trim","DROP INDEX pu_doc"});
     rejects("CREATE UNIQUE INDEX pu_dup ON pu(email)",error.PrimaryKeyViolation,null);
     rows("SELECT indexdef FROM pg_indexes WHERE indexname IN ('pu_live','pu_status') ORDER BY 1",&.{"CREATE UNIQUE INDEX pu_live ON public.pu USING btree (email) WHERE (deleted_at IS NULL)","CREATE UNIQUE INDEX pu_status ON public.pu USING btree (email) WHERE ((status = 'active'::text) AND (deleted_at IS NULL))"});
@@ -441,6 +446,11 @@ fn uniquePartial() void {
     rejects("INSERT INTO pm VALUES (2,'x')",error.PrimaryKeyViolation,"duplicate key value violates unique constraint \"pm_md5\"");
     setup(&.{"INSERT INTO pm VALUES (3,'y')"});
     value("SELECT count(*) FROM pm",20,"2");
+    // create_index.out (concur_exprs_tab): boolean to text in a unique
+    // index's predicate.
+    setup(&.{"CREATE TABLE pb(c1 int, c2 boolean)","INSERT INTO pb VALUES (5, false), (7, true)","CREATE UNIQUE INDEX pb_pg ON pb ((1 / c1)) WHERE ('-H') >= (c2::TEXT) COLLATE \"C\"","CREATE UNIQUE INDEX pb_pred ON pb ((1 / c1)) WHERE ('g') >= (c2::TEXT) COLLATE \"C\""});
+    rejects("INSERT INTO pb VALUES (6, false)",error.PrimaryKeyViolation,"duplicate key value violates unique constraint \"pb_pred\"");
+    setup(&.{"INSERT INTO pb VALUES (6, true)"});
     // Durability: the change log carries a unique partial index; a
     // replica rebuilt from it enforces the same predicate.
     replica=.{};
@@ -512,6 +522,17 @@ fn indexKinds() void {
     rejects("CREATE INDEX iz_e9 ON iz USING brin(tags)",error.UndefinedObject,"data type text[] has no default operator class for access method \"brin\"");
     rejects("CREATE INDEX iz_e10 ON iz(id text_pattern_ops)",error.TypeMismatch,"operator class \"text_pattern_ops\" does not accept data type bigint");
     rejects("CREATE INDEX iz_e12 ON iz USING foo(id)",error.UndefinedObject,null);
+    // create_index.out: a hash class named for the column's default.
+    setup(&.{"CREATE TABLE hn (n name)","CREATE INDEX hn_n ON hn USING hash (n name_ops) WITH (fillfactor = 10)"});
+    rows("SELECT i.indclass::text FROM pg_index i WHERE i.indexrelid = 'hn_n'::regclass",&.{"10029"});
+    rejects("CREATE INDEX hn_e ON hn USING hash (n int4_ops)",error.TypeMismatch,"operator class \"int4_ops\" does not accept data type name");
+    // btree_index.out: bpchar_ops over text (binary coercible to bpchar);
+    // btree classes take no options (index_opclass_options, 22023).
+    setup(&.{"CREATE INDEX iz_bp ON iz(slug bpchar_ops)"});
+    rows("SELECT pg_get_indexdef('iz_bp'::regclass), (SELECT indclass::text FROM pg_index WHERE indexrelid = 'iz_bp'::regclass)",&.{"CREATE INDEX iz_bp ON public.iz USING btree (slug bpchar_ops)|10004"});
+    rejects("CREATE INDEX iz_e13 ON iz(id bpchar_ops)",error.TypeMismatch,"operator class \"bpchar_ops\" does not accept data type bigint");
+    rejects("CREATE INDEX iz_e14 ON iz(id int8_ops(foo=1))",error.InvalidParameterValue,"operator class int8_ops has no options");
+    rejects("CREATE INDEX iz_e15 ON iz(id foo_ops(foo=1))",error.UndefinedObject,"operator class \"foo_ops\" does not exist for access method \"btree\"");
     // Queries stay exact over catalog-only indexes (they are never used).
     setup(&.{"INSERT INTO ix(id, username, slug, tags, doc) VALUES (1,'abc','x','{a,b}','{\"k\":1}'),(2,'abd','y','{c}','{\"k\":2}'),(3,'b','z','{a}',NULL)"});
     rows("SELECT id FROM ix WHERE tags @> '{a}' ORDER BY id",&.{"1","3"});
@@ -623,6 +644,46 @@ fn extensionsSection() void {
         if(!std.mem.eql(u8,shown,"$1$ab$e2KlfqG5YBMTjSz7XF.Eu1")) fail("replica crypt","'{s}'",.{shown});
     }
     report("extensions",before);
+}
+
+// ---- ts_headline (text_search_headline.sig) -------------------------------
+
+fn ftsHeadline() void {
+    const before=begin("fts-headline");
+    value("SELECT ts_headline('english', 'the fat rats ate the fat cats', to_tsquery('english', 'rat & cat'))",25,"the fat <b>rats</b> ate the fat <b>cats</b>");
+    value("SELECT ts_headline('simple', 'a b c d e f', 'c <-> d'::tsquery, 'StartSel=[, StopSel=]')",25,"a b [c] [d] e f");
+    value("SELECT ts_headline('english', 'Lorem ipsum urna. Nullam nullam ullamcorper urna', to_tsquery('english','Lorem') && phraseto_tsquery('english','ullamcorper urna'), 'MaxWords=100, MinWords=1')",25,"<b>Lorem</b> ipsum <b>urna</b>. Nullam nullam <b>ullamcorper</b> <b>urna</b>");
+    value("SELECT ts_headline('english', 'one two three four five six seven', to_tsquery('english','six'), 'MaxWords=3, MinWords=2, ShortWord=0')",25,"<b>six</b> seven");
+    value("SELECT ts_headline('english', 'xxx yyy zzz aaa bbb ccc ddd eee fff ggg', to_tsquery('english','bbb | eee'), 'MaxFragments=2, MaxWords=2, MinWords=1, FragmentDelimiter=\" | \"')",25,"<b>bbb</b> | <b>eee</b>");
+    value("SELECT ts_headline('english', '<b>bold</b> word', to_tsquery('english','word'), 'HighlightAll=true')",25,"<b>bold</b> <b>word</b>");
+    value("SELECT ts_headline('simple', 'foo bar', ''::tsquery)",25,"foo bar");
+    value("SELECT ts_headline('{\"a\": \"aaa bbb\", \"b\": [\"ccc\", 1]}'::json, 'bbb'::tsquery)",114,"{\"a\":\"aaa <b>bbb</b>\",\"b\":[\"ccc\",1]}");
+    value("SELECT ts_headline('english', '{\"a\": \"aaa bbb\", \"b\": [\"ccc\", 1]}'::jsonb, 'ccc'::tsquery, 'StartSel=<, StopSel=>')",3802,"{\"a\": \"aaa bbb\", \"b\": [\"<ccc>\", 1]}");
+    rejects("SELECT ts_headline('english', 'a', 'a'::tsquery, 'MinWords=5, MaxWords=5')",error.InvalidParameterValue,"MinWords must be less than MaxWords");
+    rejects("SELECT ts_headline('english', 'a', 'a'::tsquery, 'MinWords=0')",error.InvalidParameterValue,"MinWords must be positive");
+    rejects("SELECT ts_headline('english', 'a', 'a'::tsquery, 'ShortWord=-1')",error.InvalidParameterValue,"ShortWord must be >= 0");
+    rejects("SELECT ts_headline('english', 'a', 'a'::tsquery, 'MaxFragments=-1')",error.InvalidParameterValue,"MaxFragments must be >= 0");
+    rejects("SELECT ts_headline('english', 'a', 'a'::tsquery, 'Foo=1')",error.InvalidParameterValue,"unrecognized headline parameter: \"Foo\"");
+    rejects("SELECT ts_headline('english', 'a', 'a'::tsquery, 'MaxWords x')",error.Syntax,"invalid parameter list format: \"MaxWords x\"");
+    row("SELECT ts_headline('a', NULL::tsquery), ts_headline(NULL::text, 'a'::tsquery)",&.{null,null});
+    // ts_rewrite: one target, and a query of (target, substitute) rows.
+    value("SELECT ts_rewrite('foo & bar & qq & new & york', 'new & york'::tsquery, 'big & apple | nyc | new & york & city')",3615,"'foo' & 'bar' & 'qq' & ( 'city' & 'new' & 'york' | 'nyc' | 'big' & 'apple' )");
+    value("SELECT ts_rewrite(ts_rewrite('new & !york ', 'york', '!jersey'), 'jersey', 'mexico')",3615,"'new' & !!'mexico'");
+    value("SELECT ts_rewrite('5 & (6 | 5)'::tsquery, '5'::tsquery, ''::tsquery)",3615,"'6'");
+    value("SELECT ts_rewrite('!5'::tsquery, '5'::tsquery, ''::tsquery)",3615,"");
+    value("SELECT ts_rewrite(tsquery_phrase('foo', 'foo'), 'foo', 'bar | baz')",3615,"( 'bar' | 'baz' ) <-> ( 'bar' | 'baz' )");
+    setup(&.{"CREATE TABLE rw(keyword tsquery, sample tsquery)","INSERT INTO rw VALUES ('new & york', 'big & apple | nyc | new & york'), ('moscow', 'moskva | moscow'), ('1 & (2 <-> 3)', '2 <-> 4')"});
+    value("SELECT ts_rewrite('moscow & hotel', 'SELECT keyword, sample FROM rw'::text)",3615,"'hotel' & ( 'moskva' | 'moscow' )");
+    value("SELECT ts_rewrite('1 & (2 <-> 3)', 'SELECT keyword, sample FROM rw')",3615,"'2' <-> '4'");
+    rejects("SELECT ts_rewrite('a', 'SELECT keyword FROM rw')",error.InvalidParameterValue,"ts_rewrite query must return two tsquery columns");
+    setup(&.{"DROP TABLE rw"});
+    // ts_stat: documents and positions per lexeme, optionally by weight.
+    setup(&.{"CREATE TABLE st(a tsvector)","INSERT INTO st VALUES ('DFG:1A,2B,6C,10 FGH'), ('DFG:3 abc:1A'), (NULL), ('abc')"});
+    rows("SELECT word || ':' || ndoc || ':' || nentry FROM ts_stat('SELECT a FROM st')",&.{"DFG:2:5","FGH:1:1","abc:2:2"});
+    rows("SELECT word || ':' || ndoc || ':' || nentry FROM ts_stat('SELECT a FROM st', 'ab')",&.{"DFG:1:2","abc:1:1"});
+    rejects("SELECT * FROM ts_stat('SELECT 1')",error.InvalidParameterValue,"ts_stat query must return one tsvector column");
+    setup(&.{"DROP TABLE st"});
+    report("fts-headline",before);
 }
 
 // ---- U-30: ts_rank, ts_rank_cd, websearch_to_tsquery ---------------------
@@ -741,6 +802,33 @@ fn ftsOrder() void {
     report("fts-order",before);
 }
 
+// ---- textcat (round 13, near lane: create_index's functional index) --------
+
+fn textcatSection() void {
+    const before=begin("textcat");
+    row("SELECT textcat('ab','cd'), textcat(NULL,'x')",&.{"abcd",null});
+    setup(&.{
+        "CREATE TABLE fh(f1 text, f2 text)",
+        "CREATE UNIQUE INDEX fh_idx ON fh (textcat(f1,f2))",
+        "INSERT INTO fh VALUES ('ABC','DEF'), ('AB','CDEFG'), ('QWERTY',NULL)",
+    });
+    rejects("INSERT INTO fh VALUES ('ABCD','EF')",error.PrimaryKeyViolation,"duplicate key value violates unique constraint \"fh_idx\"");
+    value("SELECT indexdef FROM pg_indexes WHERE indexname = 'fh_idx'",25,"CREATE UNIQUE INDEX fh_idx ON public.fh USING btree (textcat(f1, f2))");
+    value("SELECT attname FROM pg_attribute WHERE attrelid = 'fh_idx'::regclass",19,"textcat");
+    report("textcat",before);
+}
+
+// ---- int4mul (round 14, query lane: tsrf's int4mul(generate_series(1,2), 10)) --
+
+fn int4mulSection() void {
+    const before=begin("int4mul");
+    value("SELECT int4mul(6, 7)",23,"42");
+    row("SELECT int4mul(NULL, 2)",&.{null});
+    rows("SELECT int4mul(generate_series(1,2), 10)",&.{"10","20"});
+    rejects("SELECT int4mul(2147483647, 2)",error.IntegerOverflow,"integer out of range");
+    report("int4mul",before);
+}
+
 pub fn main(init:std.process.Init) !void {
     hashes();
     formats();
@@ -753,7 +841,10 @@ pub fn main(init:std.process.Init) !void {
     indexKinds();
     extensionsSection();
     ftsRanking();
+    ftsHeadline();
     ftsOrder();
+    textcatSection();
+    int4mulSection();
     var buffer:[160]u8=undefined;
     const line=try std.fmt.bufPrint(&buffer,"{{\"suite\":\"sql-functions\",\"pass\":{s},\"assertions\":{d},\"failures\":{d}}}\n",.{if(failures==0) "true" else "false",assertions,failures});
     try std.Io.File.stdout().writeStreamingAll(init.io,line);

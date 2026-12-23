@@ -65,7 +65,9 @@ pub fn main() !void {
     try reject("SELECT RANK() OVER (ORDER BY ROW_NUMBER() OVER ()) FROM fact",error.WindowingError);
     try reject("SELECT SUM(DISTINCT v) OVER () FROM fact",error.UnsupportedStatement);
     try run("SELECT SUM(v) FILTER (WHERE id>1) OVER () FROM fact");try check(result.row_count==6 and result.row(0)[0].integer==52);
-    try reject("SELECT SUM(v) OVER (ORDER BY CAST(v AS NUMERIC) RANGE 1 PRECEDING) FROM fact",error.UnsupportedStatement);
+    // RANGE offsets over a numeric key (in_range for numeric).
+    try run("SELECT id,SUM(v) OVER (ORDER BY CAST(v AS NUMERIC) RANGE 1 PRECEDING) FROM fact ORDER BY id");
+    try check(result.row_count==6 and result.row(0)[1].integer==20 and result.row(1)[1].integer==20 and result.row(2)[1].integer==30 and result.row(3)[1].integer==5 and result.row(4)[1]==.null_value and result.row(5)[1].integer==7);
     try reject("SELECT id,SUM(v) OVER ()/(id-3) FROM fact ORDER BY id",error.DivisionByZero);
     const q="SELECT id,SUM(v) OVER (PARTITION BY k ORDER BY v),RANK() OVER (ORDER BY v DESC) FROM fact ORDER BY id";
     var control:sql.ExecutionControl=.{};db.session.control=&control;try run(q);const used=control.used;

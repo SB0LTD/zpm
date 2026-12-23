@@ -286,6 +286,14 @@ const native = [_]Step{
     .{ 0, "SELECT pg_get_sequence_data('s1'), (pg_get_sequence_data('s1')).last_value + 1", "T:pg_get_sequence_data/2249,?column?/20;(100,t)|101 C:SELECT 1" },
     .{ 0, "SELECT * FROM pg_get_sequence_data('s2')", "T:last_value/20,is_called/16;10|f C:SELECT 1" },
     .{ 0, "SELECT * FROM pg_get_sequence_data('t1_id_seq')", "T:last_value/20,is_called/16;1|f C:SELECT 1" },
+    // pg_sequence_parameters (sequence.c; sequence.out's sequence_test4
+    // row, written from PostgreSQL 18.7's source, not recorded).
+    .{ 0, "SELECT * FROM pg_sequence_parameters('s2'::regclass)", "T:start_value/20,minimum_value/20,maximum_value/20,increment/20,cycle_option/16,cache_size/20,data_type/26;10|1|9223372036854775807|5|f|1|20 C:SELECT 1" },
+    .{ 0, "SELECT * FROM pg_sequence_parameters('t1_id_seq'::regclass)", "T:start_value/20,minimum_value/20,maximum_value/20,increment/20,cycle_option/16,cache_size/20,data_type/26;1|1|2147483647|1|f|1|23 C:SELECT 1" },
+    .{ 0, "SELECT (pg_sequence_parameters('s2'::regclass)).increment", "T:increment/20;5 C:SELECT 1" },
+    .{ 0, "SELECT * FROM pg_sequence_parameters(0)", "E:42P01:relation with OID 0 does not exist" },
+
+
     .{ 1, "SELECT nextval('s2')", "T:nextval/20;10 C:SELECT 1" },
     .{ 0, "SELECT * FROM pg_get_sequence_data('s2')", "T:last_value/20,is_called/16;10|t C:SELECT 1" },
     .{ 0, "\\dump " ++ dump_query, "T:seqrelid/26,format_type/25,seqstart/20,seqincrement/20,seqmax/20,seqmin/20,seqcache/20,seqcycle/16,last_value/20,is_called/16;s1|bigint|1|1|9223372036854775807|1|1|f|100|t;s2|bigint|10|5|9223372036854775807|1|1|f|10|t;t1_id_seq|integer|1|1|2147483647|1|1|f|1|f C:SELECT 3" },
@@ -433,7 +441,22 @@ const native = [_]Step{
     .{ 0, "SELECT n.nspname as \"Schema\",\n  p.proname as \"Name\",\n  pg_catalog.pg_get_function_result(p.oid) as \"Result data type\",\n  pg_catalog.pg_get_function_arguments(p.oid) as \"Argument data types\",\n CASE p.prokind\n  WHEN 'a' THEN 'agg'\n  WHEN 'w' THEN 'window'\n  WHEN 'p' THEN 'proc'\n  ELSE 'func'\n END as \"Type\"\nFROM pg_catalog.pg_proc p\n     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace\nWHERE p.proname OPERATOR(pg_catalog.~) '^(pg_get_sequence_data)$' COLLATE pg_catalog.default\n  AND pg_catalog.pg_function_is_visible(p.oid)\nORDER BY 1, 2, 4;", "T:Schema/19,Name/19,Result data type/25,Argument data types/25,Type/25;pg_catalog|pg_get_sequence_data|record|sequence_oid regclass, OUT last_value bigint, OUT is_called boolean|func C:SELECT 1" },
     .{ 0, "SELECT specific_name, ordinal_position, parameter_mode, is_result, parameter_name, data_type, udt_name FROM information_schema.parameters WHERE specific_name = 'pg_get_sequence_data_6427' ORDER BY 2", "T:specific_name/19,ordinal_position/23,parameter_mode/1043,is_result/1043,parameter_name/19,data_type/1043,udt_name/19;pg_get_sequence_data_6427|1|IN|NO|sequence_oid|regclass|regclass;pg_get_sequence_data_6427|2|OUT|NO|last_value|bigint|int8;pg_get_sequence_data_6427|3|OUT|NO|is_called|boolean|bool C:SELECT 3" },
     .{ 0, "SELECT specific_name, routine_name, data_type, type_udt_name, routine_body, external_name, is_deterministic, security_type FROM information_schema.routines WHERE specific_name = 'pg_get_sequence_data_6427'", "T:specific_name/19,routine_name/19,data_type/1043,type_udt_name/19,routine_body/1043,external_name/1043,is_deterministic/1043,security_type/1043;pg_get_sequence_data_6427|pg_get_sequence_data|record|record|EXTERNAL|\\N|NO|INVOKER C:SELECT 1" },
+    // sequence.out: an out-of-range literal fails while planning, before
+    // any column default's nextval runs (from 18.7's expected output).
+    .{ 0, "CREATE TABLE st2 (f1 text, f2 serial, f3 smallserial)", "C:CREATE TABLE" },
+    .{ 0, "INSERT INTO st2 (f1) VALUES ('first')", "C:INSERT 0 1" },
+    .{ 0, "INSERT INTO st2 (f1, f3) VALUES ('bogus', -32769)", "E:22003:smallint out of range" },
+    .{ 0, "INSERT INTO st2 (f1, f3) VALUES ('bogus', 32768)", "E:22003:smallint out of range" },
+    .{ 0, "SELECT nextval('st2_f2_seq'), nextval('st2_f3_seq')", "T:nextval/20,nextval/20;2|2 C:SELECT 1" },
+    // The same with a BEFORE INSERT ROW trigger in the database (the
+    // row is built for triggers then): the literal still fails first.
+    .{ 0, "CREATE TABLE st2_t (a int)", "C:CREATE TABLE" },
+    .{ 0, "CREATE FUNCTION st2_tf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$", "C:CREATE FUNCTION" },
+    .{ 0, "CREATE TRIGGER st2_tr BEFORE INSERT ON st2_t FOR EACH ROW EXECUTE FUNCTION st2_tf()", "C:CREATE TRIGGER" },
+    .{ 0, "INSERT INTO st2 (f1, f3) VALUES ('bogus', -32769)", "E:22003:smallint out of range" },
+    .{ 0, "SELECT nextval('st2_f2_seq'), nextval('st2_f3_seq')", "T:nextval/20,nextval/20;3|3 C:SELECT 1" },
     .{ 0, "SET client_encoding TO 'MULE_INTERNAL'", "E:0A000:invalid value for parameter \"client_encoding\": \"MULE_INTERNAL\":D=Conversion between MULE_INTERNAL and UTF8 is not supported." },
+
     .{ 0, "SET client_encoding = mule_internal", "E:0A000:invalid value for parameter \"client_encoding\": \"mule_internal\":D=Conversion between MULE_INTERNAL and UTF8 is not supported." },
     .{ 0, "SELECT set_config('client_encoding', 'mule-internal', false)", "E:0A000:invalid value for parameter \"client_encoding\": \"mule-internal\":D=Conversion between MULE_INTERNAL and UTF8 is not supported." },
     .{ 0, "SHOW client_encoding", "T:client_encoding/25;UTF8 C:SHOW" },

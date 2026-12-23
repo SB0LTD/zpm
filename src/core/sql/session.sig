@@ -61,6 +61,9 @@ pub fn Sessions(comptime config: types.Config) type {
         pub const PathText = struct {
             bytes: [config.search_path_bytes]u8 = @splat(0),
             len: u16 = 0,
+            /// What detached reads need of the path, classified when it is
+            /// set (never rescanned per statement).
+            class: PathClass = .{},
 
             pub fn slice(self: *const PathText) []const u8 {
                 return self.bytes[0..self.len];
@@ -70,12 +73,50 @@ pub fn Sessions(comptime config: types.Config) type {
                 if (text.len > config.search_path_bytes) return error.SessionCapacity;
                 @memcpy(self.bytes[0..text.len], text);
                 self.len = @intCast(text.len);
+                self.class = PathClass.of(text);
             }
 
             fn literal(comptime text: []const u8) PathText {
                 var out: PathText = .{};
                 for (text, 0..) |byte, index| out.bytes[index] = byte;
                 out.len = text.len;
+                out.class = comptime PathClass.of(text);
+                return out;
+            }
+        };
+
+        /// A search_path's shape: whether it lists only "$user", public,
+        /// pg_catalog and pg_temp (the resolution detached reads
+        /// implement, ddl-dml wave 4), whether public is on it, and its
+        /// first schema after "$user" and pg_temp (current_schema of a
+        /// detached read; the session's temporary schema and a "$user"
+        /// schema keep the serialized path).
+        pub const PathClass = packed struct(u8) {
+            simple: bool = true,
+            public_on_path: bool = true,
+            first: @import("value.sig").PathFirst = .public,
+            unused: u4 = 0,
+
+            fn of(text: []const u8) PathClass {
+                var out: PathClass = .{ .public_on_path = false, .first = .none };
+                var first_seen = false;
+                var rest: []const u8 = text;
+                while (rest.len != 0) {
+                    const end = Values.indexOfSeparator(rest);
+                    var item: []const u8 = rest[0..end];
+                    if (item.len >= 2 and item[0] == '"' and item[item.len - 1] == '"') item = item[1 .. item.len - 1];
+                    const public = types.same(item, "public");
+                    const catalog_schema = types.same(item, "pg_catalog");
+                    if (public) out.public_on_path = true;
+                    if (item.len != 0 and !public and !catalog_schema and !types.same(item, "$user") and !types.same(item, "pg_temp")) out.simple = false;
+                    if (!first_seen and (public or catalog_schema)) {
+                        first_seen = true;
+                        out.first = if (public) .public else .pg_catalog;
+                    } else if (!first_seen and item.len != 0 and !types.same(item, "$user") and !types.same(item, "pg_temp")) {
+                        first_seen = true;
+                    }
+                    rest = if (end + 2 <= rest.len) rest[end + 2 ..] else rest[rest.len..];
+                }
                 return out;
             }
         };
@@ -142,30 +183,13 @@ pub fn Sessions(comptime config: types.Config) type {
             /// `public` is an element of search_path (ddl-dml, wave 4: other
             /// schemas resolve through Database.pathNamespaces).
             pub fn publicSchemaOnPath(self: *const Values) bool {
-                var rest = self.search_path.slice();
-                while (rest.len != 0) {
-                    const end = indexOfSeparator(rest);
-                    var item = rest[0..end];
-                    if (item.len >= 2 and item[0] == '"' and item[item.len - 1] == '"') item = item[1 .. item.len - 1];
-                    if (types.same(item, "public")) return true;
-                    rest = if (end + 2 <= rest.len) rest[end + 2 ..] else rest[rest.len..];
-                }
-                return false;
+                return self.search_path.class.public_on_path;
             }
 
             /// search_path lists only "$user", public, pg_catalog and pg_temp:
             /// the resolution detached reads implement (ddl-dml, wave 4).
             pub fn simplePath(self: *const Values) bool {
-                var rest = self.search_path.slice();
-                while (rest.len != 0) {
-                    const end = indexOfSeparator(rest);
-                    var item = rest[0..end];
-                    if (item.len >= 2 and item[0] == '"' and item[item.len - 1] == '"') item = item[1 .. item.len - 1];
-                    if (item.len != 0 and !types.same(item, "public") and !types.same(item, "$user") and
-                        !types.same(item, "pg_catalog") and !types.same(item, "pg_temp")) return false;
-                    rest = if (end + 2 <= rest.len) rest[end + 2 ..] else rest[rest.len..];
-                }
-                return true;
+                return self.search_path.class.simple;
             }
 
             fn indexOfSeparator(text: []const u8) usize {
@@ -198,6 +222,16 @@ pub fn Sessions(comptime config: types.Config) type {
             count: usize = 0,
             types: [config.statement_parameters]types.Type = undefined,
             typmods: [config.statement_parameters]i32 = undefined,
+            /// pg_prepared_statements: `text` holds the client's whole
+            /// PREPARE statement, then one DataType byte per result column
+            /// (`result_count`); the statement EXECUTE runs starts at
+            /// `body` within it.
+            body: u32 = 0,
+            result_count: u16 = 0,
+            /// PREPARE (true) or a named protocol Parse (false; the wire
+            /// session registers it, registerProtocolStatement).
+            from_sql: bool = true,
+            prepared_us: ?i64 = null,
         };
 
         pub const ListenKind = enum(u8) { listen, unlisten, unlisten_all };
@@ -247,6 +281,9 @@ pub fn Sessions(comptime config: types.Config) type {
             /// tx_start (and base) were taken for the open transaction:
             /// a transaction that changes no setting copies none (lazy).
             tx_snapshot: bool = false,
+            /// LOAD 'plpgsql' ran (r15 security): "plpgsql" is a reserved
+            /// custom-setting prefix from then on (MarkGUCPrefixReserved).
+            plpgsql_loaded: bool = false,
             /// random() / random(min, max) / random_normal() / setseed()
             /// state (B11 wave 7, functions lane): PostgreSQL's per-backend
             /// pg_prng state, seeded from the entropy hook on first use.
@@ -324,14 +361,35 @@ pub fn Sessions(comptime config: types.Config) type {
                 return if (self.values.authorization == 0) self.session_role else self.values.authorization;
             }
 
+            /// The statement EXECUTE runs (the PREPARE body).
             pub fn preparedSource(self: *const State, entry: *const Prepared) []const u8 {
-                return spanText(&self.prepared_text, entry.text);
+                const whole = spanText(&self.prepared_text, entry.text);
+                const end = whole.len -| entry.result_count;
+                return whole[@min(entry.body, end)..end];
+            }
+
+            /// The client's PREPARE statement (pg_prepared_statements.statement).
+            pub fn preparedStatement(self: *const State, entry: *const Prepared) []const u8 {
+                const whole = spanText(&self.prepared_text, entry.text);
+                return whole[0 .. whole.len -| entry.result_count];
+            }
+
+            /// The result columns' DataType bytes.
+            pub fn preparedResults(self: *const State, entry: *const Prepared) []const u8 {
+                const whole = spanText(&self.prepared_text, entry.text);
+                return whole[whole.len -| entry.result_count ..];
             }
 
             /// Room for `bytes` in prepared_text (compacting the texts of
             /// live statements first when needed); SessionCapacity beyond.
             pub fn appendPrepared(self: *State, bytes: []const u8) Error!Span {
-                if (bytes.len > config.prepared_text_bytes - self.prepared_used) {
+                return self.appendPreparedParts(bytes, "");
+            }
+
+            /// appendPrepared of `bytes` then `tail` as one span.
+            pub fn appendPreparedParts(self: *State, head: []const u8, tail: []const u8) Error!Span {
+                const total = head.len + tail.len;
+                if (total > config.prepared_text_bytes - self.prepared_used) {
                     // Slide live texts down in their order (PREPARE is not
                     // transactional: no other copy refers to them).
                     var write: u32 = 0;
@@ -351,12 +409,13 @@ pub fn Sessions(comptime config: types.Config) type {
                         write += entry.text.len;
                     }
                     self.prepared_used = write;
-                    if (bytes.len > config.prepared_text_bytes - self.prepared_used) return error.SessionCapacity;
+                    if (total > config.prepared_text_bytes - self.prepared_used) return error.SessionCapacity;
                 }
                 const start = self.prepared_used;
-                @memcpy(self.prepared_text[start..][0..bytes.len], bytes);
-                self.prepared_used += @intCast(bytes.len);
-                return .{ .start = start, .len = @intCast(bytes.len) };
+                @memcpy(self.prepared_text[start..][0..head.len], head);
+                @memcpy(self.prepared_text[start + head.len ..][0..tail.len], tail);
+                self.prepared_used += @intCast(total);
+                return .{ .start = start, .len = @intCast(total) };
             }
 
             pub fn findPrepared(self: *const State, name: []const u8) ?usize {
@@ -364,6 +423,44 @@ pub fn Sessions(comptime config: types.Config) type {
                     if (entry.used and types.same(entry.name.slice(), name)) return index;
                 }
                 return null;
+            }
+
+            /// A named extended-protocol statement (Parse) as PostgreSQL's
+            /// StorePreparedStatement keeps it: one namespace with PREPARE
+            /// (42P05 for a taken name), listed by pg_prepared_statements
+            /// with from_sql false, executable by EXECUTE. The wire session
+            /// keeps its own copy for Bind; this one is the catalog's.
+            pub fn registerProtocolStatement(self: *State, name: []const u8, source: []const u8, oids: []const u32, now_us: ?i64) Error!void {
+                if (name.len == 0) return;
+                if (name.len > config.name_bytes) return error.NameCapacity;
+                if (self.findPrepared(name) != null) return error.DuplicateStatement;
+                if (oids.len > config.statement_parameters) return error.SessionCapacity;
+                if (source.len > config.prepared_bytes) return error.SessionCapacity;
+                var slot_index: ?usize = null;
+                for (&self.prepared, 0..) |*entry, index| if (!entry.used) {
+                    slot_index = index;
+                    break;
+                };
+                const index = slot_index orelse return error.SessionCapacity;
+                // The statement is its own body; result types are not known
+                // before Bind (result_types NULL).
+                const stored = try self.appendPrepared(source);
+                const entry = &self.prepared[index];
+                entry.* = .{ .used = true, .count = oids.len, .text = stored, .body = 0, .result_count = 0, .from_sql = false, .prepared_us = now_us };
+                @memcpy(entry.name.bytes[0..name.len], name);
+                entry.name.len = name.len;
+                for (oids, 0..) |oid, position| {
+                    entry.types[position] = if (oid == 0) .unknown else if (types.typeFromOid(oid)) |data_type| types.typeOfData(data_type) else .unknown;
+                    entry.typmods[position] = -1;
+                }
+            }
+
+            /// Close of a named protocol statement (or its replacement):
+            /// the catalog entry goes with the wire session's.
+            pub fn dropProtocolStatement(self: *State, name: []const u8) void {
+                if (name.len == 0) return;
+                const index = self.findPrepared(name) orelse return;
+                if (!self.prepared[index].from_sql) self.prepared[index].used = false;
             }
 
             /// Transaction start: empty savepoint stack; the settings
@@ -515,6 +612,12 @@ pub fn Sessions(comptime config: types.Config) type {
             /// Cursors.rowids), or null.
             table: ?usize = null,
             table_oid: u32 = 0,
+            /// DECLARE ... FOR UPDATE / SHARE (WHERE CURRENT OF's 24000
+            /// wording for another table).
+            locking: bool = false,
+            /// DECLARE ... BINARY (pg_cursors.is_binary; rows still go out
+            /// in the client's format).
+            binary: bool = false,
             /// pg_cursors (E121-08): the DECLARE text, kept in the cursor's
             /// value bytes at this offset from value_base, and its time.
             statement_offset: usize = 0,

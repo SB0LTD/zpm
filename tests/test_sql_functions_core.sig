@@ -675,8 +675,10 @@ fn dateBins() void {
     value("SELECT date_bin(NULL::interval, TIMESTAMP 'infinity', TIMESTAMP 'infinity')", 1114, null);
     rejects("SELECT date_bin('1 day', TIME '12:00', TIME '11:00')", error.UndefinedFunction);
     rejects("SELECT date_bin('1 month', TIMESTAMP '2025-01-01', TIMESTAMP '2020-01-01')", error.UnsupportedStatement);
-    rejects("SELECT date_bin('0 seconds', TIMESTAMP '2025-01-01', TIMESTAMP '2020-01-01')", error.DatetimeFieldOverflow);
-    rejects("SELECT date_bin('-1 days', TIMESTAMP '2025-01-01', TIMESTAMP '2020-01-01')", error.DatetimeFieldOverflow);
+    // timestamp_bin: "stride must be greater than zero" is 22023.
+    rejects("SELECT date_bin('0 seconds', TIMESTAMP '2025-01-01', TIMESTAMP '2020-01-01')", error.InvalidParameterValue);
+    rejects("SELECT date_bin('-1 days', TIMESTAMP '2025-01-01', TIMESTAMP '2020-01-01')", error.InvalidParameterValue);
+
     rejects("SELECT date_bin('1000000000 days', TIMESTAMP '2025-01-01', TIMESTAMP '2020-01-01')", error.DatetimeFieldOverflow);
     rejects("SELECT date_bin('1 week', TIMESTAMP '294276-12-30', TIMESTAMP '4713-01-02 BC')", error.DatetimeFieldOverflow);
     rejects("SELECT date_bin('1 day', TIMESTAMP '2025-01-01', TIMESTAMP '-infinity')", error.DatetimeFieldOverflow);
@@ -806,7 +808,9 @@ fn formatting() void {
     rejects("SELECT to_date('2025-13-01','YYYY-MM-DD')",error.DatetimeFieldOverflow);
     rejects("SELECT to_date('abcd-01-01','YYYY-MM-DD')",error.InvalidDatetimeFormat);
     rejects("SELECT to_date('Foo 2025','Mon YYYY')",error.InvalidDatetimeFormat);
-    rejects("SELECT to_date('2025-03-15','IYYY-MM-DD')",error.UnsupportedStatement);
+    // Mixed Gregorian / ISO week fields: formatting.c's 22007.
+    rejects("SELECT to_date('2025-03-15','IYYY-MM-DD')",error.InvalidDatetimeFormat);
+
     rejects("SELECT to_timestamp('13 PM','HH12 PM')",error.InvalidDatetimeFormat);
     rejects("SELECT to_timestamp('2000    JUN','FXYYYY MON')",error.InvalidDatetimeFormat);
     rejects("SELECT to_timestamp('12:61','HH24:MI')",error.DatetimeFieldOverflow);

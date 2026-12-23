@@ -776,7 +776,8 @@ fn parameters() !void {
         "T:current_setting/25,current_setting/25,current_setting/25,current_setting/25 ;off|1.1|replica|90s C:SELECT 1 Z:I");
     try expect(try query("SET max_connections = 5"), "E:ERROR:55P02:parameter \"max_connections\" cannot be changed without restarting the server Z:I");
     try expect(try query("SET block_size = 1"), "E:ERROR:55P02:parameter \"block_size\" cannot be changed Z:I");
-    try expect(try query("SET bytea_output = escape"), "E:ERROR:0A000:bytea_output = escape is not supported Z:I");
+    // bytea_output = escape is supported now, as in PostgreSQL.
+    try expect(try query("SET bytea_output = escape"), "C:SET Z:I");
     try expect(try query("SET bytea_output = hex"), "C:SET Z:I");
     try expect(try query("SET no_such_parameter = 1"), "E:ERROR:42704:unrecognized configuration parameter \"no_such_parameter\" Z:I");
     // search_path longer than 64 bytes.

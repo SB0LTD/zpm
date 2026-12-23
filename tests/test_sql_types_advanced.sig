@@ -346,6 +346,35 @@ fn catalogIds() !void {
 
 // ---- arrays ------------------------------------------------------------------
 
+// ---- xid, pg_snapshot / txid_snapshot (xid8funcs.c, txid.c) ---------------
+fn snapshots() !void {
+    // xid: strtoul base 0, int32 negatives wrap; = and <> only.
+    try rows("SELECT '8'::xid, '0xffffffff'::xid, '-1'::xid, '1'::xid = '1'::xid, '1'::xid <> '1'::xid8::xid", "8|4294967295|4294967295|t|f");
+    try rejects("SELECT ''::xid", error.InvalidTextRepresentation);
+    try rejects("SELECT '0xffffffffff'::xid", error.NumericValueOutOfRange);
+    try rejects("SELECT '1'::xid < '2'::xid", error.UndefinedFunction);
+    try rows("SELECT pg_input_is_valid('42', 'xid'), pg_input_is_valid('asdf', 'xid'), xid8cmp('1', '2'), xid8cmp('2', '2')", "t|f|-1|0");
+    // pg_snapshot input keeps ids ascending, drops duplicates.
+    try rows("SELECT '12:13:'::pg_snapshot, '12:16:14,14'::pg_snapshot, txid_snapshot '12:18:14,16'", "12:13:|12:16:14|12:18:14,16");
+    try named(2, "txid_snapshot");
+    for ([_][]const u8{ "SELECT '31:12:'::pg_snapshot", "SELECT '0:1:'::pg_snapshot", "SELECT '12:13:0'::pg_snapshot", "SELECT '12:16:14,13'::pg_snapshot", "SELECT pg_snapshot '1:9223372036854775808:3'" }) |source|
+        try rejects(source, error.InvalidTextRepresentation);
+    try rows("SELECT pg_snapshot_xmin('12:20:13,15,18'), pg_snapshot_xmax('12:20:13,15,18'), txid_snapshot_xmin('5:9:'), pg_visible_in_snapshot('13', '12:20:13,15,18'), pg_visible_in_snapshot('14', '12:20:13,15,18'), txid_visible_in_snapshot('25', '12:20:13')", "12|20|5|f|t|f");
+    try rows("SELECT pg_snapshot_xip('12:20:13,15,18')", "13;15;18");
+    try named(0, "pg_snapshot_xip");
+    try rows("SELECT txid_snapshot_xip('1:9:')", "");
+    try exec("CREATE TEMP TABLE snaps (nr integer, snap pg_snapshot)");
+    try exec("INSERT INTO snaps VALUES (1, '100001:100009:100005,100007,100008')");
+    try rows("SELECT snap, pg_snapshot_xmax(snap) FROM snaps", "100001:100009:100005,100007,100008|100009");
+    try exec("DROP TABLE snaps");
+    try rows("SELECT pg_current_xact_id() >= pg_snapshot_xmin(pg_current_snapshot()), pg_visible_in_snapshot(pg_current_xact_id(), pg_current_snapshot())", "t|f");
+    try rows("SELECT pg_xact_status('1'::xid8), pg_xact_status('3'::xid8) IS NULL", "committed|t");
+    try rejects("SELECT pg_xact_status('99999999'::xid8)", error.InvalidParameterValue);
+    // Function-style casts: a call naming a type (ParseFuncOrColumn).
+    try rows("SELECT regtype('int4')::text, regnamespace('pg_catalog')::text, pg_catalog.regtype('text')::text, xid('7')", "integer|pg_catalog|text|7");
+    try rejects("SELECT no_such_type('7')", error.UndefinedFunction);
+}
+
 fn arrays() !void {
     // oracle: PG.TYPE.ARRAY.
     try exec("CREATE TABLE tdd_type(v INT[])");
@@ -894,6 +923,7 @@ fn xmlType() !void {
 
 pub fn main(init: std.process.Init) !void {
     try catalogIds();
+    try snapshots();
     try arrays();
     try ranges();
     try network();

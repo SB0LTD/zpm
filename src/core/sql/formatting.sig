@@ -1933,46 +1933,57 @@ fn roundDecimal(text: []const u8, shift: i64, scale_in: i64, out: []u8) Error![]
 }
 
 /// numeric_out_sci: the value / 10^exponent rounded half away from zero
-/// to `scale` decimals, then e+NN.
+/// to `scale` decimals, then e+NN. The exponent comes from the position of
+/// the first significant digit; rounding half away from zero looks at one
+/// digit past `scale` only, so the mantissa takes the significant digits
+/// up to there and a value of any length (numeric's 131072 integer and
+/// 16383 fraction digits) needs no copy of its whole text.
 fn decimalScientific(text: []const u8, scale_in: i64, out: []u8) Error![]const u8 {
-    var digit_buf: [num_text_bytes]u8 = undefined;
-    const split = try splitDecimal(text, &digit_buf);
     const scale: i64 = @max(scale_in, 0);
-    var first: ?usize = null;
-    for (split.digits, 0..) |c, i| if (c != '0') {
-        first = i;
-        break;
-    };
+    var at: usize = 0;
+    var negative = false;
+    if (at < text.len and (text[at] == '-' or text[at] == '+')) {
+        negative = text[at] == '-';
+        at += 1;
+    }
+    // Digit positions (the point skipped): the first nonzero one and the
+    // point's.
+    var count: i64 = 0;
+    var point: ?i64 = null;
+    var first: ?i64 = null;
+    var first_at: usize = 0;
+    var i = at;
+    while (i < text.len) : (i += 1) {
+        if (text[i] == '.') {
+            point = count;
+            continue;
+        }
+        if (first == null and text[i] != '0') {
+            first = count;
+            first_at = i;
+        }
+        count += 1;
+    }
     var exponent: i64 = 0;
     var mantissa_buf: [num_text_bytes]u8 = undefined;
     var o: Out = .{ .buf = out };
     if (first) |index| {
-        exponent = split.point - 1 - @as(i64, @intCast(index));
-        // value / 10^exponent: shift the point by -exponent.
-        var shifted: [num_text_bytes + 8]u8 = undefined;
-        var s: Out = .{ .buf = &shifted };
-        if (split.negative) try s.byte('-');
-        try s.text(split.digits);
-        const shifted_text = shifted[0..s.len];
-        // Re-express: digits with the point at split.point - exponent.
+        exponent = (point orelse count) - 1 - index;
+        // value / 10^exponent = d.ddd...: the first significant digit,
+        // the point, then scale + 1 digits (the last decides rounding).
         var as_text: [num_text_bytes + 16]u8 = undefined;
         var t: Out = .{ .buf = &as_text };
-        const digits_start: usize = if (split.negative) 1 else 0;
-        const digits = shifted_text[digits_start..];
-        const new_point = split.point - exponent;
-        if (split.negative) try t.byte('-');
-        if (new_point <= 0) {
-            try t.text("0.");
-            try t.repeat('0', @intCast(-new_point));
-            try t.text(digits);
-        } else if (new_point >= digits.len) {
-            try t.text(digits);
-            try t.repeat('0', @intCast(new_point - @as(i64, @intCast(digits.len))));
-        } else {
-            try t.text(digits[0..@intCast(new_point)]);
-            try t.byte('.');
-            try t.text(digits[@intCast(new_point)..]);
+        if (negative) try t.byte('-');
+        try t.byte(text[first_at]);
+        try t.byte('.');
+        var kept: i64 = 0;
+        i = first_at + 1;
+        while (i < text.len and kept <= scale) : (i += 1) {
+            if (text[i] == '.') continue;
+            try t.byte(text[i]);
+            kept += 1;
         }
+        if (kept == 0) try t.byte('0');
         const mantissa = try roundDecimal(as_text[0..t.len], 0, scale, &mantissa_buf);
         try o.text(mantissa);
     } else {
@@ -2099,16 +2110,17 @@ fn roundExact(digits: []u8, keep: i64) bool {
     return carry;
 }
 
-/// printf("%.*f", places, value).
+/// printf("%.*f", places, value) with PostgreSQL's own snprintf, which
+/// writes NaN and [-]Infinity.
 fn fixedText(value: f64, places: usize, out: []u8) Error![]const u8 {
     var o: Out = .{ .buf = out };
     if (value != value) {
-        try o.text("nan");
+        try o.text("NaN");
         return out[0..o.len];
     }
     if (std.math.signbit(value)) try o.byte('-');
     if (@abs(value) == std.math.inf(f64)) {
-        try o.text("inf");
+        try o.text("Infinity");
         return out[0..o.len];
     }
     var exact: Exact = .{};

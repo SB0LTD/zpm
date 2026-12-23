@@ -200,12 +200,28 @@ fn regionBalance() !void {
     try check(try integer("SELECT count(*) FROM docs, generate_series(1, 300) AS g, JSON_TABLE(body, '$.k153' COLUMNS (v TEXT PATH '$')) AS jt") == 300, @src());
 }
 
+/// PL/pgSQL variables holding values longer than a cell (round 5,
+/// workspace lane): a value computed at the routine's level stays in the
+/// value region of the statement the routine runs under, below the
+/// floors of the nested statements it runs; PG_CONTEXT longer than a
+/// cell goes there too. Before, each was 54000 at any cell size.
+fn routineLongValues() !void {
+    try exec("CREATE FUNCTION longcat(n INT) RETURNS TEXT LANGUAGE plpgsql AS $$DECLARE t TEXT := ''; BEGIN FOR i IN 1..n LOOP t := t || 'abcdefghij'; END LOOP; RETURN t; END$$");
+    try rows("SELECT length(longcat(10)), substr(longcat(10), 95)", "100|efghij");
+    try exec("CREATE FUNCTION keeplong() RETURNS TEXT LANGUAGE plpgsql AS $$DECLARE t TEXT; n INT; BEGIN t := repeat('x', 50) || 'y'; SELECT count(*) INTO n FROM generate_series(1, 3); PERFORM repeat('z', 80); RETURN t || length(t) || n; END$$");
+    try rows("SELECT keeplong() = repeat('x', 50) || 'y513'", "t");
+    try exec("CREATE FUNCTION innerctx() RETURNS TEXT LANGUAGE plpgsql AS $$DECLARE c TEXT; BEGIN GET DIAGNOSTICS c = PG_CONTEXT; RETURN c; END$$");
+    try exec("CREATE FUNCTION outerctx() RETURNS TEXT LANGUAGE plpgsql AS $$BEGIN RETURN innerctx(); END$$");
+    try rows("SELECT position('innerctx' in outerctx()), length(outerctx()) > 32, strpos(outerctx(), 'outerctx') > 40", "19|t|t");
+}
+
 pub fn main() !void {
     try db.bindValueMemory(&heap_bytes, &value_scratch, 2 << 20);
     result.bindValueMemory(&result_values);
     try scalarDocuments();
     try longDocuments();
     try regionBalance();
+    try routineLongValues();
     try battery(&batteries.jsonpath_battery);
     try battery(&batteries.json_query_battery);
     try battery(&time_batteries.json_battery);

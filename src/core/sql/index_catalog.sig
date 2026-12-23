@@ -29,7 +29,12 @@ pub fn btreeClass(data_type: types.DataType) u32 {
         .varchar => 3126,
         .name => 10028,
         .integer32 => 1978,
-        else => index_operator_catalog.lookupDefaultBtreeOid(data_type) orelse 0,
+        // btree range_ops / multirange_ops (anyrange, anymultirange).
+        // btree array_ops (anyarray).
+        else => if (types.isRange(types.typeOfData(data_type))) 10076 else if (types.isArray(types.typeOfData(data_type))) 10000 else switch (types.typeOfData(data_type)) {
+            .int4multirange, .int8multirange, .nummultirange, .datemultirange, .tsmultirange, .tstzmultirange => 10080,
+            else => index_operator_catalog.lookupDefaultBtreeOid(data_type) orelse 0,
+        },
     };
 }
 
@@ -63,9 +68,11 @@ pub fn methodOid(method: Method, hash: bool) u32 {
 }
 
 /// Index.opclasses: a key element's non-default operator class.
-pub const Opclass = enum(u8) { default = 0, text_pattern = 1, varchar_pattern = 2, bpchar_pattern = 3, jsonb_path = 4, gin_trgm = 5, gist_trgm = 6, inet = 7, _ };
-pub const opclass_count: u8 = 8;
-const opclass_names = [_][]const u8{ "", "text_pattern_ops", "varchar_pattern_ops", "bpchar_pattern_ops", "jsonb_path_ops", "gin_trgm_ops", "gist_trgm_ops", "inet_ops" };
+pub const Opclass = enum(u8) { default = 0, text_pattern = 1, varchar_pattern = 2, bpchar_pattern = 3, jsonb_path = 4, gin_trgm = 5, gist_trgm = 6, inet = 7, bpchar = 8, _ };
+pub const opclass_count: u8 = 9;
+/// `bpchar`: bpchar_ops over text or varchar (binary coercible to bpchar,
+/// ResolveOpClass); over bpchar itself it is the default class.
+const opclass_names = [_][]const u8{ "", "text_pattern_ops", "varchar_pattern_ops", "bpchar_pattern_ops", "jsonb_path_ops", "gin_trgm_ops", "gist_trgm_ops", "inet_ops", "bpchar_ops" };
 
 pub fn opclassName(opclass: Opclass) []const u8 {
     const index = @intFromEnum(opclass);
@@ -80,7 +87,7 @@ fn textual(ty: types.Type) bool {
 pub fn opclassMethod(opclass: Opclass, method: Method, hash: bool) bool {
     return switch (opclass) {
         .default => true,
-        .text_pattern, .varchar_pattern, .bpchar_pattern => method == .btree,
+        .text_pattern, .varchar_pattern, .bpchar_pattern, .bpchar => method == .btree,
         .jsonb_path, .gin_trgm => method == .gin and !hash,
         .gist_trgm, .inet => method == .gist and !hash,
         _ => false,
@@ -91,7 +98,7 @@ pub fn opclassMethod(opclass: Opclass, method: Method, hash: bool) bool {
 pub fn opclassAccepts(opclass: Opclass, ty: types.Type) bool {
     return switch (opclass) {
         .default => true,
-        .text_pattern, .varchar_pattern, .gin_trgm, .gist_trgm => textual(ty),
+        .text_pattern, .varchar_pattern, .gin_trgm, .gist_trgm, .bpchar => textual(ty),
         .bpchar_pattern => ty == .bpchar,
         .jsonb_path => ty == .jsonb,
         .inet => ty == .inet or ty == .cidr,
@@ -169,6 +176,7 @@ pub fn classOid(method: Method, hash: bool, opclass: Opclass, ty: types.Type, ex
         .text_pattern => if (hash) 10056 else 4217,
         .varchar_pattern => if (hash) 10057 else 4218,
         .bpchar_pattern => if (hash) 10058 else 4219,
+        .bpchar => if (hash) 10005 else 10004,
         .jsonb_path => 10091,
         .inet => 10017,
         .gin_trgm, .gist_trgm => extension_class,
@@ -195,9 +203,25 @@ const default_names = [_]struct { name: []const u8, oid: u32 }{
     .{ .name = "box_ops", .oid = 10083 },       .{ .name = "poly_ops", .oid = 10087 },
     // hash defaults.
     .{ .name = "text_ops", .oid = 10037 },      .{ .name = "int4_ops", .oid = 10020 },    .{ .name = "int8_ops", .oid = 10021 },
+    .{ .name = "bpchar_ops", .oid = 10005 },    .{ .name = "char_ops", .oid = 10008 },    .{ .name = "date_ops", .oid = 10011 },
+    .{ .name = "float4_ops", .oid = 10013 },    .{ .name = "float8_ops", .oid = 10014 },  .{ .name = "inet_ops", .oid = 10016 },
+    .{ .name = "int2_ops", .oid = 10019 },      .{ .name = "interval_ops", .oid = 10023 }, .{ .name = "macaddr_ops", .oid = 10025 },
+    .{ .name = "macaddr8_ops", .oid = 10027 },  .{ .name = "name_ops", .oid = 10029 },    .{ .name = "numeric_ops", .oid = 10030 },
+    .{ .name = "oid_ops", .oid = 10031 },       .{ .name = "time_ops", .oid = 10039 },    .{ .name = "timestamptz_ops", .oid = 10040 },
+    .{ .name = "timetz_ops", .oid = 10042 },    .{ .name = "timestamp_ops", .oid = 10046 }, .{ .name = "bool_ops", .oid = 10048 },
+    .{ .name = "bytea_ops", .oid = 10049 },     .{ .name = "xid_ops", .oid = 10051 },     .{ .name = "xid8_ops", .oid = 10052 },
+    .{ .name = "uuid_ops", .oid = 10066 },      .{ .name = "pg_lsn_ops", .oid = 10068 },  .{ .name = "jsonb_ops", .oid = 10089 },
 };
 
 pub const Named = union(enum) { class: Opclass, mismatch, unknown };
+
+/// Whether `name` is a built-in operator class of any access method (a
+/// user class cannot take one of these names in pg_catalog's place).
+pub fn builtinClassName(name: []const u8) bool {
+    for (opclass_names[1..]) |known| if (types.same(name, known)) return true;
+    for (default_names) |entry| if (types.same(entry.name, name)) return true;
+    return false;
+}
 
 /// A named operator class under a method for key type `ty`.
 pub fn namedClass(method: Method, hash: bool, name: []const u8, ty: types.Type) Named {
@@ -205,6 +229,8 @@ pub fn namedClass(method: Method, hash: bool, name: []const u8, ty: types.Type) 
         if (!types.same(name, known)) continue;
         const opclass: Opclass = @enumFromInt(index);
         if (!opclassMethod(opclass, method, hash)) break;
+        // bpchar_ops over bpchar is its default class (below).
+        if (opclass == .bpchar and !textual(ty)) break;
         return if (opclassAccepts(opclass, ty)) .{ .class = opclass } else .mismatch;
     }
     const wanted = defaultClass(method, hash, ty);

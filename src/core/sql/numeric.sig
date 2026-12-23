@@ -462,6 +462,13 @@ pub fn Ops(comptime digits: usize) type {
         /// else its limbs at the start of the region's free space (`big`
         /// may lie in that space above it).
         pub fn finish(big: *W.Big, scale: usize, region: Region) Error!Numeric {
+            return finishUpTo(big, scale, W.max_dscale, region);
+        }
+
+        /// finish() for a result whose scale may reach `scale_limit`: an
+        /// aggregate's internal NumericVar state (do_numeric_accum's X*X at
+        /// twice the input scale), never a stored value.
+        fn finishUpTo(big: *W.Big, scale: usize, scale_limit: usize, region: Region) Error!Numeric {
             big.trim();
             const count = W.digitCount(big.mag());
             if (count <= digits and scale <= max_scale) {
@@ -469,8 +476,13 @@ pub fn Ops(comptime digits: usize) type {
                 out.setCoef(big.toU256().?);
                 return out;
             }
-            if (scale > W.max_dscale) return error.NumericValueOutOfRange;
-            if (count > scale and count - scale > W.max_integer_digits) return error.NumericValueOutOfRange;
+            if (scale > scale_limit) return error.NumericValueOutOfRange;
+            // Aggregate state (scale_limit above NUMERIC_DSCALE_MAX) is a
+            // NumericVar without the stored weight cap: sums of squares of
+            // the largest values (times the row count) still fit; the value
+            // region bounds the memory.
+            const integer_limit: usize = if (scale_limit > W.max_dscale) 4 * W.max_integer_digits else W.max_integer_digits;
+            if (count > scale and count - scale > integer_limit) return error.NumericValueOutOfRange;
             const target = region orelse return error.NumericCapacity;
             const length = big.len * 4;
             const free = target.available();
@@ -509,6 +521,10 @@ pub fn Ops(comptime digits: usize) type {
         }
 
         noinline fn wideAdd(a: *const Numeric, b: *const Numeric, negate_b: bool, region: Region) Error!Numeric {
+            return wideAddUpTo(a, b, negate_b, W.max_dscale, region);
+        }
+
+        noinline fn wideAddUpTo(a: *const Numeric, b: *const Numeric, negate_b: bool, scale_limit: usize, region: Region) Error!Numeric {
             var stack: [stack_scratch_bytes]u8 align(4) = undefined;
             var scratch = scratchFor(region, &stack);
             const scale: usize = @max(a.dscale, b.dscale);
@@ -517,10 +533,14 @@ pub fn Ops(comptime digits: usize) type {
             if (negate_b) y.neg = !y.neg and y.len != 0;
             var r = try scratch.big(@max(x.len, y.len) + 1);
             try W.add(&r, &x, &y);
-            return finish(&r, scale, region);
+            return finishUpTo(&r, scale, scale_limit, region);
         }
 
         noinline fn wideMul(a: *const Numeric, b: *const Numeric, region: Region) Error!Numeric {
+            return wideMulUpTo(a, b, W.max_dscale, region);
+        }
+
+        noinline fn wideMulUpTo(a: *const Numeric, b: *const Numeric, scale_limit: usize, region: Region) Error!Numeric {
             var stack: [stack_scratch_bytes]u8 align(4) = undefined;
             var scratch = scratchFor(region, &stack);
             var x = try load(a, &scratch, 0);
@@ -529,11 +549,11 @@ pub fn Ops(comptime digits: usize) type {
             try W.mul(&r, &x, &y);
             var scale: usize = @as(usize, a.dscale) + b.dscale;
             // numeric_mul rounds a scale beyond NUMERIC_DSCALE_MAX.
-            if (scale > W.max_dscale) {
-                try W.scaleDownRound(&r, scale - W.max_dscale);
-                scale = W.max_dscale;
+            if (scale > scale_limit) {
+                try W.scaleDownRound(&r, scale - scale_limit);
+                scale = scale_limit;
             }
-            return finish(&r, scale, region);
+            return finishUpTo(&r, scale, scale_limit, region);
         }
 
         /// a / b rounded (or truncated) to `rscale` decimals.
@@ -679,7 +699,7 @@ pub fn Ops(comptime digits: usize) type {
                 }
                 if (byte == '_') {
                     // PostgreSQL 16+: single underscores between digits.
-                    if (!seen_digit or previous_underscore or index + 1 == text.len or !types.digit(text[index + 1])) return error.InvalidTextRepresentation;
+                    if (!seen_digit or previous_underscore or !types.digit(text[index - 1]) or index + 1 == text.len or !types.digit(text[index + 1])) return error.InvalidTextRepresentation;
                     previous_underscore = true;
                     continue;
                 }
@@ -1033,6 +1053,40 @@ pub fn Ops(comptime digits: usize) type {
                 if (fallback(make(product, scale, a.negative != b.negative))) |result| return result;
             }
             return wideMul(a, b, region);
+        }
+
+        /// Twice NUMERIC_DSCALE_MAX: the largest scale of an aggregate's
+        /// internal sums (mul_var(X, X, X.dscale * 2) never rounds).
+        pub const accum_scale_limit: usize = 2 * W.max_dscale;
+
+        /// Exact product for aggregate state (do_numeric_accum's X*X,
+        /// numeric_stddev_internal's products): mul_var at rscale
+        /// a.dscale + b.dscale, not rounded to NUMERIC_DSCALE_MAX like
+        /// numeric_mul. The result is internal, never stored.
+        pub fn mulExactIn(a: *const Numeric, b: *const Numeric, region: Region) Error!Numeric {
+            if (a.special != .finite or b.special != .finite) return mulIn(a, b, region);
+            if (!a.long and !b.long) {
+                const scale: usize = @as(usize, a.dscale) + b.dscale;
+                const product = @as(u512, a.coef()) * @as(u512, b.coef());
+                if (fallback(make(product, scale, a.negative != b.negative))) |result| return result;
+            }
+            return wideMulUpTo(a, b, accum_scale_limit, region);
+        }
+
+        /// add_var for aggregate state whose scale may exceed
+        /// NUMERIC_DSCALE_MAX (see mulExactIn).
+        pub fn addExactIn(a: *const Numeric, b: *const Numeric, region: Region) Error!Numeric {
+            if (a.special != .finite or b.special != .finite) return addIn(a, b, region);
+            if (!a.long and !b.long) {
+                if (fallback(addInline(a, b))) |result| return result;
+            }
+            return wideAddUpTo(a, b, false, accum_scale_limit, region);
+        }
+
+        /// sub_var counterpart of addExactIn.
+        pub fn subExactIn(a: *const Numeric, b: *const Numeric, region: Region) Error!Numeric {
+            const negated = negate(b.*);
+            return addExactIn(a, &negated, region);
         }
 
         /// PostgreSQL's base-10000 weight and first digit of a non-zero value.

@@ -132,10 +132,83 @@ pub fn format(comptime T: type, value: T, extra_digits: i8, out: []u8) []const u
     var exponent: i32 = 0;
     while (index < scientific.len) : (index += 1) exponent = exponent * 10 + (scientific[index] - '0');
     if (exponent_negative) exponent = -exponent;
+    if (onMidpoint(T, value, digits[0..count], exponent)) {
+        // PostgreSQL's Ryu is built with STRICTLY_SHORTEST 0 (ryu_common.h):
+        // it never prints the exact midpoint between two representable
+        // values, so the interval is open. Take the shortest correctly
+        // rounded digits that are not a midpoint and read back as `value`.
+        const limit: usize = if (T == f32) 9 else 17;
+        var precision = count;
+        while (precision <= limit) : (precision += 1) {
+            const rounded = roundedSignificant(value, precision);
+            const candidate = rounded.digits[0..rounded.len];
+            if (onMidpoint(T, value, candidate, rounded.exponent)) continue;
+            if (!readsBack(T, value, candidate, rounded.exponent)) continue;
+            return writeDigits(candidate, rounded.exponent, standard, negative, out);
+        }
+    }
     return writeDigits(digits[0..count], exponent, standard, negative, out);
 }
 
-const Significant = struct { digits: [16]u8 = undefined, len: usize = 0, exponent: i32 = 0 };
+/// Whether digits d.ddd x 10^exponent is exactly the midpoint between the
+/// finite non-zero `value` and one of its neighbours (integer arithmetic only:
+/// both sides are compared as odd part x 2^power).
+fn onMidpoint(comptime T: type, value: T, digits: []const u8, exponent: i32) bool {
+    const mantissa_bits: u6 = if (T == f32) 23 else 52;
+    const exponent_mask: u64 = if (T == f32) 0xff else 0x7ff;
+    const bias: i32 = if (T == f32) 150 else 1075;
+    const bits: u64 = if (T == f32) @as(u32, @bitCast(value)) else @as(u64, @bitCast(value));
+    const fraction = bits & ((@as(u64, 1) << mantissa_bits) - 1);
+    const biased: i32 = @intCast((bits >> mantissa_bits) & exponent_mask);
+    const significand = fraction | (if (biased == 0) @as(u64, 0) else @as(u64, 1) << mantissa_bits);
+    const binary: i32 = (if (biased == 0) 1 else biased) - bias;
+
+    var decimal: u64 = 0;
+    for (digits) |digit| decimal = decimal * 10 + (digit - '0');
+    if (decimal == 0) return false;
+    var power10: i32 = exponent - @as(i32, @intCast(digits.len - 1));
+    // decimal x 10^power10 as odd x 2^twos.
+    const zeros: i32 = @intCast(@ctz(decimal));
+    var odd: u128 = decimal >> @intCast(zeros);
+    const twos: i32 = zeros + power10;
+    if (power10 >= 0) {
+        if (power10 > 27) return false;
+        while (power10 > 0) : (power10 -= 1) odd *= 5;
+    } else {
+        while (power10 < 0) : (power10 += 1) {
+            if (odd % 5 != 0) return false;
+            odd /= 5;
+        }
+    }
+    const upper: u128 = 2 * @as(u128, significand) + 1;
+    if (twos == binary - 1 and odd == upper) return true;
+    if (fraction == 0 and biased > 1) {
+        const below: u128 = 4 * @as(u128, significand) - 1;
+        return twos == binary - 2 and odd == below;
+    }
+    if (significand == 0) return false;
+    const below: u128 = 2 * @as(u128, significand) - 1;
+    return twos == binary - 1 and odd == below;
+}
+
+fn readsBack(comptime T: type, value: T, digits: []const u8, exponent: i32) bool {
+    var text: [48]u8 = undefined;
+    var at: usize = 0;
+    for (digits, 0..) |digit, index| {
+        text[at] = digit;
+        at += 1;
+        if (index == 0) {
+            text[at] = '.';
+            at += 1;
+        }
+    }
+    const written = std.fmt.bufPrint(text[at..], "e{d}", .{exponent}) catch return false;
+    at += written.len;
+    const parsed = std.fmt.parseFloat(T, text[0..at]) catch return false;
+    return parsed == @abs(value);
+}
+
+const Significant = struct { digits: [17]u8 = undefined, len: usize = 0, exponent: i32 = 0 };
 
 /// `value` (finite, non-zero) rounded once to `precision` (at most 16)
 /// significant digits, trailing zeros removed, into `out`; returns their
@@ -336,7 +409,8 @@ pub fn ArithmeticOf(comptime T: type) type {
         }
 
         pub fn div(a: T, b: T) Error!T {
-            if (b == 0) return error.DivisionByZero;
+            // float4_div / float8_div: NaN divided by zero is NaN.
+            if (b == 0 and a == a) return error.DivisionByZero;
             const result = a / b;
             if (isInf(result) and !isInf(a)) return error.NumericValueOutOfRange;
             if (result == 0 and a != 0 and !isInf(b)) return error.NumericValueOutOfRange;

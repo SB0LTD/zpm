@@ -1,9 +1,11 @@
 //! Top-N and late materialisation (src/core/sql/top_n.sig).
 //!
 //! Every shape runs once without LIMIT/OFFSET: the written operator then
-//! projects every group or row and sorts them all (stable, ties in group-key
-//! or scan order). The same shape then runs with several LIMIT/OFFSET pairs
-//! and must return exactly that full answer's slice, cell for cell. The
+//! projects every group or row and sorts them all. The same shape then runs
+//! with several LIMIT/OFFSET pairs and must return that full answer's slice
+//! on its ORDER BY keys, each row one of the full answer's rows with those
+//! keys: as in PostgreSQL, whose Sort under a LIMIT switches to a bounded
+//! heap past twice the bound and leaves ties in the heap's order. The
 //! contract covers grouped heaps (one and several keys, NULL keys, text keys
 //! and COLLATE "C", HAVING, ORDER BY aggregates not in the output, ties on
 //! every key, DESC, NULLS FIRST/LAST, OFFSET, a heap past its capacity) and
@@ -55,56 +57,56 @@ fn exec(source: []const u8) !void {
 }
 
 const Kind = enum { groups, rows };
-const Case = struct { kind: Kind, columns: usize, query: []const u8 };
+const Case = struct { kind: Kind, columns: usize, query: []const u8, keys: []const u8 = &.{} };
 
 const join = " FROM sales s JOIN stores st ON st.id=s.store_id JOIN products p ON p.id=s.product_id JOIN customers cu ON cu.id=s.customer_id";
 
 const cases = [_]Case{
     // Top customers by revenue (many groups), and their ties on counts.
-    .{ .kind = .groups, .columns = 2, .query = "SELECT s.customer_id, SUM(s.amount_cents) AS r FROM sales s WHERE s.id <> -1 GROUP BY s.customer_id ORDER BY r DESC" },
-    .{ .kind = .groups, .columns = 2, .query = "SELECT s.customer_id, COUNT(*) AS c FROM sales s GROUP BY s.customer_id ORDER BY c" },
-    .{ .kind = .groups, .columns = 2, .query = "SELECT s.customer_id, COUNT(*) AS c FROM sales s GROUP BY s.customer_id ORDER BY c DESC, s.customer_id DESC" },
+    .{ .kind = .groups, .columns = 2, .query = "SELECT s.customer_id, SUM(s.amount_cents) AS r FROM sales s WHERE s.id <> -1 GROUP BY s.customer_id ORDER BY r DESC", .keys = &.{1} },
+    .{ .kind = .groups, .columns = 2, .query = "SELECT s.customer_id, COUNT(*) AS c FROM sales s GROUP BY s.customer_id ORDER BY c", .keys = &.{1} },
+    .{ .kind = .groups, .columns = 2, .query = "SELECT s.customer_id, COUNT(*) AS c FROM sales s GROUP BY s.customer_id ORDER BY c DESC, s.customer_id DESC", .keys = &.{1, 0} },
     // Several keys; ORDER BY output positions and mixed directions.
-    .{ .kind = .groups, .columns = 4, .query = "SELECT s.store_id, s.discount_pct, COUNT(*), SUM(s.quantity) FROM sales s GROUP BY s.store_id, s.discount_pct ORDER BY 4 DESC, 3" },
-    .{ .kind = .groups, .columns = 3, .query = "SELECT s.discount_pct, s.store_id, MAX(s.amount_cents) FROM sales s WHERE s.quantity > 2 GROUP BY s.discount_pct, s.store_id ORDER BY 1 DESC, 3" },
+    .{ .kind = .groups, .columns = 4, .query = "SELECT s.store_id, s.discount_pct, COUNT(*), SUM(s.quantity) FROM sales s GROUP BY s.store_id, s.discount_pct ORDER BY 4 DESC, 3", .keys = &.{3, 2} },
+    .{ .kind = .groups, .columns = 3, .query = "SELECT s.discount_pct, s.store_id, MAX(s.amount_cents) FROM sales s WHERE s.quantity > 2 GROUP BY s.discount_pct, s.store_id ORDER BY 1 DESC, 3", .keys = &.{0, 2} },
     // A NULL group key, both NULL placements, ties on the aggregate.
-    .{ .kind = .groups, .columns = 2, .query = "SELECT s.bonus, COUNT(*) FROM sales s GROUP BY s.bonus ORDER BY s.bonus DESC NULLS FIRST" },
-    .{ .kind = .groups, .columns = 2, .query = "SELECT s.bonus, COUNT(*) FROM sales s GROUP BY s.bonus ORDER BY s.bonus NULLS LAST" },
-    .{ .kind = .groups, .columns = 3, .query = "SELECT s.bonus, MIN(s.quantity), COUNT(*) FROM sales s GROUP BY s.bonus ORDER BY 2, 1 DESC NULLS LAST" },
+    .{ .kind = .groups, .columns = 2, .query = "SELECT s.bonus, COUNT(*) FROM sales s GROUP BY s.bonus ORDER BY s.bonus DESC NULLS FIRST", .keys = &.{0} },
+    .{ .kind = .groups, .columns = 2, .query = "SELECT s.bonus, COUNT(*) FROM sales s GROUP BY s.bonus ORDER BY s.bonus NULLS LAST", .keys = &.{0} },
+    .{ .kind = .groups, .columns = 3, .query = "SELECT s.bonus, MIN(s.quantity), COUNT(*) FROM sales s GROUP BY s.bonus ORDER BY 2, 1 DESC NULLS LAST", .keys = &.{1, 0} },
     // Text keys: plain, COLLATE "C", and a text key with NULLs.
-    .{ .kind = .groups, .columns = 2, .query = "SELECT s.label, SUM(s.amount_cents) FROM sales s GROUP BY s.label ORDER BY s.label DESC" },
-    .{ .kind = .groups, .columns = 2, .query = "SELECT s.label, COUNT(*) FROM sales s GROUP BY s.label ORDER BY s.label COLLATE \"C\" NULLS FIRST" },
-    .{ .kind = .groups, .columns = 3, .query = "SELECT s.label, COUNT(*), MAX(s.quantity) FROM sales s GROUP BY s.label ORDER BY 3 DESC, s.label COLLATE \"C\" DESC" },
+    .{ .kind = .groups, .columns = 2, .query = "SELECT s.label, SUM(s.amount_cents) FROM sales s GROUP BY s.label ORDER BY s.label DESC", .keys = &.{0} },
+    .{ .kind = .groups, .columns = 2, .query = "SELECT s.label, COUNT(*) FROM sales s GROUP BY s.label ORDER BY s.label COLLATE \"C\" NULLS FIRST", .keys = &.{0} },
+    .{ .kind = .groups, .columns = 3, .query = "SELECT s.label, COUNT(*), MAX(s.quantity) FROM sales s GROUP BY s.label ORDER BY 3 DESC, s.label COLLATE \"C\" DESC", .keys = &.{2, 0} },
     // Dimension text groups, and the top customers with their text columns.
-    .{ .kind = .groups, .columns = 4, .query = "SELECT cu.segment, cu.tier, COUNT(*), SUM(s.amount_cents) FROM sales s JOIN customers cu ON cu.id=s.customer_id GROUP BY cu.segment, cu.tier ORDER BY 4 DESC" },
-    .{ .kind = .groups, .columns = 4, .query = "SELECT cu.id, cu.segment, cu.tier, SUM(s.amount_cents) AS r FROM sales s JOIN customers cu ON cu.id=s.customer_id GROUP BY cu.id, cu.segment, cu.tier ORDER BY r DESC, cu.id" },
-    .{ .kind = .groups, .columns = 3, .query = "SELECT c.name, p.brand, SUM(s.amount_cents) FROM sales s JOIN products p ON p.id=s.product_id JOIN categories c ON c.id=p.category_id GROUP BY c.name, p.brand ORDER BY 3 DESC" },
+    .{ .kind = .groups, .columns = 4, .query = "SELECT cu.segment, cu.tier, COUNT(*), SUM(s.amount_cents) FROM sales s JOIN customers cu ON cu.id=s.customer_id GROUP BY cu.segment, cu.tier ORDER BY 4 DESC", .keys = &.{3} },
+    .{ .kind = .groups, .columns = 4, .query = "SELECT cu.id, cu.segment, cu.tier, SUM(s.amount_cents) AS r FROM sales s JOIN customers cu ON cu.id=s.customer_id GROUP BY cu.id, cu.segment, cu.tier ORDER BY r DESC, cu.id", .keys = &.{3, 0} },
+    .{ .kind = .groups, .columns = 3, .query = "SELECT c.name, p.brand, SUM(s.amount_cents) FROM sales s JOIN products p ON p.id=s.product_id JOIN categories c ON c.id=p.category_id GROUP BY c.name, p.brand ORDER BY 3 DESC", .keys = &.{2} },
     // HAVING, ORDER BY aggregates outside the select list, expressions.
-    .{ .kind = .groups, .columns = 3, .query = "SELECT s.product_id, COUNT(*), SUM(s.amount_cents) FROM sales s GROUP BY s.product_id HAVING COUNT(*) > 30 ORDER BY SUM(s.amount_cents) DESC" },
-    .{ .kind = .groups, .columns = 1, .query = "SELECT s.store_id FROM sales s GROUP BY s.store_id ORDER BY AVG(s.quantity) DESC, MAX(s.amount_cents)" },
-    .{ .kind = .groups, .columns = 2, .query = "SELECT s.customer_id % 100 AS k, SUM(s.quantity) - COUNT(*) FROM sales s GROUP BY s.customer_id % 100 ORDER BY 2 DESC" },
+    .{ .kind = .groups, .columns = 3, .query = "SELECT s.product_id, COUNT(*), SUM(s.amount_cents) FROM sales s GROUP BY s.product_id HAVING COUNT(*) > 30 ORDER BY SUM(s.amount_cents) DESC", .keys = &.{2} },
+    .{ .kind = .groups, .columns = 1, .query = "SELECT s.store_id FROM sales s GROUP BY s.store_id ORDER BY AVG(s.quantity) DESC, MAX(s.amount_cents)", .keys = &.{} },
+    .{ .kind = .groups, .columns = 2, .query = "SELECT s.customer_id % 100 AS k, SUM(s.quantity) - COUNT(*) FROM sales s GROUP BY s.customer_id % 100 ORDER BY 2 DESC", .keys = &.{1} },
     // Small dense domains and a date-like key.
-    .{ .kind = .groups, .columns = 2, .query = "SELECT s.discount_pct, SUM(s.amount_cents) FROM sales s GROUP BY s.discount_pct ORDER BY 2 DESC" },
-    .{ .kind = .groups, .columns = 2, .query = "SELECT s.day_key, COUNT(*) FROM sales s WHERE s.id <> -1 GROUP BY s.day_key ORDER BY 2 DESC" },
+    .{ .kind = .groups, .columns = 2, .query = "SELECT s.discount_pct, SUM(s.amount_cents) FROM sales s GROUP BY s.discount_pct ORDER BY 2 DESC", .keys = &.{1} },
+    .{ .kind = .groups, .columns = 2, .query = "SELECT s.day_key, COUNT(*) FROM sales s WHERE s.id <> -1 GROUP BY s.day_key ORDER BY 2 DESC", .keys = &.{1} },
     // Late groups: only the ORDER BY aggregates finish for losing groups.
-    .{ .kind = .groups, .columns = 4, .query = "SELECT s.customer_id, COUNT(*), MAX(s.label), SUM(s.quantity) AS q FROM sales s GROUP BY s.customer_id ORDER BY q DESC, 2" },
-    .{ .kind = .groups, .columns = 4, .query = "SELECT cu.segment, s.customer_id, MIN(s.amount_cents), COUNT(*) FROM sales s JOIN customers cu ON cu.id=s.customer_id GROUP BY cu.segment, s.customer_id ORDER BY 4, 3 DESC" },
+    .{ .kind = .groups, .columns = 4, .query = "SELECT s.customer_id, COUNT(*), MAX(s.label), SUM(s.quantity) AS q FROM sales s GROUP BY s.customer_id ORDER BY q DESC, 2", .keys = &.{3, 1} },
+    .{ .kind = .groups, .columns = 4, .query = "SELECT cu.segment, s.customer_id, MIN(s.amount_cents), COUNT(*) FROM sales s JOIN customers cu ON cu.id=s.customer_id GROUP BY cu.segment, s.customer_id ORDER BY 4, 3 DESC", .keys = &.{3, 2} },
     // Joined rows: text dimension columns materialised for the survivors.
-    .{ .kind = .rows, .columns = 5, .query = "SELECT s.id, s.amount_cents, st.size_class, p.brand, cu.segment" ++ join ++ " ORDER BY s.amount_cents DESC, s.id" },
-    .{ .kind = .rows, .columns = 5, .query = "SELECT s.id, s.quantity, st.size_class, p.brand, cu.tier" ++ join ++ " ORDER BY s.quantity DESC" },
-    .{ .kind = .rows, .columns = 4, .query = "SELECT s.id, s.bonus, p.brand, cu.segment" ++ join ++ " WHERE s.discount_pct > 5 ORDER BY s.bonus NULLS FIRST" },
-    .{ .kind = .rows, .columns = 4, .query = "SELECT s.id, s.bonus, p.brand, cu.segment" ++ join ++ " ORDER BY s.bonus DESC NULLS LAST, s.amount_cents" },
-    .{ .kind = .rows, .columns = 4, .query = "SELECT s.id, p.brand, s.amount_cents, cu.segment" ++ join ++ " ORDER BY p.brand DESC, s.amount_cents" },
-    .{ .kind = .rows, .columns = 4, .query = "SELECT s.id, s.label, st.size_class, cu.segment" ++ join ++ " ORDER BY s.label COLLATE \"C\" DESC, s.id" },
+    .{ .kind = .rows, .columns = 5, .query = "SELECT s.id, s.amount_cents, st.size_class, p.brand, cu.segment" ++ join ++ " ORDER BY s.amount_cents DESC, s.id", .keys = &.{1, 0} },
+    .{ .kind = .rows, .columns = 5, .query = "SELECT s.id, s.quantity, st.size_class, p.brand, cu.tier" ++ join ++ " ORDER BY s.quantity DESC", .keys = &.{1} },
+    .{ .kind = .rows, .columns = 4, .query = "SELECT s.id, s.bonus, p.brand, cu.segment" ++ join ++ " WHERE s.discount_pct > 5 ORDER BY s.bonus NULLS FIRST", .keys = &.{1} },
+    .{ .kind = .rows, .columns = 4, .query = "SELECT s.id, s.bonus, p.brand, cu.segment" ++ join ++ " ORDER BY s.bonus DESC NULLS LAST, s.amount_cents", .keys = &.{1} },
+    .{ .kind = .rows, .columns = 4, .query = "SELECT s.id, p.brand, s.amount_cents, cu.segment" ++ join ++ " ORDER BY p.brand DESC, s.amount_cents", .keys = &.{1, 2} },
+    .{ .kind = .rows, .columns = 4, .query = "SELECT s.id, s.label, st.size_class, cu.segment" ++ join ++ " ORDER BY s.label COLLATE \"C\" DESC, s.id", .keys = &.{1, 0} },
     // One table, every column.
-    .{ .kind = .rows, .columns = 10, .query = "SELECT * FROM sales s WHERE s.id <> -1 ORDER BY s.amount_cents DESC" },
-    .{ .kind = .rows, .columns = 10, .query = "SELECT * FROM sales s ORDER BY s.quantity, s.discount_pct DESC" },
+    .{ .kind = .rows, .columns = 10, .query = "SELECT * FROM sales s WHERE s.id <> -1 ORDER BY s.amount_cents DESC", .keys = &.{7} },
+    .{ .kind = .rows, .columns = 10, .query = "SELECT * FROM sales s ORDER BY s.quantity, s.discount_pct DESC", .keys = &.{5, 6} },
     // One table under a WHERE the compact masks decide, or one they do not.
-    .{ .kind = .rows, .columns = 10, .query = "SELECT * FROM sales s WHERE s.discount_pct IN (0, 10) AND s.quantity >= 3 ORDER BY s.amount_cents" },
-    .{ .kind = .rows, .columns = 2, .query = "SELECT s.id, s.quantity FROM sales s WHERE s.store_id < 50 AND s.id <> 7 ORDER BY s.quantity DESC" },
-    .{ .kind = .rows, .columns = 2, .query = "SELECT s.id, s.amount_cents FROM sales s WHERE s.bonus > 5 ORDER BY s.amount_cents DESC" },
-    .{ .kind = .rows, .columns = 4, .query = "SELECT s.id, s.quantity, s.discount_pct, s.store_id FROM sales s WHERE s.id <> -1 ORDER BY s.quantity DESC, s.discount_pct, s.store_id DESC" },
-    .{ .kind = .rows, .columns = 3, .query = "SELECT s.id, s.discount_pct, s.quantity FROM sales s WHERE s.store_id >= 20 ORDER BY s.discount_pct, s.quantity" },
+    .{ .kind = .rows, .columns = 10, .query = "SELECT * FROM sales s WHERE s.discount_pct IN (0, 10) AND s.quantity >= 3 ORDER BY s.amount_cents", .keys = &.{7} },
+    .{ .kind = .rows, .columns = 2, .query = "SELECT s.id, s.quantity FROM sales s WHERE s.store_id < 50 AND s.id <> 7 ORDER BY s.quantity DESC", .keys = &.{1} },
+    .{ .kind = .rows, .columns = 2, .query = "SELECT s.id, s.amount_cents FROM sales s WHERE s.bonus > 5 ORDER BY s.amount_cents DESC", .keys = &.{1} },
+    .{ .kind = .rows, .columns = 4, .query = "SELECT s.id, s.quantity, s.discount_pct, s.store_id FROM sales s WHERE s.id <> -1 ORDER BY s.quantity DESC, s.discount_pct, s.store_id DESC", .keys = &.{1, 2, 3} },
+    .{ .kind = .rows, .columns = 3, .query = "SELECT s.id, s.discount_pct, s.quantity FROM sales s WHERE s.store_id >= 20 ORDER BY s.discount_pct, s.quantity", .keys = &.{1, 2} },
 };
 
 const Page = struct { limit: usize, offset: usize };
@@ -142,14 +144,48 @@ fn compare() !void {
             const count = @min(page.limit, rows - first);
             if (result.row_count != count) std.debug.print("top-n case {d} limit {d} offset {d}: {d} rows, expected {d}\n", .{ index, page.limit, page.offset, result.row_count, count });
             try check(result.row_count == count);
-            for (expected[first..][0..count], 0..count, 0..) |*want, row_index, at| {
-                for (want[0..columns], result.row(row_index)[0..columns], 0..) |*a, *b, column| {
-                    if (Db.compareCells(a, b) != 0) std.debug.print("top-n case {d} limit {d} offset {d}: row {d} column {d} differs\n", .{ index, page.limit, page.offset, at, column });
-                    try check(Db.compareCells(a, b) == 0);
+            for (0..count) |row_index| {
+                const got = result.row(row_index)[0..columns];
+                const at = first + row_index;
+                // The ORDER BY keys of the page are the full answer's.
+                for (case.keys) |column| {
+                    if (Db.compareCells(&expected[at][column], &got[column]) != 0) std.debug.print("top-n case {d} limit {d} offset {d}: row {d} key column {d} differs\n", .{ index, page.limit, page.offset, at, column });
+                    try check(Db.compareCells(&expected[at][column], &got[column]) == 0);
                 }
+                // The row is one of the full answer's rows with those keys:
+                // PostgreSQL's bounded heap sort (LIMIT) leaves ties in its
+                // own order, not the full sort's (tuplesort.c).
+                var low = at;
+                var high = at + 1;
+                if (case.keys.len == 0) {
+                    low = 0;
+                    high = rows;
+                } else {
+                    while (low > 0 and sameKeys(case.keys, &expected[low - 1], &expected[at])) low -= 1;
+                    while (high < rows and sameKeys(case.keys, &expected[high], &expected[at])) high += 1;
+                }
+                var member = false;
+                for (expected[low..high]) |*want| {
+                    if (sameRow(want[0..columns], got)) {
+                        member = true;
+                        break;
+                    }
+                }
+                if (!member) std.debug.print("top-n case {d} limit {d} offset {d}: row {d} is not in the full answer\n", .{ index, page.limit, page.offset, at });
+                try check(member);
             }
         }
     }
+}
+
+fn sameKeys(keys: []const u8, a: *const [width]Db.Cell, b: *const [width]Db.Cell) bool {
+    for (keys) |column| if (Db.compareCells(&a[column], &b[column]) != 0) return false;
+    return true;
+}
+
+fn sameRow(a: []const Db.Cell, b: []const Db.Cell) bool {
+    for (a, b) |*x, *y| if (Db.compareCells(x, y) != 0) return false;
+    return true;
 }
 
 /// A group whose HAVING or projection fails fails the statement even when

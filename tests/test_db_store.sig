@@ -1121,7 +1121,43 @@ fn xmlInputSetting() !void {
     try quiescent(store);
 }
 
+/// standard_conforming_strings = off (types lane): '...' reads backslash
+/// escapes, the setting is reported, U&'...' is refused (0A000), and
+/// escape_string_warning's WARNING carries the literal's position.
+fn nonstandardStrings() !void {
+    const store = &struct { var static_fixture: Store = undefined; }.static_fixture;
+    store.* = .{};
+    const connection = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    connection.* = .{ .store = store, .id = 1 };
+    var out: DB.Result = .{};
+    try check(connection.standardConformingStrings());
+    try connection.execute("SET standard_conforming_strings = off", &out);
+    try check(!connection.standardConformingStrings());
+    try connection.execute("SHOW standard_conforming_strings", &out);
+    try check(equal(out.row(0)[0].text.slice(), "off"));
+    try connection.execute("SELECT 'a\\\\b', 'c\\'d'", &out);
+    try check(equal(out.row(0)[0].text.slice(), "a\\b") and equal(out.row(0)[1].text.slice(), "c'd"));
+    const first = connection.takeNotice() orelse return error.MissingEscapeWarning;
+    try check(first.level == .warning and equal(first.state, "22P06") and first.position == 8);
+    try check(equal(first.message, "nonstandard use of \\\\ in a string literal"));
+    try check(equal(first.hint, "Use the escape string syntax for backslashes, e.g., E'\\\\'."));
+    const second = connection.takeNotice() orelse return error.MissingEscapeWarning;
+    try check(equal(second.message, "nonstandard use of \\' in a string literal") and second.position == 16);
+    try check(connection.takeNotice() == null);
+    if (connection.execute("SELECT U&'d\\0061t'", &out)) |_| return error.UnsafeUnicodeAccepted else |err| try check(err == error.UnsupportedStatement);
+    try connection.execute("SET escape_string_warning = off", &out);
+    try connection.execute("SELECT 'x\\ty'", &out);
+    try check(equal(out.row(0)[0].text.slice(), "x\ty"));
+    try check(connection.takeNotice() == null);
+    try connection.execute("SET standard_conforming_strings = on", &out);
+    try connection.execute("SELECT 'x\\ty'", &out);
+    try check(equal(out.row(0)[0].text.slice(), "x\\ty"));
+    if (connection.execute("SET standard_conforming_strings = maybe", &out)) |_| return error.BadSettingAccepted else |_| {}
+    try quiescent(store);
+}
+
 fn clientNotices() !void {
+
     const Level = store_module.ClientMessageLevel;
     try check(Level.info.visibleAt(.@"error"));
     try check(Level.@"error".visibleAt(.@"error") and Level.fatal.visibleAt(.@"error"));
@@ -1273,6 +1309,24 @@ fn relativeSleepClock() !void {
     try quiescent(store);
 }
 
+// A detached read (autocommit SELECT) runs on detachedReadSession:
+// SET default_text_search_config must reach it (tsearch's to_tsvector(text)).
+fn detachedTextSearchConfig() !void {
+    const store = &struct { var static_fixture: Store = undefined; }.static_fixture;
+    store.* = .{};
+    const connection = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    connection.* = .{.store=store,.id=1};
+    var out:DB.Result=.{};
+    var control:sql.ExecutionControl=.{};
+    try check(connection.detachedReadSession(&control,null).text_search_config==DB.textSearchSetting("pg_catalog.english"));
+    try connection.execute("SET default_text_search_config=simple",&out);
+    try check(connection.detachedReadSession(&control,null).text_search_config==DB.textSearchSetting("pg_catalog.simple"));
+    try check(DB.textSearchSetting("pg_catalog.simple")!=DB.textSearchSetting("pg_catalog.english"));
+    try connection.execute("RESET default_text_search_config",&out);
+    try check(connection.detachedReadSession(&control,null).text_search_config==DB.textSearchSetting("pg_catalog.english"));
+    try quiescent(store);
+}
+
 pub fn main() !void {
     try transactions();
     try durability();
@@ -1285,10 +1339,12 @@ pub fn main() !void {
     try savepoints();
     try runningControl();
     try relativeSleepClock();
+    try detachedTextSearchConfig();
     try runningTransactionTimeout();
     try interleavedCommitOwner();
     try xmlInputSetting();
     try clientNotices();
+    try nonstandardStrings();
     try relationRestrictions();
     try extendedSync();
     try check(assertions >= 2177);

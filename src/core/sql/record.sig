@@ -10,6 +10,11 @@
 //!   as an array element payload (array.sig), or for an array-typed or
 //!   record field a u16 length and the array's or record's bytes. Integers
 //!   are little-endian.
+//! An anonymous record (2249) of a FROM item's whole row may end with its
+//! column names after the last field (round 4, types lane: PostgreSQL's
+//! blessed transient row type): per field a u8 length and the name's bytes.
+//! Readers stop at the field count, so only row_to_json / to_json, which
+//! label the fields, look past it (Records.names).
 //! A record field (B11 wave 6, records lane) carries its composite type's OID
 //! as its typmod (-1: an anonymous record); records nest at most
 //! Config.record_depth levels (StatementTooComplex, 54001, beyond), so every
@@ -251,6 +256,15 @@ pub fn Records(comptime V: type) type {
                 if (self.region == null) self.out.len = self.buf.len;
             }
 
+            /// After every field: the next field's column name (the
+            /// names trailer of an anonymous whole-row record).
+            pub fn appendName(self: *Builder, name: []const u8) Error!void {
+                const len: usize = @min(name.len, 255);
+                try A.putBytesOut(&self.buf, &.{@as(u8, @intCast(len))});
+                try A.putBytesOut(&self.buf, name[0..len]);
+                if (self.region == null) self.out.len = self.buf.len;
+            }
+
             fn appendField(self: *Builder, data_type: DataType, typmod: i32, cell: *const Cell) Error!void {
                 if (self.count == max_fields) return error.ColumnCapacity;
                 // A record field nests (records lane): bounded depth.
@@ -452,6 +466,30 @@ pub fn Records(comptime V: type) type {
             }
         };
 
+        /// The column names an anonymous whole-row record carries after
+        /// its fields, in field order (empty without them).
+        pub const Names = struct {
+            bytes: []const u8 = &.{},
+            at: usize = 0,
+
+            pub fn next(self: *Names) ?[]const u8 {
+                if (self.at >= self.bytes.len) return null;
+                const len: usize = self.bytes[self.at];
+                if (len > self.bytes.len - self.at - 1) return null;
+                const name = self.bytes[self.at + 1 ..][0..len];
+                self.at += 1 + len;
+                return name;
+            }
+        };
+
+        pub fn names(bytes: []const u8) Names {
+            if (typeOid(bytes) != types.record_oid) return .{};
+            var reader = Reader.init(bytes);
+            var item: Field = .{};
+            while (reader.next(&item)) {}
+            return .{ .bytes = bytes[@min(reader.at, bytes.len)..] };
+        }
+
         /// Field `index` (0-based), or null past the last one.
         pub fn field(bytes: []const u8, index: usize) ?Field {
             var reader = Reader.init(bytes);
@@ -496,11 +534,55 @@ pub fn Records(comptime V: type) type {
                 const order = V.compare(&p.cell, &q.cell);
                 if (order != 0) return order;
             }
-            if (x.total != y.total) return if (x.total < y.total) -1 else 1;
+            if (x.total != y.total) {
+                if (!sameNamedType(a, b)) return if (x.total < y.total) -1 else 1;
+                // Fields the type gained after a value was stored read as
+                // NULL there (NULLs sort after every value).
+                const longer = if (x.total > y.total) &x else &y;
+                while (longer.next(&p)) {
+                    if (p.cell != .null_value) return if (x.total > y.total) -1 else 1;
+                }
+            }
             return 0;
         }
 
+        /// Two values of the same composite type, one stored before the type
+        /// gained trailing fields (ADD COLUMN on a table's row type): the
+        /// shorter one's missing fields are NULL.
+        fn sameNamedType(a: []const u8, b: []const u8) bool {
+            const oid = typeOid(a);
+            return oid != types.record_oid and oid == typeOid(b);
+        }
+
+        /// record_cmp / record_eq look a column's comparison function
+        /// (equality operator) up when the column is reached, before its
+        /// NULL test, and stop at the first column that decides: the type
+        /// of the first reached column without one (no btree opclass; for
+        /// equality, no btree or hash opclass), else null.
+        pub fn missingOperator(a: []const u8, b: []const u8, equality: bool) ?DataType {
+            var x = Reader.init(a);
+            var y = Reader.init(b);
+            var p: Field = .{};
+            var q: Field = .{};
+            while (x.index < x.total and y.index < y.total) {
+                _ = x.next(&p);
+                _ = y.next(&q);
+                switch (p.data_type) {
+                    .point, .box, .lseg, .line, .path, .polygon, .circle, .json, .xml => return p.data_type,
+                    .xid => if (!equality) return p.data_type,
+                    else => {},
+                }
+                const p_null = p.cell == .null_value;
+                const q_null = q.cell == .null_value;
+                if (p_null and q_null) continue;
+                if (p_null or q_null) return null;
+                if (V.compare(&p.cell, &q.cell) != 0) return null;
+            }
+            return null;
+        }
+
         // ---- record_image_cmp (B11 wave 6, records lane) --------------------
+
 
         /// record_image_eq / record_image_ne: the same field count and
         /// field types (42804 otherwise), the same NULLs, and every other
@@ -531,13 +613,13 @@ pub fn Records(comptime V: type) type {
         /// record_eq / record_cmp's column checks (rowtypes.c): the same
         /// field count and field types, else 42804.
         pub fn comparable(a: []const u8, b: []const u8) Error!void {
-            if (fieldCount(a) != fieldCount(b)) return error.TypeMismatch;
+            if (fieldCount(a) != fieldCount(b) and !sameNamedType(a, b)) return error.TypeMismatch;
             var x = Reader.init(a);
             var y = Reader.init(b);
             var p: Field = .{};
             var q: Field = .{};
             while (x.next(&p)) {
-                _ = y.next(&q);
+                if (!y.next(&q)) break;
                 if (p.data_type != q.data_type) return error.TypeMismatch;
             }
         }
@@ -725,6 +807,7 @@ pub fn Records(comptime V: type) type {
                 .money => |value| return order64(datum(value), datum(q.cell.money)),
                 .pg_lsn => |value| return order64(value, q.cell.pg_lsn),
                 .xid8 => |value| return order64(value, q.cell.xid8),
+                .tid => |value| return order64(value, q.cell.tid),
                 .regtype => |value| return order64(value, q.cell.regtype),
                 .regproc => |value| return order64(value, q.cell.regproc),
                 .pg_internal_char => |value| return order64(datum(@as(i8, @bitCast(value))), datum(@as(i8, @bitCast(q.cell.pg_internal_char)))),
@@ -753,18 +836,31 @@ pub fn Records(comptime V: type) type {
             return orderBytes(left, right);
         }
 
-        /// Consistent with compare: the type OID does not take part.
+        /// Consistent with compare: the type OID does not take part, and
+        /// trailing NULL fields do not either (a value stored before its
+        /// type gained fields equals one with those fields NULL).
         pub fn hash(bytes: []const u8) u64 {
-            var code: u64 = 0x243f6a8885a308d3 ^ @as(u64, fieldCount(bytes));
+            var code: u64 = 0x243f6a8885a308d3;
             var reader = Reader.init(bytes);
             var item: Field = .{};
+            var nulls: usize = 0;
             while (reader.next(&item)) {
-                const word: u64 = if (item.cell == .null_value) 0x6a09e667f3bcc908 else V.hash(&item.cell);
-                code = (code ^ word) *% 0xff51afd7ed558ccd;
-                code ^= code >> 29;
+                if (item.cell == .null_value) {
+                    nulls += 1;
+                    continue;
+                }
+                while (nulls > 0) : (nulls -= 1) code = mixHash(code, 0x6a09e667f3bcc908);
+                code = mixHash(code, V.hash(&item.cell));
             }
             return code;
         }
+
+        fn mixHash(code: u64, word: u64) u64 {
+            var next = (code ^ word) *% 0xff51afd7ed558ccd;
+            next ^= next >> 29;
+            return next;
+        }
+
 
         /// Whether every field is NULL (`IS NULL`) or none is (`IS NOT
         /// NULL`), as PostgreSQL's row null tests.

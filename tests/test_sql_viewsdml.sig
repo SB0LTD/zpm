@@ -1,0 +1,995 @@
+//! Views and DML contract (regression round 2, viewsdml lane): SELECT ...
+//! INTO, PREPARE / EXECUTE and pg_prepared_statements, rule
+//! qualifications, cursor errors and the other statement forms of
+//! PostgreSQL 18.7's rules, create_view, updatable_views, returning, merge,
+//! insert, update, select_into, transactions, portals and prepare files.
+//! Every expectation (values in PostgreSQL's text output, primary message,
+//! DETAIL and HINT) was taken from PostgreSQL 18.7's own output for the
+//! same statements. The assertion counter proves this suite ran.
+const std = @import("std");
+const sql = @import("sql");
+
+const DB = sql.Database(.{ .tables = 40, .columns = 16, .rows_per_table = 64, .work_rows = 256, .name_bytes = 63, .text_bytes = 512,
+    .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .sequences = 8, .expr_nodes = 2048, .result_rows = 128,
+    .relations = 8, .subqueries = 16, .ctes = 8, .rules = 8, .cursors = 8, .cursor_rows = 128 });
+
+var assertions: usize = 0;
+var db: DB = .{};
+
+fn check(ok: bool) !void {
+    assertions += 1;
+    if (!ok) {
+        std.debug.print("viewsdml contract failed at assertion {d}\n", .{assertions});
+        std.debug.dumpCurrentStackTrace(.{ .first_address = @returnAddress() });
+        return error.ViewsDmlContractFailed;
+    }
+}
+
+var text_buffer: [16384]u8 = undefined;
+/// Rows as `a|b;c|d`, NULL for null cells (PostgreSQL text output).
+fn render(result: *const DB.Result) ![]const u8 {
+    var at: usize = 0;
+    var cell_buffer: [DB.Io.format_bytes]u8 = undefined;
+    for (0..result.row_count) |row| {
+        if (row != 0) {
+            text_buffer[at] = ';';
+            at += 1;
+        }
+        for (0..result.column_count) |column| {
+            if (column != 0) {
+                text_buffer[at] = '|';
+                at += 1;
+            }
+            const cell = &result.row(row)[column];
+            const text = if (cell.* == .null_value) "NULL" else try DB.Io.format(cell, false, DB.Result.default_session, &cell_buffer);
+            @memcpy(text_buffer[at..][0..text.len], text);
+            at += text.len;
+        }
+    }
+    return text_buffer[0..at];
+}
+
+fn same(got: []const u8, wanted: []const u8) !void {
+    if (!std.mem.eql(u8, got, wanted)) std.debug.print("  got  {s}\n  want {s}\n", .{ got, wanted });
+    try check(std.mem.eql(u8, got, wanted));
+}
+
+fn run(source: []const u8) !void {
+    var result: DB.Result = .{};
+    db.execute(source, &result) catch |err| {
+        std.debug.print("{s}: {s} {s}\n", .{ source, @errorName(err), if (db.messages.describes(err)) db.messages.text(.message) else "" });
+        return err;
+    };
+}
+
+fn expect(source: []const u8, wanted: []const u8) !void {
+    var result: DB.Result = .{};
+    db.execute(source, &result) catch |err| {
+        std.debug.print("{s}: {s} {s}\n", .{ source, @errorName(err), if (db.messages.describes(err)) db.messages.text(.message) else "" });
+        return err;
+    };
+    try same(try render(&result), wanted);
+}
+
+/// The statement fails with PostgreSQL's primary message (and DETAIL /
+/// HINT when given; "" checks they are absent).
+fn fails(source: []const u8, message: []const u8, detail: ?[]const u8, hint: ?[]const u8) !void {
+    var result: DB.Result = .{};
+    if (db.execute(source, &result)) |_| {
+        std.debug.print("accepted: {s}\n", .{source});
+        try check(false);
+    } else |err| {
+        const described = db.messages.describes(err);
+        const got = if (described) db.messages.text(.message) else @errorName(err);
+        if (!std.mem.eql(u8, got, message)) std.debug.print("{s}\n  got  {s}\n  want {s}\n", .{ source, got, message });
+        try check(std.mem.eql(u8, got, message));
+        if (detail) |wanted| try same(if (described) db.messages.text(.detail) else "", wanted);
+        if (hint) |wanted| try same(if (described) db.messages.text(.hint) else "", wanted);
+    }
+}
+
+/// The statement fails with `message` at 1-based byte `position`.
+fn failsAt(source: []const u8, message: []const u8, position: u32) !void {
+    try fails(source, message, null, null);
+    if (db.messages.position != position) std.debug.print("{s}\n  position {d}, want {d}\n", .{ source, db.messages.position, position });
+    try check(db.messages.position == position);
+}
+
+fn selectInto() !void {
+    try run("CREATE TABLE si_src (a int, b text)");
+    try run("INSERT INTO si_src VALUES (1, 'one'), (2, 'two'), (3, 'three')");
+    try run("SELECT a, b INTO TABLE si_copy FROM si_src WHERE a < 3");
+    try expect("SELECT * FROM si_copy ORDER BY a", "1|one;2|two");
+    try run("SELECT a * 10 AS ten INTO TEMP si_temp FROM si_src");
+    try expect("SELECT ten FROM si_temp ORDER BY 1", "10;20;30");
+    try run("SELECT b INTO UNLOGGED si_unlogged FROM si_src WHERE a = 3");
+    try expect("SELECT * FROM si_unlogged", "three");
+    try fails("SELECT * FROM (SELECT 1 INTO f) bar", "SELECT ... INTO is not allowed here", null, null);
+    try fails("INSERT INTO si_src SELECT 1 INTO f", "SELECT ... INTO is not allowed here", null, null);
+    try fails("CREATE VIEW si_view AS SELECT 1 INTO si_x", "views must not contain SELECT INTO", null, null);
+    try fails("COPY (SELECT 1 INTO frak UNION SELECT 2) TO STDOUT", "COPY (SELECT INTO) is not supported", null, null);
+    // BeginCopyTo: a MERGE without RETURNING has no rows to copy (merge.sql).
+    // (execute() leaves COPY to the copy protocol: copyInfo opens COPY TO.)
+    var copy_select: [512]u8 = undefined;
+    if (db.copyInfo(null, "COPY (MERGE INTO si_src USING (VALUES (1)) v(a) ON si_src.a = v.a WHEN MATCHED THEN DELETE) TO STDOUT", &copy_select)) |_| {
+        try check(false);
+    } else |err| {
+        try check(db.messages.describes(err));
+        try same(db.messages.text(.message), "COPY query must have a RETURNING clause");
+    }
+    try expect("SELECT count(*) FROM si_src", "3");
+    try fails("CREATE TABLE si_names (x, y, z) AS SELECT a, b FROM si_src", "too many column names were specified", null, null);
+}
+
+fn prepared() !void {
+    try expect("SELECT name, statement, parameter_types, result_types FROM pg_prepared_statements", "");
+    try run("PREPARE q1 AS SELECT 1 AS a;");
+    try expect("EXECUTE q1", "1");
+    try expect("SELECT name, statement, parameter_types, result_types, from_sql FROM pg_prepared_statements", "q1|PREPARE q1 AS SELECT 1 AS a;|{}|{integer}|t");
+    try fails("PREPARE q1 AS SELECT 2", "prepared statement \"q1\" already exists", null, null);
+    try run("DEALLOCATE q1");
+    try run("CREATE TABLE pq (k int, v text)");
+    try run("INSERT INTO pq VALUES (1, 'a'), (2, 'b')");
+    try run("PREPARE q3(text, int) AS SELECT k FROM pq WHERE v = $1 OR k = $2");
+    try fails("EXECUTE q3('a')", "wrong number of parameters for prepared statement \"q3\"", "Expected 2 parameters but got 1.", null);
+    try fails("EXECUTE q3('a', 1, 2)", "wrong number of parameters for prepared statement \"q3\"", "Expected 2 parameters but got 3.", null);
+    try fails("EXECUTE q3('a', true)", "parameter $2 of type boolean cannot be coerced to the expected type integer", null, "You will need to rewrite or cast the expression.");
+    // Undeclared parameter types come from their context.
+    try run("PREPARE q6 AS SELECT v FROM pq WHERE k = $1 AND v = $2");
+    try expect("EXECUTE q6(2, 'b')", "b");
+    try run("PREPARE q8 AS UPDATE pq SET v = $2 WHERE k = $1");
+    try expect("SELECT name, parameter_types, result_types FROM pg_prepared_statements ORDER BY name", "q3|{text,integer}|{integer};q6|{integer,text}|{text};q8|{integer,text}|NULL");
+    // CREATE TABLE AS EXECUTE.
+    try run("PREPARE q5(int, text) AS SELECT k, v FROM pq WHERE k = $1 OR v = $2 ORDER BY k");
+    try run("CREATE TEMPORARY TABLE q5_results AS EXECUTE q5(1, 'b')");
+    try expect("SELECT * FROM q5_results ORDER BY k", "1|a;2|b");
+    try run("CREATE TEMPORARY TABLE q5_nodata AS EXECUTE q5(1, 'b') WITH NO DATA");
+    try expect("SELECT count(*) FROM q5_nodata", "0");
+    try fails("CREATE TABLE q5_bad AS EXECUTE q5(1)", "wrong number of parameters for prepared statement \"q5\"", "Expected 2 parameters but got 1.", null);
+    try fails("CREATE TABLE q8_bad AS EXECUTE q8(1, 'x')", "prepared statement is not a SELECT", null, null);
+    try run("DROP TABLE q5_results, q5_nodata");
+    try run("DEALLOCATE ALL");
+    try expect("SELECT count(*) FROM pg_prepared_statements", "0");
+}
+
+var tx: u16 = 0;
+
+fn txRun(source: []const u8) !void {
+    var result: DB.Result = .{};
+    db.statement(tx, source, &result, .{}) catch |err| {
+        std.debug.print("{s}: {s} {s}\n", .{ source, @errorName(err), if (db.messages.describes(err)) db.messages.text(.message) else "" });
+        return err;
+    };
+}
+
+fn txExpect(source: []const u8, wanted: []const u8) !void {
+    var result: DB.Result = .{};
+    db.statement(tx, source, &result, .{}) catch |err| {
+        std.debug.print("{s}: {s} {s}\n", .{ source, @errorName(err), if (db.messages.describes(err)) db.messages.text(.message) else "" });
+        return err;
+    };
+    try same(try render(&result), wanted);
+}
+
+fn txFails(source: []const u8, message: []const u8, hint: ?[]const u8) !void {
+    var result: DB.Result = .{};
+    if (db.statement(tx, source, &result, .{})) |_| {
+        std.debug.print("accepted: {s}\n", .{source});
+        try check(false);
+    } else |err| {
+        const got = if (db.messages.describes(err)) db.messages.text(.message) else @errorName(err);
+        if (!std.mem.eql(u8, got, message)) std.debug.print("{s}\n  got  {s}\n  want {s}\n", .{ source, got, message });
+        try check(std.mem.eql(u8, got, message));
+        if (hint) |wanted| try same(if (db.messages.describes(err)) db.messages.text(.hint) else "", wanted);
+    }
+}
+
+fn cursors() !void {
+    try run("CREATE TABLE uc (f1 int, f2 text)");
+    try run("INSERT INTO uc VALUES (1, 'one'), (2, 'two'), (3, 'three')");
+    try run("CREATE TABLE uc_other (g int)");
+    try run("CREATE VIEW uc_view AS SELECT * FROM uc");
+    tx = try db.begin();
+    try txRun("DECLARE c1 NO SCROLL CURSOR FOR SELECT * FROM uc");
+    try txExpect("FETCH 1 FROM c1", "1|one");
+    try txFails("FETCH BACKWARD 1 FROM c1", "cursor can only scan forward", "Declare it with SCROLL option to enable backward scan.");
+    db.abort(tx);
+    tx = try db.begin();
+    try txFails("FETCH FROM no_such_cursor", "cursor \"no_such_cursor\" does not exist", null);
+    db.abort(tx);
+    tx = try db.begin();
+    try txFails("CLOSE no_such_cursor", "cursor \"no_such_cursor\" does not exist", null);
+    db.abort(tx);
+    tx = try db.begin();
+    try txRun("DECLARE c2 CURSOR FOR SELECT * FROM uc");
+    try txFails("DELETE FROM uc WHERE CURRENT OF c2", "cursor \"c2\" is not positioned on a row", null);
+    db.abort(tx);
+    tx = try db.begin();
+    try txRun("DECLARE c3 CURSOR FOR SELECT * FROM uc_other");
+    try txFails("DELETE FROM uc WHERE CURRENT OF c3", "cursor \"c3\" is not a simply updatable scan of table \"uc\"", null);
+    db.abort(tx);
+    tx = try db.begin();
+    try txRun("DECLARE c4 CURSOR FOR SELECT * FROM uc_other FOR SHARE");
+    try txFails("DELETE FROM uc WHERE CURRENT OF c4", "cursor \"c4\" does not have a FOR UPDATE/SHARE reference to table \"uc\"", null);
+    db.abort(tx);
+    tx = try db.begin();
+    try txRun("DECLARE c5 CURSOR FOR SELECT * FROM uc_view");
+    try txExpect("FETCH 1 FROM c5", "1|one");
+    try txFails("DELETE FROM uc_view WHERE CURRENT OF c5", "WHERE CURRENT OF on a view is not implemented", null);
+    db.abort(tx);
+    // An INSTEAD rule does not make it work (portals.sql's ucrule): the
+    // parser refuses a positioned write on a view first.
+    try run("CREATE VIEW uc_ruled AS SELECT * FROM uc");
+    try run("CREATE RULE uc_ruled_del AS ON DELETE TO uc_ruled DO INSTEAD DELETE FROM uc WHERE f1 = OLD.f1");
+    tx = try db.begin();
+    try txRun("DECLARE c5r CURSOR FOR SELECT * FROM uc_ruled");
+    try txExpect("FETCH 1 FROM c5r", "1|one");
+    try txFails("DELETE FROM uc_ruled WHERE CURRENT OF c5r", "WHERE CURRENT OF on a view is not implemented", null);
+    db.abort(tx);
+    try run("DROP VIEW uc_ruled");
+    tx = try db.begin();
+    try txRun("DECLARE c6 BINARY CURSOR FOR SELECT * FROM uc");
+    try txRun("DECLARE c7 CURSOR FOR SELECT 1");
+    try txExpect("SELECT name, is_binary, is_scrollable FROM pg_cursors ORDER BY name", "c6|t|t;c7|f|f");
+    try txFails("DECLARE c6 CURSOR FOR SELECT 2", "cursor \"c6\" already exists", null);
+    db.abort(tx);
+    try fails("DECLARE c8 CURSOR FOR SELECT 1", "DECLARE CURSOR can only be used in transaction blocks", null, null);
+    tx = try db.begin();
+    try txFails("DECLARE c9 SCROLL CURSOR FOR SELECT * FROM uc FOR UPDATE", "DECLARE SCROLL CURSOR ... FOR UPDATE is not supported", null);
+    db.abort(tx);
+    // A FOR UPDATE cursor is NO SCROLL by default (portals.sql: FETCH
+    // RELATIVE 0 re-reads by scanning backward).
+    tx = try db.begin();
+    try txRun("DECLARE c10 CURSOR FOR SELECT * FROM uc FOR UPDATE");
+    try txExpect("SELECT is_scrollable FROM pg_cursors WHERE name = 'c10'", "f");
+    try txExpect("FETCH 1 FROM c10", "1|one");
+    try txFails("FETCH RELATIVE 0 FROM c10", "cursor can only scan forward", "Declare it with SCROLL option to enable backward scan.");
+    db.abort(tx);
+    tx = try db.begin();
+    try txFails("DECLARE c9 CURSOR FOR SELECT 1 INTO uc_into", "SELECT ... INTO is not allowed here", null);
+    db.abort(tx);
+}
+
+fn rules() !void {
+    try run("CREATE TABLE rf (f1 int)");
+    try run("CREATE TABLE rf2 (f1 int)");
+    // A bare column of an ON INSERT rule's qualification is NEW's.
+    try run("CREATE RULE rf_rule AS ON INSERT TO rf WHERE f1 < 100 DO INSTEAD NOTHING");
+    try run("INSERT INTO rf VALUES (1)");
+    try run("INSERT INTO rf VALUES (1001)");
+    try expect("SELECT * FROM rf", "1001");
+    try expect("SELECT definition FROM pg_rules WHERE rulename = 'rf_rule'", "CREATE RULE rf_rule AS\n    ON INSERT TO public.rf\n   WHERE (new.f1 < 100) DO INSTEAD NOTHING;");
+    try run("DROP RULE rf_rule ON rf");
+    try fails("CREATE RULE rf_rule AS ON INSERT TO rf WHERE f1 < 100 DO INSTEAD INSERT INTO rf2 VALUES (f1)", "column \"f1\" does not exist",
+        "There are columns named \"f1\", but they are in tables that cannot be referenced from this part of the query.", "Try using a table-qualified name.");
+    try run("CREATE RULE rf_rule AS ON INSERT TO rf WHERE f1 < 100 DO INSTEAD INSERT INTO rf2 VALUES (new.f1)");
+    try run("INSERT INTO rf VALUES (2)");
+    try expect("SELECT * FROM rf2", "2");
+    // PostgreSQL's system views and rules.
+    try expect("SELECT count(*) > 70 FROM pg_views WHERE schemaname = 'pg_catalog'", "t");
+    try expect("SELECT definition FROM pg_views WHERE viewname = 'pg_user'", " SELECT usename,\n    usesysid,\n    usecreatedb,\n    usesuper,\n    userepl,\n    usebypassrls,\n    '********'::text AS passwd,\n    valuntil,\n    useconfig\n   FROM pg_shadow;");
+    try expect("SELECT rulename FROM pg_rules WHERE schemaname = 'pg_catalog' ORDER BY 1", "pg_settings_n;pg_settings_u");
+}
+
+fn transactionModes() !void {
+    try run("CREATE TABLE wt (a int)");
+    tx = try db.begin();
+    try txRun("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY, DEFERRABLE");
+    try txExpect("SELECT * FROM wt", "");
+    try txFails("SET TRANSACTION READ WRITE", "transaction read-write mode must be set before any query", null);
+    db.abort(tx);
+    tx = try db.begin();
+    try txRun("SET TRANSACTION READ ONLY");
+    try txRun("SET TRANSACTION READ WRITE");
+    try txRun("SET TRANSACTION READ ONLY");
+    try txExpect("SELECT * FROM wt", "");
+    try db.savepoint(tx, "x");
+    try txRun("SET TRANSACTION READ ONLY");
+    try txFails("SET TRANSACTION READ WRITE", "cannot set transaction read-write mode inside a read-only transaction", null);
+    db.abort(tx);
+    tx = try db.begin();
+    try txRun("SET TRANSACTION READ WRITE");
+    try db.savepoint(tx, "x");
+    try txRun("SET TRANSACTION READ ONLY");
+    try txExpect("SELECT * FROM wt", "");
+    _ = try db.rollbackTo(tx, "x");
+    try txExpect("SHOW transaction_read_only", "off");
+    try db.savepoint(tx, "y");
+    try txRun("SET TRANSACTION READ ONLY");
+    _ = try db.release(tx, "y");
+    try txExpect("SHOW transaction_read_only", "off");
+    try txFails("RESET transaction_isolation", "parameter \"transaction_isolation\" cannot be reset", null);
+    db.abort(tx);
+    tx = try db.begin();
+    try txExpect("SELECT * FROM wt", "");
+    try txFails("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", "SET TRANSACTION ISOLATION LEVEL must be called before any query", null);
+    db.abort(tx);
+}
+
+fn viewChecks() !void {
+    try run("CREATE TABLE vt (a int, b int, c numeric(10,1))");
+    try run("CREATE VIEW vv AS SELECT a, b, c FROM vt");
+    try fails("CREATE OR REPLACE VIEW vv AS SELECT a, b FROM vt", "cannot drop columns from view", null, null);
+    try fails("CREATE OR REPLACE VIEW vv AS SELECT a, b AS x, c FROM vt", "cannot change name of view column \"b\" to \"x\"", null,
+        "Use ALTER VIEW ... RENAME COLUMN ... to change name of view column instead.");
+    try fails("CREATE OR REPLACE VIEW vv AS SELECT a, b::numeric, c FROM vt", "cannot change data type of view column \"b\" from integer to numeric", null, null);
+    try fails("CREATE OR REPLACE VIEW vv AS SELECT a, b, c::numeric(10,2) FROM vt", "cannot change data type of view column \"c\" from numeric(10,1) to numeric(10,2)", null, null);
+    try fails("CREATE VIEW vb WITH (security_barrier=100) AS SELECT a FROM vt", "invalid value for boolean option \"security_barrier\": 100", null, null);
+    try fails("CREATE VIEW vb WITH (invalid_option) AS SELECT a FROM vt", "unrecognized parameter \"invalid_option\"", null, null);
+    try fails("CREATE VIEW vb WITH (check_option=sideways) AS SELECT a FROM vt", "invalid value for enum option \"check_option\": sideways", "Valid values are \"local\" and \"cascaded\".", null);
+    try run("CREATE VIEW vo WITH (security_invoker=false, security_barrier=true) AS SELECT a FROM vt");
+    try expect("SELECT reloptions FROM pg_class WHERE relname = 'vo'", "{security_invoker=false,security_barrier=true}");
+    try run("CREATE OR REPLACE VIEW vo AS SELECT a FROM vt");
+    try expect("SELECT reloptions IS NULL FROM pg_class WHERE relname = 'vo'", "t");
+    try run("CREATE VIEW vbare WITH (security_barrier) AS SELECT a FROM vt");
+    try expect("SELECT reloptions FROM pg_class WHERE relname = 'vbare'", "{security_barrier=true}");
+    try run("CREATE TABLE vs (a int, b text)");
+    try run("INSERT INTO vs VALUES (1, 'one')");
+    try run("CREATE VIEW vstar (x, y) AS SELECT * FROM vs");
+    try expect("SELECT x, y FROM vstar", "1|one");
+    try run("CREATE VIEW vstar1 (x) AS SELECT * FROM vs");
+    try expect("SELECT x, b FROM vstar1", "1|one");
+    try run("ALTER TABLE vs ADD COLUMN c int");
+    try expect("SELECT * FROM vstar", "1|one");
+    try run("CREATE VIEW vq WITH (security_barrier=true) AS SELECT a FROM vt");
+    try run("ALTER VIEW vq SET (security_invoker=true)");
+    try expect("SELECT reloptions FROM pg_class WHERE relname = 'vq'", "{security_barrier=true,security_invoker=true}");
+}
+
+fn mergeReturning() !void {
+    try run("CREATE TABLE mt (tid int, balance int)");
+    try run("CREATE TABLE ms (sid int, delta int)");
+    try run("INSERT INTO mt VALUES (1, 10), (2, 20), (3, 30)");
+    try run("INSERT INTO ms VALUES (2, 5), (3, 7), (4, 40)");
+    try expect("MERGE INTO mt t USING ms s ON t.tid = s.sid " ++
+        "WHEN MATCHED AND t.tid = 2 THEN UPDATE SET balance = t.balance + s.delta " ++
+        "WHEN MATCHED THEN DELETE " ++
+        "WHEN NOT MATCHED THEN INSERT VALUES (s.sid, s.delta) " ++
+        "RETURNING merge_action(), old.balance, new.balance, s.sid, t.*", "UPDATE|20|25|2|2|25;DELETE|30|NULL|3|3|30;INSERT|NULL|40|4|4|40");
+    try expect("MERGE INTO mt t USING ms s ON t.tid = s.sid WHEN NOT MATCHED BY SOURCE THEN UPDATE SET balance = 0 " ++
+        "RETURNING WITH (OLD AS o, NEW AS n) merge_action() AS act, o.balance, n.balance, s.delta", "UPDATE|10|0|NULL");
+    try expect("MERGE INTO mt t USING ms s ON t.tid = s.sid WHEN MATCHED THEN DO NOTHING RETURNING *", "");
+    try run("CREATE TABLE mj (jid int, scat int)");
+    try run("INSERT INTO mj VALUES (2, 20), (5, 50)");
+    try expect("MERGE INTO mt t USING ms s INNER JOIN mj j ON s.sid = j.jid AND j.scat = 20 ON t.tid = s.sid " ++
+        "WHEN MATCHED THEN UPDATE SET balance = t.balance + j.scat RETURNING t.tid, t.balance, j.jid", "2|45|2");
+    try fails("MERGE INTO mt t USING ms s ON t.tid = s.sid WHEN NOT MATCHED THEN INSERT VALUES (t.tid, s.delta)",
+        "invalid reference to FROM-clause entry for table \"t\"", "There is an entry for table \"t\", but it cannot be referenced from this part of the query.", null);
+    try fails("MERGE INTO mt t USING ms s ON t.tid = s.sid WHEN NOT MATCHED BY SOURCE THEN UPDATE SET balance = s.delta",
+        "invalid reference to FROM-clause entry for table \"s\"", "There is an entry for table \"s\", but it cannot be referenced from this part of the query.", null);
+    try fails("SELECT merge_action() FROM mt", "MERGE_ACTION() can only be used in the RETURNING list of a MERGE command", null, null);
+    try fails("MERGE INTO mt t USING ms s ON t.tid = s.sid WHEN MATCHED AND merge_action() = 'UPDATE' THEN DELETE",
+        "MERGE_ACTION() can only be used in the RETURNING list of a MERGE command", null, null);
+}
+
+fn viewOwner() !void {
+    try run("CREATE USER vd_user1");
+    try run("GRANT CREATE ON SCHEMA public TO vd_user1");
+    try run("SET SESSION AUTHORIZATION vd_user1");
+    try run("CREATE TABLE vd_base (a int, b text)");
+    try run("INSERT INTO vd_base VALUES (1, 'x')");
+    try run("CREATE VIEW vd_view AS SELECT b AS bb, a AS aa FROM vd_base");
+    try run("INSERT INTO vd_view VALUES ('y', 2)");
+    try expect("SELECT aa, bb FROM vd_view ORDER BY aa", "1|x;2|y");
+    try run("RESET SESSION AUTHORIZATION");
+}
+
+fn updateForms() !void {
+    try run("CREATE TABLE uf (a int, b int, c text)");
+    try run("INSERT INTO uf VALUES (5, 10, 'foo'), (21, 100, 'bar')");
+    try fails("UPDATE uf SET a = v.* FROM (VALUES (100, 20)) AS v(i, j) WHERE uf.b = v.j",
+        "column \"a\" is of type integer but expression is of type record", null, "You will need to rewrite or cast the expression.");
+    try run("UPDATE uf SET (a, b) = ROW(v.*) FROM (VALUES (21, 101)) AS v(i, j) WHERE uf.a = v.i");
+    try expect("SELECT a, b FROM uf ORDER BY a", "5|10;21|101");
+    try fails("UPDATE uf SET (a, b) = (v.*) FROM (VALUES (21, 101)) AS v(i, j) WHERE uf.a = v.i",
+        "source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression", null, null);
+    try fails("INSERT INTO uf (a, b, a) VALUES (1, 2, 3)", "column \"a\" specified more than once", null, null);
+    // Two view columns over one base column; a set-returning view.
+    try run("CREATE VIEW uf_v16 AS SELECT a, b, a AS aa FROM uf");
+    try fails("INSERT INTO uf_v16 VALUES (3, 4, 3)", "multiple assignments to same column \"a\"", null, null);
+    try fails("INSERT INTO uf_v16 (aa, a) VALUES (3, 3)", "multiple assignments to same column \"a\"", null, null);
+    try fails("INSERT INTO uf_v16 (a, a) VALUES (3, 3)", "column \"a\" specified more than once", null, null);
+    try run("INSERT INTO uf_v16 (a, b) VALUES (3, 4)");
+    try run("CREATE VIEW uf_v20 AS SELECT a, b, generate_series(1, a) g FROM uf");
+    try fails("UPDATE uf_v20 SET b = b + 1", "cannot update view \"uf_v20\"", "Views that return set-returning functions are not automatically updatable.",
+        "To enable updating the view, provide an INSTEAD OF UPDATE trigger or an unconditional ON UPDATE DO INSTEAD rule.");
+    try expect("SELECT is_updatable FROM information_schema.views WHERE table_name = 'uf_v20'", "NO");
+    try failsAt("UPDATE uf SET a = v.* FROM (VALUES (100, 20)) AS v(i, j) WHERE uf.b = v.j", "column \"a\" is of type integer but expression is of type record", 19);
+    try failsAt("UPDATE uf SET (a, b) = (v.*) FROM (VALUES (21, 101)) AS v(i, j) WHERE uf.a = v.i",
+        "source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression", 25);
+    try failsAt("INSERT INTO uf (a, b, a) VALUES (1, 2, 3)", "column \"a\" specified more than once", 23);
+    try run("CREATE TABLE uf_arr (f1 int, f2 int[])");
+    try failsAt("INSERT INTO uf_arr (f2[1], f2[2]) VALUES (1, DEFAULT)", "cannot set an array element to DEFAULT", 28);
+    try run("CREATE TYPE uf_pair AS (if1 int, if2 text[])");
+    try run("CREATE TABLE uf_ind (f3 uf_pair, f2 int[])");
+    try run("INSERT INTO uf_ind (f3.if1, f3.if2) SELECT 3, '{baz,quux}'");
+    try run("INSERT INTO uf_ind (f3.if2[1], f3.if2[2]) SELECT 'bear', 'beer'");
+    try run("INSERT INTO uf_ind (f2[1], f2[2]) SELECT '7', 8");
+    try expect("SELECT f3, f2 FROM uf_ind", "(3,\"{baz,quux}\")|NULL;(,\"{bear,beer}\")|NULL;NULL|{7,8}");
+    try run("DROP TABLE uf_ind");
+    try run("DROP TYPE uf_pair");
+    try run("DROP TABLE uf_arr");
+    // Unknown literals of a view are text ('x'::unknown too).
+    try run("CREATE VIEW uf_unknown AS SELECT 42 AS i, 'foo' AS u, 'foo'::unknown AS u2, NULL AS n");
+    try expect("SELECT pg_typeof(u), pg_typeof(u2), pg_typeof(n), u2 FROM uf_unknown", "text|text|text|foo");
+    try expect("SELECT pg_get_viewdef('uf_unknown'::regclass)", " SELECT 42 AS i,\n    'foo'::text AS u,\n    'foo'::text AS u2,\n    NULL::text AS n;");
+    try run("DROP VIEW uf_unknown");
+    // set_rtable_names: an inner entry named like an outer one prints as name_1.
+    try run("CREATE TABLE vdr1 (f1 int, f2 int)");
+    try run("CREATE SCHEMA vds");
+    try run("CREATE TABLE vds.vdr1 (y1 int, f3 int)");
+    try run("CREATE VIEW vdv AS SELECT * FROM vds.vdr1 WHERE EXISTS (SELECT 1 FROM vdr1 WHERE y1 = f1)");
+    try expect("SELECT pg_get_viewdef('vdv'::regclass, true)", " SELECT y1,\n    f3\n   FROM vds.vdr1\n  WHERE (EXISTS ( SELECT 1\n           FROM vdr1 vdr1_1\n          WHERE vdr1.y1 = vdr1_1.f1));");
+    try run("DROP SCHEMA vds CASCADE");
+    try run("DROP TABLE vdr1");
+    try run("DROP TABLE uf CASCADE");
+}
+
+fn ruleReturning() !void {
+    try run("CREATE TABLE rr_foo (f1 int, f2 text, f3 int DEFAULT 42, f4 int DEFAULT 99)");
+    try run("INSERT INTO rr_foo VALUES (2, 'more')");
+    try run("CREATE TEMP VIEW rr_voo AS SELECT f1, f2 FROM rr_foo");
+    try run("CREATE RULE rr_voo_i AS ON INSERT TO rr_voo DO INSTEAD INSERT INTO rr_foo VALUES (new.*, 57)");
+    try run("INSERT INTO rr_voo VALUES (11, 'zit')");
+    try fails("INSERT INTO rr_voo VALUES (12, 'zoo') RETURNING *, f1*2", "cannot perform INSERT RETURNING on relation \"rr_voo\"", null,
+        "You need an unconditional ON INSERT DO INSTEAD rule with a RETURNING clause.");
+    try fails("CREATE OR REPLACE RULE rr_voo_i AS ON INSERT TO rr_voo DO INSTEAD INSERT INTO rr_foo VALUES (new.*, 57) RETURNING *",
+        "RETURNING list has too many entries", null, null);
+    try fails("CREATE OR REPLACE RULE rr_voo_i AS ON INSERT TO rr_voo DO INSTEAD INSERT INTO rr_foo VALUES (new.*, 57) RETURNING f1",
+        "RETURNING list has too few entries", null, null);
+    try fails("CREATE RULE rr_voo_a AS ON INSERT TO rr_voo DO ALSO INSERT INTO rr_foo VALUES (new.*, 57) RETURNING f1, f2",
+        "RETURNING lists are not supported in non-INSTEAD rules", null, null);
+    try run("CREATE OR REPLACE RULE rr_voo_i AS ON INSERT TO rr_voo DO INSTEAD INSERT INTO rr_foo VALUES (new.*, 57) RETURNING f1, f2");
+    try run("INSERT INTO rr_voo VALUES (13, 'zit2')");
+    try expect("INSERT INTO rr_voo VALUES (14, 'zoo2') RETURNING *", "14|zoo2");
+    try run("CREATE RULE rr_voo_u AS ON UPDATE TO rr_voo DO INSTEAD UPDATE rr_foo SET f1 = new.f1, f2 = new.f2 WHERE f1 = old.f1 RETURNING f1, f2");
+    try run("UPDATE rr_voo SET f1 = f1 + 1 WHERE f2 = 'zoo2'");
+    try expect("UPDATE rr_voo SET f1 = f1 + 1 WHERE f2 = 'zoo2' RETURNING *, f1*2", "16|zoo2|32");
+    try run("CREATE RULE rr_voo_d AS ON DELETE TO rr_voo DO INSTEAD DELETE FROM rr_foo WHERE f1 = old.f1 RETURNING f1, f2");
+    try expect("DELETE FROM rr_voo WHERE f2 = 'zit2' RETURNING f2, f1", "zit2|13");
+    try expect("SELECT f1, f2, f3, f4 FROM rr_foo ORDER BY f1", "2|more|42|99;11|zit|57|99;16|zoo2|57|99");
+    // A table whose INSTEAD rule writes elsewhere.
+    try run("CREATE TABLE rr_hats (hat_name text, hat_color text)");
+    try run("CREATE TABLE rr_data (hat_name text, hat_color text)");
+    try run("CREATE RULE rr_hat_i AS ON INSERT TO rr_hats DO INSTEAD INSERT INTO rr_data VALUES (new.hat_name, upper(new.hat_color)) RETURNING *");
+    try expect("INSERT INTO rr_hats VALUES ('h7', 'black') RETURNING *", "h7|BLACK");
+    try expect("SELECT count(*) FROM rr_hats", "0");
+    // ALSO rules beside automatic updating (bug #17633: NEW of a
+    // DEFAULT item is the view column's default, here NULL).
+    try run("CREATE TABLE rr_base (a int PRIMARY KEY, b text DEFAULT 'Unspecified')");
+    try run("CREATE VIEW rr_rw AS SELECT * FROM rr_base WHERE a > 0");
+    try run("CREATE TABLE rr_hist (a int, b text, what text)");
+    try run("CREATE RULE rr_rw_log AS ON INSERT TO rr_rw DO ALSO INSERT INTO rr_hist (a, b, what) VALUES (new.a, new.b, 'ins')");
+    try run("INSERT INTO rr_rw VALUES (9, DEFAULT), (10, DEFAULT)");
+    try expect("SELECT a, b, what FROM rr_hist ORDER BY a", "9|NULL|ins;10|NULL|ins");
+    try expect("SELECT a, b FROM rr_base ORDER BY a", "9|Unspecified;10|Unspecified");
+    try run("CREATE RULE rr_rw_upd AS ON UPDATE TO rr_rw DO ALSO INSERT INTO rr_hist VALUES (old.a, new.b, 'upd')");
+    try run("UPDATE rr_rw SET b = 'x' WHERE a = 10");
+    try expect("SELECT a, b, what FROM rr_hist WHERE what = 'upd'", "10|x|upd");
+    try expect("SELECT b FROM rr_base WHERE a = 10", "x");
+    try fails("INSERT INTO rr_rw VALUES (11, 'y') ON CONFLICT (a) DO NOTHING", "INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules", null, null);
+    try run("DROP TABLE rr_base CASCADE");
+    try run("DROP TABLE rr_hist");
+    try run("DROP TABLE rr_foo CASCADE");
+    try run("DROP TABLE rr_hats, rr_data");
+}
+
+fn deparseRound11() !void {
+    // AT TIME ZONE / AT LOCAL are timezone() calls printed in SQL syntax
+    // (get_func_sql_syntax), always parenthesized.
+    try run("CREATE TABLE r11_tz (f1 timetz)");
+    try run("CREATE VIEW r11_tzv AS SELECT f1 AS dat, timezone(f1) AS dat_func, f1 AT LOCAL AS dat_at_local, f1 AT TIME ZONE current_setting('TimeZone') AS dat_at_tz FROM r11_tz ORDER BY f1");
+    try expect("SELECT pg_get_viewdef('r11_tzv'::regclass, true)", " SELECT f1 AS dat,\n    timezone(f1) AS dat_func,\n    (f1 AT LOCAL) AS dat_at_local,\n    (f1 AT TIME ZONE current_setting('TimeZone'::text)) AS dat_at_tz\n   FROM r11_tz\n  ORDER BY f1;");
+    try run("DROP TABLE r11_tz CASCADE");
+    // FETCH FIRST ... WITH TIES keeps its parenthesized count; count
+    // expressions print with their implicit bigint cast hidden, a NULL
+    // count is LIMIT ALL (limit.sql).
+    try run("CREATE TABLE r13_l (k int)");
+    try run("CREATE VIEW r13_lv1 AS SELECT k FROM r13_l WHERE k < 995 ORDER BY k OFFSET 10 FETCH FIRST 5 ROWS WITH TIES");
+    try expect("SELECT pg_get_viewdef('r13_lv1'::regclass, true)", " SELECT k\n   FROM r13_l\n  WHERE k < 995\n  ORDER BY k\n OFFSET 10\n FETCH FIRST (5) ROWS WITH TIES;");
+    try run("CREATE VIEW r13_lv2 AS SELECT k FROM r13_l ORDER BY k FETCH FIRST (NULL+1) ROWS WITH TIES");
+    try expect("SELECT pg_get_viewdef('r13_lv2'::regclass, true)", " SELECT k\n   FROM r13_l\n  ORDER BY k\n FETCH FIRST ((NULL::integer + 1)) ROWS WITH TIES;");
+    try run("CREATE VIEW r13_lv3 AS SELECT k FROM r13_l ORDER BY k FETCH FIRST (5::bigint) ROWS WITH TIES");
+    try expect("SELECT pg_get_viewdef('r13_lv3'::regclass, true)", " SELECT k\n   FROM r13_l\n  ORDER BY k\n FETCH FIRST (5::bigint) ROWS WITH TIES;");
+    try run("CREATE VIEW r13_lv4 AS SELECT k FROM r13_l ORDER BY k FETCH FIRST NULL ROWS ONLY");
+    try expect("SELECT pg_get_viewdef('r13_lv4'::regclass, true)", " SELECT k\n   FROM r13_l\n  ORDER BY k\n LIMIT ALL;");
+    try run("DROP TABLE r13_l CASCADE");
+    // Rule actions: multi-row VALUES with OLD.* / NEW.* and DEFAULT
+    // (get_values_def), UPDATE (get_update_query_def), NOTIFY.
+    try run("CREATE TABLE r11_src (f1 int, f2 int DEFAULT 0)");
+    try run("CREATE TABLE r11_log (f1 int, f2 int, tag text, id serial)");
+    try run("CREATE RULE r11_r1 AS ON UPDATE TO r11_src DO ALSO INSERT INTO r11_log VALUES (old.*, 'old', default), (new.*, 'new', default)");
+    try run("CREATE RULE r11_r3 AS ON INSERT TO r11_src DO ALSO INSERT INTO r11_log VALUES (null, null, '-', default), (new.*, 'new', default)");
+    try run("CREATE RULE r11_r4 AS ON DELETE TO r11_src DO NOTIFY r11_src_deletion");
+    try run("CREATE RULE r11_r6 AS ON UPDATE TO r11_src DO INSTEAD UPDATE r11_log AS trgt SET tag = 'updated' WHERE trgt.f1 = new.f1");
+    try expect("SELECT pg_get_ruledef(oid, true) FROM pg_rewrite WHERE rulename = 'r11_r1'", "CREATE RULE r11_r1 AS\n    ON UPDATE TO r11_src DO  INSERT INTO r11_log (f1, f2, tag, id) VALUES (old.f1,old.f2,'old'::text,DEFAULT), (new.f1,new.f2,'new'::text,DEFAULT);");
+    try expect("SELECT pg_get_ruledef(oid, true) FROM pg_rewrite WHERE rulename = 'r11_r3'", "CREATE RULE r11_r3 AS\n    ON INSERT TO r11_src DO  INSERT INTO r11_log (f1, f2, tag, id) VALUES (NULL::integer,NULL::integer,'-'::text,DEFAULT), (new.f1,new.f2,'new'::text,DEFAULT);");
+    try expect("SELECT pg_get_ruledef(oid, true) FROM pg_rewrite WHERE rulename = 'r11_r4'", "CREATE RULE r11_r4 AS\n    ON DELETE TO r11_src DO\n NOTIFY r11_src_deletion;");
+    try expect("SELECT pg_get_ruledef(oid, true) FROM pg_rewrite WHERE rulename = 'r11_r6'", "CREATE RULE r11_r6 AS\n    ON UPDATE TO r11_src DO INSTEAD  UPDATE r11_log AS trgt SET tag = 'updated'::text\n  WHERE trgt.f1 = new.f1;");
+    try run("DROP TABLE r11_src CASCADE");
+    try run("DROP TABLE r11_log CASCADE");
+    // ADD COLUMN under a view: its star and NATURAL join stay as they
+    // were at CREATE VIEW (PostgreSQL stores them expanded).
+    try run("CREATE TABLE r11_a (a int, b int, c int)");
+    try run("CREATE TABLE r11_b (ax int8, b int2, c numeric)");
+    try run("CREATE VIEW r11_v1 AS SELECT * FROM r11_a NATURAL JOIN r11_b");
+    try run("ALTER TABLE r11_a ADD COLUMN d int");
+    try expect("SELECT pg_get_viewdef('r11_v1'::regclass, true)", " SELECT r11_a.b,\n    r11_b.c,\n    r11_a.a,\n    r11_b.ax\n   FROM r11_a\n     JOIN r11_b USING (b, c);");
+    try run("ALTER TABLE r11_b RENAME c TO d");
+    try run("ALTER TABLE r11_b ADD COLUMN c int");
+    try expect("SELECT pg_get_viewdef('r11_v1'::regclass, true)", " SELECT r11_a.b,\n    r11_b.c,\n    r11_a.a,\n    r11_b.ax\n   FROM r11_a\n     JOIN r11_b r11_b(ax, b, c, c_1) USING (b, c);");
+    try expect("SELECT count(*) FROM r11_v1", "0");
+    try run("DROP TABLE r11_a, r11_b CASCADE");
+    // An alias set_rtable_names made up while a name was taken goes
+    // away once it is free again (PostgreSQL never stored it).
+    try run("CREATE TABLE r11_t1 (f1 int, f2 int)");
+    try run("CREATE TABLE r11_x1 (x1 int, x2 int)");
+    try run("CREATE VIEW r11_av2 AS SELECT * FROM r11_t1 a1 WHERE EXISTS (SELECT 1 FROM r11_x1 WHERE a1.f1 = r11_x1.x1)");
+    try run("ALTER TABLE r11_x1 RENAME TO a1");
+    try expect("SELECT pg_get_viewdef('r11_av2'::regclass, true)", " SELECT f1,\n    f2\n   FROM r11_t1 a1\n  WHERE (EXISTS ( SELECT 1\n           FROM a1 a1_1\n          WHERE a1.f1 = a1_1.x1));");
+    try expect("SELECT count(*) FROM r11_av2", "0");
+    try run("ALTER TABLE a1 RENAME TO r11_x1");
+    try expect("SELECT pg_get_viewdef('r11_av2'::regclass, true)", " SELECT f1,\n    f2\n   FROM r11_t1 a1\n  WHERE (EXISTS ( SELECT 1\n           FROM r11_x1\n          WHERE a1.f1 = r11_x1.x1));");
+    try run("DROP TABLE r11_t1, r11_x1 CASCADE");
+    // A temporary view reads temporary tables (a recursive CTE here).
+    try run("CREATE TEMP TABLE r11_dep (id int, parent int, name text)");
+    try run("CREATE VIEW r11_vsub AS WITH RECURSIVE sub AS (SELECT * FROM r11_dep WHERE name = 'A' UNION ALL SELECT d.* FROM r11_dep AS d, sub AS sd WHERE d.parent = sd.id) SELECT * FROM sub");
+    try expect("SELECT pg_get_viewdef('r11_vsub'::regclass)", " WITH RECURSIVE sub AS (\n         SELECT r11_dep.id,\n            r11_dep.parent,\n            r11_dep.name\n           FROM r11_dep\n          WHERE (r11_dep.name = 'A'::text)\n        UNION ALL\n         SELECT d.id,\n            d.parent,\n            d.name\n           FROM r11_dep d,\n            sub sd\n          WHERE (d.parent = sd.id)\n        )\n SELECT id,\n    parent,\n    name\n   FROM sub;");
+    try run("DROP TABLE r11_dep CASCADE");
+}
+
+fn deparseRound12() !void {
+    // A join group whose sides share a column name: the alias list
+    // names the second one apart (make_colname_unique, changed_any).
+    try run("CREATE TABLE r12_a (a int, b int, c int, e int)");
+    try run("CREATE TABLE r12_b (ax int8, b int, c int, e int)");
+    try run("CREATE VIEW r12_j AS SELECT j.b, j.a FROM (r12_a JOIN r12_b USING (b, c)) j");
+    try expect("SELECT pg_get_viewdef('r12_j'::regclass, true)", " SELECT j.b,\n    j.a\n   FROM (r12_a\n     JOIN r12_b USING (b, c)) j(b, c, a, e, ax, e_1);");
+    try run("DROP TABLE r12_a, r12_b CASCADE");
+    // A set operation whose right leaf has another type than the left:
+    // the leaf stays as written (transformSetOperationTree).
+    try run("CREATE TABLE r12_i8 (q1 int8, q2 int8)");
+    try run("CREATE VIEW r12_u (col_a, col_b) AS SELECT q1 AS other_name1, q2 AS other_name2 FROM r12_i8 UNION SELECT 42, 43");
+    try expect("SELECT pg_get_viewdef('r12_u'::regclass, true)", " SELECT r12_i8.q1 AS col_a,\n    r12_i8.q2 AS col_b\n   FROM r12_i8\nUNION\n SELECT 42 AS col_a,\n    43 AS col_b;");
+    try run("DROP TABLE r12_i8 CASCADE");
+    // Functions in FROM: the alias and a full column alias list always
+    // print; several unnests collapse into UNNEST(...).
+    try run("CREATE VIEW r12_gs AS SELECT i FROM generate_series(1, 3) i");
+    try expect("SELECT pg_get_viewdef('r12_gs'::regclass, true)", " SELECT i\n   FROM generate_series(1, 3) i(i);");
+    try expect("SELECT * FROM r12_gs", "1;2;3");
+    try run("CREATE VIEW r12_un AS SELECT * FROM unnest(array[10,20], array['foo','bar']) AS z(a,b)");
+    try expect("SELECT pg_get_viewdef('r12_un'::regclass, true)", " SELECT a,\n    b\n   FROM UNNEST(ARRAY[10, 20], ARRAY['foo'::text, 'bar'::text]) z(a, b);");
+    try run("CREATE TABLE r12_ft (f1 text, f4 text)");
+    try run("CREATE FUNCTION r12_f() RETURNS SETOF r12_ft AS 'SELECT * FROM r12_ft' LANGUAGE sql");
+    try run("CREATE VIEW r12_fv AS SELECT t.* FROM r12_f() t");
+    try expect("SELECT pg_get_viewdef('r12_fv'::regclass, true)", " SELECT f1,\n    f4\n   FROM r12_f() t(f1, f4);");
+    try run("CREATE VIEW r12_fo AS SELECT * FROM r12_f() WITH ORDINALITY AS z(a, b, ord)");
+    try expect("SELECT pg_get_viewdef('r12_fo'::regclass, true)", " SELECT a,\n    b,\n    ord\n   FROM r12_f() WITH ORDINALITY z(a, b, ord);");
+    for ([_][]const u8{ "DROP VIEW r12_gs", "DROP VIEW r12_un", "DROP VIEW r12_fv", "DROP VIEW r12_fo" }) |statement| try run(statement);
+    try run("DROP FUNCTION r12_f()");
+    try run("DROP TABLE r12_ft");
+    // Window functions over inline windows (get_windowfunc_expr): the
+    // frame as written, offsets without their implicit casts.
+    try run("CREATE VIEW r12_w AS SELECT i, sum(i) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) AS sum_rows FROM generate_series(1, 10) i");
+    try expect("SELECT pg_get_viewdef('r12_w'::regclass, true)", " SELECT i,\n    sum(i) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) AS sum_rows\n   FROM generate_series(1, 10) i(i);");
+    try run("CREATE VIEW r12_w2 AS SELECT i, row_number() OVER (PARTITION BY i % 2 ORDER BY i DESC) AS rn FROM generate_series(1, 4) i");
+    try expect("SELECT pg_get_viewdef('r12_w2'::regclass, true)", " SELECT i,\n    row_number() OVER (PARTITION BY (i % 2) ORDER BY i DESC) AS rn\n   FROM generate_series(1, 4) i(i);");
+    try run("DROP VIEW r12_w");
+    try run("DROP VIEW r12_w2");
+    // REFRESH against the view's unique indexes (matview).
+    try run("CREATE TABLE r12_mf (a int, b int)");
+    try run("INSERT INTO r12_mf VALUES (1, 10)");
+    try run("CREATE MATERIALIZED VIEW r12_mv AS SELECT * FROM r12_mf");
+    try run("CREATE UNIQUE INDEX r12_mv_a_idx ON r12_mv (a)");
+    try run("INSERT INTO r12_mf SELECT * FROM r12_mf");
+    try fails("REFRESH MATERIALIZED VIEW r12_mv", "could not create unique index \"r12_mv_a_idx\"", "Key (a)=(1) is duplicated.", null);
+    try fails("REFRESH MATERIALIZED VIEW CONCURRENTLY r12_mv", "new data for materialized view \"r12_mv\" contains duplicate rows without any null columns", "Row: (1,10)", null);
+    try expect("SELECT count(*) FROM r12_mv", "1");
+    try run("DROP TABLE r12_mf CASCADE");
+    // ALTER MATERIALIZED VIEW ... SET SCHEMA: a view reading it names
+    // the new schema.
+    try run("CREATE TABLE r12_mt (a int)");
+    try run("INSERT INTO r12_mt VALUES (1)");
+    try run("CREATE MATERIALIZED VIEW r12_mtv AS SELECT a FROM r12_mt");
+    try run("CREATE VIEW r12_mtvv AS SELECT a FROM r12_mtv");
+    try run("CREATE SCHEMA r12_s");
+    try run("ALTER MATERIALIZED VIEW r12_mtv SET SCHEMA r12_s");
+    try expect("SELECT pg_get_viewdef('r12_mtvv'::regclass, true)", " SELECT a\n   FROM r12_s.r12_mtv;");
+    try expect("SELECT a FROM r12_s.r12_mtv", "1");
+    try run("DROP TABLE r12_mt CASCADE");
+    try run("DROP SCHEMA r12_s");
+}
+
+/// EXPLAIN of a write through a view (round 13): an automatically
+/// updatable view plans the statement rewritten onto its base relation;
+/// nothing runs.
+fn explainViews() !void {
+    try run("CREATE TABLE r13_eb (a int PRIMARY KEY, b text)");
+    try run("INSERT INTO r13_eb VALUES (1, 'one'), (5, 'five')");
+    try run("CREATE VIEW r13_ev AS SELECT * FROM r13_eb WHERE a > 0");
+    try expect("EXPLAIN (costs off) UPDATE r13_ev SET a = 6 WHERE a = 5", "Update on r13_eb");
+    try expect("EXPLAIN (costs off) DELETE FROM r13_ev WHERE a = 5", "Delete on r13_eb");
+    try expect("EXPLAIN (costs off) INSERT INTO r13_ev VALUES (7, 'seven')", "Insert on r13_eb");
+    try expect("EXPLAIN (costs off) MERGE INTO r13_ev t USING (VALUES (5)) v(a) ON t.a = v.a WHEN MATCHED THEN UPDATE SET b = 'x'", "Merge on r13_eb");
+    try expect("SELECT a, b FROM r13_eb ORDER BY a", "1|one;5|five");
+    try run("DROP VIEW r13_ev");
+    try run("DROP TABLE r13_eb");
+}
+
+/// pg_column_is_updatable / information_schema.columns.is_updatable
+/// (round 13): a system column is not updatable, a column passed down to
+/// a base view is decided there, and rules must cover UPDATE and DELETE.
+fn columnUpdatable() !void {
+    try run("CREATE TABLE r13_base (a int PRIMARY KEY, b text)");
+    try run("CREATE VIEW r13_u1 AS SELECT ctid, a, b, 'k' AS k FROM r13_base");
+    try run("CREATE VIEW r13_u2 AS SELECT a, k FROM r13_u1");
+    try run("CREATE VIEW r13_u3 AS SELECT ctid, k FROM r13_u1");
+    try expect("SELECT table_name, column_name, is_updatable FROM information_schema.columns WHERE table_name LIKE 'r13\\_u_' ORDER BY table_name, ordinal_position",
+        "r13_u1|ctid|NO;r13_u1|a|YES;r13_u1|b|YES;r13_u1|k|NO;r13_u2|a|YES;r13_u2|k|NO;r13_u3|ctid|NO;r13_u3|k|NO");
+    try expect("SELECT table_name, is_updatable, is_insertable_into FROM information_schema.views WHERE table_name LIKE 'r13\\_u_' ORDER BY table_name",
+        "r13_u1|YES|YES;r13_u2|YES|YES;r13_u3|NO|NO");
+    try expect("SELECT pg_relation_is_updatable('r13_u3'::regclass, false)", "16");
+    try run("CREATE VIEW r13_uo AS SELECT * FROM r13_base OFFSET 0");
+    try run("CREATE RULE r13_ui AS ON INSERT TO r13_uo DO INSTEAD INSERT INTO r13_base VALUES (NEW.a, NEW.b)");
+    try run("CREATE RULE r13_uu AS ON UPDATE TO r13_uo DO INSTEAD UPDATE r13_base SET b = NEW.b WHERE a = OLD.a");
+    try expect("SELECT column_name, is_updatable FROM information_schema.columns WHERE table_name = 'r13_uo' ORDER BY ordinal_position", "a|NO;b|NO");
+    try run("CREATE RULE r13_ud AS ON DELETE TO r13_uo DO INSTEAD DELETE FROM r13_base WHERE a = OLD.a");
+    try expect("SELECT column_name, is_updatable FROM information_schema.columns WHERE table_name = 'r13_uo' ORDER BY ordinal_position", "a|YES;b|YES");
+    try run("DROP TABLE r13_base CASCADE");
+}
+
+/// WITH CHECK OPTION over a subquery's outer reference to the view
+/// below (round 13): `v1.c` inside EXISTS reads the base relation's row.
+/// MERGE through a view onto a partitioned table binds every member as
+/// the target under the base relation's name.
+fn viewSubqueryChecks() !void {
+    try run("CREATE TABLE r13_t1 (a int, b text, c int)");
+    try run("INSERT INTO r13_t1 VALUES (1, 'one', 10)");
+    try run("CREATE TABLE r13_t2 (cc int)");
+    try run("INSERT INTO r13_t2 VALUES (10), (20)");
+    try run("CREATE VIEW r13_v1 WITH (security_barrier = true) AS SELECT * FROM r13_t1 WHERE (a > 0) WITH CHECK OPTION");
+    try run("CREATE VIEW r13_v2 WITH (security_barrier = true) AS SELECT * FROM r13_v1 WHERE EXISTS (SELECT 1 FROM r13_t2 WHERE r13_t2.cc = r13_v1.c) WITH CHECK OPTION");
+    try run("INSERT INTO r13_v2 VALUES (2, 'two', 20)");
+    try fails("INSERT INTO r13_v2 VALUES (-2, 'minus two', 20)", "new row violates check option for view \"r13_v1\"", "Failing row contains (-2, minus two, 20).", null);
+    try fails("INSERT INTO r13_v2 VALUES (3, 'three', 30)", "new row violates check option for view \"r13_v2\"", "Failing row contains (3, three, 30).", null);
+    try run("UPDATE r13_v2 SET b = 'ONE' WHERE a = 1");
+    try fails("UPDATE r13_v2 SET c = 30 WHERE a = 1", "new row violates check option for view \"r13_v2\"", "Failing row contains (1, ONE, 30).", null);
+    try run("DELETE FROM r13_v2 WHERE a = 2");
+    try expect("SELECT * FROM r13_v2", "1|ONE|10");
+    try run("DROP VIEW r13_v2");
+    try run("DROP VIEW r13_v1");
+    try run("DROP TABLE r13_t1, r13_t2");
+    try run("CREATE TABLE r13_mp (a int) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE r13_mp1 PARTITION OF r13_mp FOR VALUES FROM (0) TO (100)");
+    try run("INSERT INTO r13_mp VALUES (10), (20)");
+    try run("CREATE VIEW r13_mv AS SELECT * FROM r13_mp");
+    try run("MERGE INTO r13_mv t USING (VALUES (10), (30)) AS v(a) ON t.a = v.a WHEN MATCHED THEN UPDATE SET a = t.a + 1");
+    try expect("SELECT a FROM r13_mp ORDER BY a", "11;20");
+    try run("DROP TABLE r13_mp CASCADE");
+}
+
+/// ON CONFLICT inference (round 13, rules' hats): a column without
+/// COLLATE matches a unique index on `col COLLATE "C" opclass`; an
+/// inference WHERE beside expression elements binds over the table.
+fn conflictCollated() !void {
+    try run("CREATE TABLE r13_hd (n char(10), c char(10))");
+    try run("CREATE UNIQUE INDEX r13_hd_idx ON r13_hd (n COLLATE \"C\" bpchar_pattern_ops)");
+    try run("INSERT INTO r13_hd VALUES ('h8', 'black') ON CONFLICT (n) DO UPDATE SET c = excluded.c");
+    try run("INSERT INTO r13_hd VALUES ('h8', 'white') ON CONFLICT (n) DO UPDATE SET c = excluded.c");
+    try expect("SELECT n, c FROM r13_hd", "h8        |white     ");
+    try run("INSERT INTO r13_hd VALUES ('h8', 'green') ON CONFLICT (n COLLATE \"C\" bpchar_pattern_ops) WHERE c = 'green' DO NOTHING");
+    try expect("SELECT count(*) FROM r13_hd", "1");
+    try run("DROP TABLE r13_hd");
+}
+
+/// A view reading a sequence depends on it (round 13, updatable_views'
+/// ro_view19): DROP SEQUENCE is 2BP01, CASCADE drops the view.
+fn sequenceViews() !void {
+    try run("CREATE SEQUENCE r13_seq");
+    try run("CREATE VIEW r13_sv AS SELECT * FROM r13_seq");
+    try fails("DROP SEQUENCE r13_seq", "cannot drop sequence r13_seq because other objects depend on it", "view r13_sv depends on sequence r13_seq", "Use DROP ... CASCADE to drop the dependent objects too.");
+    try run("DROP SEQUENCE r13_seq CASCADE");
+    try expect("SELECT count(*) FROM pg_class WHERE relname IN ('r13_sv', 'r13_seq')", "0");
+}
+
+fn deparseRound13() !void {
+    // JSON_TABLE in FROM (get_json_table): the paths in jsonpath_out's
+    // form, unnamed paths json_table_path_N (root first, then the NESTED
+    // levels depth first), a level's columns before its NESTED levels,
+    // the default path $."name", options printed when not the default.
+    try run("CREATE VIEW r13_jt8 AS SELECT * from JSON_TABLE('\"a\"', '$' COLUMNS (a text PATH '$'))");
+    try expect("SELECT pg_get_viewdef('r13_jt8'::regclass, true)", " SELECT a\n   FROM JSON_TABLE(\n            '\"a\"'::text, '$' AS json_table_path_0\n            COLUMNS (\n                a text PATH '$'\n            )\n        );");
+    try run("CREATE VIEW r13_jt9 AS SELECT * from JSON_TABLE('\"a\"', '$' COLUMNS (a text PATH '$') ERROR ON ERROR)");
+    try expect("SELECT pg_get_viewdef('r13_jt9'::regclass)", " SELECT a\n   FROM JSON_TABLE(\n            '\"a\"'::text, '$' AS json_table_path_0\n            COLUMNS (\n                a text PATH '$'\n            ) ERROR ON ERROR\n        );");
+    // Generated path names (root first, then nested depth first) and
+    // PASSING; then regular columns before nested levels, a quoted path
+    // name (two views: the contract's text_bytes is 512).
+    try run("CREATE VIEW r13_jtn AS SELECT * FROM JSON_TABLE(jsonb 'null', 'lax $[*]' PASSING 1 + 2 AS a COLUMNS (NESTED PATH '$[2]' COLUMNS (NESTED PATH '$[*]' COLUMNS (a21 text))))");
+    try expect("SELECT pg_get_viewdef('r13_jtn'::regclass, true)", " SELECT a21\n   FROM JSON_TABLE(\n            'null'::jsonb, '$[*]' AS json_table_path_0\n            PASSING\n                1 + 2 AS a\n            COLUMNS (\n                NESTED PATH '$[2]' AS json_table_path_1\n                COLUMNS (\n                    NESTED PATH '$[*]' AS json_table_path_2\n                    COLUMNS (\n                        a21 text PATH '$.\"a21\"'\n                    )\n                )\n            )\n        );");
+    try run("CREATE VIEW r13_jtn2 AS SELECT * FROM JSON_TABLE(jsonb 'null', '$' COLUMNS (NESTED PATH '$[1]' AS \"p1 1\" COLUMNS (a11 text), b1 text))");
+    try expect("SELECT pg_get_viewdef('r13_jtn2'::regclass, true)", " SELECT b1,\n    a11\n   FROM JSON_TABLE(\n            'null'::jsonb, '$' AS json_table_path_0\n            COLUMNS (\n                b1 text PATH '$.\"b1\"',\n                NESTED PATH '$[1]' AS \"p1 1\"\n                COLUMNS (\n                    a11 text PATH '$.\"a11\"'\n                )\n            )\n        );");
+    try run("CREATE VIEW r13_jto AS SELECT * FROM JSON_TABLE(jsonb 'null', '$' COLUMNS (e1 int EXISTS PATH '$.aaa' TRUE ON ERROR, e2 text EXISTS PATH 'strict $.aaa' UNKNOWN ON ERROR, w jsonb PATH '$' WITH WRAPPER))");
+    try expect("SELECT pg_get_viewdef('r13_jto'::regclass)", " SELECT e1,\n    e2,\n    w\n   FROM JSON_TABLE(\n            'null'::jsonb, '$' AS json_table_path_0\n            COLUMNS (\n                e1 integer EXISTS PATH '$.\"aaa\"' TRUE ON ERROR,\n                e2 text EXISTS PATH 'strict $.\"aaa\"' UNKNOWN ON ERROR,\n                w jsonb PATH '$' WITH UNCONDITIONAL WRAPPER KEEP QUOTES\n            )\n        );");
+    try run("CREATE VIEW r13_jto2 AS SELECT * FROM JSON_TABLE(jsonb 'null', '$' COLUMNS (q jsonb PATH '$' OMIT QUOTES, f text FORMAT JSON PATH '$', ia int[] PATH '$', d int PATH '$' DEFAULT 0 ON EMPTY))");
+    try expect("SELECT pg_get_viewdef('r13_jto2'::regclass)", " SELECT q,\n    f,\n    ia,\n    d\n   FROM JSON_TABLE(\n            'null'::jsonb, '$' AS json_table_path_0\n            COLUMNS (\n                q jsonb PATH '$' WITHOUT WRAPPER OMIT QUOTES,\n                f text FORMAT JSON PATH '$' WITHOUT WRAPPER KEEP QUOTES,\n                ia integer[] PATH '$' WITHOUT WRAPPER KEEP QUOTES,\n                d integer PATH '$' DEFAULT 0 ON EMPTY\n            )\n        );");
+    // Reading an earlier FROM item makes it LATERAL; its alias prints.
+    try run("CREATE TABLE r13_s (js jsonb)");
+    try run("INSERT INTO r13_s VALUES ('[1, 5]')");
+    try run("CREATE VIEW r13_jtl AS SELECT jt.* FROM r13_s, JSON_TABLE(js, '$[*]' PASSING 1 AS x COLUMNS (a int PATH '$ ? (@ > $x)')) jt");
+    try expect("SELECT pg_get_viewdef('r13_jtl'::regclass, true)", " SELECT jt.a\n   FROM r13_s,\n    LATERAL JSON_TABLE(\n            r13_s.js, '$[*]' AS json_table_path_0\n            PASSING\n                1 AS x\n            COLUMNS (\n                a integer PATH '$?(@ > $\"x\")'\n            )\n        ) jt;");
+    try expect("SELECT * FROM r13_jtl", "NULL;5");
+    // JSON_EXISTS / JSON_VALUE / JSON_QUERY in a CHECK and a DEFAULT
+    // (get_rule_expr's JsonExpr: RETURNING but for EXISTS's boolean,
+    // QUERY's wrapper and quotes, behaviors when not the default).
+    try run("CREATE TABLE r13_c (js text, i int, x jsonb DEFAULT JSON_QUERY(jsonb '[1,2]', '$[*]' WITH WRAPPER), CONSTRAINT r13_c2 CHECK (JSON_EXISTS(js::jsonb, '$.a' PASSING i + 5 AS int, i::text AS \"TXT\", array[1,2,3] as arr)), CONSTRAINT r13_c3 CHECK (JSON_VALUE(js::jsonb, '$.a' RETURNING int DEFAULT '12' ON EMPTY ERROR ON ERROR) > i), CONSTRAINT r13_c4 CHECK (JSON_QUERY(js::jsonb, '$.a' WITH CONDITIONAL WRAPPER EMPTY OBJECT ON ERROR) = jsonb '[10]'))");
+    try expect("SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conname LIKE 'r13_c_' ORDER BY 1", "r13_c2|CHECK (JSON_EXISTS((js)::jsonb, '$.\"a\"' PASSING (i + 5) AS \"int\", (i)::text AS \"TXT\", ARRAY[1, 2, 3] AS arr));r13_c3|CHECK ((JSON_VALUE((js)::jsonb, '$.\"a\"' RETURNING integer DEFAULT 12 ON EMPTY ERROR ON ERROR) > i));r13_c4|CHECK ((JSON_QUERY((js)::jsonb, '$.\"a\"' RETURNING jsonb WITH CONDITIONAL WRAPPER KEEP QUOTES EMPTY OBJECT ON ERROR) = '[10]'::jsonb))");
+    try expect("SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'r13_c'::regclass", "JSON_QUERY('[1, 2]'::jsonb, '$[*]' RETURNING jsonb WITH UNCONDITIONAL WRAPPER KEEP QUOTES)");
+    // XMLTABLE (get_xmltable): parenthesized operands, namespaces,
+    // DEFAULT before PATH, NOT NULL.
+    try run("CREATE VIEW r13_xt AS SELECT * FROM XMLTABLE(XMLNAMESPACES('http://x.y' AS \"Zz\"), '/Zz:rows/Zz:row' PASSING '<rows xmlns=\"http://x.y\"><row><a>10</a></row></rows>' COLUMNS a int PATH 'Zz:a')");
+    try expect("SELECT pg_get_viewdef('r13_xt'::regclass, true)", " SELECT a\n   FROM XMLTABLE(XMLNAMESPACES ('http://x.y'::text AS \"Zz\"), ('/Zz:rows/Zz:row'::text) PASSING ('<rows xmlns=\"http://x.y\"><row><a>10</a></row></rows>'::xml) COLUMNS a integer PATH ('Zz:a'::text));");
+    try run("CREATE VIEW r13_xt2 AS SELECT * FROM XMLTABLE('/r/w' PASSING '<r><w x=\"1\"/></r>' COLUMNS n FOR ORDINALITY, x int PATH '@x' NOT NULL, y text DEFAULT 'none' PATH 'y')");
+    try expect("SELECT pg_get_viewdef('r13_xt2'::regclass, true)", " SELECT n,\n    x,\n    y\n   FROM XMLTABLE(('/r/w'::text) PASSING ('<r><w x=\"1\"/></r>'::xml) COLUMNS n FOR ORDINALITY, x integer PATH ('@x'::text) NOT NULL, y text DEFAULT ('none'::text) PATH ('y'::text));");
+    try expect("SELECT * FROM r13_xt2", "1|1|none");
+    // XmlExpr forms (get_rule_expr): uppercase keywords, the operands
+    // coerced as transformXmlExpr does, XMLSERIALIZE's implicit length
+    // coercion shown at the top of a target.
+    try run("CREATE VIEW r13_xv1 AS SELECT xmlcomment('test'), xmlconcat('hello', 'you'), xmlelement(name element, xmlattributes (1 as \":one:\", 'deuce' as two), 'content&')");
+    try expect("SELECT pg_get_viewdef('r13_xv1'::regclass)", " SELECT xmlcomment('test'::text) AS xmlcomment,\n    XMLCONCAT('hello'::xml, 'you'::xml) AS \"xmlconcat\",\n    XMLELEMENT(NAME element, XMLATTRIBUTES(1 AS \":one:\", 'deuce' AS two), 'content&') AS \"xmlelement\";");
+    try run("CREATE VIEW r13_xv2 AS SELECT xmlparse(content '<abc>x</abc>'), xmlpi(name foo, 'bar'), xmlroot(xml '<foo/>', version no value, standalone yes), xmlserialize(content 'good' as char(10))");
+    try expect("SELECT pg_get_viewdef('r13_xv2'::regclass)", " SELECT XMLPARSE(CONTENT '<abc>x</abc>'::text STRIP WHITESPACE) AS \"xmlparse\",\n    XMLPI(NAME foo, 'bar'::text) AS \"xmlpi\",\n    XMLROOT('<foo/>'::xml, VERSION NO VALUE, STANDALONE YES) AS \"xmlroot\",\n    (XMLSERIALIZE(CONTENT 'good'::xml AS character(10) NO INDENT))::character(10) AS \"xmlserialize\";");
+    for ([_][]const u8{ "DROP VIEW r13_jt8", "DROP VIEW r13_jt9", "DROP VIEW r13_jtn", "DROP VIEW r13_jtn2", "DROP VIEW r13_jto", "DROP VIEW r13_jto2", "DROP TABLE r13_s CASCADE", "DROP TABLE r13_c", "DROP VIEW r13_xt", "DROP VIEW r13_xt2", "DROP VIEW r13_xv1", "DROP VIEW r13_xv2" }) |statement| try run(statement);
+}
+
+/// A statement on an automatically updatable view rewritten onto a view
+/// with INSTEAD OF triggers or INSTEAD rules (round 14, updatable_views):
+/// the triggers carry it out and the WITH CHECK OPTION of the view above
+/// applies to the row they return; the view below's own condition does
+/// not cascade; INSTEAD rules replace the query and every check with it;
+/// MERGE stops at a view with rules (matchLocks).
+fn viewBelowInstead() !void {
+    try run("CREATE TABLE r14_b (a int, b int)");
+    try run("CREATE VIEW r14_v1 AS SELECT a FROM r14_b WHERE a < b");
+    try run("CREATE FUNCTION r14_v1_fn() RETURNS trigger AS $$ BEGIN IF TG_OP = 'INSERT' THEN INSERT INTO r14_b VALUES (NEW.a, 10); RETURN NEW; " ++
+        "ELSIF TG_OP = 'UPDATE' THEN UPDATE r14_b SET a = NEW.a WHERE a = OLD.a; RETURN NEW; ELSIF TG_OP = 'DELETE' THEN DELETE FROM r14_b WHERE a = OLD.a; RETURN OLD; END IF; END; $$ LANGUAGE plpgsql");
+    try run("CREATE TRIGGER r14_v1_trig INSTEAD OF INSERT OR UPDATE OR DELETE ON r14_v1 FOR EACH ROW EXECUTE PROCEDURE r14_v1_fn()");
+    try run("CREATE VIEW r14_v2 AS SELECT * FROM r14_v1 WHERE a > 0 WITH LOCAL CHECK OPTION");
+    try fails("INSERT INTO r14_v2 VALUES (-5)", "new row violates check option for view \"r14_v2\"", "Failing row contains (-5).", null);
+    try run("INSERT INTO r14_v2 VALUES (5)");
+    try run("INSERT INTO r14_v2 VALUES (50)");
+    try fails("UPDATE r14_v2 SET a = a - 10", "new row violates check option for view \"r14_v2\"", "Failing row contains (-5).", null);
+    try expect("SELECT * FROM r14_b ORDER BY a", "5|10;50|10");
+    try run("ALTER VIEW r14_v2 SET (check_option=cascaded)");
+    try run("INSERT INTO r14_v2 VALUES (100)");
+    try run("UPDATE r14_v2 SET a = 200 WHERE a = 5");
+    try expect("SELECT * FROM r14_b ORDER BY a", "50|10;100|10;200|10");
+    try run("DROP TRIGGER r14_v1_trig ON r14_v1");
+    try run("CREATE RULE r14_v1_ins AS ON INSERT TO r14_v1 DO INSTEAD INSERT INTO r14_b VALUES (NEW.a, 10)");
+    try run("CREATE RULE r14_v1_upd AS ON UPDATE TO r14_v1 DO INSTEAD UPDATE r14_b SET a = NEW.a WHERE a = OLD.a");
+    try run("INSERT INTO r14_v2 VALUES (-10)");
+    try run("INSERT INTO r14_v2 VALUES (5)");
+    try run("INSERT INTO r14_v2 VALUES (20)");
+    try run("UPDATE r14_v2 SET a = 30 WHERE a = 5");
+    try run("INSERT INTO r14_v2 VALUES (5)");
+    try run("UPDATE r14_v2 SET a = -5 WHERE a = 5");
+    try expect("SELECT * FROM r14_b ORDER BY a", "-10|10;-5|10;20|10;30|10;50|10;100|10;200|10");
+    try fails("MERGE INTO r14_v2 t USING (VALUES (3)) AS v(a) ON t.a = v.a WHEN NOT MATCHED THEN INSERT VALUES (v.a)", "cannot execute MERGE on relation \"r14_v1\"", "MERGE is not supported for relations with rules.", null);
+    try run("DROP TABLE r14_b CASCADE");
+    try run("DROP FUNCTION r14_v1_fn()");
+    try run("CREATE TABLE r14_b (a int)");
+    try run("CREATE VIEW r14_v1 AS SELECT a, 10 AS b FROM r14_b");
+    try run("CREATE RULE r14_v1_ins AS ON INSERT TO r14_v1 DO INSTEAD INSERT INTO r14_b VALUES (NEW.a)");
+    try run("CREATE VIEW r14_v2 AS SELECT * FROM r14_v1 WHERE a > b WITH LOCAL CHECK OPTION");
+    try run("INSERT INTO r14_v2 VALUES (2, 3)");
+    try expect("SELECT * FROM r14_b", "2");
+    try run("DROP TABLE r14_b CASCADE");
+    // Subscripted targets of one column through a view (array
+    // assignments with view defaults).
+    try run("CREATE TABLE r14_at (a serial, b int[], c text, d text DEFAULT 'Table default')");
+    try run("CREATE VIEW r14_atv AS SELECT c, a, b FROM r14_at");
+    try run("ALTER VIEW r14_atv ALTER COLUMN c SET DEFAULT 'View default'");
+    try run("INSERT INTO r14_atv (b[1], b[2], c, b[5], b[4], a, b[3]) VALUES (1, 2, default, 5, 4, default, 3), (10, 11, 'C value', 14, 13, 100, 12)");
+    try expect("SELECT * FROM r14_at ORDER BY a", "1|{1,2,3,4,5}|View default|Table default;100|{10,11,12,13,14}|C value|Table default");
+    try run("DROP TABLE r14_at CASCADE");
+    // A MERGE INSERT through a view takes the view's column defaults.
+    try run("CREATE TABLE r14_dt (a int PRIMARY KEY, b text DEFAULT 'Unspecified', c serial)");
+    try run("INSERT INTO r14_dt VALUES (3)");
+    try run("CREATE VIEW r14_dv AS SELECT a AS aa, b AS bb FROM r14_dt");
+    try run("ALTER VIEW r14_dv ALTER COLUMN bb SET DEFAULT 'View default'");
+    try run("INSERT INTO r14_dv (aa) VALUES (5)");
+    try run("MERGE INTO r14_dv t USING (VALUES (6)) AS v(a) ON t.aa = v.a WHEN NOT MATCHED THEN INSERT (aa) VALUES (v.a)");
+    try run("MERGE INTO r14_dv t USING (VALUES (7)) AS v(a) ON t.aa = v.a WHEN NOT MATCHED THEN INSERT VALUES (v.a, DEFAULT)");
+    try expect("SELECT * FROM r14_dt ORDER BY a", "3|Unspecified|1;5|View default|2;6|View default|3;7|View default|4");
+    try run("DROP TABLE r14_dt CASCADE");
+    // ON CONFLICT DO UPDATE through views: UPDATE on the SET columns,
+    // SELECT on what SET and EXCLUDED read, and the named view's
+    // definition read whole as its owner (its EXCLUDED entry expanded).
+    try run("CREATE USER r14_u1");
+    try run("CREATE USER r14_u2");
+    try run("GRANT CREATE ON SCHEMA public TO r14_u1, r14_u2");
+    try run("SET SESSION AUTHORIZATION r14_u1");
+    try run("CREATE TABLE r14_pt (a int UNIQUE, b text, c float)");
+    try run("INSERT INTO r14_pt VALUES (1, 'xxx', 1.0)");
+    try run("CREATE VIEW r14_pv1 AS SELECT b AS bb, c AS cc, a AS aa FROM r14_pt");
+    try run("GRANT SELECT (aa, bb) ON r14_pv1 TO r14_u2");
+    try run("GRANT INSERT ON r14_pv1 TO r14_u2");
+    try run("GRANT UPDATE (bb) ON r14_pv1 TO r14_u2");
+    try run("SET SESSION AUTHORIZATION r14_u2");
+    try fails("INSERT INTO r14_pv1 VALUES ('yyy', 2.0, 1) ON CONFLICT (aa) DO UPDATE SET bb = excluded.cc", "permission denied for view r14_pv1", null, null);
+    try fails("INSERT INTO r14_pv1 VALUES ('yyy', 2.0, 1) ON CONFLICT (aa) DO UPDATE SET bb = r14_pv1.cc", "permission denied for view r14_pv1", null, null);
+    try run("INSERT INTO r14_pv1 VALUES ('yyy', 2.0, 1) ON CONFLICT (aa) DO UPDATE SET bb = excluded.bb");
+    try run("INSERT INTO r14_pv1 VALUES ('zzz', 2.0, 1) ON CONFLICT (aa) DO UPDATE SET bb = r14_pv1.bb || 'xxx'");
+    try fails("INSERT INTO r14_pv1 VALUES ('zzz', 2.0, 1) ON CONFLICT (aa) DO UPDATE SET cc = 3.0", "permission denied for view r14_pv1", null, null);
+    try run("RESET SESSION AUTHORIZATION");
+    try expect("SELECT * FROM r14_pt", "1|yyyxxx|1");
+    try run("SET SESSION AUTHORIZATION r14_u1");
+    try run("GRANT SELECT (a, b) ON r14_pt TO r14_u2");
+    try run("GRANT INSERT (a, b) ON r14_pt TO r14_u2");
+    try run("GRANT UPDATE (a, b) ON r14_pt TO r14_u2");
+    try run("SET SESSION AUTHORIZATION r14_u2");
+    try run("CREATE VIEW r14_pv2 AS SELECT b AS bb, c AS cc, a AS aa FROM r14_pt");
+    try fails("INSERT INTO r14_pv2 (aa, bb) VALUES (1, 'xxx') ON CONFLICT (aa) DO UPDATE SET bb = excluded.bb", "permission denied for table r14_pt", null, null);
+    try run("CREATE VIEW r14_pv3 AS SELECT b AS bb, a AS aa FROM r14_pt");
+    try run("INSERT INTO r14_pv3 (aa, bb) VALUES (1, 'xxx') ON CONFLICT (aa) DO UPDATE SET bb = excluded.bb");
+    try run("CREATE VIEW r14_pv4 AS SELECT aa, bb, cc FROM r14_pv1");
+    try fails("INSERT INTO r14_pv4 (aa, bb) VALUES (1, 'yyy') ON CONFLICT (aa) DO UPDATE SET bb = excluded.bb", "permission denied for view r14_pv1", null, null);
+    try run("CREATE VIEW r14_pv5 AS SELECT aa, bb FROM r14_pv1");
+    try run("INSERT INTO r14_pv5 (aa, bb) VALUES (1, 'yyy') ON CONFLICT (aa) DO UPDATE SET bb = excluded.bb");
+    try run("RESET SESSION AUTHORIZATION");
+    try expect("SELECT * FROM r14_pt", "1|yyy|1");
+    for ([_][]const u8{ "DROP VIEW r14_pv5", "DROP VIEW r14_pv4", "DROP VIEW r14_pv3", "DROP VIEW r14_pv2", "DROP VIEW r14_pv1", "DROP TABLE r14_pt", "REVOKE CREATE ON SCHEMA public FROM r14_u1, r14_u2", "DROP USER r14_u1", "DROP USER r14_u2" }) |statement| try run(statement);
+}
+
+/// Rule actions with ON CONFLICT and RETURNING (round 15, rules' hats):
+/// the inference WHERE reads the action's target, pg_get_ruledef prints
+/// them as get_insert_query_def does; `RETURNING new.*` of an UPDATE
+/// action has the rule relation's width (expected text from PostgreSQL
+/// 18.7's rules.out).
+fn ruleConflictDeparse() !void {
+    try run("CREATE TABLE hats (hat_name char(10) PRIMARY KEY, hat_color char(10))");
+    try run("CREATE TABLE hat_data (hat_name char(10), hat_color char(10))");
+    try run("CREATE UNIQUE INDEX hat_data_unique_idx ON hat_data (hat_name COLLATE \"C\" bpchar_pattern_ops)");
+    try run("CREATE RULE hat_nosert AS ON INSERT TO hats DO INSTEAD INSERT INTO hat_data VALUES (NEW.hat_name, NEW.hat_color) ON CONFLICT (hat_name COLLATE \"C\" bpchar_pattern_ops) WHERE hat_color = 'green' DO NOTHING RETURNING *");
+    try expect("SELECT definition FROM pg_rules WHERE tablename = 'hats' ORDER BY rulename", "CREATE RULE hat_nosert AS\n    ON INSERT TO public.hats DO INSTEAD  INSERT INTO hat_data (hat_name, hat_color)\n  VALUES (new.hat_name, new.hat_color) ON CONFLICT(hat_name COLLATE \"C\" bpchar_pattern_ops)\n  WHERE (hat_color = 'green'::bpchar) DO NOTHING\n  RETURNING hat_data.hat_name,\n    hat_data.hat_color;");
+    try expect("INSERT INTO hats VALUES ('h7', 'black') RETURNING *", "h7        |black     ");
+    try expect("INSERT INTO hats VALUES ('h7', 'black') RETURNING *", "");
+    try run("DROP RULE hat_nosert ON hats");
+    try run("CREATE RULE hat_nosert_all AS ON INSERT TO hats DO INSTEAD INSERT INTO hat_data VALUES (NEW.hat_name, NEW.hat_color) ON CONFLICT DO NOTHING RETURNING *");
+    try expect("SELECT definition FROM pg_rules WHERE tablename = 'hats' ORDER BY rulename", "CREATE RULE hat_nosert_all AS\n    ON INSERT TO public.hats DO INSTEAD  INSERT INTO hat_data (hat_name, hat_color)\n  VALUES (new.hat_name, new.hat_color) ON CONFLICT DO NOTHING\n  RETURNING hat_data.hat_name,\n    hat_data.hat_color;");
+    try run("DROP RULE hat_nosert_all ON hats");
+    try run("CREATE RULE hat_upsert AS ON INSERT TO hats DO INSTEAD INSERT INTO hat_data VALUES (NEW.hat_name, NEW.hat_color) ON CONFLICT (hat_name) DO UPDATE SET hat_name = hat_data.hat_name, hat_color = excluded.hat_color WHERE excluded.hat_color <>  'forbidden' AND hat_data.* != excluded.* RETURNING *");
+    try expect("SELECT definition FROM pg_rules WHERE tablename = 'hats' ORDER BY rulename", "CREATE RULE hat_upsert AS\n    ON INSERT TO public.hats DO INSTEAD  INSERT INTO hat_data (hat_name, hat_color)\n  VALUES (new.hat_name, new.hat_color) ON CONFLICT(hat_name) DO UPDATE SET hat_name = hat_data.hat_name, hat_color = excluded.hat_color\n  WHERE ((excluded.hat_color <> 'forbidden'::bpchar) AND (hat_data.* <> excluded.*))\n  RETURNING hat_data.hat_name,\n    hat_data.hat_color;");
+    try expect("INSERT INTO hats VALUES ('h8', 'black') RETURNING *", "h8        |black     ");
+    try run("DROP TABLE hats");
+    try run("DROP TABLE hat_data");
+    try run("CREATE TABLE r15_t1 (f1 int, f2 int)");
+    try run("CREATE TABLE r15_dest (f1 int, f2 int, tag text)");
+    try run("CREATE RULE r15_rr AS ON UPDATE TO r15_t1 DO INSTEAD UPDATE r15_dest trgt SET f2 = new.f2, tag = 'updated' WHERE trgt.f1 = new.f1 RETURNING new.*");
+    try expect("SELECT pg_get_ruledef(oid, true) FROM pg_rewrite WHERE rulename = 'r15_rr'", "CREATE RULE r15_rr AS\n    ON UPDATE TO r15_t1 DO INSTEAD  UPDATE r15_dest AS trgt SET f2 = new.f2, tag = 'updated'::text\n  WHERE trgt.f1 = new.f1\n  RETURNING new.f1,\n    new.f2;");
+    try run("DROP TABLE r15_t1, r15_dest");
+}
+
+/// EXCLUDED.* through an automatically updatable view is the view's row
+/// over EXCLUDED; a view column reading the base relation's whole row
+/// reads EXCLUDED's (round 15, updatable_views' uv_iocu_view; values from
+/// PostgreSQL 18.7's updatable_views.out).
+fn excludedWholeRow() !void {
+    try run("create table uv_iocu_tab (a int unique, b text)");
+    try run("create view uv_iocu_view as select b as bb, a as aa, uv_iocu_tab::text as cc from uv_iocu_tab");
+    try run("insert into uv_iocu_view (aa,bb) values (1,'x')");
+    try run("insert into uv_iocu_view (aa,bb) values (1,'y') on conflict (aa) do update set bb = 'Rejected: '||excluded.* where excluded.aa > 0 and excluded.bb != '' and excluded.cc is not null");
+    try expect("select * from uv_iocu_view", "Rejected: (y,1,\"(1,y)\")|1|(1,\"Rejected: (y,1,\"\"(1,y)\"\")\")");
+    try run("delete from uv_iocu_view");
+    try run("insert into uv_iocu_view (aa,bb) values (1,'x')");
+    try run("insert into uv_iocu_view (aa) values (1) on conflict (aa) do update set bb = 'Rejected: '||excluded.*");
+    try expect("select * from uv_iocu_view", "Rejected: (,1,\"(1,)\")|1|(1,\"Rejected: (,1,\"\"(1,)\"\")\")");
+    try run("drop view uv_iocu_view");
+    try run("drop table uv_iocu_tab");
+}
+
+/// Round 16 (views lane): a rule action longer than a value's inline
+/// text deparses (its text holds routine_bytes); ENABLE / DISABLE /
+/// ENABLE REPLICA RULE under session_replication_role (matchLocks).
+/// Expected values from PostgreSQL 18.7's rules.out.
+fn rulesRound16() !void {
+    try run("CREATE TABLE r16_hats (hat_name char(10) PRIMARY KEY, hat_color char(10))");
+    try run("CREATE TABLE r16_hat_data (hat_name char(10), hat_color char(10))");
+    // Padding whitespace takes the action text past text_bytes (512).
+    try run("CREATE RULE r16_nosert AS ON INSERT TO r16_hats DO INSTEAD INSERT INTO r16_hat_data VALUES (" ++ (" " ** 300) ++ "NEW.hat_name," ++ (" " ** 300) ++ "NEW.hat_color) ON CONFLICT DO NOTHING RETURNING *");
+    try expect("SELECT definition FROM pg_rules WHERE tablename = 'r16_hats'", "CREATE RULE r16_nosert AS\n    ON INSERT TO public.r16_hats DO INSTEAD  INSERT INTO r16_hat_data (hat_name, hat_color)\n  VALUES (new.hat_name, new.hat_color) ON CONFLICT DO NOTHING\n  RETURNING r16_hat_data.hat_name,\n    r16_hat_data.hat_color;");
+    try run("DROP TABLE r16_hats, r16_hat_data");
+    try run("CREATE TABLE ruletest1 (a int)");
+    try run("CREATE TABLE ruletest2 (b int)");
+    try run("CREATE RULE rule1 AS ON INSERT TO ruletest1 DO INSTEAD INSERT INTO ruletest2 VALUES (NEW.*)");
+    try run("INSERT INTO ruletest1 VALUES (1)");
+    try run("ALTER TABLE ruletest1 DISABLE RULE rule1");
+    try run("INSERT INTO ruletest1 VALUES (2)");
+    try run("ALTER TABLE ruletest1 ENABLE RULE rule1");
+    try run("SET session_replication_role = replica");
+    try run("INSERT INTO ruletest1 VALUES (3)");
+    try run("ALTER TABLE ruletest1 ENABLE REPLICA RULE rule1");
+    try run("INSERT INTO ruletest1 VALUES (4)");
+    try run("RESET session_replication_role");
+    try run("INSERT INTO ruletest1 VALUES (5)");
+    try expect("SELECT * FROM ruletest1 ORDER BY a", "2;3;5");
+    try expect("SELECT * FROM ruletest2 ORDER BY b", "1;4");
+    try run("DROP TABLE ruletest1");
+    try run("DROP TABLE ruletest2");
+    // INSERT ... SELECT NEW.* (rules' r5, as \\d+ rules_src prints it).
+    try run("CREATE TABLE r16_src (f1 int, f2 int)");
+    try run("CREATE TABLE r16_log (f1 int, f2 int, tag text)");
+    try run("create rule r16_r5 as on insert to r16_src do instead insert into r16_log AS trgt SELECT NEW.* RETURNING trgt.f1, trgt.f2");
+    try expect("SELECT pg_get_ruledef(oid, true) FROM pg_rewrite WHERE rulename = 'r16_r5'", "CREATE RULE r16_r5 AS\n    ON INSERT TO r16_src DO INSTEAD  INSERT INTO r16_log AS trgt (f1, f2)  SELECT new.f1,\n            new.f2\n  RETURNING trgt.f1,\n    trgt.f2;");
+    try expect("INSERT INTO r16_src VALUES (1, 2) RETURNING *", "1|2");
+    try expect("SELECT * FROM r16_log", "1|2|NULL");
+    try run("DROP TABLE r16_src, r16_log");
+}
+
+/// Round 16 (views lane): a whole-row reference to an updatable view in
+/// UPDATE (updatable_views' rw_view1_aa(v)); `(r).column1` of a VALUES
+/// item's whole row through a derived table and a WITH query
+/// (create_view's tt24v). Values as PostgreSQL 18.7 computes them.
+fn wholeRowsRound16() !void {
+    try run("CREATE TABLE r16_base (a int PRIMARY KEY, b text DEFAULT 'Unspecified')");
+    try run("INSERT INTO r16_base SELECT i, 'Row ' || i FROM generate_series(-2, 2) g(i)");
+    try run("CREATE VIEW r16_view1 AS SELECT b AS bb, a AS aa FROM r16_base");
+    try run("CREATE FUNCTION r16_view1_aa(x r16_view1) RETURNS int AS $$ SELECT x.aa $$ LANGUAGE sql");
+    try expect("UPDATE r16_view1 v SET bb='Updated row 2' WHERE r16_view1_aa(v)=2 RETURNING r16_view1_aa(v), v.bb", "2|Updated row 2");
+    try expect("SELECT * FROM r16_base ORDER BY a", "-2|Row -2;-1|Row -1;0|Row 0;1|Row 1;2|Updated row 2");
+    try run("DROP FUNCTION r16_view1_aa");
+    try run("DROP VIEW r16_view1");
+    try run("DROP TABLE r16_base");
+    try expect("select (r).column2 from (select r from (values(1,2),(3,4)) r limit 1) ss", "2");
+    try run("create view r16_tt24v as with cte as materialized (select r from (values(1,2),(3,4)) r) select (r).column2 as col_a, (rr).column2 as col_b from cte join (select rr from (values(1,7),(3,8)) rr limit 2) ss on (r).column1 = (rr).column1");
+    try expect("select * from r16_tt24v order by col_a", "2|7;4|8");
+    try run("drop view r16_tt24v");
+}
+
+/// Round 16 (views lane): MERGE through an automatically updatable view
+/// onto a view with INSTEAD OF triggers for only some actions names the
+/// first action without one (updatable_views; PostgreSQL 18.7's
+/// error_view_not_updatable text).
+fn mergePartialTriggers() !void {
+    try run("CREATE TABLE r16_mb (a int PRIMARY KEY, b text)");
+    try run("CREATE VIEW r16_mv1 AS SELECT *, 'Const1' AS c1 FROM r16_mb WHERE a>0 OFFSET 0");
+    try run("CREATE VIEW r16_mv2 AS SELECT *, 'Const2' AS c2 FROM r16_mv1 WHERE a<10");
+    try run("CREATE FUNCTION r16_mv1_fn() RETURNS trigger AS $$ BEGIN IF TG_OP = 'INSERT' THEN INSERT INTO r16_mb VALUES (NEW.a, NEW.b); RETURN NEW; " ++
+        "ELSIF TG_OP = 'UPDATE' THEN UPDATE r16_mb SET b = NEW.b WHERE a = OLD.a; RETURN NEW; ELSIF TG_OP = 'DELETE' THEN DELETE FROM r16_mb WHERE a = OLD.a; RETURN OLD; END IF; END; $$ LANGUAGE plpgsql");
+    try run("CREATE TRIGGER r16_mv1_ins INSTEAD OF INSERT ON r16_mv1 FOR EACH ROW EXECUTE PROCEDURE r16_mv1_fn()");
+    try run("CREATE TRIGGER r16_mv1_upd INSTEAD OF UPDATE ON r16_mv1 FOR EACH ROW EXECUTE PROCEDURE r16_mv1_fn()");
+    try fails("MERGE INTO r16_mv2 t USING (SELECT x, 'R'||x FROM generate_series(0,3) x) AS s(a,b) ON t.a = s.a WHEN MATCHED AND t.a <= 1 THEN DELETE WHEN MATCHED THEN UPDATE SET b = s.b WHEN NOT MATCHED AND s.a > 0 THEN INSERT VALUES (s.a, s.b)",
+        "cannot delete from view \"r16_mv1\"", "Views containing LIMIT or OFFSET are not automatically updatable.", "To enable deleting from the view using MERGE, provide an INSTEAD OF DELETE trigger.");
+    try run("DROP TRIGGER r16_mv1_ins ON r16_mv1");
+    try fails("MERGE INTO r16_mv2 t USING (SELECT x, 'R'||x FROM generate_series(0,3) x) AS s(a,b) ON t.a = s.a WHEN MATCHED THEN UPDATE SET b = s.b WHEN NOT MATCHED AND s.a > 0 THEN INSERT VALUES (s.a, s.b)",
+        "cannot insert into view \"r16_mv1\"", "Views containing LIMIT or OFFSET are not automatically updatable.", "To enable inserting into the view using MERGE, provide an INSTEAD OF INSERT trigger.");
+    try run("DROP TABLE r16_mb CASCADE");
+    try run("DROP FUNCTION r16_mv1_fn()");
+}
+
+pub fn main() !void {
+    try viewBelowInstead();
+    try deparseRound13();
+    try deparseRound12();
+    try deparseRound11();
+    try ruleReturning();
+    try updateForms();
+    try viewOwner();
+    try mergeReturning();
+    try viewChecks();
+    try transactionModes();
+    try cursors();
+    try rules();
+    try selectInto();
+    try prepared();
+    try explainViews();
+    try columnUpdatable();
+    try viewSubqueryChecks();
+    try conflictCollated();
+    try sequenceViews();
+    try ruleConflictDeparse();
+    try excludedWholeRow();
+    try rulesRound16();
+    try wholeRowsRound16();
+    try mergePartialTriggers();
+    std.debug.print("{{\"suite\":\"sql-viewsdml\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
+}

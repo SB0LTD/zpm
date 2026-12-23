@@ -38,12 +38,12 @@ pub fn RegexEval(comptime config: types.Config, comptime E: type) type {
             cells: [7]V.Cell = undefined,
             count: usize = 0,
             any_null: bool = false,
-            /// The input collation's ctype is C (B11 wave 6, collations).
-            ascii: bool = false,
+            /// The input collation's ctype: C (B11 wave 6, collations) or PG_UNICODE_FAST.
+            base: regex.Flags = .{},
         };
 
         fn arguments(ctx: *const E.Context, n: *const ast.Node, args: *Args) Error!void {
-            args.ascii = n.input_ctype == .c;
+            args.base = .{ .ascii = n.input_ctype == .c, .unicode = n.input_ctype == .unicode_fast };
             var item = n.b;
             while (item != none) : (item = node(ctx, item).next) {
                 if (args.count == args.cells.len) return error.UndefinedFunction;
@@ -95,10 +95,16 @@ pub fn RegexEval(comptime config: types.Config, comptime E: type) type {
         }
 
         /// parse_re_flags; `global_name` set refuses `g` (22023).
-        fn options(cell: ?*const V.Cell, refuse_global: bool, ascii: bool) Error!struct { flags: regex.Flags, global: bool } {
-            const parsed = try regex.parseOptions(if (cell) |given| given.text.slice() else "", .{ .ascii = ascii });
-            if (refuse_global and parsed.global) return error.InvalidParameterValue;
+        /// `refuse_global` names the function that takes no `g`.
+        fn options(ctx: *const E.Context, cell: ?*const V.Cell, refuse_global: ?[]const u8, base: regex.Flags) Error!struct { flags: regex.Flags, global: bool } {
+            const parsed = try regex.parseOptionsReported(if (cell) |given| given.text.slice() else "", base, refuse_global, ctx.session.report);
             return .{ .flags = parsed.flags, .global = parsed.global };
+        }
+
+        /// "invalid value for parameter \"name\": n" (22023).
+        noinline fn badParameter(ctx: *const E.Context, comptime name: []const u8, value: i64) Error {
+            if (ctx.session.report) |report| _ = report.begin(error.InvalidParameterValue).message("invalid value for parameter \"" ++ name ++ "\": {d}", .{value});
+            return error.InvalidParameterValue;
         }
 
         /// setup_regexp_matches as an iterator: each qualifying match in
@@ -137,8 +143,8 @@ pub fn RegexEval(comptime config: types.Config, comptime E: type) type {
             }
         };
 
-        fn compile(m: *M, pattern: []const u8, flags: regex.Flags) Error!void {
-            try m.compile(pattern, flags, config.expr_depth);
+        fn compile(ctx: *const E.Context, m: *M, pattern: []const u8, flags: regex.Flags) Error!void {
+            try m.compileReported(pattern, flags, config.expr_depth, ctx.session.report);
         }
 
         /// build_regexp_match_result: the groups (or the whole match when
@@ -176,15 +182,20 @@ pub fn RegexEval(comptime config: types.Config, comptime E: type) type {
             var m: M = .{};
             switch (n.func) {
                 .regexp_match => {
-                    const parsed = try options(if (args.count == 3) &args.cells[2] else null, true, args.ascii);
-                    try compile(&m, pattern, parsed.flags);
+                    const parsed = try options(ctx, if (args.count == 3) &args.cells[2] else null, "regexp_match()", args.base);
+                    try compile(ctx, &m, pattern, parsed.flags);
                     if (!try m.match(subject, 0, true, control)) return .null_value;
                     return matchArray(ctx, &m, subject);
                 },
                 .substring_regex, .substring_similar => {
                     var converted: [3 * config.text_bytes + 23]u8 = undefined;
-                    const expression = if (n.func == .substring_similar) try regex.similarToRegex(pattern, args.cells[2].text.slice(), &converted) else pattern;
-                    try compile(&m, expression, .{ .ascii = args.ascii });
+                    // SUBSTRING ... SIMILAR is the SQL function substring(text,
+                    // text, text): similar_to_escape's errors run inside it.
+                    const expression = if (n.func == .substring_similar) regex.similarToRegexReported(pattern, args.cells[2].text.slice(), &converted, ctx.session.report) catch |err| {
+                        if (ctx.session.report) |report| if (report.describes(err)) report.appendPrint(.context, "SQL function \"substring\" statement 1", .{});
+                        return err;
+                    } else pattern;
+                    try compile(ctx, &m, expression, args.base);
                     if (!try m.match(subject, 0, m.groups() > 0, control)) return .null_value;
                     const capture = m.caps[if (m.groups() > 0) 1 else 0];
                     if (capture.start < 0) return .null_value;
@@ -192,8 +203,8 @@ pub fn RegexEval(comptime config: types.Config, comptime E: type) type {
                 },
                 .regexp_replace => return replace(ctx, &m, &args),
                 .regexp_split_to_array => {
-                    const parsed = try options(if (args.count == 3) &args.cells[2] else null, true, args.ascii);
-                    try compile(&m, pattern, parsed.flags);
+                    const parsed = try options(ctx, if (args.count == 3) &args.cells[2] else null, "regexp_split_to_array()", args.base);
+                    try compile(ctx, &m, pattern, parsed.flags);
                     // Count the pieces, then write them.
                     var scan: Scan = .{ .m = &m, .subject = subject, .control = control, .groups = false, .global = true, .split = true, .start = 0 };
                     var pieces: usize = 1;
@@ -228,7 +239,7 @@ pub fn RegexEval(comptime config: types.Config, comptime E: type) type {
             var flags_cell: ?*const V.Cell = null;
             if (args.count > 2) {
                 start = int(&args.cells[2]);
-                if (start <= 0) return error.InvalidParameterValue;
+                if (start <= 0) return badParameter(ctx, "start", start);
             }
             switch (func) {
                 .regexp_count => {
@@ -237,32 +248,36 @@ pub fn RegexEval(comptime config: types.Config, comptime E: type) type {
                 .regexp_instr => {
                     if (args.count > 3) {
                         occurrence = int(&args.cells[3]);
-                        if (occurrence <= 0) return error.InvalidParameterValue;
+                        if (occurrence <= 0) return badParameter(ctx, "n", occurrence);
                     }
                     if (args.count > 4) {
                         end_option = int(&args.cells[4]);
-                        if (end_option != 0 and end_option != 1) return error.InvalidParameterValue;
+                        if (end_option != 0 and end_option != 1) return badParameter(ctx, "endoption", end_option);
                     }
                     if (args.count > 5) flags_cell = &args.cells[5];
                     if (args.count > 6) {
                         subexpr = int(&args.cells[6]);
-                        if (subexpr < 0) return error.InvalidParameterValue;
+                        if (subexpr < 0) return badParameter(ctx, "subexpr", subexpr);
                     }
                 },
                 else => {
                     if (args.count > 3) {
                         occurrence = int(&args.cells[3]);
-                        if (occurrence <= 0) return error.InvalidParameterValue;
+                        if (occurrence <= 0) return badParameter(ctx, "n", occurrence);
                     }
                     if (args.count > 4) flags_cell = &args.cells[4];
                     if (args.count > 5) {
                         subexpr = int(&args.cells[5]);
-                        if (subexpr < 0) return error.InvalidParameterValue;
+                        if (subexpr < 0) return badParameter(ctx, "subexpr", subexpr);
                     }
                 },
             }
-            const parsed = try options(flags_cell, true, args.ascii);
-            try compile(m, pattern, parsed.flags);
+            const parsed = try options(ctx, flags_cell, switch (func) {
+                .regexp_count => "regexp_count()",
+                .regexp_instr => "regexp_instr()",
+                else => "regexp_substr()",
+            }, args.base);
+            try compile(ctx, m, pattern, parsed.flags);
             const groups = m.groups();
             // Groups only when a subexpression is asked for and exists.
             const use_groups = subexpr > 0 and groups > 0;
@@ -351,17 +366,25 @@ pub fn RegexEval(comptime config: types.Config, comptime E: type) type {
                 flags_cell = &args.cells[3];
             } else if (extended) {
                 start = int(&args.cells[3]);
-                if (start <= 0) return error.InvalidParameterValue;
+                if (start <= 0) return badParameter(ctx, "start", start);
                 if (args.count > 4) {
                     occurrence = int(&args.cells[4]);
-                    if (occurrence < 0) return error.InvalidParameterValue;
+                    if (occurrence < 0) return badParameter(ctx, "n", occurrence);
                 }
                 if (args.count > 5) flags_cell = &args.cells[5];
             }
-            const parsed = try options(flags_cell, false, args.ascii);
+            if (!extended and flags_cell != null) {
+                const given = flags_cell.?.text.slice();
+                if (given.len > 0 and given[0] >= '0' and given[0] <= '9') {
+                    if (ctx.session.report) |report| _ = report.begin(error.InvalidParameterValue).message("invalid regular expression option: \"{s}\"", .{given[0..1]})
+                        .hint("If you meant to use regexp_replace() with a start parameter, cast the fourth argument to integer explicitly.", .{});
+                    return error.InvalidParameterValue;
+                }
+            }
+            const parsed = try options(ctx, flags_cell, null, args.base);
             // Without N, the `g` option means every occurrence.
             if (args.count <= 4) occurrence = if (parsed.global) 0 else 1;
-            try compile(m, pattern, parsed.flags);
+            try compile(ctx, m, pattern, parsed.flags);
             const status = escapeStatus(replacement);
             // A result longer than a cell is out of line (Io.Growing).
             var result: Io.Growing = undefined;
@@ -370,7 +393,11 @@ pub fn RegexEval(comptime config: types.Config, comptime E: type) type {
             return .{ .text = try result.finish(ctx.session) };
         }
 
-        fn replaceInto(ctx: *const E.Context, m: *M, subject: []const u8, replacement: []const u8, status: u2, start: i64, occurrence: i64, out: *Out) Error!void {
+        fn replaceInto(ctx: *const E.Context, m: *M, source: []const u8, replacement: []const u8, status: u2, start: i64, occurrence: i64, out: *Out) Error!void {
+            // replace_text_regexp matches the wide-character data; what
+            // follows the last match comes from the source text itself,
+            // unless the matches reached the data's end.
+            const subject = regex.wideData(source);
             var search = byteOffset(subject, start - 1);
             var copied: usize = 0;
             var matches: i64 = 0;
@@ -391,7 +418,7 @@ pub fn RegexEval(comptime config: types.Config, comptime E: type) type {
                 search = copied;
                 if (so == eo) search = if (eo < subject.len) eo + regex.decode(subject, eo).len else subject.len + 1;
             }
-            try out.append(subject[copied..]);
+            if (copied < subject.len) try out.append(source[copied..]);
         }
 
         /// The rows of regexp_matches (text[] each) and regexp_split_to_table
@@ -405,8 +432,8 @@ pub fn RegexEval(comptime config: types.Config, comptime E: type) type {
             const subject = textOf(&args.cells[0]);
             var m: M = .{};
             const split = n.func == .regexp_split_to_table;
-            const parsed = try options(if (args.count == 3) &args.cells[2] else null, split, args.ascii);
-            try compile(&m, args.cells[1].text.slice(), parsed.flags);
+            const parsed = try options(ctx, if (args.count == 3) &args.cells[2] else null, if (split) "regexp_split_to_table()" else null, args.base);
+            try compile(ctx, &m, args.cells[1].text.slice(), parsed.flags);
             var scan: Scan = .{ .m = &m, .subject = subject, .control = control, .groups = !split, .global = split or parsed.global, .split = split, .start = 0 };
             var from: usize = 0;
             while (try scan.next()) {

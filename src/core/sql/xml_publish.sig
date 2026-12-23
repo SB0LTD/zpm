@@ -40,7 +40,9 @@ pub fn name(identifier: []const u8, out: *Out) Error!void {
         }
         const escape_x = c == '_' and index + 1 < identifier.len and identifier[index + 1] == 'x';
         const legal = if (index == 0) nameStart(c) else nameChar(c);
-        if (c == ':' or escape_x or !legal or (c >= 0x80 and false)) {
+        // A ':' is escaped only first (map_sql_identifier_to_xml_name,
+        // not fully escaped: it is a name character elsewhere).
+        if ((c == ':' and index == 0) or escape_x or (!legal and c != ':') or (c >= 0x80 and false)) {
             try out.add("_x");
             var digits: [8]u8 = undefined;
             var count: usize = 0;
@@ -66,6 +68,18 @@ pub fn text(value: []const u8, out: *Out) Error!void {
         '<' => try out.add("&lt;"),
         '>' => try out.add("&gt;"),
         '\r' => try out.add("&#x0d;"),
+        else => try out.byte(c),
+    };
+}
+
+/// xmlEncodeSpecialChars (xmltext): & < > " escaped, CR as &#13;.
+pub fn specialChars(value: []const u8, out: *Out) Error!void {
+    for (value) |c| switch (c) {
+        '&' => try out.add("&amp;"),
+        '<' => try out.add("&lt;"),
+        '>' => try out.add("&gt;"),
+        '"' => try out.add("&quot;"),
+        '\r' => try out.add("&#13;"),
         else => try out.byte(c),
     };
 }

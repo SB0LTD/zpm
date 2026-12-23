@@ -182,6 +182,9 @@ fn bindTime() !void {
     try fails("SELECT a + s FROM t", error.UndefinedFunction, "operator does not exist: integer + text");
     try check(std.mem.indexOf(u8, through_store.text(.hint), "No operator matches the given name and argument types") != null);
     try fails("SELECT sum(s) FROM t", error.UndefinedFunction, "function sum(text) does not exist");
+    // A whole-row argument keeps its row type in the report (rowtypes.sql
+    // text(fullname), PostgreSQL 18.7).
+    try fails("SELECT text(t) FROM t", error.UndefinedFunction, "function text(t) does not exist");
     try fails("SELECT max(a, b) FROM t", error.UndefinedFunction, "function max(unknown, unknown) does not exist");
     try fails("SELECT string_agg(s, ',' ORDER BY nope) FROM t", error.ColumnNotFound, "column \"nope\" does not exist");
     try check(through_store.position == 35);
@@ -209,8 +212,10 @@ fn bindTime() !void {
     try fails("SELECT 1::nosuchtype", error.UndefinedObject, "");
     try fails("SELECT CASE WHEN a THEN 1 END FROM t", error.TypeMismatch, "");
     try fails("SELECT a FROM t UNION SELECT s FROM t", error.TypeMismatch, "");
-    try fails("SELECT a, b FROM t GROUP BY a", error.GroupingError, "");
-    try fails("SELECT id FROM t WHERE count(*) > 1", error.GroupingError, "");
+    // Grouping errors parse_agg.c describes (check_ungrouped_columns,
+    // check_agglevels_and_constraints).
+    try fails("SELECT a, b FROM t GROUP BY a", error.GroupingError, "column \"t.b\" must appear in the GROUP BY clause or be used in an aggregate function");
+    try fails("SELECT id FROM t WHERE count(*) > 1", error.GroupingError, "aggregate functions are not allowed in WHERE");
 }
 
 fn runTime() !void {
@@ -221,9 +226,12 @@ fn runTime() !void {
     try fails("SELECT power(a - 4, -1) FROM t", error.InvalidArgumentForPowerFunction, "zero raised to a negative power is undefined");
     // Data errors it leaves to the protocol's fixed text.
     try fails("SELECT a / b FROM t", error.DivisionByZero, "");
-    try fails("SELECT a * 2147483647 * 2147483647 * 2147483647 FROM t", error.IntegerOverflow, "");
-    try fails("SELECT s::int FROM t", error.InvalidTextRepresentation, "");
-    try fails("SELECT s::boolean FROM t", error.InvalidTextRepresentation, "");
+    try fails("SELECT a * 2147483647 * 2147483647 * 2147483647 FROM t", error.IntegerOverflow, "integer out of range");
+
+    // Text casts describe their input failures (int4in, boolin), every path alike.
+    try fails("SELECT s::int FROM t", error.InvalidTextRepresentation, "invalid input syntax for type integer: \"abc\"");
+    try fails("SELECT s::boolean FROM t", error.InvalidTextRepresentation, "invalid input syntax for type boolean: \"abc\"");
+
     // Date input describes its own failures (zpm#435), on every path alike.
     try fails("SELECT s::date FROM t", error.InvalidDatetimeFormat, "invalid input syntax for type date: \"abc\"");
     try fails("SELECT s::numeric FROM t", error.InvalidTextRepresentation, "");
@@ -266,7 +274,7 @@ fn nothingLeft() !void {
     // A message longer than the report's storage (message_bytes, 160
     // here) is cut at the same byte on every path: the two reports are the
     // same size.
-    try fails("SELECT count(*) FROM t GROUP BY a, b, id, s, a + 1, a + 2, a + 3, a + 4, a + 5", error.ColumnCapacity, "more than 8 entries (the columns limit, a build option)");
+    try fails("SELECT * FROM (VALUES (1, 2, 3, 4, 5, 6, 7, 8, 9)) v", error.ColumnCapacity, "more than 8 entries (the columns limit, a build option)");
     try check(through_database.text(.message).len == config.message_bytes and through_context.text(.message).len == config.message_bytes);
 }
 

@@ -388,8 +388,9 @@ pub fn main() !void {
 
     // ---- Materialized fallbacks keep their rows ---------------------
     try begin();
-    // A join, FOR UPDATE, WITH HOLD and a query without a table.
-    try both("DECLARE j CURSOR FOR SELECT q.id, s.w FROM q JOIN s ON s.id = q.k WHERE q.id < 9");
+    // A join, FOR UPDATE, WITH HOLD and a query without a table (a join
+    // scrolls only when declared SCROLL: ExecSupportsBackwardScan).
+    try both("DECLARE j SCROLL CURSOR FOR SELECT q.id, s.w FROM q JOIN s ON s.id = q.k WHERE q.id < 9");
     try both("DECLARE f CURSOR FOR SELECT id FROM s FOR UPDATE");
     try both("DECLARE h CURSOR WITH HOLD FOR SELECT id, w FROM s");
     try both("DECLARE one CURSOR FOR SELECT 1, 'x'");

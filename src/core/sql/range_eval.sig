@@ -31,7 +31,15 @@ pub fn RangeEval(comptime config: types.Config, comptime E: type) type {
                     if (flags_cell == .null_value) return .null_value;
                     flags = flags_cell.text.slice();
                 }
-                return Io.RangeText.construct(n.ty, &lower, &upper, flags);
+                return Io.RangeText.construct(n.ty, &lower, &upper, flags) catch |err| {
+                    if (ctx.session.report) |report| switch (err) {
+                        error.DataException => _ = report.begin(err).message("range lower bound must be less than or equal to range upper bound", .{}),
+                        error.Syntax => _ = report.begin(err).message("invalid range bound flags", .{}).hint("Valid values are \"[]\", \"[)\", \"(]\", and \"()\".", .{}),
+                        else => {},
+                    };
+                    return err;
+                };
+
             }
             const argument = try E.eval(ctx, n.b);
             if (argument == .null_value) return .null_value;
@@ -46,6 +54,15 @@ pub fn RangeEval(comptime config: types.Config, comptime E: type) type {
                 .upper_inf => .{ .boolean = !range.empty and range.upper.infinite },
                 else => unreachable,
             };
+        }
+
+        /// An empty range value (WITHOUT OVERLAPS keys refuse it).
+        pub fn emptyValue(cell: *const V.Cell) bool {
+            if (cell.* == .multirange) {
+                var it = V.Multiranges.iterate(cell.multirange.slice());
+                return it.next() == null;
+            }
+            return cell.* == .range and R.decode(cell.range.slice()).empty;
         }
 
         /// A boolean range operator over non-NULL operands; @> and <@ take

@@ -281,67 +281,62 @@ pub fn ArrayText(comptime config: types.Config, comptime Io: type) type {
             return signed;
         }
 
-        /// The structure of the braces after the decoration: dimensions,
-        /// each consistent across sibling sub-arrays, every element at the
-        /// same depth and no level mixing elements with sub-arrays.
+        /// The structure of the braces after the decoration (ReadArrayStr):
+        /// dimensions, each consistent across sibling sub-arrays, every
+        /// element at the same depth; empty sub-arrays only where no
+        /// element is (`{{},{}}` is the empty array).
         fn structure(input: []const u8, start: usize, layout: *array.Shape) Error!void {
-            const Kind = enum { none, items, arrays };
             var scanner: Scanner = .{ .input = input, .at = start };
             if ((try scanner.next()) != .open) return error.InvalidTextRepresentation;
-            var depth: usize = 1;
-            var counts: [array.max_dims]u32 = @splat(0);
-            var kinds: [array.max_dims]Kind = @splat(.none);
-            var known: [array.max_dims]bool = @splat(false);
-            var leaf: usize = 0;
-            var expect_value = true;
-            var after_open = true;
+            var dims: [array.max_dims]i64 = @splat(-1);
+            var nelems: [array.max_dims]u32 = @splat(0);
+            var nest: usize = 1;
+            var ndim: usize = 1;
+            var frozen = false;
+            var expect_delim = false;
+            var total: usize = 0;
             while (true) {
                 switch (try scanner.next()) {
                     .open => {
-                        if (!expect_value or kinds[depth - 1] == .items) return error.InvalidTextRepresentation;
-                        if (leaf != 0 and depth >= leaf) return error.InvalidTextRepresentation;
-                        if (depth == array.max_dims) return error.ProgramLimitExceeded;
-                        kinds[depth - 1] = .arrays;
-                        depth += 1;
-                        counts[depth - 1] = 0;
-                        kinds[depth - 1] = .none;
-                        after_open = true;
+                        if (expect_delim) return error.InvalidTextRepresentation;
+                        if (nest >= array.max_dims) return error.ProgramLimitExceeded;
+                        nelems[nest] = 0;
+                        nest += 1;
+                        if (nest > ndim) {
+                            if (frozen) return error.InvalidTextRepresentation;
+                            ndim = nest;
+                        }
                     },
                     .item => {
-                        if (!expect_value or kinds[depth - 1] == .arrays) return error.InvalidTextRepresentation;
-                        if (leaf == 0) leaf = depth else if (depth != leaf) return error.InvalidTextRepresentation;
-                        kinds[depth - 1] = .items;
-                        counts[depth - 1] += 1;
-                        expect_value = false;
-                        after_open = false;
+                        if (expect_delim) return error.InvalidTextRepresentation;
+                        frozen = true;
+                        if (nest != ndim) return error.InvalidTextRepresentation;
+                        nelems[nest - 1] += 1;
+                        total += 1;
+                        expect_delim = true;
                     },
                     .delimiter => {
-                        if (expect_value) return error.InvalidTextRepresentation;
-                        expect_value = true;
+                        if (!expect_delim) return error.InvalidTextRepresentation;
+                        expect_delim = false;
                     },
                     .close => {
-                        if (after_open) {
-                            // `{}`: only the whole value may be empty.
-                            if (depth != 1 or (try scanner.next()) != .end) return error.InvalidTextRepresentation;
-                            layout.ndim = 0;
-                            return;
-                        }
-                        if (expect_value) return error.InvalidTextRepresentation;
-                        const dim = depth - 1;
-                        if (known[dim]) {
-                            if (layout.dims[dim] != counts[dim]) return error.InvalidTextRepresentation;
-                        } else {
-                            known[dim] = true;
-                            layout.dims[dim] = counts[dim];
-                        }
-                        depth -= 1;
-                        if (depth == 0) {
+                        if (nelems[nest - 1] > 0 and !expect_delim) return error.InvalidTextRepresentation;
+                        nest -= 1;
+                        if (nest > 0) nelems[nest - 1] += 1;
+                        if (dims[nest] < 0) {
+                            dims[nest] = nelems[nest];
+                        } else if (nelems[nest] != dims[nest]) return error.InvalidTextRepresentation;
+                        expect_delim = true;
+                        if (nest == 0) {
                             if ((try scanner.next()) != .end) return error.InvalidTextRepresentation;
-                            layout.ndim = leaf;
+                            if (total == 0) {
+                                layout.ndim = 0;
+                                return;
+                            }
+                            layout.ndim = ndim;
+                            for (0..ndim) |dim| layout.dims[dim] = @intCast(dims[dim]);
                             return;
                         }
-                        counts[depth - 1] += 1;
-                        expect_value = false;
                     },
                     .end => return error.InvalidTextRepresentation,
                 }

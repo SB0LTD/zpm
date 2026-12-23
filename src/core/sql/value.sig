@@ -28,6 +28,7 @@ const catalog_ids = @import("catalog_ids.sig");
 const array_text = @import("array_text.sig");
 const array_module = @import("array.sig");
 const range_text = @import("range_text.sig");
+const text_search_dict = @import("text_search_dict.sig");
 const network = @import("network.sig");
 const geometric = @import("geometric.sig");
 const geometry = @import("geometry.sig");
@@ -47,6 +48,10 @@ const Type = types.Type;
 /// The two relation kinds supported by PostgreSQL's session access guard.
 /// current_schemas(): schemas the search path lists (ddl-dml, wave 4).
 pub const schema_path_names = 10;
+/// A search path's first schema after "$user" and pg_temp (none: no
+/// built-in schema heads it).
+pub const PathFirst = enum(u2) { public, pg_catalog, none };
+
 pub const RestrictedRelationKinds = packed struct {
     view: bool = false,
     foreign_table: bool = false,
@@ -81,13 +86,22 @@ pub const Session = struct {
     /// The implicit catalog remains visible when a PostgreSQL session
     /// installs an empty explicit schema path.
     public_schema_on_path: bool = true,
+    /// The search path's first schema after "$user" and pg_temp: what
+    /// current_schema answers in a detached read (no catalog hook).
+    path_first: PathFirst = .public,
     row_security: bool = true,
     synchronize_seqscans: bool = true,
     quote_all_identifiers: bool = false,
+    /// standard_conforming_strings off (set by the caller): statements
+    /// read '...' with backslash escapes.
+    nonstandard_strings: bool = false,
+
     /// default_text_search_config as a text_search.Config ordinal (wave 4
     /// text-json; 1 is english).
     text_search_config: u8 = 1,
     extra_float_digits: i8 = 1,
+    /// bytea_output = 'escape' (byteaout's traditional format).
+    bytea_escape: bool = false,
     /// IntervalStyle (U-05, wave 7 wire lane): interval text output.
     interval_style: temporal.IntervalStyle = .postgres,
     /// DateStyle: date/time output style and input field order.
@@ -100,6 +114,10 @@ pub const Session = struct {
     /// The longest out-of-line value a statement may build (value-heap
     /// lane, B12 wave 7); 0 leaves Config.max_value_bytes.
     max_value_bytes: usize = 0,
+    /// SQLite's meaning where it differs from PostgreSQL (an embedder's
+    /// libsqlite3, e.g. Galaxy's): LIMIT / OFFSET on a recursive WITH
+    /// body stop the recursion. Off: PostgreSQL's refusals.
+    sqlite_semantics: bool = false,
     /// Values of $1..$n while an EXECUTEd SQL prepared statement runs
     /// ([Config.statement_parameters]Cell of the Database; tx-session lane).
     params: ?*const anyopaque = null,
@@ -183,6 +201,16 @@ pub const DomainHook = struct {
     /// when it has no such label, 55P04 for a label this transaction added
     /// to an older type).
     enum_key: *const fn (ptr: *anyopaque, type_oid: u32, label: []const u8) Error!u64,
+    /// The sort keys of enum type `type_oid`, ascending, into `out`
+    /// (enum_first / enum_last / enum_range); their count.
+    enum_keys: ?*const fn (ptr: *anyopaque, type_oid: u32, out: []u64) Error!usize = null,
+    /// The pg_enum OID of an enum value (hashenum); null: unavailable.
+    enum_oid: ?*const fn (ptr: *anyopaque, type_oid: u32, key: u64) Error!u32 = null,
+    /// A value of user base type `type_oid` read by its input function into
+    /// `out` (a Values(config).Cell of its representation); false: the
+    /// representation's own input reads it (test builds' regression-library
+    /// input functions only).
+    base_input: ?*const fn (ptr: *anyopaque, type_oid: u32, input: []const u8, out: *anyopaque) Error!bool = null,
 };
 
 /// A value becoming a value of user type `oid` (a domain or a domain's
@@ -211,9 +239,16 @@ pub const LargeObjectFileHook = struct {
     call: *const fn (ptr: *anyopaque, operation: @import("large_object_file.sig").Operation, oid: u32, path: []const u8) Error!u32,
 };
 
+pub const VisibleKind = enum { opfamily, opclass, operator, conversion, ts_config, ts_dict, ts_parser, ts_template, statistics_obj, collation };
+pub const SizeKind = enum { relation, table, indexes, total };
+
 pub const SequenceHook = struct {
     large_object_file: ?LargeObjectFileHook = null,
-    large_object_truncate: ?*const fn (ptr: *anyopaque, fd: i32, length: i64) Error!i32 = null,
+    /// lo_open, lo_close, loread, lowrite, lo_lseek[64], lo_tell[64] and
+    /// lo_put by pg_proc OID (lo_truncate / lo_truncate64 too): the
+    /// numeric arguments in order, the bytea one in `bytes`; loread's
+    /// bytes go to `output` (the count returns).
+    large_object_function: ?*const fn (ptr: *anyopaque, function: u32, numbers: [3]i64, bytes: []const u8, output: []u8) Error!i64 = null,
     large_object: ?*const fn (ptr: *anyopaque, create: bool, oid: u32) Error!u32 = null,
     large_object_data: ?*const fn (ptr: *anyopaque, operation: LargeObjectData, oid: u32, offset: i64, input: []const u8, output: []u8, requested: ?usize) Error!usize = null,
     ptr: *anyopaque,
@@ -236,6 +271,12 @@ pub const SequenceHook = struct {
     function_visible: ?*const fn (ptr: *anyopaque, oid: u32) ?bool = null,
     /// pg_type_is_visible (B11 wave 6, catalog lane).
     type_visible: ?*const fn (ptr: *anyopaque, oid: u32) ?bool = null,
+    /// pg_{opfamily,opclass,operator,conversion,ts_*,statistics_obj,
+    /// collation}_is_visible: `kind` is VisibleKind (null: no such object).
+    object_visible: ?*const fn (ptr: *anyopaque, kind: VisibleKind, oid: u32) ?bool = null,
+    /// pg_relation_size / pg_table_size / pg_indexes_size /
+    /// pg_total_relation_size in bytes (null: no such relation).
+    relation_size: ?*const fn (ptr: *anyopaque, kind: SizeKind, oid: u32) ?i64 = null,
     /// Index definition or one index attribute in the owning snapshot.
     index_definition: ?*const fn (ptr: *anyopaque, oid: u32, column: i32, pretty: bool, out: []u8) Error!?usize = null,
     constraint_definition: ?*const fn (ptr: *anyopaque, oid: u32, pretty: bool, out: []u8) Error!?usize = null,
@@ -249,14 +290,26 @@ pub const SequenceHook = struct {
     trigger_definition: ?*const fn (ptr: *anyopaque, oid: u32, pretty: bool, out: []u8) Error!?usize = null,
     rule_definition: ?*const fn (ptr: *anyopaque, oid: u32, pretty: bool, out: []u8) Error!?usize = null,
     partition_ancestors: ?*const fn (ptr: *anyopaque, oid: u32, out: []u32) Error!usize = null,
+    /// pg_get_partition_constraintdef (round 2 partitioning lane).
+    partition_constraint_definition: ?*const fn (ptr: *anyopaque, oid: u32, out: []u8) Error!?usize = null,
+    /// satisfies_hash_partition (round 2 partitioning lane): whether key
+    /// values `keys` (a pointer to `key_types.len` cells of the caller's
+    /// Values; argument types `key_types`, all the VARIADIC array's
+    /// element type when `variadic`) hash to `remainder` under `modulus`
+    /// for hash-partitioned table `oid`.
+    hash_partition_satisfies: ?*const fn (ptr: *anyopaque, oid: u32, modulus: i64, remainder: i64, keys: *const anyopaque, key_types: []const ast.Type, variadic: bool) Error!bool = null,
+    /// pg_partition_tree: the relation and its partitions, breadth first.
+    partition_tree: ?*const fn (ptr: *anyopaque, oid: u32, out: []PartitionTreeRow) Error!usize = null,
     namespace_lookup: ?*const fn (ptr: *anyopaque, name: []const u8, strict: bool) Error!?u32 = null,
     namespace_name: ?*const fn (ptr: *anyopaque, oid: u32, out: []u8) Error!?usize = null,
     /// regprocedurein / to_regprocedure and regprocedureout (B11 wave 6).
     procedure_lookup: ?*const fn (ptr: *anyopaque, text: []const u8, strict: bool) Error!?u32 = null,
     procedure_name: ?*const fn (ptr: *anyopaque, oid: u32, out: []u8) Error!?usize = null,
     /// regrolein / to_regrole and regroleout (RamSQL 0.5.0 roles).
-    role_lookup: ?*const fn (ptr: *anyopaque, text: []const u8, strict: bool) Error!?u32 = null,
-    role_name: ?*const fn (ptr: *anyopaque, oid: u32, out: []u8) Error!?usize = null,
+    /// regrole / regoper / regoperator / regcollation / regconfig /
+    /// regdictionary input and output; `kind` is the ast.Reg ordinal.
+    reg_lookup: ?*const fn (ptr: *anyopaque, kind: u8, text: []const u8, strict: bool) Error!?u32 = null,
+    reg_name: ?*const fn (ptr: *anyopaque, kind: u8, oid: u32, out: []u8) Error!?usize = null,
     routine_lookup: ?*const fn (ptr: *anyopaque, name: []const u8, strict: bool) Error!?u32 = null,
     routine_name: ?*const fn (ptr: *anyopaque, oid: u32, out: []u8) Error!?usize = null,
     /// SQL/XML table mapping (B11 wave 5 xml lane): runs `query` nested in
@@ -283,21 +336,248 @@ pub const SequenceHook = struct {
     /// A role's OID by name (aclexplode reads aclitem text), null when
     /// there is no such role.
     role_oid: ?*const fn (ptr: *anyopaque, name: []const u8) ?u32 = null,
-    /// pg_get_sequence_data (PostgreSQL 18, sequence_data.sig): the state
-    /// of sequence `oid`, null when it reads as NULLs (no such visible
-    /// sequence, no SELECT on it, another session's temporary sequence).
+    /// pg_get_sequence_data and pg_sequence_parameters (sequence_data.sig):
+    /// the state and parameters of sequence `oid`, null when there is no
+    /// such visible sequence or it is another session's temporary one; the
+    /// state says which privileges the current user holds on it.
     sequence_data: ?*const fn (ptr: *anyopaque, oid: u32) ?SequenceState = null,
 };
 
+/// The Database's text search catalog (types lane round 5): the user's own
+/// configurations and dictionaries and the text search data files, asked
+/// through catalog_text (.text_search_catalog) so the hook table keeps its
+/// size; null outside a Database.
+pub fn textSearchCatalog(session: *const Session) ?text_search_dict.Catalog {
+    const hook = session.sequences orelse return null;
+    const text_fn = hook.catalog_text orelse return null;
+    var catalog: text_search_dict.Catalog = undefined;
+    const len = (text_fn(hook.ptr, .text_search_catalog, 0, 0, 0, std.mem.asBytes(&catalog)) catch return null) orelse return null;
+    if (len != @sizeOf(text_search_dict.Catalog)) return null;
+    catalog.report = session.report;
+    return catalog;
+}
+
 /// A sequence's current state as `SELECT last_value, is_called FROM seq`
-/// reads it (pg_get_sequence_data).
-pub const SequenceState = struct { last_value: i64, is_called: bool };
+/// reads it (pg_get_sequence_data), and its pg_sequence parameters
+/// (pg_sequence_parameters).
+pub const SequenceState = struct {
+    last_value: i64,
+    is_called: bool,
+    /// SELECT (pg_get_sequence_data reads NULLs without it).
+    readable: bool = true,
+    /// SELECT, UPDATE or USAGE (pg_sequence_parameters is 42501 without).
+    usable: bool = true,
+    name: []const u8 = "",
+    start: i64 = 1,
+    min: i64 = 1,
+    max: i64 = 0x7fffffffffffffff,
+    increment: i64 = 1,
+    cycle: bool = false,
+    cache: i64 = 1,
+    type_oid: u32 = 20,
+};
+
 
 /// The fields of composite type `oid` through the session's catalog hook.
+const TypeToken = struct { at: usize, len: usize, kind: enum { word, quoted, number, symbol, end } };
+
+fn typeToken(text: []const u8, from: usize) TypeToken {
+    var at = from;
+    while (at < text.len and (text[at] == ' ' or text[at] == '\t' or text[at] == '\r' or text[at] == '\n')) at += 1;
+    if (at == text.len) return .{ .at = at, .len = 0, .kind = .end };
+    const lead = text[at];
+    var end = at + 1;
+    if (std.ascii.isAlphabetic(lead) or lead == '_' or lead >= 0x80) {
+        while (end < text.len and (std.ascii.isAlphanumeric(text[end]) or text[end] == '_' or text[end] == '$' or text[end] >= 0x80)) end += 1;
+        return .{ .at = at, .len = end - at, .kind = .word };
+    }
+    if (lead == '"') {
+        while (end < text.len) : (end += 1) {
+            if (text[end] != '"') continue;
+            if (end + 1 < text.len and text[end + 1] == '"') {
+                end += 1;
+                continue;
+            }
+            end += 1;
+            break;
+        }
+        return .{ .at = at, .len = end - at, .kind = .quoted };
+    }
+    if (std.ascii.isDigit(lead)) {
+        while (end < text.len and std.ascii.isDigit(text[end])) end += 1;
+        return .{ .at = at, .len = end - at, .kind = .number };
+    }
+    return .{ .at = at, .len = 1, .kind = .symbol };
+}
+
+/// gram.y's Typename over a type string (typeStringToTypeName): the token
+/// where the grammar stops (len 0: the end of the input), or null when the
+/// whole text is one type name. Multi-word SQL type names, attributes,
+/// modifiers and array bounds; the names' meaning is checked later.
+fn typeNameSyntax(text: []const u8) ?TypeToken {
+    const Is = struct {
+        fn word(source: []const u8, token: TypeToken, wanted: []const u8) bool {
+            return token.kind == .word and types.same(source[token.at..][0..token.len], wanted);
+        }
+        fn symbol(source: []const u8, token: TypeToken, wanted: u8) bool {
+            return token.kind == .symbol and source[token.at] == wanted;
+        }
+    };
+    // regtypein reads digits as an OID and "-" as InvalidOid first.
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (std.mem.eql(u8, trimmed, "-")) return null;
+    for (trimmed) |byte| {
+        if (!std.ascii.isDigit(byte)) break;
+    } else return null;
+    var token = typeToken(text, 0);
+    if (token.kind == .end) return null;
+    if (Is.word(text, token, "setof")) token = typeToken(text, token.at + token.len);
+    var time_type = false;
+    if (Is.word(text, token, "double")) {
+        token = typeToken(text, token.at + token.len);
+        if (!Is.word(text, token, "precision")) return token;
+        token = typeToken(text, token.at + token.len);
+    } else if (Is.word(text, token, "national")) {
+        token = typeToken(text, token.at + token.len);
+        if (!Is.word(text, token, "character") and !Is.word(text, token, "char")) return token;
+        token = typeToken(text, token.at + token.len);
+        if (Is.word(text, token, "varying")) token = typeToken(text, token.at + token.len);
+    } else if (Is.word(text, token, "character") or Is.word(text, token, "char") or Is.word(text, token, "nchar") or Is.word(text, token, "bit")) {
+        token = typeToken(text, token.at + token.len);
+        if (Is.word(text, token, "varying")) token = typeToken(text, token.at + token.len);
+    } else if (Is.word(text, token, "time") or Is.word(text, token, "timestamp")) {
+        time_type = true;
+        token = typeToken(text, token.at + token.len);
+    } else if (Is.word(text, token, "interval")) {
+        token = typeToken(text, token.at + token.len);
+        for ([_][]const u8{ "year", "month", "day", "hour", "minute", "second", "to" }) |_| {
+            var field = false;
+            for ([_][]const u8{ "year", "month", "day", "hour", "minute", "second", "to" }) |name| field = field or Is.word(text, token, name);
+            if (!field) break;
+            token = typeToken(text, token.at + token.len);
+        }
+    } else {
+        // GenericType: type_function_name attrs.
+        if (token.kind != .word and token.kind != .quoted) return token;
+        token = typeToken(text, token.at + token.len);
+        while (Is.symbol(text, token, '.')) {
+            token = typeToken(text, token.at + 1);
+            if (token.kind != .word and token.kind != .quoted) return token;
+            token = typeToken(text, token.at + token.len);
+        }
+    }
+    if (Is.symbol(text, token, '(')) {
+        var depth: usize = 0;
+        while (true) {
+            if (token.kind == .end) return token;
+            if (Is.symbol(text, token, '(')) depth += 1;
+            if (Is.symbol(text, token, ')')) {
+                depth -= 1;
+                if (depth == 0) break;
+            }
+            token = typeToken(text, token.at + @max(token.len, 1));
+        }
+        token = typeToken(text, token.at + 1);
+    }
+    if (time_type and (Is.word(text, token, "with") or Is.word(text, token, "without"))) {
+        token = typeToken(text, token.at + token.len);
+        if (!Is.word(text, token, "time")) return token;
+        token = typeToken(text, token.at + token.len);
+        if (!Is.word(text, token, "zone")) return token;
+        token = typeToken(text, token.at + token.len);
+    }
+    if (Is.word(text, token, "array")) {
+        token = typeToken(text, token.at + token.len);
+        if (Is.symbol(text, token, '[')) {
+            token = typeToken(text, token.at + 1);
+            if (token.kind != .number) return token;
+            token = typeToken(text, token.at + token.len);
+            if (!Is.symbol(text, token, ']')) return token;
+            token = typeToken(text, token.at + 1);
+        }
+    } else while (Is.symbol(text, token, '[')) {
+        token = typeToken(text, token.at + 1);
+        if (token.kind == .number) token = typeToken(text, token.at + token.len);
+        if (!Is.symbol(text, token, ']')) return token;
+        token = typeToken(text, token.at + 1);
+    }
+    return if (token.kind == .end) null else token;
+}
+
+/// regtypein's hard failures (parseTypeString): a type-name syntax
+/// error, a name of more
+/// than three dotted parts, a three-part name in another database,
+/// and numeric's type modifier count. PostgreSQL raises them even
+/// in a soft input check, so they carry their SQLSTATE on errors
+/// the check does not treat as soft.
+pub fn regtypeNameCheck(session: *const Session, text: []const u8) Error!void {
+    if (typeNameSyntax(text)) |bad| {
+        // raw_parser(RAW_PARSE_TYPE_NAME)'s error, located in the type
+        // string (as PostgreSQL reports it), with pts_error_callback's
+        // CONTEXT.
+        if (session.report) |r| {
+            const builder = if (bad.len == 0) r.begin(error.Syntax).message("syntax error at end of input", .{}) else r.begin(error.Syntax).message("syntax error at or near \"{s}\"", .{text[bad.at..][0..bad.len]});
+            var context: [160]u8 = undefined;
+            _ = builder.position(bad.at).field(.context, std.fmt.bufPrint(&context, "invalid type name \"{s}\"", .{text[0..@min(text.len, 120)]}) catch "invalid type name");
+        }
+        return error.Syntax;
+    }
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    const open = std.mem.indexOfScalar(u8, trimmed, '(') orelse trimmed.len;
+    const name = std.mem.trim(u8, trimmed[0..open], " \t\r\n");
+    var dots: usize = 0;
+    var first_dot: usize = 0;
+    var quoted = false;
+    for (name, 0..) |byte, index| {
+        if (byte == '"') quoted = !quoted;
+        if (byte == '.' and !quoted) {
+            if (dots == 0) first_dot = index;
+            dots += 1;
+        }
+    }
+    const report = session.report;
+    if (dots > 2) {
+        if (report) |r| _ = r.begin(error.InvalidName).message("improper qualified name (too many dotted names): {s}", .{name}).state("42601");
+        return error.InvalidName;
+    }
+    if (dots == 2 and !types.same(name[0..first_dot], session.database)) {
+        if (report) |r| _ = r.begin(error.UnsupportedStatement).message("cross-database references are not implemented: {s}", .{name});
+        return error.UnsupportedStatement;
+    }
+    if (open < trimmed.len and types.same(name, "numeric")) {
+        var commas: usize = 0;
+        for (trimmed[open..]) |byte| commas += @intFromBool(byte == ',');
+        if (commas > 1) {
+            if (report) |r| _ = r.begin(error.InvalidName).message("invalid NUMERIC type modifier", .{}).state("22023");
+            return error.InvalidName;
+        }
+    }
+}
+
 pub fn compositeLayout(session: *const Session, oid: u32) ?[]const u8 {
     if (session.sequences) |hook| if (hook.composite_layout) |layout| return layout(hook.ptr, oid);
     const composites = session.composites orelse return null;
     return composites.layout(composites.ptr, oid);
+}
+
+/// regclassout / regnamespaceout / regprocedureout / regroleout / ...
+/// of OID `oid` (a record field or element that kept its reg typmod)
+/// through the session's catalog hooks; null when no hook names the
+/// object (the number prints, as those functions print it).
+pub fn regOutput(session: *const Session, reg: ast.Reg, oid: u32, out: []u8) Error!?usize {
+    if (reg == .none or reg == .regtype) return null;
+    if (oid == 0) {
+        if (out.len == 0) return error.TextCapacity;
+        out[0] = if (reg == .regoper or reg == .regoperator) '0' else '-';
+        return 1;
+    }
+    const hook = session.sequences orelse return null;
+    return switch (reg) {
+        .regclass => if (hook.relation_display_name) |name| try name(hook.ptr, oid, out) else if (out.len >= 64) hook.relation_name(hook.ptr, oid, out[0..64]) else null,
+        .regnamespace => if (hook.namespace_name) |name| try name(hook.ptr, oid, out) else null,
+        .regprocedure => if (hook.procedure_name) |name| try name(hook.ptr, oid, out) else null,
+        else => if (hook.reg_name) |name| try name(hook.ptr, @intFromEnum(reg), oid, out) else null,
+    };
 }
 
 /// Read-only composite layouts (Session.composites).
@@ -316,7 +596,7 @@ pub const XmlQuerySink = struct {
     row: *const fn (context: *anyopaque, cells: *const anyopaque) Error!void,
 };
 
-pub const SessionCall = enum { current_setting, set_config, advisory_lock, advisory_try_lock, advisory_unlock, advisory_unlock_all, notify, backend_pid, recovery_status,
+pub const SessionCall = enum { current_setting, set_config, advisory_lock, advisory_try_lock, advisory_unlock, advisory_unlock_all, notify, backend_pid, trigger_depth, recovery_status,
     // A pseudo-random 64-bit word (array_sample / array_shuffle, B11 wave 4).
     random,
     // generate_collation_name of collation OID `x` (B11 wave 6).
@@ -329,7 +609,28 @@ pub const SessionCall = enum { current_setting, set_config, advisory_lock, advis
     // B11 wave 7 (functions lane): the running transaction's id
     // (txid_current, pg_current_xact_id; flags 1: only when already
     // assigned, else null_value).
-    xact_id };
+    xact_id,
+    // pg_current_snapshot (canonical text into `out`) and pg_xact_status
+    // of id `x` (0 committed, 1 aborted, 2 in progress; null_value when
+    // too old to tell; 22023 for an id in the future).
+    current_snapshot, xact_status,
+    // pg_listening_channels: the session's committed LISTEN channel `x`
+    // (0-based) into `out`; null_value past the last one (r15 security).
+    listening_channel,
+    // A NOTICE an expression raises as it runs (`a`: its message), e.g.
+    // parse_tsquery's (round 15, near lane); flags 1 sends a WARNING
+    // instead, with SQLSTATE `b` when it has 5 bytes (jsonpath's
+    // precision warnings, round 16).
+    notice,
+    // ExecBuildSlotValueDescription's choice for a failing row of relation
+    // `x` (round 16, security lane): `a` holds one byte per column of it,
+    // nonzero for a column the statement inserts or updates. Replies:
+    // null_value: no DETAIL (row security, or no column visible);
+    // integer 0: every column as stored; 1: `(names) = (values)` of the
+    // columns listed in `out`; 2: values only of the columns listed in
+    // `out` (a family member described in its root's column order).
+    // `out` lists column numbers of `x` as u16 little-endian (`len` bytes).
+    row_description };
 
 /// regprocin (`strict`) / to_regproc: `-` and digits are an OID as
 /// parseDashOrOid reads them (oidin's errors; NULL for to_regproc), any
@@ -373,6 +674,12 @@ pub const SessionHook = struct {
 /// Room for `schema.name` with both parts quoted (pg_get_serial_sequence).
 pub const serial_name_bytes = 520;
 
+/// RoutineHook.rows' `defaulted` bit asking for each row of a routine
+/// with several OUT parameters as one record cell (a select-list
+/// set-returning call; round 15, plpgsql lane). Calls take fewer than 64
+/// arguments, so the bit is no argument's.
+pub const routine_record_rows: u64 = @as(u64, 1) << 63;
+
 /// A user function call: `routine` is the routine slot, `args` the
 /// evaluated argument cells (Values(config).Cell) and `out` receives the
 /// result cell. The Database runs the body (B11 wave 3).
@@ -391,6 +698,16 @@ pub const RoutineHook = struct {
     /// Rows of a REFERENCING transition table (B11 wave 5): `code` is the
     /// firing trigger's window * 2 + 1 for OLD TABLE (+ 0 for NEW TABLE).
     transition: ?*const fn (ptr: *anyopaque, code: u64, sink: *anyopaque, emit: *const fn (sink: *anyopaque, cells: *const anyopaque) Error!void) Error!void = null,
+    /// Before the next call of a polymorphic routine (round 2, routines
+    /// lane): its arguments' resolved types (`arg_types`: `count`
+    /// polymorphic.Arg), which the Database binds the body with.
+    polymorphic: ?*const fn (ptr: *anyopaque, routine: usize, arg_types: *const anyopaque, count: usize) void = null,
+    /// One step of user aggregate `routine` (round 2, routines lane):
+    /// `step` 0 gives its initial state, 1 the transition (`args`: the
+    /// state, then the inputs), 2 the final value (`args`: the state, then
+    /// NULL for every input). `arg_types` are the aggregate's inputs'
+    /// types (`type_count` polymorphic.Arg).
+    aggregate: ?*const fn (ptr: *anyopaque, routine: usize, step: u8, args: *const anyopaque, count: usize, arg_types: *const anyopaque, type_count: usize, out: *anyopaque) Error!void = null,
 };
 
 /// A value crossing the host-function boundary (HostFunctionHook). Slices
@@ -455,7 +772,40 @@ pub const HostFunctionHook = struct {
 
 pub const CatalogText = enum { description, shared_description, role_name, function_arguments, function_identity_arguments, function_result, function_sqlbody,
     // pg_get_functiondef (B11 wave 6, catalog lane).
-    function_definition };
+    function_definition,
+    // pg_get_function_arg_default (the argument number as `sub`).
+    function_arg_default,
+    // pg_describe_object (getObjectDescription).
+    object_description,
+    // pg_basetype(regtype) (types lane round 5): the type under a domain
+    // chain, its OID as 4 little-endian bytes; null for no type.
+    domain_base_type,
+    // The text search catalog (types lane round 5): a
+    // text_search_dict.Catalog written as its bytes (textSearchCatalog).
+    text_search_catalog,
+    // pg_identify_object(_as_address): type, schema, name, identity,
+    // address names and arguments, NUL-terminated (0x1f between list
+    // elements).
+    object_identity,
+    // pg_get_object_address: the encoded input in `out` (its length as
+    // the object argument), answered with classid, objid, objsubid.
+    object_address,
+    // pg_event_trigger_dropped_objects (classid 0) / ddl_commands (1):
+    // row `object` of the firing command, null past the last.
+    event_object,
+    // pg_event_trigger_table_rewrite_oid (classid 0) / _reason (1).
+    event_rewrite,
+    // pg_get_acl: the object's aclitem[] value bytes; null for no ACL.
+    object_acl,
+    // pg_relation_is_updatable / pg_column_is_updatable
+    // (rewriteHandler.c relation_is_updatable): relation `object`, its
+    // INSTEAD OF triggers counted when classid is 1, only column `sub`
+    // (an attnum) when it is not 0; the event bits as 4 little-endian
+    // bytes.
+    relation_updatable,
+    // pg_get_statisticsobjdef: the statistics object's CREATE STATISTICS
+    // text; null for no such object (views lane r15).
+    statistics_definition };
 
 /// Access privilege inquiry (privileges lane, B11 wave 5).
 pub const PrivilegeInquiry = enum(u8) { table, column, any_column, schema, sequence, type_usage, role,
@@ -515,6 +865,8 @@ pub fn bitType(ty: Type) bool {
 
 /// pg_cast entries of the B11 types; null when the pair is not one of them.
 fn extendedCast(from: Type, to: Type, context: Context) ?bool {
+    // bytea <-> int2 / int4 / int8 (PostgreSQL 18), explicit.
+    if ((from == .bytea and (to == .int2 or to == .int4 or to == .int8)) or (to == .bytea and (from == .int2 or from == .int4 or from == .int8))) return context == .explicit;
     if (from == .void or to == .void) {
         // void (B11 wave 4): void_in/void_out only, by I/O conversion.
         if (stringType(to)) return context != .implicit;
@@ -568,6 +920,12 @@ fn extendedCast(from: Type, to: Type, context: Context) ?bool {
     if (from == .refcursor or to == .refcursor) {
         // refcursor has no pg_cast entries either (B11 wave 6): strings by
         // I/O conversion only.
+        if (stringType(to)) return context != .implicit;
+        if (stringType(from)) return context == .explicit;
+        return false;
+    }
+    if (from == .pg_snapshot or to == .pg_snapshot or from == .txid_snapshot or to == .txid_snapshot) {
+        // Snapshots have no pg_cast entries: strings by I/O conversion only.
         if (stringType(to)) return context != .implicit;
         if (stringType(from)) return context == .explicit;
         return false;
@@ -637,7 +995,9 @@ fn extendedCast(from: Type, to: Type, context: Context) ?bool {
         if (stringType(from)) return context == .explicit;
         return false;
     }
-    if (from == .pg_lsn or to == .pg_lsn or from == .xid8 or to == .xid8) {
+    // xid(xid8): the explicit cast keeps the low 32 bits (pg_cast).
+    if (from == .xid8 and to == .xid) return context == .explicit;
+    if (from == .pg_lsn or to == .pg_lsn or from == .xid8 or to == .xid8 or from == .tid or to == .tid) {
         // pg_lsn and xid8 have no pg_cast entries for the supported types
         // (xid8 -> xid is outside them): strings by I/O conversion only.
         if (stringType(to)) return context != .implicit;
@@ -756,6 +1116,7 @@ pub fn comparisonType(a: Type, b: Type) ?Type {
     // xml and jsonpath have no comparison operators; tsvector and tsquery
     // compare only with their own type.
     if (a == .xml or b == .xml or a == .jsonpath or b == .jsonpath or a == .refcursor or b == .refcursor) return null;
+    if (a == .pg_snapshot or b == .pg_snapshot or a == .txid_snapshot or b == .txid_snapshot) return null;
     if (a != b and (a == .tsvector or b == .tsvector or a == .tsquery or b == .tsquery)) return null;
     if (a != b and (a == .pg_internal_char or b == .pg_internal_char)) {
         const other = if (a == .pg_internal_char) b else a;
@@ -910,13 +1271,16 @@ pub fn Io(comptime config: types.Config) type {
                 else
                     copy(buffer, value.slice()),
                 .uuid => |*value| uuid.format(value, buffer),
-                .bytea => |*value| if (value.len > (buffer.len -| 2) / 2) error.TextCapacity else bytea.format(value.slice(), buffer),
+                .bytea => |*value| if (session.bytea_escape)
+                    (if (bytea.escapedLength(value.slice()) > buffer.len) error.TextCapacity else bytea.formatEscape(value.slice(), buffer))
+                else if (value.len > (buffer.len -| 2) / 2) error.TextCapacity else bytea.format(value.slice(), buffer),
                 .time => |value| time_of_day.format(value, buffer),
                 .timetz => |value| time_of_day.formatTz(value, buffer),
                 .bits => |*value| value.format(buffer),
                 .money => |value| money.format(value, buffer),
                 .pg_lsn => |value| catalog_ids.formatLsn(value, buffer),
                 .xid8 => |value| catalog_ids.formatXid8(value, buffer),
+                .tid => |value| catalog_ids.formatTid(value, buffer),
                 .array => |*value| try ArrayText.format(value.slice(), session, buffer),
                 .range => |*value| try RangeText.format(value.slice(), session, buffer),
                 // inet hides a full-length netmask except in its text cast.
@@ -986,11 +1350,40 @@ pub fn Io(comptime config: types.Config) type {
                     used += 1;
                     const inner = try formatRecord(item.cell.record.slice(), session, buffer[used..]);
                     used = try quoteInPlace(buffer, used, inner.len);
+                } else if (try regFieldText(&item, session, buffer, used)) |end| {
+                    used = end;
                 } else used = try appendFieldText(&item.cell, session, buffer, used);
             }
+            // Fields the type gained after the value was stored print as
+            // NULLs (a table's row type after ADD COLUMN).
+            if (record_module.typeOid(bytes) != types.record_oid) if (compositeLayout(session, record_module.typeOid(bytes))) |layout| {
+                var fields: catalog_objects.CompositeFields = .{ .bytes = layout };
+                var count: usize = 0;
+                while (fields.next()) |_| count += 1;
+                var at = record_module.fieldCount(bytes);
+                while (at < count) : (at += 1) {
+                    if (used == buffer.len) return error.TextCapacity;
+                    buffer[used] = ',';
+                    used += 1;
+                }
+            };
             if (used == buffer.len) return error.TextCapacity;
             buffer[used] = ')';
+
             return buffer[0 .. used + 1];
+        }
+
+        /// A field of a reg type (its typmod kept, e.g. oid::regclass):
+        /// the type's output text, quoted, after buffer[0..used]; null for
+        /// any other field.
+        noinline fn regFieldText(item: *const V.Records.Field, session: *const Session, buffer: []u8, used: usize) Error!?usize {
+            const reg = ast.regKind(item.typmod);
+            if (reg == .none or item.cell != .integer or item.cell.integer < 0 or item.cell.integer > 0xffffffff) return null;
+            var field_text: [format_bytes]u8 = undefined;
+            const length = (try regOutput(session, reg, @intCast(item.cell.integer), &field_text)) orelse return null;
+            var at = used;
+            try record_module.appendQuoted(buffer, &at, field_text[0..length]);
+            return at;
         }
 
         /// One non-record field's output text, quoted as record_out does,
@@ -1056,7 +1449,7 @@ pub fn Io(comptime config: types.Config) type {
             try stack_guard.check();
             var at: usize = 0;
             while (at < input.len and record_module.space(input[at])) at += 1;
-            if (at >= input.len or input[at] != '(') return error.InvalidTextRepresentation;
+            if (at >= input.len or input[at] != '(') return malformedRecord(session, input, "Missing left parenthesis.");
             at += 1;
             var out: V.Text = .{};
             var builder = try V.Records.Builder.begin(&out, oid);
@@ -1065,13 +1458,14 @@ pub fn Io(comptime config: types.Config) type {
             while (fields.next()) |field| {
                 if (!first) {
                     // A missing comma: too few columns.
-                    if (at >= input.len or input[at] != ',') return error.InvalidTextRepresentation;
+                    if (at >= input.len) return malformedRecord(session, input, "Unexpected end of input.");
+                    if (input[at] != ',') return malformedRecord(session, input, "Too few columns.");
                     at += 1;
                 }
                 first = false;
                 const typed = types.oidType(field.oid, field.typmod) orelse return error.UnsupportedStatement;
                 const data_type = types.dataTypeOf(typed.ty);
-                const scanned = try record_module.scanField(input, &at, scratch);
+                const scanned = record_module.scanField(input, &at, scratch) catch |err| return if (err == error.InvalidTextRepresentation) malformedRecord(session, input, "Unexpected end of input.") else err;
                 const cell: V.Cell = if (scanned.null_value) .null_value else if (typed.ty == .record) blk: {
                     // A nested composite field (records lane).
                     if (level >= V.record_depth) return error.StatementTooComplex;
@@ -1080,11 +1474,18 @@ pub fn Io(comptime config: types.Config) type {
                 } else parse(typed.ty, field.typmod, scratch[0..scanned.len], session) catch |err| return fieldInputFailure(session, err, typed.ty, scratch[0..scanned.len]);
                 try builder.append(data_type, if (typed.ty == .record) typed.typmod else field.typmod, &cell);
             }
-            if (at >= input.len or input[at] != ')') return error.InvalidTextRepresentation;
+            if (at >= input.len) return malformedRecord(session, input, "Unexpected end of input.");
+            if (input[at] != ')') return malformedRecord(session, input, "Too many columns.");
             at += 1;
             while (at < input.len and record_module.space(input[at])) at += 1;
-            if (at != input.len) return error.InvalidTextRepresentation;
+            if (at != input.len) return malformedRecord(session, input, "Junk after right parenthesis.");
             return .{ .record = out };
+        }
+
+        /// record_in's 22P02: malformed record literal: "<input>" + DETAIL.
+        noinline fn malformedRecord(session: *const Session, input: []const u8, detail: []const u8) Error {
+            if (session.report) |report| _ = report.begin(error.InvalidTextRepresentation).message("malformed record literal: \"{s}\"", .{input}).detail("{s}", .{detail});
+            return error.InvalidTextRepresentation;
         }
 
         /// A record field (or range bound) its type's input function
@@ -1326,7 +1727,41 @@ pub fn Io(comptime config: types.Config) type {
             return bytes[0..end];
         }
 
+        /// A date past the timestamp range: 22008, or for a comparison
+        /// (ast.date_compare_typmod) the infinite timestamp of its side.
+        fn dateOverflow(err: Error, days: i32, typmod: i32, zoned: bool) Error!V.Cell {
+            if (typmod != ast.date_compare_typmod) return err;
+            const end: i64 = if (days < 0) temporal.timestamp_no_begin else temporal.timestamp_no_end;
+            return if (zoned) .{ .timestamptz = end } else .{ .timestamp = end };
+        }
+
+        noinline fn specialIntegerFailure(session: *const Session, nan: bool, to: Type) Error {
+            const name = if (to == .int2) "smallint" else if (to == .int4) "integer" else "bigint";
+            if (session.report) |report| _ = report.begin(error.UnsupportedStatement).message("cannot convert {s} to {s}", .{ if (nan) "NaN" else "infinity", name });
+            return error.UnsupportedStatement;
+        }
+
+        /// bytea_int2 / bytea_int4 / bytea_int8: the bytes, most
+        /// significant first, in the integer's width (shorter is zero-
+        /// extended; longer is out of range).
+        noinline fn byteaInteger(bytes: []const u8, to: Type, session: *const Session) Error!V.Cell {
+            const width: usize = if (to == .int2) 2 else if (to == .int4) 4 else 8;
+            if (bytes.len > width) {
+                if (session.report) |report| _ = report.begin(error.NumericValueOutOfRange).message("{s} out of range", .{if (to == .int2) "smallint" else if (to == .int4) "integer" else "bigint"});
+                return error.NumericValueOutOfRange;
+            }
+            var word: u64 = 0;
+            for (bytes) |byte| word = (word << 8) | byte;
+            const value: i64 = switch (width) {
+                2 => @as(i16, @bitCast(@as(u16, @truncate(word)))),
+                4 => @as(i32, @bitCast(@as(u32, @truncate(word)))),
+                else => @bitCast(word),
+            };
+            return .{ .integer = value };
+        }
+
         fn textCell(bytes: []const u8) Error!V.Cell {
+
             var text: V.Text = .{};
             try appendBytes(&text, bytes);
             return .{ .text = text };
@@ -1555,11 +1990,251 @@ pub fn Io(comptime config: types.Config) type {
             }
         };
 
+        /// aclitemin (acl.c aclparse): `[grantee]=privileges[/grantor]`,
+        /// names as getid reads them; the value is aclitemout's text.
+        /// A missing grantor defaults to the bootstrap superuser.
+        noinline fn aclitemIn(input: []const u8, session: *const Session) Error!V.Cell {
+            const CatalogAcl = @import("catalog_acl.sig");
+            const hook = session.sequences orelse return error.UnsupportedStatement;
+            const role_oid = hook.role_oid orelse return error.UnsupportedStatement;
+            const role_name = hook.catalog_text orelse return error.UnsupportedStatement;
+            var at: usize = 0;
+            var grantee: [64]u8 = undefined;
+            var grantee_len = try aclName(input, &at, &grantee, session);
+            if (at >= input.len or input[at] != '=') {
+                const word = grantee[0..grantee_len];
+                if (!std.mem.eql(u8, word, "group") and !std.mem.eql(u8, word, "user")) {
+                    if (session.report) |report| _ = report.begin(error.InvalidTextRepresentation).message("unrecognized key word: \"{s}\"", .{word}).hint("ACL key word must be \"group\" or \"user\".", .{});
+                    return error.InvalidTextRepresentation;
+                }
+                grantee_len = try aclName(input, &at, &grantee, session);
+                if (grantee_len == 0) {
+                    if (session.report) |report| _ = report.begin(error.InvalidTextRepresentation).message("missing name", .{}).hint("A name must follow the \"group\" or \"user\" key word.", .{});
+                    return error.InvalidTextRepresentation;
+                }
+            }
+            while (at < input.len and std.ascii.isWhitespace(input[at])) at += 1;
+            if (at >= input.len or input[at] != '=') {
+                if (session.report) |report| _ = report.begin(error.InvalidTextRepresentation).message("missing \"=\" sign", .{});
+                return error.InvalidTextRepresentation;
+            }
+            at += 1;
+            var privileges: u32 = 0;
+            var options: u32 = 0;
+            var read: u32 = 0;
+            while (at < input.len and (std.ascii.isAlphabetic(input[at]) or input[at] == '*')) : (at += 1) {
+                const c = input[at];
+                if (c == '*') {
+                    options |= read;
+                    continue;
+                }
+                if (c == 'R') {
+                    // Old RULE privileges are ignored.
+                    read = 0;
+                    continue;
+                }
+                const bit = std.mem.indexOfScalar(u8, CatalogAcl.letters, c) orelse {
+                    if (session.report) |report| _ = report.begin(error.InvalidTextRepresentation).message("invalid mode character: must be one of \"{s}\"", .{CatalogAcl.letters});
+                    return error.InvalidTextRepresentation;
+                };
+                read = @as(u32, 1) << @intCast(bit);
+                privileges |= read;
+            }
+            const grantee_name = grantee[0..grantee_len];
+            if (grantee_len != 0 and role_oid(hook.ptr, grantee_name) == null) return missingRole(grantee_name, session);
+            var grantor: [64]u8 = undefined;
+            var grantor_name: []const u8 = undefined;
+            if (at < input.len and input[at] == '/') {
+                at += 1;
+                const grantor_len = try aclName(input, &at, &grantor, session);
+                if (grantor_len == 0) {
+                    if (session.report) |report| _ = report.begin(error.InvalidTextRepresentation).message("a name must follow the \"/\" sign", .{});
+                    return error.InvalidTextRepresentation;
+                }
+                grantor_name = grantor[0..grantor_len];
+                if (role_oid(hook.ptr, grantor_name) == null) return missingRole(grantor_name, session);
+            } else {
+                const used = (try role_name(hook.ptr, .role_name, 10, 0, 0, &grantor)) orelse return error.UndefinedObject;
+                grantor_name = grantor[0..used];
+            }
+            while (at < input.len and std.ascii.isWhitespace(input[at])) at += 1;
+            if (at != input.len) {
+                if (session.report) |report| _ = report.begin(error.InvalidTextRepresentation).message("extra garbage at the end of the ACL specification", .{});
+                return error.InvalidTextRepresentation;
+            }
+            var letters: [2 * CatalogAcl.letters.len]u8 = undefined;
+            var used: usize = 0;
+            for (CatalogAcl.letters, 0..) |letter, bit| {
+                const flag = @as(u32, 1) << @intCast(bit);
+                if (privileges & flag == 0) continue;
+                letters[used] = letter;
+                used += 1;
+                if (options & flag != 0) {
+                    letters[used] = '*';
+                    used += 1;
+                }
+            }
+            var out: [256]u8 = undefined;
+            return textCell(try CatalogAcl.itemText(&out, grantee_name, letters[0..used], grantor_name));
+        }
+
+        /// acl.c getid: blanks, then a name of letters, digits, `_` and
+        /// double-quoted runs (`""` is a quote), then blanks.
+        fn aclName(input: []const u8, at: *usize, out: *[64]u8, session: *const Session) Error!usize {
+            while (at.* < input.len and std.ascii.isWhitespace(input[at.*])) at.* += 1;
+            var len: usize = 0;
+            var quoted = false;
+            while (at.* < input.len) : (at.* += 1) {
+                const c = input[at.*];
+                if (!(quoted or std.ascii.isAlphanumeric(c) or c == '_' or c == '"')) break;
+                if (c == '"') {
+                    if (!quoted) {
+                        quoted = true;
+                        continue;
+                    }
+                    if (at.* + 1 >= input.len or input[at.* + 1] != '"') {
+                        quoted = false;
+                        continue;
+                    }
+                    at.* += 1;
+                }
+                if (len >= 63) {
+                    if (session.report) |report| _ = report.begin(error.InvalidName).message("identifier too long", .{}).detail("Identifier must be less than 64 characters.", .{}).state("42622");
+                    return error.InvalidName;
+                }
+                out[len] = input[at.*];
+                len += 1;
+            }
+            while (at.* < input.len and std.ascii.isWhitespace(input[at.*])) at.* += 1;
+            return len;
+        }
+
+        noinline fn missingRole(name: []const u8, session: *const Session) Error {
+            if (session.report) |report| _ = report.begin(error.UndefinedObject).message("role \"{s}\" does not exist", .{name});
+            return error.UndefinedObject;
+        }
+
+        /// pg_snapshot_in / txid_snapshot_in: the canonical text
+        /// (catalog_ids.canonicalSnapshot), longer ones out of line.
+        noinline fn snapshotIn(input: []const u8, session: *const Session) Error!V.Text {
+            var buffer: [4096]u8 = undefined;
+            const text = catalog_ids.canonicalSnapshot(input, &buffer) catch |err| return if (err == error.TextCapacity) error.ProgramLimitExceeded else err;
+            return textIn(text, session);
+        }
+
         /// An array writer whose result may outgrow a cell (value-heap
         /// lane): with a statement value region it writes there and
         /// finishArray keeps a result longer than a cell out of line;
         /// without one it is the inline writer (TextCapacity beyond).
+        /// int2vectorin / oidvectorin: whitespace-separated int2 (oid)
+        /// values; a one-dimensional array with lower bound 0 marked as a
+        /// vector. Each token's error is its element input's (int2in /
+        /// oidin) naming the token.
+        noinline fn vectorIn(oid: bool, input: []const u8, session: *const Session) Error!V.Cell {
+            const element_type: Type = if (oid) .oid else .int2;
+            var count: usize = 0;
+            var at: usize = 0;
+            while (true) {
+                while (at < input.len and isVectorSpace(input[at])) at += 1;
+                if (at == input.len) break;
+                const start = at;
+                while (at < input.len and !isVectorSpace(input[at])) at += 1;
+                const token = input[start..at];
+                // oidvectorin reads the digits (uint32in_subr) and goes on
+                // at the first other byte: "01XYZ" is 01 then "XYZ".
+                var end = token.len;
+                if (oid) {
+                    var digits: usize = 0;
+                    if (digits < token.len and (token[digits] == '-' or token[digits] == '+')) digits += 1;
+                    while (digits < token.len and token[digits] >= '0' and token[digits] <= '9') digits += 1;
+                    if (digits > 0 and digits < token.len and token[digits - 1] >= '0' and token[digits - 1] <= '9') end = digits;
+                }
+                var piece = token[0..end];
+                while (true) {
+                    _ = parse(element_type, -1, piece, session) catch |err| {
+                        if (session.report) |report| switch (err) {
+                            error.InvalidTextRepresentation => _ = report.begin(err).message("invalid input syntax for type {s}: \"{s}\"", .{ if (oid) "oid" else "smallint", piece }),
+                            error.NumericValueOutOfRange, error.IntegerOverflow => {
+                                _ = report.begin(error.NumericValueOutOfRange).message("value \"{s}\" is out of range for type {s}", .{ piece, if (oid) "oid" else "smallint" });
+                                return error.NumericValueOutOfRange;
+                            },
+                            else => {},
+                        };
+                        return if (err == error.IntegerOverflow) error.NumericValueOutOfRange else err;
+                    };
+                    count += 1;
+                    if (end == token.len) break;
+                    const rest = token[end..];
+                    piece = rest;
+                    end = token.len;
+                    _ = parse(element_type, -1, rest, session) catch |err| {
+                        if (session.report) |report| if (err == error.InvalidTextRepresentation) {
+                            _ = report.begin(err).message("invalid input syntax for type oid: \"{s}\"", .{rest});
+                        };
+                        return err;
+                    };
+                    count += 1;
+                    break;
+                }
+            }
+            var text: V.Text = .{};
+            var layout: array_module.Shape = .{ .element = types.dataTypeOf(element_type) };
+            if (count != 0) {
+                layout.ndim = 1;
+                layout.dims[0] = @intCast(count);
+                layout.lbounds[0] = 0;
+            }
+            var writer = try V.Arrays.Writer.begin(&text, &layout);
+            at = 0;
+            while (true) {
+                while (at < input.len and isVectorSpace(input[at])) at += 1;
+                if (at == input.len) break;
+                const start = at;
+                while (at < input.len and !isVectorSpace(input[at])) at += 1;
+                const token = input[start..at];
+                var end = token.len;
+                if (oid) {
+                    var digits: usize = 0;
+                    if (digits < token.len and (token[digits] == '-' or token[digits] == '+')) digits += 1;
+                    while (digits < token.len and token[digits] >= '0' and token[digits] <= '9') digits += 1;
+                    if (digits > 0 and digits < token.len) end = digits;
+                }
+                try writer.append(&(try parse(element_type, -1, token[0..end], session)));
+            }
+            try writer.finish(config.text_bytes);
+            array_module.markVector(text.bytes[0..text.len], true);
+            return .{ .array = text };
+        }
+
+        /// An array as an int2vector / oidvector: one dimension without
+        /// NULLs, renumbered from 0 ("array is not a valid oidvector").
+        pub fn toVector(cell: *const V.Cell, oid: bool, session: *const Session) Error!V.Cell {
+            const bytes = cell.array.slice();
+            if (array_module.isVector(bytes)) return cell.*;
+            const shape = V.Arrays.shape(bytes);
+            if (shape.ndim != 1 or shape.has_nulls) {
+                if (session.report) |report| _ = report.begin(error.InvalidParameterValue).message("array is not a valid {s}", .{if (oid) "oidvector" else "int2vector"});
+                return error.InvalidParameterValue;
+            }
+            var text: V.Text = .{};
+            var layout = shape;
+            layout.lbounds[0] = 0;
+            var writer = try V.Arrays.Writer.begin(&text, &layout);
+            var reader = V.Arrays.Reader.init(bytes);
+            var element: V.Cell = undefined;
+            while (reader.next(&element)) try writer.append(&element);
+            try writer.finish(config.text_bytes);
+            array_module.markVector(text.bytes[0..text.len], true);
+            return .{ .array = text };
+        }
+
+        fn isVectorSpace(byte: u8) bool {
+
+            return byte == ' ' or byte == '\t' or byte == '\n' or byte == '\r' or byte == '\x0b' or byte == '\x0c';
+        }
+
         pub fn arrayWriter(out: *V.Text, layout: *const array_module.Shape, session: *const Session) Error!V.Arrays.Writer {
+
             return V.Arrays.Writer.beginIn(out, layout, spillRegion(session));
         }
 
@@ -1636,13 +2311,18 @@ pub fn Io(comptime config: types.Config) type {
         }
 
         pub fn parse(ty: Type, typmod: i32, input: []const u8, session: *const Session) Error!V.Cell {
+            // A user base type reads its representation (round 4, ddl lane),
+            // or goes through its input function when the host has one
+            // (base_input; the typmod is the base type's OID).
+            if (types.userBaseType(ty)) return parseBase(ty, typmod, input, session);
             const cell: V.Cell = switch (ty) {
                 .int2, .int4, .int8 => .{ .integer = blk: {
                     const value = try expr.parseInteger(input, if (ty == .int2) .int4 else ty);
                     if (ty == .int2 and (value < -32768 or value > 32767)) return error.NumericValueOutOfRange;
                     break :blk value;
                 } },
-                .oid, .xid => .{ .integer = blk: {
+                .xid => .{ .integer = try catalog_ids.parseXid(input) },
+                .oid => .{ .integer = blk: {
                     const value = expr.parseInteger(input, .int8) catch |err| return if (err == error.IntegerOverflow) error.NumericValueOutOfRange else err;
                     // oidin accepts -2^31..2^32-1, negatives wrap.
                     if (value < -2147483648 or value > 4294967295) return error.NumericValueOutOfRange;
@@ -1667,7 +2347,7 @@ pub fn Io(comptime config: types.Config) type {
                     try character.validateText(input);
                     // An out-of-line input owns its bytes first (value-heap lane).
                     const owned = if (input.len > config.text_bytes) (try textIn(input, session)).slice() else input;
-                    return characterCell(owned, ty, typmod, .implicit);
+                    return characterCell(owned, ty, typmod, .implicit, spillRegion(session));
                 },
                 .uuid => .{ .uuid = try uuid.parse(input) },
                 .bytea => try byteaIn(input, session),
@@ -1676,11 +2356,12 @@ pub fn Io(comptime config: types.Config) type {
                 .money => .{ .money = try money.parse(input) },
                 .pg_lsn => .{ .pg_lsn = try catalog_ids.parseLsn(input) },
                 .xid8 => .{ .xid8 = try catalog_ids.parseXid8(input) },
-                .int4range, .int8range, .numrange, .daterange, .tsrange, .tstzrange, .ur_int2, .ur_int4, .ur_int8, .ur_numeric, .ur_float4, .ur_float8, .ur_text, .ur_varchar, .ur_bpchar, .ur_name, .ur_oid, .ur_date, .ur_timestamp, .ur_timestamptz, .ur_time, .ur_timetz, .ur_interval, .ur_uuid, .ur_inet, .ur_bit, .ur_varbit, .ur_bytea, .ur_money, .ur_macaddr => try RangeText.parse(ty, input, session),
+                .tid => .{ .tid = try catalog_ids.parseTid(input) },
+                .int4range, .int8range, .numrange, .daterange, .tsrange, .tstzrange, .ur_int2, .ur_int4, .ur_int8, .ur_numeric, .ur_float4, .ur_float8, .ur_text, .ur_varchar, .ur_bpchar, .ur_name, .ur_oid, .ur_date, .ur_timestamp, .ur_timestamptz, .ur_time, .ur_timetz, .ur_interval, .ur_uuid, .ur_inet, .ur_bit, .ur_varbit, .ur_bytea, .ur_money, .ur_macaddr, .ur_record, .ur_int4array => try RangeText.parse(ty, input, session),
                 .inet, .cidr => .{ .inet = try network.parse(input, ty == .cidr) },
                 .macaddr => .{ .macaddr = try network.parseMac(input) },
                 .macaddr8 => .{ .macaddr8 = try network.parseMac8(input) },
-                .int4multirange, .int8multirange, .nummultirange, .datemultirange, .tsmultirange, .tstzmultirange, .umr_int2, .umr_int4, .umr_int8, .umr_numeric, .umr_float4, .umr_float8, .umr_text, .umr_varchar, .umr_bpchar, .umr_name, .umr_oid, .umr_date, .umr_timestamp, .umr_timestamptz, .umr_time, .umr_timetz, .umr_interval, .umr_uuid, .umr_inet, .umr_bit, .umr_varbit, .umr_bytea, .umr_money, .umr_macaddr => return MultirangeText.parse(ty, input, session),
+                .int4multirange, .int8multirange, .nummultirange, .datemultirange, .tsmultirange, .tstzmultirange, .umr_int2, .umr_int4, .umr_int8, .umr_numeric, .umr_float4, .umr_float8, .umr_text, .umr_varchar, .umr_bpchar, .umr_name, .umr_oid, .umr_date, .umr_timestamp, .umr_timestamptz, .umr_time, .umr_timetz, .umr_interval, .umr_uuid, .umr_inet, .umr_bit, .umr_varbit, .umr_bytea, .umr_money, .umr_macaddr, .umr_record, .umr_int4array => return MultirangeText.parse(ty, input, session),
                 .lseg, .line, .path, .polygon, .circle => blk: {
                     var build: GeoBuild = undefined;
                     build.init(session);
@@ -1700,9 +2381,11 @@ pub fn Io(comptime config: types.Config) type {
                     if (session.xml_document) {
                         if (!xml.validDocument(input)) return xmlInputFailure(session, error.InvalidXmlDocument, input);
                     } else if (!xml.validContent(input)) return xmlInputFailure(session, error.InvalidXmlContent, input);
-                    break :blk .{ .xml = (try textCell(input)).text };
+                    // A document longer than a cell is out of line (value-heap lane).
+                    break :blk .{ .xml = try textIn(input, session) };
                 },
                 // jsonpath_in: the canonical text of the parsed path (B11).
+                .pg_snapshot, .txid_snapshot => .{ .text = try snapshotIn(input, session) },
                 .jsonpath => blk: {
                     const Paths = jsonpath.Engine(config);
                     var buffer: [config.text_bytes]u8 = undefined;
@@ -1719,15 +2402,19 @@ pub fn Io(comptime config: types.Config) type {
                     region.used += printed.len;
                     break :blk .{ .text = V.Text.fromValueBytes(printed) };
                 },
-                .regtype => .{ .regtype = types.regtypeInput(input) catch |err| blk: {
+                .regtype => .{ .regtype = (if (regtypeNameCheck(session, input)) |_| types.regtypeInput(input) else |hard| hard) catch |err| blk: {
                     // A user type name through the catalog hook (composite lane).
                     if (err != error.UndefinedObject) return err;
                     const hook = session.sequences orelse return err;
                     const lookup = hook.type_oid orelse return err;
-                    break :blk (try lookup(hook.ptr, input)) orelse return err;
+                    const found = lookup(hook.ptr, input) catch |lookup_err| {
+                        if (lookup_err != error.UndefinedObject) return lookup_err;
+                        return unknownType(input, session);
+                    };
+                    break :blk found orelse return unknownType(input, session);
                 } },
                 .regproc => .{ .regproc = (try routineOid(session, input, true)) orelse return error.UndefinedFunction },
-                .aclitem => return error.UnsupportedStatement,
+                .aclitem => try aclitemIn(input, session),
                 // void_in ignores its input.
                 .void => .{ .text = .{} },
                 // record_in: a named composite type's fields (the typmod
@@ -1751,9 +2438,18 @@ pub fn Io(comptime config: types.Config) type {
                     const text = try textIn(out.slice(), session);
                     break :blk if (ty == .tsvector) V.Cell{ .tsvector = text } else V.Cell{ .tsquery = text };
                 },
-                // array_in applies the typmod to every element itself.
-                _ => return ArrayText.parse(types.elementType(ty) orelse return error.UndefinedFunction, typmod, input, session),
+                .ub_int4, .ub_int8, .ub_text, .ub_bool => unreachable,
+                // int2vectorin / oidvectorin: elements separated by spaces.
+                _ => if ((typmod == ast.int2vector_typmod or typmod == ast.oidvector_typmod) and ty != comptime types.arrayType(.text).?)
+                    return vectorIn(typmod == ast.oidvector_typmod, input, session)
+                else if (typmod == ast.int2vector_typmod or typmod == ast.oidvector_typmod)
+                    // int2vector[] / oidvector[]: the vectors' text forms.
+                    return ArrayText.parse(.text, -1, input, session)
+                else
+                    // array_in applies the typmod to every element itself.
+                    return ArrayText.parse(types.elementType(ty) orelse return error.UndefinedFunction, typmod, input, session),
             };
+
             return applyTypmodIn(cell, ty, typmod, spillRegion(session));
         }
 
@@ -1853,25 +2549,100 @@ pub fn Io(comptime config: types.Config) type {
         /// -1 to the input function and then applies the explicit length
         /// coercion, so VARCHAR/CHAR truncate here instead of raising 22001.
         pub fn parseCast(ty: Type, typmod: i32, input: []const u8, session: *const Session) Error!V.Cell {
+            if (types.userBaseType(ty)) return parseBase(ty, typmod, input, session);
             // An enum's typmod is its type (domains lane).
             if (types.enumType(ty)) return parse(ty, typmod, input, session);
             if (ty == .varchar or ty == .bpchar) {
                 try character.validateText(input);
-                return characterCell(input, ty, typmod, .explicit);
+                return characterCell(input, ty, typmod, .explicit, spillRegion(session));
             }
             // interval_in reads a bare number in the typmod's last field.
             return applyTypmodExplicitIn(try parse(ty, if (ty == .interval) typmod else -1, input, session), ty, typmod, spillRegion(session));
         }
 
+        /// A user base value (or an array of them) of base type `typmod`:
+        /// the host's input function (DomainHook.base_input) when it has
+        /// one for that type, element by element for an array; else the
+        /// representation's input.
+        noinline fn parseBase(ty: Type, typmod: i32, input: []const u8, session: *const Session) Error!V.Cell {
+            const repr = types.userBaseReprType(ty);
+            const hook = session.domains orelse return parse(repr, -1, input, session);
+            const base_input = hook.base_input orelse return parse(repr, -1, input, session);
+            if (typmod <= 0) return parse(repr, -1, input, session);
+            const type_oid: u32 = @intCast(typmod);
+            if (!types.isArray(ty)) {
+                var cell: V.Cell = undefined;
+                if (try base_input(hook.ptr, type_oid, input, @ptrCast(&cell))) return cell;
+                return parse(repr, -1, input, session);
+            }
+            // array_in: every element through the element type's input.
+            const parsed = try parse(repr, -1, input, session);
+            if (parsed != .array) return parsed;
+            const bytes = parsed.array.slice();
+            const shape = V.Arrays.shape(bytes);
+            var out: V.Text = .{};
+            var writer = try arrayWriter(&out, &shape, session);
+            errdefer writer.discard();
+            var reader = V.Arrays.Reader.init(bytes);
+            var element: V.Cell = undefined;
+            while (reader.next(&element)) {
+                if (element == .null_value) {
+                    try writer.append(&element);
+                    continue;
+                }
+                var read: V.Cell = undefined;
+                if (!try base_input(hook.ptr, type_oid, element.text.slice(), @ptrCast(&read))) {
+                    writer.discard();
+                    return parsed;
+                }
+                try writer.append(&read);
+            }
+            try finishArray(&writer, session);
+            return .{ .array = out };
+        }
+
+        /// A cast to or from a user base type (round 4, ddl lane): the
+        /// binder allows only a user cast's relabeling (WITHOUT FUNCTION)
+        /// or I/O conversion. Values of one representation stay as they
+        /// are; between an integer and a float representation of one width
+        /// the bits are reinterpreted (binary coercion).
+        noinline fn castBase(cell: V.Cell, from: Type, to: Type, session: *const Session) Error!V.Cell {
+            const source = types.userBaseReprType(from);
+            const target = types.userBaseReprType(to);
+            if (source == target) return cell;
+            switch (cell) {
+                .integer => |value| {
+                    if (source == .int4 and target == .float4) return .{ .float4 = @bitCast(@as(i32, @truncate(value))) };
+                    if (source == .int8 and target == .float8) return .{ .float8 = @bitCast(value) };
+                },
+                .float4 => |value| if (source == .float4 and target == .int4) return .{ .integer = @as(i32, @bitCast(value)) },
+                .float8 => |value| if (source == .float8 and target == .int8) return .{ .integer = @as(i64, @bitCast(value)) },
+                else => {},
+            }
+            return cast(cell, source, target, -1, session);
+        }
+
         /// A CHAR(n)/VARCHAR(n) value of `bytes` coerced to `typmod`.
-        fn characterCell(bytes: []const u8, ty: Type, typmod: i32, mode: character.Mode) Error!V.Cell {
+        fn characterCell(bytes: []const u8, ty: Type, typmod: i32, mode: character.Mode, region: numeric.Region) Error!V.Cell {
             const shape = if (ty == .bpchar) try character.bpchar(bytes, typmod, mode) else try character.varchar(bytes, typmod, mode);
             // An out-of-line value that fits as it is stays out of line (value-heap lane).
             if (bytes.len > config.text_bytes and shape.pad == 0 and shape.keep == bytes.len) {
                 const text = V.Text.fromValueBytes(bytes);
                 return if (ty == .bpchar) .{ .bpchar = text } else .{ .text = text };
             }
-            if (shape.pad > config.text_bytes or shape.keep > config.text_bytes - shape.pad) return error.TextCapacity;
+            if (shape.pad > config.text_bytes or shape.keep > config.text_bytes - shape.pad) {
+                // A padded value longer than a cell (char(4096)) is built
+                // out of line in the statement's value region.
+                const values = region orelse return error.TextCapacity;
+                const total = shape.keep + shape.pad;
+                const area = values.available();
+                if (total > area.len) return error.TextCapacity;
+                @memcpy(area[0..shape.keep], bytes[0..shape.keep]);
+                @memset(area[shape.keep..total], ' ');
+                values.used += total;
+                const long = V.Text.fromValueBytes(area[0..total]);
+                return if (ty == .bpchar) .{ .bpchar = long } else .{ .text = long };
+            }
             var text: V.Text = .{ .len = shape.keep + shape.pad };
             @memcpy(text.bytes[0..shape.keep], bytes[0..shape.keep]);
             @memset(text.bytes[shape.keep..text.len], ' ');
@@ -1889,11 +2660,11 @@ pub fn Io(comptime config: types.Config) type {
             if (cell == .array) return ArrayText.applyTypmod(cell.array.slice(), types.elementType(ty) orelse return cell, typmod, true);
             return switch (ty) {
                 .varchar => switch (cell) {
-                    .text => |*value| characterCell(value.slice(), .varchar, typmod, .explicit),
+                    .text => |*value| characterCell(value.slice(), .varchar, typmod, .explicit, region),
                     else => cell,
                 },
                 .bpchar => switch (cell) {
-                    .bpchar => |*value| characterCell(value.slice(), .bpchar, typmod, .explicit),
+                    .bpchar => |*value| characterCell(value.slice(), .bpchar, typmod, .explicit, region),
                     else => cell,
                 },
                 .bit, .varbit => switch (cell) {
@@ -1924,11 +2695,11 @@ pub fn Io(comptime config: types.Config) type {
                     else => cell,
                 },
                 .varchar => switch (cell) {
-                    .text => |*value| try characterCell(value.slice(), .varchar, typmod, .implicit),
+                    .text => |*value| try characterCell(value.slice(), .varchar, typmod, .implicit, region),
                     else => cell,
                 },
                 .bpchar => switch (cell) {
-                    .bpchar => |*value| try characterCell(value.slice(), .bpchar, typmod, .implicit),
+                    .bpchar => |*value| try characterCell(value.slice(), .bpchar, typmod, .implicit, region),
                     else => cell,
                 },
                 .time => switch (cell) {
@@ -1991,6 +2762,13 @@ pub fn Io(comptime config: types.Config) type {
             return value;
         }
 
+        /// A json (text) operand a function or operator parses with
+        /// de-escaping (pg_parse_json with need_escapes): the error json_in
+        /// would report for it, with escapes checked.
+        pub fn jsonOperandFailure(session: *const Session, err: Error, input: []const u8) Error {
+            return jsonInputFailure(session, err, input, true);
+        }
+
         /// json_in / jsonb_in's 22P02 (json_errsave_error): one message
         /// for both types, with the lexer's detail where it is known.
         noinline fn jsonInputFailure(session: *const Session, err: Error, input: []const u8, escapes: bool) Error {
@@ -2023,7 +2801,11 @@ pub fn Io(comptime config: types.Config) type {
                     }
                 }
             }
-            _ = report.begin(err).message("invalid XML {s}", .{what});
+            // xml_errorHandler's DETAIL: libxml2's errors with their context.
+            var detail: [1024]u8 = undefined;
+            const described = xml.describeFailure(input, err == error.InvalidXmlDocument, false, &detail);
+            const builder = report.begin(err).message("invalid XML {s}", .{what});
+            if (described.len != 0) _ = builder.detail("{s}", .{described});
             return err;
         }
 
@@ -2048,9 +2830,23 @@ pub fn Io(comptime config: types.Config) type {
             return error.DatetimeFieldOverflow;
         }
 
+        /// float_overflow_error / float_underflow_error (22003).
+        pub noinline fn floatRangeFailure(session: *const Session, underflow: bool) Error {
+            const report = session.report orelse return error.NumericValueOutOfRange;
+            _ = report.begin(error.NumericValueOutOfRange).message("value out of range: {s}", .{if (underflow) "underflow" else "overflow"});
+            return error.NumericValueOutOfRange;
+        }
+
+        /// A float operator's range error: overflow when the raw result is
+        /// infinite, underflow when it is zero (division by zero is kept).
+        noinline fn floatOpFailure(session: *const Session, err: Error, raw: anytype) Error {
+            if (err != error.NumericValueOutOfRange) return err;
+            return floatRangeFailure(session, !float_text.isInf(raw));
+        }
+
         /// int84 / int42 ...: `smallint out of range` and its kin for the
         /// client (messages lane; off the cast's own frame).
-        noinline fn integerRangeFailure(session: *const Session, err: Error, to: Type) Error {
+        pub noinline fn integerRangeFailure(session: *const Session, err: Error, to: Type) Error {
             const report = session.report orelse return err;
             const text = switch (to) {
                 .int2 => "smallint out of range",
@@ -2083,9 +2879,23 @@ pub fn Io(comptime config: types.Config) type {
         /// grammar's and flattenJsonPathParseItem's).
         noinline fn jsonpathFailure(session: *const Session, err: Error, input: []const u8) Error {
             const report = session.report orelse return err;
-            if (err != error.Syntax and err != error.UnsupportedStatement) return err;
+            if (err == error.InvalidRegularExpression) {
+                if (jsonpath.Engine(config).regexReason(input)) |reason|
+                    _ = report.begin(err).message("invalid regular expression: {s}", .{reason.text()});
+                return err;
+            }
+            if (err != error.Syntax and err != error.UnsupportedStatement and err != error.UntranslatableCharacter) return err;
             const failure = jsonpath.Engine(config).diagnose(input);
+            if (err == error.UntranslatableCharacter and failure.message != .unsupported_unicode) return err;
             const what: []const u8 = switch (failure.message) {
+                .unsupported_unicode => {
+                    _ = report.begin(err).message("unsupported Unicode escape sequence", .{}).detail("\\u0000 cannot be converted to text.", .{});
+                    return err;
+                },
+                .surrogate_high, .surrogate_low => {
+                    _ = report.begin(err).message("invalid input syntax for type jsonpath", .{}).detail("Unicode {s} surrogate must {s} a high surrogate.", .{ if (failure.message == .surrogate_high) "high" else "low", if (failure.message == .surrogate_high) "not follow" else "follow" });
+                    return err;
+                },
                 .last_outside => {
                     _ = report.begin(err).message("LAST is allowed only in array subscripts", .{});
                     return err;
@@ -2113,7 +2923,6 @@ pub fn Io(comptime config: types.Config) type {
                 .unexpected_backslash => "unexpected end after backslash",
                 .invalid_unicode => "invalid Unicode escape sequence",
                 .invalid_hex => "invalid hexadecimal character sequence",
-                .unsupported_unicode => "unsupported Unicode escape sequence",
                 .unexpected_comment_end => "unexpected end of comment",
             };
             if (failure.at_end) {
@@ -2163,12 +2972,27 @@ pub fn Io(comptime config: types.Config) type {
         pub fn cast(cell: V.Cell, from: Type, to: Type, typmod: i32, session: *const Session) Error!V.Cell {
             if (cell == .null_value) return .null_value;
             if (from == to and typmod < 0) return cell;
+            if (types.userBaseType(from) or types.userBaseType(to)) {
+                // A string to a user base type: its input function (CoerceViaIO).
+                if (!types.userBaseType(from) and stringType(from) and cell == .text) return parseBase(to, typmod, cell.text.slice(), session);
+                return castBase(cell, from, to, session);
+            }
             if (cell == .pg_internal_char) {
                 if (to == .int4) return .{ .integer = @as(i8, @bitCast(cell.pg_internal_char)) };
-                if (to == .bpchar) return characterCell(&.{cell.pg_internal_char}, .bpchar, typmod, .explicit);
+                if (to == .bpchar) return characterCell(&.{cell.pg_internal_char}, .bpchar, typmod, .explicit, null);
                 if (!characterType(to)) return error.CannotCoerce;
                 var buffer: [4]u8 = undefined;
                 return cast(try textCell(try format(&cell, true, session, &buffer)), .text, to, typmod, session);
+            }
+            if (cell == .bytea and (to == .int2 or to == .int4 or to == .int8)) return byteaInteger(cell.bytea.slice(), to, session);
+            if (to == .bytea and cell == .integer and (from == .int2 or from == .int4 or from == .int8)) {
+                // int2send / int4send / int8send: big-endian, two's complement.
+                const width: usize = if (from == .int2) 2 else if (from == .int4) 4 else 8;
+                var bytes: [8]u8 = undefined;
+                std.mem.writeInt(u64, &bytes, @bitCast(cell.integer), .big);
+                var text: V.Text = .{};
+                try appendBytes(&text, bytes[8 - width ..]);
+                return .{ .bytea = text };
             }
             if (cell == .xml and to != .xml) {
                 // xml -> text is binary coercible: the stored text (a wide
@@ -2198,6 +3022,7 @@ pub fn Io(comptime config: types.Config) type {
                 return if (to == .regtype) .{ .regtype = oid } else .{ .regproc = oid };
             }
             if ((to == .regtype or to == .regproc) and cell == .text) return parse(to, -1, cell.text.slice(), session);
+            if (to == .aclitem and cell == .text) return aclitemIn(cell.text.slice(), session);
             if (cell == .array and types.isArray(to)) {
                 // record[] (records lane): elements convert to the composite
                 // type the typmod names (castRecord).
@@ -2223,7 +3048,7 @@ pub fn Io(comptime config: types.Config) type {
                 .aclitem => return error.UnsupportedStatement,
                 // void_in ignores its input (I/O conversion from a string).
                 .void => V.Cell{ .text = .{} },
-                .record, .enum_value => unreachable,
+                .record, .enum_value, .ub_int4, .ub_int8, .ub_text, .ub_bool => unreachable,
                 .pg_internal_char => switch (cell) {
                     .integer => |value| blk: {
                         if (value < -128 or value > 127) return error.NumericValueOutOfRange;
@@ -2240,6 +3065,8 @@ pub fn Io(comptime config: types.Config) type {
                     },
                     .boolean => |value| V.Cell{ .integer = @intFromBool(value) },
                     .numeric => |*value| blk: {
+                        // numeric_int2/4/8: NaN and infinities are 0A000.
+                        if (value.special != .finite) return specialIntegerFailure(session, value.special == .nan, to);
                         const range = integerRange(to);
                         break :blk V.Cell{ .integer = N.toInt(value, range.low, range.high) catch |err| return integerRangeFailure(session, if (err == error.NumericValueOutOfRange and to != .int2) error.IntegerOverflow else err, to) };
                     },
@@ -2251,20 +3078,21 @@ pub fn Io(comptime config: types.Config) type {
                         const range = integerRange(to);
                         break :blk V.Cell{ .integer = float_text.toInt(value, range.low, range.high) catch return integerRangeFailure(session, if (to == .int2) error.NumericValueOutOfRange else error.IntegerOverflow, to) };
                     },
-                    .text => |*value| try parse(to, -1, value.slice(), session),
+                    .text => |*value| parse(to, -1, value.slice(), session) catch |err| return fieldInputFailure(session, err, to, value.slice()),
                     // bittoint4 / bittoint8.
                     .bits => |*value| V.Cell{ .integer = try value.toInteger(if (to == .int4) 32 else 64) },
                     else => return error.CannotCoerce,
                 },
                 .oid, .xid => switch (cell) {
+                    .xid8 => |value| V.Cell{ .integer = @as(u32, @truncate(value)) },
                     .integer => |value| V.Cell{ .integer = if (from == .int4 and value < 0) value + 4294967296 else checkedInteger(value, .oid) catch |err| return integerRangeFailure(session, err, to) },
-                    .text => |*value| try parse(.oid, -1, value.slice(), session),
+.text => |*value| parse(.oid, -1, value.slice(), session) catch |err| return fieldInputFailure(session, err, to, value.slice()),
                     else => return error.CannotCoerce,
                 },
                 .boolean => switch (cell) {
                     .integer => |value| V.Cell{ .boolean = value != 0 },
                     .boolean => cell,
-                    .text => |*value| V.Cell{ .boolean = try expr.parseBoolean(value.slice()) },
+                    .text => |*value| parse(.boolean, -1, value.slice(), session) catch |err| return fieldInputFailure(session, err, .boolean, value.slice()),
                     else => return error.CannotCoerce,
                 },
                 .mysql_bigint_unsigned => switch (cell) {
@@ -2292,8 +3120,8 @@ pub fn Io(comptime config: types.Config) type {
                     .float4 => cell,
                     .float8 => |value| blk: {
                         const narrowed: f32 = @floatCast(value);
-                        if (float_text.isInf(narrowed) and !float_text.isInf(value)) return error.NumericValueOutOfRange;
-                        if (narrowed == 0 and value != 0) return error.NumericValueOutOfRange;
+                        if (float_text.isInf(narrowed) and !float_text.isInf(value)) return floatRangeFailure(session, false);
+                        if (narrowed == 0 and value != 0) return floatRangeFailure(session, true);
                         break :blk V.Cell{ .float4 = narrowed };
                     },
                     .text => |*value| try parse(.float4, -1, value.slice(), session),
@@ -2323,7 +3151,8 @@ pub fn Io(comptime config: types.Config) type {
                 },
                 .json => switch (cell) {
                     .text => |*value| blk: {
-                        if (from != .json) try J.validateJsonControlled(value.slice(), session.control);
+                        // json_in's 22P02 with its DETAIL and CONTEXT.
+                        if (from != .json) J.validateJsonControlled(value.slice(), session.control) catch |err| return jsonInputFailure(session, err, value.slice(), false);
                         break :blk cell;
                     },
                     .jsonb => blk: {
@@ -2345,7 +3174,7 @@ pub fn Io(comptime config: types.Config) type {
                     else => return error.CannotCoerce,
                 },
                 .timestamp => switch (cell) {
-                    .date => |value| V.Cell{ .timestamp = try temporal.dateToTimestamp(value) },
+                    .date => |value| V.Cell{ .timestamp = temporal.dateToTimestamp(value) catch |err| return dateOverflow(err, value, typmod, false) },
                     .timestamp => cell,
                     .timestamptz => |value| V.Cell{ .timestamp = if (temporal.finiteTimestamp(value)) temporal.toLocal(&session.zone, value) else value },
                     .text => |*value| try parse(.timestamp, -1, value.slice(), session),
@@ -2353,8 +3182,12 @@ pub fn Io(comptime config: types.Config) type {
                 },
                 .timestamptz => switch (cell) {
                     .date => |value| blk: {
-                        const local = try temporal.dateToTimestamp(value);
-                        break :blk V.Cell{ .timestamptz = if (temporal.finiteTimestamp(local)) try temporal.toUtc(&session.zone, local) else local };
+                        const local = temporal.dateToTimestamp(value) catch |err| return dateOverflow(err, value, typmod, true);
+                        if (!temporal.finiteTimestamp(local)) break :blk V.Cell{ .timestamptz = local };
+                        // date2timestamptz: the UTC instant must be in range too.
+                        const utc = try temporal.toUtc(&session.zone, local);
+                        if (!temporal.validTimestamp(utc)) return dateOverflow(error.DatetimeFieldOverflow, value, typmod, true);
+                        break :blk V.Cell{ .timestamptz = utc };
                     },
                     .timestamp => |value| V.Cell{ .timestamptz = if (temporal.finiteTimestamp(value)) try temporal.toUtc(&session.zone, value) else value },
                     .timestamptz => cell,
@@ -2394,7 +3227,10 @@ pub fn Io(comptime config: types.Config) type {
                     .timestamp => |value| if (temporal.finiteTimestamp(value)) V.Cell{ .time = time_of_day.ofTimestamp(value) } else @as(V.Cell, .null_value),
                     .timestamptz => |value| if (temporal.finiteTimestamp(value)) V.Cell{ .time = time_of_day.ofTimestamp(temporal.toLocal(&session.zone, value)) } else @as(V.Cell, .null_value),
                     // interval_time: "cannot convert infinite interval to time".
-                    .interval => |value| if (temporal.finiteInterval(value)) V.Cell{ .time = time_of_day.fromInterval(value) } else return error.DatetimeFieldOverflow,
+                    .interval => |value| if (temporal.finiteInterval(value)) V.Cell{ .time = time_of_day.fromInterval(value) } else {
+                        if (session.report) |report| _ = report.begin(error.DatetimeFieldOverflow).message("cannot convert infinite interval to time", .{});
+                        return error.DatetimeFieldOverflow;
+                    },
                     .text => |*value| try parse(.time, -1, value.slice(), session),
                     else => return error.CannotCoerce,
                 },
@@ -2411,8 +3247,8 @@ pub fn Io(comptime config: types.Config) type {
                     .text => |*value| try parse(.money, -1, value.slice(), session),
                     else => return error.CannotCoerce,
                 },
-                .pg_lsn, .xid8 => switch (cell) {
-                    .pg_lsn, .xid8 => cell,
+                .pg_lsn, .xid8, .tid => switch (cell) {
+                    .pg_lsn, .xid8, .tid => cell,
                     .text => |*value| try parse(to, -1, value.slice(), session),
                     else => return error.CannotCoerce,
                 },
@@ -2431,7 +3267,7 @@ pub fn Io(comptime config: types.Config) type {
                     .text => |*value| try parse(.cidr, -1, value.slice(), session),
                     else => return error.CannotCoerce,
                 },
-                .int4multirange, .int8multirange, .nummultirange, .datemultirange, .tsmultirange, .tstzmultirange, .umr_int2, .umr_int4, .umr_int8, .umr_numeric, .umr_float4, .umr_float8, .umr_text, .umr_varchar, .umr_bpchar, .umr_name, .umr_oid, .umr_date, .umr_timestamp, .umr_timestamptz, .umr_time, .umr_timetz, .umr_interval, .umr_uuid, .umr_inet, .umr_bit, .umr_varbit, .umr_bytea, .umr_money, .umr_macaddr => switch (cell) {
+                .int4multirange, .int8multirange, .nummultirange, .datemultirange, .tsmultirange, .tstzmultirange, .umr_int2, .umr_int4, .umr_int8, .umr_numeric, .umr_float4, .umr_float8, .umr_text, .umr_varchar, .umr_bpchar, .umr_name, .umr_oid, .umr_date, .umr_timestamp, .umr_timestamptz, .umr_time, .umr_timetz, .umr_interval, .umr_uuid, .umr_inet, .umr_bit, .umr_varbit, .umr_bytea, .umr_money, .umr_macaddr, .umr_record, .umr_int4array => switch (cell) {
                     .multirange => cell,
                     .range => try multirangeOf(&cell, to),
                     .text => |*value| try parse(to, -1, value.slice(), session),
@@ -2463,6 +3299,10 @@ pub fn Io(comptime config: types.Config) type {
                     .text => |*value| try parse(.jsonpath, -1, value.slice(), session),
                     else => return error.CannotCoerce,
                 },
+                .pg_snapshot, .txid_snapshot => switch (cell) {
+                    .text => |*value| if (from == .pg_snapshot or from == .txid_snapshot) cell else try parse(to, -1, value.slice(), session),
+                    else => return error.CannotCoerce,
+                },
                 .refcursor => switch (cell) {
                     .text => cell,
                     else => return error.CannotCoerce,
@@ -2485,7 +3325,7 @@ pub fn Io(comptime config: types.Config) type {
                     .text => |*value| try parse(to, -1, value.slice(), session),
                     else => if (@as(V.CellTag, cell) == V.cellTag(types.dataTypeOf(to))) cell else try geometryCast(&cell, to, session),
                 },
-                .int4range, .int8range, .numrange, .daterange, .tsrange, .tstzrange, .ur_int2, .ur_int4, .ur_int8, .ur_numeric, .ur_float4, .ur_float8, .ur_text, .ur_varchar, .ur_bpchar, .ur_name, .ur_oid, .ur_date, .ur_timestamp, .ur_timestamptz, .ur_time, .ur_timetz, .ur_interval, .ur_uuid, .ur_inet, .ur_bit, .ur_varbit, .ur_bytea, .ur_money, .ur_macaddr => switch (cell) {
+                .int4range, .int8range, .numrange, .daterange, .tsrange, .tstzrange, .ur_int2, .ur_int4, .ur_int8, .ur_numeric, .ur_float4, .ur_float8, .ur_text, .ur_varchar, .ur_bpchar, .ur_name, .ur_oid, .ur_date, .ur_timestamp, .ur_timestamptz, .ur_time, .ur_timetz, .ur_interval, .ur_uuid, .ur_inet, .ur_bit, .ur_varbit, .ur_bytea, .ur_money, .ur_macaddr, .ur_record, .ur_int4array => switch (cell) {
                     .range => cell,
                     .text => |*value| try parse(to, -1, value.slice(), session),
                     else => return error.CannotCoerce,
@@ -2532,14 +3372,21 @@ pub fn Io(comptime config: types.Config) type {
         /// both sides to the operator's type) and the datetime operators.
         pub fn arithmetic(op: ast.Op, left: *const V.Cell, right: *const V.Cell, result: Type, session: *const Session) Error!V.Cell {
             if (try timeArithmetic(op, left, right, session)) |cell| return cell;
-            if (try moneyArithmetic(op, left, right)) |cell| return cell;
-            if (try lsnArithmetic(op, left, right)) |cell| return cell;
-            if (left.* == .range and right.* == .range) return rangeArithmetic(op, left, right);
+            if (moneyArithmetic(op, left, right) catch |err| return moneyFailure(session, err)) |cell| return cell;
+            if (try lsnArithmetic(op, left, right, session)) |cell| return cell;
+            if (left.* == .range and right.* == .range) return rangeArithmetic(op, left, right) catch |err| {
+                // range_union / range_minus: 22000 for a gap.
+                if (err == error.DataException and (op == .add or op == .sub)) if (session.report) |report| {
+                    _ = report.begin(err).message("result of range {s} would not be contiguous", .{if (op == .add) "union" else "difference"});
+                };
+                return err;
+            };
             switch (left.*) {
+
                 .integer => |a| switch (right.*) {
                     .integer => |b| {
-                        const value = try expr.arithmetic(op, .int8, a, b);
-                        return .{ .integer = try checkedInteger(value, result) };
+                        const value = expr.arithmetic(op, .int8, a, b) catch |err| return integerRangeFailure(session, err, if (integral(result)) result else .int8);
+                        return .{ .integer = checkedInteger(value, result) catch |err| return integerRangeFailure(session, err, result) };
                     },
                     .date => |b| return .{ .date = try temporal.datePlusDays(b, a) },
                     else => {},
@@ -2559,20 +3406,20 @@ pub fn Io(comptime config: types.Config) type {
                 .float8 => |a| {
                     const b = right.float8;
                     return .{ .float8 = switch (op) {
-                        .add => try F8.add(a, b),
-                        .sub => try F8.sub(a, b),
-                        .mul => try F8.mul(a, b),
-                        .div => try F8.div(a, b),
+                        .add => F8.add(a, b) catch |err| return floatOpFailure(session, err, a + b),
+                        .sub => F8.sub(a, b) catch |err| return floatOpFailure(session, err, a - b),
+                        .mul => F8.mul(a, b) catch |err| return floatOpFailure(session, err, a * b),
+                        .div => F8.div(a, b) catch |err| return floatOpFailure(session, err, if (b == 0) 0 else a / b),
                         else => return error.UndefinedFunction,
                     } };
                 },
                 .float4 => |a| {
                     const b = right.float4;
                     return .{ .float4 = switch (op) {
-                        .add => try F4.add(a, b),
-                        .sub => try F4.sub(a, b),
-                        .mul => try F4.mul(a, b),
-                        .div => try F4.div(a, b),
+                        .add => F4.add(a, b) catch |err| return floatOpFailure(session, err, a + b),
+                        .sub => F4.sub(a, b) catch |err| return floatOpFailure(session, err, a - b),
+                        .mul => F4.mul(a, b) catch |err| return floatOpFailure(session, err, a * b),
+                        .div => F4.div(a, b) catch |err| return floatOpFailure(session, err, if (b == 0) 0 else a / b),
                         else => return error.UndefinedFunction,
                     } };
                 },
@@ -2599,7 +3446,14 @@ pub fn Io(comptime config: types.Config) type {
                 .interval => |a| switch (right.*) {
                     .time => |b| return .{ .time = time_of_day.plus(b, a, false) },
                     .timetz => |b| return .{ .timetz = .{ .us = time_of_day.plus(b.us, a, false), .zone = b.zone } },
-                    .interval => |b| return .{ .interval = try temporal.addIntervals(a, if (op == .sub) try temporal.negateInterval(b) else b) },
+                    // interval_pl / interval_mi (sum and avg too): "interval out
+                    // of range" (22008).
+                    .interval => |b| return .{ .interval = (if (op == .sub) temporal.subIntervals(a, b) else temporal.addIntervals(a, b)) catch |err| {
+                        if (err == error.DatetimeFieldOverflow) if (session.report) |report| {
+                            _ = report.begin(err).message("interval out of range", .{});
+                        };
+                        return err;
+                    } },
                     .timestamp => |b| return .{ .timestamp = try temporal.timestampPlus(b, a) },
                     .timestamptz => |b| return .{ .timestamptz = try temporal.timestamptzPlus(b, a, &session.zone) },
                     else => {},
@@ -2638,7 +3492,7 @@ pub fn Io(comptime config: types.Config) type {
         /// numeric and back (numeric_pg_lsn rounds to an integer): NaN bytes
         /// are 22023, an infinite result 0A000 and anything outside
         /// 0..2^64-1 is 22003.
-        fn lsnArithmetic(op: ast.Op, left: *const V.Cell, right: *const V.Cell) Error!?V.Cell {
+        fn lsnArithmetic(op: ast.Op, left: *const V.Cell, right: *const V.Cell, session: *const Session) Error!?V.Cell {
             if (left.* == .pg_lsn and right.* == .pg_lsn) {
                 if (op != .sub) return error.UndefinedFunction;
                 const a = try lsnNumeric(left.pg_lsn);
@@ -2650,15 +3504,23 @@ pub fn Io(comptime config: types.Config) type {
             if (!lsn_left and !lsn_right) return null;
             if (op != .add and !(op == .sub and lsn_left)) return error.UndefinedFunction;
             const bytes = if (lsn_left) &right.numeric else &left.numeric;
-            if (bytes.special == .nan) return error.InvalidParameterValue;
+            if (bytes.special == .nan) {
+                if (op == .add) return lsnFailure(session, error.InvalidParameterValue, "cannot add NaN to pg_lsn");
+                return lsnFailure(session, error.InvalidParameterValue, "cannot subtract NaN from pg_lsn");
+            }
             const position = try lsnNumeric(if (lsn_left) left.pg_lsn else right.pg_lsn);
             const sum = if (op == .add) try N.add(&position, bytes) else try N.sub(&position, bytes);
-            if (sum.special != .finite) return error.UnsupportedStatement;
+            if (sum.special != .finite) return lsnFailure(session, error.UnsupportedStatement, "cannot convert infinity to pg_lsn");
             const rounded = try N.round(&sum, 0);
-            if (rounded.long) return error.NumericValueOutOfRange;
+            if (rounded.long) return lsnFailure(session, error.NumericValueOutOfRange, "pg_lsn out of range");
             const raw = rounded.coef();
-            if ((rounded.negative and raw != 0) or raw > 0xffffffffffffffff) return error.NumericValueOutOfRange;
+            if ((rounded.negative and raw != 0) or raw > 0xffffffffffffffff) return lsnFailure(session, error.NumericValueOutOfRange, "pg_lsn out of range");
             return .{ .pg_lsn = @intCast(raw) };
+        }
+
+        noinline fn lsnFailure(session: *const Session, err: Error, comptime text: []const u8) Error {
+            if (session.report) |report| _ = report.begin(err).message(text, .{});
+            return err;
         }
 
         /// range + range (union), * (intersection) and - (difference).
@@ -2683,6 +3545,17 @@ pub fn Io(comptime config: types.Config) type {
 
         /// MONEY operators (cash.c): money +- money, money * / integer or
         /// float8, number * money and money / money (float8).
+        /// cash.c's overflow message (22003).
+        noinline fn moneyFailure(session: *const Session, err: Error) Error {
+            switch (err) {
+                error.NumericValueOutOfRange, error.IntegerOverflow => {
+                    if (session.report) |report| _ = report.begin(error.NumericValueOutOfRange).message("money out of range", .{});
+                    return error.NumericValueOutOfRange;
+                },
+                else => return err,
+            }
+        }
+
         fn moneyArithmetic(op: ast.Op, left: *const V.Cell, right: *const V.Cell) Error!?V.Cell {
             switch (left.*) {
                 .money => |a| switch (right.*) {
@@ -2801,7 +3674,17 @@ pub fn Io(comptime config: types.Config) type {
         /// `x AT TIME ZONE INTERVAL ...` (timestamp_izone, timetz_izone):
         /// the interval is the offset east of UTC; months or days are 22023.
         pub fn atZoneInterval(cell: *const V.Cell, span: temporal.Interval, session: *const Session) Error!V.Cell {
-            if (span.months != 0 or span.days != 0) return error.InvalidParameterValue;
+            if (span.months != 0 or span.days != 0) {
+                // timestamp_izone & co.: 22023 naming the interval.
+                if (session.report) |report| {
+                    var buffer: [128]u8 = undefined;
+                    const text = temporal.formatIntervalStyle(span, session.interval_style, &buffer);
+
+                    _ = report.begin(error.InvalidParameterValue).message("interval time zone \"{s}\" must {s}", .{ text, if (temporal.finiteInterval(span)) "not include months or days" else "be finite" });
+                }
+                return error.InvalidParameterValue;
+            }
+
             const east = @divTrunc(span.us, temporal.usecs_per_second);
             const shift = east * temporal.usecs_per_second;
             return switch (cell.*) {
@@ -2866,6 +3749,15 @@ pub fn Io(comptime config: types.Config) type {
             return resolveZone(name, session, zone);
         }
 
+        /// typenameTypeId's refusal (regtypein).
+        noinline fn unknownType(name: []const u8, session: *const Session) Error {
+            const err = error.UndefinedObject;
+            if (session.report) |report| if (!report.describes(err)) {
+                _ = report.begin(err).message("type \"{s}\" does not exist", .{std.mem.trim(u8, name, " \t\r\n")});
+            };
+            return err;
+        }
+
         /// timestamp_zone's refusal of a zone name, spelled as given.
         noinline fn unknownZone(name: []const u8, session: *const Session) Error {
             const err = error.InvalidParameterValue;
@@ -2874,3 +3766,7 @@ pub fn Io(comptime config: types.Config) type {
         }
     };
 }
+
+/// One pg_partition_tree row (round 2 partitioning lane): relid,
+/// parentrelid (0: NULL), isleaf, level.
+pub const PartitionTreeRow = struct { relid: u32, parent: u32, leaf: bool, level: u32 };

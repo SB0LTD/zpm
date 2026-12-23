@@ -63,7 +63,17 @@ fn publicSelect(view: View) bool {
     return switch (view) {
         .pg_authid, .pg_largeobject, .pg_subscription, .sql_parts, .transforms, ._pg_foreign_data_wrappers,
         ._pg_foreign_servers, ._pg_foreign_table_columns, ._pg_foreign_tables, ._pg_user_mappings => false,
+        .pg_aios, .pg_backend_memory_contexts, .pg_shmem_allocations, .pg_shmem_allocations_numa => false,
         else => true,
+    };
+}
+
+/// System views system_views.sql grants SELECT to pg_read_all_stats
+/// instead of PUBLIC.
+fn statsOnly(view: View) bool {
+    return switch (view) {
+        .pg_aios, .pg_backend_memory_contexts, .pg_shmem_allocations, .pg_shmem_allocations_numa => true,
+        else => false,
     };
 }
 
@@ -115,6 +125,25 @@ pub fn Rows(comptime config: types.Config) type {
                 .relations = relations[0..count],
             };
             return context.run(view);
+        }
+
+        /// pg_relation_is_updatable / pg_column_is_updatable: the event
+        /// bits of relation `oid` (`column` an attnum, 0 for all).
+        pub fn relationUpdatable(db: anytype, session: *const value.Session, snap: Snapshot, pool: *A.Pool, oid: u32, triggers: bool, column: usize) u8 {
+            var relations: [K.relation_rows]K.Found = undefined;
+            const count = db.catalog.visibleRelations(snap, &relations);
+            var context: Context(@TypeOf(db)) = .{
+                .db = db,
+                .session = session,
+                .snap = snap,
+                .pool = pool,
+                .scope = db.catalogScope(session, snap, pool),
+                .sink = undefined,
+                .role = session.role,
+                .database = session.database,
+                .relations = relations[0..count],
+            };
+            return context.relationUpdatable(oid, triggers, column);
         }
 
         fn int(number: i64) Cell {
@@ -359,7 +388,7 @@ pub fn Rows(comptime config: types.Config) type {
                 }
 
                 fn seesSystemRelation(self: *const Self, view: View) bool {
-                    return self.superuser() or self.hasRole(CO.bootstrap_role) or publicSelect(view);
+                    return self.superuser() or self.hasRole(CO.bootstrap_role) or publicSelect(view) or (statsOnly(view) and self.hasRole(CO.role_pg_read_all_stats));
                 }
 
                 // ---- namespaces ---------------------------------------------
@@ -838,28 +867,55 @@ pub fn Rows(comptime config: types.Config) type {
                     return false;
                 }
 
-                /// pg_relation_is_updatable(oid, false): a view's events are
-                /// those of its unconditional DO INSTEAD rules, plus, when it
-                /// is automatically updatable (view_query_is_auto_updatable),
-                /// the events its base relation supports (INSERT and UPDATE
-                /// need an updatable column). E(v) = R(v) | (A(v) & E(base)),
-                /// folded down the chain of base views without recursion.
+                /// pg_relation_is_updatable(oid, false): relation_is_updatable
+                /// over every column, the columns a view passes down to its
+                /// base view decide that level's INSERT and UPDATE.
                 fn updatableEvents(self: *Self, table: *const S.Table) u8 {
-                    if (table.relkind == 'r' or table.relkind == 'p') return all_events;
-                    if (table.relkind != 'v') return 0;
+                    return self.relationUpdatable(table.oid, false, 0);
+                }
+
+                /// relation_is_updatable (rewriteHandler.c) of relation `oid`:
+                /// unconditional DO INSTEAD rules, INSTEAD OF triggers when
+                /// `triggers`, and an automatically updatable view's base
+                /// events (INSERT and UPDATE need an updatable column among
+                /// those looked at: `column`, an attnum, 0 for all), folded
+                /// down the chain of base views; 0 for no relation.
+                fn relationUpdatable(self: *Self, oid: u32, with_triggers: bool, column: usize) u8 {
+                    var current = self.visibleTable(oid) orelse return 0;
+                    const Columns = std.StaticBitSet(config.columns);
+                    var include: Columns = .empty;
+                    var limited = column != 0;
+                    if (limited) {
+                        if (column > config.columns) return 0;
+                        include.set(column - 1);
+                    }
                     var events: u8 = 0;
                     var mask: u8 = all_events;
-                    var current = table;
                     for (0..config.tables) |_| {
-                        events |= mask & self.ruleEvents(current);
-                        const shape = self.autoUpdatable(current) orelse break;
-                        if (!shape.columns) mask &= event_delete;
-                        const base = self.visibleTable(shape.base) orelse break;
-                        if (base.relkind == 'r' or base.relkind == 'p') {
-                            events |= mask;
-                            break;
+                        if (current.relkind == 'r' or current.relkind == 'p') return events | mask;
+                        var own = self.ruleEvents(current);
+                        if (own != all_events and with_triggers) {
+                            if (self.insteadTrigger(current, trigger_insert)) own |= event_insert;
+                            if (self.insteadTrigger(current, trigger_update)) own |= event_update;
+                            if (self.insteadTrigger(current, trigger_delete)) own |= event_delete;
                         }
-                        if (base.relkind != 'v') break;
+                        events |= mask & own;
+                        if (own == all_events or current.relkind != 'v') return events;
+                        const shape = self.autoUpdatable(current) orelse return events;
+                        var updatable: Columns = .empty;
+                        for (0..@min(current.column_count, config.columns)) |index| {
+                            if (shape.plain[index] and (!limited or include.isSet(index))) updatable.set(index);
+                        }
+                        mask &= if (updatable.count() == 0) event_delete else all_events;
+                        const base = self.visibleTable(shape.base) orelse return events;
+                        // adjust_view_column_set: the base columns of the
+                        // updatable ones.
+                        include = .empty;
+                        var iterator = updatable.iterator(.{});
+                        while (iterator.next()) |index| {
+                            if (shape.source[index] != no_source) include.set(shape.source[index]);
+                        }
+                        limited = true;
                         current = base;
                     }
                     return events;
@@ -881,7 +937,10 @@ pub fn Rows(comptime config: types.Config) type {
                     return events;
                 }
 
-                const AutoShape = struct { base: u32, columns: bool, plain: [config.columns]bool };
+                /// `source`: the base column a plain view column reads
+                /// (adjust_view_column_set), no_source otherwise.
+                const AutoShape = struct { base: u32, columns: bool, plain: [config.columns]bool, source: [config.columns]u16 = @splat(no_source) };
+                const no_source: u16 = 0xffff;
 
                 /// view_query_is_auto_updatable over the stored definition,
                 /// parsed into the statement pool above its live nodes.
@@ -907,7 +966,7 @@ pub fn Rows(comptime config: types.Config) type {
                     if (item.query != ast.none or item.function != ast.none or item.join != .first or item.sample_method != 0 or item.column_aliases != ast.none) return null;
                     for (q.targets[0..q.count]) |target| {
                         if (target.star) continue;
-                        if (contains(pool, target.expr, .aggregate) or containsWindow(pool, target.expr)) return null;
+                        if (contains(pool, target.expr, .aggregate) or containsWindow(pool, target.expr) or containsSetCall(pool, source, target.expr)) return null;
                     }
                     var schema_buffer: [256]u8 = undefined;
                     var name_buffer: [256]u8 = undefined;
@@ -919,15 +978,29 @@ pub fn Rows(comptime config: types.Config) type {
                     var count: usize = 0;
                     for (q.targets[0..q.count]) |target| {
                         if (target.star) {
-                            for (0..base.column_count) |_| {
-                                if (count < config.columns) shape.plain[count] = true;
+                            for (0..base.column_count) |position| {
+                                if (count < config.columns) {
+                                    shape.plain[count] = true;
+                                    shape.source[count] = @intCast(position);
+                                }
                                 count += 1;
                             }
                             continue;
                         }
                         const node = &pool.nodes[target.expr];
                         const plain = node.kind == .column and !node.star;
-                        if (count < config.columns) shape.plain[count] = plain;
+                        if (count < config.columns) {
+                            if (plain) {
+                                var column_buffer: [256]u8 = undefined;
+                                const wanted = identifier(source, node.name, &column_buffer);
+                                for (base.columns[0..base.column_count], 0..) |*column, position| {
+                                    if (types.same(column.name.slice(), wanted)) shape.source[count] = @intCast(position);
+                                }
+                            }
+                            // view_cols_are_auto_updatable: a Var of a user
+                            // column (a system column such as ctid is not).
+                            shape.plain[count] = plain and shape.source[count] != no_source;
+                        }
                         count += 1;
                     }
                     for (shape.plain[0..@min(count, config.columns)]) |plain| shape.columns = shape.columns or plain;
@@ -952,6 +1025,22 @@ pub fn Rows(comptime config: types.Config) type {
                     for ([_]u16{ node.a, node.b, node.c }) |child| {
                         var item = child;
                         while (item != ast.none) : (item = pool.nodes[item].next) if (contains(pool, item, kind)) return true;
+                    }
+                    return false;
+                }
+
+                fn containsSetCall(pool: *const A.Pool, source: []const u8, id: u16) bool {
+                    if (id == ast.none) return false;
+                    const node = &pool.nodes[id];
+                    if (node.kind == .scalar_subquery or node.kind == .exists_subquery or node.kind == .in_subquery) return false;
+                    if (ast.selectSetCall(node)) return true;
+                    if (node.kind == .function and node.func == .none and node.name.len != 0) {
+                        var buffer: [256]u8 = undefined;
+                        if (ast.setReturningName(identifier(source, node.name, &buffer))) return true;
+                    }
+                    for ([_]u16{ node.a, node.b, node.c }) |child| {
+                        var item = child;
+                        while (item != ast.none) : (item = pool.nodes[item].next) if (containsSetCall(pool, source, item)) return true;
                     }
                     return false;
                 }
@@ -1028,17 +1117,10 @@ pub fn Rows(comptime config: types.Config) type {
                             else => continue,
                         }
                         if (!self.seesColumns(table)) continue;
-                        // pg_column_is_updatable: an INSTEAD UPDATE rule, or a
-                        // plain column of an automatically updatable view
-                        // whose base supports UPDATE.
-                        var shape: ?AutoShape = null;
-                        var view_update = false;
-                        var rule_update = false;
-                        if (table.relkind == 'v') {
-                            shape = self.autoUpdatable(table);
-                            rule_update = self.ruleEvents(table) & event_update != 0;
-                            view_update = self.updatableEvents(table) & event_update != 0;
-                        }
+                        // pg_column_is_updatable(oid, attnum, false): the
+                        // column's relation supports UPDATE and DELETE
+                        // (REQ_EVENTS), through rules or automatic updating
+                        // down the chain of base views.
                         var keys: [config.columns]S.ColumnNumber = undefined;
                         const primary = primaryColumns(table, &keys);
                         const schema = self.namespaceName(table.namespace);
@@ -1066,7 +1148,7 @@ pub fn Rows(comptime config: types.Config) type {
                                 .seq_index = if (identity != 0) self.identitySequence(table.oid, index) else null,
                                 .is_generated = kind == .generated,
                                 .generated = if (kind == .generated) try self.db.columnExpressionText(&self.scope, table, column) else .null_value,
-                                .updatable = if (table.relkind == 'v') rule_update or (view_update and if (shape) |known| known.plain[index] else false) else true,
+                                .updatable = table.relkind != 'v' or self.relationUpdatable(table.oid, false, index + 1) & (event_update | event_delete) == event_update | event_delete,
                             });
                         }
                     }
@@ -1205,11 +1287,8 @@ pub fn Rows(comptime config: types.Config) type {
                             if (c.kind != .domain_constraint or c.target != o.oid or !O.visible(c, self.snap)) continue;
                             if (c.flags & CO.domain_constraint_not_null != 0) continue;
                             var clause: [O.text_capacity + 2]u8 = undefined;
-                            const expression = c.textSlice();
-                            clause[0] = '(';
-                            @memcpy(clause[1..][0..expression.len], expression);
-                            clause[expression.len + 1] = ')';
-                            try self.checkRow(self.namespaceName(o.target), c.name.slice(), clause[0 .. expression.len + 2]);
+                            const length = try @typeInfo(Db).pointer.child.domainCheckClause(c.textSlice(), &clause);
+                            try self.checkRow(self.namespaceName(o.target), c.name.slice(), clause[0..length]);
                         }
                     }
                     for (self.relations) |found| {
@@ -1551,6 +1630,10 @@ pub fn Rows(comptime config: types.Config) type {
 
                 fn systemAcl(view: View, out: *[2]AclEntry) []const AclEntry {
                     out[0] = .{ .grantor = CO.bootstrap_role, .grantee = CO.bootstrap_role, .flags = CO.table_privileges, .options = 0 };
+                    if (statsOnly(view)) {
+                        out[1] = .{ .grantor = CO.bootstrap_role, .grantee = CO.role_pg_read_all_stats, .flags = CO.priv_select, .options = 0 };
+                        return out[0..2];
+                    }
                     if (!publicSelect(view)) return out[0..1];
                     out[1] = .{ .grantor = CO.bootstrap_role, .grantee = CO.public_role, .flags = CO.priv_select, .options = 0 };
                     return out[0..2];
@@ -1719,7 +1802,7 @@ pub fn Rows(comptime config: types.Config) type {
                     const routine = &self.db.objects.routines[position];
                     if (!routine.live or !routine.stamp.visible(self.snap)) return null;
                     return .{ .oid = routine.oid, .name = routine.name.slice(), .namespace = routine.namespace, .owner = routine.owner,
-                        .kind = routine.kind, .language = if (routine.language == 0) catalog.sql_language_oid else if (routine.language == 3) operator_catalog.internal_language_oid else catalog.plpgsql_language_oid,
+                        .kind = routine.kind, .language = if (routine.language == 0) catalog.sql_language_oid else if (routine.language == 3) operator_catalog.internal_language_oid else if (config.regress_helpers and routine.language == routine_catalog.regress_language) 13 else catalog.plpgsql_language_oid,
                         .volatility = routine.volatility, .strict = routine.strict, .result = routine.return_oid,
                         .source = routine.body.slice(), .definer = routine.security_definer, .user = routine };
                 }
@@ -1809,6 +1892,7 @@ pub fn Rows(comptime config: types.Config) type {
                     return switch (oid) {
                         routine_catalog.void_oid => "void",
                         routine_catalog.trigger_oid => "trigger",
+                        routine_catalog.event_trigger_oid => "event_trigger",
                         2249 => "record",
                         else => "-",
                     };
@@ -2843,7 +2927,7 @@ pub fn Rows(comptime config: types.Config) type {
                         try self.add(&.{
                             int(o.oid), .null_value, try self.catalogName(), try self.text(o.name.slice()), try self.catalogName(), try self.text(wrapper),
                             if (o.flags & CO.server_type != 0) try self.text(o.usingText()) else .null_value,
-                            if (o.flags & CO.server_version != 0) try self.text(o.checkText()) else .null_value,
+                            if (o.flags & CO.server_version != 0) try self.text(o.serverVersionText()) else .null_value,
                             try self.text(self.roleName(o.owner)),
                         });
                     }
@@ -2859,7 +2943,7 @@ pub fn Rows(comptime config: types.Config) type {
                         try self.add(&.{
                             try self.catalogName(), try self.text(o.name.slice()), try self.catalogName(), try self.text(wrapper),
                             if (o.flags & CO.server_type != 0) try self.text(o.usingText()) else .null_value,
-                            if (o.flags & CO.server_version != 0) try self.text(o.checkText()) else .null_value,
+                            if (o.flags & CO.server_version != 0) try self.text(o.serverVersionText()) else .null_value,
                             try self.text(self.roleName(o.owner)),
                         });
                     }

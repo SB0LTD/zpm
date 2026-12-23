@@ -78,9 +78,10 @@ pub fn hasRowType(relkind: u8) bool {
 
 /// The composite field a table column contributes to its row type.
 pub fn columnField(column: anytype) catalog_objects.CompositeField {
-    if (column.data_type == .record) return .{ .name = column.name.slice(), .oid = types.recordTypeOid(column.typmod), .typmod = -1 };
-    if (types.elementData(column.data_type) == .record) return .{ .name = column.name.slice(), .oid = types.record_array_oid, .typmod = column.typmod };
-    return .{ .name = column.name.slice(), .oid = types.typeOid(column.data_type), .typmod = column.typmod };
+    const domain: u32 = if (@hasField(@TypeOf(column.*), "domain")) column.domain else 0;
+    if (column.data_type == .record) return .{ .name = column.name.slice(), .oid = types.recordTypeOid(column.typmod), .typmod = -1, .domain = domain };
+    if (types.elementData(column.data_type) == .record) return .{ .name = column.name.slice(), .oid = types.record_array_oid, .typmod = column.typmod, .domain = domain };
+    return .{ .name = column.name.slice(), .oid = types.typeOid(column.data_type), .typmod = column.typmod, .domain = domain };
 }
 
 /// The fields of a row type: a composite type's catalog bytes or a
@@ -118,6 +119,16 @@ pub fn writeLayout(columns: anytype, out: []u8) Error![]const u8 {
         const field = columnField(column);
         const length = 1 + field.name.len + 8;
         if (field.name.len > 255 or length > out.len - used) return error.TextCapacity;
+        // Layout buffers hold every column at its longest name; a domain
+        // prefix that would not fit is left out (its column then reads as
+        // its value type, without the domain's checks).
+        const prefix: usize = if (field.domain != 0 and catalog_objects.composite_domain_prefix + length <= out.len - used) catalog_objects.composite_domain_prefix else 0;
+        if (prefix != 0) {
+            // A domain column's prefix entry (catalog_objects.CompositeField).
+            out[used] = 0;
+            for (0..4) |byte| out[used + 1 + byte] = @truncate(field.domain >> @intCast(byte * 8));
+            used += prefix;
+        }
         const encoded = out[used..][0..length];
         encoded[0] = @intCast(field.name.len);
         @memcpy(encoded[1..][0..field.name.len], field.name);

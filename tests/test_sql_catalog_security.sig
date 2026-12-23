@@ -123,6 +123,20 @@ fn rejects(source: []const u8, wanted: anyerror, probe: []const u8, unchanged: [
     try check(db.usage().transactions == 0 and db.usage().pending_versions == 0 and db.usage().table_locks == 0);
 }
 
+/// The statement fails with `wanted` and PostgreSQL's message.
+fn failsMessage(source: []const u8, wanted: anyerror, message: []const u8) !void {
+    var result: DB.Result = .{};
+    if (db.execute(source, &result)) |_| {
+        std.debug.print("accepted: {s}\n", .{source});
+        return error.InvalidStatementAccepted;
+    } else |err| {
+        if (err != wanted) std.debug.print("{s}: {s} (wanted {s})\n", .{ source, @errorName(err), @errorName(wanted) });
+        try check(err == wanted);
+        const got = if (db.errorReport(err)) |report| report.text(.message) else "";
+        try same(got, message);
+    }
+}
+
 /// The statement fails with `wanted` (no state probe).
 fn fails(source: []const u8, wanted: anyerror) !void {
     var result: DB.Result = .{};
@@ -251,7 +265,120 @@ fn roleOid(name: []const u8) !u32 {
     return std.fmt.parseInt(u32, text, 10);
 }
 
+/// Materialized views of roles other than superusers (viewsdml #464 and
+/// security #458 together): CREATE on the schema suffices, the query runs
+/// with the creator's privileges (a relation it cannot read is refused at
+/// CREATE and at REFRESH), and readers granted SELECT on the materialized
+/// view see its rows without any right on the relations under it.
+fn ownedMaterializedViews() !void {
+    try run("CREATE SCHEMA pm_schema");
+    try run("GRANT ALL ON SCHEMA pm_schema TO public");
+    try run("CREATE ROLE pm_owner");
+    try run("CREATE ROLE pm_reader");
+    try run("CREATE TABLE pm_schema.pm_secret (a INTEGER, b TEXT)");
+    try run("INSERT INTO pm_schema.pm_secret VALUES (1, 'x')");
+    try as("pm_owner");
+    try run("CREATE TABLE pm_schema.pm_base (a INTEGER, b TEXT)");
+    try run("INSERT INTO pm_schema.pm_base VALUES (1, 'one'), (2, 'two'), (3, 'three')");
+    try run("CREATE MATERIALIZED VIEW pm_schema.pm1 AS SELECT a, b FROM pm_schema.pm_base WHERE a > 1");
+    try expect("SELECT a FROM pm_schema.pm1 ORDER BY a", "2;3");
+    try failsMessage("CREATE MATERIALIZED VIEW pm_schema.pm_steal AS SELECT * FROM pm_schema.pm_secret", error.InsufficientPrivilege, "permission denied for table pm_secret");
+    try run("CREATE MATERIALIZED VIEW pm_schema.pm_empty AS SELECT * FROM pm_schema.pm_base WITH NO DATA");
+    try run("GRANT SELECT ON pm_schema.pm1 TO pm_reader");
+    try as("pm_reader");
+    try failsMessage("SELECT * FROM pm_schema.pm_base", error.InsufficientPrivilege, "permission denied for table pm_base");
+    try expect("SELECT a FROM pm_schema.pm1 ORDER BY a", "2;3");
+    // REFRESH runs the query as the owner and sees the owner's new rows.
+    try as("pm_owner");
+    try run("INSERT INTO pm_schema.pm_base VALUES (4, 'four')");
+    try run("REFRESH MATERIALIZED VIEW pm_schema.pm1");
+    try run("REFRESH MATERIALIZED VIEW pm_schema.pm_empty");
+    try expect("SELECT count(*) FROM pm_schema.pm_empty", "4");
+    try as("pm_reader");
+    try expect("SELECT a FROM pm_schema.pm1 ORDER BY a", "2;3;4");
+    try as("ramsql");
+    try run("DROP SCHEMA pm_schema CASCADE");
+    try run("DROP ROLE pm_owner");
+    try run("DROP ROLE pm_reader");
+}
+
 /// SET ROLE as the session's setting (RESET ROLE for the bootstrap user).
+/// Views of roles other than superusers: CREATE on the schema suffices;
+/// a view reads its relations with its owner's privileges and row
+/// security (security_invoker: the reader's).
+fn ownedViews() !void {
+    try run("CREATE SCHEMA pv_schema");
+    try run("GRANT ALL ON SCHEMA pv_schema TO public");
+    try run("CREATE ROLE pv_owner");
+    try run("CREATE ROLE pv_reader");
+    try run("CREATE TABLE pv_schema.pv_secret (a INTEGER, b TEXT)");
+    try run("INSERT INTO pv_schema.pv_secret VALUES (1, 'x'), (2, 'y')");
+    try as("pv_owner");
+    try run("CREATE TABLE pv_schema.pv_base (a INTEGER, b TEXT)");
+    try run("INSERT INTO pv_schema.pv_base VALUES (1, 'one'), (2, 'two'), (3, 'three')");
+    try run("CREATE VIEW pv_schema.pv1 AS SELECT * FROM pv_schema.pv_base");
+    try run("CREATE VIEW pv_schema.pv2 WITH (security_barrier) AS SELECT * FROM pv_schema.pv_base WHERE a > 1 WITH CHECK OPTION");
+    try run("CREATE VIEW pv_schema.pv_inv WITH (security_invoker) AS SELECT * FROM pv_schema.pv_base");
+    // A view over a relation its owner cannot read is refused when used.
+    try run("CREATE VIEW pv_schema.pv_steal AS SELECT * FROM pv_schema.pv_secret");
+    try failsMessage("SELECT * FROM pv_schema.pv_steal", error.InsufficientPrivilege, "permission denied for table pv_secret");
+    try run("GRANT SELECT ON pv_schema.pv1, pv_schema.pv2, pv_schema.pv_inv, pv_schema.pv_steal TO pv_reader");
+    try as("pv_reader");
+    try failsMessage("SELECT * FROM pv_schema.pv_base", error.InsufficientPrivilege, "permission denied for table pv_base");
+    try expect("SELECT a FROM pv_schema.pv1 ORDER BY a", "1;2;3");
+    try expect("SELECT a FROM pv_schema.pv2 ORDER BY a", "2;3");
+    try failsMessage("SELECT * FROM pv_schema.pv_inv", error.InsufficientPrivilege, "permission denied for table pv_base");
+    try failsMessage("SELECT * FROM pv_schema.pv_steal", error.InsufficientPrivilege, "permission denied for table pv_secret");
+    // Row security through the view applies to its owner (FORCE: the
+    // owner too), through a security_invoker view to the reader.
+    try as("pv_owner");
+    try run("GRANT SELECT ON pv_schema.pv_base TO pv_reader");
+    try run("ALTER TABLE pv_schema.pv_base ENABLE ROW LEVEL SECURITY");
+    try run("CREATE POLICY pv_p ON pv_schema.pv_base USING (b = current_user OR a = 1)");
+    try as("pv_reader");
+    try expect("SELECT a FROM pv_schema.pv1 ORDER BY a", "1;2;3");
+    try expect("SELECT a FROM pv_schema.pv_inv ORDER BY a", "1");
+    try as("pv_owner");
+    try run("ALTER TABLE pv_schema.pv_base FORCE ROW LEVEL SECURITY");
+    try as("pv_reader");
+    try expect("SELECT a FROM pv_schema.pv1 ORDER BY a", "1");
+    try as("ramsql");
+    try run("DROP SCHEMA pv_schema CASCADE");
+    try run("DROP ROLE pv_owner");
+    try run("DROP ROLE pv_reader");
+}
+
+/// ExecBuildSlotPartitionKeyDescription (insert.sql key_desc): the
+/// failing row's key is shown only to a role that may SELECT the table
+/// or every key column; never for an expression key.
+fn partitionKeyDescription() !void {
+    try run("CREATE ROLE kd_user");
+    try run("CREATE TABLE kd (a INTEGER, b INTEGER) PARTITION BY LIST ((a + 0))");
+    try run("CREATE TABLE kd_1 PARTITION OF kd FOR VALUES IN (1) PARTITION BY RANGE (b)");
+    try run("GRANT SELECT (a) ON kd_1 TO kd_user");
+    try run("GRANT INSERT ON kd TO kd_user");
+    try as("kd_user");
+    try keyDetail("INSERT INTO kd VALUES (1, 1)", "no partition of relation \"kd_1\" found for row", "");
+    try as("ramsql");
+    try run("GRANT SELECT (b) ON kd_1 TO kd_user");
+    try as("kd_user");
+    try keyDetail("INSERT INTO kd VALUES (1, 1)", "no partition of relation \"kd_1\" found for row", "Partition key of the failing row contains (b) = (1).");
+    try keyDetail("INSERT INTO kd VALUES (2, 1)", "no partition of relation \"kd\" found for row", "");
+    try as("ramsql");
+    try keyDetail("INSERT INTO kd VALUES (2, 1)", "no partition of relation \"kd\" found for row", "Partition key of the failing row contains ((a + 0)) = (2).");
+    try run("REVOKE ALL ON kd FROM kd_user");
+    try run("REVOKE ALL ON kd_1 FROM kd_user");
+    try run("DROP TABLE kd");
+    try run("DROP ROLE kd_user");
+}
+
+fn keyDetail(source: []const u8, message: []const u8, detail: []const u8) !void {
+    try failsMessage(source, error.CheckViolation, message);
+    const report = db.errorReport(error.CheckViolation) orelse return error.CatalogSecurityContractFailed;
+    if (!std.mem.eql(u8, report.text(.detail), detail)) std.debug.print("{s}: detail \"{s}\" want \"{s}\"\n", .{ source, report.text(.detail), detail });
+    try check(std.mem.eql(u8, report.text(.detail), detail));
+}
+
 fn as(name: []const u8) !void {
     var source_buffer: [96]u8 = undefined;
     const source = if (std.mem.eql(u8, name, "ramsql")) "RESET ROLE" else try std.fmt.bufPrint(&source_buffer, "SET ROLE {s}", .{name});
@@ -344,8 +471,9 @@ fn namespacesAndExtensions() !void {
     try reset();
     try expect("SELECT oid, nspname FROM pg_namespace ORDER BY oid", "11|pg_catalog;99|pg_toast;2200|public;13000|information_schema");
     try expect("SELECT schema_name FROM information_schema.schemata ORDER BY schema_name", "information_schema;pg_catalog;pg_toast;public");
-    // pg_toast is not writable and never dropped.
-    try rejects("CREATE TABLE pg_toast.t (id INT)", error.UnsupportedStatement, "SELECT COUNT(*) FROM pg_class WHERE relnamespace = 99", "0");
+    // pg_toast is not writable (42501, heap_create: "permission denied to
+    // create", as pg_catalog) and never dropped.
+    try rejects("CREATE TABLE pg_toast.t (id INT)", error.InsufficientPrivilege, "SELECT COUNT(*) FROM pg_class WHERE relnamespace = 99", "0");
     try rejects("DROP SCHEMA pg_toast", error.UnsupportedStatement, "SELECT COUNT(*) FROM pg_namespace", "4");
     // pg_ names are reserved (42939; native PostgreSQL 18.7).
     try rejects("CREATE SCHEMA pg_toast", error.ReservedName, "SELECT COUNT(*) FROM pg_namespace", "4");
@@ -376,7 +504,7 @@ fn namespacesAndExtensions() !void {
     // pg_trgm, uuid-ossp and pgcrypto are installable since the functions lane (B12 wave 7).
     try rejects("CREATE EXTENSION hstore", error.UnsupportedStatement, "SELECT COUNT(*) FROM pg_extension", "1");
     try rejects("DROP EXTENSION plpgsql", error.UnsupportedStatement, "SELECT COUNT(*) FROM pg_extension", "1");
-    try rejects("COMMENT ON EXTENSION plpgsql IS 'x'", error.UnsupportedStatement, "SELECT COUNT(*) FROM pg_description", "0");
+    try rejects("COMMENT ON EXTENSION plpgsql IS 'x'", error.UnsupportedStatement, "SELECT COUNT(*) FROM pg_description WHERE classoid NOT IN (2601, 2617)", "0");
     try sameState();
 }
 
@@ -662,17 +790,18 @@ fn schemaDependencies() !void {
     try statementFails(stale_creator, "CREATE TABLE old_space.stranded (id INT)", error.UndefinedSchema);
     db.abort(stale_creator);
 
-    // An in-namespace foreign-key rewrite can move a child to a slot
-    // outside the original cascade. Refuse this unsupported shape before
-    // publishing an orphan, and roll the tentative drops back atomically.
+    // An in-namespace foreign key: DROP SCHEMA ... CASCADE drops the
+    // referencing table before the one it references (r7 security lane),
+    // so no rewritten child is left outside the cascade as an orphan.
     try run("CREATE SCHEMA fk_space");
     try run("CREATE TABLE fk_space.father (id INT PRIMARY KEY)");
     try run("CREATE TABLE fk_space.child (id INT REFERENCES fk_space.father(id))");
     const fk_rows = "SELECT COUNT(*) FROM pg_class WHERE relname IN ('father','child')";
-    try rejects("DROP SCHEMA fk_space CASCADE", error.UnsupportedStatement, fk_rows, "2");
     try run("INSERT INTO fk_space.father VALUES (7)");
     try run("INSERT INTO fk_space.child VALUES (7)");
     try fails("INSERT INTO fk_space.child VALUES (8)", error.ForeignKeyViolation);
+    try run("DROP SCHEMA fk_space CASCADE");
+    try expect(fk_rows, "0");
     try sameState();
 }
 
@@ -708,7 +837,11 @@ fn namespaceCreateAuthority() !void {
     try run("CREATE TABLE create_space.member_data (id INT PRIMARY KEY)");
     try run("INSERT INTO create_space.member_data VALUES (9)");
     try expect("SELECT id FROM create_space.member_data", "9");
-    try fails("CREATE TABLE create_space.derived AS SELECT id FROM create_space.member_data", error.InsufficientPrivilege);
+    // PostgreSQL: CREATE TABLE AS needs CREATE on the schema and SELECT on
+    // its sources, both held here (round 3: CTAS by non-superusers).
+    try run("CREATE TABLE create_space.derived AS SELECT id FROM create_space.member_data");
+    try expect("SELECT id FROM create_space.derived", "9");
+    try run("DROP TABLE create_space.derived");
 
     try as("create_owner");
     try fails("SELECT id FROM create_space.member_data", error.InsufficientPrivilege);
@@ -726,7 +859,9 @@ fn namespaceCreateAuthority() !void {
 
 fn comments() !void {
     try reset();
-    const probe = "SELECT objoid = 'tdd_a'::regclass, classoid, objsubid, description FROM pg_description ORDER BY objoid, objsubid";
+    // initdb's built-in descriptions (access methods, operators; r7
+    // psqlmisc lane) are left out of the comment probes.
+    const probe = "SELECT objoid = 'tdd_a'::regclass, classoid, objsubid, description FROM pg_description WHERE classoid NOT IN (2601, 2617) ORDER BY objoid, objsubid";
     try run("COMMENT ON TABLE tdd_a IS 'tdd'");
     try expect("SELECT obj_description('tdd_a'::regclass)", "tdd");
     try expect("SELECT obj_description('tdd_a'::regclass, 'pg_class')", "tdd");
@@ -770,7 +905,7 @@ fn comments() !void {
     try expect("SELECT d.description FROM pg_description d JOIN pg_policy p ON p.oid = d.objoid WHERE d.classoid = 3256", "a policy");
     try sameState();
     // Errors: 42P01, 42703, 42809, 3F000, 42704, 0A000; nothing changes.
-    const count = "SELECT COUNT(*) FROM pg_description";
+    const count = "SELECT COUNT(*) FROM pg_description WHERE classoid NOT IN (2601, 2617)";
     try rejects("COMMENT ON TABLE missing IS 'x'", error.TableNotFound, count, "8");
     try rejects("COMMENT ON TABLE nosuch.tdd_a IS 'x'", error.UndefinedSchema, count, "8");
     try rejects("COMMENT ON COLUMN tdd_a.missing IS 'x'", error.ColumnNotFound, count, "8");
@@ -781,8 +916,10 @@ fn comments() !void {
     try rejects("COMMENT ON ROLE nosuch IS 'x'", error.UndefinedObject, count, "8");
     try rejects("COMMENT ON POLICY nosuch ON tdd_a IS 'x'", error.UndefinedObject, count, "8");
     try rejects("COMMENT ON SERVER nosuch IS 'x'", error.UndefinedObject, count, "8");
-    try rejects("COMMENT ON INDEX tdd_a_pkey IS 'x'", error.UnsupportedStatement, count, "8");
-    try rejects("COMMENT ON FUNCTION f() IS 'x'", error.UnsupportedStatement, count, "8");
+    // COMMENT ON INDEX: a table is not an index (42809).
+    try rejects("COMMENT ON INDEX tdd_a IS 'x'", error.WrongObjectType, count, "8");
+    // PostgreSQL: function f() does not exist (42883; routines lane).
+    try rejects("COMMENT ON FUNCTION f() IS 'x'", error.UndefinedFunction, count, "8");
     try rejects("COMMENT ON TABLE tdd_a IS 42", error.Syntax, count, "8");
     // Transactional: an aborted COMMENT leaves the old one.
     const tx = try db.begin();
@@ -807,7 +944,7 @@ fn comments() !void {
     try expect("SELECT COUNT(*) FROM pg_shdescription", "0");
     try expect(count, "4");
     try run("DROP TABLE tdd_a");
-    try expect("SELECT classoid, objsubid, description FROM pg_description ORDER BY description", "2615|0|standard public schema");
+    try expect("SELECT classoid, objsubid, description FROM pg_description WHERE classoid NOT IN (2601, 2617) ORDER BY description", "2615|0|standard public schema");
     try sameState();
 }
 
@@ -831,7 +968,7 @@ fn roles() !void {
     try check(try roleOid("r_plain") == 16390 and try roleOid("r_user") == 16391 and try roleOid("r_admin") == 16392);
     try sameState();
     // 42710, 42939, 42601 (conflicting options), 0A000 (UNENCRYPTED
-    // PASSWORD, SYSID; passwords: test_sql_roles_auth.sig).
+    // PASSWORD; passwords: test_sql_roles_auth.sig).
     const count = "SELECT COUNT(*) FROM pg_roles WHERE rolname NOT LIKE 'pg\\_%'";
     try rejects("CREATE ROLE r_plain", error.DuplicateObject, count, "4");
     try rejects("CREATE ROLE ramsql", error.DuplicateObject, count, "4");
@@ -839,7 +976,8 @@ fn roles() !void {
     try rejects("CREATE ROLE pg_reader", error.ReservedName, count, "4");
     try rejects("CREATE ROLE r_bad SUPERUSER NOSUPERUSER", error.Syntax, count, "4");
     try rejects("CREATE ROLE r_bad UNENCRYPTED PASSWORD 'secret'", error.UnsupportedStatement, count, "4");
-    try rejects("CREATE ROLE r_bad SYSID 5", error.UnsupportedStatement, count, "4");
+    // SYSID is accepted and ignored with a NOTICE (CreateOptRoleElem).
+    try rejects("CREATE ROLE r_bad SYSID 5 SUPERUSER NOSUPERUSER", error.Syntax, count, "4");
     try rejects("CREATE ROLE r_bad VALID UNTIL 'never'", error.InvalidDatetimeFormat, count, "4");
     try rejects("CREATE ROLE r_bad IN ROLE nosuch", error.UndefinedObject, count, "4");
     try rejects("CREATE ROLE r_bad CONNECTION LIMIT -2", error.InvalidParameterValue, count, "4");
@@ -973,6 +1111,74 @@ fn roles() !void {
     try commit(fourth);
     try expect("SELECT rolcanlogin FROM pg_roles WHERE rolname = 'r_race'", "t");
     try sameState();
+    // ALTER GROUP ... ADD / DROP USER: membership grants (AlterGroupStmt).
+    try run("CREATE ROLE r_agroup");
+    try run("CREATE ROLE r_amember");
+    try run("ALTER GROUP r_agroup ADD USER r_amember, r_race");
+    try expect("SELECT COUNT(*) FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid WHERE g.rolname = 'r_agroup'", "2");
+    try run("ALTER GROUP r_agroup DROP USER r_race");
+    try expect("SELECT COUNT(*) FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid WHERE g.rolname = 'r_agroup'", "1");
+    try run("ALTER GROUP r_agroup RENAME TO r_agroup2");
+    try as("r_amember");
+    try failsMessage("ALTER GROUP r_agroup2 ADD USER r_race", error.InsufficientPrivilege, "permission denied to alter role");
+    try failsMessage("GRANT r_agroup2 TO r_race", error.InsufficientPrivilege, "permission denied to grant role \"r_agroup2\"");
+    try as("ramsql");
+    // INHERITS / PARTITION OF by a non-superuser: the parents' owner
+    // only (MergeAttributes); LOCK names the relation it refuses.
+    try run("CREATE ROLE r_aowner");
+    try run("GRANT CREATE ON SCHEMA public TO r_aowner, r_amember");
+    try as("r_aowner");
+    try run("CREATE TABLE r_aparent (a int)");
+    try run("CREATE TABLE r_achild (b int) INHERITS (r_aparent)");
+    try run("CREATE TABLE r_aparted (k int) PARTITION BY RANGE (k)");
+    try run("CREATE TABLE r_apart PARTITION OF r_aparted FOR VALUES FROM (1) TO (10)");
+    try expect("SELECT COUNT(*) FROM pg_class c JOIN pg_roles r ON r.oid = c.relowner WHERE r.rolname = 'r_aowner'", "4");
+    try as("r_amember");
+    try failsMessage("CREATE TABLE r_astranger () INHERITS (r_aparent)", error.InsufficientPrivilege, "must be owner of table r_aparent");
+    // ALTER INDEX ... RENAME names the index (a constraint's or the
+    // implicit primary key's).
+    try as("r_aowner");
+    try run("CREATE TABLE r_akeyed (k int PRIMARY KEY, u int CONSTRAINT r_akeyed_u UNIQUE)");
+    try as("r_amember");
+    try failsMessage("ALTER INDEX r_akeyed_pkey RENAME TO r_ax", error.InsufficientPrivilege, "must be owner of index r_akeyed_pkey");
+    try failsMessage("ALTER INDEX r_akeyed_u RENAME TO r_ax", error.InsufficientPrivilege, "must be owner of index r_akeyed_u");
+    try failsMessage("ALTER TABLE r_akeyed RENAME CONSTRAINT r_akeyed_u TO r_ax", error.InsufficientPrivilege, "must be owner of table r_akeyed");
+    const locker = try db.begin();
+    try statementFails(locker, "LOCK TABLE r_aparent", error.InsufficientPrivilege);
+    try same(if (db.errorReport(error.InsufficientPrivilege)) |report| report.text(.message) else "", "permission denied for table r_aparent");
+    db.abort(locker);
+    try as("ramsql");
+    try run("DROP TABLE r_achild, r_aparent, r_aparted, r_akeyed");
+    try run("REVOKE CREATE ON SCHEMA public FROM r_aowner, r_amember");
+    try run("DROP ROLE r_aowner");
+    try run("DROP ROLE r_agroup2");
+    // user.c's attribute checks for a CREATEROLE role without them.
+    try run("CREATE ROLE r_acreator CREATEROLE");
+    try run("CREATE ROLE r_asuper SUPERUSER");
+    try run("CREATE ROLE r_atarget");
+    try run("GRANT r_atarget TO r_acreator WITH ADMIN OPTION");
+    try as("r_acreator");
+    try failsMessage("CREATE ROLE r_ax SUPERUSER", error.InsufficientPrivilege, "permission denied to create role");
+    try failsMessage("CREATE ROLE r_ax CREATEDB", error.InsufficientPrivilege, "permission denied to create role");
+    try failsMessage("CREATE ROLE r_ax IN ROLE r_asuper", error.InsufficientPrivilege, "permission denied to grant role \"r_asuper\"");
+    try failsMessage("ALTER ROLE r_atarget SUPERUSER", error.InsufficientPrivilege, "permission denied to alter role");
+    try failsMessage("ALTER ROLE r_atarget BYPASSRLS", error.InsufficientPrivilege, "permission denied to alter role");
+    try failsMessage("ALTER ROLE r_asuper RENAME TO r_ay", error.InsufficientPrivilege, "permission denied to rename role");
+    try run("CREATE ROLE r_asysid SYSID 42");
+    try as("ramsql");
+    try run("DROP ROLE r_asysid");
+    try run("DROP ROLE r_atarget");
+    try run("DROP ROLE r_asuper");
+    try run("DROP ROLE r_acreator");
+    // bytea_output = escape (byteaout's traditional format).
+    try run("SET bytea_output TO escape");
+    try expect("SELECT decode('41005c7f', 'hex')::text", "A\\000\\\\\\177");
+    try run("RESET bytea_output");
+    try expect("SELECT decode('41', 'hex')::text", "\\x41");
+    try run("SET default_with_oids TO f");
+    try failsMessage("SET default_with_oids TO t", error.UnsupportedStatement, "tables declared WITH OIDS are not supported");
+    try run("DROP ROLE r_amember");
+    try sameState();
 }
 
 // ---- table privileges -------------------------------------------------------------
@@ -999,6 +1205,20 @@ fn privileges() !void {
     try fails("TRUNCATE tdd_a", error.InsufficientPrivilege);
     try fails("SELECT * FROM pg_authid", error.InsufficientPrivilege);
     try expect("SELECT COUNT(*) FROM pg_roles WHERE rolname NOT LIKE 'pg\\_%'", "6");
+    // pg_statistic and pg_largeobject are superuser-only; the memory and
+    // I/O views need pg_read_all_stats (system_views.sql, r13 security).
+    try fails("SELECT * FROM pg_statistic", error.InsufficientPrivilege);
+    try fails("SELECT * FROM pg_largeobject", error.InsufficientPrivilege);
+    try fails("SELECT * FROM pg_backend_memory_contexts", error.InsufficientPrivilege);
+    try expect("SELECT has_table_privilege('pg_shmem_allocations', 'SELECT'), has_table_privilege('pg_aios', 'SELECT')", "f|f");
+    try as("ramsql");
+    try run("GRANT pg_read_all_stats TO reader");
+    try as("reader");
+    try expect("SELECT COUNT(*) FROM pg_shmem_allocations", "0");
+    try expect("SELECT has_table_privilege('pg_aios', 'SELECT'), 'pg_shmem_allocations_numa'::regclass::oid::int", "t|12138");
+    try as("ramsql");
+    try run("REVOKE pg_read_all_stats FROM reader");
+    try as("reader");
     try as("ramsql");
     try run("GRANT SELECT ON tdd_a TO reader");
     try run("GRANT INSERT, UPDATE ON TABLE tdd_a, tdd_b TO writer WITH GRANT OPTION");
@@ -1096,6 +1316,15 @@ fn privileges() !void {
     try as("ramsql");
     try expect("SELECT grantor, grantee, privilege_type FROM information_schema.table_privileges WHERE table_name = 'tdd_b' AND grantee = 'writer'", "reader|writer|SELECT");
     try rejects("DROP ROLE reader", error.DependentObjects, "SELECT COUNT(*) FROM pg_roles WHERE rolname NOT LIKE 'pg\\_%'", "6");
+    // checkSharedDependencies' DETAIL names what depends on the role.
+    try fails("DROP ROLE reader", error.DependentObjects);
+    {
+        const detail = if (db.errorReport(error.DependentObjects)) |report| report.text(.detail) else "";
+        if (std.mem.indexOf(u8, detail, "owner of table tdd_b") == null or std.mem.indexOf(u8, detail, "privileges for schema public") == null) {
+            std.debug.print("DROP ROLE reader detail: {s}\n", .{detail});
+            return error.CatalogSecurityContractFailed;
+        }
+    }
     try sameState();
     // DROP TABLE drops its grants, owner entry and comment.
     try run("DROP TABLE tdd_b");
@@ -1188,7 +1417,66 @@ fn rowSecurity() !void {
     try expect("SELECT id FROM tdd_own ORDER BY id", "1");
     try as("bob");
     try expect("SELECT id FROM tdd_own ORDER BY id", "2;3");
+    // row_security = off: a query policies would filter is refused.
+    try run("SET row_security = off");
+    try failsMessage("SELECT id FROM tdd_own", error.InsufficientPrivilege, "query would be affected by row-level security policy for table \"tdd_own\"");
+    try run("RESET row_security");
     try as("ramsql");
+    // Relations in policy expressions are read with the querying role's
+    // privileges and row security; a table reached again through its own
+    // policies is infinite recursion (42P17).
+    try run("CREATE TABLE tdd_rec1 (x INTEGER, y INTEGER)");
+    try run("CREATE TABLE tdd_rec2 (a INTEGER, b INTEGER)");
+    try run("INSERT INTO tdd_rec1 VALUES (1, 1), (2, 2)");
+    try run("INSERT INTO tdd_rec2 VALUES (1, 1), (5, 2)");
+    try run("GRANT SELECT ON tdd_rec1 TO alice");
+    try run("ALTER TABLE tdd_rec1 ENABLE ROW LEVEL SECURITY");
+    try run("CREATE POLICY r1 ON tdd_rec1 USING (x = (SELECT a FROM tdd_rec2 WHERE b = y))");
+    try as("alice");
+    try failsMessage("SELECT * FROM tdd_rec1", error.InsufficientPrivilege, "permission denied for table tdd_rec2");
+    try as("ramsql");
+    try run("GRANT SELECT ON tdd_rec2 TO alice");
+    try as("alice");
+    try expect("SELECT * FROM tdd_rec1", "1|1");
+    try as("ramsql");
+    try run("ALTER TABLE tdd_rec2 ENABLE ROW LEVEL SECURITY");
+    try run("CREATE POLICY r2 ON tdd_rec2 USING (a = (SELECT x FROM tdd_rec1 WHERE y = b))");
+    try as("alice");
+    try failsMessage("SELECT * FROM tdd_rec1", error.InvalidObjectDefinition, "infinite recursion detected in policy for relation \"tdd_rec1\"");
+    try failsMessage("SELECT * FROM tdd_rec2", error.InvalidObjectDefinition, "infinite recursion detected in policy for relation \"tdd_rec2\"");
+    try as("ramsql");
+    try run("DROP POLICY r2 ON tdd_rec2");
+    try run("ALTER POLICY r1 ON tdd_rec1 USING (x = (SELECT max(x) FROM tdd_rec1))");
+    try as("alice");
+    try failsMessage("SELECT * FROM tdd_rec1", error.InvalidObjectDefinition, "infinite recursion detected in policy for relation \"tdd_rec1\"");
+    try as("ramsql");
+    try expect("SELECT count(*) FROM tdd_rec1", "2");
+    try run("DROP TABLE tdd_rec1, tdd_rec2");
+    // MERGE under row security: SELECT policies hide target rows (a
+    // hidden row is not matched), the chosen action checks the existing
+    // row against UPDATE / DELETE USING (an error, not a skip), new rows
+    // meet WITH CHECK.
+    try run("CREATE TABLE tdd_mt (id INTEGER, v INTEGER)");
+    try run("CREATE TABLE tdd_ms (id INTEGER, v INTEGER)");
+    try run("INSERT INTO tdd_mt VALUES (1, 10), (2, 20), (3, 30), (9, 90)");
+    try run("INSERT INTO tdd_ms VALUES (1, 11), (2, 21), (3, 31), (4, 41), (9, 91)");
+    try run("GRANT SELECT, INSERT, UPDATE, DELETE ON tdd_mt TO alice");
+    try run("GRANT SELECT ON tdd_ms TO alice");
+    try run("ALTER TABLE tdd_mt ENABLE ROW LEVEL SECURITY");
+    try run("CREATE POLICY mt_sel ON tdd_mt FOR SELECT USING (id < 9)");
+    try run("CREATE POLICY mt_upd ON tdd_mt FOR UPDATE USING (id <> 2) WITH CHECK (v < 100)");
+    try run("CREATE POLICY mt_del ON tdd_mt FOR DELETE USING (id = 3)");
+    try run("CREATE POLICY mt_ins ON tdd_mt FOR INSERT WITH CHECK (v < 50)");
+    try as("alice");
+    try run("MERGE INTO tdd_mt t USING tdd_ms s ON t.id = s.id WHEN MATCHED AND t.id = 1 THEN UPDATE SET v = s.v WHEN MATCHED AND t.id = 3 THEN DELETE WHEN NOT MATCHED AND s.id = 4 THEN INSERT VALUES (s.id, s.v)");
+    try expect("SELECT id, v FROM tdd_mt ORDER BY id", "1|11;2|20;4|41");
+    try failsMessage("MERGE INTO tdd_mt t USING tdd_ms s ON t.id = s.id WHEN MATCHED AND t.id = 2 THEN UPDATE SET v = 0", error.InsufficientPrivilege, "target row violates row-level security policy (USING expression) for table \"tdd_mt\"");
+    try failsMessage("MERGE INTO tdd_mt t USING tdd_ms s ON t.id = s.id WHEN MATCHED AND t.id = 1 THEN DELETE", error.InsufficientPrivilege, "target row violates row-level security policy (USING expression) for table \"tdd_mt\"");
+    try failsMessage("MERGE INTO tdd_mt t USING tdd_ms s ON t.id = s.id WHEN MATCHED AND t.id = 1 THEN UPDATE SET v = 500", error.InsufficientPrivilege, "new row violates row-level security policy for table \"tdd_mt\"");
+    try failsMessage("MERGE INTO tdd_mt t USING tdd_ms s ON t.id = s.id WHEN NOT MATCHED AND s.id = 9 THEN INSERT VALUES (s.id, s.v)", error.InsufficientPrivilege, "new row violates row-level security policy for table \"tdd_mt\"");
+    try as("ramsql");
+    try expect("SELECT id, v FROM tdd_mt ORDER BY id", "1|11;2|20;4|41;9|90");
+    try run("DROP TABLE tdd_mt, tdd_ms");
     try run("DROP TABLE tdd_own");
     try sameState();
     // Rejected statements change nothing.
@@ -1196,7 +1484,7 @@ fn rowSecurity() !void {
     try fails("UPDATE tdd_a SET id = id - 10", error.InsufficientPrivilege);
     try as("ramsql");
     try expect("SELECT v FROM tdd_a ORDER BY id", "10;21;NULL;61;701");
-    // COPY FROM and MERGE under row security are not provided (0A000).
+    // COPY FROM under row security is not provided (0A000).
     try as("alice");
     var info_ok = true;
     const copy_tx = try db.begin();
@@ -1206,8 +1494,15 @@ fn rowSecurity() !void {
         break :blk undefined;
     };
     try check(!info_ok);
+    try same(if (db.errorReport(error.UnsupportedStatement)) |report| report.text(.message) else "", "COPY FROM not supported with row-level security");
     db.abort(copy_tx);
-    try fails("INSERT INTO tdd_a VALUES (9, 9, 9) ON CONFLICT DO NOTHING", error.UnsupportedStatement);
+    // ON CONFLICT under row security: the INSERT checks run first, then
+    // the arbiter (a conflicting row is skipped).
+    const skipped = try replicate("INSERT INTO tdd_a VALUES (6, 6, 60) ON CONFLICT DO NOTHING");
+    try check(skipped.affected_rows == 0);
+    try failsMessage("INSERT INTO tdd_a VALUES (0, 9, 900) ON CONFLICT DO NOTHING", error.InsufficientPrivilege, "new row violates row-level security policy for table \"tdd_a\"");
+    // A restrictive policy names itself (WCO polname).
+    try failsMessage("INSERT INTO tdd_a VALUES (9, 9, NULL)", error.InsufficientPrivilege, "new row violates row-level security policy \"no_nulls\" for table \"tdd_a\"");
     // FORCE: the owner is subject to its policies; superusers never are.
     try as("ramsql");
     try run("ALTER TABLE tdd_a OWNER TO bob");
@@ -1237,7 +1532,11 @@ fn rowSecurity() !void {
     try rejects("CREATE POLICY p ON tdd_a FOR SELECT WITH CHECK (true)", error.Syntax, count, "3");
     try rejects("CREATE POLICY p ON tdd_a USING (missing > 1)", error.ColumnNotFound, count, "3");
     try rejects("CREATE POLICY p ON tdd_a USING (id)", error.TypeMismatch, count, "3");
-    try rejects("CREATE POLICY p ON tdd_a USING (id IN (SELECT id FROM tdd_b))", error.UnsupportedStatement, count, "3");
+    // Subqueries are allowed; the stored text is ruleutils' (qualified).
+    try run("CREATE POLICY sub ON tdd_a USING (id IN (SELECT id FROM tdd_b))");
+    try expect("SELECT qual FROM pg_policies WHERE policyname = 'sub'", "(id IN ( SELECT tdd_b.id\n   FROM tdd_b))");
+    try run("DROP POLICY sub ON tdd_a");
+    try failsMessage("CREATE POLICY p ON tdd_a AS UGLY USING (true)", error.Syntax, "unrecognized row security option \"ugly\"");
     try rejects("ALTER POLICY nosuch ON tdd_a USING (true)", error.UndefinedObject, count, "3");
     try rejects("DROP POLICY nosuch ON tdd_a", error.UndefinedObject, count, "3");
     try run("DROP POLICY IF EXISTS nosuch ON tdd_a");
@@ -1293,11 +1592,43 @@ fn foreignAndPublications() !void {
     try rejects("CREATE FOREIGN DATA WRAPPER tdd_fdw", error.DuplicateObject, servers, "tdd_server;typed");
     try rejects("CREATE SERVER tdd_server FOREIGN DATA WRAPPER tdd_fdw", error.DuplicateObject, servers, "tdd_server;typed");
     try rejects("CREATE SERVER s FOREIGN DATA WRAPPER nosuch", error.UndefinedObject, servers, "tdd_server;typed");
-    try rejects("CREATE SERVER s FOREIGN DATA WRAPPER tdd_fdw OPTIONS (host 'x')", error.UnsupportedStatement, servers, "tdd_server;typed");
-    try rejects("CREATE FOREIGN DATA WRAPPER f HANDLER h", error.UnsupportedStatement, servers, "tdd_server;typed");
+    try rejects("CREATE FOREIGN DATA WRAPPER f HANDLER h", error.UndefinedFunction, servers, "tdd_server;typed");
+    try rejects("CREATE FOREIGN DATA WRAPPER f VALIDATOR bar", error.UndefinedFunction, servers, "tdd_server;typed");
     try rejects("CREATE FOREIGN TABLE ft (id INT) SERVER tdd_server", error.UnsupportedStatement, servers, "tdd_server;typed");
-    try rejects("CREATE USER MAPPING FOR ramsql SERVER tdd_server", error.UnsupportedStatement, servers, "tdd_server;typed");
     try rejects("DROP FOREIGN DATA WRAPPER tdd_fdw", error.DependentObjects, servers, "tdd_server;typed");
+    // Options (round 6): stored in order, checked by
+    // postgresql_fdw_validator, changed by ALTER ... OPTIONS.
+    // The validator allows no wrapper options (42601, "There are no
+    // valid options in this context.").
+    try rejects("CREATE FOREIGN DATA WRAPPER pg_fdw VALIDATOR postgresql_fdw_validator OPTIONS (a '1')", error.Syntax, servers, "tdd_server;typed");
+    try run("CREATE FOREIGN DATA WRAPPER pg_fdw VALIDATOR postgresql_fdw_validator");
+    try rejects("CREATE SERVER s FOREIGN DATA WRAPPER pg_fdw OPTIONS (hots 'x')", error.Syntax, servers, "tdd_server;typed");
+    try rejects("CREATE SERVER s FOREIGN DATA WRAPPER pg_fdw OPTIONS (host 'x', host 'y')", error.DuplicateObject, servers, "tdd_server;typed");
+    try run("CREATE SERVER opt_server VERSION '1' FOREIGN DATA WRAPPER pg_fdw OPTIONS (host 'x', dbname 'd')");
+    try run("ALTER SERVER opt_server VERSION '2' OPTIONS (SET host 'y', DROP dbname, ADD port '5432')");
+    try expect("SELECT srvversion, srvoptions FROM pg_foreign_server WHERE srvname = 'opt_server'", "2|{host=y,port=5432}");
+    try rejects("ALTER SERVER opt_server OPTIONS (DROP nosuch)", error.UndefinedObject, servers, "opt_server;tdd_server;typed");
+    try run("ALTER FOREIGN DATA WRAPPER tdd_fdw OPTIONS (b '2')");
+    try run("ALTER FOREIGN DATA WRAPPER tdd_fdw RENAME TO tdd_fdw2");
+    try run("ALTER FOREIGN DATA WRAPPER tdd_fdw2 RENAME TO tdd_fdw");
+    try run("ALTER SERVER typed RENAME TO typed2");
+    try run("ALTER SERVER typed2 RENAME TO typed");
+    try expect("SELECT fdwname, fdwvalidator, fdwoptions FROM pg_foreign_data_wrapper ORDER BY oid", "tdd_fdw|0|{b=2};plain_fdw|0|NULL;pg_fdw|2316|NULL");
+    try run("CREATE USER MAPPING FOR ramsql SERVER opt_server OPTIONS (user 'u')");
+    try run("CREATE USER MAPPING IF NOT EXISTS FOR ramsql SERVER opt_server");
+    // host is a server option: not valid for a user mapping.
+    try rejects("CREATE USER MAPPING FOR PUBLIC SERVER opt_server OPTIONS (host 'x')", error.Syntax, servers, "opt_server;tdd_server;typed");
+    try run("CREATE USER MAPPING FOR PUBLIC SERVER opt_server");
+    try rejects("CREATE USER MAPPING FOR ramsql SERVER opt_server", error.DuplicateObject, servers, "opt_server;tdd_server;typed");
+    try run("ALTER USER MAPPING FOR ramsql SERVER opt_server OPTIONS (SET user 'v', ADD password 'p')");
+    try expect("SELECT umuser, umoptions FROM pg_user_mapping ORDER BY umuser DESC", "10|{user=v,password=p};0|NULL");
+    try sameState();
+    try rejects("DROP SERVER opt_server", error.DependentObjects, servers, "opt_server;tdd_server;typed");
+    try run("DROP USER MAPPING FOR PUBLIC SERVER opt_server");
+    try run("DROP USER MAPPING IF EXISTS FOR PUBLIC SERVER opt_server");
+    try run("DROP FOREIGN DATA WRAPPER pg_fdw CASCADE");
+    try expect("SELECT COUNT(*) FROM pg_user_mapping", "0");
+    try sameState();
     try rejects("DROP SERVER nosuch", error.UndefinedObject, servers, "tdd_server;typed");
     // Wrappers need a superuser; servers need USAGE on the wrapper.
     try run("CREATE ROLE outsider");
@@ -1313,7 +1644,7 @@ fn foreignAndPublications() !void {
     try run("DROP SERVER IF EXISTS nosuch, tdd_server");
     try run("DROP FOREIGN DATA WRAPPER tdd_fdw CASCADE");
     try expect(servers, "");
-    try expect("SELECT COUNT(*) FROM pg_description", "0");
+    try expect("SELECT COUNT(*) FROM pg_description WHERE classoid NOT IN (2601, 2617)", "0");
     try sameState();
     // Publications: catalog entries; no logical decoding or subscriptions.
     try expect("SELECT pubname FROM pg_publication ORDER BY pubname", "");
@@ -1331,7 +1662,7 @@ fn foreignAndPublications() !void {
     try run("COMMENT ON PUBLICATION some_pub IS 'some'");
     try run("DROP PUBLICATION IF EXISTS nosuch, some_pub");
     try expect(publications, "all_pub;plain_pub");
-    try expect("SELECT COUNT(*) FROM pg_description", "0");
+    try expect("SELECT COUNT(*) FROM pg_description WHERE classoid NOT IN (2601, 2617)", "0");
     // Transactional: an aborted CREATE leaves nothing and returns its OID.
     const counter = db.oid_counter;
     const tx = try db.begin();
@@ -1700,6 +2031,19 @@ fn largeObjectMetadata() !void {
     forceRole(owner);
     try fails("ALTER LARGE OBJECT 55000 OWNER TO blobreader", error.InsufficientPrivilege);
     forceRole(0);
+    // lo_compat_privileges skips the read, write and owner checks
+    // (be-fsstubs.c, r13 security); the denied write names the object.
+    forceRole(reader);
+    try failsMessage("SELECT lo_put(55000, 0, 'x')", error.InsufficientPrivilege, "permission denied for large object 55000");
+    forceRole(0);
+    try run("SET lo_compat_privileges = on");
+    forceRole(reader);
+    try expect("SELECT has_largeobject_privilege(55000, 'UPDATE')", "t");
+    forceRole(0);
+    try run("RESET lo_compat_privileges");
+    forceRole(reader);
+    try expect("SELECT has_largeobject_privilege(55000, 'UPDATE')", "f");
+    forceRole(0);
 
     const slot = try db.begin();
     try db.savepoint(slot, "blob");
@@ -1889,7 +2233,419 @@ fn largeObjectDefaultPrivileges() !void {
     try same(try query(&replica, "SELECT COUNT(*) FROM pg_default_acl"), "2");
 }
 
+/// regoper / regoperator / regcollation / regconfig / regdictionary input
+/// and output, to_regoper / to_regoperator / to_regcollation and
+/// to_regtypemod (regproc.sql).
+fn regTypes() !void {
+    try expect("SELECT regoper('||/')::text, regoperator('+(int4,int4)')::text, to_regoper('pg_catalog.||/')::text", "||/|+(integer,integer)|||/");
+    try expect("SELECT 551::regoper::text, 551::regoperator::text, 0::regoper::text, 484::regoperator::text", "pg_catalog.+|+(integer,integer)|0|-(NONE,bigint)");
+    try expect("SELECT to_regoper('||//') IS NULL, to_regoperator('++(int4,int4)') IS NULL, to_regoper('ng_catalog.||/') IS NULL, to_regoper('-') IS NULL", "t|t|t|t");
+    try failsMessage("SELECT regoper('||//')", error.UndefinedFunction, "operator does not exist: ||//");
+    try failsMessage("SELECT regoper('-')", error.AmbiguousFunction, "more than one operator named -");
+    try failsMessage("SELECT regoperator('ng_catalog.+(int4,int4)')", error.UndefinedFunction, "operator does not exist: ng_catalog.+(int4,int4)");
+    try failsMessage("SELECT regoperator('-')", error.InvalidTextRepresentation, "expected a left parenthesis");
+    try failsMessage("SELECT regoperator('+(int4')", error.InvalidTextRepresentation, "expected a right parenthesis");
+    try failsMessage("SELECT regoperator('+(int4)')", error.Syntax, "missing argument");
+    try failsMessage("SELECT regoperator('+(int4,int4,int4)')", error.ProgramLimitExceeded, "too many arguments");
+    try expect("SELECT regcollation('\"POSIX\"')::text, to_regcollation('pg_catalog.\"POSIX\"')::text, to_regcollation('notacollation') IS NULL, 0::regcollation::text", "\"POSIX\"|\"POSIX\"|t|-");
+    try failsMessage("SELECT regcollation('ng_catalog.\"POSIX\"')", error.UndefinedObject, "collation \"ng_catalog.POSIX\" for encoding \"UTF8\" does not exist");
+    try expect("SELECT 'english'::regconfig::text, 'simple'::regdictionary::text, 'simple'::regconfig::oid", "english|simple|3748");
+    try failsMessage("SELECT 'no_such_config'::regconfig", error.UndefinedObject, "text search configuration \"no_such_config\" does not exist");
+    try failsMessage("SELECT 'no_such_dictionary'::regdictionary", error.UndefinedObject, "text search dictionary \"no_such_dictionary\" does not exist");
+    try expect("SELECT pg_typeof(regoper('||/'))::text, pg_typeof(to_regcollation('C'))::text", "regoper|regcollation");
+    try expect("SELECT to_regtypemod('text'), to_regtypemod('timestamp(4)'), to_regtypemod('no_such_type(4)'), to_regtypemod('varchar(32)')", "-1|4|NULL|36");
+    try expect("SELECT to_regproc('now')::text, to_regprocedure('abs(numeric)')::text, to_regtype('varchar(32)')::text", "now|abs(numeric)|character varying");
+    try expect("SELECT message, sql_error_code FROM pg_input_error_info('ng_catalog.pg_class', 'regclass')", "relation \"ng_catalog.pg_class\" does not exist|42P01");
+    try expect("SELECT message, sql_error_code FROM pg_input_error_info('Nonexistent', 'regnamespace')", "schema \"nonexistent\" does not exist|3F000");
+    try expect("SELECT message, sql_error_code FROM pg_input_error_info('-', 'regoper')", "more than one operator named -|42725");
+    try expect("SELECT message, sql_error_code FROM pg_input_error_info('no_such_type', 'regtype')", "type \"no_such_type\" does not exist|42704");
+    try expect("SELECT pg_input_is_valid('ng_catalog.\"POSIX\"', 'regcollation'), to_regnamespace('foo.bar') IS NULL", "f|t");
+    try failsMessage("SELECT regnamespace('foo.bar')", error.InvalidName, "invalid name syntax");
+}
+
+/// Event triggers (event_trigger.c): the catalog, the event_trigger
+/// return type, CREATE's checks in PostgreSQL's order, firing around DDL
+/// (top level, nested in a function, a DROP list once), the enable modes
+/// with session_replication_role, and ALTER / COMMENT / DROP.
+fn eventTriggers() !void {
+    try run("CREATE TABLE evt_log (ev TEXT, tag TEXT)");
+    try run("CREATE FUNCTION evt_log_fn() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO evt_log VALUES (tg_event, tg_tag); END $$");
+    try failsMessage("CREATE EVENT TRIGGER evt_bad ON ddl_command_start EXECUTE PROCEDURE pg_backend_pid()", error.InvalidObjectDefinition, "function pg_backend_pid must return type event_trigger");
+    try failsMessage("CREATE EVENT TRIGGER evt_bad ON ddl_command_start EXECUTE PROCEDURE evt_missing()", error.UndefinedFunction, "function evt_missing() does not exist");
+    try failsMessage("SELECT evt_log_fn()", error.UnsupportedStatement, "trigger functions can only be called as triggers");
+    try failsMessage("CREATE FUNCTION evt_arg(a TEXT) RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN END $$", error.InvalidFunctionDefinition, "event trigger functions cannot have declared arguments");
+    try failsMessage("CREATE FUNCTION evt_sql() RETURNS event_trigger LANGUAGE sql AS $$ SELECT 1 $$", error.InvalidFunctionDefinition, "SQL functions cannot return type event_trigger");
+    try failsMessage("CREATE FUNCTION evt_sql() RETURNS trigger LANGUAGE sql AS $$ SELECT 1 $$", error.InvalidFunctionDefinition, "SQL functions cannot return type trigger");
+    try failsMessage("CREATE EVENT TRIGGER evt_bad ON elephant_bootstrap EXECUTE PROCEDURE evt_log_fn()", error.Syntax, "unrecognized event name \"elephant_bootstrap\"");
+    try failsMessage("CREATE EVENT TRIGGER evt_bad ON ddl_command_start WHEN food IN ('sandwich') EXECUTE PROCEDURE evt_log_fn()", error.Syntax, "unrecognized filter variable \"food\"");
+    try failsMessage("CREATE EVENT TRIGGER evt_bad ON ddl_command_start WHEN tag IN ('create table', 'create skunkcabbage') EXECUTE PROCEDURE evt_log_fn()", error.Syntax, "filter value \"create skunkcabbage\" not recognized for filter variable \"tag\"");
+    try failsMessage("CREATE EVENT TRIGGER evt_bad ON ddl_command_start WHEN tag IN ('DROP EVENT TRIGGER') EXECUTE PROCEDURE evt_log_fn()", error.UnsupportedStatement, "event triggers are not supported for DROP EVENT TRIGGER");
+    try failsMessage("CREATE EVENT TRIGGER evt_bad ON ddl_command_start WHEN tag IN ('CREATE ROLE') EXECUTE PROCEDURE evt_log_fn()", error.UnsupportedStatement, "event triggers are not supported for CREATE ROLE");
+    try failsMessage("CREATE EVENT TRIGGER evt_bad ON table_rewrite WHEN tag IN ('CREATE TABLE') EXECUTE PROCEDURE evt_log_fn()", error.UnsupportedStatement, "event triggers are not supported for CREATE TABLE");
+    try failsMessage("CREATE EVENT TRIGGER evt_bad ON login WHEN tag IN ('CREATE TABLE') EXECUTE PROCEDURE evt_log_fn()", error.UnsupportedStatement, "tag filtering is not supported for login event triggers");
+    try failsMessage("CREATE EVENT TRIGGER evt_bad ON ddl_command_start WHEN tag IN ('create table') AND tag IN ('CREATE FUNCTION') EXECUTE PROCEDURE evt_log_fn()", error.Syntax, "filter variable \"tag\" specified more than once");
+    try fails("CREATE EVENT TRIGGER evt_bad ON ddl_command_start EXECUTE PROCEDURE evt_log_fn('argument not allowed')", error.Syntax);
+    try run("CREATE ROLE evt_user");
+    try as("evt_user");
+    try failsMessage("CREATE EVENT TRIGGER evt_bad ON ddl_command_start EXECUTE PROCEDURE evt_log_fn()", error.InsufficientPrivilege, "permission denied to create event trigger \"evt_bad\"");
+    try check(std.mem.eql(u8, db.errorReport(error.InsufficientPrivilege).?.text(.hint), "Must be superuser to create an event trigger."));
+    try as("ramsql");
+    try expect("SELECT count(*) FROM pg_event_trigger", "0");
+    try run("CREATE EVENT TRIGGER evt_start ON ddl_command_start EXECUTE PROCEDURE evt_log_fn()");
+    try run("CREATE EVENT TRIGGER evt_end ON ddl_command_end WHEN TAG IN ('create table', 'DROP TABLE', 'create function') EXECUTE FUNCTION evt_log_fn()");
+    try failsMessage("CREATE EVENT TRIGGER evt_start ON ddl_command_end EXECUTE PROCEDURE evt_log_fn()", error.DuplicateObject, "event trigger \"evt_start\" already exists");
+    try expect("SELECT evtname, evtevent, evtenabled, evttags FROM pg_event_trigger ORDER BY evtname", "evt_end|ddl_command_end|O|{\"CREATE TABLE\",\"DROP TABLE\",\"CREATE FUNCTION\"};evt_start|ddl_command_start|O|NULL");
+    try expect("SELECT count(*) FROM pg_event_trigger WHERE evtfoid = (SELECT oid FROM pg_proc WHERE proname = 'evt_log_fn')", "2");
+    try expect("SELECT prorettype = 'event_trigger'::regtype FROM pg_proc WHERE proname = 'evt_log_fn'", "t");
+    try same(try query(&replica, "SELECT evtname, evtenabled FROM pg_event_trigger ORDER BY evtname"), "evt_end|O;evt_start|O");
+    // Row statements fire nothing; DDL fires start, then end.
+    try run("INSERT INTO evt_log VALUES ('x', 'y')");
+    try run("DELETE FROM evt_log");
+    try run("CREATE TABLE evt_t1 (a INTEGER)");
+    try expect("SELECT ev, tag FROM evt_log", "ddl_command_start|CREATE TABLE;ddl_command_end|CREATE TABLE");
+    try same(try query(&replica, "SELECT ev, tag FROM evt_log"), "ddl_command_start|CREATE TABLE;ddl_command_end|CREATE TABLE");
+    // Disabled: only the end trigger; replica role: ORIGIN ones are quiet.
+    try run("DELETE FROM evt_log");
+    try run("ALTER EVENT TRIGGER evt_start DISABLE");
+    try expect("SELECT evtenabled FROM pg_event_trigger WHERE evtname = 'evt_start'", "D");
+    try run("CREATE TABLE evt_t2 (a INTEGER)");
+    try expect("SELECT ev, tag FROM evt_log", "ddl_command_end|CREATE TABLE");
+    try run("DELETE FROM evt_log");
+    try run("ALTER EVENT TRIGGER evt_start ENABLE REPLICA");
+    try run("SET session_replication_role = replica");
+    try run("CREATE TABLE evt_t3 (a INTEGER)");
+    try expect("SELECT ev, tag FROM evt_log", "ddl_command_start|CREATE TABLE");
+    try run("RESET session_replication_role");
+    try run("DELETE FROM evt_log");
+    try run("ALTER EVENT TRIGGER evt_start ENABLE ALWAYS");
+    try run("SET event_triggers = off");
+    try run("DROP TABLE evt_t3");
+    try expect("SELECT count(*) FROM evt_log", "0");
+    try run("RESET event_triggers");
+    try run("ALTER EVENT TRIGGER evt_start ENABLE");
+    try expect("SELECT evtenabled FROM pg_event_trigger WHERE evtname = 'evt_start'", "O");
+    // A DROP list fires once; COMMENT, GRANT and a nested CREATE fire too.
+    try run("DROP TABLE evt_t1, evt_t2");
+    try expect("SELECT ev, tag FROM evt_log", "ddl_command_start|DROP TABLE;ddl_command_end|DROP TABLE");
+    try run("DELETE FROM evt_log");
+    try run("COMMENT ON TABLE evt_log IS 'log'");
+    try run("GRANT SELECT ON evt_log TO evt_user");
+    try expect("SELECT ev, tag FROM evt_log", "ddl_command_start|COMMENT;ddl_command_start|GRANT");
+    try run("DELETE FROM evt_log");
+    try run("CREATE FUNCTION evt_make() RETURNS INTEGER LANGUAGE plpgsql AS $$ BEGIN CREATE TABLE evt_t4 (a INTEGER); RETURN 0; END $$");
+    try expect("SELECT ev, tag FROM evt_log", "ddl_command_start|CREATE FUNCTION;ddl_command_end|CREATE FUNCTION");
+    try run("DELETE FROM evt_log");
+    try run("SELECT evt_make()");
+    try expect("SELECT ev, tag FROM evt_log", "ddl_command_start|CREATE TABLE;ddl_command_end|CREATE TABLE");
+    try run("DROP TABLE evt_t4");
+    try run("DROP FUNCTION evt_make()");
+    // ALTER: owner (superusers only), rename, comment, drop.
+    try failsMessage("ALTER EVENT TRIGGER evt_start OWNER TO evt_user", error.InsufficientPrivilege, "permission denied to change owner of event trigger \"evt_start\"");
+    try check(std.mem.eql(u8, db.errorReport(error.InsufficientPrivilege).?.text(.hint), "The owner of an event trigger must be a superuser."));
+    try run("ALTER ROLE evt_user SUPERUSER");
+    try run("ALTER EVENT TRIGGER evt_start OWNER TO evt_user");
+    try expect("SELECT r.rolname FROM pg_event_trigger e JOIN pg_roles r ON r.oid = e.evtowner WHERE e.evtname = 'evt_start'", "evt_user");
+    try failsMessage("ALTER EVENT TRIGGER evt_start RENAME TO evt_end", error.DuplicateObject, "event trigger \"evt_end\" already exists");
+    try run("ALTER EVENT TRIGGER evt_start RENAME TO evt_first");
+    try failsMessage("DROP EVENT TRIGGER evt_start", error.UndefinedObject, "event trigger \"evt_start\" does not exist");
+    try run("DROP EVENT TRIGGER IF EXISTS evt_start");
+    try run("COMMENT ON EVENT TRIGGER evt_first IS 'first'");
+    try expect("SELECT d.description FROM pg_description d JOIN pg_event_trigger e ON e.oid = d.objoid WHERE d.classoid = 'pg_event_trigger'::regclass", "first");
+    try failsMessage("DROP ROLE evt_user", error.DependentObjects, "role \"evt_user\" cannot be dropped because some objects depend on it");
+    try check(std.mem.indexOf(u8, db.errorReport(error.DependentObjects).?.text(.detail), "owner of event trigger evt_first") != null);
+    try run("ALTER ROLE evt_user NOSUPERUSER");
+    try as("evt_user");
+    try failsMessage("DROP EVENT TRIGGER evt_end", error.InsufficientPrivilege, "must be owner of event trigger evt_end");
+    try as("ramsql");
+    try run("DROP OWNED BY evt_user");
+    try expect("SELECT evtname FROM pg_event_trigger", "evt_end");
+    try expect("SELECT count(*) FROM pg_description WHERE classoid = 'pg_event_trigger'::regclass", "0");
+    try run("DROP EVENT TRIGGER evt_end");
+    try same(try query(&replica, "SELECT count(*) FROM pg_event_trigger"), "0");
+    try run("DROP ROLE evt_user");
+    try run("DROP FUNCTION evt_log_fn()");
+    try run("DROP TABLE evt_log");
+}
+
+/// pg_settings_get_flags and pg_show_all_settings with PostgreSQL 18.7's
+/// categories and flags (guc_tables.c data, guc_flags.sig).
+fn settingFlags() !void {
+    try expect("SELECT pg_settings_get_flags('search_path')", "{EXPLAIN}");
+    try expect("SELECT pg_settings_get_flags('DATA_CHECKSUMS')", "{NOT_IN_SAMPLE,RUNTIME_COMPUTED}");
+    try expect("SELECT pg_settings_get_flags('event_triggers')", "{}");
+    try expect("SELECT pg_settings_get_flags('does_not_exist'), pg_settings_get_flags(NULL)", "NULL|NULL");
+    try expect("SELECT setting, unit, category, context, vartype, source, min_val, max_val, boot_val FROM pg_settings WHERE name = 'authentication_timeout'",
+        "60|s|Connections and Authentication / Authentication|sighup|integer|default|1|600|60");
+    try expect("SELECT setting, unit FROM pg_settings WHERE name = 'bgwriter_flush_after'", "64|8kB");
+    try expect("SELECT enumvals, setting FROM pg_settings WHERE name = 'archive_mode'", "{always,on,off}|off");
+    try expect("SELECT count(*) FROM pg_settings WHERE name = 'default_with_oids'", "0");
+    try run("SET event_triggers = off");
+    try expect("SELECT setting, source, boot_val FROM pg_show_all_settings() WHERE name = 'event_triggers'", "off|session|on");
+    try run("RESET event_triggers");
+    // The lateral form over every parameter runs in the pg-settings
+    // contract (this workspace holds 128 rows).
+}
+
+/// pg_class.relfilenode: a relation with storage has its own OID as its
+/// file number, a view none.
+fn relationFileNodes() !void {
+    try run("CREATE TABLE rfn_t (a INTEGER PRIMARY KEY)");
+    try run("CREATE VIEW rfn_v AS SELECT a FROM rfn_t");
+    try run("CREATE SEQUENCE rfn_s");
+    try expect("SELECT relname, relfilenode = oid, relfilenode = 0 FROM pg_class WHERE relname IN ('rfn_t', 'rfn_v', 'rfn_s', 'rfn_t_pkey') ORDER BY relname", "rfn_s|t|f;rfn_t|t|f;rfn_t_pkey|t|f;rfn_v|f|t");
+    try run("DROP VIEW rfn_v");
+    try run("DROP TABLE rfn_t");
+    try run("DROP SEQUENCE rfn_s");
+}
+
+/// Memberships granted by a role (PostgreSQL 16+): GRANTED BY records the
+/// grantor, DROP ROLE lists them, REASSIGN OWNED keeps them and DROP OWNED
+/// removes them; ADMIN through an INHERIT FALSE edge still counts
+/// (is_admin_of_role follows every membership).
+fn grantedMemberships() !void {
+    try run("CREATE ROLE gm_1");
+    try run("CREATE ROLE gm_2");
+    try run("CREATE ROLE gm_3");
+    try run("CREATE ROLE gm_4");
+    try run("GRANT gm_1 TO gm_2 WITH ADMIN OPTION");
+    try run("GRANT gm_1 TO gm_3 GRANTED BY gm_2");
+    try expect("SELECT pg_get_userbyid(member), pg_get_userbyid(grantor) FROM pg_auth_members WHERE roleid = 'gm_1'::regrole ORDER BY 1", "gm_2|ramsql;gm_3|gm_2");
+    try failsMessage("DROP ROLE gm_2", error.DependentObjects, "role \"gm_2\" cannot be dropped because some objects depend on it");
+    try same(db.errorReport(error.DependentObjects).?.text(.detail), "privileges for membership of role gm_3 in role gm_1");
+    try run("REASSIGN OWNED BY gm_2 TO gm_4");
+    try fails("DROP ROLE gm_2", error.DependentObjects);
+    try run("DROP OWNED BY gm_2");
+    try expect("SELECT pg_get_userbyid(member) FROM pg_auth_members WHERE roleid = 'gm_1'::regrole ORDER BY 1", "gm_2");
+    try run("DROP ROLE gm_2");
+    try same(try query(&replica, "SELECT count(*) FROM pg_auth_members WHERE roleid = 'gm_1'::regrole"), "0");
+    // ADMIN held by a group reached through an INHERIT FALSE edge.
+    try run("GRANT gm_1 TO gm_3 WITH ADMIN OPTION");
+    try run("GRANT gm_3 TO gm_4 WITH INHERIT FALSE");
+    try run("ALTER ROLE gm_4 CREATEROLE");
+    try as("gm_4");
+    try run("COMMENT ON ROLE gm_1 IS 'admin through a non-inheriting edge'");
+    try as("ramsql");
+    try run("COMMENT ON ROLE gm_1 IS NULL");
+    try run("DROP ROLE gm_4");
+    try run("DROP ROLE gm_3");
+    try run("DROP ROLE gm_1");
+}
+
+/// pg_describe_object (getObjectDescription) over the kinds this catalog
+/// keeps; names are schema-qualified when not visible.
+fn objectDescriptions() !void {
+    try run("CREATE SCHEMA od_s");
+    try run("CREATE TABLE od_t (a INTEGER PRIMARY KEY, b TEXT)");
+    try run("CREATE TABLE od_s.od_hidden (a INTEGER)");
+    try run("CREATE VIEW od_v AS SELECT a FROM od_t");
+    try run("CREATE SEQUENCE od_seq");
+    try run("CREATE FUNCTION od_f(INTEGER) RETURNS INTEGER LANGUAGE sql AS 'SELECT $1'");
+    try run("CREATE PROCEDURE od_p() LANGUAGE sql AS 'SELECT 1'");
+    try run("CREATE ROLE od_role");
+    try run("ALTER TABLE od_t ENABLE ROW LEVEL SECURITY");
+    try run("CREATE POLICY od_pol ON od_t USING (true)");
+    try expect("SELECT pg_describe_object('pg_class'::regclass, 'od_t'::regclass, 0), pg_describe_object('pg_class'::regclass, 'od_t'::regclass, 2)", "table od_t|column b of table od_t");
+    try expect("SELECT pg_describe_object('pg_class'::regclass, 'od_s.od_hidden'::regclass, 0), pg_describe_object('pg_class'::regclass, 'od_v'::regclass, 0)", "table od_s.od_hidden|view od_v");
+    try expect("SELECT pg_describe_object('pg_class'::regclass, 'od_seq'::regclass, 0), pg_describe_object('pg_class'::regclass, 'od_t_pkey'::regclass, 0)", "sequence od_seq|index od_t_pkey");
+    try expect("SELECT pg_describe_object('pg_proc'::regclass, 'od_f'::regproc, 0), pg_describe_object('pg_proc'::regclass, 'od_p'::regproc, 0)", "function od_f(integer)|procedure od_p()");
+    try expect("SELECT pg_describe_object('pg_namespace'::regclass, 'od_s'::regnamespace, 0), pg_describe_object('pg_authid'::regclass, 'od_role'::regrole, 0)", "schema od_s|role od_role");
+    try expect("SELECT pg_describe_object(classid, objid, 0) FROM (SELECT 'pg_policy'::regclass AS classid, oid AS objid FROM pg_policy WHERE polname = 'od_pol') p", "policy od_pol on table od_t");
+    try expect("SELECT pg_describe_object('pg_class'::regclass, 0, 0), pg_describe_object(NULL, 1, 0)", "NULL|NULL");
+    // getObjectDescription's "constraint %s on %s" (round 16).
+    try expect("SELECT pg_describe_object(classid, objid, 0) FROM (SELECT 'pg_constraint'::regclass AS classid, oid AS objid FROM pg_constraint WHERE conname = 'od_t_pkey') c", "constraint od_t_pkey on table od_t");
+    try run("DROP POLICY od_pol ON od_t");
+    try run("DROP ROLE od_role");
+    try run("DROP PROCEDURE od_p()");
+    try run("DROP FUNCTION od_f(INTEGER)");
+    try run("DROP SEQUENCE od_seq");
+    try run("DROP VIEW od_v");
+    try run("DROP TABLE od_t");
+    try run("DROP SCHEMA od_s CASCADE");
+}
+
+/// Policies whose expressions read a view (the view's rows as its owner
+/// sees them), and recursion through a view back to the policy's table.
+fn viewPolicies() !void {
+    try run("CREATE TABLE vp_allowed (name TEXT)");
+    try run("INSERT INTO vp_allowed VALUES ('one'), ('three')");
+    try run("CREATE VIEW vp_names AS SELECT name FROM vp_allowed");
+    try run("CREATE TABLE vp_data (id INTEGER, name TEXT)");
+    try run("INSERT INTO vp_data VALUES (1, 'one'), (2, 'two'), (3, 'three')");
+    try run("CREATE ROLE vp_reader");
+    try run("GRANT SELECT ON vp_data, vp_names TO vp_reader");
+    try run("ALTER TABLE vp_data ENABLE ROW LEVEL SECURITY");
+    try run("CREATE POLICY vp_p ON vp_data USING (name IN (SELECT name FROM vp_names))");
+    try as("vp_reader");
+    try expect("SELECT id FROM vp_data ORDER BY id", "1;3");
+    // The view reads its table with its owner's privileges.
+    try fails("SELECT name FROM vp_allowed", error.InsufficientPrivilege);
+    try as("ramsql");
+    try same(try query(&replica, "SELECT count(*) FROM pg_policy WHERE polname = 'vp_p'"), "1");
+    // A view over the policy's own table makes the policy recursive when
+    // its owner is subject to row security (a superuser owner bypasses it).
+    try run("CREATE VIEW vp_loop AS SELECT name FROM vp_data");
+    try run("CREATE ROLE vp_owner");
+    try run("GRANT SELECT ON vp_data, vp_names TO vp_owner");
+    try run("ALTER VIEW vp_loop OWNER TO vp_owner");
+    try run("CREATE POLICY vp_q ON vp_data USING (name IN (SELECT name FROM vp_loop))");
+    try run("GRANT SELECT ON vp_loop TO vp_reader");
+    try as("vp_reader");
+    try failsMessage("SELECT id FROM vp_data", error.InvalidObjectDefinition, "infinite recursion detected in policy for relation \"vp_data\"");
+    try as("ramsql");
+    try run("DROP POLICY vp_q ON vp_data");
+    try run("DROP VIEW vp_loop");
+    try run("DROP OWNED BY vp_owner");
+    try run("DROP ROLE vp_owner");
+    try run("DROP POLICY vp_p ON vp_data");
+    try run("DROP TABLE vp_data");
+    try run("DROP VIEW vp_names");
+    try run("DROP TABLE vp_allowed");
+    try run("DROP ROLE vp_reader");
+}
+
+/// pg_identify_object, pg_identify_object_as_address and
+/// pg_get_object_address (objectaddress.c): records whose fields bind by
+/// name and become columns in FROM; addresses round-trip.
+fn objectIdentities() !void {
+    try run("CREATE SCHEMA oi_s");
+    try run("CREATE TABLE oi_s.oi_t (a INTEGER PRIMARY KEY, b TEXT)");
+    try run("CREATE VIEW oi_s.oi_v AS SELECT a FROM oi_s.oi_t");
+    try run("CREATE FUNCTION oi_s.oi_f(INTEGER, TEXT) RETURNS INTEGER LANGUAGE sql AS 'SELECT $1'");
+    try run("CREATE ROLE oi_role");
+    try run("ALTER TABLE oi_s.oi_t ENABLE ROW LEVEL SECURITY");
+    try run("CREATE POLICY oi_pol ON oi_s.oi_t USING (true)");
+    try expect("SELECT (pg_identify_object('pg_class'::regclass, 'oi_s.oi_t'::regclass, 0)).*", "table|oi_s|oi_t|oi_s.oi_t");
+    try expect("SELECT (pg_identify_object('pg_class'::regclass, 'oi_s.oi_t'::regclass, 2)).identity", "oi_s.oi_t.b");
+    try expect("SELECT type, schema, name, identity FROM pg_identify_object('pg_proc'::regclass, 'oi_s.oi_f'::regproc, 0)", "function|oi_s|NULL|oi_s.oi_f(integer,pg_catalog.text)");
+    try expect("SELECT * FROM pg_identify_object('pg_type'::regclass, 'int4[]'::regtype, 0)", "type|pg_catalog|_int4|integer[]");
+    try expect("SELECT * FROM pg_identify_object('pg_authid'::regclass, 'oi_role'::regrole, 0)", "role|NULL|oi_role|oi_role");
+    try expect("SELECT * FROM pg_identify_object_as_address('pg_proc'::regclass, 'oi_s.oi_f'::regproc, 0)", "function|{oi_s,oi_f}|{integer,pg_catalog.text}");
+    // An undefined object keeps its class's type (getObjectTypeDescription
+    // with missing_ok; r7 security lane), the other fields NULL.
+    try expect("SELECT * FROM pg_identify_object('pg_class'::regclass, 0, 0)", "relation|NULL|NULL|NULL");
+    try expect("SELECT pg_get_object_address('table', '{oi_s,oi_t}', '{}') = ROW('pg_class'::regclass::oid, 'oi_s.oi_t'::regclass::oid, 0)", "t");
+    try expect("SELECT objsubid FROM pg_get_object_address('table column', '{oi_s,oi_t,b}', '{}')", "2");
+    // Round trips through the address of each kind.
+    try expect("SELECT i.type, i.identity FROM pg_get_object_address('policy', '{oi_s,oi_t,oi_pol}', '{}') a, pg_identify_object(a.classid, a.objid, a.objsubid) i", "policy|oi_pol on oi_s.oi_t");
+    try expect("SELECT i.identity FROM pg_get_object_address('function', '{oi_s,oi_f}', '{int4,text}') a, pg_identify_object_as_address(a.classid, a.objid, a.objsubid) x(t, n, g), pg_get_object_address(t, n, g) b, pg_identify_object(b.classid, b.objid, b.objsubid) i", "oi_s.oi_f(integer,pg_catalog.text)");
+    try expect("SELECT i.identity FROM pg_get_object_address('schema', '{oi_s}', '{}') a, pg_identify_object(a.classid, a.objid, a.objsubid) i", "oi_s");
+    // pg_split_walfile_name (stable, misc_functions r11): its OUT
+    // parameters are the columns in FROM.
+    try expect("SELECT segment_number > 0, timeline_id FROM pg_split_walfile_name('000000010000000100000000')", "t|1");
+    try expect("SELECT * FROM pg_split_walfile_name(NULL)", "NULL|NULL");
+    try expect("SELECT segment_number, file_offset FROM pg_walfile_name_offset('0/0'::pg_lsn + 16777217), pg_split_walfile_name(file_name)", "1|1");
+    // gist_translate_cmptype_common: COMPARE_OVERLAP, COMPARE_EQ, other.
+    try expect("SELECT gist_translate_cmptype_common(7), gist_translate_cmptype_common(3), gist_translate_cmptype_common(6), pg_typeof(gist_translate_cmptype_common(1))", "3|18|0|smallint");
+    // PostgreSQL's errors.
+    try failsMessage("SELECT pg_get_object_address('stone', '{}', '{}')", error.InvalidParameterValue, "unrecognized object type \"stone\"");
+    try failsMessage("SELECT pg_get_object_address('table', '{}', '{}')", error.InvalidParameterValue, "name list length must be at least 1");
+    try failsMessage("SELECT pg_get_object_address('table', '{NULL}', '{}')", error.NullValueNotAllowed, "name or argument lists may not contain nulls");
+    try failsMessage("SELECT pg_get_object_address('view column', '{one}', '{}')", error.InvalidParameterValue, "unsupported object type \"view column\"");
+    try failsMessage("SELECT pg_get_object_address('table', '{oi_s,zwei}', '{}')", error.TableNotFound, "relation \"oi_s.zwei\" does not exist");
+    try failsMessage("SELECT pg_get_object_address('view', '{oi_s,oi_t}', '{}')", error.WrongObjectType, "\"oi_s.oi_t\" is not a view");
+    try failsMessage("SELECT pg_get_object_address('table column', '{eins}', '{}')", error.Syntax, "column name must be qualified");
+    try failsMessage("SELECT pg_get_object_address('function', '{oi_s,zwei}', '{integer}')", error.UndefinedFunction, "function oi_s.zwei(integer) does not exist");
+    try failsMessage("SELECT pg_get_object_address('aggregate', '{eins}', '{}')", error.UndefinedFunction, "aggregate eins(*) does not exist");
+    try failsMessage("SELECT pg_get_object_address('type', '{a,b}', '{}')", error.InvalidParameterValue, "name list length must be exactly 1");
+    try failsMessage("SELECT pg_get_object_address('schema', '{one}', '{}')", error.UndefinedSchema, "schema \"one\" does not exist");
+    try failsMessage("SELECT pg_get_object_address('large object', '{blargh}', '{}')", error.InvalidTextRepresentation, "invalid input syntax for type oid: \"blargh\"");
+    try failsMessage("SELECT pg_get_object_address('trigger', '{oi_s,oi_t,nope}', '{}')", error.UndefinedObject, "trigger \"nope\" for table \"oi_s.oi_t\" does not exist");
+    try run("DROP POLICY oi_pol ON oi_s.oi_t");
+    try run("DROP ROLE oi_role");
+    try run("DROP SCHEMA oi_s CASCADE");
+}
+
+/// sql_drop with pg_event_trigger_dropped_objects, ddl_command_end with
+/// pg_event_trigger_ddl_commands, and table_rewrite with its table and
+/// reason (event_trigger.c): the lists are the catalog's difference over
+/// the firing command.
+fn eventObjectLists() !void {
+    try run("CREATE TABLE evd_log (n INTEGER, object_type TEXT, schema_name TEXT, object_name TEXT, object_identity TEXT, address_names TEXT[], original BOOLEAN, normal BOOLEAN)");
+    try run("CREATE SEQUENCE evd_seq");
+    try run("CREATE FUNCTION evd_drop() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO evd_log SELECT nextval('evd_seq'), object_type, schema_name, object_name, object_identity, address_names, original, normal FROM pg_event_trigger_dropped_objects(); END $$");
+    try run("CREATE TABLE evd_cmd (n INTEGER, command_tag TEXT, object_type TEXT, object_identity TEXT)");
+    try run("CREATE FUNCTION evd_end() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO evd_cmd SELECT nextval('evd_seq'), command_tag, object_type, object_identity FROM pg_event_trigger_ddl_commands(); END $$");
+    try failsMessage("SELECT * FROM pg_event_trigger_dropped_objects()", error.ObjectNotInPrerequisiteState, "pg_event_trigger_dropped_objects() can only be called in a sql_drop event trigger function");
+    try failsMessage("SELECT * FROM pg_event_trigger_ddl_commands()", error.ObjectNotInPrerequisiteState, "pg_event_trigger_ddl_commands() can only be called in an event trigger function");
+    // pg_event_trigger_table_rewrite_oid / _reason are longer than this
+    // configuration's 32-byte names; the rewrite trigger below raises.
+    try run("CREATE EVENT TRIGGER evd_sql_drop ON sql_drop EXECUTE PROCEDURE evd_drop()");
+    try run("CREATE EVENT TRIGGER evd_ddl_end ON ddl_command_end WHEN TAG IN ('CREATE TABLE', 'CREATE SCHEMA', 'CREATE FUNCTION') EXECUTE PROCEDURE evd_end()");
+    try run("CREATE SCHEMA evd_s");
+    try run("CREATE TABLE evd_s.\"t two\" (a INTEGER)");
+    try run("CREATE FUNCTION evd_s.f(INTEGER) RETURNS INTEGER LANGUAGE sql AS 'SELECT $1'");
+    try run("CREATE TABLE evd_lone (a INTEGER)");
+    try expect("SELECT command_tag, object_type, object_identity FROM evd_cmd ORDER BY n", "CREATE SCHEMA|schema|evd_s;CREATE TABLE|table|evd_s.\"t two\";CREATE FUNCTION|function|evd_s.f(integer);CREATE TABLE|table|public.evd_lone");
+    // A drop of nothing fires no sql_drop.
+    try run("DROP TABLE IF EXISTS evd_missing");
+    try expect("SELECT count(*) FROM evd_log", "0");
+    try run("DROP TABLE evd_lone");
+    try expect("SELECT object_type, schema_name, object_name, object_identity, address_names, original, normal FROM evd_log ORDER BY n", "table|public|evd_lone|public.evd_lone|{public,evd_lone}|t|f;type|public|evd_lone|public.evd_lone|{public.evd_lone}|f|f;type|public|_evd_lone|public.evd_lone[]|{public.evd_lone[]}|f|f");
+    try run("DELETE FROM evd_log");
+    try run("DROP SCHEMA evd_s CASCADE");
+    try expect("SELECT object_type, object_name, object_identity, original, normal FROM evd_log ORDER BY n", "schema|evd_s|evd_s|t|f;table|t two|evd_s.\"t two\"|f|t;type|t two|evd_s.\"t two\"|f|f;type|_t two|evd_s.\"t two\"[]|f|f;function|NULL|evd_s.f(integer)|f|t");
+    try run("DROP EVENT TRIGGER evd_sql_drop");
+    try run("DROP EVENT TRIGGER evd_ddl_end");
+    // table_rewrite: ALTER COLUMN TYPE that rewrites rows, not widenings.
+    try run("CREATE TABLE evd_rw (id INTEGER, foo DOUBLE PRECISION, amount NUMERIC(10,4), label VARCHAR(10))");
+    try run("CREATE FUNCTION evd_no_rewrite() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'rewrite of %', tg_tag; END $$");
+    try run("CREATE EVENT TRIGGER evd_rewrite ON table_rewrite EXECUTE PROCEDURE evd_no_rewrite()");
+    try failsMessage("ALTER TABLE evd_rw ALTER COLUMN foo TYPE NUMERIC", error.RaiseException, "rewrite of ALTER TABLE");
+    try run("ALTER TABLE evd_rw ALTER COLUMN amount TYPE NUMERIC(12,4)");
+    try run("ALTER TABLE evd_rw ALTER COLUMN label TYPE VARCHAR(20)");
+    try run("ALTER TABLE evd_rw ALTER COLUMN label TYPE TEXT");
+    try run("ALTER TABLE evd_rw ADD COLUMN baz INTEGER DEFAULT 0");
+    try fails("ALTER TABLE evd_rw ALTER COLUMN amount TYPE NUMERIC(12,2)", error.RaiseException);
+    try run("DROP EVENT TRIGGER evd_rewrite");
+    try run("DROP TABLE evd_rw, evd_log, evd_cmd");
+    try run("DROP FUNCTION evd_drop()");
+    try run("DROP FUNCTION evd_end()");
+    try run("DROP FUNCTION evd_no_rewrite()");
+    try run("DROP SEQUENCE evd_seq");
+}
+
+/// Circular ADMIN OPTION grants (AddRoleMems) and the RESTRICT / CASCADE
+/// revokes that follow from them (plan_recursive_revoke).
+fn adminGrantBack() !void {
+    try run("CREATE ROLE gb_1");
+    try run("CREATE ROLE gb_2");
+    try run("CREATE ROLE gb_3");
+    try run("GRANT gb_1 TO gb_2 WITH ADMIN OPTION");
+    try run("GRANT gb_1 TO gb_3 WITH ADMIN OPTION GRANTED BY gb_2");
+    try failsMessage("GRANT gb_1 TO gb_2 WITH ADMIN OPTION GRANTED BY gb_3", error.InvalidGrantOperation, "ADMIN option cannot be granted back to your own grantor");
+    try failsMessage("REVOKE ADMIN OPTION FOR gb_1 FROM gb_2", error.DependentObjects, "dependent privileges exist");
+    try failsMessage("REVOKE gb_1 FROM gb_2", error.DependentObjects, "dependent privileges exist");
+    try run("REVOKE ADMIN OPTION FOR gb_1 FROM gb_2 CASCADE");
+    try expect("SELECT pg_get_userbyid(member), admin_option FROM pg_auth_members WHERE roleid = 'gb_1'::regrole", "gb_2|f");
+    try run("GRANT gb_1 TO gb_2 WITH ADMIN OPTION");
+    try run("GRANT gb_1 TO gb_3 WITH ADMIN OPTION GRANTED BY gb_2");
+    try run("REVOKE gb_1 FROM gb_2 CASCADE");
+    try expect("SELECT count(*) FROM pg_auth_members WHERE roleid = 'gb_1'::regrole", "0");
+    // A plain grant back (no ADMIN OPTION) is allowed.
+    try run("GRANT gb_1 TO gb_2 WITH ADMIN OPTION");
+    try run("GRANT gb_1 TO gb_3 WITH ADMIN OPTION GRANTED BY gb_2");
+    try run("GRANT gb_1 TO gb_2 GRANTED BY gb_3");
+    try expect("SELECT pg_get_userbyid(member), pg_get_userbyid(grantor), admin_option FROM pg_auth_members WHERE roleid = 'gb_1'::regrole ORDER BY 2, 1", "gb_3|gb_2|t;gb_2|gb_3|f;gb_2|ramsql|t");
+    try fails("DROP ROLE gb_3", error.DependentObjects);
+    try run("DROP ROLE gb_1");
+    try run("DROP ROLE gb_3");
+    try run("DROP ROLE gb_2");
+}
+
 pub fn main() !void {
+    try adminGrantBack();
+    try eventObjectLists();
+    try objectIdentities();
+    try viewPolicies();
+    try objectDescriptions();
+    try grantedMemberships();
+    try relationFileNodes();
+    try settingFlags();
+    try eventTriggers();
+    try regTypes();
+    try ownedViews();
+    try partitionKeyDescription();
+    try ownedMaterializedViews();
     try largeObjectDefaultPrivileges();
     try largeObjectAclValues();
     try largeObjectDelegation();

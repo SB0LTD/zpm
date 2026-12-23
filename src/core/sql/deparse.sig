@@ -363,6 +363,7 @@ pub fn Deparse(comptime config: types.Config) type {
                     else if (n.cast_type == .oid and n.typmod == ast.regnamespace_typmod) try w.bytes("regnamespace")
                     else if (n.cast_type == .oid and n.typmod == ast.regprocedure_typmod) try w.bytes("regprocedure")
                     else if (n.cast_type == .oid and n.typmod == ast.regrole_typmod) try w.bytes("regrole")
+                    else if (n.cast_type == .oid and ast.regKind(n.typmod) != .none) try w.bytes(@tagName(ast.regKind(n.typmod)))
                     else try w.bytes(types.sqlTypeName(types.dataTypeOf(n.cast_type)));
                 },
                 else => return error.UnsupportedStatement,

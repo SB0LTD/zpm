@@ -419,7 +419,8 @@ fn collations() !void {
     try sqlstate(error.UndefinedObject, "42704");
     try rejects("SELECT 'a' COLLATE nope.\"C\"", error.UndefinedSchema);
     try sqlstate(error.UndefinedSchema, "3F000");
-    try rejects("SELECT 'a' COLLATE pg_c_utf8", error.UnsupportedStatement);
+    try rejects("SELECT 'a' COLLATE unicode", error.UnsupportedStatement);
+
     try rejects("SELECT 'a' COLLATE \"unicode\" < 'b'", error.UnsupportedStatement);
     try sqlstate(error.UnsupportedStatement, "0A000");
     // A BETWEEN lower bound is a b_expr: COLLATE cannot follow it.
@@ -857,7 +858,9 @@ fn regularExpressions() !void {
     // A program beyond Config.regex_states instructions is 54000 (the
     // first one PostgreSQL also refuses, as too complex: 2201B).
     try rejects("SELECT 'aaa' ~ '(a{255}){255}'", error.ProgramLimitExceeded);
-    try rejects("SELECT 'a' ~ 'a{255}a{255}a{255}'", error.ProgramLimitExceeded);
+    try rejects("SELECT 'a' ~ 'a{255}a{255}a{255}a{255}a{255}'", error.ProgramLimitExceeded);
+    // Nested capturing iterations fit (regex.sql: CVE-2007-4772 tests).
+    try single("SELECT 'a' ~ '^abcd*(((((^(a c(e?d)a+|)+|)+|)+|)+|a)+|)'", "f");
     try sqlstate(error.ProgramLimitExceeded, "54000");
 
     // Columns, NULLs and every operator form over a table.
@@ -1409,6 +1412,28 @@ fn textSearch() !void {
     }, &.{"ft"}, "SELECT id, tsv, q, tsv @@ q FROM ft ORDER BY id");
     try replicaShows("1|'hello':1,3 'world':2|'hello' & !'bye'|t;2|'z':1A|'a':*B <2> 'b'|f");
     try exec("DROP TABLE docs");
+
+    // tsvector_update_trigger (tsvector_op.c): the vector of the text
+    // columns, positions running on across them; an UPDATE that changes
+    // none of them keeps the vector. The configuration name must be
+    // schema-qualified (22023). The trigger survives replay.
+    try replay(&.{
+        "CREATE TABLE tvt(id INT PRIMARY KEY, title TEXT, body VARCHAR(40), tsv TSVECTOR)",
+        "CREATE TRIGGER tvt_tsv BEFORE INSERT OR UPDATE ON tvt FOR EACH ROW EXECUTE FUNCTION tsvector_update_trigger(tsv, 'pg_catalog.simple', title, body)",
+        "INSERT INTO tvt VALUES (1, 'Hello', 'big world', NULL), (2, NULL, 'Only body', NULL)",
+        "UPDATE tvt SET tsv = 'kept'::tsvector WHERE id = 2",
+    }, &.{"tvt"}, "SELECT id, tsv FROM tvt ORDER BY id");
+    try replicaShows("1|'big':2 'hello':1 'world':3;2|'kept'");
+    try exec("CREATE TABLE tvt(id INT PRIMARY KEY, title TEXT, body VARCHAR(40), tsv TSVECTOR)");
+    try exec("CREATE TRIGGER tvt_tsv BEFORE INSERT OR UPDATE ON tvt FOR EACH ROW EXECUTE FUNCTION tsvector_update_trigger(tsv, 'pg_catalog.simple', title, body)");
+    try exec("INSERT INTO tvt VALUES (1, 'Hello', 'big world', NULL)");
+    try exec("UPDATE tvt SET body = 'small world' WHERE id = 1");
+    try rows("SELECT tsv FROM tvt WHERE id = 1", "'hello':1 'small':2 'world':3");
+    try exec("CREATE TABLE tvu(a TEXT, v TSVECTOR)");
+    try exec("CREATE TRIGGER tvu_tsv BEFORE INSERT ON tvu FOR EACH ROW EXECUTE FUNCTION tsvector_update_trigger(v, 'simple', a)");
+    try rejects("INSERT INTO tvu VALUES ('x', NULL)", error.InvalidParameterValue);
+    try exec("DROP TABLE tvu");
+    try exec("DROP TABLE tvt");
 }
 
 pub fn main(init: std.process.Init) !void {

@@ -28,6 +28,7 @@ const types = @import("types.sig");
 const value_heap = @import("value_heap.sig");
 const character = @import("character.sig");
 const index_key = @import("index_key.sig");
+const partition_key = @import("partition_key.sig");
 const scan_zones = @import("scan_zones.sig");
 const exclusive = @import("exclusive.sig");
 const schema_arena = @import("schema_arena.sig");
@@ -739,7 +740,9 @@ pub fn Storage(comptime config: types.Config) type {
             ref_columns: [key_capacity]ColumnNumber = @splat(0),
             on_delete: ForeignAction = .no_action,
             on_update: ForeignAction = .no_action,
-            /// EXCLUDE: operator of each key column.
+            /// EXCLUDE: operator of each key column. FOREIGN KEY: `.overlap`
+            /// marks a column of ON DELETE SET NULL / SET DEFAULT (columns)
+            /// (all `.equal`: no list, every key column).
             operators: [key_capacity]ExclusionOperator = @splat(.equal),
             /// ADD ... NOT VALID CHECK / FOREIGN KEY whose existing rows
             /// were not checked (pg_constraint.convalidated false) until
@@ -759,6 +762,23 @@ pub fn Storage(comptime config: types.Config) type {
             /// (pg_constraint.conislocal false; coninhcount is derived from
             /// the current parents). Definition format 11, flag bit 7.
             inherited: bool = false,
+            /// An EXCLUDE constraint that is a PRIMARY KEY ('p') or UNIQUE
+            /// ('u') constraint WITHOUT OVERLAPS (PostgreSQL 18; tableddl
+            /// lane): its last column is the period (operator `&&`), the
+            /// others `=`. Change log: bit 4 / 5 of the first operator byte.
+            period: u8 = 0,
+
+            /// ON DELETE SET NULL / SET DEFAULT sets key column `position`.
+            pub fn setsColumn(self: *const Constraint, position: usize) bool {
+                var listed = false;
+                for (self.operators[0..self.column_count]) |operator| listed = listed or operator == .overlap;
+                return !listed or self.operators[position] == .overlap;
+            }
+
+            pub fn hasSetColumns(self: *const Constraint) bool {
+                for (self.operators[0..self.column_count]) |operator| if (operator == .overlap) return true;
+                return false;
+            }
 
             pub fn keyColumns(self: *const Constraint) []const ColumnNumber {
                 return self.columns[0..self.column_count];
@@ -766,6 +786,17 @@ pub fn Storage(comptime config: types.Config) type {
 
             pub fn refColumns(self: *const Constraint) []const ColumnNumber {
                 return self.ref_columns[0..self.column_count];
+            }
+
+            /// A UNIQUE / PRIMARY KEY constraint's INCLUDE columns (round 4,
+            /// ddl lane): kept in `expression` as a little-endian u16 per
+            /// column (these kinds have no expression of their own).
+            pub fn includeColumns(self: *const Constraint, out: *[key_capacity]ColumnNumber) []const ColumnNumber {
+                if (self.kind != .unique and self.kind != .primary) return out[0..0];
+                const bytes = self.expression.slice();
+                const count = @min(bytes.len / 2, key_capacity);
+                for (0..count) |position| out[position] = @intCast(@as(u16, bytes[2 * position]) | (@as(u16, bytes[2 * position + 1]) << 8));
+                return out[0..count];
             }
         };
 
@@ -936,20 +967,126 @@ pub fn Storage(comptime config: types.Config) type {
         }
 
         /// PARTITION BY strategy of a partitioned table ('p') and the bound
-        /// of a partition (`parent` != 0 with relkind 'r').
-        pub const PartitionStrategy = enum(u8) { none = 0, range = 1, list = 2 };
-        pub const PartitionBound = enum(u8) { none = 0, range = 1, list = 2, default = 3 };
-        pub const partition_values: usize = 4;
+        /// of a partition (`parent` != 0 with a bound). A sub-partitioned
+        /// partition has both (regression round 2, partitioning lane).
+        pub const PartitionStrategy = enum(u8) { none = 0, range = 1, list = 2, hash = 3 };
+        pub const PartitionBound = enum(u8) { none = 0, range = 1, list = 2, default = 3, hash = 4 };
+        /// Key elements of one partition key (PostgreSQL allows 32; more
+        /// here is ProgramLimitExceeded at CREATE TABLE).
+        pub const partition_keys: usize = 4;
+        /// Values of one bound: LIST values, or a RANGE bound's lower then
+        /// upper datums (2 x key elements).
+        pub const partition_values: usize = 255;
+        pub const PartitionBounds = partition_key.Bounds(config);
         pub const Partition = struct {
             strategy: PartitionStrategy = .none,
-            key: ColumnNumber = 0,
+            /// Key elements: a column, or expression_key (its text is the
+            /// next of `expressions`, its value the next program element).
+            key_count: u8 = 0,
+            keys: [partition_keys]ColumnNumber = @splat(0),
+            /// Each element's type, collation OID (0: the type's default)
+            /// and operator class OID (0: the type's default class).
+            key_types: [partition_keys]types.DataType = @splat(.integer),
+            collations: [partition_keys]u32 = @splat(0),
+            opclasses: [partition_keys]u32 = @splat(0),
+            /// Expression elements' source texts in key order, NUL-separated.
+            expressions: V.Text = .{},
+            /// The expression elements compiled (index_key.sig); derived
+            /// from `expressions` whenever a definition is installed.
+            program: KeyPrograms.Program = .{},
             bound: PartitionBound = .none,
-            /// RANGE: values[0] FROM, values[1] TO; bit 0 / bit 1 of
-            /// `unbounded` mark MINVALUE / MAXVALUE. LIST: `count` values.
+            /// LIST: values; RANGE: 2 x key elements (lower, then upper).
             count: u8 = 0,
-            unbounded: u8 = 0,
-            values: [partition_values]V.Cell = @splat(.null_value),
+            /// RANGE datum kinds (partition_key.RangeKind) per position.
+            kinds: [2 * partition_keys]u8 = @splat(0),
+            /// HASH: WITH (MODULUS m, REMAINDER r).
+            modulus: u32 = 0,
+            remainder: u32 = 0,
+            /// The bound values encoded (partition_key.Bounds.encode).
+            data_len: u16 = 0,
+            data: [config.partition_bound_bytes]u8 = @splat(0),
+
+            pub fn keyColumns(self: *const Partition) []const ColumnNumber {
+                return self.keys[0..self.key_count];
+            }
+
+            /// Bound value `position` (decoded).
+            pub fn value(self: *const Partition, position: usize) V.Cell {
+                var at: usize = 0;
+                var index: usize = 0;
+                while (index < position) : (index += 1) _ = PartitionBounds.decode(&self.data, &at);
+                return PartitionBounds.decode(&self.data, &at);
+            }
+
+            /// All bound values decoded (count of them).
+            pub fn values(self: *const Partition, out: []V.Cell) usize {
+                var at: usize = 0;
+                const n = @min(out.len, self.count);
+                for (out[0..n]) |*cell| cell.* = PartitionBounds.decode(&self.data, &at);
+                return n;
+            }
+
+            /// Appends a bound value (54000 when it does not fit).
+            pub fn push(self: *Partition, cell: *const V.Cell) Error!void {
+                if (self.count == partition_values or !PartitionBounds.encode(&self.data, &self.data_len, cell)) return error.ProgramLimitExceeded;
+                self.count += 1;
+            }
+
+            /// Drops the bound (DETACH PARTITION, NO INHERIT).
+            pub fn clearBound(self: *Partition) void {
+                self.bound = .none;
+                self.count = 0;
+                self.kinds = @splat(0);
+                self.modulus = 0;
+                self.remainder = 0;
+                self.data_len = 0;
+            }
+
+            /// Copies another partition's bound part (ATTACH PARTITION).
+            pub fn setBound(self: *Partition, other: *const Partition) void {
+                self.bound = other.bound;
+                self.count = other.count;
+                self.kinds = other.kinds;
+                self.modulus = other.modulus;
+                self.remainder = other.remainder;
+                self.data_len = other.data_len;
+                self.data = other.data;
+            }
+
+            /// Whether key element `element` is the column `column` (or an
+            /// expression reading it: see keyUsesColumn in the binder).
+            pub fn keyHasColumn(self: *const Partition, column: usize) bool {
+                for (self.keyColumns()) |key| if (key != expression_key and key == column) return true;
+                return false;
+            }
         };
+
+        /// The key values of a row of a partitioned table (its column and
+        /// expression elements, in key order).
+        pub fn partitionKeyValues(partition: *const Partition, cells: []const V.Cell, out: *[partition_keys]V.Cell) Error!usize {
+            var element: usize = 0;
+            for (partition.keyColumns(), 0..) |column, position| {
+                if (column == expression_key) {
+                    if (!partition.program.ready() or element >= partition.program.elements) return error.UnsupportedStatement;
+                    out[position] = try KeyPrograms.eval(&partition.program, element, cells);
+                    element += 1;
+                } else out[position] = cells[column];
+            }
+            return partition.key_count;
+        }
+
+        /// compute_partition_hash_value: the row hash of key values (NULL
+        /// elements are skipped). Null when an element's type has no
+        /// default hash support here.
+        pub fn partitionRowHash(parent: *const Partition, key: []const V.Cell) ?u64 {
+            var row: u64 = 0;
+            for (key, 0..) |*cell, position| {
+                if (cell.* == .null_value) continue;
+                const hash = PartitionBounds.hashCell(cell, parent.key_types[position], partition_key.hash_partition_seed) orelse return null;
+                row = partition_key.hashCombine64(row, hash);
+            }
+            return row;
+        }
 
         const ScanHint = struct { slot: u32 align(64) = 0 };
 
@@ -1004,6 +1141,11 @@ pub fn Storage(comptime config: types.Config) type {
             /// View options security_barrier and security_invoker (view_*
             /// bits below; B11 wave 6, change-log op 125).
             view_flags: u8 = 0,
+            /// PostgreSQL heap layout facts for TABLESAMPLE and join-order
+            /// estimates: bits 0-6 the fillfactor storage parameter, bit 7
+            /// set once VACUUM or ANALYZE recorded the row count. Never
+            /// durable (rebuilt from the reloptions; statistics reset).
+            heap_layout: u8 = 100,
             /// OIDs of the relations a view reads (DROP dependency checks).
             depend_count: usize = 0,
             depends: [depend_capacity]u32 = @splat(0),
@@ -1365,6 +1507,9 @@ pub fn Storage(comptime config: types.Config) type {
         pub const view_barrier_on: u8 = 2;
         pub const view_invoker_set: u8 = 4;
         pub const view_invoker_on: u8 = 8;
+        /// reloptions order (PostgreSQL keeps them as written): set when
+        /// security_invoker precedes security_barrier.
+        pub const view_invoker_first: u8 = 16;
 
         /// INHERITS parents of one table beyond the first (PostgreSQL has
         /// no limit; inherit.sql and test_setup use up to three).
@@ -1377,6 +1522,41 @@ pub fn Storage(comptime config: types.Config) type {
             if (table.parent == oid) return true;
             for (table.more_parents[0..table.more_parent_count]) |other| if (other == oid) return true;
             return false;
+        }
+
+        /// Whether foreign key `a` over columns `at` and `b` over `bt` are
+        /// one definition (tryAttachPartitionForeignKey): the same key
+        /// columns by name, referenced table, columns and equality, and
+        /// the same deferrability, actions and match type.
+        pub fn sameForeignKey(at: []const V.Column, a: *const Constraint, bt: []const V.Column, b: *const Constraint) bool {
+            if (a.kind != .foreign or b.kind != .foreign) return false;
+            if (a.ref_oid != b.ref_oid or a.column_count != b.column_count or a.period != b.period) return false;
+            if (a.on_delete != b.on_delete or a.on_update != b.on_update or a.match_full != b.match_full) return false;
+            if (a.deferrable != b.deferrable or a.initially_deferred != b.initially_deferred) return false;
+            for (a.keyColumns(), b.keyColumns(), a.refColumns(), b.refColumns(), a.operators[0..a.column_count], b.operators[0..b.column_count]) |ak, bk, ar, br, ao, bo| {
+                if (ar != br or ao != bo) return false;
+                if (ak >= at.len or bk >= bt.len or !types.same(at[ak].name.slice(), bt[bk].name.slice())) return false;
+            }
+            return true;
+        }
+
+        /// A partition's index matching its partitioned table's index
+        /// (CompareIndexInfo): the same access method, uniqueness, key
+        /// columns by name with their options and classes, INCLUDE
+        /// columns, expressions and predicate.
+        pub fn sameIndex(at: []const V.Column, a: *const Index, bt: []const V.Column, b: *const Index) bool {
+            if (a.unique != b.unique or a.nulls_not_distinct != b.nulls_not_distinct or a.hash != b.hash or a.method != b.method) return false;
+            if (a.key_count != b.key_count or a.include_count != b.include_count) return false;
+            for (a.keyColumns(), b.keyColumns(), a.options[0..a.key_count], b.options[0..b.key_count], a.opclasses[0..a.key_count], b.opclasses[0..b.key_count]) |ak, bk, ao, bo, ac, bc| {
+                if (ao != bo or ac != bc) return false;
+                if ((ak == expression_key) != (bk == expression_key)) return false;
+                if (ak == expression_key) continue;
+                if (ak >= at.len or bk >= bt.len or !types.same(at[ak].name.slice(), bt[bk].name.slice())) return false;
+            }
+            for (a.includes[0..a.include_count], b.includes[0..b.include_count]) |ak, bk| {
+                if (ak >= at.len or bk >= bt.len or !types.same(at[ak].name.slice(), bt[bk].name.slice())) return false;
+            }
+            return mem.eql(u8, a.expressions.slice(), b.expressions.slice()) and mem.eql(u8, a.predicate.slice(), b.predicate.slice());
         }
 
         /// The parents of `table` in declaration order (empty: none).
@@ -1436,42 +1616,38 @@ pub fn Storage(comptime config: types.Config) type {
             table.view_flags = extras.view_flags;
         }
 
-        /// Whether a partition bound admits a key value (NULL only into a
-        /// DEFAULT partition or a list naming NULL).
-        pub fn partitionContains(partition: *const Partition, key: *const V.Cell) bool {
+        /// Whether a partition's bound admits the key values `key` of its
+        /// parent's key (NULL only into a DEFAULT partition or a list
+        /// naming NULL; `row_hash` for a hash bound). DEFAULT admits
+        /// nothing here: callers check its siblings.
+        pub fn partitionContains(partition: *const Partition, key: []const V.Cell, row_hash: ?u64) bool {
             switch (partition.bound) {
                 .none, .default => return false,
+                .hash => {
+                    const hash = row_hash orelse return false;
+                    return partition.modulus != 0 and hash % partition.modulus == partition.remainder;
+                },
                 .range => {
-                    if (key.* == .null_value) return false;
-                    if (partition.unbounded & 1 == 0 and V.compare(key, &partition.values[0]) < 0) return false;
-                    if (partition.unbounded & 2 == 0 and V.compare(key, &partition.values[1]) >= 0) return false;
+                    for (key) |*cell| if (cell.* == .null_value) return false;
+                    const n = key.len;
+                    if (n == 0 or 2 * n != partition.count) return false;
+                    var datums: [2 * partition_keys]V.Cell = undefined;
+                    _ = partition.values(datums[0 .. 2 * n]);
+                    if (PartitionBounds.rangeDatumCompare(datums[0..n], partition.kinds[0..n], key) > 0) return false;
+                    if (PartitionBounds.rangeDatumCompare(datums[n .. 2 * n], partition.kinds[n .. 2 * n], key) <= 0) return false;
                     return true;
                 },
                 .list => {
-                    for (partition.values[0..partition.count]) |*value| {
-                        if (key.* != .null_value and V.compare(key, value) == 0) return true;
+                    if (key.len == 0) return false;
+                    var at: usize = 0;
+                    for (0..partition.count) |_| {
+                        const listed = PartitionBounds.decode(&partition.data, &at);
+                        if (listed == .null_value) {
+                            if (key[0] == .null_value) return true;
+                        } else if (key[0] != .null_value and V.compare(&key[0], &listed) == 0) return true;
                     }
                     return false;
                 },
-            }
-        }
-
-        /// Whether two sibling partition bounds share a key value.
-        pub fn partitionsOverlap(a: *const Partition, b: *const Partition) bool {
-            if (a.bound == .default and b.bound == .default) return true;
-            if (a.bound != b.bound) return false;
-            switch (a.bound) {
-                .range => {
-                    // [a0, a1) and [b0, b1) meet iff a0 < b1 and b0 < a1.
-                    const a_below = (a.unbounded & 1 != 0) or (b.unbounded & 2 != 0) or V.compare(&a.values[0], &b.values[1]) < 0;
-                    const b_below = (b.unbounded & 1 != 0) or (a.unbounded & 2 != 0) or V.compare(&b.values[0], &a.values[1]) < 0;
-                    return a_below and b_below;
-                },
-                .list => {
-                    for (a.values[0..a.count]) |*value| if (partitionContains(b, value)) return true;
-                    return false;
-                },
-                else => return false,
             }
         }
 
@@ -2296,7 +2472,7 @@ pub fn Storage(comptime config: types.Config) type {
                 .date => |value| signedKey(value),
                 .timestamp, .timestamptz, .time, .money => |value| signedKey(value),
                 .boolean => |value| @intFromBool(value),
-                .pg_lsn, .xid8 => |value| value,
+                .pg_lsn, .xid8, .tid => |value| value,
                 .regtype, .regproc => |value| value,
                 .pg_internal_char => |value| value,
                 .text, .bytea => |*text| bytesKey(text.slice()),
@@ -3135,6 +3311,7 @@ pub fn Storage(comptime config: types.Config) type {
             table.primary_index_oid = 0;
             table.pending_late_primary = false;
             table.constraint_count = 0;
+            table.heap_layout = 100;
             setExtras(table, &.{});
             table.truncate_csn = 0;
             table.pending_truncate = .{};
@@ -3783,6 +3960,56 @@ pub fn Storage(comptime config: types.Config) type {
         /// Committed view: the newest stamped version, unless it is dead.
         pub fn visible(table: *const Table, slot: usize) ?u32 {
             return visibleAt(table, slot, committed_view);
+        }
+
+        /// PostgreSQL's heap tuples per 8 kB page for rows of the table:
+        /// MAXALIGNed header and data plus a line pointer each, varlena
+        /// values counted as short ones of 8 bytes, the fillfactor's free
+        /// space kept back, at most MaxHeapTuplesPerPage (291).
+        pub fn heapTuplesPerPage(table: *const Table) u32 {
+            var data: u32 = 0;
+            for (table.columns[0..table.column_count]) |*column| {
+                const info = types.typeInfo(column.data_type);
+                const alignment: u32 = switch (info.alignment) {
+                    'c' => 1,
+                    's' => 2,
+                    'd' => 8,
+                    else => 4,
+                };
+                if (info.len > 0) {
+                    data = (data + alignment - 1) / alignment * alignment + @as(u32, @intCast(info.len));
+                } else data += 8;
+            }
+            const tuple = (24 + data + 7) / 8 * 8 + 4;
+            const fill: u32 = @max(10, @min(100, table.heap_layout & 0x7f));
+            const usable: u32 = 8168 - 8192 * (100 - fill) / 100;
+            return @max(1, @min(291, usable / tuple));
+        }
+
+        /// The xid a transaction's own writes carry: pg_current_xact_id's
+        /// (the transaction's epoch + 2, Database's xact_id).
+        pub fn pendingXid(tx: TxRef) u32 {
+            return @truncate(@as(u64, tx.epoch) + 2);
+        }
+
+        /// The system columns ctid, xmin, cmin, xmax, cmax PostgreSQL shows
+        /// for `version`, computed only for a query that names them: ctid
+        /// is the version's arena position in heap pages of the table's
+        /// rows; xmin / xmax the writing transaction's xid while pending
+        /// (pendingXid), its commit sequence number once committed, 0 with
+        /// no deletion; cmin and cmax both the raw command id (the deleting
+        /// command's once deleted), as heap_getsysattr reads t_cid.
+        pub fn systemValues(table: *const Table, version: u32, out: []V.Cell) void {
+            const per_page = heapTuplesPerPage(table);
+            out[0] = .{ .tid = @as(u64, version / per_page) << 16 | (version % per_page + 1) };
+            const entry = &table.versions[version];
+            const xmin: u32 = if (entry.pendingCreation()) |change| pendingXid(change.tx) else @truncate(entry.creationCsn());
+            const xmax: u32 = if (!entry.hasDeletion()) 0 else if (entry.pendingDeletion()) |change| pendingXid(change.tx) else @truncate(entry.deletionCsn());
+            const cid: u32 = if (entry.hasDeletion()) entry.xmax_cid else entry.xmin_cid;
+            out[1] = .{ .integer = xmin };
+            out[2] = .{ .integer = cid };
+            out[3] = .{ .integer = xmax };
+            out[4] = .{ .integer = cid };
         }
 
         /// The version created right after `version` in its row's chain.
@@ -4684,6 +4911,11 @@ pub fn Storage(comptime config: types.Config) type {
                 if (new_versions < versions or new_versions <= new_rows) return error.VersionCapacity;
                 if (try acquireGrowth(table, pool, new_rows, new_versions, hashCapacity(table))) |found| break found;
                 if (rows_step == rows_needed and versions_step == versions_needed) {
+                    // No piece fits even the smallest step at the policy's
+                    // version proportion: a table past half the arena has
+                    // no room for a second block its size. More row slots
+                    // may still come from version slots it never used.
+                    if (rows_needed != 0) if (try acquireLean(table, pool, old_rows, rows_needed, versions)) |found| break found;
                     pool.refused += 1;
                     return error.VersionCapacity;
                 }
@@ -4692,6 +4924,31 @@ pub fn Storage(comptime config: types.Config) type {
             };
             moveBank(table, pool, &growth, deferred);
             pool.grown += 1;
+        }
+
+        /// The blocks of a table gaining row slots when memory is short for
+        /// the policy's version proportion: its versions shrink to the ones
+        /// it has used (version_high: versions keep their positions, and the
+        /// free list holds only slots below it) plus two per new row slot,
+        /// so a block whose version slots mostly sat unused (WhatsApp's
+        /// event_config: 46,080 versions, 15,360 used) moves into a smaller
+        /// one. Row slots grow by a quarter, less when that does not fit,
+        /// never below `rows_needed`. Null when no such block saves memory
+        /// or fits; the versions grow back later as the policy has them.
+        fn acquireLean(table: *const Table, pool: *BankPool, old_rows: usize, rows_needed: usize, versions: usize) Error!?Growth {
+            const limit = @max(pool.policy.max_rows, old_rows);
+            var step: usize = @max(rows_needed, old_rows / 4);
+            while (true) {
+                const new_rows = @min(old_rows + step, limit);
+                if (new_rows <= old_rows) return null;
+                var new_versions = @max(versions, table.version_high + 2 * (new_rows - old_rows));
+                new_versions = @min(@max(new_versions, new_rows + 1), 0x7fffffff);
+                if (new_versions < table.versions.len) {
+                    if (try acquireGrowth(table, pool, new_rows, new_versions, hashCapacity(table))) |found| return found;
+                }
+                if (step == rows_needed) return null;
+                step = @max(rows_needed, step / 2);
+            }
         }
 
         /// Copies a table into its grown blocks and lets the old ones go.
@@ -5121,11 +5378,17 @@ pub fn Storage(comptime config: types.Config) type {
 
         /// An exclusive DDL or replay caller may borrow an empty scalar
         /// index bank to validate an entire primary key without query scratch.
-        pub fn validatePrimaryColumns(table: *Table, columns: []const ColumnNumber, definitions: []const V.Column, snap: Snapshot, control: ?*types.ExecutionControl) types.Error!void {
+        pub fn validatePrimaryColumns(table: *Table, columns: []const ColumnNumber, definitions: []const V.Column, snap: Snapshot, control: ?*types.ExecutionControl, duplicate: *u32) types.Error!void {
             exclusive.require();
             const bank = table.key_index[0..];
             if (columns.len == 0 or bank.len == 0 or bank.len & (bank.len - 1) != 0) return error.IndexCapacity;
-            for (bank) |entry| if (entry != 0) return error.IndexCapacity;
+            // Without a scalar primary key the bank holds no live entries;
+            // a reused slot (an ALTER TABLE rewrite copy, a dropped table's
+            // slot) can still carry its previous table's: they are stale,
+            // not a full index (ADD PRIMARY KEY (a, b) was 54000).
+            if (table.primary_column != null) {
+                for (bank) |entry| if (entry != 0) return error.IndexCapacity;
+            } else @memset(bank, 0);
             defer @memset(bank, 0);
             var entries: usize = 0;
             for (0..table.row_high) |row| {
@@ -5147,7 +5410,10 @@ pub fn Storage(comptime config: types.Config) type {
                         var scratch: V.Cell = undefined;
                         const candidate = borrowVersionCell(table, version, column, &scratch);
                         if (!versionCellEquals(table, bank[position] - 1, column, candidate)) break;
-                    } else return error.PrimaryKeyViolation;
+                    } else {
+                        duplicate.* = @intCast(version);
+                        return error.PrimaryKeyViolation;
+                    }
                 }
                 bank[position] = version + 1;
                 entries += 1;

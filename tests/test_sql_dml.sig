@@ -313,7 +313,9 @@ fn identity() !void {
     try expect("INSERT INTO byd (v) VALUES (1) RETURNING id", "100");
     try expect("INSERT INTO byd VALUES (5, 2) RETURNING id", "5");
     try expect("INSERT INTO byd OVERRIDING USER VALUE VALUES (5, 3) RETURNING id", "110");
-    try rejectsOnly("CREATE TABLE badid (id TEXT GENERATED ALWAYS AS IDENTITY)", error.TypeMismatch);
+    // PostgreSQL (sequence.c init_params): 22023 "identity column type must be
+    // smallint, integer, or bigint".
+    try rejectsOnly("CREATE TABLE badid (id TEXT GENERATED ALWAYS AS IDENTITY)", error.InvalidParameterValue);
     try autocommit("DROP TABLE byd");
     try rejectsOnly("SELECT nextval('byd_id_seq')", error.TableNotFound);
     try autocommit("DROP TABLE ident");

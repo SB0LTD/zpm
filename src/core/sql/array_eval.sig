@@ -13,6 +13,7 @@ const array = @import("array.sig");
 const value = @import("value.sig");
 const geometry = @import("geometry.sig");
 const json_eval = @import("json_eval.sig");
+const expr = @import("expr.sig");
 const Error = types.Error;
 const none = ast.none;
 
@@ -21,6 +22,14 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
     const A = V.Arrays;
     const Io = value.Io(config);
     return struct {
+        /// An array function's own message (arrayfuncs.c ereports).
+        noinline fn say(ctx: *const E.Context, err: Error, message: []const u8, detail: ?[]const u8) Error {
+            const report = ctx.session.report orelse return err;
+            const b = report.begin(err).message("{s}", .{message});
+            if (detail) |text| _ = b.detail("{s}", .{text});
+            return err;
+        }
+
         fn node(ctx: *const E.Context, id: u16) *const ast.Node {
             return &ctx.pool.nodes[id];
         }
@@ -100,7 +109,7 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
             if (source == .null_value) return .null_value;
             const bytes = source.array.slice();
             const shape = A.shape(bytes);
-            if (shape.ndim > 1) return error.UnsupportedStatement;
+            if (shape.ndim > 1) return say(ctx, error.UnsupportedStatement, "searching for elements in multidimensional arrays is not supported", null);
             const all = n.func == .array_positions;
             if (shape.ndim == 0) return if (all) empty(.integer32) else .null_value;
             if (start_id != none and start == .null_value) return error.NullValueNotAllowed;
@@ -181,7 +190,10 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
             const bytes = source.array.slice();
             const shape = A.shape(bytes);
             const length: i64 = if (shape.ndim == 0) 0 else shape.dims[0];
-            if (count.integer < 0 or count.integer > length) return error.ArraySubscriptError;
+            if (count.integer < 0 or count.integer > length) {
+                if (ctx.session.report) |report| _ = report.begin(error.ArraySubscriptError).message("number of elements to trim must be between 0 and {d}", .{length});
+                return error.ArraySubscriptError;
+            }
             if (count.integer == 0) return source;
             if (count.integer == length) return empty(shape.element);
             var layout = shape;
@@ -202,21 +214,26 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
             const dims = try E.eval(ctx, dims_id);
             const bounds_id = node(ctx, dims_id).next;
             const bounds: V.Cell = if (bounds_id == none) .null_value else try E.eval(ctx, bounds_id);
-            if (dims == .null_value or (bounds_id != none and bounds == .null_value)) return error.NullValueNotAllowed;
+            if (dims == .null_value or (bounds_id != none and bounds == .null_value)) return say(ctx, error.NullValueNotAllowed, "dimension array or low bound array cannot be null", null);
             var layout: array.Shape = .{ .element = elementData(n.ty) };
+            const one_dim = "Dimension array must be one dimensional.";
+            const lower_one = "Lower bound of dimension array must be one.";
             const dims_shape = A.shape(dims.array.slice());
-            if (dims_shape.ndim > 1) return error.ArraySubscriptError;
-            if (dims_shape.ndim == 1 and dims_shape.lbounds[0] != 1) return error.ArraySubscriptError;
-            if (dims_shape.has_nulls) return error.NullValueNotAllowed;
+            if (dims_shape.ndim > 1) return say(ctx, error.ArraySubscriptError, "wrong number of array subscripts", one_dim);
+            if (dims_shape.ndim == 1 and dims_shape.lbounds[0] != 1) return say(ctx, error.ArraySubscriptError, "wrong range of array subscripts", lower_one);
+            if (dims_shape.has_nulls) return say(ctx, error.NullValueNotAllowed, "dimension values cannot be null", null);
             const ndim: usize = if (dims_shape.ndim == 0) 0 else dims_shape.dims[0];
-            if (ndim > array.max_dims) return error.ProgramLimitExceeded;
+            if (ndim > array.max_dims) {
+                if (ctx.session.report) |report| _ = report.begin(error.ProgramLimitExceeded).message("number of array dimensions ({d}) exceeds the maximum allowed ({d})", .{ ndim, array.max_dims });
+                return error.ProgramLimitExceeded;
+            }
             if (bounds_id != none) {
                 const bounds_shape = A.shape(bounds.array.slice());
-                if (bounds_shape.ndim > 1) return error.ArraySubscriptError;
-                if (bounds_shape.ndim == 1 and bounds_shape.lbounds[0] != 1) return error.ArraySubscriptError;
-                if (bounds_shape.has_nulls) return error.NullValueNotAllowed;
+                if (bounds_shape.ndim > 1) return say(ctx, error.ArraySubscriptError, "wrong number of array subscripts", one_dim);
+                if (bounds_shape.ndim == 1 and bounds_shape.lbounds[0] != 1) return say(ctx, error.ArraySubscriptError, "wrong range of array subscripts", lower_one);
+                if (bounds_shape.has_nulls) return say(ctx, error.NullValueNotAllowed, "dimension values cannot be null", null);
                 const bounds_count: usize = if (bounds_shape.ndim == 0) 0 else bounds_shape.dims[0];
-                if (bounds_count != ndim) return error.ArraySubscriptError;
+                if (bounds_count != ndim) return say(ctx, error.ArraySubscriptError, "wrong number of array subscripts", "Low bound array has different size than dimensions array.");
             }
             if (ndim == 0) return empty(layout.element);
             layout.ndim = ndim;
@@ -313,7 +330,10 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
             if (source == .null_value or (n.func == .array_sample and size == .null_value)) return .null_value;
             const bytes = source.array.slice();
             const items = Items.of(bytes);
-            if (n.func == .array_sample and (size.integer < 0 or size.integer > items.count)) return error.InvalidParameterValue;
+            if (n.func == .array_sample and (size.integer < 0 or size.integer > items.count)) {
+                if (ctx.session.report) |report| _ = report.begin(error.InvalidParameterValue).message("sample size must be between 0 and {d}", .{items.count});
+                return error.InvalidParameterValue;
+            }
             if (items.count == 0) return if (n.func == .array_sample) empty(items.element) else source;
             // The copy reordered in place: the cell, or the statement value
             // region for an array longer than a cell (value-heap lane).
@@ -377,7 +397,15 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
             const bytes = source.array.slice();
             const items = Items.of(bytes);
             if (items.count < 2) return source;
-            if (n.integer != 0) return error.UnsupportedStatement;
+            if (n.integer != 0) {
+                // array_sort's lookup_type_cache: after the one-item return
+                // (no sort needed), before any element is compared.
+                if (ctx.session.report) |report| {
+                    const element = types.elementType(node(ctx, n.b).ty) orelse .unknown;
+                    _ = report.begin(error.UndefinedFunction).message("could not identify a comparison function for type {s}", .{types.sqlTypeName(types.dataTypeOf(element))});
+                }
+                return error.UndefinedFunction;
+            }
             // Insertion sort into the output buffer: item i is inserted after
             // every earlier item that does not order after it.
             // The output is as long as the input: the cell, or the statement
@@ -491,8 +519,8 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
             if (operand == .null_value or thresholds == .null_value) return .null_value;
             const bytes = thresholds.array.slice();
             const shape = A.shape(bytes);
-            if (shape.ndim > 1) return error.ArraySubscriptError;
-            if (shape.has_nulls) return error.NullValueNotAllowed;
+            if (shape.ndim > 1) return say(ctx, error.ArraySubscriptError, "thresholds must be one-dimensional array", null);
+            if (shape.has_nulls) return say(ctx, error.NullValueNotAllowed, "thresholds array must not contain NULLs", null);
             const items = Items.of(bytes);
             var left: usize = 0;
             var right: usize = items.count;
@@ -525,11 +553,35 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
                     if (flag & which == 0) continue;
                     const cell = try E.eval(ctx, item);
                     item = node(ctx, item).next;
-                    if (cell == .null_value) return error.NullValueNotAllowed;
+                    if (cell == .null_value) return say(ctx, error.NullValueNotAllowed, "array subscript in assignment must not be null", null);
                     if (which == array.Subscripts.lower_flag) lower[index] = cell.integer else upper[index] = cell.integer;
                 }
             }
+            if (n.ty == .point or n.ty == .box) {
+                // A fixed-length "array": a NULL value stays NULL, a NULL
+                // element leaves it unchanged; one subscript, 0 or 1.
+                if (base == .null_value) return .null_value;
+                if (assigned == .null_value) return base;
+                const index = lower[0].?;
+                if (layout.count != 1 or index < 0 or index > 1) return say(ctx, error.ArraySubscriptError, "array subscript out of range", null);
+                var updated = base;
+                switch (updated) {
+                    .point => |*p| if (index == 0) {
+                        p.x = assigned.float8;
+                    } else {
+                        p.y = assigned.float8;
+                    },
+                    .box => |*b| if (index == 0) {
+                        b.high = assigned.point;
+                    } else {
+                        b.low = assigned.point;
+                    },
+                    else => unreachable,
+                }
+                return updated;
+            }
             const element = elementData(n.ty);
+
             var source_bytes: []const u8 = &.{};
             var empty_bytes: V.Text = .{};
             if (base == .null_value) {
@@ -555,8 +607,9 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
                     const value_shape = A.shape(assigned.array.slice());
                     target.ndim = layout.count;
                     for (0..layout.count) |dim| {
-                        low[dim] = lower[dim] orelse return error.ArraySubscriptError;
-                        high[dim] = upper[dim] orelse return error.ArraySubscriptError;
+                        const both = "When assigning to a slice of an empty array value, slice boundaries must be fully specified.";
+                        low[dim] = lower[dim] orelse return say(ctx, error.ArraySubscriptError, "array slice subscript must provide both boundaries", both);
+                        high[dim] = upper[dim] orelse return say(ctx, error.ArraySubscriptError, "array slice subscript must provide both boundaries", both);
                         if (layout.flags[dim] & array.Subscripts.slice_flag == 0) {
                             high[dim] = low[dim];
                             low[dim] = 1;
@@ -610,7 +663,7 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
                 feed = A.Reader.init(assigned.array.slice());
                 var needed: usize = 1;
                 for (0..target.ndim) |dim| needed *= @intCast(high[dim] - low[dim] + 1);
-                if (feed.total < needed) return error.ArraySubscriptError;
+                if (feed.total < needed) return say(ctx, error.ArraySubscriptError, "source array too small", null);
             }
             var result: V.Text = .{};
             var writer = try Io.arrayWriter(&result, &target, ctx.session);
@@ -840,6 +893,58 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
                 try ctx.session.checkpoint();
                 // Conflicting implicit collations (B11 wave 6): 42P22.
                 if (n.input_ctype == .indeterminate and left != .null_value and cell != .null_value) return error.IndeterminateCollation;
+                if (n.op == .text_match) {
+                    // tsvector @@ ANY / ALL (tsquery[]), either order.
+                    if (left == .null_value or cell == .null_value) {
+                        unknown = true;
+                        continue;
+                    }
+                    const vector = if (left == .tsvector) left.tsvector.slice() else cell.tsvector.slice();
+                    const query = if (left == .tsquery) left.tsquery.slice() else cell.tsquery.slice();
+                    const matched = try Io.TextSearch.matches(vector, query, ctx.session.control);
+                    // ALL (symmetric + negated): stop at the first false.
+                    if (n.symmetric and n.negated) {
+                        if (!matched) {
+                            found = true;
+                            break;
+                        }
+                    } else if (matched) {
+                        found = true;
+                        break;
+                    }
+                    continue;
+                }
+                if (n.integer & ast.regex_any_flag != 0) {
+                    // textregexeq / textregexne (and ~*): strict per element.
+                    if (left == .null_value or cell == .null_value) {
+                        unknown = true;
+                        continue;
+                    }
+                    const subject = if (left == .bpchar) left.bpchar.slice() else left.text.slice();
+                    const matched = try E.regexMatch(ctx, subject, cell.text.slice(), .{ .icase = n.insensitive, .ascii = n.input_ctype == .c, .unicode = n.input_ctype == .unicode_fast });
+                    // ALL looks for an element the operator rejects.
+                    if ((matched != (n.integer & ast.not_like_any_flag != 0)) != n.negated) {
+                        found = true;
+                        break;
+                    }
+                    continue;
+                }
+                if (n.integer & ast.like_any_flag != 0) {
+                    // textlike / textnlike: strict per element.
+                    if (left == .null_value or cell == .null_value) {
+                        unknown = true;
+                        continue;
+                    }
+                    const subject = if (left == .bpchar) left.bpchar.slice() else left.text.slice();
+                    const like = try expr.likeMatch(subject, cell.text.slice(), "\\", n.insensitive, n.input_ctype == .c, ctx.session.control);
+                    // ALL looks for an element the operator rejects.
+                    if ((like != (n.integer & ast.not_like_any_flag != 0)) != n.negated) {
+
+                        found = true;
+                        break;
+                    }
+                    continue;
+                }
                 if (E.compareOp(n.op, &left, &cell)) |matched| {
                     if (matched) {
                         found = true;
@@ -964,7 +1069,7 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
             if (source == .null_value) return .null_value;
             var layout = A.shape(source.array.slice());
             if (layout.ndim == 0) return source;
-            if (layout.ndim != 1) return error.UnsupportedStatement;
+            if (layout.ndim != 1) return say(ctx, error.UnsupportedStatement, "removing elements from multidimensional arrays is not supported", null);
             var reader = A.Reader.init(source.array.slice());
             var cell: V.Cell = undefined;
             var kept: u32 = 0;

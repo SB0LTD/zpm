@@ -349,7 +349,8 @@ const inquiry_cases = [_]Case{
     .{ .sql = "SELECT has_function_privilege('now()', 'EXECUTE'), has_function_privilege('a1', 'pg_catalog.lower(text)', 'EXECUTE'), has_function_privilege('a1', 'abs(integer)', 'EXECUTE')", .head = "T:has_function_privilege/16/1/-1,has_function_privilege/16/1/-1,has_function_privilege/16/1/-1;C:SELECT 1;Z:I", .rows = &.{"t|t|t"} },
     .{ .sql = "SELECT has_function_privilege('nosuchfn()', 'EXECUTE')", .head = "E:42883:function \"nosuchfn()\" does not exist;Z:I" },
     .{ .sql = "SELECT row_security_active('t'), row_security_active('r'), row_security_active('f'), row_security_active('r'::regclass), row_security_active(0)", .head = "T:row_security_active/16/1/-1,row_security_active/16/1/-1,row_security_active/16/1/-1,row_security_active/16/1/-1,row_security_active/16/1/-1;C:SELECT 1;Z:I", .rows = &.{"f|f|f|f|f"} },
-    .{ .sql = "SELECT row_security_active('nosuch')", .head = "E:42P01:relation does not exist;Z:I" },
+    // convert_table_name: RangeVarGetRelid's "relation \"nosuch\" does not exist".
+    .{ .sql = "SELECT row_security_active('nosuch')", .head = "E:42P01:relation \"nosuch\" does not exist;Z:I" },
     .{ .sql = "SET ROLE a1", .head = "C:SET;Z:I" },
     .{ .sql = "SELECT row_security_active('t'), row_security_active('r'), row_security_active('f')", .head = "T:row_security_active/16/1/-1,row_security_active/16/1/-1,row_security_active/16/1/-1;C:SELECT 1;Z:I", .rows = &.{"f|t|t"} },
     .{ .sql = "RESET ROLE", .head = "C:RESET;Z:I" },

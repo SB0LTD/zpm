@@ -13,6 +13,8 @@ const Error = types.Error;
 
 /// Absent child / end of a sibling list.
 pub const none: u16 = 0xffff;
+/// Bytes of a grammar-raised message (Pool.parse_message).
+pub const parse_message_bytes = 192;
 
 pub const Span = struct {
     start: usize = 0,
@@ -46,6 +48,13 @@ pub const TypeName = types.Type;
 
 /// `arrow` ->, `arrow_text` ->>, `path` #>, `path_text` #>>, `contains` @>,
 /// `contained` <@, `exists` ?.
+/// array_any's `integer` for `x [NOT] [I]LIKE ANY|ALL (array)`.
+pub const like_any_flag: i64 = 1;
+pub const not_like_any_flag: i64 = 2;
+/// array_any's `integer` for `x ~ ANY|ALL (array)` (~*, !~, !~*: with
+/// `insensitive` and not_like_any_flag).
+pub const regex_any_flag: i64 = 4;
+
 pub const Op = enum { add, sub, mul, div, mod, concat, eq, ne, lt, le, gt, ge, neg, pos, arrow, arrow_text, path, path_text, contains, contained, exists, is_distinct, is_not_distinct,
     // Integer bitwise operators (B11): & | # << >> and prefix ~.
     bit_and, bit_or, bit_xor, shift_left, shift_right, bit_not,
@@ -72,7 +81,14 @@ pub const Op = enum { add, sub, mul, div, mod, concat, eq, ne, lt, le, gt, ge, n
     text_match,
     // record_image_eq ... record_image_ge: *= *<> *< *<= *> *>= (B11 wave
     // 6, records lane).
-    image_eq, image_ne, image_lt, image_le, image_gt, image_ge };
+    image_eq, image_ne, image_lt, image_le, image_gt, image_ge,
+    // Prefix !! (tsquery_not; jsontext lane).
+    tsquery_not,
+    // text_pattern_ops ~<~ ~<=~ ~>=~ ~>~: bytewise text order (types lane).
+    pattern_lt, pattern_le, pattern_ge, pattern_gt,
+    // A CREATE OPERATOR operator (round 2, routines lane): the node's
+    // `text` spans its name; the binder resolves it to its function.
+    user_operator };
 
 pub const DateAddPart = enum { days, weeks, months, quarters, years };
 
@@ -84,7 +100,7 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     power, ln, log, log10, exp, mod, div, pi, degrees, radians, cbrt, sin, cos, tan, cot, asin, acos, atan, atan2, gcd, lcm, scale, min_scale, trim_scale,
     // Date/time functions (B11, functions_temporal.sig); *_tz are the STABLE
     // timestamptz (session time zone) overloads chosen by the binder.
-    extract, extract_tz, date_part, date_part_tz, date_trunc, date_trunc_tz, date_bin, age, age_tz, justify_days, justify_hours, justify_interval, make_date, make_time, make_timestamp, make_timestamptz, isfinite, tds_dateadd, tds_isnull,
+    extract, extract_tz, date_part, date_part_tz, date_trunc, date_trunc_tz, date_bin, age, age_tz, justify_days, justify_hours, justify_interval, make_date, make_time, make_timestamp, make_timestamptz, date_add, date_subtract, isfinite, tds_dateadd, tds_isnull,
     // (a, b) OVERLAPS (c, d); overlaps_tz includes session-dependent zone arithmetic or coercion.
     overlaps, overlaps_tz,
     // Internal: the (Y, X) input of a two-argument aggregate, NULL when either is.
@@ -114,7 +130,7 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     xmlparse, xmlserialize, xml_is_well_formed, xml_is_well_formed_document, xml_is_well_formed_content,
     // Session functions (tx-session lane, Database session hook; volatile).
     current_setting, set_config, pg_try_advisory_lock, pg_try_advisory_lock_shared, pg_try_advisory_xact_lock, pg_try_advisory_xact_lock_shared,
-    pg_advisory_unlock, pg_advisory_unlock_shared, pg_backend_pid, pg_is_in_recovery,
+    pg_advisory_unlock, pg_advisory_unlock_shared, pg_backend_pid, pg_trigger_depth, pg_is_in_recovery,
     // Routines (B11 wave 3, routine_catalog.sig): a call of a user function
     // (`integer` its routine slot; arguments `b` -> next, converted to the
     // parameter types) and a bound routine variable (`relation` 0 a
@@ -146,6 +162,12 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     // `integer`, set by the binder) and pg_get_serial_sequence.
     pg_typeof, pg_get_serial_sequence, pg_table_is_visible, pg_get_indexdef, pg_get_constraintdef, pg_get_triggerdef, pg_get_ruledef, pg_get_viewdef, pg_partition_ancestors,
     to_regnamespace, regnamespace_in, regnamespace_out, pg_get_statisticsobjdef_columns, pg_relation_is_publishable, pg_get_partkeydef,
+    // Round 2 partitioning lane: pg_partition_root and
+    // pg_get_partition_constraintdef (strict, oid -> regclass / text).
+    pg_partition_root, pg_get_partition_constraintdef,
+    // satisfies_hash_partition(oid, int4, int4, VARIADIC "any") (not
+    // strict: NULL modulus / remainder / array is false).
+    satisfies_hash_partition,
     // Regular expressions (B11 text lane, regex.sig).
     regexp_like, similar_to_escape,
     // Full text search (B11 text lane, text_search.sig): the first argument
@@ -266,6 +288,8 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     // pg_type_is_visible(oid) and pg_get_functiondef(oid) (B11 wave 6,
     // catalog lane).
     pg_type_is_visible, pg_get_functiondef,
+    // pg_get_function_arg_default(oid, int4) (views lane round 7).
+    pg_get_function_arg_default,
     // json[b]_build_object / json[b]_build_array(VARIADIC "any") (B11
     // wave 6, catalog lane: SQLAlchemy's column reflection builds one).
     json_build_object, jsonb_build_object, json_build_array, jsonb_build_array,
@@ -273,6 +297,13 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     to_regprocedure, regprocedure_in, regprocedure_out,
     // regrole input and output, to_regrole (RamSQL 0.5.0 roles).
     to_regrole, regrole_in, regrole_out,
+    // regoper / regoperator / regcollation / regconfig / regdictionary
+    // input and output (Node.reg names the type), to_regoper,
+    // to_regoperator, to_regcollation and to_regtypemod (security lane).
+    to_regoper, to_regoperator, to_regcollation, to_regtypemod, regx_in, regx_out,
+    // The large-object descriptor functions and lo_put in any expression
+    // (security lane; large_object_command.sig holds the requests).
+    lo_open, lo_close, loread, lowrite, lo_lseek, lo_lseek64, lo_tell, lo_tell64, lo_put,
     // aclexplode(aclitem[]) in a select list -> setof (grantor,
     // grantee, privilege_type, is_grantable).
     srf_aclexplode,
@@ -296,6 +327,11 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     // operands in written order and every operator applied as written, so
     // an expression's depth counts nesting and not the length of a chain.
     chain, chain_carry,
+    // enum_first / enum_last / enum_range (tableddl lane, enum.c).
+    enum_first, enum_last, enum_range,
+    // JSON_ARRAY(query) (round 11 json): a scalar_subquery aggregated as
+    // JSON_ARRAYAGG(q.a ABSENT ON NULL RETURNING cast_type) over its rows.
+    json_array_subquery,
     // A call of a function the embedding program defines
     // (value.HostFunctionHook): `integer` is the host's id, arguments `b`
     // -> next; evaluation passes their values to the hook.
@@ -353,10 +389,18 @@ pub const JsonTableColumn = struct {
     quotes: Quotes = .unspecified,
     on_empty: Behavior = .unspecified,
     on_error: Behavior = .unspecified,
+    /// Source offsets of the ON EMPTY / ON ERROR behaviors (for errors
+    /// pointing at them; offsets past 2^23 read as 0).
+    on_empty_at: u32 = 0,
+    on_error_at: u32 = 0,
+
+    const position_mask: u64 = (1 << 23) - 1;
 
     pub fn encode(self: JsonTableColumn) i64 {
+        const positions: u64 = (@as(u64, self.on_empty_at & position_mask) << 16) | (@as(u64, self.on_error_at & position_mask) << 39);
         return @as(i64, @intFromEnum(self.kind)) | (@as(i64, @intFromBool(self.format_json)) << 2) | (@as(i64, @intFromEnum(self.wrapper)) << 3) |
-            (@as(i64, @intFromEnum(self.quotes)) << 5) | (@as(i64, @intFromEnum(self.on_empty)) << 8) | (@as(i64, @intFromEnum(self.on_error)) << 12);
+            (@as(i64, @intFromEnum(self.quotes)) << 5) | (@as(i64, @intFromEnum(self.on_empty)) << 8) | (@as(i64, @intFromEnum(self.on_error)) << 12) |
+            @as(i64, @bitCast(positions));
     }
 
     pub fn decode(raw: i64) JsonTableColumn {
@@ -368,6 +412,8 @@ pub const JsonTableColumn = struct {
             .quotes = @enumFromInt(@as(u2, @truncate((word >> 5) & 3))),
             .on_empty = behavior(word >> 8),
             .on_error = behavior(word >> 12),
+            .on_empty_at = @intCast((word >> 16) & position_mask),
+            .on_error_at = @intCast((word >> 39) & position_mask),
         };
     }
 
@@ -449,16 +495,18 @@ pub fn strictFunction(func: Func) bool {
         .now, .transaction_timestamp, .statement_timestamp, .clock_timestamp,
         .current_timestamp, .current_date, .localtime, .localtimestamp, .current_time, .current_database, .current_schema, .current_schemas, .pg_encoding_to_char, .version,
         .to_regtype, .to_regclass, .to_regproc, .pg_get_expr, .acldefault, .pg_get_userbyid, .pg_tablespace_location,
-        .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody, .pg_get_functiondef,
+        .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody, .pg_get_functiondef, .pg_get_function_arg_default,
         .pg_advisory_lock, .pg_advisory_lock_shared, .pg_advisory_xact_lock, .pg_advisory_xact_lock_shared,
         .regclass_in, .regtype_in, .regclass_out, .regtype_out, .to_regnamespace, .regnamespace_in, .regnamespace_out => true,
         .to_regprocedure, .regprocedure_in, .regprocedure_out => true,
         .to_regrole, .regrole_in, .regrole_out => true,
+        .to_regoper, .to_regoperator, .to_regcollation, .to_regtypemod, .regx_in, .regx_out => true,
+        .lo_open, .lo_close, .loread, .lowrite, .lo_lseek, .lo_lseek64, .lo_tell, .lo_tell64, .lo_put => true,
         .lower, .upper, .initcap, .casefold, .char_length, .octet_length, .bit_length, .substring, .btrim, .ltrim, .rtrim, .strpos, .replace,
         .left, .right, .repeat, .reverse, .lpad, .rpad, .split_part, .starts_with, .ascii, .chr, .translate, .overlay, .to_hex => true,
         .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2, .gcd, .lcm, .scale, .min_scale, .trim_scale,
         .width_bucket, .sinh, .cosh, .tanh, .asinh, .acosh, .atanh, .tand, .cotd, .asind, .acosd, .atand, .atan2d, .factorial => true,
-        .extract, .extract_tz, .date_part, .date_part_tz, .date_trunc, .date_trunc_tz, .date_bin, .age, .age_tz, .justify_days, .justify_hours, .justify_interval, .make_date, .make_time, .make_timestamp, .make_timestamptz, .isfinite => true,
+        .extract, .extract_tz, .date_part, .date_part_tz, .date_trunc, .date_trunc_tz, .date_bin, .age, .age_tz, .justify_days, .justify_hours, .justify_interval, .make_date, .make_time, .make_timestamp, .make_timestamptz, .date_add, .date_subtract, .isfinite => true,
         .to_date, .to_number, .to_timestamp, .aggregate_pair, .normalize, .is_normalized => true,
         .array_length, .cardinality, .array_ndims, .array_dims, .array_lower, .array_upper => true,
         .trim_array, .array_reverse, .array_sort, .array_sample, .array_shuffle => true,
@@ -471,7 +519,7 @@ pub fn strictFunction(func: Func) bool {
         .xml_is_well_formed, .xml_is_well_formed_document, .xml_is_well_formed_content => true,
         // jsonb_set_lax reads NULL arguments itself.
         .jsonb_set_lax => false,
-        .pg_get_serial_sequence, .pg_table_is_visible, .pg_get_indexdef, .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef, .pg_partition_ancestors, .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef => true,
+        .pg_get_serial_sequence, .pg_table_is_visible, .pg_get_indexdef, .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef, .pg_partition_ancestors, .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef, .pg_partition_root, .pg_get_partition_constraintdef => true,
         .pg_function_is_visible, .pg_type_is_visible => true,
         .regexp_like, .similar_to_escape => true,
         .regexp_match, .regexp_matches, .regexp_replace, .regexp_split_to_array, .regexp_split_to_table, .regexp_count, .regexp_instr, .regexp_substr, .substring_regex, .substring_similar => true,
@@ -494,6 +542,18 @@ pub fn selectSetCall(n: *const Node) bool {
     return setFunction(n.func) or n.func == .srf_series or n.func == .srf_unnest or n.func == .srf_subscripts or n.func == .srf_expandarray or n.func == .srf_aclexplode or (n.func == .routine and n.boolean);
 }
 
+/// A built-in set-returning function by name, for unbound definitions
+/// (a view's stored query before binding names its calls only).
+pub fn setReturningName(name: []const u8) bool {
+    const names = [_][]const u8{
+        "generate_series", "generate_subscripts", "unnest", "regexp_matches", "regexp_split_to_table", "jsonb_path_query",
+        "json_array_elements", "jsonb_array_elements", "json_array_elements_text", "jsonb_array_elements_text",
+        "json_each", "jsonb_each", "json_each_text", "jsonb_each_text", "json_object_keys", "jsonb_object_keys", "aclexplode",
+    };
+    for (names) |known| if (types.same(known, name)) return true;
+    return false;
+}
+
 /// Cast typmods marking `::regclass` / `::regtype` (OID-valued casts).
 pub const regclass_typmod: i32 = -2;
 pub const regtype_typmod: i32 = -3;
@@ -513,14 +573,55 @@ pub const oidvector_typmod: i32 = -9;
 pub const pg_node_tree_typmod: i32 = -10;
 /// `::regprocedure` (B11 wave 6): an OID that prints as `name(argtypes)`.
 pub const regprocedure_typmod: i32 = -11;
+/// A date converted to compare with a timestamp[tz] (date_cmp_timestamp):
+/// a date past the timestamp range orders as an infinite timestamp
+/// (date2timestamp_opt_overflow) instead of failing.
+pub const date_compare_typmod: i32 = -18;
 /// `::regrole` (RamSQL 0.5.0 roles): an OID that prints as the role name.
 pub const regrole_typmod: i32 = -12;
 
+/// `::regoper`, `::regoperator`, `::regcollation`, `::regconfig`,
+/// `::regdictionary` (security lane): OIDs that print as the object.
+pub const regoper_typmod: i32 = -13;
+pub const regoperator_typmod: i32 = -14;
+pub const regcollation_typmod: i32 = -15;
+pub const regconfig_typmod: i32 = -16;
+pub const regdictionary_typmod: i32 = -17;
+
 /// Node.reg: an OID-valued expression known to be a regclass / regtype.
-pub const Reg = enum(u8) { none, regclass, regtype, regnamespace, regprocedure, regrole };
+pub const Reg = enum(u8) { none, regclass, regtype, regnamespace, regprocedure, regrole, regoper, regoperator, regcollation, regconfig, regdictionary };
 
 pub fn regKind(typmod: i32) Reg {
-    return switch (typmod) { regclass_typmod => .regclass, regtype_typmod => .regtype, regnamespace_typmod => .regnamespace, regprocedure_typmod => .regprocedure, regrole_typmod => .regrole, else => .none };
+    return switch (typmod) { regclass_typmod => .regclass, regtype_typmod => .regtype, regnamespace_typmod => .regnamespace, regprocedure_typmod => .regprocedure, regrole_typmod => .regrole,
+        regoper_typmod => .regoper, regoperator_typmod => .regoperator, regcollation_typmod => .regcollation, regconfig_typmod => .regconfig, regdictionary_typmod => .regdictionary, else => .none };
+}
+
+/// The typmod marker of a reg type (-1 for none).
+pub fn regTypmod(reg: Reg) i32 {
+    return switch (reg) { .none => -1, .regclass => regclass_typmod, .regtype => regtype_typmod, .regnamespace => regnamespace_typmod, .regprocedure => regprocedure_typmod, .regrole => regrole_typmod,
+        .regoper => regoper_typmod, .regoperator => regoperator_typmod, .regcollation => regcollation_typmod, .regconfig => regconfig_typmod, .regdictionary => regdictionary_typmod };
+}
+
+/// The pg_type OID of a reg type (oid for none).
+pub fn regOid(reg: Reg) u32 {
+    return switch (reg) { .none => 26, .regclass => 2205, .regtype => 2206, .regnamespace => 4089, .regprocedure => 2202, .regrole => 4096,
+        .regoper => 2203, .regoperator => 2204, .regcollation => 4191, .regconfig => 3734, .regdictionary => 3769 };
+}
+
+/// The reg type of a pg_type OID (none for any other).
+pub fn regFromOid(oid: u32) Reg {
+    return switch (oid) { 2205 => .regclass, 2206 => .regtype, 4089 => .regnamespace, 2202 => .regprocedure, 4096 => .regrole,
+        2203 => .regoper, 2204 => .regoperator, 4191 => .regcollation, 3734 => .regconfig, 3769 => .regdictionary, else => .none };
+}
+
+/// The input function a text value of a reg type is read by.
+pub fn regInFunc(reg: Reg) Func {
+    return switch (reg) { .regclass => .regclass_in, .regtype => .regtype_in, .regnamespace => .regnamespace_in, .regprocedure => .regprocedure_in, .regrole => .regrole_in, .none => .none, else => .regx_in };
+}
+
+/// The output function printing a reg type's OID as its object.
+pub fn regOutFunc(reg: Reg) Func {
+    return switch (reg) { .regclass => .regclass_out, .regtype => .regtype_out, .regnamespace => .regnamespace_out, .regprocedure => .regprocedure_out, .regrole => .regrole_out, .none => .none, else => .regx_out };
 }
 
 pub const Test = enum { is_null, is_not_null, is_true, is_not_true, is_false, is_not_false, is_unknown, is_not_unknown };
@@ -544,6 +645,9 @@ pub const Agg = enum { none, count, count_star, sum, avg, min, max, bool_and, bo
     // ANY_VALUE (T626, wave 5): the first non-null input, any type; a
     // fixed-size transition like min/max, not collecting.
     any_value,
+    // A user aggregate (CREATE AGGREGATE, round 2 routines lane):
+    // collecting; its support functions run through the routine hook.
+    user,
     // An aggregate the embedding program defines (value.HostFunctionHook):
     // collecting, its group's rows go to the host's step one by one; the
     // binder's grouped Agg keeps the host's id.
@@ -694,6 +798,9 @@ pub const Node = struct {
     negated: bool = false,
     /// BETWEEN SYMMETRIC; consumed by binding into ordinary comparisons.
     symmetric: bool = false,
+    /// A cast the binder inserted (implicit coercion), which
+    /// strip_implicit_coercions looks through (query lane).
+    implicit_coercion: bool = false,
     insensitive: bool = false,
     /// Constant subtree (no column reference); set by the binder.
     constant: bool = false,
@@ -842,7 +949,18 @@ pub const domain_constraints: usize = 16;
 pub fn Ast(comptime config: types.Config) type {
     return struct {
         /// What a syntax error was found at (scan.l / gram.y messages).
-        pub const SyntaxKind = enum(u8) { none, token, end_of_input, unterminated_string, unterminated_identifier, unterminated_dollar, unterminated_comment };
+        pub const SyntaxKind = enum(u8) { none, token, end_of_input, unterminated_string, unterminated_identifier, unterminated_dollar, unterminated_comment, select_into_here, select_into_view, select_into_copy,
+            numeric_junk, parameter_junk, parameter_large, invalid_hexadecimal, invalid_octal, invalid_binary,
+            unicode_escape, unicode_escape_e, surrogate_pair, surrogate_pair_near, escape_value, escape_value_near, uescape_literal, uescape_character,
+            // U&'...' with standard_conforming_strings off (0A000).
+            unsafe_unicode,
+            /// gram.y / parse analysis raised its own 42601 text (`parse_message`).
+            message,
+            /// The same for a 42P17 (InvalidObjectDefinition) raised while
+            /// parsing (DefineDomain's NO INHERIT refusals).
+            definition_message,
+            /// gram.y's oper_argtypes `(type)`: "missing argument" and its hint.
+            missing_argument };
 
         /// Operands a chain of AND, of OR, or of binary operators of one
         /// precedence may have and still parse as the left-deep tree it
@@ -919,6 +1037,11 @@ pub fn Ast(comptime config: types.Config) type {
             syntax_start: usize = 0,
             syntax_end: usize = 0,
             syntax_kind: SyntaxKind = .none,
+            /// The text of a `.message` syntax failure (tableddl lane):
+            /// PostgreSQL's wording for a 42601 the grammar reports itself.
+            parse_message: [parse_message_bytes]u8 = undefined,
+            parse_message_len: u16 = 0,
+            parse_message_positioned: bool = true,
             /// Column-name lists of the statement (Config.statement_lists):
             /// CREATE TABLE AS, view, CTE, INSERT, COPY, ON CONFLICT and
             /// MERGE INSERT columns, constraint keys and referenced
@@ -1349,8 +1472,9 @@ pub fn Ast(comptime config: types.Config) type {
             expression: Span = .{},
             /// Identity sequence options.
             sequence: sequence.Options = .{},
-            /// SERIAL family: the owned sequence's AS type OID (0: none).
-            serial: u32 = 0,
+            /// SERIAL family: the owned sequence's AS type OID (0: none;
+            /// int2/int4/int8 OIDs fit 16 bits, keeping ColumnDef's size).
+            serial: u16 = 0,
             /// GENERATED ALWAYS AS (expr) VIRTUAL (or without STORED).
             virtual: bool = false,
             /// A user type name (`type_name` .record until binding resolves
@@ -1365,6 +1489,12 @@ pub fn Ast(comptime config: types.Config) type {
             not_null_name: ?Ident = null,
             /// NOT NULL NO INHERIT.
             not_null_no_inherit: bool = false,
+            /// STORAGE { PLAIN | EXTERNAL | EXTENDED | MAIN }: attstorage
+            /// p e x m (0: not written, or DEFAULT).
+            storage: u8 = 0,
+            /// PARTITION OF column options: no type was written (round 2,
+            /// partitioning lane); the column must exist in the parent.
+            options_only: bool = false,
         };
 
         /// A table-level `[CONSTRAINT name] NOT NULL column [NO INHERIT]`
@@ -1373,6 +1503,8 @@ pub fn Ast(comptime config: types.Config) type {
             name: ?Ident = null,
             column: Ident = .{},
             no_inherit: bool = false,
+            /// NOT VALID: existing rows are not checked (PostgreSQL 18).
+            not_valid: bool = false,
         };
 
         /// ALTER SEQUENCE [IF EXISTS] name options (RESTART included).
@@ -1381,9 +1513,13 @@ pub fn Ast(comptime config: types.Config) type {
             name: TableRef = .{},
             options: sequence.Options = .{},
             owned_by: ?SequenceOwner = null,
+            /// RENAME TO name (ALTER SEQUENCE, or ALTER TABLE on a sequence).
+            rename: ?Ident = null,
         };
 
-        pub const SequenceOwner = struct { table: TableRef = .{}, column: ?Ident = null };
+        pub const SequenceOwner = struct { table: TableRef = .{}, column: ?Ident = null,
+            /// OWNED BY one name other than NONE (42601 when bound).
+            invalid: bool = false };
 
         pub const ConstraintKind = enum { check, unique, primary, foreign, exclusion };
 
@@ -1410,6 +1546,10 @@ pub fn Ast(comptime config: types.Config) type {
             ref_columns: Run = .{},
             on_delete: ForeignAction = .no_action,
             on_update: ForeignAction = .no_action,
+            /// ON DELETE SET NULL / SET DEFAULT (columns) (Pool.namesOf); an
+            /// ON UPDATE action with a list records its offset (0A000).
+            set_columns: Run = .{},
+            update_set_columns_at: ?usize = null,
             /// MATCH FULL: a foreign key whose columns are all NULL or all
             /// non-NULL (MATCH SIMPLE is the default).
             match_full: bool = false,
@@ -1424,6 +1564,21 @@ pub fn Ast(comptime config: types.Config) type {
             /// Parser only: a table-level NOT NULL on this column (the
             /// callers turn it into a NotNullDef).
             not_null_column: ?Ident = null,
+            /// PRIMARY KEY / UNIQUE (..., last WITHOUT OVERLAPS) and FOREIGN
+            /// KEY (..., PERIOD last) REFERENCES t (..., PERIOD last)
+            /// (PostgreSQL 18 temporal keys; tableddl lane).
+            without_overlaps: bool = false,
+            /// UNIQUE / PRIMARY KEY (...) INCLUDE (columns) (Pool.namesOf).
+            includes: Run = .{},
+            period: bool = false,
+            ref_period: bool = false,
+
+            /// UNIQUE / PRIMARY KEY USING INDEX name: no key columns, the
+            /// index name as the only INCLUDE entry (parser existingIndex).
+            pub fn usingIndex(self: *const ConstraintDef, pool: *const Pool) ?Ident {
+                if ((self.kind != .unique and self.kind != .primary) or self.columns.len != 0 or self.includes.len != 1) return null;
+                return pool.namesOf(self.includes)[0];
+            }
         };
 
         /// LIKE source [INCLUDING | EXCLUDING option ...] inside CREATE TABLE:
@@ -1436,18 +1591,61 @@ pub fn Ast(comptime config: types.Config) type {
             indexes: bool = false,
             identity: bool = false,
             generated: bool = false,
+            comments: bool = false,
+            /// INCLUDING STORAGE: the source columns' attstorage.
+            storage: bool = false,
         };
 
-        pub const PartitionStrategy = enum { none, range, list };
+        pub const PartitionStrategy = enum { none, range, list, hash };
 
-        /// FOR VALUES FROM (...) TO (...) | IN (...) | DEFAULT: expression
-        /// nodes (MINVALUE / MAXVALUE are `minvalue` / `maxvalue` flags).
+        /// Key elements one PARTITION BY may name here (PostgreSQL: 32).
+        pub const partition_elements: usize = 4;
+        /// Values one FOR VALUES clause may hold.
+        pub const partition_bound_values: usize = 64;
+
+        /// One PARTITION BY key element: a column, `(expression)` or a
+        /// function call, with an optional COLLATE and operator class.
+        pub const PartitionElement = struct {
+            column: ?Ident = null,
+            expression: Span = .{},
+            node: u16 = none,
+            /// COLLATE clause (state none: not written).
+            collation: CollateClause = .{},
+            opclass: ?Ident = null,
+            opclass_schema: ?Ident = null,
+            start: u32 = 0,
+        };
+
+        /// FOR VALUES FROM (...) TO (...) | IN (...) | WITH (MODULUS m,
+        /// REMAINDER r) | DEFAULT: expression nodes. RANGE: the lower
+        /// bound's `lower_count` datums, then the upper bound's; a MINVALUE /
+        /// MAXVALUE datum has no node and its `kinds` entry 1 / 2.
         pub const PartitionBound = struct {
-            kind: enum { none, range, list, default } = .none,
-            values: [4]u16 = @splat(none),
+            kind: enum { none, range, list, default, hash } = .none,
+            values: [partition_bound_values]u16 = @splat(none),
+            starts: [partition_bound_values]u32 = @splat(0),
+            kinds: [partition_bound_values]u8 = @splat(0),
             count: usize = 0,
-            minvalue: bool = false,
-            maxvalue: bool = false,
+            lower_count: usize = 0,
+            /// Position of the clause after FOR VALUES (or DEFAULT).
+            start: u32 = 0,
+            /// WITH (MODULUS m, REMAINDER r): null when not written.
+            modulus: ?i64 = null,
+            remainder: ?i64 = null,
+            /// An option name other than MODULUS / REMAINDER (or one twice).
+            bad_option: Span = .{},
+            duplicate_option: Span = .{},
+        };
+
+        /// PARTITION BY strategy (key elements).
+        pub const PartitionSpec = struct {
+            strategy: PartitionStrategy = .none,
+            elements: [partition_elements]PartitionElement = @splat(.{}),
+            count: usize = 0,
+            /// Position of the strategy word (errors point at it).
+            start: u32 = 0,
+            /// The strategy word when it is not RANGE / LIST / HASH.
+            unknown: Span = .{},
         };
 
         pub const CreateTable = struct {
@@ -1463,6 +1661,8 @@ pub fn Ast(comptime config: types.Config) type {
             /// relation of the session's pg_temp_N schema.
             temporary: bool = false,
             like: ?Like = null,
+            /// A second LIKE clause (round 7, ddl lane).
+            like_more: ?Like = null,
             /// INHERITS (first parent, more_inherits...).
             inherits: ?TableRef = null,
             more_inherits: [inherit_more]TableRef = undefined,
@@ -1471,7 +1671,7 @@ pub fn Ast(comptime config: types.Config) type {
             not_nulls: [not_null_elements]NotNullDef = undefined,
             not_null_count: u8 = 0,
             partition_by: PartitionStrategy = .none,
-            partition_key: Ident = .{},
+            partition: PartitionSpec = .{},
             /// PARTITION OF parent FOR VALUES ...
             partition_of: ?TableRef = null,
             bound: PartitionBound = .{},
@@ -1479,13 +1679,35 @@ pub fn Ast(comptime config: types.Config) type {
             as_query: u16 = none,
             as_columns: Run = .{},
             with_data: bool = true,
+            /// CREATE TABLE ... AS EXECUTE name [(args)]: the prepared
+            /// statement, its argument list, and where EXECUTE starts.
+            as_execute: ?Ident = null,
+            as_execute_args: u16 = none,
+            as_execute_count: usize = 0,
+            as_execute_at: usize = 0,
             /// GLOBAL TEMP (PostgreSQL's deprecation WARNING, then LOCAL).
             global_temp: bool = false,
             /// ON COMMIT PRESERVE ROWS / DELETE ROWS / DROP (B11 wave 5).
             on_commit: ?OnCommit = null,
+            /// CREATE UNLOGGED TABLE (relpersistence 'u'; tableddl lane).
+            unlogged: bool = false,
             /// WITH (storage_parameter [= value], ...) in written order.
             options: [rel_options]RelOption = undefined,
             option_count: u8 = 0,
+            /// CREATE TABLE name OF type [(elements)] [rest] (typed tables;
+            /// tableddl lane): the type, its offset, the element list
+            /// inside the parentheses and the clauses after it, as written.
+            /// The Database expands it into a column list.
+            of_type: ?TableRef = null,
+            of_head: usize = 0,
+            of_at: usize = 0,
+            of_elements: Span = .{},
+            of_rest: Span = .{},
+            /// The composite type OID a typed table is created OF (set by
+            /// the Database for the expanded statement; pg_class.reloftype).
+            of_type_oid: u32 = 0,
+            /// USING method (table_access_method_clause; round 14, near).
+            access_method: ?Ident = null,
         };
 
         /// One storage parameter of CREATE TABLE ... WITH (...): an optional
@@ -1512,7 +1734,10 @@ pub fn Ast(comptime config: types.Config) type {
         /// (`column`) or an expression (`expression` source span).
         pub const IndexElement = struct { column: ?Ident = null, expression: Span = .{}, node: u16 = none, descending: bool = false, nulls_first: ?bool = null,
             /// The element's operator class name (B11 wave 7, functions lane).
-            opclass: ?Ident = null };
+            opclass: ?Ident = null,
+            /// `opclass (name = value, ...)` under btree or hash: no class
+            /// of theirs has options (22023 once the class resolves).
+            opclass_options: bool = false };
         pub const CreateIndex = struct {
             unique: bool = false,
             /// CREATE INDEX CONCURRENTLY (ddl-dml, wave 4): never inside a
@@ -1529,9 +1754,17 @@ pub fn Ast(comptime config: types.Config) type {
             predicate_node: u16 = none,
             /// USING hash (B11 wave 5); btree otherwise.
             hash: bool = false,
+            /// ON ONLY: a partitioned table's index without its partitions'.
+            only: bool = false,
             /// USING gin / gist / brin / spgist (B11 wave 7, functions lane:
             /// an index_catalog.Method; 0 btree or hash).
             method: u8 = 0,
+            /// USING rtree: gist, with DefineIndex's NOTICE.
+            rtree: bool = false,
+            /// WITH (storage parameters): validated as index_reloptions
+            /// does, not kept (round 5, errors lane).
+            options: [rel_options]RelOption = undefined,
+            option_count: u8 = 0,
         };
 
         /// CREATE [OR REPLACE] [TEMP] VIEW / CREATE MATERIALIZED VIEW name
@@ -1550,8 +1783,13 @@ pub fn Ast(comptime config: types.Config) type {
             check_option: u8 = 0,
             /// CREATE [OR REPLACE] TEMP VIEW (F531).
             temporary: bool = false,
+            /// CREATE RECURSIVE VIEW: `query` is makeRecursiveViewSelect's
+            /// WITH RECURSIVE name (columns) AS (text) SELECT columns FROM name.
+            recursive: bool = false,
             /// WITH (security_barrier, security_invoker ...) (B11 wave 6).
             view_options: ViewOptions = .{},
+            /// CREATE MATERIALIZED VIEW ... USING method (round 14, near).
+            access_method: ?Ident = null,
         };
 
         /// MERGE INTO target [AS alias] USING source ON condition WHEN ...
@@ -1566,6 +1804,8 @@ pub fn Ast(comptime config: types.Config) type {
             columns: Run = .{},
             /// INSERT VALUES row (a values_row node) or none (DEFAULT VALUES).
             values: u16 = none,
+            /// INSERT OVERRIDING SYSTEM | USER VALUE.
+            overriding: Overriding = .none,
         };
         /// WHEN clauses per MERGE (more are StatementTooComplex, 54001).
         pub const merge_clauses: usize = 8;
@@ -1580,6 +1820,15 @@ pub fn Ast(comptime config: types.Config) type {
             /// WHERE of the auto-updatable view a MERGE names (rewritten
             /// onto its base relation), over the target only.
             target_where: u16 = none,
+            /// RETURNING (PostgreSQL 17/18): the target's, the sources',
+            /// OLD / NEW and merge_action().
+            returning: Returning = .{},
+            /// MERGE INTO ONLY: the named table alone, not its inheritance
+            /// children.
+            only: bool = false,
+            /// `WITH ... MERGE` (PostgreSQL 15+): the WITH list's block, as
+            /// Update.with.
+            with: u16 = none,
         };
 
         /// REFRESH MATERIALIZED VIEW name [WITH [NO] DATA]; `query` is the
@@ -1590,6 +1839,8 @@ pub fn Ast(comptime config: types.Config) type {
         pub const SetConstraints = struct {
             all: bool = false,
             names: [8]Ident = undefined,
+            /// A name's schema qualifier, when it has one.
+            schemas: [8]?Ident = undefined,
             count: usize = 0,
             deferred: bool = false,
         };
@@ -1600,6 +1851,8 @@ pub fn Ast(comptime config: types.Config) type {
             options: sequence.Options = .{},
             /// CREATE TEMP SEQUENCE (F531).
             temporary: bool = false,
+            /// OWNED BY table.column | NONE (tableddl lane).
+            owned_by: ?SequenceOwner = null,
         };
 
         pub const Drop = struct { name: Ident, if_exists: bool = false, schema: ?Ident = null, cascade: bool = false, concurrently: bool = false };
@@ -1661,6 +1914,8 @@ pub fn Ast(comptime config: types.Config) type {
             /// `ON CONFLICT (target) WHERE index_predicate` (B11 wave 7,
             /// functions lane): infers a partial unique index it implies.
             index_where: u16 = none,
+            /// Offset of ON CONFLICT's ON (error positions).
+            at: u32 = 0,
         };
 
         pub const Insert = struct {
@@ -1694,7 +1949,13 @@ pub fn Ast(comptime config: types.Config) type {
             expr: u16 = none,
             descending: bool = false,
             nulls_first: ?bool = null,
+            /// `USING op`: 1 + its index in `using_operators` (the binder
+            /// checks it against the key's type); fits the struct's padding.
+            using: u8 = 0,
         };
+
+        /// Operators ORDER BY ... USING may name (others are a syntax error).
+        pub const using_operators = [_][]const u8{ "<", ">", "*<", "*>", "~<~", "~>~", "=", "<>", "!=", "<=", ">=", "*=", "*<>", "*<=", "*>=", "~<=~", "~>=~", "+", "-", "*", "/", "%", "^", "@@", "@>", "<@", "&&", "||", "~", "!~", "~~", "!~~", "~*", "!~*", "#", "<<", ">>", "&", "|", "<->", "?", "@", "~=", "-|-", "&<", "&>" };
 
         pub const WindowKind=enum {aggregate,rank,dense_rank,row_number,lag,lead,percent_rank,cume_dist,ntile,first_value,last_value,nth_value};
         pub const Frame=enum {default,rows_prefix,full,rows,groups,range};
@@ -1702,12 +1963,16 @@ pub fn Ast(comptime config: types.Config) type {
         pub const FrameBound=struct {kind:BoundKind=.current_row,offset:u16=none};
         pub const Exclusion=enum {no_others,current_row,group,ties};
         pub const Window=struct {
+            /// The statement offset of the specification's `(` (its errors' position).
+            location:u32=0,
             definition:?Ident=null,base:?Ident=null,direct:bool=false,framed:bool=false,next:u16=none,
             partition_typed:bool=false,order_typed:bool=false,bounds_typed:bool=false,
             /// Keys live in the statement's Pool (partitionOf, orderOf).
             partition_start:u16=0,partition_count:usize=0,
             order_start:u16=0,order_count:usize=0,
             frame:Frame=.default,
+            /// `BETWEEN start AND end` was written (ruleutils prints it so).
+            between:bool=false,
             start:FrameBound=.{.kind=.unbounded_preceding},end:FrameBound=.{},
             exclude:Exclusion=.no_others,
         };
@@ -1748,6 +2013,9 @@ pub fn Ast(comptime config: types.Config) type {
             natural: bool = false,
             /// LATERAL derived table: it sees the FROM items before it.
             lateral: bool = false,
+            /// `(a JOIN b ...) AS alias`: the derived table standing for an
+            /// aliased join (its items are hidden: errorMissingRTE).
+            join_alias: bool = false,
             /// This item starts a parenthesized right join operand that ends
             /// at item `group_end`; `join`/`on` join that whole group.
             group_end: u16 = none,
@@ -1779,16 +2047,21 @@ pub fn Ast(comptime config: types.Config) type {
             /// statement kind and the source offset of its first keyword.
             dml: DmlKind = .none,
             dml_start: usize = 0,
+            /// The data-modifying body sits below the statement's top
+            /// level: the binder reports PostgreSQL's 0A000 at the name.
+            dml_nested: bool = false,
             /// SEARCH {DEPTH|BREADTH} FIRST BY columns SET name.
             search: SearchClause = .{},
             /// CYCLE columns SET mark [TO value DEFAULT value] USING path.
             cycle: CycleClause = .{},
         };
 
-        pub const DmlKind = enum { none, insert, update, delete };
+        pub const DmlKind = enum { none, insert, update, delete, merge };
 
         pub const SearchClause = struct {
             present: bool = false,
+            /// Statement offset of SEARCH (its errors' position).
+            location: u32 = 0,
             breadth: bool = false,
             /// Column nodes (names only) linked by `next`.
             columns: u16 = none,
@@ -1797,6 +2070,8 @@ pub fn Ast(comptime config: types.Config) type {
 
         pub const CycleClause = struct {
             present: bool = false,
+            /// Statement offset of CYCLE (its errors' position).
+            location: u32 = 0,
             columns: u16 = none,
             mark: Ident = .{},
             /// TO / DEFAULT values (none: boolean true / false).
@@ -1935,6 +2210,14 @@ pub fn Ast(comptime config: types.Config) type {
             file: ?lexer.Quoted = null,
             /// FROM PROGRAM / TO PROGRAM (refused: no program is run).
             program: bool = false,
+            /// FORCE_NOT_NULL / FORCE_NULL column names (Pool.quoteNamesOf;
+            /// the `_all` flags of CopyOptions say `*`).
+            force_not_null_columns: Run = .{},
+            force_null_columns: Run = .{},
+            /// COPY FROM ... WHERE condition (a node; none: no WHERE) and
+            /// the WHERE keyword's offset + 1 (COPY TO refuses it there).
+            where: u16 = none,
+            where_at: u32 = 0,
         };
 
         /// TRUNCATE [TABLE] [ONLY] name [, ...] [RESTART | CONTINUE IDENTITY]
@@ -1952,7 +2235,9 @@ pub fn Ast(comptime config: types.Config) type {
         /// One ALTER TABLE action. Column-level CHECK / UNIQUE of an ADD
         /// COLUMN follow it as add_constraint actions.
         pub const AlterAction = union(enum) {
-            add_column: struct { column: ColumnDef, if_not_exists: bool = false },
+            /// constraints: how many add_constraint actions (the column's
+            /// own CHECK / UNIQUE / REFERENCES) follow it.
+            add_column: struct { column: ColumnDef, if_not_exists: bool = false, constraints: u16 = 0 },
             drop_column: struct { name: Ident, if_exists: bool = false, cascade: bool = false },
             rename_column: struct { from: Ident, to: Ident },
             set_default: struct { column: Ident, expression: Span },
@@ -1972,8 +2257,9 @@ pub fn Ast(comptime config: types.Config) type {
             drop_constraint: struct { name: Ident, if_exists: bool = false },
             rename_table: Ident,
             // ddl-dml (wave 4): ALTER TABLE parent ATTACH / DETACH PARTITION.
-            attach_partition: struct { table: TableRef, bound: PartitionBound },
-            detach_partition: struct { table: TableRef, concurrently: bool = false },
+            /// The bound is AlterTable.attach_bound (ATTACH stands alone).
+            attach_partition: struct { table: TableRef },
+            detach_partition: struct { table: TableRef, concurrently: bool = false, finalize: bool = false },
             rename_constraint: struct { from: Ident, to: Ident },
             validate_constraint: Ident,
             // ALTER [COLUMN] c DROP IDENTITY / DROP EXPRESSION [IF EXISTS],
@@ -1982,6 +2268,12 @@ pub fn Ast(comptime config: types.Config) type {
             drop_expression: struct { column: Ident, if_exists: bool = false },
             set_generated: struct { column: Ident, always: bool },
             restart_identity: struct { column: Ident, value: ?i64 = null },
+            /// ALTER COLUMN c SET sequence_option ... in an identity option
+            /// list (tableddl lane); RESTART and SET GENERATED in the same
+            /// list are their own actions.
+            identity_options: struct { column: Ident, options: sequence.Options },
+            /// ALTER COLUMN c SET EXPRESSION AS (expression) (PostgreSQL 17).
+            set_expression: struct { column: Ident, expression: Span },
             /// ALTER CONSTRAINT name [NOT] ENFORCED.
             alter_enforced: struct { name: Ident, enforced: bool },
             /// ALTER [COLUMN] c [SET DATA] TYPE t [COLLATE n] [USING expr]
@@ -2005,20 +2297,53 @@ pub fn Ast(comptime config: types.Config) type {
             add_not_null: NotNullDef,
             /// ALTER CONSTRAINT name [NO] INHERIT (a NOT NULL constraint).
             alter_inherit: struct { name: Ident, inherit: bool },
+            // Relation settings (tableddl lane, rel_settings.sig): SET
+            // LOGGED / UNLOGGED (true: UNLOGGED), SET / RESET (storage
+            // parameters) over AlterTable.options[first..][0..count],
+            // CLUSTER ON index / SET WITHOUT CLUSTER, REPLICA IDENTITY
+            // {DEFAULT | FULL | NOTHING | USING INDEX i} (kind d f n i),
+            // SET WITHOUT OIDS, and a column's SET / RESET (attribute
+            // options).
+            set_persistence: bool,
+            /// OF type / NOT OF (typed tables; tableddl lane).
+            of_type: TableRef,
+            not_of: void,
+            table_options: struct { reset: bool, first: u8, count: u8 },
+            cluster_on: Ident,
+            without_cluster,
+            replica_identity: struct { kind: u8, index: Ident = .{} },
+            without_oids,
+            column_settings: struct { column: Ident, reset: bool, first: u8, count: u8 },
         };
 
         /// SET STORAGE / SET COMPRESSION / SET STATISTICS (ddl-alter).
-        pub const ColumnOption = enum(u8) { statistics, storage_plain, storage_external, storage_extended, storage_main, storage_default, compression_pglz, compression_lz4, compression_default };
+        /// index_statistics: ALTER INDEX ... ALTER [COLUMN] n SET STATISTICS
+        /// (the column Ident spans the number).
+        pub const ColumnOption = enum(u8) { statistics, storage_plain, storage_external, storage_extended, storage_main, storage_default, compression_pglz, compression_lz4, compression_default, index_statistics };
 
         /// View options of ALTER VIEW SET / RESET: bits 1 check_option, 2
         /// security_barrier, 4 security_invoker; SET gives their values.
-        pub const ViewOptions = struct { set: u8 = 0, reset: u8 = 0, check_option: u8 = 0, barrier: bool = false, invoker: bool = false };
+        pub const ViewOptions = struct { set: u8 = 0, reset: u8 = 0, check_option: u8 = 0, barrier: bool = false, invoker: bool = false,
+            /// security_invoker came before security_barrier in the list.
+            invoker_first: bool = false,
+            /// A refused option (the binder raises PostgreSQL's 22023):
+            /// 1 unrecognized parameter (`bad_name`), 2 a boolean option's
+            /// invalid value, 3 check_option's (`bad_value`; `bad_option`
+            /// the option bit).
+            bad: u8 = 0,
+            bad_option: u8 = 0,
+            bad_name: Span = .{},
+            bad_value: Span = .{} };
 
         /// ALTER TABLE [IF EXISTS] [ONLY] name action [, ...] | RENAME ...
         pub const AlterTable = struct {
             if_exists: bool = false,
             /// ALTER VIEW (B11 wave 6): the relation must be a view.
             view: bool = false,
+            /// ALTER MATERIALIZED VIEW: a materialized view.
+            materialized: bool = false,
+            /// ALTER INDEX ... RENAME TO (round 4, ddl lane).
+            index: bool = false,
             table: TableRef = .{},
             /// Pool.actionsOf.
             actions: Run = .{},
@@ -2026,6 +2351,12 @@ pub fn Ast(comptime config: types.Config) type {
             constraint_count: usize = 0,
             /// ALTER TABLE ONLY (wave 6 planner: ALTER COLUMN TYPE checks it).
             only: bool = false,
+            /// Storage parameters / attribute options of the actions
+            /// (table_options, column_settings), in written order.
+            options: [rel_options]RelOption = undefined,
+            option_count: u8 = 0,
+            /// ATTACH PARTITION's FOR VALUES / DEFAULT.
+            attach_bound: PartitionBound = .{},
         };
 
         pub const Statement = union(enum) {
@@ -2080,6 +2411,8 @@ pub fn Ast(comptime config: types.Config) type {
             notify: struct { channel: Ident, payload: ?lexer.Quoted = null },
             /// DISCARD { ALL | TEMP | PLANS | SEQUENCES } (U-12, wave 7 wire lane).
             discard: DiscardTarget,
+            /// LOAD 'filename' (load_file; r15 security).
+            load: lexer.Quoted,
         };
     };
 }
@@ -2102,6 +2435,45 @@ pub const CopyText = struct {
     }
 };
 
+pub const CopyOnError = enum(u8) { unset, stop, ignore };
+pub const CopyVerbosity = enum(u8) { unset, default, verbose, silent };
+
+/// The first error of ProcessCopyOptions' option loop (in list order),
+/// raised by Database.copyInfo with PostgreSQL's text: `bad_at` is the
+/// option name's offset + 1 (its statement position), `bad_value` the
+/// value or name the message quotes.
+pub const CopyBad = enum(u8) {
+    none,
+    /// conflicting or redundant options (42601, position).
+    conflict,
+    /// COPY format "x" not recognized (22023, position).
+    format,
+    /// HEADER requires a Boolean value or "match" (42601).
+    header_value,
+    /// cannot use "match" with HEADER in COPY TO (0A000).
+    header_match_to,
+    /// COPY ON_ERROR cannot be used with COPY TO (22023, position).
+    on_error_to,
+    /// COPY ON_ERROR "x" not recognized (22023, position).
+    on_error_value,
+    /// COPY LOG_VERBOSITY "x" not recognized (22023, position).
+    verbosity_value,
+    /// option "x" not recognized (42601, position).
+    unknown_option,
+    /// argument to option "x" must be a list of column names (22023, position).
+    column_list,
+    /// x requires a parameter (42601).
+    needs_parameter,
+    /// x requires a Boolean value (42601).
+    needs_boolean,
+    /// argument to option "encoding" must be a valid encoding name (22023, position).
+    encoding,
+    /// REJECT_LIMIT requires a numeric value (42601).
+    reject_limit_numeric,
+    /// REJECT_LIMIT (n) must be greater than zero (22023).
+    reject_limit_value,
+};
+
 /// COPY options as written; Database.copyInfo validates them and fills the
 /// PostgreSQL defaults (text: tab and \N; csv: comma, empty NULL, `"`).
 pub const CopyOptions = struct {
@@ -2115,6 +2487,24 @@ pub const CopyOptions = struct {
     header_set: bool = false,
     freeze_set: bool = false,
     encoding_set: bool = false,
+    /// DEFAULT 'marker' (COPY FROM).
+    default_string: CopyText = .{},
+    freeze: bool = false,
+    /// ENCODING 'name' as written.
+    encoding: CopyText = .{},
+    on_error: CopyOnError = .unset,
+    log_verbosity: CopyVerbosity = .unset,
+    reject_limit: i64 = 0,
+    reject_limit_set: bool = false,
+    force_quote_set: bool = false,
+    force_not_null_set: bool = false,
+    force_not_null_all: bool = false,
+    force_null_set: bool = false,
+    force_null_all: bool = false,
+    convert_selectively: bool = false,
+    bad: CopyBad = .none,
+    bad_at: u32 = 0,
+    bad_value: CopyText = .{},
 };
 
 pub const Overriding = enum { none, system, user };
@@ -2204,6 +2594,8 @@ pub const Characteristics = struct {
     isolation: Isolation = .default,
     read_only: ?bool = null,
     deferrable: ?bool = null,
+    /// SET TRANSACTION SNAPSHOT 'id': the literal's text as written.
+    snapshot: ?[]const u8 = null,
 };
 
 /// A configuration parameter name: an identifier, or the special SQL forms

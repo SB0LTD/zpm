@@ -469,6 +469,8 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             binary_header: bool = false,
             ended: bool = false,
             eol: pg_copy.Eol = .unknown,
+            /// COPY FROM's line (or binary tuple) number, for its CONTEXT.
+            line_no: u64 = 0,
             /// COPY FROM 'file': the open file the rows are read from
             /// (no CopyData arrives; the COPY runs until the file ends or
             /// a row parks on a key wait).
@@ -767,6 +769,10 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         fn dropStatement(self: *Self, s: *Statement) void {
             if (!s.live) return;
             s.live = false;
+            // The engine's pg_prepared_statements entry goes with it.
+            if (comptime @hasDecl(DB, "closeStatement")) {
+                if (s.name.len != 0) if (self.current_database) |db| db.closeStatement(s.name.slice());
+            }
             self.heapFree(s.block);
         }
         fn dropPortal(self: *Self, p: *Portal) void {
@@ -841,6 +847,10 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         bad_text_len: u8 = 0,
         /// The Bind parameter (1-based) whose binary value was refused.
         bad_parameter: u32 = 0,
+        /// A protocol violation's PostgreSQL text (exec_bind_message's
+        /// parameter count checks); empty: the generic text.
+        violation_text: [192]u8 = undefined,
+        violation_len: u8 = 0,
         /// Bytes of a SCRAM client's startup packet kept in copy.sql until
         /// it authenticates (its settings then apply; RB-30).
         deferred_startup: usize = 0,
@@ -1416,7 +1426,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 if (view) |projection| projection.columns.len else self.result.column_count;
             if (execution_error == null and exchange.formats.len > 2 and exchange.formats.len / 2 != columns)
                 execution_error = error.ProtocolViolation;
-            try writeNotice(db, &w);
+            try self.writeNotice(db, &w);
             if (execution_error == null) {
                 self.commit_rolled_back = false;
                 if (self.writeKeyResult(db, &w, exchange.formats, view)) |row_count| {
@@ -1742,7 +1752,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     }
                     w.at = 0;
                     self.abortResultResponse(db);
-                    try writeNotice(db, &w);
+                    try self.writeNotice(db, &w);
                     try self.writeError(db, &w, err);
                     if (tag == 'Q') try self.abortSimpleBatch(db);
                     if (@hasDecl(DB, "failTransaction")) db.failTransaction();
@@ -2147,14 +2157,22 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             }
         }
 
+        /// The queued notices raised before the statement's rows (all when
+        /// the session does not tell them apart).
+        fn writeNoticeBeforeRows(self: *const Self, db: *DB, w: *Writer) !void {
+            if (comptime @hasDecl(DB, "takeNoticeBeforeRows")) {
+                while (db.takeNoticeBeforeRows()) |notice| try self.writeOneNotice(w, notice);
+            } else try self.writeNotice(db, w);
+        }
+
         /// Every queued notice, in the order raised, with its fields.
-        fn writeNotice(db: *DB, w: *Writer) !void {
+        fn writeNotice(self: *const Self, db: *DB, w: *Writer) !void {
             if (comptime @hasDecl(DB, "takeNotice")) {
-                while (db.takeNotice()) |notice| try writeOneNotice(w, notice);
+                while (db.takeNotice()) |notice| try self.writeOneNotice(w, notice);
             }
         }
 
-        fn writeOneNotice(w: *Writer, notice: anytype) !void {
+        fn writeOneNotice(self: *const Self, w: *Writer, notice: anytype) !void {
             const p = try w.begin('N');
             try w.byte('S');
             try w.string(notice.level.label());
@@ -2167,8 +2185,19 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             if (@hasField(@TypeOf(notice), "detail")) {
                 try optionalField(w, 'D', notice.detail);
                 try optionalField(w, 'H', notice.hint);
-                try optionalField(w, 'W', notice.context);
             }
+            // A statement position (scan.l's warnings), in the Query's
+            // characters as an error's.
+            if (@hasField(@TypeOf(notice), "position")) if (notice.position != 0 and self.message_query.len != 0) {
+                const byte = self.message_offset + notice.position - 1;
+                if (byte <= self.message_query.len) {
+                    try w.byte('P');
+                    try w.number(@intCast(sql.messages.characterPosition(self.message_query, byte)));
+                    try w.byte(0);
+                }
+            };
+            if (@hasField(@TypeOf(notice), "detail")) try optionalField(w, 'W', notice.context);
+
             try w.byte(0);
             w.end(p);
         }
@@ -2184,6 +2213,11 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         fn writeError(self: *Self, db: *DB, w: *Writer, err: anyerror) !void {
             if (comptime @hasDecl(DB, "errorReport") and @hasDecl(DB, "ErrorReport") and DB.ErrorReport != void) {
                 if (db.errorReport(err)) |report| return self.reportFailure(w, err, report);
+            }
+            if (err == error.ProtocolViolation and self.violation_len != 0) {
+                const length = self.violation_len;
+                self.violation_len = 0;
+                return failure(w, "08P01", self.violation_text[0..length]);
             }
             // pq_getmsgint / pq_getmsgbyte short of bytes (protocol violation).
             if (err == error.NoDataLeftInMessage) return failure(w, "08P01", "no data left in message");
@@ -2397,12 +2431,35 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 const remaining = w.bytes.len - w.at;
                 if (remaining < 64) return error.BufferTooSmall;
                 const available = remaining - 32;
-                const buffer = if (binary) w.bytes[w.at..][0..available] else w.bytes[w.at + 2 ..][0..(available - 2) / 2];
+                // bytea_output = escape: raw bytes in the last quarter,
+                // expanded forward (at most four characters a byte).
+                const escape = blk: {
+                    if (comptime !@hasDecl(DB, "byteaEscape")) break :blk false;
+                    break :blk !binary and db.byteaEscape();
+                };
+                const quarter = available / 4;
+                const buffer = if (binary) w.bytes[w.at..][0..available] else if (escape) w.bytes[w.at + 3 * quarter ..][0..quarter] else w.bytes[w.at + 2 ..][0..(available - 2) / 2];
                 const response = try db.largeObject(operation, buffer, extended);
                 const start = w.at;
                 switch (response) {
                     .bytes => |count| if (binary) {
                         w.at += count;
+                    } else if (escape) {
+                        // byteaout's escape format.
+                        var out = start;
+                        for (buffer[0..count]) |value| {
+                            if (value == '\\') {
+                                w.bytes[out..][0..2].* = .{ '\\', '\\' };
+                                out += 2;
+                            } else if (value < 0x20 or value > 0x7e) {
+                                w.bytes[out..][0..4].* = .{ '\\', '0' + (value >> 6), '0' + ((value >> 3) & 7), '0' + (value & 7) };
+                                out += 4;
+                            } else {
+                                w.bytes[out] = value;
+                                out += 1;
+                            }
+                        }
+                        w.at = out;
                     } else {
                         const hex = "0123456789abcdef";
                         var cursor = count;
@@ -2452,13 +2509,13 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         fn simpleResult(self: *Self, db: *DB, w: *Writer) !void {
             // PostgreSQL describes a query's rows before running it: the
             // notices it raised follow the RowDescription.
-            if (self.result.column_count == 0) return writeNotice(db, w);
+            if (!self.describesRows()) return self.writeNotice(db, w);
             // Parse-time notices (identifier truncation) come first.
             if (comptime @hasDecl(DB, "takeParseNotice")) {
-                while (db.takeParseNotice()) |notice| try writeOneNotice(w, notice);
+                while (db.takeParseNotice()) |notice| try self.writeOneNotice(w, notice);
             }
             try self.description(w, null);
-            try writeNotice(db, w);
+            try self.writeNotice(db, w);
             try self.rows(db, w, @as([]const u16, &.{}), 0, self.result.row_count);
         }
 
@@ -2518,12 +2575,21 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             }
         }
 
+        /// The session's standard_conforming_strings (on for a backend
+        /// without the setting).
+        fn standardStrings(db: anytype) bool {
+            const Backend = @typeInfo(@TypeOf(db)).pointer.child;
+            if (comptime @hasDecl(Backend, "standardConformingStrings")) return db.standardConformingStrings();
+            return true;
+        }
+
         /// Produce one complete command's responses using the same result and
+
         /// output capacities as a single query. Advance only after execution;
         /// parked statements are redelivered without rerunning prior commands.
         fn simpleBatchStep(self: *Self, db: *DB, source: []const u8, w: *Writer) !void {
             if (source.len != self.simple_batch.source_length) return error.ProtocolViolation;
-            var boundaries: sql.PostgresStatements = .{ .source = source, .position = self.simple_batch.position };
+            var boundaries: sql.PostgresStatements = .{ .source = source, .position = self.simple_batch.position, .standard_conforming_strings = standardStrings(db) };
             const span = (try boundaries.next()) orelse return error.ProtocolViolation;
             const command_source = span.slice(source);
             self.messageQuery(source, span.start);
@@ -2603,7 +2669,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     try self.beginSimpleFrame(db, source);
                     self.messageQuery(source, 0);
                     if (comptime has_simple_batch) if (db.simpleQueryBatchAvailable() and needsQueryScan(source)) scan: {
-                        var boundaries: sql.PostgresStatements = .{ .source = source };
+                        var boundaries: sql.PostgresStatements = .{ .source = source, .standard_conforming_strings = standardStrings(db) };
                         const first_span = boundaries.next() catch |err| {
                             if (err == error.Syntax) break :scan;
                             return err;
@@ -2687,18 +2753,21 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                             // analysed them (never executes or locks).
                             self.result.setColumns(0);
                             self.result.row_count = 0;
+                            if (@hasField(DB.Result, "command")) self.result.command = .none;
                             // The heap's free tail holds the types while
                             // binding (compaction may move `s`: read it after).
                             if (!self.heapEnsure(s.count)) return self.capacityError(.heap);
                             const source = self.statementSource(s);
+                            // Errors point into the statement's text.
+                            self.messageQuery(source, 0);
                             if (!utilityStatement(source)) try db.describeParameters(source, self.statementOids(s), self.heapTail()[0..s.count], &self.result);
-                            if (self.result.column_count != 0) try self.description(w, null) else try w.empty('n');
+                            if (self.describesRows()) try self.description(w, null) else try w.empty('n');
                         } else if (!nulls_fit) {
                             return self.capacityError(.heap);
                         } else if (@hasDecl(DB, "describe")) {
                             // Parse and bind only: never executes or locks.
                             try self.describeOnly(db, q.bytes[0..q.at]);
-                            if (self.result.column_count != 0) try self.description(w, null) else try w.empty('n');
+                            if (self.describesRows()) try self.description(w, null) else try w.empty('n');
                         } else if (word(q.bytes[0..q.at], "select")) {
                             try self.execute(db, q.bytes[0..q.at]);
                             try self.description(w, null);
@@ -2721,8 +2790,12 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                             }
                         }
                         if (@hasDecl(DB, "describe")) {
+                            // Errors point into the statement's text, as far
+                            // as the portal's rendering keeps it.
+                            self.messageQuery(self.portalSource(p), 0);
+                            self.message_limit = p.shared;
                             try self.describeOnly(db, self.portalSource(p));
-                            if (self.result.column_count != 0) try self.description(w, p) else try w.empty('n');
+                            if (self.describesRows()) try self.description(w, p) else try w.empty('n');
                         } else if (word(self.portalSource(p), "select")) {
                             try self.execute(db, self.portalSource(p));
                             try self.description(w, p);
@@ -2783,7 +2856,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                         self.messageQuery(self.portalSource(p), 0);
                         self.message_limit = p.shared;
                         try self.executePortal(db, p, limit);
-                        try writeNotice(db, w);
+                        try self.writeNotice(db, w);
                         self.active_portal = index;
                         p.row = 0;
                         p.result_rows = self.result.row_count;
@@ -2987,6 +3060,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     // Rows past result_rows stream in result batches, one
                     // output buffer at a time (continueCopyOut).
                     try self.executeRows(db, query);
+                    try self.writeNoticeBeforeRows(db, w);
                     if (resultStreamActive(db)) {
                         self.copy.info = info;
                         self.result_response = .{ .kind = .copy, .copy_portal = portal_index };
@@ -2994,8 +3068,12 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                         _ = try self.copyOutStream(db, query, w);
                         return;
                     }
-                } else try self.execute(db, query);
+                } else {
+                    try self.execute(db, query);
+                    try self.writeNoticeBeforeRows(db, w);
+                }
                 try self.copyOut(db, &info, w);
+                try self.writeNotice(db, w);
                 if (portal_index) |index| self.completeCopyPortal(index, self.result.row_count);
                 return;
             }
@@ -3035,6 +3113,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             self.releaseCopyLines();
             self.copy.ended = false;
             self.copy.eol = .unknown;
+            self.copy.line_no = 0;
             self.copy.binary_header = begun.options.format == .binary;
             self.copy.header_pending = begun.options.format != .binary and begun.options.header != .off;
             if (file) |token| {
@@ -3105,6 +3184,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             };
             if (response.copy_portal) |index| self.completeCopyPortal(index, response.emitted);
             self.result_response = .{};
+            try self.writeNotice(db, w);
             return true;
         }
 
@@ -3363,6 +3443,8 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 try self.terminateTransaction(db, w);
                 return true;
             }
+            // NOTICEs the rows raised (triggers, ON_ERROR) come first.
+            self.writeNotice(db, w) catch {};
             db.copyFail();
             try self.writeError(db, w, err);
             try self.copyErrorBoundary(db, w);
@@ -3522,41 +3604,186 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     return false;
                 }
                 const count = pg_copy.tupleFields(row, &fields);
+                // CopyFromErrorCallback counts binary tuples as lines.
+                self.copy.line_no += 1;
                 var used: usize = 0;
                 for (fields[0..count], 0..) |*field, index| if (field.*) |bytes| {
                     const out = self.scratchBytes()[used..];
-                    const text = T.receiveText(bytes, info.types[index], out) catch |err| return if (err == error.BufferTooSmall) error.TextCapacity else error.InvalidBinaryRepresentation;
+                    const text = T.receiveText(bytes, info.types[index], out) catch |err| {
+                        if (err == error.BufferTooSmall) return error.TextCapacity;
+                        return self.copyBinaryError(db, index);
+                    };
                     if (text.len != 0 and @intFromPtr(text.ptr) == @intFromPtr(out.ptr)) used += text.len;
                     field.* = text;
                 };
+                if (comptime @hasDecl(DB, "copyRowAt") and DB.CopyAt != void and @hasField(DB.CopyAt, "binary")) {
+                    db.copyRowAt(self.copy.sql[self.copy.sql_start..][0..self.copy.sql_len], fields[0..count], .{ .line = self.copy.line_no, .binary = true }) catch |err| {
+                        if (err == error.WouldBlock) return true;
+                        return err;
+                    };
+                    return false;
+                }
                 return self.copyInsert(db, fields[0..count]);
             }
-            try self.validText(row);
-            const line = try pg_copy.stripLine(row, &self.copy.eol, terminated);
-            if (options.format == .text and equal(line, "\\.")) {
-                self.copy.ended = true;
-                return false;
-            }
+            // The file's ENCODING: verified (pg_verify_mbstr) and its
+            // fields converted to UTF8 (sql.encoding); UTF8 and encodings
+            // without a verifier or conversion here are checked as UTF-8.
+            const encoding: u8 = if (comptime @hasField(@TypeOf(info.options), "encoding")) info.options.encoding else utf8_encoding;
+            const converted = copyConverts(encoding);
+            if (!converted) try self.validText(row);
+            self.copy.line_no += 1;
+            if (converted) try self.copyVerifyEncoding(db, encoding, row);
+            const csv = options.format == .csv;
+            const previous_eol = self.copy.eol;
+            const line = pg_copy.stripLine(row, &self.copy.eol, terminated) catch {
+                // CopyReadLineText: a terminator other than the first line's.
+                if (previous_eol == .nl) return self.copyStreamError(db, if (csv) "unquoted carriage return found in data" else "literal carriage return found in data", if (csv) "Use quoted CSV field to represent carriage return." else "Use \"\\r\" to represent carriage return.", null);
+                return self.copyStreamError(db, if (csv) "unquoted newline found in data" else "literal newline found in data", if (csv) "Use quoted CSV field to represent newline." else "Use \"\\n\" to represent newline.", null);
+            };
+            if (options.format == .text) switch (pg_copy.endMarker(line)) {
+                .end => {
+                    self.copy.ended = true;
+                    return false;
+                },
+                .not_alone => return self.copyStreamError(db, "end-of-copy marker is not alone on its line", null, null),
+                .none => {},
+            };
             // HEADER skips the first line; HEADER MATCH checks its names.
             if (self.copy.header_pending and info.options.header == .on) {
                 self.copy.header_pending = false;
                 return false;
             }
-            const capacity = @max(info.count, 1);
-            const count = if (options.format == .csv)
-                try pg_copy.csvFields(&options, line, self.scratchBytes(), fields[0..capacity])
-            else
-                try pg_copy.textFields(&options, line, self.scratchBytes(), fields[0..capacity]);
-            if (count != info.count) return error.BadCopyFormat;
-            if (self.copy.header_pending) {
+            var split_options = options;
+            if (comptime @hasDecl(@TypeOf(info.options), "defaultString")) split_options.default_string = info.options.defaultString();
+            var marks: [field_capacity]bool = undefined;
+            const header = self.copy.header_pending;
+            const capacity = if (header) field_capacity else @min(@max(info.count, 1), field_capacity);
+            const split = pg_copy.splitFields(&split_options, line, self.scratchBytes(), fields[0..capacity], marks[0..capacity]) catch |err| {
+                if (err == error.BadCopyFormat and csv) return self.copyStreamError(db, "unterminated CSV quoted field", null, line);
+                return err;
+            };
+            const count = split.count;
+            if (converted) try self.copyConvertFields(db, encoding, fields[0..count]);
+            if (header) {
                 self.copy.header_pending = false;
+                if (count != info.count) return self.copyHeaderError(db, line, "wrong number of fields in header line: got {d}, expected {d}", .{ count, info.count });
                 for (fields[0..count], 0..) |field, index| {
-                    const value = field orelse return error.BadCopyFormat;
-                    if (!equal(value, info.names[index].slice())) return error.BadCopyFormat;
+                    const expected = info.names[index].slice();
+                    const value = field orelse return self.copyHeaderError(db, line, "column name mismatch in header line field {d}: got null value (\"{s}\"), expected \"{s}\"", .{ index + 1, options.null_string, expected });
+                    if (!equal(value, expected)) return self.copyHeaderError(db, line, "column name mismatch in header line field {d}: got \"{s}\", expected \"{s}\"", .{ index + 1, value, expected });
                 }
                 return false;
             }
+            if (comptime @hasDecl(DB, "copyRowAt") and DB.CopyAt != void) {
+                const at: DB.CopyAt = .{ .line = self.copy.line_no, .text = line, .extra = split.extra, .defaults = if (split_options.default_string != null) marks[0..count] else null };
+                db.copyRowAt(self.copy.sql[self.copy.sql_start..][0..self.copy.sql_len], fields[0..count], at) catch |err| {
+                    if (err == error.WouldBlock) return true;
+                    return err;
+                };
+                return false;
+            }
+            if (split.extra or count != info.count) return error.BadCopyFormat;
             return self.copyInsert(db, fields[0..count]);
+        }
+
+        /// A COPY data error the stream itself has, with PostgreSQL's
+        /// CONTEXT ("COPY t, line N[: \"line\"]").
+        fn copyStreamError(self: *Self, db: *DB, message: []const u8, hint: ?[]const u8, line: ?[]const u8) anyerror {
+            if (comptime @hasDecl(DB, "copyRaise") and @hasField(CopyInfo, "table")) {
+                var context: [512]u8 = undefined;
+                const text = copyContextText(&context, self.copy.info.table.slice(), self.copy.line_no, line);
+                const builder = db.copyRaise(error.BadCopyFormat).message("{s}", .{message}).field(.context, text);
+                if (hint) |value| _ = builder.hint("{s}", .{value});
+            }
+            return error.BadCopyFormat;
+        }
+
+        const utf8_encoding: u8 = sql.encoding.utf8;
+
+        /// A binary field its type's receive function refuses (22P03),
+        /// with CopyFromErrorCallback's binary CONTEXT line.
+        fn copyBinaryError(self: *Self, db: *DB, index: usize) anyerror {
+            if (comptime @hasDecl(DB, "copyRaise") and @hasField(CopyInfo, "table") and @hasField(CopyInfo, "names")) {
+                var context: [512]u8 = undefined;
+                const text = std.fmt.bufPrint(&context, "COPY {s}, line {d}, column {s}", .{ self.copy.info.table.slice(), self.copy.line_no, self.copy.info.names[index].slice() }) catch "";
+                _ = db.copyRaise(error.InvalidBinaryRepresentation).message("incorrect binary data format", .{}).field(.context, text);
+            }
+            return error.InvalidBinaryRepresentation;
+        }
+
+        /// Whether COPY converts `encoding` to the server's UTF8 itself.
+        fn copyConverts(encoding: u8) bool {
+            return encoding != utf8_encoding and sql.encoding.verifiable(encoding) and sql.encoding.hasConversion(encoding, utf8_encoding);
+        }
+
+        /// pg_verify_mbstr over the line (report_invalid_encoding: the
+        /// character's bytes, cut at the end of the data; 22021).
+        fn copyVerifyEncoding(self: *Self, db: *DB, encoding: u8, row: []const u8) !void {
+            const bad = sql.encoding.verify(encoding, row) orelse return;
+            if (comptime @hasDecl(DB, "copyRaise") and @hasField(CopyInfo, "table")) {
+                var list: [64]u8 = undefined;
+                var context: [512]u8 = undefined;
+                const text = copyContextText(&context, self.copy.info.table.slice(), self.copy.line_no, null);
+                _ = db.copyRaise(error.CharacterNotInRepertoire).message("invalid byte sequence for encoding \"{s}\": {s}", .{ sql.encoding_names[bad.encoding], sql.encoding.byteList(row[bad.at..][0..bad.len], &list) }).field(.context, text);
+            }
+            return error.CharacterNotInRepertoire;
+        }
+
+        /// The fields converted to UTF8 (sql.encoding.convert), in the
+        /// upper half of the scratch (split fields use at most the line's
+        /// length from its start); ASCII fields stay in place.
+        fn copyConvertFields(self: *Self, db: *DB, encoding: u8, fields: []?[]const u8) !void {
+            const scratch = self.scratchBytes();
+            const out = scratch[scratch.len / 2 ..];
+            var used: usize = 0;
+            for (fields) |*field| {
+                const bytes = field.* orelse continue;
+                var high = false;
+                for (bytes) |byte| high = high or byte >= 0x80;
+                if (!high) continue;
+                switch (sql.encoding.convert(encoding, utf8_encoding, bytes, out[used..])) {
+                    .bytes => |result| {
+                        field.* = result;
+                        if (result.ptr == out[used..].ptr) used += result.len;
+                    },
+                    .failure => |bad| {
+                        if (bad.kind == .capacity) return error.CopyLineCapacity;
+                        if (comptime @hasDecl(DB, "copyRaise") and @hasField(CopyInfo, "table")) {
+                            var list: [64]u8 = undefined;
+                            var context: [512]u8 = undefined;
+                            const text = copyContextText(&context, self.copy.info.table.slice(), self.copy.line_no, null);
+                            const names = sql.encoding_names;
+                            const piece = bytes[@min(bad.at, bytes.len)..][0..@min(bad.len, bytes.len - @min(bad.at, bytes.len))];
+                            const builder = switch (bad.kind) {
+                                .untranslatable => db.copyRaise(error.UntranslatableCharacter).message("character with byte sequence {s} in encoding \"{s}\" has no equivalent in encoding \"{s}\"", .{ sql.encoding.byteList(piece, &list), names[bad.encoding], names[bad.target] }),
+                                .invalid => db.copyRaise(error.CharacterNotInRepertoire).message("invalid byte sequence for encoding \"{s}\": {s}", .{ names[bad.encoding], sql.encoding.byteList(piece, &list) }),
+                                else => db.copyRaise(error.UnsupportedStatement).message("conversion from {s} to UTF8 is not supported", .{names[encoding]}),
+                            };
+                            _ = builder.field(.context, text);
+                        }
+                        return switch (bad.kind) {
+                            .untranslatable => error.UntranslatableCharacter,
+                            .invalid => error.CharacterNotInRepertoire,
+                            else => error.UnsupportedStatement,
+                        };
+                    },
+                }
+            }
+        }
+
+        fn copyHeaderError(self: *Self, db: *DB, line: []const u8, comptime format: []const u8, args: anytype) anyerror {
+            if (comptime @hasDecl(DB, "copyRaise") and @hasField(CopyInfo, "table")) {
+                var context: [512]u8 = undefined;
+                const text = copyContextText(&context, self.copy.info.table.slice(), self.copy.line_no, line);
+                _ = db.copyRaise(error.BadCopyFormat).message(format, args).field(.context, text);
+            }
+            return error.BadCopyFormat;
+        }
+
+        fn copyContextText(buffer: []u8, table: []const u8, line_no: u64, line: ?[]const u8) []const u8 {
+            const text = line orelse return std.fmt.bufPrint(buffer, "COPY {s}, line {d}", .{ table, line_no }) catch "";
+            const cut = sql.messages.utf8Prefix(text, 100);
+            return std.fmt.bufPrint(buffer, "COPY {s}, line {d}: \"{s}{s}\"", .{ table, line_no, text[0..cut], if (cut < text.len) "..." else "" }) catch "";
         }
 
         fn copyInsert(self: *Self, db: *DB, fields: []const ?[]const u8) !bool {
@@ -3581,6 +3808,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             }
             if (self.copy.binary_header) return error.BadCopyFormat;
             const copied = try db.copyEnd();
+            try self.writeNotice(db, w);
             if (comptime has_simple_batch) {
                 if (self.continuingSimpleQuery() and self.simple_batch.remaining == 0) {
                     try db.finishSimpleQueryBatch(true);
@@ -3803,6 +4031,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         fn describeOnly(self: *Self, db: *DB, source: []const u8) !void {
             self.result.setColumns(0);
             self.result.row_count = 0;
+            if (@hasField(DB.Result, "command")) self.result.command = .none;
             const command_source = trim(source);
             if (word(command_source, "begin") or word(command_source, "commit") or word(command_source, "rollback") or
                 word(command_source, "end") or word(command_source, "abort") or word(command_source, "deallocate") or
@@ -3899,6 +4128,16 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             const declared = try r.take(@as(usize, count) * 4);
             try r.done();
             self.messageQuery(source, 0);
+            // exec_parse_message: one raw statement at most (42601).
+            {
+                var statements: sql.PostgresStatements = .{ .source = source };
+                var commands: usize = 0;
+                while (statements.next() catch null) |_| commands += 1;
+                if (commands > 1) {
+                    if (comptime @hasDecl(DB, "copyRaise")) _ = db.copyRaise(error.Syntax).message("cannot insert multiple commands into a prepared statement", .{});
+                    return error.Syntax;
+                }
+            }
             const list = self.statementSlots();
             if (list.len == 0) return self.capacityError(.statements);
             // exec_parse_message drops the old unnamed statement first.
@@ -3931,7 +4170,21 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             @memcpy(tail[0..source.len], source);
             const oids = oidView(tail[oid_at..][0 .. total * 4]);
             for (oids, 0..) |*oid, index| oid.* = if (index < count) read32(declared[4 * index ..][0..4]) else 0;
-            if (unknown) try self.inferParameters(db, tail[0..source.len], oids, tail[need..][0..total]);
+            if (unknown) {
+                // check_variable_parameters: a parameter the statement never
+                // names and the client left untyped has no type (42P18).
+                for (oids, 1..) |oid, n| {
+                    if (oid != 0 or referencesParameter(source, n)) continue;
+                    if (comptime @hasDecl(DB, "copyRaise")) _ = db.copyRaise(error.IndeterminateDatatype).message("could not determine data type of parameter ${d}", .{n});
+                    return error.IndeterminateDatatype;
+                }
+                try self.inferParameters(db, tail[0..source.len], oids, tail[need..][0..total]);
+            }
+            // StorePreparedStatement: a named statement shares PREPARE's
+            // namespace (42P05) and shows in pg_prepared_statements.
+            if (comptime @hasDecl(DB, "registerStatement")) {
+                if (name.len != 0) try db.registerStatement(name, tail[0..source.len], oids);
+            }
             next.hash = nameHash(name);
             next.block = self.heapCommit(need, .statement, self.statementIndex(slot));
             next.len = @intCast(source.len);
@@ -4016,6 +4269,12 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             return count;
         }
 
+        fn violation(self: *Self, comptime format: []const u8, args: anytype) error{ProtocolViolation} {
+            const text = std.fmt.bufPrint(&self.violation_text, format, args) catch self.violation_text[0..];
+            self.violation_len = @intCast(text.len);
+            return error.ProtocolViolation;
+        }
+
         fn bind(self: *Self, db: *DB, r: *Reader, w: *Writer) !void {
             const name = try r.string();
             const statement_name = try r.string();
@@ -4024,7 +4283,13 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             const parameter_formats = try r.take(@as(usize, nf) * 2);
             for (0..nf) |index| if (read16(parameter_formats[2 * index ..][0..2]) > 1) return error.ProtocolViolation;
             const count = try r.u16be();
-            if (count != s.count or (nf > 1 and nf != count)) return error.ProtocolViolation;
+            // exec_bind_message's 08P01 texts.
+            if (nf > 1 and nf != count) {
+                return self.violation("bind message has {d} parameter formats but {d} parameters", .{ nf, count });
+            }
+            if (count != s.count) {
+                return self.violation("bind message supplies {d} parameters, but prepared statement \"{s}\" requires {d}", .{ count, statement_name, s.count });
+            }
             const values_start = r.at;
             for (0..count) |_| {
                 const size = try r.u32be();
@@ -4193,8 +4458,16 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             p.complete = true;
         }
 
+        /// A result with a row shape: any with columns, and a SELECT with an
+        /// empty target list (PostgreSQL describes its zero columns).
+        fn describesRows(self: *const Self) bool {
+            if (self.result.column_count != 0) return true;
+            if (comptime @hasField(DB.Result, "command")) return self.result.command == .select;
+            return false;
+        }
+
         fn description(self: *Self, w: *Writer, portal_value: ?*const Portal) !void {
-            if (self.result.column_count == 0) {
+            if (!self.describesRows()) {
                 try w.empty('n');
                 return;
             }
@@ -4308,6 +4581,8 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 .drop_policy => "DROP POLICY",
                 .comment => "COMMENT",
                 .create_foreign_data_wrapper => "CREATE FOREIGN DATA WRAPPER",
+                .create_tablespace => "CREATE TABLESPACE",
+                .drop_tablespace => "DROP TABLESPACE",
                 .drop_foreign_data_wrapper => "DROP FOREIGN DATA WRAPPER",
                 .create_server => "CREATE SERVER",
                 .drop_server => "DROP SERVER",
@@ -4356,7 +4631,31 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 .drop_conversion => "DROP CONVERSION",
                 .create_language => "CREATE LANGUAGE",
                 .alter_language => "ALTER LANGUAGE",
+                .alter_trigger => "ALTER TRIGGER",
+                .create_aggregate => "CREATE AGGREGATE",
+                .drop_aggregate => "DROP AGGREGATE",
+                .alter_aggregate => "ALTER AGGREGATE",
+                .create_operator => "CREATE OPERATOR",
+                .drop_operator => "DROP OPERATOR",
+                .alter_operator => "ALTER OPERATOR",
                 .drop_language => "DROP LANGUAGE",
+                .drop_database => "DROP DATABASE",
+        .drop_access_method => "DROP ACCESS METHOD",
+                .create_access_method => "CREATE ACCESS METHOD",
+                .create_event_trigger => "CREATE EVENT TRIGGER",
+                .alter_foreign_data_wrapper => "ALTER FOREIGN DATA WRAPPER",
+                .alter_server => "ALTER SERVER",
+                .alter_publication => "ALTER PUBLICATION",
+                .create_user_mapping => "CREATE USER MAPPING",
+                .alter_user_mapping => "ALTER USER MAPPING",
+                .drop_user_mapping => "DROP USER MAPPING",
+                .create_subscription => "CREATE SUBSCRIPTION",
+                .alter_subscription => "ALTER SUBSCRIPTION",
+                .drop_subscription => "DROP SUBSCRIPTION",
+                .drop_foreign_table => "DROP FOREIGN TABLE",
+                .load => "LOAD",
+                .alter_event_trigger => "ALTER EVENT TRIGGER",
+                .drop_event_trigger => "DROP EVENT TRIGGER",
                 else => null,
             };
         }
@@ -5098,6 +5397,15 @@ fn scan(source: []const u8, values: ?[]const []const u8, w: ?*Writer, single: ?*
     if (w) |out| try out.append(source[copied..]);
     return highest;
 }
+/// Whether the statement names parameter `$n`.
+fn referencesParameter(source: []const u8, n: usize) bool {
+    var tokenizer: sql.Tokenizer = .{ .source = source, .text_limit = source.len };
+    while (true) {
+        const token = tokenizer.next() catch return true;
+        if (token.kind == .end) return false;
+        if (token.kind == .parameter and token.integer > 0 and @as(usize, @intCast(token.integer)) == n) return true;
+    }
+}
 /// A byte that can continue a word, number, string or quoted identifier.
 fn tokenByte(c: u8) bool {
     return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_' or c == '$' or c == '.' or c == '\'' or c == '"' or c >= 0x80;
@@ -5181,10 +5489,12 @@ const ParameterFormats = struct {
 };
 
 /// Statements Parse and Describe leave to the session commands' own path
-/// (no parse analysis of parameters).
+/// (no parse analysis of parameters). An empty statement has none to
+/// analyse: exec_parse_message and exec_describe_statement_message accept
+/// it even in an aborted transaction (NoData; psql's \gdesc after `;`).
 fn utilityStatement(source: []const u8) bool {
     const command = trim(source);
-    return word(command, "begin") or word(command, "commit") or word(command, "rollback") or word(command, "end") or
+    return command.len == 0 or word(command, "begin") or word(command, "commit") or word(command, "rollback") or word(command, "end") or
         word(command, "abort") or word(command, "deallocate") or word(command, "start") or word(command, "copy");
 }
 /// `$n`: a dollar-quoted string (`$$x$$`, `$q$x$q$`) is not a parameter.

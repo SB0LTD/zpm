@@ -462,6 +462,281 @@ fn changeLog() !void {
     try check(std.mem.eql(u8, try Io.format(&result.row(0)[7], false, &db.session, &buffer), "{\"raw\" : 1}"));
 }
 
+/// A statement fails with `wanted` and PostgreSQL's message text.
+fn rejectsWith(source: []const u8, wanted: anyerror, message: []const u8) !void {
+    if (db.execute(source, &result)) |_| {
+        std.debug.print("accepted: {s}\n", .{source});
+        return error.InvalidSqlAccepted;
+    } else |err| {
+        const actual = if (db.messages.describes(err)) db.messages.text(.message) else "";
+        if (err != wanted or !std.mem.eql(u8, actual, message)) std.debug.print("{s}: {s} \"{s}\"\n", .{ source, @errorName(err), actual });
+        try check(err == wanted);
+        try check(std.mem.eql(u8, actual, message));
+    }
+}
+
+/// Types lane (regression round 2): bit strings, bytea accessors, float
+/// specials, hash functions, parse_ident, unistr, scan.l junk messages and
+/// the PostgreSQL error texts of the integer, float and money types.
+/// Expected values follow PostgreSQL 18 (src/test/regress expected output).
+fn typesLane() !void {
+    // varbit.c functions and operators.
+    try row("SELECT B'1010' & B'1100', B'1010' | B'1100', B'1010' # B'1100', ~B'1010'", "1000|1110|0110|0101");
+    try row("SELECT B'1010' << 1, B'1010' >> 2, B'10' || B'011', B'1010' << -1", "0100|0010|10011|0101");
+    try row("SELECT length(B'10101'), octet_length(B'101010101'), bit_length(B'101'), bit_count(B'1101')", "5|2|3|3");
+    try row("SELECT substring(B'0101011' from 2 for 3), position(B'11' in B'0101011'), overlay(B'010101' placing B'11' from 2)", "101|6|011101");
+    try row("SELECT get_bit(B'0101', 1), set_bit(B'0101', 0, 1), x'1F', X'a'", "1|1101|00011111|1010");
+    try check(std.mem.eql(u8, result.column_names[2].slice(), "?column?"));
+    try rejectsWith("SELECT B'10' & B'101'", error.StringDataLengthMismatch, "cannot AND bit strings of different sizes");
+    try rejectsWith("SELECT get_bit(B'0101', 10)", error.ArraySubscriptError, "bit index 10 out of valid range (0..3)");
+    try rejectsWith("SELECT SUBSTRING('01010101'::varbit FROM -10 FOR -2147483646)", error.SubstringError, "negative substring length not allowed");
+    try rejectsWith("SELECT x' 0'", error.InvalidTextRepresentation, "\" \" is not a valid hexadecimal digit");
+    // bytea accessors.
+    try row("SELECT get_bit('\\x01'::bytea, 0), set_bit('\\x00'::bytea, 0, 1), get_byte('\\x1234'::bytea, 1), set_byte('\\x1234'::bytea, 0, 255)", "1|\\x01|52|\\xff34");
+    try row("SELECT reverse('\\xabcd'::bytea), position('\\x22'::bytea in '\\x1122'::bytea), substr('\\x112233'::bytea, 2), btrim('\\x0011220000'::bytea, '\\x00'::bytea)", "\\xcdab|2|\\x2233|\\x1122");
+    try row("SELECT to_bin(-1234), to_oct(-1234::bigint), crc32(''), crc32('The quick brown fox jumps over the lazy dog.'), crc32c('The quick brown fox jumps over the lazy dog.')", "11111111111111111111101100101110|1777777777777777775456|0|1368401385|419469235");
+    // float.c specials and operators.
+    try row("SELECT float4send(1.5::float4), float8send(-2.5::float8), 2 ^ 3, |/ 16, @ -5", "\\x3fc00000|\\xc004000000000000|8|4|5");
+    try row("SELECT erf(0.5), erfc(0.5), gamma(5), gamma(0.5)", "0.5204998778130465|0.4795001221869535|24|1.772453850905516");
+    try rejectsWith("SELECT gamma(0::float8)", error.NumericValueOutOfRange, "value out of range: overflow");
+    try rejectsWith("SELECT lgamma(-2::float8)", error.NumericValueOutOfRange, "value out of range: overflow");
+    try rejectsWith("SELECT 1e300::float8 * 1e300::float8", error.NumericValueOutOfRange, "value out of range: overflow");
+    try row("SELECT 'NaN'::float8 / 0", "NaN");
+    // Integer, money and width_bucket messages.
+    try rejectsWith("SELECT 1::int2 + 32767::int2", error.NumericValueOutOfRange, "smallint out of range");
+    try rejectsWith("SELECT '92233720368547758.07'::money + '0.01'::money", error.NumericValueOutOfRange, "money out of range");
+    try rejectsWith("SELECT width_bucket(5.0, 3.0, 4.0, 0)", error.InvalidArgumentForWidthBucket, "count must be greater than zero");
+    try row("SELECT cash_words('123.45'::money), cashlarger(1::money, 2::money), booleq(true, false)", "One hundred twenty three dollars and forty five cents|$2.00|f");
+    // Hash functions: the standard hash is the low half of the seed-0 extended one.
+    try row("SELECT hashint4(1) = hashint8(1), hashint4extended(1, 0)::bit(32)::int4 = hashint4(1), hashint4extended(1, 1) <> hashint4extended(1, 0), hash_numeric(0)", "t|t|t|-1");
+    try rejectsWith("SELECT hash_array('{101}'::varbit[])", error.UndefinedFunction, "could not identify a hash function for type bit varying");
+    // parse_ident, unistr, function-style casts, VARIADIC concat, format().
+    try row("SELECT parse_ident('Schemax.Tabley'), parse_ident('\"SchemaX\".\"TableY\"'), parse_ident('foo.boo[]', strict => false)", "{schemax,tabley}|{SchemaX,TableY}|{foo,boo}");
+    try rejectsWith("SELECT parse_ident('.foo')", error.InvalidParameterValue, "string is not a valid identifier: \".foo\"");
+    try row("SELECT unistr('d\\u0061t\\U000000610'), float8(5::int8), int4(4.7::numeric), concat_ws(',', variadic array[1,2,3])", "data0|5|5|1,2,3");
+    try check(std.mem.eql(u8, result.column_names[1].slice(), "float8"));
+    try row("SELECT format('%1$s %12$s', 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)", "1 12");
+    try rejectsWith("SELECT unistr('wrong: \\db99')", error.Syntax, "invalid Unicode surrogate pair");
+    // scan.l junk and fail tokens.
+    try rejectsWith("SELECT 123abc", error.Syntax, "trailing junk after numeric literal at or near \"123abc\"");
+    try rejectsWith("SELECT 0.0e+a", error.Syntax, "trailing junk after numeric literal at or near \"0.0e+\"");
+    try rejectsWith("SELECT 0x", error.Syntax, "invalid hexadecimal integer at or near \"0x\"");
+}
+
+fn exec(source: []const u8) !void {
+    db.execute(source, &result) catch |err| {
+        std.debug.print("failed: {s}: {s}\n", .{ source, @errorName(err) });
+        return err;
+    };
+    try check(true);
+}
+
+/// `source` fails with PostgreSQL's message and, when given, DETAIL / HINT.
+
+fn says(source: []const u8, message: []const u8, detail: ?[]const u8, hint: ?[]const u8) !void {
+    if (db.execute(source, &result)) |_| {
+        std.debug.print("accepted: {s}\n", .{source});
+        return error.InvalidSqlAccepted;
+    } else |err| {
+        const described = db.messages.describes(err);
+        for ([_]?[]const u8{ message, detail, hint }, 0..) |text, field| {
+            const want = text orelse continue;
+            const got = if (!described) "" else switch (field) {
+                0 => db.messages.text(.message),
+                1 => db.messages.text(.detail),
+                else => db.messages.text(.hint),
+            };
+            if (!std.mem.eql(u8, got, want)) std.debug.print("{s}: {s} field {d} \"{s}\", expected \"{s}\"\n", .{ source, @errorName(err), field, got, want });
+            try check(std.mem.eql(u8, got, want));
+        }
+    }
+}
+
+/// Types lane, second part (regression round 2 follow-up): array input
+/// and function messages, LIKE ANY / ALL, regular expression and string
+/// escape messages, bytea <-> integer casts, inet messages, record input
+/// and comparison, range functions and messages, pg_lsn(numeric),
+/// time + time, jsonb_hash and hashenum. Texts follow PostgreSQL 18's
+/// src/test/regress expected output.
+fn typesLaneFollowUp() !void {
+    // arrays (array_in, arrayfuncs.c, array_userfuncs.c).
+    try says("SELECT '{1,2'::int[]", "malformed array literal: \"{1,2\"", "Unexpected end of input.", null);
+    try says("SELECT array_fill(1, array[2,2], array[1])", "wrong number of array subscripts", "Low bound array has different size than dimensions array.", null);
+    try says("SELECT trim_array(array[1,2,3], 5)", "number of elements to trim must be between 0 and 3", null, null);
+    try says("SELECT array_sample(array[1,2,3], 5)", "sample size must be between 0 and 3", null, null);
+    try says("SELECT array[]", "cannot determine type of empty array", null, "Explicitly cast to the desired type, for example ARRAY[]::integer[].");
+    try row("SELECT 'abc' LIKE ANY (array['a%','x']), 'abc' NOT LIKE ALL (array['a%','x']), 'abc' LIKE ALL (array['a%','%c'])", "t|f|t");
+    // regular expressions (regerror texts, regexp.c parameters).
+    try says("SELECT regexp_match('abc', 'b', 'g')", "regexp_match() does not support the \"global\" option", null, "Use the regexp_matches function instead.");
+    try says("SELECT regexp_replace('abc', '(', 'x')", "invalid regular expression: parentheses () not balanced", null, null);
+    try says("SELECT regexp_count('abc', 'b', 0)", "invalid value for parameter \"start\": 0", null, null);
+    try says("SELECT 'ab' SIMILAR TO 'a' ESCAPE 'xx'", "invalid escape string", null, "Escape string must be empty or one character.");
+    // string escapes and string functions.
+    try says("SELECT U&'\\D800'", "invalid Unicode surrogate pair", null, null);
+    try says("SELECT E'\\u00'", "invalid Unicode escape", null, "Unicode escapes must be \\uXXXX or \\UXXXXXXXX.");
+    try says("SELECT chr(0)", "null character not permitted", null, null);
+    try says("SELECT split_part('a,b', ',', 0)", "field position must not be zero", null, null);
+    try row("SELECT '\\x0102'::bytea::int2, 258::int4::bytea, '\\x0000000000000101'::bytea::int8", "258|\\x00000102|257");
+    try says("SELECT '\\x010203'::bytea::int2", "smallint out of range", null, null);
+    // inet / cidr (network.c).
+    try says("SELECT set_masklen('1.2.3.4'::inet, 33)", "invalid mask length: 33", null, null);
+    try says("SELECT inet_merge('1.2.3.4'::inet, '::1'::inet)", "cannot merge addresses from different families", null, null);
+    try says("SELECT '1.2.3.4'::inet & '::1'::inet", "cannot AND inet values of different sizes", null, null);
+    try says("SELECT '255.255.255.255'::inet + 1", "result is out of range", null, null);
+    // records (rowtypes.c).
+    try exec("CREATE TYPE r2_pair AS (a int, b text)");
+    try exec("CREATE TYPE r2_ints AS (a int, b int)");
+    try exec("CREATE TYPE r2_one AS (a int)");
+    try says("SELECT '(1)'::r2_pair", "malformed record literal: \"(1)\"", "Too few columns.", null);
+    try says("SELECT '(1,x,)'::r2_pair", "malformed record literal: \"(1,x,)\"", "Too many columns.", null);
+    try says("SELECT '[]'::r2_pair", "malformed record literal: \"[]\"", "Missing left parenthesis.", null);
+    try says("SELECT '(1,x) /'::r2_pair", "malformed record literal: \"(1,x) /\"", "Junk after right parenthesis.", null);
+    try says("SELECT row(1, 2)::r2_ints < row(1, 'abc')::r2_pair", "cannot compare dissimilar column types integer and text at record column 2", null, null);
+    try says("SELECT row(1, 2)::r2_ints <> row(1)::r2_one", "cannot compare record types with different numbers of columns", null, null);
+    try says("SELECT ROW() = ROW()", "cannot compare rows of zero length", null, null);
+    // ranges (rangetypes.c).
+    try row("SELECT range_contains(int4range(1,5), int4range(2,3)), range_adjacent(int4range(1,2), int4range(2,3)), range_minus(int4range(1,10), int4range(5,20)), range_contains_elem(int4range(1,5), 3)", "t|t|[1,5)|t");
+    try says("SELECT numrange(1.0, 2.0) + numrange(2.5, 3.0)", "result of range union would not be contiguous", null, null);
+    try says("SELECT int4range(1, 10) - int4range(4, 5)", "result of range difference would not be contiguous", null, null);
+    try says("SELECT int4range(2, 1)", "range lower bound must be less than or equal to range upper bound", null, null);
+    try says("SELECT int4range(1, 2, 'xx')", "invalid range bound flags", null, "Valid values are \"[]\", \"[)\", \"(]\", and \"()\".");
+    // pg_lsn(numeric) and pg_lsn('...').
+    try row("SELECT pg_lsn(23783416::numeric), pg_lsn(18446744073709551615::numeric), pg_lsn('0/16AE7F8')", "0/16AE7F8|FFFFFFFF/FFFFFFFF|0/16AE7F8");
+    try says("SELECT pg_lsn(-1::numeric)", "pg_lsn out of range", null, null);
+    try says("SELECT pg_lsn('NaN'::numeric)", "cannot convert NaN to pg_lsn", null, null);
+    // time + time is ambiguous (oper_select_candidate).
+    try says("SELECT time '01:00' + time '00:01'", "operator is not unique: time without time zone + time without time zone", null, "Could not choose a best candidate operator. You might need to add explicit type casts.");
+    // jsonb_hash folds the jsonb iterator's tokens as PostgreSQL does.
+    try row("SELECT jsonb_hash('null'), jsonb_hash('true'), jsonb_hash('{}'), jsonb_hash('[]')", "-2147483647|-2147483646|0|0");
+    try row("SELECT jsonb_hash('[1, \"x\", {\"k\": null}]')::bit(32) = jsonb_hash_extended('[1, \"x\", {\"k\": null}]', 0)::bit(32), jsonb_hash_extended('{\"a\": 1}', 0) = jsonb_hash_extended('{\"a\": 1}', 1)", "t|f");
+
+    // hashenum hashes the label's pg_enum OID; VALUES reads untyped labels.
+    try exec("CREATE TYPE r2_mood AS ENUM ('sad', 'ok')");
+    try row("SELECT hashenum('ok'::r2_mood) = hashoid((SELECT oid FROM pg_enum WHERE enumlabel = 'ok'))", "t");
+    try row("SELECT string_agg(v::text, ',') FROM (VALUES ('sad'), ('ok'::r2_mood)) x(v)", "sad,ok");
+    // Temporal ranges (timestamp.c, date.c) and casts without a pathway.
+    try says("SELECT -('-2147483648 months'::interval)", "interval out of range", null, null);
+    try says("SELECT '3000000 months'::interval * 1000", "interval out of range", null, null);
+    try says("SELECT timestamp '294276-12-31 23:59:59' - timestamp '1999-12-23 19:59:04.224192'", "interval out of range", null, null);
+    try says("SELECT timestamp '2000-01-01' - interval '2483590 days'", "timestamp out of range", null, null);
+    try says("SELECT '2202020-10-05'::date::timestamp", "date out of range for timestamp", null, null);
+    try says("SELECT date_bin('infinity', timestamp '2001-02-16 20:38:40', timestamp '2001-02-16 20:05:00')", "timestamps cannot be binned into infinite intervals", null, null);
+    try says("SELECT date_bin('5 months'::interval, timestamp '2020-02-01 01:01:01', timestamp '2001-01-01')", "timestamps cannot be binned into intervals containing months or years", null, null);
+    try says("SELECT date_bin('0 days'::interval, timestamp '1970-01-01 01:00:00', timestamp '1970-01-01 00:00:00')", "stride must be greater than zero", null, null);
+    try says("SELECT date_bin('15 minutes'::interval, timestamp '294276-12-30', timestamp '4000-12-20 BC')", "interval out of range", null, null);
+    try says("SELECT timezone('infinity'::interval, '1995-08-06 12:12:12'::timestamp)", "interval time zone \"infinity\" must be finite", null, null);
+    try says("SELECT timezone('1 day'::interval, '1995-08-06 12:12:12'::timestamp)", "interval time zone \"1 day\" must not include months or days", null, null);
+    try says("SELECT '-infinity'::interval::time", "cannot convert infinite interval to time", null, null);
+    try says("SELECT CAST(interval '02:03' AS time with time zone)", "cannot cast type interval to time with time zone", null, null);
+    try says("SELECT 1::int4::point", "cannot cast type integer to point", null, null);
+    try typesLaneRound3();
+    try typesLaneRound4();
+}
+
+/// Round 3 (types lane): pg_convert, int2vector / oidvector, row pattern
+/// operators, date - time, interval epoch, standard_conforming_strings.
+fn typesLaneRound3() !void {
+    // convert_to / convert_from / convert (mbutils.c).
+    try row("SELECT convert_to('a\u{e9}', 'LATIN1'), convert_from('\\x61e9', 'LATIN1'), convert_from('\\xc2b0', 'UTF8'), length(convert_to('a\u{e9}', 'UTF8'))", "\\x61e9|a\u{e9}|\u{b0}|3");
+    try row("SELECT convert('ABC'::bytea, 'EUC_JP', 'UTF8'), convert('ABC'::bytea, 'WIN1251', 'KOI8R'), octet_length('\\x0102'::bytea), bit_length('\\x0102'::bytea)", "\\x414243|\\x414243|2|16");
+    try says("SELECT convert_to('\u{20ac}', 'LATIN1')", "character with byte sequence 0xe2 0x82 0xac in encoding \"UTF8\" has no equivalent in encoding \"LATIN1\"", null, null);
+    try says("SELECT convert_from('\\xc328', 'UTF8')", "invalid byte sequence for encoding \"UTF8\": 0xc3 0x28", null, null);
+    try says("SELECT convert_from('\\x00', 'LATIN1')", "invalid byte sequence for encoding \"LATIN1\": 0x00", null, null);
+    try says("SELECT convert('ABC'::bytea, 'LATIN1', 'LATIN2')", "default conversion function for encoding \"LATIN1\" to \"LATIN2\" does not exist", null, null);
+    try says("SELECT convert_to('a', 'nonsense')", "invalid destination encoding name \"nonsense\"", null, null);
+    try says("SELECT convert_from('a', 'nonsense')", "invalid source encoding name \"nonsense\"", null, null);
+    // int2vector / oidvector (int.c, oid.c).
+    try row("SELECT ' 1 2  3'::int2vector, '1 2 4'::oidvector, pg_typeof('1'::oidvector), ('1 2 3'::int2vector)[0], array[5,6]::int2vector", "1 2 3|1 2 4|oidvector|1|5 6");
+    try row("SELECT pg_input_is_valid(' 1 3  5 ', 'int2vector'), pg_input_is_valid('01 01XYZ', 'oidvector'), pg_input_is_valid('01 9999999999', 'oidvector')", "t|f|f");
+    try says("SELECT '1 asdf'::int2vector", "invalid input syntax for type smallint: \"asdf\"", null, null);
+    try says("SELECT '50000'::int2vector", "value \"50000\" is out of range for type smallint", null, null);
+    try says("SELECT array[]::oidvector", "array is not a valid oidvector", null, null);
+    // pattern and LIKE operators, row comparisons (rowtypes.c).
+    try row("SELECT 'a' ~<~ 'b', 'B' ~<~ 'a', 'ab  '::char(4) ~<=~ 'ab'::char(2), 'abc' ~~ 'a%', 'abc' !~~* 'A%'", "t|t|t|t|f");
+    try row("SELECT ROW('ABC','DEF') ~<=~ ROW('DEF','ABC'), ROW('ABC','DEF') ~>=~ ROW('DEF','ABC')", "t|f");
+    try says("SELECT ROW('ABC','DEF') ~~ ROW('DEF','ABC')", "could not determine interpretation of row comparison operator ~~", null, "Row comparison operators must be associated with btree operator families.");
+    try exec("CREATE TYPE r3_point AS (a int, b point)");
+    try says("SELECT row(1, '(1,2)')::r3_point < row(1, '(1,3)')::r3_point", "could not identify a comparison function for type point", null, null);
+    try says("SELECT row(1, '(1,2)')::r3_point <> row(1, '(1,3)')::r3_point", "could not identify an equality operator for type point", null, null);
+    try row("SELECT row(2, '(1,2)')::r3_point <> row(1, '(1,3)')::r3_point", "t");
+    // The contract database holds three tables: the earlier sections' go.
+    try exec("DROP TABLE IF EXISTS amounts, small, events");
+    try exec("CREATE TABLE r3_name (first text, last text)");
+
+    try exec("CREATE TABLE r3_people (fn r3_name, bd date)");
+    try says("ALTER TABLE r3_name ADD COLUMN suffix text DEFAULT ''", "cannot alter table \"r3_name\" because column \"r3_people.fn\" uses its row type", null, null);
+    // date - time, interval units (timestamp.c).
+    try row("SELECT date '1991-02-03' - time '04:05:06', pg_typeof(date '1991-02-03' - time '04:05:06')", "1991-02-02 19:54:54|timestamp without time zone");
+    try says("SELECT date_trunc('week', interval '1 month')", "unit \"week\" not supported for type interval", "Months usually have fractional weeks.", null);
+    try row("SELECT extract(epoch from interval '1000000000 days'), extract(epoch from interval '1 day 2 us')", "86400000000000.000000|86400.000002");
+    // The builtin provider's C.UTF-8 (pg_c_utf8; pg_locale_builtin.c).
+    try says("CREATE COLLATION r3_bad (provider = builtin, locale = 'C_UTF8')", "invalid locale name \"C_UTF8\" for builtin provider", null, null);
+    try exec("CREATE COLLATION r3_c_utf8 (provider = builtin, locale = 'C.UTF8')");
+    try row("SELECT colllocale, collprovider FROM pg_collation WHERE collname = 'r3_c_utf8'", "C.UTF-8|b");
+    try row("SELECT initcap(U&'\\039B\\03BB 1a \\FF11a' COLLATE pg_c_utf8), initcap(U&'\\039B\\03BB 1a \\FF11a'), lower(U&'\\023A' COLLATE r3_c_utf8)", "\u{39b}\u{3bb} 1a \u{ff11}A|\u{39b}\u{3bb} 1a \u{ff11}a|\u{2c65}");
+    try row("SELECT casefold(U&'Ab \\0130 \\1E9E \\03A3\\03C3\\03C2' COLLATE pg_c_utf8), lower(U&'\\0391\\03A3' COLLATE pg_c_utf8), 'b' < 'B' COLLATE pg_c_utf8", "ab \u{130} \u{df} \u{3c3}\u{3c3}\u{3c3}|\u{3b1}\u{3c3}|f");
+    // standard_conforming_strings = off (scan.l).
+
+    db.session.nonstandard_strings = true;
+    defer db.session.nonstandard_strings = false;
+    try row("SELECT 'a\\\\b', 'c\\'d', 'x\\ty', E'\\\\'", "a\\b|c'd|x\ty|\\");
+    try says("SELECT U&'d\\0061t'", "unsafe use of string constant with Unicode escapes", "String constants with Unicode escapes cannot be used when \"standard_conforming_strings\" is off.", null);
+    try row("SELECT 'tricky' AS U&\"\\\" UESCAPE '!'", "tricky");
+}
+
+/// Types lane, fourth part: ADD COLUMN ... DEFAULT NULL on a table whose
+/// row type is stored (the stored values read the new field as NULL), and
+/// the `~~` operator taking no ESCAPE clause.
+fn typesLaneRound4() !void {
+    try exec("DROP TABLE r3_people");
+    try exec("DROP TABLE r3_name");
+    try exec("CREATE TABLE r4_name (first text, last text)");
+    try exec("CREATE TABLE r4_people (fn r4_name, bd date)");
+    try exec("INSERT INTO r4_people VALUES ('(Joe,Blow)', '1984-01-10')");
+    try exec("ALTER TABLE r4_name ADD COLUMN suffix text DEFAULT NULL");
+    try row("SELECT fn, (fn).suffix IS NULL, (fn).last FROM r4_people", "(Joe,Blow,)|t|Blow");
+    try row("SELECT fn = '(Joe,Blow,)'::r4_name, fn < '(Joe,Blow,Jr)'::r4_name, fn IS NOT DISTINCT FROM ROW('Joe', 'Blow', NULL)::r4_name FROM r4_people", "t|f|t");
+    try exec("INSERT INTO r4_people VALUES ('(Joe,Blow,)', '1984-01-11')");
+    try row("SELECT count(DISTINCT fn), count(*) FROM r4_people", "1|2");
+    try exec("UPDATE r4_people SET fn.suffix = 'Jr' WHERE bd = '1984-01-10'");
+    try row("SELECT fn FROM r4_people WHERE bd = '1984-01-10'", "(Joe,Blow,Jr)");
+    try says("ALTER TABLE r4_name ADD COLUMN x int DEFAULT 1", "cannot alter table \"r4_name\" because column \"r4_people.fn\" uses its row type", null, null);
+    try exec("DROP TABLE r4_people");
+    try exec("DROP TABLE r4_name");
+    // `~~` is an operator: an ESCAPE after it is a syntax error there.
+    try says("SELECT 'abc' ~~ 'a%' ESCAPE 'x'", "syntax error at or near \"ESCAPE\"", null, null);
+    try says("SELECT 'abc' !~~* 'a%' escape 'x'", "syntax error at or near \"escape\"", null, null);
+    try row("SELECT 'abc' ~~ 'a%', 'abc' LIKE 'a!%' ESCAPE '!', 'a%' ~~ 'a\\%'", "t|f|t");
+    // The builtin provider's PG_UNICODE_FAST (pg_unicode_fast): full case
+    // mapping, title case, Final_Sigma, full case folding and Unicode
+    // classes (collate.utf8 regression texts).
+    try says("CREATE COLLATION r4_bad (provider = builtin, locale = 'unicode')", "invalid locale name \"unicode\" for builtin provider", null, null);
+    try exec("CREATE COLLATION r4_fast (provider = builtin, locale = 'PG_UNICODE_FAST')");
+    try row("SELECT colllocale, collprovider, collencoding FROM pg_collation WHERE collname = 'r4_fast'", "PG_UNICODE_FAST|b|6");
+    try row("SELECT oid, colllocale FROM pg_collation WHERE collname = 'pg_unicode_fast'", "812|PG_UNICODE_FAST");
+    try row("SELECT lower('\u{e1}bc s\u{df}s \u{df}ss D\u{c9}F' COLLATE pg_unicode_fast), initcap('\u{e1}bc s\u{df}s \u{df}ss D\u{c9}F' COLLATE pg_unicode_fast), upper('\u{e1}bc s\u{df}s \u{df}ss D\u{c9}F' COLLATE r4_fast)", "\u{e1}bc s\u{df}s \u{df}ss d\u{e9}f|\u{c1}bc S\u{df}s Ssss D\u{e9}f|\u{c1}BC SSSS SSSS D\u{c9}F");
+    try row("SELECT lower('\u{1c4}xx\u{1c4} \u{1c6}xx\u{1c5} \u{1c5}xx\u{1c6}' COLLATE pg_unicode_fast), initcap('\u{1c4}xx\u{1c4} \u{1c6}xx\u{1c5} \u{1c5}xx\u{1c6}' COLLATE pg_unicode_fast), upper('\u{1c4}xx\u{1c4} \u{1c6}xx\u{1c5} \u{1c5}xx\u{1c6}' COLLATE pg_unicode_fast)", "\u{1c6}xx\u{1c6} \u{1c6}xx\u{1c6} \u{1c6}xx\u{1c6}|\u{1c5}xx\u{1c6} \u{1c5}xx\u{1c6} \u{1c5}xx\u{1c6}|\u{1c4}XX\u{1c4} \u{1c4}XX\u{1c4} \u{1c4}XX\u{1c4}");
+    try row("SELECT initcap(U&'\\039B\\03BB 1a \\FF11a' COLLATE pg_unicode_fast), initcap('\u{2c65}\u{23a}' COLLATE pg_unicode_fast), length(convert_to(lower('\u{23a}\u{23a}\u{23a}' COLLATE pg_unicode_fast), 'UTF8')), upper('\u{fb03}' COLLATE pg_unicode_fast)", "\u{39b}\u{3bb} 1a \u{ff11}a|\u{23a}\u{2c65}|9|FFI");
+    try row("SELECT lower(U&'\\0391\\03A3' COLLATE pg_unicode_fast), lower(U&'\\0391\\03A3\\0030' COLLATE pg_unicode_fast), lower(U&'\\0391\\0343\\03A3\\0343' COLLATE pg_unicode_fast), lower(U&'\\0391\\0345\\03A3\\0345' COLLATE pg_unicode_fast)", "\u{3b1}\u{3c2}|\u{3b1}\u{3c2}0|\u{3b1}\u{343}\u{3c2}\u{343}|\u{3b1}\u{345}\u{3c2}\u{345}");
+    try row("SELECT lower(U&'\\03A3' COLLATE pg_unicode_fast), lower(U&'\\0030\\03A3' COLLATE pg_unicode_fast), lower(U&'\\0391\\03A3\\0391' COLLATE pg_unicode_fast), lower(U&'\\0391\\0343\\03A3\\0343\\0391' COLLATE pg_unicode_fast), lower(U&'\\0300\\03A3' COLLATE pg_unicode_fast)", "\u{3c3}|0\u{3c3}|\u{3b1}\u{3c3}\u{3b1}|\u{3b1}\u{343}\u{3c3}\u{343}\u{3b1}|\u{300}\u{3c3}");
+    try row("SELECT casefold(U&'AbCd 123 #$% \\0131iI\\0130 \\1E9E \\00DF \\01C4\\01C5\\01C6 \\03A3\\03C3\\03C2' COLLATE pg_unicode_fast)", "abcd 123 #$% \u{131}iii\u{307} ss ss \u{1c6}\u{1c6}\u{1c6} \u{3c3}\u{3c3}\u{3c3}");
+    try row("SELECT '=' !~ '[[:punct:]]' COLLATE pg_unicode_fast, '=' ~ '[[:punct:]]' COLLATE pg_c_utf8, '!' ~ '[[:punct:]]' COLLATE pg_unicode_fast, '\u{d67}' ~ '\\d' COLLATE pg_unicode_fast, '\u{d67}' ~ '\\d' COLLATE pg_c_utf8, regexp_like('\u{d67}', '^[[:alnum:]]$' COLLATE pg_unicode_fast)", "t|t|t|t|f|t");
+    try row("SELECT 'x\u{394}b' ~* '[\u{3b3}-\u{3bb}]' COLLATE pg_unicode_fast, 'b' < 'B' COLLATE pg_unicode_fast, 'a' < '\u{e9}' COLLATE r4_fast", "t|f|t");
+    try exec("DROP COLLATION r4_fast");
+    // EUC_KR and EUC_JP <-> UTF8 over PostgreSQL's conversion maps.
+    try row("SELECT POSITION(convert_from('\\xbcf6c7d0', 'EUC_KR') IN convert_from('\\xb0fac7d02c20bcf6c7d02c20b1e2bcfa2c20bbee', 'EUC_KR')), convert_from('\\xb0fac7d0', 'EUC_KR'), convert_to('\u{c218}\u{d559} x', 'EUC_KR')", "5|\u{acfc}\u{d559}|\\xbcf6c7d02078");
+    try row("SELECT convert_to('\u{3042}\u{ff71}\u{4e02}', 'EUC_JP'), convert_from('\\xa4a28eb18fb0a1', 'EUC_JP'), convert('\\xa4a2'::bytea, 'EUC_JP', 'UTF8'), convert('\\xe38182'::bytea, 'UTF8', 'EUC_JP')", "\\xa4a28eb18fb0a1|\u{3042}\u{ff71}\u{4e02}|\\xe38182|\\xa4a2");
+    try says("SELECT convert_to('\u{c218}\u{ff71}', 'EUC_KR')", "character with byte sequence 0xef 0xbd 0xb1 in encoding \"UTF8\" has no equivalent in encoding \"EUC_KR\"", null, null);
+    try says("SELECT convert_to('\u{c218}', 'EUC_JP')", "character with byte sequence 0xec 0x88 0x98 in encoding \"UTF8\" has no equivalent in encoding \"EUC_JP\"", null, null);
+    try says("SELECT convert_from('\\xa1a2a1', 'EUC_KR')", "invalid byte sequence for encoding \"EUC_KR\": 0xa1", null, null);
+    try says("SELECT convert_from('\\xa4a2a4', 'EUC_JP')", "invalid byte sequence for encoding \"EUC_JP\": 0xa4", null, null);
+}
+
+
+
+
+
+
 pub fn main(init: std.process.Init) !void {
     try rounding();
     try numeric();
@@ -471,6 +746,8 @@ pub fn main(init: std.process.Init) !void {
     try tzif();
     try json();
     try changeLog();
+    try typesLane();
+    try typesLaneFollowUp();
     var buffer: [256]u8 = undefined;
     const line = try std.fmt.bufPrint(&buffer, "{{\"suite\":\"sql-types\",\"pass\":true,\"assertions\":{d},\"database_bytes\":{d}}}\n", .{ assertions, DB.storageBytes() });
     try std.Io.File.stdout().writeStreamingAll(init.io, line);

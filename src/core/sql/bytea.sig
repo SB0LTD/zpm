@@ -82,6 +82,35 @@ pub fn format(bytes: []const u8, buffer: []u8) []const u8 {
     return buffer[0 .. 2 + bytes.len * 2];
 }
 
+/// byteaout's escape format (bytea_output = 'escape'): a backslash is
+/// doubled, bytes outside 0x20..0x7e are `\ooo` octal, others themselves.
+pub fn escapedLength(bytes: []const u8) usize {
+    var length: usize = 0;
+    for (bytes) |byte| length += if (byte == '\\') 2 else if (byte < 0x20 or byte > 0x7e) 4 else 1;
+    return length;
+}
+
+pub fn formatEscape(bytes: []const u8, buffer: []u8) []const u8 {
+    var at: usize = 0;
+    for (bytes) |byte| {
+        if (byte == '\\') {
+            buffer[at] = '\\';
+            buffer[at + 1] = '\\';
+            at += 2;
+        } else if (byte < 0x20 or byte > 0x7e) {
+            buffer[at] = '\\';
+            buffer[at + 1] = '0' + (byte >> 6);
+            buffer[at + 2] = '0' + ((byte >> 3) & 7);
+            buffer[at + 3] = '0' + (byte & 7);
+            at += 4;
+        } else {
+            buffer[at] = byte;
+            at += 1;
+        }
+    }
+    return buffer[0..at];
+}
+
 /// byteacat into `out`; returns the byte count.
 pub fn concat(left: []const u8, right: []const u8, out: []u8) Error!usize {
     if (left.len > out.len or right.len > out.len - left.len) return error.TextCapacity;

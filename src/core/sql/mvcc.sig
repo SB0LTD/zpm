@@ -95,12 +95,13 @@ pub fn Mvcc(comptime config: types.Config) type {
         pub const WriteKind = enum(u8) { insert, update, delete, create_table, drop_table, catalog_insert, catalog_delete, create_sequence, drop_sequence, truncate, alter_table, alter_sequence, create_schema, drop_schema, create_object, drop_object, object_insert, object_delete, refresh_rows, large_object_page };
 
         /// `table` is the table slot (catalog relation, sequence slot);
-        /// `old`/`new` are version indices.
-        /// : an insert, update or delete written while
-        /// session_replication_role was replica, whose foreign keys are
-        /// never checked nor acted on (PostgreSQL queues no RI trigger
-        /// event for it); a row written under origin keeps its checks.
-        pub const Write = struct { kind: WriteKind, table: types.TableSlot(config), fk_replica: bool = false, old: u32 = 0, new: u32 = 0 };
+        /// `old`/`new` are version indices. It is 16 bits once tables or
+        /// sequences outnumber a byte (types.WriteSlot); the entry keeps its
+        /// 12 bytes either way (the u32 fields align it). `fk_replica`: an
+        /// insert, update or delete written while session_replication_role
+        /// was replica, whose foreign keys are never checked nor acted on
+        /// (PostgreSQL queues no RI trigger event for it).
+        pub const Write = struct { kind: WriteKind, table: types.WriteSlot(config), fk_replica: bool = false, old: u32 = 0, new: u32 = 0 };
 
         pub const Sub = struct {
             name: V.Name = .{},
@@ -108,6 +109,9 @@ pub fn Mvcc(comptime config: types.Config) type {
             lock_start: u32 = 0,
             /// The reserved statement subtransaction (not a user savepoint).
             statement: bool = false,
+            /// The parent's READ ONLY (xact.c prevXactReadOnly): ending the
+            /// subtransaction either way restores it.
+            read_only: bool = false,
         };
 
         pub const TableWait = struct { table: types.TableSlot(config), mode: locks.TableMode, seq: u64 };
@@ -175,6 +179,13 @@ pub fn Mvcc(comptime config: types.Config) type {
             copy_table: ?u32 = null,
             copy_snap: storage.Snapshot = .{ .csn = 0 },
             copy_rows: usize = 0,
+            /// The COPY FROM passed CopyFrom's checks and BEFORE STATEMENT
+            /// triggers (run with its first row, after CopyInResponse),
+            /// and the rows ON_ERROR IGNORE skipped.
+            copy_started: bool = false,
+            copy_skipped: u64 = 0,
+            copy_freeze: bool = false,
+            copy_silent: bool = false,
             /// A deferred constraint skipped a check: COMMIT (or SET
             /// CONSTRAINTS ... IMMEDIATE) re-checks this transaction's rows.
             deferred_checks: bool = false,
@@ -327,6 +338,8 @@ pub fn Mvcc(comptime config: types.Config) type {
                         copy.pending_create = false;
                         S.releaseTypedRows(copy);
                         db.tables[entry.old].pending_drop = false;
+                        // Relation settings the ALTER recorded (tableddl lane).
+                        if (comptime @hasDecl(@TypeOf(db.*), "undoSettings")) db.undoSettings(entry.table, db.tables[entry.old].oid);
                     },
                     .alter_sequence => {
                         const copy = &db.seqs[entry.table];
@@ -451,6 +464,7 @@ pub fn Mvcc(comptime config: types.Config) type {
                         const old = &db.tables[entry.old];
                         old.pending_drop = false;
                         old.dead_csn = csn;
+                        if (comptime @hasDecl(@TypeOf(db.*), "undoSettings")) db.keepSettings(entry.table);
                         // The copy's own versions from statements before the
                         // ALTER have no write entries in this slot: publish
                         // them here. Later statements' entries follow.
@@ -482,7 +496,7 @@ pub fn Mvcc(comptime config: types.Config) type {
                         schema.pending_drop = false;
                         schema.dead_csn = csn;
                     },
-                    .create_object, .drop_object => db.stampObject(entry.kind == .create_object, entry.new, @intCast(entry.table), csn),
+                    .create_object, .drop_object => db.stampObject(entry.kind == .create_object, entry.new, entry.table, csn),
                     .object_insert => db.catalog_objects.stampInsert(entry.new, csn),
                     .object_delete => db.catalog_objects.stampDelete(entry.old, csn),
                     .large_object_page => {

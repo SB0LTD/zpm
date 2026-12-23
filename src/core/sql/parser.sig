@@ -21,6 +21,7 @@
 //!
 //! `legacy_alpha` first runs the frozen alpha recognizer (alpha.sig) so kind
 //! 1/2 replay accepts exactly the alpha grammar; it must never grow.
+const std = @import("std");
 const types = @import("types.sig");
 const lexer = @import("lexer.sig");
 const ast = @import("ast.sig");
@@ -47,6 +48,9 @@ pub const Options = struct {
     /// Longest string literal (value-heap lane): 0 keeps Config.text_bytes.
     /// A longer bound admits literals that evaluate out of line.
     literal_limit: usize = 0,
+    /// standard_conforming_strings: false reads '...' with backslash
+    /// escapes (lexer.Tokenizer.standard_strings).
+    standard_strings: bool = true,
 };
 
 pub fn Parser(comptime config: types.Config) type {
@@ -66,15 +70,34 @@ pub fn Parser(comptime config: types.Config) type {
         mode: Mode = .standard,
         /// Last consumed dialect-only token in source order.
         last_native_syntax: ?usize = null,
+        /// Statement offset of the latest FETCH ... WITH TIES' WITH (the
+        /// limit clause location gram.y's WITH TIES refusals point at).
+        ties_at: usize = 0,
         recursion: usize = 0,
         /// `WITH ... INSERT / UPDATE / DELETE` (B12 wave 7): the block
         /// holding the WITH list the top-level query parsed, for topQuery.
         with_dml: u16 = none,
+        /// The next functionCall is a FROM-clause function (func_table):
+        /// OVER after it is a table alias there, never a window.
+        from_call: bool = false,
         /// Inside a data-modifying WITH entry: the statement ends at `)`.
         nested: usize = 0,
         /// Parsing a b_expr (DEFAULT, a BETWEEN lower bound): COLLATE ends
         /// it instead of applying; every nested expression() is an a_expr.
         b_expr: bool = false,
+        /// The table a CREATE TABLE / ALTER TABLE defines columns of (the
+        /// column-definition messages name it).
+        table_ident: ast.Ident = .{},
+        /// CREATE UNLOGGED: the TABLE that follows is unlogged.
+        unlogged_prefix: bool = false,
+        /// Parsing PARTITION OF column options: no type follows the name.
+        typed_column: bool = false,
+        /// SELECT ... INTO (PostgreSQL's IntoClause): the recursion depth of
+        /// the top-level query whose first SELECT may carry INTO (0: none),
+        /// what a refused INTO reports, and the target once read.
+        into_depth: usize = 0,
+        into_context: IntoContext = .none,
+        into_target: ?SelectInto = null,
 
         /// Parses exactly one statement. The pool is reset first.
         pub fn parse(source: []const u8, pool: *Ast.Pool, mode: Mode) Error!Ast.Statement {
@@ -104,9 +127,37 @@ pub fn Parser(comptime config: types.Config) type {
         /// token being scanned when the tokenizer failed, else the current
         /// token (gram.y reports the lookahead token).
         fn noteSyntax(self: *Self, err: Error) Error {
-            if (err != error.Syntax or self.source.len == 0) return err;
+            const unsafe_unicode = err == error.UnsupportedStatement and self.tokens.failure == .unsafe_unicode;
+            if ((err != error.Syntax and !unsafe_unicode and !(err == error.InvalidEscapeSequence and self.tokens.failure != .none)) or self.source.len == 0 or self.pool.syntax_kind == .message) return err;
+            if (unsafe_unicode) {
+                self.pool.syntax_start = self.tokens.token_start;
+                self.pool.syntax_end = self.tokens.token_start;
+                self.pool.syntax_kind = .unsafe_unicode;
+                return err;
+            }
+
             const pool = self.pool;
+            switch (pool.syntax_kind) {
+                .select_into_here, .select_into_view, .select_into_copy => return err,
+                else => {},
+            }
             const failure = self.tokens.failure;
+            if (self.tokens.failure_start) |start| {
+                // A Unicode escape: PostgreSQL's position inside the literal.
+                pool.syntax_start = start;
+                pool.syntax_end = self.tokens.failure_end;
+                pool.syntax_kind = switch (failure) {
+                    .unicode_escape => .unicode_escape,
+                    .unicode_escape_e => .unicode_escape_e,
+                    .surrogate_pair => .surrogate_pair,
+                    .surrogate_pair_near => .surrogate_pair_near,
+                    .escape_value => .escape_value,
+                    .escape_value_near => .escape_value_near,
+                    .uescape_literal => .uescape_literal,
+                    else => .uescape_character,
+                };
+                return err;
+            }
             if (failure != .none) {
                 pool.syntax_start = self.tokens.token_start;
                 pool.syntax_end = self.source.len;
@@ -115,8 +166,15 @@ pub fn Parser(comptime config: types.Config) type {
                     .unterminated_identifier => .unterminated_identifier,
                     .unterminated_dollar => .unterminated_dollar,
                     .unterminated_comment => .unterminated_comment,
+                    .numeric_junk => .numeric_junk,
+                    .parameter_junk => .parameter_junk,
+                    .parameter_large => .parameter_large,
+                    .invalid_hexadecimal => .invalid_hexadecimal,
+                    .invalid_octal => .invalid_octal,
+                    .invalid_binary => .invalid_binary,
                     else => .token,
                 };
+                if (@intFromEnum(failure) >= @intFromEnum(lexer.ScanFailure.numeric_junk)) pool.syntax_end = self.tokens.failure_end;
                 if (pool.syntax_kind == .token) {
                     // The offending bytes up to the next space.
                     var end = @min(self.tokens.token_start + 1, self.source.len);
@@ -170,6 +228,18 @@ pub fn Parser(comptime config: types.Config) type {
                 const declaration = try databaseOptions(&tokens, source, end);
                 end = declaration.end;
                 command = .{ .create = .{ .name = name, .template = declaration.template } };
+            } else if (is_drop and (wordIs(source, end, "with") or (end.kind == .symbol and end.symbol == .lparen))) {
+                // DROP DATABASE name [WITH] ( FORCE [, ...] ) (DropdbStmt).
+                if (wordIs(source, end, "with")) end = try tokens.next();
+                if (end.kind != .symbol or end.symbol != .lparen) return error.Syntax;
+                while (true) {
+                    if (!wordIs(source, try tokens.next(), "force")) return error.Syntax;
+                    end = try tokens.next();
+                    if (end.kind == .symbol and end.symbol == .comma) continue;
+                    if (end.kind != .symbol or end.symbol != .rparen) return error.Syntax;
+                    break;
+                }
+                end = try tokens.next();
             } else if (is_alter) {
                 if (!wordIs(source, end, "owner")) return error.UnsupportedStatement;
                 if (!wordIs(source, try tokens.next(), "to")) return error.Syntax;
@@ -183,6 +253,30 @@ pub fn Parser(comptime config: types.Config) type {
             if (end.kind == .word) return error.UnsupportedStatement;
             if (end.kind != .end) return error.Syntax;
             return command;
+        }
+
+        pub const DropAccessMethod = struct { name: DatabaseName, if_exists: bool };
+
+        /// DROP ACCESS METHOD [IF EXISTS] name [CASCADE | RESTRICT]
+        /// (RemoveObjects of OBJECT_ACCESS_METHOD); null for any other
+        /// statement.
+        pub fn parseDropAccessMethod(source: []const u8) Error!?DropAccessMethod {
+            var tokens: lexer.Tokenizer = .{ .source = source, .text_limit = config.text_bytes };
+            if (!wordIs(source, try tokens.next(), "drop")) return null;
+            if (!wordIs(source, try tokens.next(), "access")) return null;
+            if (!wordIs(source, try tokens.next(), "method")) return error.Syntax;
+            var token = try tokens.next();
+            const if_exists = wordIs(source, token, "if");
+            if (if_exists) {
+                if (!wordIs(source, try tokens.next(), "exists")) return error.Syntax;
+                token = try tokens.next();
+            }
+            const name = try databaseName(source, token);
+            var end = try tokens.next();
+            if (wordIs(source, end, "cascade") or wordIs(source, end, "restrict")) end = try tokens.next();
+            if (end.kind == .symbol and end.symbol == .semicolon) end = try tokens.next();
+            if (end.kind != .end) return error.Syntax;
+            return .{ .name = name, .if_exists = if_exists };
         }
 
         fn databaseName(source: []const u8, token: Token) Error!DatabaseName {
@@ -298,10 +392,62 @@ pub fn Parser(comptime config: types.Config) type {
             dest.explain = null;
             if (options.mode != .standard or !try self.takeRaw("explain")) return self.statementInto(&dest.command);
             const explain = try self.explainOptions();
-            if (!self.queryWord() and !(self.isSymbol(.lparen) and try self.parenthesizedQuery(false))) return error.UnsupportedStatement;
+            // EXPLAIN DECLARE name ... CURSOR FOR query (ExplainOneUtility):
+            // the cursor's query; no cursor is declared.
+            if (self.rawWord("declare")) {
+                try self.advance();
+                _ = try self.identifier();
+                while (true) {
+                    if ((try self.takeRaw("binary")) or (try self.takeRaw("insensitive")) or (try self.takeRaw("asensitive")) or (try self.takeRaw("scroll"))) continue;
+                    if (try self.takeWord("NO")) {
+                        if (!try self.takeRaw("scroll")) return error.Syntax;
+                        continue;
+                    }
+                    break;
+                }
+                if (!try self.takeRaw("cursor")) return error.Syntax;
+                if (self.isWord("WITH") or self.rawWord("without")) {
+                    try self.advance();
+                    if (!try self.takeRaw("hold")) return error.Syntax;
+                }
+                if (!try self.takeWord("FOR")) return error.Syntax;
+                if (!(self.isWord("SELECT") or self.isWord("WITH") or self.isWord("VALUES") or self.isWord("TABLE"))) return error.Syntax;
+            }
+            // EXPLAIN EXECUTE name [(args)] (ExplainExecuteQuery): the
+            // prepared query's plan, its parameters the arguments' values.
+            if (self.rawWord("execute")) {
+                if (explain.json) return error.UnsupportedStatement;
+                try self.statementInto(&dest.command);
+                if (!(dest.command == .session and dest.command.session == .execute)) return error.UnsupportedStatement;
+                dest.explain = explain;
+                return;
+            }
+            // EXPLAIN CREATE TABLE ... AS / CREATE MATERIALIZED VIEW / SELECT
+            // ... INTO (ExplainOneUtility's CreateTableAsStmt): the query's
+            // plan; with ANALYZE the relation is created and filled.
+            // EXPLAIN INSERT / UPDATE / DELETE / MERGE (text format): the
+            // statement's ModifyTable node; ANALYZE runs it.
+            const creates = self.rawWord("create");
+            const modifies = self.rawWord("insert") or self.rawWord("update") or self.rawWord("delete") or self.rawWord("merge");
+            if (!creates and !modifies and !self.queryWord() and !(self.isSymbol(.lparen) and try self.parenthesizedQuery(false))) return error.UnsupportedStatement;
             try self.statementInto(&dest.command);
             const root = switch (dest.command) {
                 .select, .query => |index| index,
+                .insert, .update, .delete, .merge => {
+                    if (explain.json) return error.UnsupportedStatement;
+                    dest.explain = explain;
+                    return;
+                },
+                .create_table => |*table| {
+                    if (explain.json or (table.as_query == none and table.as_execute == null)) return error.UnsupportedStatement;
+                    dest.explain = explain;
+                    return;
+                },
+                .create_view => |*view| {
+                    if (explain.json or !view.materialized) return error.UnsupportedStatement;
+                    dest.explain = explain;
+                    return;
+                },
                 else => return error.UnsupportedStatement,
             };
             // FORMAT JSON describes one simple plan node.
@@ -317,7 +463,7 @@ pub fn Parser(comptime config: types.Config) type {
             pool.reset();
             if (options.mode == .legacy_alpha) try alpha.Recognizer(config).check(source);
             const dialect: types.Dialect = if (options.mode == .legacy_alpha) .postgres else options.dialect;
-            self.* = .{ .tokens = .{ .source = source, .text_limit = @max(config.text_bytes, options.literal_limit), .dialect = dialect },
+            self.* = .{ .tokens = .{ .source = source, .text_limit = @max(config.text_bytes, options.literal_limit), .dialect = dialect, .standard_strings = options.standard_strings },
                 .pool = pool, .source = source, .mode = options.mode };
             try self.advance();
         }
@@ -408,6 +554,8 @@ pub fn Parser(comptime config: types.Config) type {
                 var copy = self.tokens;
                 self.peeked = copy.next() catch |err| {
                     self.tokens.failure = copy.failure;
+                    self.tokens.failure_start = copy.failure_start;
+                    self.tokens.failure_end = copy.failure_end;
                     self.tokens.token_start = copy.token_start;
                     self.tokens.position = copy.position;
                     return err;
@@ -416,6 +564,13 @@ pub fn Parser(comptime config: types.Config) type {
                 self.has_peek = true;
             }
             return self.peeked;
+        }
+
+        /// The token after the peeked one (null when it does not scan).
+        fn peekSecond(self: *Self) ?Token {
+            _ = self.peek() catch return null;
+            var copy = self.after_peek;
+            return copy.next() catch null;
         }
 
         fn isWord(self: *const Self, comptime expected: []const u8) bool {
@@ -461,6 +616,46 @@ pub fn Parser(comptime config: types.Config) type {
 
         /// A capacity refusal, with the limit that was met recorded for
         /// the message that names it and its option (types.Limit).
+        /// A 42601 with PostgreSQL's own text at byte `at` of the statement
+        /// (gram.y and transformColumnDefinition messages).
+        fn syntaxMessage(self: *Self, at: usize, comptime format: []const u8, args: anytype) Error {
+            const pool = self.pool;
+            var writer: std.Io.Writer = .fixed(&pool.parse_message);
+            writer.print(format, args) catch {};
+            pool.parse_message_len = @intCast(writer.end);
+            pool.syntax_kind = .message;
+            pool.syntax_start = at;
+            pool.syntax_end = at;
+            pool.parse_message_positioned = true;
+            return error.Syntax;
+        }
+
+        /// syntaxMessage's 42P17 counterpart (InvalidObjectDefinition).
+        fn definitionMessage(self: *Self, at: usize, comptime format: []const u8, args: anytype) Error {
+            const pool = self.pool;
+            var writer: std.Io.Writer = .fixed(&pool.parse_message);
+            writer.print(format, args) catch {};
+            pool.parse_message_len = @intCast(writer.end);
+            pool.syntax_kind = .definition_message;
+            pool.syntax_start = at;
+            pool.syntax_end = at;
+            pool.parse_message_positioned = true;
+            return error.InvalidObjectDefinition;
+        }
+
+        /// syntaxMessage without a statement position (parse analysis
+        /// raising it where PostgreSQL has no location).
+        fn plainSyntaxMessage(self: *Self, comptime format: []const u8, args: anytype) Error {
+            const err = self.syntaxMessage(0, format, args);
+            self.pool.parse_message_positioned = false;
+            return err;
+        }
+
+        /// Statement offset of the current token (its delimiters included).
+        fn here(self: *const Self) usize {
+            return self.current.start - self.current.prefix;
+        }
+
         fn over(self: *Self, limit: types.Limit, err: Error) Error {
             self.pool.limit = limit;
             self.pool.limit_error = err;
@@ -469,6 +664,22 @@ pub fn Parser(comptime config: types.Config) type {
 
         /// A refusal from a list with no option of its own: `what` it
         /// holds and how many.
+        /// transformContainerSubscripts' 54000: the subscripts past MAXDIM
+        /// are read (and dropped) to count them all.
+        fn tooManySubscripts(self: *Self) Error {
+            var count: usize = array_module.max_dims + 1;
+            while (true) {
+                if (!self.isSymbol(.colon)) _ = try self.expression();
+                if (try self.takeSymbol(.colon)) {
+                    if (!self.isSymbol(.rbracket)) _ = try self.expression();
+                }
+                try self.expectSymbol(.rbracket);
+                if (!try self.takeSymbol(.lbracket)) break;
+                count += 1;
+            }
+            return self.overList(array_module.dimensions_limit_what, count, error.ProgramLimitExceeded);
+        }
+
         fn overList(self: *Self, comptime what: []const u8, max: usize, err: Error) Error {
             self.pool.limit_what = what;
             self.pool.limit_max = max;
@@ -637,6 +848,45 @@ pub fn Parser(comptime config: types.Config) type {
             }
         };
 
+        const IntoContext = enum(u8) { none, view, copy };
+        const SelectInto = struct { reference: Ast.TableRef, temporary: bool, at: usize, name_at: usize = 0 };
+
+        /// SELECT targets INTO [TEMPORARY | TEMP | UNLOGGED] [TABLE] name:
+        /// read at the top-level query's first SELECT (topQueryInto turns
+        /// the statement into CREATE TABLE AS); anywhere else PostgreSQL's
+        /// "SELECT ... INTO is not allowed here" (42601), a view's or
+        /// COPY's own wording.
+        fn selectInto(self: *Self) Error!void {
+            const at = self.tokenStart();
+            if (self.into_depth == 0 or self.recursion != self.into_depth or self.into_target != null) {
+                // At the target table's name (exprLocation of the
+                // IntoClause), past TEMPORARY / UNLOGGED / TABLE.
+                var copy = self.tokens;
+                var token = try copy.next();
+                while (wordIs(self.source, token, "temporary") or wordIs(self.source, token, "temp") or wordIs(self.source, token, "unlogged") or token.isWord("TABLE") or wordIs(self.source, token, "local") or wordIs(self.source, token, "global")) token = try copy.next();
+                const name_at = if (token.kind == .quoted_word) token.start - token.prefix else if (token.kind == .end) at else token.start;
+                self.pool.syntax_start = name_at;
+                self.pool.syntax_end = name_at;
+                self.pool.syntax_kind = switch (self.into_context) {
+                    .view => .select_into_view,
+                    .copy => .select_into_copy,
+                    .none => .select_into_here,
+                };
+                return error.Syntax;
+            }
+            try self.advance();
+            var temporary = false;
+            if (try self.takeRaw("temporary") or try self.takeRaw("temp")) {
+                temporary = true;
+            } else if (try self.takeRaw("local") or try self.takeRaw("global")) {
+                if (!try self.takeRaw("temporary") and !try self.takeRaw("temp")) return error.Syntax;
+                temporary = true;
+            } else _ = try self.takeRaw("unlogged");
+            _ = try self.takeWord("TABLE");
+            const name_at = self.tokenStart();
+            self.into_target = .{ .reference = try self.qualifiedName(), .temporary = temporary, .at = at, .name_at = name_at };
+        }
+
         fn enter(self: *Self) Error!void {
             self.recursion += 1;
             if (self.recursion > config.expr_depth) return self.over(.expr_depth, error.StatementTooComplex);
@@ -715,6 +965,10 @@ pub fn Parser(comptime config: types.Config) type {
             if (try self.takeWord("INSERT")) return .{ .insert = try self.insert() };
             if (try self.takeWord("UPDATE")) return .{ .update = try self.update() };
             if (try self.takeWord("DELETE")) return .{ .delete = try self.delete() };
+            if (self.rawWord("merge")) {
+                try self.advance();
+                return .{ .merge = try self.merge() };
+            }
             return error.Syntax;
         }
 
@@ -735,6 +989,17 @@ pub fn Parser(comptime config: types.Config) type {
         /// pool without resetting it; spans stay absolute in `source`.
         pub fn parseExpressionAt(source: []const u8, start: usize, end: usize, pool: *Ast.Pool) Error!u16 {
             var self = Self{ .tokens = .{ .source = source[0..end], .position = start, .text_limit = config.text_bytes }, .pool = pool, .source = source[0..end], .mode = .standard };
+            try self.advance();
+            const id = try self.expression();
+            if (self.current.kind != .end) return error.Syntax;
+            return id;
+        }
+
+        /// parseExpressionAt with the session's literal bound and
+        /// standard_conforming_strings (a PL/pgSQL expression is parsed as
+        /// SPI parses its query; round 14).
+        pub fn parseExpressionAtWith(source: []const u8, start: usize, end: usize, pool: *Ast.Pool, options: Options) Error!u16 {
+            var self = Self{ .tokens = .{ .source = source[0..end], .position = start, .text_limit = @max(config.text_bytes, options.literal_limit), .standard_strings = options.standard_strings }, .pool = pool, .source = source[0..end], .mode = .standard };
             try self.advance();
             const id = try self.expression();
             if (self.current.kind != .end) return error.Syntax;
@@ -864,6 +1129,9 @@ pub fn Parser(comptime config: types.Config) type {
             default: ?ast.Span = null,
             constraints: [ast.domain_constraints]DomainConstraintAt = undefined,
             count: usize = 0,
+            /// Statement offset of the base type's name (DefineDomain's
+            /// error positions).
+            type_at: usize = 0,
         };
 
         /// CREATE DOMAIN's body spanning source[start..end] (the catalog
@@ -874,6 +1142,7 @@ pub fn Parser(comptime config: types.Config) type {
             try self.advance();
             var out: DomainAt = .{};
             _ = try self.takeWord("AS");
+            out.type_at = self.tokenStart();
             if (typeWord(self.current) or try self.catalogTypeAhead()) {
                 out.spec = try self.typeName();
                 // regclass and the other OID aliases stay outside domains.
@@ -885,8 +1154,12 @@ pub fn Parser(comptime config: types.Config) type {
                 if (self.isSymbol(.lparen)) return error.Syntax;
                 out.user_array = try self.userArraySuffix();
             }
+            // DefineDomain's NULL / NOT NULL bookkeeping (42601 messages).
+            var null_defined = false;
+            var not_null = false;
             while (self.current.kind != .end) {
                 var name: ?ast.Ident = null;
+                const constraint_at = self.tokenStart();
                 if (try self.takeWord("CONSTRAINT")) name = try self.identifier();
                 if (name == null and try self.takeRaw("collate")) {
                     // PostgreSQL: multiple COLLATE clauses (42601).
@@ -896,9 +1169,10 @@ pub fn Parser(comptime config: types.Config) type {
                     out.collation = value;
                     continue;
                 }
-                if (try self.takeWord("DEFAULT")) {
+                if (self.isWord("DEFAULT")) {
                     // PostgreSQL: multiple default expressions (42601).
-                    if (out.default != null) return error.Syntax;
+                    if (out.default != null) return self.syntaxMessage(constraint_at, "multiple default expressions", .{});
+                    try self.advance();
                     const first = self.tokenStart();
                     self.b_expr = true;
                     defer self.b_expr = false;
@@ -907,19 +1181,43 @@ pub fn Parser(comptime config: types.Config) type {
                     continue;
                 }
                 var constraint: DomainConstraintAt = .{ .name = name };
+                // DefineDomain: a [NOT] ENFORCED attribute (42601, at it).
+                if (name == null and (self.rawWord("enforced") or (self.isWord("NOT") and wordIs(self.source, try self.peek(), "enforced"))))
+                    return self.syntaxMessage(constraint_at, "specifying constraint enforceability not supported for domains", .{});
                 if (try self.takeWord("NOT")) {
                     try self.expectWord("NULL");
                     constraint.kind = .not_null;
+                    if (null_defined and !not_null) return self.syntaxMessage(constraint_at, "conflicting NULL/NOT NULL constraints", .{});
+                    if (null_defined and not_null) return self.definitionMessage(constraint_at, "redundant NOT NULL constraint definition", .{});
+                    if (self.isWord("NO") and wordIs(self.source, try self.peek(), "inherit"))
+                        return self.definitionMessage(constraint_at, "not-null constraints for domains cannot be marked NO INHERIT", .{});
+                    null_defined = true;
+                    not_null = true;
                 } else if (try self.takeWord("NULL")) {
                     constraint.kind = .nullable;
+                    if (null_defined and not_null) return self.syntaxMessage(constraint_at, "conflicting NULL/NOT NULL constraints", .{});
+                    null_defined = true;
                 } else if (try self.takeRaw("check")) {
                     try self.expectSymbol(.lparen);
                     const first = self.tokenStart();
                     _ = try self.expression();
                     constraint.expression = try self.storedSpan(first);
                     try self.expectSymbol(.rparen);
-                    // PostgreSQL: NO INHERIT on a domain CHECK is 42P17.
-                    if (self.isWord("NO") and wordIs(self.source, try self.peek(), "inherit")) return error.InvalidObjectDefinition;
+                    if (self.isWord("NO") and wordIs(self.source, try self.peek(), "inherit"))
+                        return self.definitionMessage(constraint_at, "check constraints for domains cannot be marked NO INHERIT", .{});
+                    // DEFERRABLE / INITIALLY ...: at the attribute.
+                    if (self.rawWord("deferrable") or self.rawWord("initially") or (self.isWord("NOT") and wordIs(self.source, try self.peek(), "deferrable")))
+                        return self.syntaxMessage(self.tokenStart(), "specifying constraint deferrability not supported for domains", .{});
+                } else if (self.rawWord("unique")) {
+                    return self.syntaxMessage(constraint_at, "unique constraints not possible for domains", .{});
+                } else if (self.rawWord("primary")) {
+                    return self.syntaxMessage(constraint_at, "primary key constraints not possible for domains", .{});
+                } else if (self.rawWord("references") or self.rawWord("foreign")) {
+                    return self.syntaxMessage(constraint_at, "foreign key constraints not possible for domains", .{});
+                } else if (self.rawWord("exclude")) {
+                    return self.syntaxMessage(constraint_at, "exclusion constraints not possible for domains", .{});
+                } else if (self.rawWord("generated")) {
+                    return self.syntaxMessage(constraint_at, "specifying GENERATED not supported for domains", .{});
                 } else return error.Syntax;
                 if (out.count == out.constraints.len) return self.overList("constraints in one CREATE DOMAIN", out.constraints.len, error.StatementTooComplex);
                 out.constraints[out.count] = constraint;
@@ -930,7 +1228,18 @@ pub fn Parser(comptime config: types.Config) type {
 
         fn statementInto(self: *Self, dest: *Ast.Statement) Error!void {
             if (self.mode == .standard) {
-                if (try catalog_objects.parseWithDialect(self.source, config.name_bytes, config.text_bytes, self.tokens.dialect)) |object| { dest.* = .{ .catalog_object = object }; return; }
+                // A bad escape its scan meets is the statement parser's to
+                // report, at its position (scan.l); a syntax error is at the
+                // catalog statement's lookahead token.
+                var lookahead: lexer.Token = .{};
+                const object = catalog_objects.parseLookahead(self.source, config.name_bytes, config.text_bytes, self.tokens.dialect, &lookahead) catch |err| switch (err) {
+                    error.InvalidEscapeSequence => null,
+                    else => {
+                        if (err == error.Syntax and (lookahead.kind != .end or lookahead.start != 0)) self.current = lookahead;
+                        return err;
+                    },
+                };
+                if (object) |found| { dest.* = .{ .catalog_object = found }; return; }
             }
             if (self.tokens.dialect == .mysql and try self.takeRaw("replace")) {
                 _ = try self.takeWord("INTO");
@@ -956,15 +1265,17 @@ pub fn Parser(comptime config: types.Config) type {
                         } else if (try self.takeRaw("session_user")) {
                             out.owner_special = 2;
                         } else out.owner = try self.identifier();
-                        // Without a name the schema is named after a named role.
-                        if (!out.named) out.name = out.owner orelse return error.UnsupportedStatement;
+                        // Without a name the schema is named after the role
+                        // (CURRENT_ROLE / SESSION_USER: resolved when bound).
+                        if (!out.named) if (out.owner) |owner| {
+                            out.name = owner;
+                        };
                     } else if (!out.named) return error.Syntax;
                     // Schema elements (ddl-alter, wave 5): CREATE TABLE /
                     // VIEW / INDEX / SEQUENCE / TRIGGER and GRANT, split and
                     // run by the engine. IF NOT EXISTS cannot have them (0A000).
                     if (self.current.kind != .end and !self.isSymbol(.semicolon)) {
                         if (!self.isWord("CREATE") and !self.rawWord("grant")) return error.Syntax;
-                        if (out.if_not_exists) return error.UnsupportedStatement;
                         const start = self.tokenStart();
                         var end = start;
                         while (self.current.kind != .end and !self.isSymbol(.semicolon)) {
@@ -1039,9 +1350,8 @@ pub fn Parser(comptime config: types.Config) type {
                 const name = try self.qualifiedName();
                 const with_data = try self.withData();
                 try self.finish();
-                // PostgreSQL: "CONCURRENTLY and WITH NO DATA options cannot
-                // be used together" (42601).
-                if (concurrently and !with_data) return error.Syntax;
+                // "CONCURRENTLY and WITH NO DATA options cannot be used
+                // together" (42601) is bindRefresh's.
                 dest.* = .{ .refresh_view = .{ .name = name, .with_data = with_data, .concurrently = concurrently } };
                 return;
             }
@@ -1058,7 +1368,9 @@ pub fn Parser(comptime config: types.Config) type {
                     out.all = true;
                 } else while (true) {
                     if (out.count == out.names.len) return self.overList("constraint names in one SET CONSTRAINTS", out.names.len, error.TableCapacity);
-                    out.names[out.count] = (try self.qualifiedName()).name;
+                    const named = try self.qualifiedName();
+                    out.names[out.count] = named.name;
+                    out.schemas[out.count] = named.schema;
                     out.count += 1;
                     if (!try self.takeSymbol(.comma)) break;
                 }
@@ -1078,9 +1390,82 @@ pub fn Parser(comptime config: types.Config) type {
                 try self.advance();
                 if (try self.takeWord("TABLE")) { dest.* = .{ .alter_table = try self.alterTable() }; return; }
                 if (try self.takeRaw("view")) { dest.* = .{ .alter_table = try self.alterView() }; return; }
+                // ALTER MATERIALIZED VIEW: the forms ALTER VIEW shares.
+                if (self.rawWord("materialized") and wordIs(self.source, try self.peek(), "view")) {
+                    try self.advance();
+                    try self.advance();
+                    // Its other forms (SET ACCESS METHOD, SET TABLESPACE,
+                    // ALL IN TABLESPACE, ...) stay outside the subset.
+                    var out = self.alterView() catch |err| return if (err == error.Syntax) error.UnsupportedStatement else err;
+                    out.view = false;
+                    out.materialized = true;
+                    dest.* = .{ .alter_table = out };
+                    return;
+                }
+                // ALTER INDEX [IF EXISTS] name RENAME TO new (RenameRelation:
+                // any relation kind renames).
+                if (self.rawWord("index") and !wordIs(self.source, try self.peek(), "all")) {
+                    try self.advance();
+                    var out: Ast.AlterTable = .{ .if_exists = try self.ifExists(), .index = true };
+                    out.table = try self.qualifiedName();
+                    // ALTER INDEX name ATTACH PARTITION index (round 7).
+                    if (try self.takeRaw("attach")) {
+                        if (!try self.takeRaw("partition")) return error.Syntax;
+                        const child = try self.qualifiedName();
+                        try self.pushAction(&out, .{ .attach_partition = .{ .table = child } });
+                        try self.finish();
+                        dest.* = .{ .alter_table = out };
+                        return;
+                    }
+                    // ALTER INDEX name ALTER [COLUMN] Iconst SET STATISTICS n
+                    // (gram.y); the binder checks the number and the column.
+                    if (self.tokens.dialect == .postgres and self.rawWord("alter")) {
+                        try self.advance();
+                        _ = try self.takeRaw("column");
+                        // ALTER [COLUMN] ColId SET / RESET (reloptions): the
+                        // binder refuses it for an index (ATSimplePermissions).
+                        if (self.current.kind != .integer) {
+                            const name = try self.identifier();
+                            const reset = try self.takeRaw("reset");
+                            if (!reset) {
+                                try self.expectWord("SET");
+                                if (!self.isSymbol(.lparen)) return error.UnsupportedStatement;
+                            }
+                            const first = out.option_count;
+                            try self.relOptionList(&out.options, &out.option_count, !reset);
+                            try self.pushAction(&out, .{ .column_settings = .{ .column = name, .reset = reset, .first = first, .count = out.option_count - first } });
+                            try self.finish();
+                            dest.* = .{ .alter_table = out };
+                            return;
+                        }
+                        const number: ast.Ident = .{ .span = .{ .start = self.current.start, .len = self.current.len }, .len = self.current.len };
+                        try self.advance();
+                        try self.expectWord("SET");
+                        if (!try self.takeRaw("statistics")) return error.Syntax;
+                        const value: i64 = if (try self.takeWord("DEFAULT")) -1 else try self.signedInteger();
+                        try self.pushAction(&out, .{ .column_option = .{ .column = number, .option = .index_statistics, .value = value } });
+                        try self.finish();
+                        dest.* = .{ .alter_table = out };
+                        return;
+                    }
+                    if (!try self.takeRaw("rename")) return error.UnsupportedStatement;
+                    try self.expectWord("TO");
+                    try self.pushAction(&out, .{ .rename_table = try self.identifier() });
+                    try self.finish();
+                    dest.* = .{ .alter_table = out };
+                    return;
+                }
                 if (try self.takeWord("SEQUENCE")) {
                     var out: Ast.AlterSequence = .{ .if_exists = try self.ifExists() };
                     out.name = try self.qualifiedName();
+                    // ALTER SEQUENCE name RENAME TO name (RenameStmt, gram.y).
+                    if (self.tokens.dialect == .postgres and try self.takeRaw("rename")) {
+                        try self.expectWord("TO");
+                        out.rename = try self.identifier();
+                        try self.finish();
+                        dest.* = .{ .alter_sequence = out };
+                        return;
+                    }
                     try self.sequenceOptions(&out.options, &out.owned_by);
                     if (self.current.kind != .end and !self.isSymbol(.semicolon)) return error.UnsupportedStatement;
                     try self.finish();
@@ -1148,8 +1533,9 @@ pub fn Parser(comptime config: types.Config) type {
                 // Routine CREATE OR REPLACE is handled by catalog_objects.
                 // Do not accept OR REPLACE for unrelated schema objects.
                 const temporary = try self.temporaryPrefix();
-                if (!try self.takeRaw("view")) return if (temporary != .none) error.Syntax else error.UnsupportedStatement;
-                var view = try self.createView(false);
+                const recursive = try self.takeWord("RECURSIVE");
+                if (!try self.takeRaw("view")) return if (temporary != .none or recursive) error.Syntax else error.UnsupportedStatement;
+                var view = if (recursive) try self.recursiveView() else try self.createView(false);
                 view.replace = true;
                 view.temporary = temporary != .none;
                 return .{ .create_view = view };
@@ -1161,13 +1547,20 @@ pub fn Parser(comptime config: types.Config) type {
             if (try self.takeRaw("index")) return .{ .create_index = try self.createIndex(false) };
             const prefix = try self.temporaryPrefix();
             const temporary = prefix != .none;
-            if (!temporary) _ = try self.takeRaw("unlogged");
+            if (!temporary) self.unlogged_prefix = try self.takeRaw("unlogged");
             if (try self.takeRaw("materialized")) {
                 if (temporary or !try self.takeRaw("view")) return error.Syntax;
                 return .{ .create_view = try self.createView(true) };
             }
             if (try self.takeRaw("view")) {
                 var view = try self.createView(false);
+                view.temporary = temporary;
+                return .{ .create_view = view };
+            }
+            if (self.isWord("RECURSIVE") and wordIs(self.source, try self.peek(), "view")) {
+                try self.advance();
+                try self.advance();
+                var view = try self.recursiveView();
                 view.temporary = temporary;
                 return .{ .create_view = view };
             }
@@ -1224,7 +1617,7 @@ pub fn Parser(comptime config: types.Config) type {
             if (!self.isWord("ON")) out.name = try self.identifier();
             if (out.if_not_exists and out.name == null) return error.Syntax;
             try self.expectWord("ON");
-            _ = try self.takeWord("ONLY");
+            out.only = try self.takeWord("ONLY");
             out.table = try self.qualifiedName();
             if (try self.takeWord("USING")) {
                 // btree (the default), hash, and the catalog-only gin,
@@ -1234,6 +1627,9 @@ pub fn Parser(comptime config: types.Config) type {
                 const method = identText(self.source, ident, &buffer) orelse return error.UndefinedObject;
                 if (types.same(method, "hash")) {
                     out.hash = true;
+                } else if (types.same(method, "rtree")) {
+                    out.method = @intFromEnum(index_catalog.Method.gist);
+                    out.rtree = true;
                 } else if (index_catalog.methodByName(method)) |known| {
                     out.method = @intFromEnum(known);
                 } else return error.UndefinedObject;
@@ -1276,12 +1672,33 @@ pub fn Parser(comptime config: types.Config) type {
                     }
                 }
                 // An operator class name (B11 wave 7): `[schema.]name`;
-                // opclass parameters are 0A000.
+                // opclass parameters are 0A000, except under btree and
+                // hash, whose classes take none (22023 at bind time,
+                // index_opclass_options, after the class resolves).
                 if (!self.isSymbol(.comma) and !self.isSymbol(.rparen) and !self.isWord("ASC") and !self.isWord("DESC") and !self.isWord("NULLS")) {
                     var name = try self.identifier();
                     if (try self.takeSymbol(.dot)) name = try self.identifier();
                     element.opclass = name;
-                    if (self.isSymbol(.lparen)) return error.UnsupportedStatement;
+                    if (self.isSymbol(.lparen)) {
+                        // tsvector_ops and gist_trgm_ops take siglen (the
+                        // binder validates it, round 16); other classes'
+                        // options are 0A000.
+                        if (out.method != 0 and !name.quoted and !std.ascii.eqlIgnoreCase(name.span.slice(self.source), "tsvector_ops") and
+                            !std.ascii.eqlIgnoreCase(name.span.slice(self.source), "gist_trgm_ops")) return error.UnsupportedStatement;
+                        try self.advance();
+                        var depth: usize = 1;
+                        while (true) {
+                            if (self.current.kind == .end) return error.Syntax;
+                            if (self.isSymbol(.lparen)) depth += 1;
+                            if (self.isSymbol(.rparen)) {
+                                depth -= 1;
+                                if (depth == 0) break;
+                            }
+                            try self.advance();
+                        }
+                        try self.advance();
+                        element.opclass_options = true;
+                    }
                 }
                 if (try self.takeWord("DESC")) element.descending = true else _ = try self.takeWord("ASC");
                 if (try self.takeWord("NULLS")) {
@@ -1304,6 +1721,13 @@ pub fn Parser(comptime config: types.Config) type {
                 try self.expectSymbol(.rparen);
             }
             out.nulls_not_distinct = try self.nullsDistinct();
+            if (self.isWord("WITH")) {
+                const next = try self.peek();
+                if (next.kind == .symbol and next.symbol == .lparen) {
+                    try self.advance();
+                    try self.relOptionList(&out.options, &out.option_count, true);
+                }
+            }
             if (try self.takeWord("WHERE")) {
                 const start = self.tokenStart();
                 out.predicate_node = try self.expression();
@@ -1325,6 +1749,8 @@ pub fn Parser(comptime config: types.Config) type {
                 }
                 try self.expectSymbol(.rparen);
             }
+            // create_mv_target's table_access_method_clause.
+            if (materialized and try self.takeWord("USING")) out.access_method = try self.identifier();
             // WITH (check_option = local | cascaded) (B11 wave 5),
             // security_barrier and security_invoker (B11 wave 6).
             if (!materialized and try self.takeWord("WITH")) {
@@ -1332,9 +1758,12 @@ pub fn Parser(comptime config: types.Config) type {
                 if (out.view_options.set & 1 != 0) out.check_option = out.view_options.check_option;
             }
             try self.expectWord("AS");
-            if (!self.isWord("SELECT") and !self.isWord("WITH")) return error.UnsupportedStatement;
+            // Any SelectStmt: SELECT, WITH, VALUES, TABLE or a parenthesized query.
+            if (!self.queryWord() and !self.isSymbol(.lparen)) return error.UnsupportedStatement;
             const start = self.tokenStart();
+            self.into_context = .view;
             out.query = try self.query();
+            self.into_context = .none;
             out.text = try self.storedSpan(start);
             if (materialized) out.with_data = try self.withData();
             // WITH [CASCADED | LOCAL] CHECK OPTION (F311-04, F751).
@@ -1344,6 +1773,54 @@ pub fn Parser(comptime config: types.Config) type {
                 if (!try self.takeRaw("check") or !try self.takeRaw("option")) return error.Syntax;
             }
             try self.finish();
+            return out;
+        }
+
+        /// CREATE [TEMP] RECURSIVE VIEW name (columns) AS query: gram.y's
+        /// makeRecursiveViewSelect, WITH RECURSIVE name (columns) AS
+        /// (query) SELECT columns FROM name. A column list is required.
+        fn recursiveView(self: *Self) Error!Ast.CreateView {
+            var out: Ast.CreateView = .{ .recursive = true };
+            out.name = try self.qualifiedName();
+            try self.expectSymbol(.lparen);
+            while (true) {
+                if (out.columns.len == config.columns) return self.over(.columns, error.ColumnCapacity);
+                try self.pool.pushName(&out.columns, try self.identifier(), 0);
+                if (!try self.takeSymbol(.comma)) break;
+            }
+            try self.expectSymbol(.rparen);
+            if (try self.takeWord("WITH")) {
+                out.view_options = try self.viewOptions(false);
+                if (out.view_options.set & 1 != 0) out.check_option = out.view_options.check_option;
+            }
+            try self.expectWord("AS");
+            if (!self.queryWord() and !self.isSymbol(.lparen)) return error.UnsupportedStatement;
+            const start = self.tokenStart();
+            const body = try self.query();
+            out.text = try self.storedSpan(start);
+            if (try self.takeWord("WITH")) {
+                out.check_option = 2;
+                if (try self.takeRaw("local")) out.check_option = 1 else _ = try self.takeRaw("cascaded");
+                if (!try self.takeRaw("check") or !try self.takeRaw("option")) return error.Syntax;
+            }
+            try self.finish();
+            self.pool.complex = true;
+            const cte: Ast.Cte = .{ .name = out.name.name, .columns = out.columns, .query = body };
+            const slot = try self.pool.newCte(&cte);
+            const outer = try self.pool.newQuery();
+            const block = &self.pool.queries[outer];
+            block.ctes = try self.pool.cteRun(&.{slot});
+            block.cte_count = 1;
+            block.recursive = true;
+            for (self.pool.namesOf(out.columns)) |column| {
+                const node = try self.pool.add(.{ .kind = .column, .name = column });
+                try self.pool.pushTarget(block, .{ .expr = node });
+            }
+            block.count = block.targets.len;
+            block.items[0] = .{ .name = out.name.name };
+            block.item_count = 1;
+            block.from = .{ .name = out.name.name };
+            out.query = outer;
             return out;
         }
 
@@ -1386,14 +1863,18 @@ pub fn Parser(comptime config: types.Config) type {
         /// WHEN NOT MATCHED BY SOURCE [AND cond] THEN UPDATE | DELETE | DO NOTHING.
         fn merge(self: *Self) Error!Ast.Merge {
             try self.expectWord("INTO");
-            _ = try self.takeWord("ONLY");
-            var out: Ast.Merge = .{ .table = try self.qualifiedName() };
+            const only = try self.takeWord("ONLY");
+            var out: Ast.Merge = .{ .table = try self.qualifiedName(), .only = only };
             out.table.alias = try self.targetAlias();
             try self.expectWord("USING");
             const block = try self.pool.newQuery();
             try self.fromItem(&self.pool.queries[block], .first);
+            // USING a joined table (the MERGE's own ON follows it).
+            var joined = false;
+            while (try self.joinClause(&self.pool.queries[block])) joined = true;
+            if (joined) self.pool.complex = true;
             const q = &self.pool.queries[block];
-            if (q.items[0].query == none) q.from = .{ .schema = q.items[0].schema, .name = q.items[0].name, .alias = q.items[0].alias };
+            if (q.items[0].query == none and !joined) q.from = .{ .schema = q.items[0].schema, .name = q.items[0].name, .alias = q.items[0].alias };
             try self.pool.pushTarget(q, .{ .star = true });
             out.source = block;
             try self.expectWord("ON");
@@ -1438,7 +1919,13 @@ pub fn Parser(comptime config: types.Config) type {
                         }
                         try self.expectSymbol(.rparen);
                     }
-                    if (try self.takeWord("OVERRIDING")) return error.UnsupportedStatement;
+                    if (try self.takeWord("OVERRIDING")) {
+                        if (try self.takeWord("SYSTEM")) when.overriding = .system else {
+                            try self.expectWord("USER");
+                            when.overriding = .user;
+                        }
+                        try self.expectWord("VALUE");
+                    }
                     if (try self.takeWord("DEFAULT")) {
                         try self.expectWord("VALUES");
                     } else {
@@ -1464,7 +1951,7 @@ pub fn Parser(comptime config: types.Config) type {
                 out.when_count += 1;
             }
             if (out.when_count == 0) return error.Syntax;
-            if (self.isWord("RETURNING")) return error.UnsupportedStatement;
+            try self.returningClause(&out.returning);
             try self.finish();
             return out;
         }
@@ -1558,22 +2045,53 @@ pub fn Parser(comptime config: types.Config) type {
             var out: Ast.ViewOptions = .{};
             try self.expectSymbol(.lparen);
             while (true) {
+                const name_token = self.current;
                 const which: u8 = if (try self.takeRaw("check_option")) 1 else if (try self.takeRaw("security_barrier")) 2 else if (try self.takeRaw("security_invoker")) 4 else blk: {
                     if (self.current.kind != .word and self.current.kind != .quoted_word) return error.Syntax;
                     break :blk 0;
                 };
-                if (which == 0) return error.InvalidParameterValue;
+                if (which == 0) {
+                    // "unrecognized parameter" (the binder words it); RESET
+                    // validates only what remains (view_reloptions).
+                    if (out.bad == 0 and !reset) {
+                        out.bad = 1;
+                        out.bad_name = .{ .start = name_token.start, .len = name_token.end - name_token.start };
+                    }
+                    try self.advance();
+                    if (try self.takeSymbol(.eq)) try self.advance();
+                    if (!try self.takeSymbol(.comma)) break;
+                    continue;
+                }
+                if (which == 4 and out.set & 2 == 0) out.invoker_first = true;
                 if (reset) {
                     out.reset |= which;
                 } else {
                     out.set |= which;
                     out.reset &= ~which;
                     const given = try self.takeSymbol(.eq);
+                    const value_token = self.current;
+                    const value_span: ast.Span = .{ .start = value_token.start, .len = value_token.end - value_token.start };
                     if (which == 1) {
                         if (!given) return error.InvalidParameterValue;
-                        out.check_option = try self.checkOptionValue();
+                        out.check_option = self.checkOptionValue() catch |err| blk: {
+                            if (err != error.InvalidParameterValue) return err;
+                            if (out.bad == 0) {
+                                out.bad = 3;
+                                out.bad_option = which;
+                                out.bad_value = value_span;
+                            }
+                            break :blk 0;
+                        };
                     } else {
-                        const value = if (given) try self.booleanOptionValue() else true;
+                        const value = if (given) self.booleanOptionValue() catch |err| blk: {
+                            if (err != error.InvalidParameterValue) return err;
+                            if (out.bad == 0) {
+                                out.bad = 2;
+                                out.bad_option = which;
+                                out.bad_value = value_span;
+                            }
+                            break :blk false;
+                        } else true;
                         if (which == 2) out.barrier = value else out.invoker = value;
                     }
                 }
@@ -1613,14 +2131,14 @@ pub fn Parser(comptime config: types.Config) type {
             var out: Ast.AlterTable = .{ .if_exists = try self.ifExists() };
             out.only = try self.takeWord("ONLY");
             out.table = try self.qualifiedName();
+            self.table_ident = out.table.name;
             _ = try self.takeSymbol(.star);
             // ATTACH / DETACH PARTITION stand alone (gram.y partition_cmd).
             if (self.mode == .standard and try self.takeRaw("attach")) {
                 if (!try self.takeRaw("partition")) return error.Syntax;
                 const table = try self.qualifiedName();
-                var bound: Ast.PartitionBound = .{};
-                try self.partitionBound(&bound);
-                try self.pushAction(&out, .{ .attach_partition = .{ .table = table, .bound = bound } });
+                try self.partitionBound(&out.attach_bound);
+                try self.pushAction(&out, .{ .attach_partition = .{ .table = table } });
                 try self.finish();
                 return out;
             }
@@ -1629,9 +2147,9 @@ pub fn Parser(comptime config: types.Config) type {
                 const table = try self.qualifiedName();
                 const concurrently = try self.takeRaw("concurrently");
                 // FINALIZE completes an interrupted concurrent detach, which
-                // never remains pending here.
-                if (self.rawWord("finalize")) return error.UnsupportedStatement;
-                try self.pushAction(&out, .{ .detach_partition = .{ .table = table, .concurrently = concurrently } });
+                // never remains pending here: it detaches like a plain one.
+                const finalize = !concurrently and try self.takeRaw("finalize");
+                try self.pushAction(&out, .{ .detach_partition = .{ .table = table, .concurrently = concurrently, .finalize = finalize } });
                 try self.finish();
                 return out;
             }
@@ -1663,7 +2181,7 @@ pub fn Parser(comptime config: types.Config) type {
                 if (try self.takeRaw("add")) {
                     if (try self.tableConstraint()) |constraint| {
                         if (constraint.not_null_column) |column| {
-                            try self.pushAction(&out, .{ .add_not_null = .{ .name = constraint.name, .column = column, .no_inherit = constraint.no_inherit } });
+                            try self.pushAction(&out, .{ .add_not_null = .{ .name = constraint.name, .column = column, .no_inherit = constraint.no_inherit, .not_valid = constraint.not_valid } });
                         } else try self.pushAlterConstraint(&out, constraint);
                     } else {
                         _ = try self.takeRaw("column");
@@ -1673,59 +2191,111 @@ pub fn Parser(comptime config: types.Config) type {
                         var invalid = false;
                         var has_primary = false;
                         const column = try self.columnDef(false, &invalid, &has_primary, .{ .items = constraints[0..], .count = &constraint_count });
-                        try self.pushAction(&out, .{ .add_column = .{ .column = column, .if_not_exists = conditional } });
+                        try self.pushAction(&out, .{ .add_column = .{ .column = column, .if_not_exists = conditional, .constraints = @intCast(constraint_count) } });
                         for (constraints[0..constraint_count]) |constraint| try self.pushAlterConstraint(&out, constraint);
                     }
                 } else if (self.mode == .standard and self.rawWord("alter") and (try self.peek()).isWord("CONSTRAINT")) {
                     try self.advance();
                     try self.advance();
                     const constraint = try self.identifier();
-                    // [NO] INHERIT (a NOT NULL constraint).
-                    if (try self.takeRaw("inherit")) {
-                        try self.pushAction(&out, .{ .alter_inherit = .{ .name = constraint, .inherit = true } });
-                        if (!try self.takeSymbol(.comma)) break;
-                        continue;
-                    }
-                    if (self.isWord("NO") and wordIs(self.source, try self.peek(), "inherit")) {
-                        try self.advance();
-                        try self.advance();
-                        try self.pushAction(&out, .{ .alter_inherit = .{ .name = constraint, .inherit = false } });
-                        if (!try self.takeSymbol(.comma)) break;
-                        continue;
-                    }
-                    // [[NOT] DEFERRABLE] [INITIALLY {DEFERRED | IMMEDIATE}] (ddl-alter, wave 5).
+                    // gram.y's ConstraintAttributeSpec: [NOT] DEFERRABLE,
+                    // INITIALLY {DEFERRED | IMMEDIATE}, [NOT] ENFORCED and
+                    // [NO] INHERIT in any order (processCASbits' checks).
                     var deferral: Ast.AlterAction = .{ .alter_deferrable = .{ .name = constraint } };
                     const timing = &deferral.alter_deferrable;
-                    if (try self.takeRaw("deferrable")) {
-                        timing.deferrable = 2;
-                    } else if (self.isWord("NOT") and wordIs(self.source, try self.peek(), "deferrable")) {
-                        try self.advance();
-                        try self.advance();
-                        timing.deferrable = 1;
-                    }
-                    if (try self.takeRaw("initially")) {
-                        if (try self.takeRaw("deferred")) {
-                            timing.deferred = 2;
-                        } else if (try self.takeRaw("immediate")) {
-                            timing.deferred = 1;
-                        } else return error.Syntax;
-                    }
-                    if (timing.deferrable != 0 or timing.deferred != 0) {
-                        try self.pushAction(&out, deferral);
-                    } else {
-                        const enforced = if (self.isWord("NOT") and wordIs(self.source, try self.peek(), "enforced")) blk: {
+                    var enforced: ?bool = null;
+                    var inherit: ?bool = null;
+                    while (true) {
+                        const at = self.here();
+                        if (try self.takeRaw("deferrable")) {
+                            if (timing.deferrable == 1) return self.syntaxMessage(at, "conflicting constraint properties", .{});
+                            timing.deferrable = 2;
+                        } else if (self.isWord("NOT") and wordIs(self.source, try self.peek(), "deferrable")) {
                             try self.advance();
                             try self.advance();
-                            break :blk false;
-                        } else if (try self.takeRaw("enforced")) true else return error.UnsupportedStatement;
-                        try self.pushAction(&out, .{ .alter_enforced = .{ .name = constraint, .enforced = enforced } });
+                            if (timing.deferrable == 2) return self.syntaxMessage(at, "conflicting constraint properties", .{});
+                            if (timing.deferred == 2) return self.syntaxMessage(at, "constraint declared INITIALLY DEFERRED must be DEFERRABLE", .{});
+                            timing.deferrable = 1;
+                        } else if (try self.takeRaw("initially")) {
+                            const deferred: u8 = if (try self.takeRaw("deferred")) 2 else if (try self.takeRaw("immediate")) 1 else return error.Syntax;
+                            if (timing.deferred != 0 and timing.deferred != deferred) return self.syntaxMessage(at, "conflicting constraint properties", .{});
+                            if (deferred == 2 and timing.deferrable == 1) return self.syntaxMessage(at, "constraint declared INITIALLY DEFERRED must be DEFERRABLE", .{});
+                            timing.deferred = deferred;
+                        } else if (self.isWord("NOT") and wordIs(self.source, try self.peek(), "enforced")) {
+                            try self.advance();
+                            try self.advance();
+                            if (enforced == true) return self.syntaxMessage(at, "conflicting constraint properties", .{});
+                            enforced = false;
+                        } else if (try self.takeRaw("enforced")) {
+                            if (enforced == false) return self.syntaxMessage(at, "conflicting constraint properties", .{});
+                            enforced = true;
+                        } else if (self.isWord("NOT") and wordIs(self.source, try self.peek(), "valid")) {
+                            return self.syntaxMessage(at, "constraints cannot be altered to be NOT VALID", .{});
+                        } else if (try self.takeRaw("inherit")) {
+                            inherit = true;
+                        } else if (self.isWord("NO") and wordIs(self.source, try self.peek(), "inherit")) {
+                            try self.advance();
+                            try self.advance();
+                            inherit = false;
+                        } else break;
                     }
+                    if (timing.deferrable == 0 and timing.deferred == 0 and enforced == null and inherit == null) return error.Syntax;
+                    if (enforced) |value| try self.pushAction(&out, .{ .alter_enforced = .{ .name = constraint, .enforced = value } });
+                    if (timing.deferrable != 0 or timing.deferred != 0) try self.pushAction(&out, deferral);
+                    if (inherit) |value| try self.pushAction(&out, .{ .alter_inherit = .{ .name = constraint, .inherit = value } });
                 } else if (self.mode == .standard and try self.takeRaw("inherit")) {
                     try self.pushAction(&out, .{ .inherit = try self.qualifiedName() });
+                } else if (self.mode == .standard and self.tokens.dialect == .postgres and try self.takeRaw("of")) {
+                    try self.pushAction(&out, .{ .of_type = try self.qualifiedName() });
+                } else if (self.mode == .standard and self.tokens.dialect == .postgres and self.isWord("NOT") and wordIs(self.source, try self.peek(), "of")) {
+                    try self.advance();
+                    try self.advance();
+                    try self.pushAction(&out, .{ .not_of = {} });
                 } else if (self.mode == .standard and self.isWord("NO") and wordIs(self.source, try self.peek(), "inherit")) {
                     try self.advance();
                     try self.advance();
                     try self.pushAction(&out, .{ .no_inherit = try self.qualifiedName() });
+                } else if (self.mode == .standard and self.isWord("SET")) {
+                    // SET LOGGED | UNLOGGED | (options) | WITHOUT CLUSTER |
+                    // WITHOUT OIDS (tableddl lane).
+                    try self.advance();
+                    if (try self.takeRaw("logged")) {
+                        try self.pushAction(&out, .{ .set_persistence = false });
+                    } else if (try self.takeRaw("unlogged")) {
+                        try self.pushAction(&out, .{ .set_persistence = true });
+                    } else if (self.isSymbol(.lparen)) {
+                        const first = out.option_count;
+                        try self.relOptionList(&out.options, &out.option_count, true);
+                        try self.pushAction(&out, .{ .table_options = .{ .reset = false, .first = first, .count = out.option_count - first } });
+                    } else if (try self.takeRaw("without")) {
+                        if (try self.takeRaw("cluster")) {
+                            try self.pushAction(&out, .without_cluster);
+                        } else if (try self.takeRaw("oids")) {
+                            try self.pushAction(&out, .without_oids);
+                        } else return error.Syntax;
+                    } else return error.Syntax;
+                } else if (self.mode == .standard and self.rawWord("reset") and (try self.peek()).kind == .symbol and (try self.peek()).symbol == .lparen) {
+                    try self.advance();
+                    const first = out.option_count;
+                    try self.relOptionList(&out.options, &out.option_count, false);
+                    try self.pushAction(&out, .{ .table_options = .{ .reset = true, .first = first, .count = out.option_count - first } });
+                } else if (self.mode == .standard and self.rawWord("cluster") and (try self.peek()).isWord("ON")) {
+                    try self.advance();
+                    try self.advance();
+                    try self.pushAction(&out, .{ .cluster_on = try self.identifier() });
+                } else if (self.mode == .standard and self.rawWord("replica") and wordIs(self.source, try self.peek(), "identity")) {
+                    try self.advance();
+                    try self.advance();
+                    if (try self.takeWord("DEFAULT")) {
+                        try self.pushAction(&out, .{ .replica_identity = .{ .kind = 'd' } });
+                    } else if (try self.takeRaw("full")) {
+                        try self.pushAction(&out, .{ .replica_identity = .{ .kind = 'f' } });
+                    } else if (try self.takeRaw("nothing")) {
+                        try self.pushAction(&out, .{ .replica_identity = .{ .kind = 'n' } });
+                    } else if (try self.takeWord("USING")) {
+                        if (!try self.takeRaw("index")) return error.Syntax;
+                        try self.pushAction(&out, .{ .replica_identity = .{ .kind = 'i', .index = try self.identifier() } });
+                    } else return error.Syntax;
                 } else if (self.mode == .standard and try self.takeRaw("validate")) {
                     try self.expectWord("CONSTRAINT");
                     try self.pushAction(&out, .{ .validate_constraint = try self.identifier() });
@@ -1747,6 +2317,19 @@ pub fn Parser(comptime config: types.Config) type {
                     if (!try self.takeRaw("cascade")) _ = try self.takeRaw("restrict");
                 } else if (try self.takeRaw("alter")) {
                     _ = try self.takeRaw("column");
+                    // ALTER [COLUMN] Iconst SET STATISTICS n (an index's
+                    // column by number; gram.y): the number's text is the
+                    // action's column, bound (and range-checked) later.
+                    if (self.mode == .standard and self.tokens.dialect == .postgres and self.current.kind == .integer) {
+                        const number: ast.Ident = .{ .span = .{ .start = self.current.start, .len = self.current.len }, .len = self.current.len };
+                        try self.advance();
+                        try self.expectWord("SET");
+                        if (!try self.takeRaw("statistics")) return error.Syntax;
+                        const value: i64 = if (try self.takeWord("DEFAULT")) -1 else try self.signedInteger();
+                        try self.pushAction(&out, .{ .column_option = .{ .column = number, .option = .index_statistics, .value = value } });
+                        if (!try self.takeSymbol(.comma)) break;
+                        continue;
+                    }
                     const name = try self.identifier();
                     if (self.mode == .standard and self.tokens.dialect == .postgres and try self.takeRaw("type")) {
                         try self.pushAction(&out, try self.alterColumnType(name));
@@ -1770,15 +2353,20 @@ pub fn Parser(comptime config: types.Config) type {
                             try self.expectSymbol(.rparen);
                         }
                         try self.pushAction(&out, action);
+                    } else if (self.mode == .standard and self.isWord("SET") and self.identityOptionAhead(try self.peek())) {
+                        try self.identityOptionList(&out, name);
+                    } else if (self.mode == .standard and self.isWord("SET") and wordIs(self.source, try self.peek(), "expression")) {
+                        try self.advance();
+                        try self.advance();
+                        try self.expectWord("AS");
+                        try self.expectSymbol(.lparen);
+                        const start = self.tokenStart();
+                        _ = try self.expression();
+                        const span = try self.storedSpan(start);
+                        try self.expectSymbol(.rparen);
+                        try self.pushAction(&out, .{ .set_expression = .{ .column = name, .expression = span } });
                     } else if (try self.takeWord("SET")) {
-                        if (self.mode == .standard and try self.takeWord("GENERATED")) {
-                            const always = try self.takeWord("ALWAYS");
-                            if (!always) {
-                                try self.expectWord("BY");
-                                try self.expectWord("DEFAULT");
-                            }
-                            try self.pushAction(&out, .{ .set_generated = .{ .column = name, .always = always } });
-                        } else if (try self.takeWord("DEFAULT")) {
+                        if (try self.takeWord("DEFAULT")) {
                             const start = self.tokenStart();
                             _ = try self.expression();
                             try self.pushAction(&out, .{ .set_default = .{ .column = name, .expression = try self.storedSpan(start) } });
@@ -1791,12 +2379,14 @@ pub fn Parser(comptime config: types.Config) type {
                         } else if (self.mode == .standard and self.tokens.dialect == .postgres and (self.rawWord("statistics") or self.rawWord("storage") or self.rawWord("compression"))) {
                             try self.pushAction(&out, try self.columnOption(name));
                         } else if (self.isSymbol(.lparen)) {
-                            try self.legacyAttributeOptions(false);
-                            try self.pushAction(&out, .{ .legacy_attribute_options = name });
+                            const first = out.option_count;
+                            try self.relOptionList(&out.options, &out.option_count, true);
+                            try self.pushAction(&out, .{ .column_settings = .{ .column = name, .reset = false, .first = first, .count = out.option_count - first } });
                         } else return error.UnsupportedStatement;
                     } else if (try self.takeRaw("reset")) {
-                        try self.legacyAttributeOptions(true);
-                        try self.pushAction(&out, .{ .legacy_attribute_options = name });
+                        const first = out.option_count;
+                        try self.relOptionList(&out.options, &out.option_count, false);
+                        try self.pushAction(&out, .{ .column_settings = .{ .column = name, .reset = true, .first = first, .count = out.option_count - first } });
                     } else if (try self.takeWord("DROP")) {
                         if (try self.takeWord("DEFAULT")) {
                             try self.pushAction(&out, .{ .drop_default = name });
@@ -1808,18 +2398,66 @@ pub fn Parser(comptime config: types.Config) type {
                         } else if (self.mode == .standard and try self.takeRaw("expression")) {
                             try self.pushAction(&out, .{ .drop_expression = .{ .column = name, .if_exists = try self.ifExists() } });
                         } else return error.UnsupportedStatement;
-                    } else if (self.mode == .standard and try self.takeRaw("restart")) {
-                        var value: ?i64 = null;
-                        if (try self.takeWord("WITH") or self.current.kind == .integer or self.isSymbol(.minus) or self.isSymbol(.plus)) {
-                            value = try self.signedInteger();
-                        }
-                        try self.pushAction(&out, .{ .restart_identity = .{ .column = name, .value = value } });
+                    } else if (self.mode == .standard and self.rawWord("restart")) {
+                        try self.identityOptionList(&out, name);
                     } else return error.UnsupportedStatement;
                 } else return error.Syntax;
                 if (!try self.takeSymbol(.comma)) break;
             }
             try self.finish();
             return out;
+        }
+
+        /// A token after SET that starts an identity column option.
+        fn identityOptionAhead(self: *Self, next: lexer.Token) bool {
+            _ = self;
+            return next.isWord("GENERATED") or next.isWord("INCREMENT") or next.isWord("MINVALUE") or next.isWord("MAXVALUE") or
+                next.isWord("START") or next.isWord("CACHE") or next.isWord("CYCLE") or next.isWord("NO");
+        }
+
+        /// ALTER COLUMN c {SET GENERATED ... | SET sequence_option |
+        /// RESTART [[WITH] n]} ... (PostgreSQL's alter_identity_column_
+        /// option_list; tableddl lane).
+        fn identityOptionList(self: *Self, out: *Ast.AlterTable, name: ast.Ident) Error!void {
+            var options: sequence.Options = .{};
+            var any_option = false;
+            while (true) {
+                if (self.rawWord("restart")) {
+                    try self.advance();
+                    var value: ?i64 = null;
+                    if (try self.takeWord("WITH") or self.current.kind == .integer or self.isSymbol(.minus) or self.isSymbol(.plus)) {
+                        value = try self.signedInteger();
+                    }
+                    try self.pushAction(out, .{ .restart_identity = .{ .column = name, .value = value } });
+                } else if (self.isWord("SET") and self.identityOptionAhead(try self.peek())) {
+                    try self.advance();
+                    if (try self.takeWord("GENERATED")) {
+                        const always = try self.takeWord("ALWAYS");
+                        if (!always) {
+                            try self.expectWord("BY");
+                            try self.expectWord("DEFAULT");
+                        }
+                        try self.pushAction(out, .{ .set_generated = .{ .column = name, .always = always } });
+                    } else {
+                        var one: sequence.Options = .{};
+                        try self.sequenceOptions(&one, null);
+                        if (one.increment) |v| options.increment = v;
+                        if (one.min) |v| options.min = v;
+                        if (one.max) |v| options.max = v;
+                        if (one.no_min) options.no_min = true;
+                        if (one.no_max) options.no_max = true;
+                        if (one.start) |v| options.start = v;
+                        if (one.cache) |v| options.cache = v;
+                        if (one.cycle_set) {
+                            options.cycle_set = true;
+                            options.cycle = one.cycle;
+                        }
+                        if (one.restart) try self.pushAction(out, .{ .restart_identity = .{ .column = name, .value = one.restart_value } });
+                        any_option = true;
+                    }
+                } else break;
+            }
+            if (any_option) try self.pushAction(out, .{ .identity_options = .{ .column = name, .options = options } });
         }
 
         /// After `ALTER [COLUMN] c [SET DATA] TYPE`: the type, an optional
@@ -1854,8 +2492,9 @@ pub fn Parser(comptime config: types.Config) type {
             if (try self.takeRaw("collate")) {
                 // The binder resolves user collation names (42704).
                 change.collation = try self.collationName();
-                if (!collation_module.collatable(spec.ty)) return error.TypeMismatch;
-                if (change.collation.state == .unsupported) return error.UnsupportedStatement;
+                // A type without collations is the binder's 42804 (with
+                // its message); an unsupported collation of one is 0A000.
+                if (collation_module.collatable(spec.ty) and change.collation.state == .unsupported) return error.UnsupportedStatement;
             }
             if (try self.takeRaw("using")) {
                 const start = self.tokenStart();
@@ -1964,23 +2603,29 @@ pub fn Parser(comptime config: types.Config) type {
 
         /// COPY [BINARY] t [(columns)] FROM {STDIN | 'file'} | COPY {t
         /// [(columns)] | (query)} TO {STDOUT | 'file'}, then [WITH] (option
-        /// [arg], ...) or the pre-9.0 option list (BINARY, DELIMITER [AS]
-        /// 'c', NULL [AS] 's', CSV, HEADER, QUOTE [AS] 'q', ESCAPE [AS]
-        /// 'e'). PROGRAM parses (refused when bound); WHERE and FORCE_NULL /
-        /// FORCE_NOT_NULL options are outside the subset (0A000).
+        /// [arg], ...) or the pre-9.0 option list, then (COPY FROM) WHERE
+        /// condition. Options become PostgreSQL's DefElems: the parser
+        /// records their values and the first error ProcessCopyOptions'
+        /// loop would raise (CopyOptions.bad); Database.copyInfo raises it
+        /// and checks the combination. PROGRAM parses (refused when bound).
         fn copyStatement(self: *Self) Error!Ast.Copy {
             var out: Ast.Copy = .{};
+            var binary_at: ?usize = null;
             if (self.rawWord("binary")) {
                 const next = try self.peek();
                 if (next.kind == .word or next.kind == .quoted_word) {
+                    binary_at = self.tokenStart();
                     try self.advance();
-                    out.options.format = .binary;
-                    out.options.format_set = true;
                 }
             }
             if (try self.takeSymbol(.lparen)) {
                 const start = self.tokenStart();
                 var depth: usize = 1;
+                // COPY (SELECT ... INTO ...): PostgreSQL's 0A000 (the query
+                // is bound later from its text). INSERT INTO / MERGE INTO
+                // are a data-modifying query's own words.
+                const selecting = self.isWord("SELECT") or self.isWord("WITH") or self.isSymbol(.lparen);
+                var after_dml = false;
                 while (true) {
                     if (self.current.kind == .end) return error.Syntax;
                     if (self.isSymbol(.lparen)) depth += 1;
@@ -1988,11 +2633,20 @@ pub fn Parser(comptime config: types.Config) type {
                         depth -= 1;
                         if (depth == 0) break;
                     }
+                    if (selecting and self.isWord("INTO") and !after_dml and self.tokens.dialect == .postgres) {
+                        self.pool.syntax_start = self.tokenStart();
+                        self.pool.syntax_end = self.pool.syntax_start;
+                        self.pool.syntax_kind = .select_into_copy;
+                        return error.Syntax;
+                    }
+                    after_dml = self.isWord("INSERT") or self.rawWord("merge");
                     try self.advance();
                 }
                 out.query = self.spanTo(start);
                 try self.advance();
                 if (out.query.?.len == 0) return error.Syntax;
+                // COPY select_with_parens TO only (gram.y).
+                if (!self.rawWord("to")) return error.Syntax;
             } else {
                 const first = try self.identifier();
                 if (try self.takeSymbol(.dot)) {
@@ -2009,13 +2663,18 @@ pub fn Parser(comptime config: types.Config) type {
                 }
             }
             if (try self.takeWord("FROM")) {
-                if (out.query != null) return error.Syntax;
                 out.direction = .from;
-                if (!try self.takeRaw("stdin")) try self.copyFile(&out);
+                // copy_file_name: STDIN and STDOUT both name the client.
+                if (!try self.takeRaw("stdin") and !try self.takeRaw("stdout")) try self.copyFile(&out);
             } else if (try self.takeRaw("to")) {
                 out.direction = .to;
-                if (!try self.takeRaw("stdout")) try self.copyFile(&out);
+                if (!try self.takeRaw("stdout") and !try self.takeRaw("stdin")) try self.copyFile(&out);
             } else return error.Syntax;
+            if (binary_at) |at| {
+                var arg: CopyArg = .{ .kind = .string };
+                setCopyText(&arg.text, "binary");
+                try self.copyApply(&out, "format", at, &arg);
+            }
             _ = try self.takeWord("WITH");
             if (try self.takeSymbol(.lparen)) {
                 while (true) {
@@ -2024,7 +2683,11 @@ pub fn Parser(comptime config: types.Config) type {
                 }
                 try self.expectSymbol(.rparen);
             } else try self.copyLegacyOptions(&out);
-            if (self.isWord("WHERE")) return error.UnsupportedStatement;
+            if (self.isWord("WHERE")) {
+                out.where_at = @intCast(self.tokenStart() + 1);
+                try self.advance();
+                out.where = try self.expression();
+            }
             try self.finish();
             return out;
         }
@@ -2038,8 +2701,25 @@ pub fn Parser(comptime config: types.Config) type {
             try self.advance();
         }
 
-        fn copyString(self: *Self, out: *ast.CopyText) Error!void {
-            if (out.set) return error.Syntax;
+        /// One copy_generic_opt_arg: none, a string (opt_boolean_or_string,
+        /// DEFAULT), a number (NumericOnly), `*` or a parenthesized list
+        /// (pushed as names into `list` when given).
+        const CopyArg = struct {
+            kind: enum { none, string, number, star, list } = .none,
+            text: ast.CopyText = .{},
+            integer: ?i64 = null,
+        };
+
+        fn setCopyText(out: *ast.CopyText, bytes: []const u8) void {
+            out.set = true;
+            out.len = bytes.len;
+            const keep = @min(bytes.len, out.bytes.len);
+            @memcpy(out.bytes[0..keep], bytes[0..keep]);
+        }
+
+        /// The current token's text into `out`: strings decoded, quoted
+        /// identifiers as written, other words lowercased.
+        fn copyTokenText(self: *Self, out: *ast.CopyText) void {
             const token = self.current;
             out.set = true;
             switch (token.kind) {
@@ -2047,146 +2727,295 @@ pub fn Parser(comptime config: types.Config) type {
                     out.len = token.len;
                     if (token.len <= out.bytes.len) lexer.decodeQuoted(self.source, token.quoted(), out.bytes[0..token.len]);
                 },
-                .word, .integer, .decimal => {
+                .quoted_word => {
+                    out.len = token.len;
+                    if (token.len <= out.bytes.len) lexer.decodeQuotedIdentifier(self.source, token.quoted(), out.bytes[0..token.len]);
+                },
+                else => {
                     const raw = token.raw(self.source);
                     out.len = raw.len;
                     if (raw.len <= out.bytes.len) {
                         for (raw, 0..) |byte, index| out.bytes[index] = if (token.kind == .word) types.lower(byte) else byte;
                     }
                 },
+            }
+        }
+
+        fn copyArgument(self: *Self, arg: *CopyArg, list: ?*ast.Run) Error!void {
+            if (self.isSymbol(.comma) or self.isSymbol(.rparen)) return;
+            if (try self.takeSymbol(.star)) {
+                arg.kind = .star;
+                setCopyText(&arg.text, "*");
+                return;
+            }
+            if (try self.takeSymbol(.lparen)) {
+                arg.kind = .list;
+                var scratch: ast.Run = .{};
+                const run = list orelse &scratch;
+                while (true) {
+                    try self.copyListName(run, false);
+                    if (!try self.takeSymbol(.comma)) break;
+                }
+                try self.expectSymbol(.rparen);
+                return;
+            }
+            var negative = false;
+            if (self.isSymbol(.minus) or self.isSymbol(.plus)) {
+                const next = try self.peek();
+                if (next.kind == .integer or next.kind == .decimal) {
+                    negative = self.isSymbol(.minus);
+                    try self.advance();
+                } else return error.Syntax;
+            }
+            switch (self.current.kind) {
+                .integer, .decimal => {
+                    arg.kind = .number;
+                    var text: ast.CopyText = .{};
+                    self.copyTokenText(&text);
+                    if (negative) {
+                        arg.text.set = true;
+                        arg.text.bytes[0] = '-';
+                        const keep = @min(text.len, arg.text.bytes.len - 1);
+                        @memcpy(arg.text.bytes[1..][0..keep], text.bytes[0..keep]);
+                        arg.text.len = text.len + 1;
+                    } else arg.text = text;
+                    if (self.current.kind == .integer and self.current.integer <= std.math.maxInt(i64)) {
+                        const magnitude: i64 = @intCast(self.current.integer);
+                        arg.integer = if (negative) -magnitude else magnitude;
+                    }
+                },
+                .string, .word, .quoted_word => {
+                    arg.kind = .string;
+                    self.copyTokenText(&arg.text);
+                },
                 else => return error.Syntax,
             }
             try self.advance();
         }
 
-        /// One `name [argument]` item of the parenthesized option list.
-        fn copyGenericOption(self: *Self, copy: *Ast.Copy) Error!void {
-            const options = &copy.options;
-            if (self.current.kind != .word) return error.Syntax;
-            const name = self.current.raw(self.source);
-            try self.advance();
-            const has_argument = !(self.isSymbol(.comma) or self.isSymbol(.rparen));
-            if (types.keyword(name, "format")) {
-                if (options.format_set or !has_argument) return error.Syntax;
-                var text: ast.CopyText = .{};
-                try self.copyString(&text);
-                const value = text.slice();
-                options.format_set = true;
-                options.format = if (types.keyword(value, "text")) .text else if (types.keyword(value, "csv")) .csv else if (types.keyword(value, "binary")) .binary else return error.InvalidParameterValue;
-            } else if (types.keyword(name, "delimiter")) {
-                if (!has_argument) return error.Syntax;
-                try self.copyString(&options.delimiter);
-            } else if (types.keyword(name, "null")) {
-                if (!has_argument) return error.Syntax;
-                try self.copyString(&options.null_string);
-            } else if (types.keyword(name, "quote")) {
-                if (!has_argument) return error.Syntax;
-                try self.copyString(&options.quote);
-            } else if (types.keyword(name, "escape")) {
-                if (!has_argument) return error.Syntax;
-                try self.copyString(&options.escape);
-            } else if (types.keyword(name, "header")) {
-                if (options.header_set) return error.Syntax;
-                options.header_set = true;
-                options.header = .on;
-                if (!has_argument) return;
-                var text: ast.CopyText = .{};
-                try self.copyString(&text);
-                const value = text.slice();
-                if (types.keyword(value, "match")) {
-                    options.header = .match;
-                } else options.header = if (copyBoolean(value)) |on| (if (on) .on else .off) else return error.InvalidParameterValue;
-            } else if (types.keyword(name, "freeze")) {
-                if (options.freeze_set) return error.Syntax;
-                options.freeze_set = true;
-                if (has_argument) {
-                    var text: ast.CopyText = .{};
-                    try self.copyString(&text);
-                    if (copyBoolean(text.slice()) == null) return error.InvalidParameterValue;
-                }
-            } else if (types.keyword(name, "encoding")) {
-                if (options.encoding_set or !has_argument) return error.Syntax;
-                options.encoding_set = true;
-                var text: ast.CopyText = .{};
-                try self.copyString(&text);
-                if (!(types.keyword(text.slice(), "utf8") or types.keyword(text.slice(), "utf-8"))) return error.UnsupportedStatement;
-            } else if (types.keyword(name, "force_quote")) {
-                try self.copyForceQuote(copy, false);
-            } else if (types.keyword(name, "force_not_null") or types.keyword(name, "force_null") or
-                types.keyword(name, "default") or types.keyword(name, "on_error") or types.keyword(name, "log_verbosity") or types.keyword(name, "reject_limit"))
-            {
-                return error.UnsupportedStatement;
-            } else return error.Syntax;
-        }
-
-        /// parse_bool's spellings (and 0/1) for HEADER/FREEZE.
-        fn copyBoolean(value: []const u8) ?bool {
-            if (types.keyword(value, "true") or types.keyword(value, "on") or types.keyword(value, "1") or types.keyword(value, "t") or types.keyword(value, "yes")) return true;
-            if (types.keyword(value, "false") or types.keyword(value, "off") or types.keyword(value, "0") or types.keyword(value, "f") or types.keyword(value, "no")) return false;
-            return null;
-        }
-
-        fn copyForceQuote(self: *Self, copy: *Ast.Copy, legacy: bool) Error!void {
-            if (copy.force_quote_all or copy.force_quote_columns.len != 0) return error.Syntax;
-            if (try self.takeSymbol(.star)) {
-                copy.force_quote_all = true;
+        /// A column name of an option's list (strings and words; legacy
+        /// lists take identifiers only).
+        fn copyListName(self: *Self, run: *ast.Run, legacy: bool) Error!void {
+            if (run.len == config.columns) return self.over(.columns, error.ColumnCapacity);
+            const name = try self.pool.pushQuoteName(run);
+            const token = self.current;
+            if (!legacy and token.kind == .string) {
+                if (token.len > name.bytes.len) return error.NameCapacity;
+                name.len = token.len;
+                lexer.decodeQuoted(self.source, token.quoted(), name.bytes[0..name.len]);
+                try self.advance();
                 return;
             }
-            if (!legacy and !try self.takeSymbol(.lparen)) return error.InvalidParameterValue;
-            while (true) {
-                if (copy.force_quote_columns.len == config.columns) return self.over(.columns, error.ColumnCapacity);
-                const name = try self.pool.pushQuoteName(&copy.force_quote_columns);
-                const token = self.current;
-                if (!legacy and token.kind == .string) {
-                    if (token.len > name.bytes.len) return error.NameCapacity;
-                    name.len = token.len;
-                    lexer.decodeQuoted(self.source, token.quoted(), name.bytes[0..name.len]);
-                    try self.advance();
-                } else {
-                    const boolean_label = !legacy and (self.rawWord("true") or self.rawWord("false") or self.rawWord("on"));
-                    const ident = if (boolean_label) try self.label() else try self.identifier();
-                    name.len = ident.len;
-                    if (ident.quoted) {
-                        lexer.decodeQuotedIdentifier(self.source, .{ .start = ident.span.start, .end = ident.span.start + ident.span.len, .len = ident.len }, &name.bytes);
-                    } else for (ident.span.slice(self.source), 0..) |byte, i| name.bytes[i] = types.lower(byte);
-                }
-                if (!try self.takeSymbol(.comma)) break;
-            }
-            if (!legacy) try self.expectSymbol(.rparen);
+            const boolean_label = !legacy and (self.rawWord("true") or self.rawWord("false") or self.rawWord("on"));
+            const ident = if (boolean_label) try self.label() else try self.identifier();
+            name.len = ident.len;
+            if (ident.quoted) {
+                lexer.decodeQuotedIdentifier(self.source, .{ .start = ident.span.start, .end = ident.span.start + ident.span.len, .len = ident.len }, &name.bytes);
+            } else for (ident.span.slice(self.source), 0..) |byte, i| name.bytes[i] = types.lower(byte);
         }
 
-        fn copyLegacyOptions(self: *Self, copy: *Ast.Copy) Error!void {
+        /// One `name [argument]` item of the parenthesized option list.
+        fn copyGenericOption(self: *Self, copy: *Ast.Copy) Error!void {
+            if (self.current.kind != .word and self.current.kind != .quoted_word) return error.Syntax;
+            const at = self.tokenStart();
+            var name: ast.CopyText = .{};
+            self.copyTokenText(&name);
+            try self.advance();
             const options = &copy.options;
-            while (self.current.kind == .word) {
-                if (try self.takeRaw("binary")) {
-                    if (options.format_set) return error.Syntax;
-                    options.format = .binary;
-                    options.format_set = true;
-                } else if (try self.takeRaw("csv")) {
-                    if (options.format_set) return error.Syntax;
+            const value = name.slice();
+            // A list goes into its option's run unless that option repeats
+            // (the conflict is raised; the list is kept apart).
+            const list: ?*ast.Run = if (types.same(value, "force_quote") and !options.force_quote_set)
+                &copy.force_quote_columns
+            else if (types.same(value, "force_not_null") and !options.force_not_null_set)
+                &copy.force_not_null_columns
+            else if (types.same(value, "force_null") and !options.force_null_set)
+                &copy.force_null_columns
+            else
+                null;
+            var arg: CopyArg = .{};
+            try self.copyArgument(&arg, list);
+            try self.copyApply(copy, value, at, &arg);
+        }
+
+        fn copyBad(options: *ast.CopyOptions, bad: ast.CopyBad, at: usize, value: []const u8) void {
+            if (options.bad != .none) return;
+            options.bad = bad;
+            options.bad_at = @intCast(at + 1);
+            setCopyText(&options.bad_value, value);
+        }
+
+        /// defGetBoolean: none is true; 0/1; true/false/on/off.
+        fn copyArgBoolean(arg: *const CopyArg) ?bool {
+            switch (arg.kind) {
+                .none => return true,
+                .number => if (arg.integer) |value| {
+                    if (value == 0) return false;
+                    if (value == 1) return true;
+                    return null;
+                } else return null,
+                .string => {
+                    const value = arg.text.slice();
+                    if (types.keyword(value, "true") or types.keyword(value, "on")) return true;
+                    if (types.keyword(value, "false") or types.keyword(value, "off")) return false;
+                    return null;
+                },
+                else => return null,
+            }
+        }
+
+        /// ProcessCopyOptions' loop body for option `name` at `at`.
+        fn copyApply(self: *Self, copy: *Ast.Copy, name: []const u8, at: usize, arg: *const CopyArg) Error!void {
+            _ = self;
+            const options = &copy.options;
+            const from = copy.direction == .from;
+            const has_string = arg.kind == .string or arg.kind == .number or arg.kind == .star;
+            if (types.same(name, "format")) {
+                if (!has_string) return copyBad(options, .needs_parameter, at, name);
+                if (options.format_set) return copyBad(options, .conflict, at, name);
+                options.format_set = true;
+                const value = arg.text.slice();
+                if (std.mem.eql(u8, value, "text")) {
+                    options.format = .text;
+                } else if (std.mem.eql(u8, value, "csv")) {
                     options.format = .csv;
-                    options.format_set = true;
+                } else if (std.mem.eql(u8, value, "binary")) {
+                    options.format = .binary;
+                } else copyBad(options, .format, at, value);
+            } else if (types.same(name, "freeze")) {
+                if (options.freeze_set) return copyBad(options, .conflict, at, name);
+                options.freeze_set = true;
+                options.freeze = copyArgBoolean(arg) orelse return copyBad(options, .needs_boolean, at, name);
+            } else if (types.same(name, "delimiter") or types.same(name, "null") or types.same(name, "default") or types.same(name, "quote") or types.same(name, "escape")) {
+                const target = if (types.same(name, "delimiter")) &options.delimiter else if (types.same(name, "null")) &options.null_string else if (types.same(name, "default")) &options.default_string else if (types.same(name, "quote")) &options.quote else &options.escape;
+                if (target.set) return copyBad(options, .conflict, at, name);
+                if (!has_string) return copyBad(options, .needs_parameter, at, name);
+                target.* = arg.text;
+                target.set = true;
+            } else if (types.same(name, "header")) {
+                if (options.header_set) return copyBad(options, .conflict, at, name);
+                options.header_set = true;
+                options.header = .on;
+                switch (arg.kind) {
+                    .none => {},
+                    .number => options.header = if (arg.integer == 0) .off else if (arg.integer == 1) .on else return copyBad(options, .header_value, at, name),
+                    else => {
+                        const value = arg.text.slice();
+                        if (types.keyword(value, "true") or types.keyword(value, "on")) {
+                            options.header = .on;
+                        } else if (types.keyword(value, "false") or types.keyword(value, "off")) {
+                            options.header = .off;
+                        } else if (types.keyword(value, "match")) {
+                            if (!from) return copyBad(options, .header_match_to, at, value);
+                            options.header = .match;
+                        } else return copyBad(options, .header_value, at, name);
+                    },
+                }
+            } else if (types.same(name, "force_quote") or types.same(name, "force_not_null") or types.same(name, "force_null")) {
+                const set = if (types.same(name, "force_quote")) &options.force_quote_set else if (types.same(name, "force_not_null")) &options.force_not_null_set else &options.force_null_set;
+                if (set.*) return copyBad(options, .conflict, at, name);
+                set.* = true;
+                switch (arg.kind) {
+                    .star => if (types.same(name, "force_quote")) {
+                        copy.force_quote_all = true;
+                    } else if (types.same(name, "force_not_null")) {
+                        options.force_not_null_all = true;
+                    } else {
+                        options.force_null_all = true;
+                    },
+                    .list => {},
+                    else => return copyBad(options, .column_list, at, name),
+                }
+            } else if (types.same(name, "convert_selectively")) {
+                if (options.convert_selectively) return copyBad(options, .conflict, at, name);
+                options.convert_selectively = true;
+                if (arg.kind != .none and arg.kind != .list) return copyBad(options, .column_list, at, name);
+            } else if (types.same(name, "encoding")) {
+                if (options.encoding_set) return copyBad(options, .conflict, at, name);
+                if (!has_string) return copyBad(options, .needs_parameter, at, name);
+                options.encoding_set = true;
+                options.encoding = arg.text;
+                if (@import("catalog.sig").encodingId(arg.text.slice()) == null) return copyBad(options, .encoding, at, name);
+            } else if (types.same(name, "on_error")) {
+                if (options.on_error != .unset) return copyBad(options, .conflict, at, name);
+                if (!has_string) return copyBad(options, .needs_parameter, at, name);
+                if (!from) return copyBad(options, .on_error_to, at, name);
+                const value = arg.text.slice();
+                options.on_error = if (types.keyword(value, "stop")) .stop else if (types.keyword(value, "ignore")) .ignore else {
+                    options.on_error = .stop;
+                    return copyBad(options, .on_error_value, at, value);
+                };
+            } else if (types.same(name, "log_verbosity")) {
+                if (options.log_verbosity != .unset) return copyBad(options, .conflict, at, name);
+                if (!has_string) return copyBad(options, .needs_parameter, at, name);
+                const value = arg.text.slice();
+                options.log_verbosity = if (types.keyword(value, "silent")) .silent else if (types.keyword(value, "default")) .default else if (types.keyword(value, "verbose")) .verbose else {
+                    options.log_verbosity = .default;
+                    return copyBad(options, .verbosity_value, at, value);
+                };
+            } else if (types.same(name, "reject_limit")) {
+                if (options.reject_limit_set) return copyBad(options, .conflict, at, name);
+                options.reject_limit_set = true;
+                const limit: i64 = switch (arg.kind) {
+                    .number => arg.integer orelse return copyBad(options, .reject_limit_numeric, at, name),
+                    .string => std.fmt.parseInt(i64, std.mem.trim(u8, arg.text.slice(), " \t\n\r"), 10) catch return copyBad(options, .reject_limit_numeric, at, name),
+                    else => return copyBad(options, .reject_limit_numeric, at, name),
+                };
+                options.reject_limit = limit;
+                if (limit <= 0) return copyBad(options, .reject_limit_value, at, arg.text.slice());
+            } else copyBad(options, .unknown_option, at, name);
+        }
+
+        fn copyLegacyList(self: *Self, copy: *Ast.Copy, name: []const u8, at: usize, run: *ast.Run) Error!void {
+            var arg: CopyArg = .{ .kind = .list };
+            if (try self.takeSymbol(.star)) {
+                arg.kind = .star;
+            } else {
+                var scratch: ast.Run = .{};
+                const set = if (types.same(name, "force_quote")) copy.options.force_quote_set else if (types.same(name, "force_not_null")) copy.options.force_not_null_set else copy.options.force_null_set;
+                const target = if (set) &scratch else run;
+                while (true) {
+                    try self.copyListName(target, true);
+                    if (!try self.takeSymbol(.comma)) break;
+                }
+            }
+            try self.copyApply(copy, name, at, &arg);
+        }
+
+        /// copy_opt_list: the pre-9.0 options, as the DefElems gram.y makes.
+        fn copyLegacyOptions(self: *Self, copy: *Ast.Copy) Error!void {
+            while (self.current.kind == .word) {
+                const at = self.tokenStart();
+                if (try self.takeRaw("binary")) {
+                    var arg: CopyArg = .{ .kind = .string };
+                    setCopyText(&arg.text, "binary");
+                    try self.copyApply(copy, "format", at, &arg);
+                } else if (try self.takeRaw("csv")) {
+                    var arg: CopyArg = .{ .kind = .string };
+                    setCopyText(&arg.text, "csv");
+                    try self.copyApply(copy, "format", at, &arg);
                 } else if (try self.takeRaw("header")) {
-                    if (options.header_set) return error.Syntax;
-                    options.header_set = true;
-                    options.header = .on;
-                } else if (try self.takeRaw("delimiter")) {
-                    _ = try self.takeWord("AS");
-                    try self.copyString(&options.delimiter);
-                } else if (try self.takeWord("NULL")) {
-                    _ = try self.takeWord("AS");
-                    try self.copyString(&options.null_string);
-                } else if (try self.takeRaw("quote")) {
-                    _ = try self.takeWord("AS");
-                    try self.copyString(&options.quote);
-                } else if (try self.takeRaw("escape")) {
-                    _ = try self.takeWord("AS");
-                    try self.copyString(&options.escape);
+                    try self.copyApply(copy, "header", at, &.{});
+                } else if (try self.takeRaw("freeze")) {
+                    try self.copyApply(copy, "freeze", at, &.{});
+                } else if (self.rawWord("delimiter") or self.isWord("NULL") or self.rawWord("quote") or self.rawWord("escape") or self.rawWord("encoding")) {
+                    const name: []const u8 = if (self.rawWord("delimiter")) "delimiter" else if (self.isWord("NULL")) "null" else if (self.rawWord("quote")) "quote" else if (self.rawWord("escape")) "escape" else "encoding";
+                    try self.advance();
+                    if (!std.mem.eql(u8, name, "encoding")) _ = try self.takeWord("AS");
+                    if (self.current.kind != .string) return error.Syntax;
+                    var arg: CopyArg = .{ .kind = .string };
+                    self.copyTokenText(&arg.text);
+                    try self.advance();
+                    try self.copyApply(copy, name, at, &arg);
                 } else if (try self.takeRaw("force")) {
-                    if (!try self.takeRaw("quote")) return error.UnsupportedStatement;
-                    try self.copyForceQuote(copy, true);
-                } else if (self.rawWord("freeze") or self.rawWord("encoding")) {
-                    return error.UnsupportedStatement;
+                    if (try self.takeRaw("quote")) {
+                        try self.copyLegacyList(copy, "force_quote", at, &copy.force_quote_columns);
+                    } else if (try self.takeWord("NOT")) {
+                        if (!try self.takeWord("NULL")) return error.Syntax;
+                        try self.copyLegacyList(copy, "force_not_null", at, &copy.force_not_null_columns);
+                    } else if (try self.takeWord("NULL")) {
+                        try self.copyLegacyList(copy, "force_null", at, &copy.force_null_columns);
+                    } else return error.Syntax;
                 } else return;
             }
         }
@@ -2431,7 +3260,14 @@ pub fn Parser(comptime config: types.Config) type {
                     return .{ .set_session_characteristics = modes };
                 }
                 if (try self.takeWord("TRANSACTION")) {
-                    if (self.rawWord("snapshot")) return error.UnsupportedStatement;
+                    if (self.rawWord("snapshot")) {
+                        try self.advance();
+                        const token = self.current;
+                        if (token.kind != .string) return error.Syntax;
+                        try self.advance();
+                        try self.finish();
+                        return .{ .set_transaction = .{ .snapshot = self.source[token.start..token.end] } };
+                    }
                     const modes = try self.transactionModes();
                     if (modes.isolation == .default and modes.read_only == null and modes.deferrable == null) return error.Syntax;
                     try self.finish();
@@ -2532,9 +3368,11 @@ pub fn Parser(comptime config: types.Config) type {
             while (self.isSymbol(.dot)) {
                 try self.advance();
                 const part = self.current;
-                if (part.kind != .word) return error.Syntax;
+                // var_name: ColId parts, quoted ones included (the engine
+                // decodes them and checks the custom name).
+                if (part.kind != .word and part.kind != .quoted_word) return error.Syntax;
                 try self.advance();
-                out.span.len = part.end - out.span.start;
+                out.span.len = part.end + @intFromBool(part.kind == .quoted_word) - out.span.start;
                 out.len = out.span.len;
                 if (out.len > config.name_bytes) return error.NameCapacity;
             }
@@ -2675,6 +3513,13 @@ pub fn Parser(comptime config: types.Config) type {
                 try self.finish();
                 return .{ .deallocate = .{ .name = name } };
             }
+            if (try self.takeRaw("load")) {
+                if (self.current.kind != .string) return error.Syntax;
+                const file = self.current.quoted();
+                try self.advance();
+                try self.finish();
+                return .{ .load = file };
+            }
             if (try self.takeRaw("listen")) {
                 const name = try self.identifier();
                 try self.finish();
@@ -2787,6 +3632,13 @@ pub fn Parser(comptime config: types.Config) type {
             if (!(self.isWord("SELECT") or self.isWord("WITH") or self.isWord("VALUES") or self.isWord("TABLE"))) return error.Syntax;
             var declared: Ast.Statement = undefined;
             try self.topQueryInto(&declared);
+            if (self.into_target) |into| {
+                // At the IntoClause's table name.
+                self.pool.syntax_start = into.name_at;
+                self.pool.syntax_end = into.name_at;
+                self.pool.syntax_kind = .select_into_here;
+                return error.Syntax;
+            }
             return .{ .declare = .{ .name = name, .scroll = scroll, .hold = hold, .binary = binary, .body = body } };
         }
 
@@ -2833,6 +3685,39 @@ pub fn Parser(comptime config: types.Config) type {
             if (try self.takeSymbol(.lparen)) {
                 while (true) {
                     if (prepare.count == config.statement_parameters) return self.over(.statement_parameters, error.SessionCapacity);
+                    // `unknown`: the type is inferred (parse_variable_parameters);
+                    // another bare word that is no built-in type keeps its
+                    // offset in a typmod below -1 for the engine to report
+                    // (typenameTypeId, 42704).
+                    if (self.current.kind == .word and !typeWord(self.current) and !(try self.catalogTypeAhead())) {
+                        const next = try self.peek();
+                        if (!(next.kind == .symbol and (next.symbol == .dot or next.symbol == .lbracket or next.symbol == .lparen))) {
+                            const unknown = types.keyword(self.current.raw(self.source), "unknown");
+                            prepare.types[prepare.count] = .unknown;
+                            prepare.typmods[prepare.count] = if (unknown) -1 else -2 - @as(i32, @intCast(self.current.start));
+                            try self.advance();
+                            prepare.count += 1;
+                            if (!try self.takeSymbol(.comma)) break;
+                            continue;
+                        }
+                    }
+                    // regclass[]: an oid[] the engine reads through
+                    // regclassin (EXECUTE's arguments).
+                    if (self.current.kind == .word and self.current.keyword == .regclass) {
+                        const next = try self.peek();
+                        if (next.kind == .symbol and next.symbol == .lbracket) {
+                            try self.advance();
+                            while (try self.takeSymbol(.lbracket)) {
+                                if (self.current.kind == .integer) try self.advance();
+                                try self.expectSymbol(.rbracket);
+                            }
+                            prepare.types[prepare.count] = types.arrayType(.oid).?;
+                            prepare.typmods[prepare.count] = ast.regclass_typmod;
+                            prepare.count += 1;
+                            if (!try self.takeSymbol(.comma)) break;
+                            continue;
+                        }
+                    }
                     const spec = try self.typeName();
                     prepare.types[prepare.count] = spec.ty;
                     prepare.typmods[prepare.count] = spec.typmod;
@@ -3057,6 +3942,11 @@ pub fn Parser(comptime config: types.Config) type {
             if (types.same(name, "regprocedure")) return ast.regprocedure_typmod;
             if (types.same(name, "regrole")) return ast.regrole_typmod;
             if (types.same(name, "regtype")) return ast.regtype_typmod;
+            if (types.same(name, "regoper")) return ast.regoper_typmod;
+            if (types.same(name, "regoperator")) return ast.regoperator_typmod;
+            if (types.same(name, "regcollation")) return ast.regcollation_typmod;
+            if (types.same(name, "regconfig")) return ast.regconfig_typmod;
+            if (types.same(name, "regdictionary")) return ast.regdictionary_typmod;
             return null;
         }
 
@@ -3070,13 +3960,45 @@ pub fn Parser(comptime config: types.Config) type {
         fn catalogTypeAhead(self: *Self) Error!bool {
             if (self.mode != .standard or self.tokens.dialect != .postgres) return false;
             if (try self.catalogQualifierAhead()) return true;
+            if (catalogPlainWord(self.source, self.current)) return true;
+            // An unquoted pg_type array name (`_int4`, `_text`): the array
+            // type, as PostgreSQL's catalog lookup finds it (jsontext), only
+            // when it names an array (types); vector types' names (types).
+            if (self.current.kind == .word) {
+                const raw = self.current.raw(self.source);
+                if (vectorTypmod(raw) != null) return true;
+                if (raw.len < 2 or raw[0] != '_' or raw.len > 63) return false;
+                var lowered: [63]u8 = undefined;
+                for (raw, 0..) |byte, index| lowered[index] = types.lower(byte);
+                const data_type = types.typeByCatalogName(lowered[0..raw.len]) orelse return false;
+                return types.isArray(types.typeOfData(data_type));
+            }
             if (self.current.kind != .quoted_word) return false;
             const name = self.current.raw(self.source);
-            return catalogRegTypmod(name) != null or types.typeByCatalogName(name) != null;
+            return catalogRegTypmod(name) != null or vectorTypmod(name) != null or types.typeByCatalogName(name) != null;
+
+        }
+
+        /// int2vector / oidvector: int2[] / oid[] marked by their typmod.
+        fn vectorTypmod(name: []const u8) ?i32 {
+            if (types.same(name, "int2vector")) return ast.int2vector_typmod;
+            if (types.same(name, "oidvector")) return ast.oidvector_typmod;
+            return null;
+        }
+
+        /// Catalog types without a keyword of their own, written bare
+        /// (xid, pg_snapshot, txid_snapshot, aclitem).
+        fn catalogPlainWord(source: []const u8, token: Token) bool {
+            if (token.kind != .word or token.keyword != .none) return false;
+            const raw = token.raw(source);
+            return types.keyword(raw, "xid") or types.keyword(raw, "pg_snapshot") or types.keyword(raw, "txid_snapshot") or types.keyword(raw, "aclitem") or
+                types.keyword(raw, "regoper") or types.keyword(raw, "regoperator") or types.keyword(raw, "regcollation") or
+                types.keyword(raw, "regconfig") or types.keyword(raw, "regdictionary");
         }
 
         fn catalogScalarType(self: *Self, name: []const u8) Error!TypeSpec {
             if (catalogRegTypmod(name)) |typmod| return .{ .ty = .oid, .typmod = typmod };
+            if (vectorTypmod(name)) |typmod| return .{ .ty = types.arrayType(if (typmod == ast.oidvector_typmod) .oid else .int2).?, .typmod = typmod };
             const data_type = types.typeByCatalogName(name) orelse return error.UndefinedObject;
             const base_type = types.typeOfData(types.elementData(data_type) orelse data_type);
             const typmod: i32 = switch (base_type) {
@@ -3123,6 +4045,9 @@ pub fn Parser(comptime config: types.Config) type {
             }
             if (array) {
                 if (ast.regKind(spec.typmod) != .none) return error.UnsupportedStatement;
+                // int2vector[] / oidvector[]: arrays of the vectors' text
+                // forms, marked by the vector's typmod.
+                if (spec.typmod == ast.int2vector_typmod or spec.typmod == ast.oidvector_typmod) spec.ty = types.arrayType(.text).?;
                 if (!types.isArray(spec.ty)) spec.ty = types.arrayType(spec.ty) orelse return if (spec.ty == .void) error.UndefinedObject else error.Syntax;
             }
             return spec;
@@ -3322,7 +4247,17 @@ pub fn Parser(comptime config: types.Config) type {
                     }
                 } else if (try self.takeWord("AS")) {
                     option=64;
-                    const spec = try self.typeName();
+                    if (self.current.kind == .word and !typeWord(self.current) and !(try self.catalogTypeAhead()) and self.current.len <= std.math.maxInt(u16)) {
+                        const next = try self.peek();
+                        if (!(next.kind == .symbol and next.symbol == .dot)) {
+                            out.unknown_type_at = @intCast(self.current.start);
+                            out.unknown_type_len = @intCast(self.current.len);
+                        }
+                    }
+                    const spec: TypeSpec = if (out.unknown_type_len != 0) blk: {
+                        try self.advance();
+                        break :blk .{ .ty = .unknown };
+                    } else try self.typeName();
                     out.type_oid = switch (spec.ty) {
                         .int2 => 21,
                         .int4 => 23,
@@ -3344,6 +4279,9 @@ pub fn Parser(comptime config: types.Config) type {
         fn sequenceOwner(self: *Self) Error!Ast.SequenceOwner {
             if (try self.takeRaw("none")) return .{};
             const first = try self.identifier();
+            // A single name other than NONE: "invalid OWNED BY option"
+            // (process_owned_by), raised when the statement binds.
+            if (!self.isSymbol(.dot)) return .{ .table = .{ .name = first }, .invalid = true };
             try self.expectSymbol(.dot);
             const second = try self.identifier();
             return if (try self.takeSymbol(.dot))
@@ -3361,7 +4299,7 @@ pub fn Parser(comptime config: types.Config) type {
         fn createSequence(self: *Self) Error!Ast.CreateSequence {
             const conditional = try self.ifNotExists();
             var out: Ast.CreateSequence = .{ .name = try self.qualifiedName(), .if_not_exists = conditional };
-            try self.sequenceOptions(&out.options, null);
+            try self.sequenceOptions(&out.options, &out.owned_by);
             try self.finish();
             return out;
         }
@@ -3423,12 +4361,38 @@ pub fn Parser(comptime config: types.Config) type {
             return not_distinct;
         }
 
+        /// A table-level UNIQUE / PRIMARY KEY's `INCLUDE (column, ...)`.
+        fn includeColumns(self: *Self, out: *Ast.ConstraintDef) Error!void {
+            if (!try self.takeRaw("include")) return;
+            try self.expectSymbol(.lparen);
+            while (true) {
+                if (out.includes.len == config.columns) return self.over(.columns, error.ColumnCapacity);
+                try self.pool.pushName(&out.includes, try self.identifier(), 0);
+                if (!try self.takeSymbol(.comma)) break;
+            }
+            try self.expectSymbol(.rparen);
+        }
+
         /// `(column, ...)` of a table-level UNIQUE or PRIMARY KEY.
         fn keyColumns(self: *Self, out: *Ast.ConstraintDef) Error!void {
             try self.expectSymbol(.lparen);
             while (true) {
                 if (out.columns.len == config.columns) return self.over(.columns, error.ColumnCapacity);
+                // FOREIGN KEY (..., PERIOD column) (PostgreSQL 18).
+                if (out.kind == .foreign and out.columns.len != 0 and self.rawWord("period")) {
+                    try self.advance();
+                    out.period = true;
+                    try self.pool.pushName(&out.columns, try self.identifier(), 0);
+                    break;
+                }
                 try self.pool.pushName(&out.columns, try self.identifier(), 0);
+                // PRIMARY KEY / UNIQUE (..., column WITHOUT OVERLAPS).
+                if ((out.kind == .primary or out.kind == .unique) and self.rawWord("without") and wordIs(self.source, try self.peek(), "overlaps")) {
+                    try self.advance();
+                    try self.advance();
+                    out.without_overlaps = true;
+                    break;
+                }
                 if (!try self.takeSymbol(.comma)) break;
             }
             try self.expectSymbol(.rparen);
@@ -3447,30 +4411,47 @@ pub fn Parser(comptime config: types.Config) type {
         /// [NOT] ENFORCED and NOT VALID after a constraint, in any order;
         /// enforceability is for CHECK and FOREIGN KEY only (42601).
         fn constraintAttributes(self: *Self, out: *Ast.ConstraintDef) Error!void {
+            var enforced_seen = false;
             while (true) {
+                const at = self.here();
                 if (self.isWord("NOT") and wordIs(self.source, try self.peek(), "valid")) {
                     try self.advance();
                     try self.advance();
                     out.not_valid = true;
                 } else if (self.isWord("NOT") and wordIs(self.source, try self.peek(), "enforced")) {
+                    if (out.kind != .check and out.kind != .foreign) return self.syntaxMessage(at, "misplaced NOT ENFORCED clause", .{});
+                    if (enforced_seen) return self.syntaxMessage(at, "multiple ENFORCED/NOT ENFORCED clauses not allowed", .{});
+                    enforced_seen = true;
                     try self.advance();
                     try self.advance();
-                    if (out.kind != .check and out.kind != .foreign) return error.Syntax;
                     out.not_enforced = true;
-                } else if (try self.takeRaw("enforced")) {
-                    if (out.kind != .check and out.kind != .foreign) return error.Syntax;
+                } else if (self.rawWord("enforced")) {
+                    if (out.kind != .check and out.kind != .foreign) return self.syntaxMessage(at, "misplaced ENFORCED clause", .{});
+                    if (enforced_seen) return self.syntaxMessage(at, "multiple ENFORCED/NOT ENFORCED clauses not allowed", .{});
+                    enforced_seen = true;
+                    try self.advance();
                     out.not_enforced = false;
+                } else if (self.isWord("NO") and wordIs(self.source, try self.peek(), "inherit") and out.kind == .check) {
+                    try self.advance();
+                    try self.advance();
+                    out.no_inherit = true;
                 } else return;
             }
         }
 
         /// A column constraint's [NOT] ENFORCED.
         fn enforceability(self: *Self, out: *Ast.ConstraintDef) Error!void {
-            if (self.isWord("NOT") and wordIs(self.source, try self.peek(), "enforced")) {
+            var seen = false;
+            while (true) {
+                const at = self.here();
+                const not = self.isWord("NOT") and wordIs(self.source, try self.peek(), "enforced");
+                if (!not and !self.rawWord("enforced")) return;
+                if (seen) return self.syntaxMessage(at, "multiple ENFORCED/NOT ENFORCED clauses not allowed", .{});
+                seen = true;
+                if (not) try self.advance();
                 try self.advance();
-                try self.advance();
-                out.not_enforced = true;
-            } else _ = try self.takeRaw("enforced");
+                out.not_enforced = not;
+            }
         }
 
         fn tableConstraintBody(self: *Self) Error!?Ast.ConstraintDef {
@@ -3481,7 +4462,7 @@ pub fn Parser(comptime config: types.Config) type {
             } else {
                 const next = try self.peek();
                 const paren = next.kind == .symbol and next.symbol == .lparen;
-                const starts = (self.rawWord("check") and paren) or (self.rawWord("unique") and (paren or next.isWord("NULLS"))) or self.isWord("PRIMARY") or
+                const starts = (self.rawWord("check") and paren) or (self.rawWord("unique") and (paren or next.isWord("NULLS") or next.isWord("USING"))) or self.isWord("PRIMARY") or
                     (self.rawWord("foreign") and next.isWord("KEY")) or (self.isWord("EXCLUDE") and (paren or next.isWord("USING"))) or
                     (self.isWord("NOT") and next.isWord("NULL"));
                 if (!starts) return null;
@@ -3499,15 +4480,20 @@ pub fn Parser(comptime config: types.Config) type {
                 return out;
             }
             if (try self.takeRaw("unique")) {
-                var out: Ast.ConstraintDef = .{ .name = name, .kind = .unique, .nulls_not_distinct = try self.nullsDistinct() };
+                var out: Ast.ConstraintDef = .{ .name = name, .kind = .unique };
+                if (try self.existingIndex(&out)) return out;
+                out.nulls_not_distinct = try self.nullsDistinct();
                 try self.keyColumns(&out);
+                try self.includeColumns(&out);
                 try self.deferrability(&out);
                 return out;
             }
             if (try self.takeWord("PRIMARY")) {
                 try self.expectWord("KEY");
                 var out: Ast.ConstraintDef = .{ .name = name, .kind = .primary };
+                if (try self.existingIndex(&out)) return out;
                 try self.keyColumns(&out);
+                try self.includeColumns(&out);
                 try self.deferrability(&out);
                 return out;
             }
@@ -3541,6 +4527,18 @@ pub fn Parser(comptime config: types.Config) type {
             return error.Syntax;
         }
 
+        /// UNIQUE / PRIMARY KEY USING INDEX name (gram.y ExistingIndex, ALTER
+        /// TABLE ADD only): the index name is the only `includes` entry and
+        /// `columns` stays empty (Ast.ConstraintDef.usingIndex).
+        fn existingIndex(self: *Self, out: *Ast.ConstraintDef) Error!bool {
+            if (!(self.isWord("USING") and wordIs(self.source, try self.peek(), "index"))) return false;
+            try self.advance();
+            try self.advance();
+            try self.pool.pushName(&out.includes, try self.identifier(), 0);
+            try self.deferrability(out);
+            return true;
+        }
+
         /// [NOT] DEFERRABLE [INITIALLY DEFERRED | IMMEDIATE], in any order.
         fn deferrability(self: *Self, out: *Ast.ConstraintDef) Error!void {
             while (true) {
@@ -3557,7 +4555,8 @@ pub fn Parser(comptime config: types.Config) type {
             if (out.initially_deferred) out.deferrable = true;
         }
 
-        fn foreignAction(self: *Self) Error!Ast.ForeignAction {
+        fn foreignAction(self: *Self, out: *Ast.ConstraintDef, on_delete: bool) Error!Ast.ForeignAction {
+            const at = self.tokenStart();
             if (try self.takeWord("NO")) {
                 if (!try self.takeRaw("action")) return error.Syntax;
                 return .no_action;
@@ -3569,8 +4568,18 @@ pub fn Parser(comptime config: types.Config) type {
                 try self.expectWord("DEFAULT");
                 break :blk .set_default;
             };
-            // SET NULL / SET DEFAULT (column list) is outside the subset.
-            if (self.isSymbol(.lparen)) return error.UnsupportedStatement;
+            // SET NULL / SET DEFAULT (columns) (PostgreSQL 15).
+            if (self.isSymbol(.lparen)) {
+                try self.advance();
+                if (!on_delete) out.update_set_columns_at = at;
+                while (true) {
+                    if (out.set_columns.len == config.columns) return self.over(.columns, error.ColumnCapacity);
+                    try self.pool.pushName(&out.set_columns, try self.identifier(), 0);
+                    if (!try self.takeSymbol(.comma)) break;
+                }
+                try self.expectSymbol(.rparen);
+                if (!on_delete) out.set_columns = .{};
+            }
             return action;
         }
 
@@ -3582,6 +4591,13 @@ pub fn Parser(comptime config: types.Config) type {
             if (try self.takeSymbol(.lparen)) {
                 while (true) {
                     if (out.ref_columns.len == config.columns) return self.over(.columns, error.ColumnCapacity);
+                    // REFERENCES t (..., PERIOD column) (PostgreSQL 18).
+                    if (out.ref_columns.len != 0 and self.rawWord("period")) {
+                        try self.advance();
+                        out.ref_period = true;
+                        try self.pool.pushName(&out.ref_columns, try self.identifier(), 0);
+                        break;
+                    }
                     try self.pool.pushName(&out.ref_columns, try self.identifier(), 0);
                     if (!try self.takeSymbol(.comma)) break;
                 }
@@ -3592,9 +4608,9 @@ pub fn Parser(comptime config: types.Config) type {
             }
             while (self.isWord("ON")) {
                 try self.advance();
-                if (try self.takeWord("DELETE")) out.on_delete = try self.foreignAction() else {
+                if (try self.takeWord("DELETE")) out.on_delete = try self.foreignAction(out, true) else {
                     try self.expectWord("UPDATE");
-                    out.on_update = try self.foreignAction();
+                    out.on_update = try self.foreignAction(out, false);
                 }
             }
             try self.deferrability(out);
@@ -3611,11 +4627,18 @@ pub fn Parser(comptime config: types.Config) type {
                 .{ .word = "bigserial", .ty = .int8, .oid = 20 },   .{ .word = "serial8", .ty = .int8, .oid = 20 },
                 .{ .word = "smallserial", .ty = .int2, .oid = 21 }, .{ .word = "serial2", .ty = .int2, .oid = 21 },
             };
-            for (serials) |serial| {
+            if (self.typed_column) {
+                // PARTITION OF column options: `name [WITH OPTIONS] ...`.
+                if (self.isWord("WITH") and wordIs(self.source, try self.peek(), "options")) {
+                    try self.advance();
+                    try self.advance();
+                }
+                column.options_only = true;
+            } else for (serials) |serial| {
                 if (self.mode == .standard and self.current.kind == .word and types.keyword(self.current.raw(self.source), serial.word)) {
                     try self.advance();
                     column.type_name = serial.ty;
-                    column.serial = serial.oid;
+                    column.serial = @intCast(serial.oid);
                     break;
                 }
             } else {
@@ -3643,16 +4666,54 @@ pub fn Parser(comptime config: types.Config) type {
                     column.type_name = if (mysql_bigint and spec.ty == .int8 and try self.takeRaw("unsigned")) .mysql_bigint_unsigned else spec.ty;
                     column.typmod = spec.typmod;
                 }
+                // opt_column_storage / opt_column_compression (PostgreSQL
+                // 16+): checked as ALTER COLUMN SET STORAGE / COMPRESSION
+                // are, nothing stored; the binder refuses a non-PLAIN
+                // storage of a fixed-length type.
+                if (self.mode == .standard and self.tokens.dialect == .postgres) {
+                    if (try self.takeRaw("storage")) {
+                        if (!try self.takeWord("DEFAULT")) {
+                            var buffer: [64]u8 = undefined;
+                            const word = identText(self.source, try self.identifier(), &buffer) orelse return error.InvalidParameterValue;
+                            for ([_][]const u8{ "plain", "external", "extended", "main" }, "pexm") |candidate, letter| {
+                                if (types.same(word, candidate)) {
+                                    column.storage = letter;
+                                    break;
+                                }
+                            } else return error.InvalidParameterValue;
+                        }
+                    }
+                    if (try self.takeRaw("compression")) {
+                        if (!try self.takeWord("DEFAULT")) {
+                            var buffer: [64]u8 = undefined;
+                            const word = identText(self.source, try self.identifier(), &buffer) orelse return error.InvalidParameterValue;
+                            if (!types.same(word, "pglz") and !types.same(word, "lz4")) return error.InvalidParameterValue;
+                        }
+                    }
+                }
             }
-            var has_not_null = false;
+            // transformColumnDefinition's clause checks (42601).
+            var saw_nullable = false;
+            var saw_default = false;
+            var saw_identity = false;
+            var saw_generated = false;
+            var column_text: [64]u8 = undefined;
+            var table_text: [64]u8 = undefined;
+            const column_name = identText(self.source, column.name, &column_text) orelse "";
+            const table_name = identText(self.source, self.table_ident, &table_text) orelse "";
             while (true) {
                 var name: ?ast.Ident = null;
-                if (self.mode == .standard and try self.takeWord("CONSTRAINT")) name = try self.identifier();
+                                if (self.mode == .standard and try self.takeWord("CONSTRAINT")) name = try self.identifier();
+                const at = self.here();
                 if (self.mode == .standard and self.tokens.dialect == .mysql and try self.takeRaw("auto_increment")) {
                     if (name != null or column.default_kind != .none or column.serial != 0) return error.Syntax;
                     column.default_kind = .mysql_auto_increment;
                 } else if (self.mode == .standard and try self.takeWord("DEFAULT")) {
-                    if (column.default_kind != .none) {if(if_not_exists) invalid.*=true else return error.Syntax;}
+                    if (saw_default) {if(if_not_exists) invalid.*=true else return self.syntaxMessage(at, "multiple default values specified for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });}
+                    if (saw_identity) return self.syntaxMessage(at, "both default and identity specified for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });
+                    if (saw_generated) return self.syntaxMessage(at, "both default and generation expression specified for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });
+                    if (column.serial != 0) return self.syntaxMessage(at, "multiple default values specified for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });
+                    saw_default = true;
                     column.default_kind = .default;
                     const start = self.tokenStart();
                     // DEFAULT takes a b_expr: a COLLATE after it is the column's.
@@ -3661,21 +4722,34 @@ pub fn Parser(comptime config: types.Config) type {
                     _ = try self.other();
                     column.expression = try self.storedSpan(start);
                 } else if (self.mode == .standard and try self.takeWord("GENERATED")) {
-                    if (column.default_kind != .none) {if(if_not_exists) invalid.*=true else return error.Syntax;}
                     var always = true;
+                    // generated_when's location (@2) for GENERATED BY DEFAULT AS (expr).
+                    const when_at = self.tokenStart();
                     if (try self.takeWord("BY")) {
                         try self.expectWord("DEFAULT");
                         always = false;
                     } else try self.expectWord("ALWAYS");
                     try self.expectWord("AS");
                     if (try self.takeWord("IDENTITY")) {
+                        if (saw_identity) return self.syntaxMessage(at, "multiple identity specifications for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });
+                        if (column.serial != 0) return self.plainSyntaxMessage("both default and identity specified for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });
+                        if (saw_default) return self.syntaxMessage(at, "both default and identity specified for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });
+                        if (saw_generated) return self.syntaxMessage(at, "both identity and generation expression specified for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });
+                        if (saw_nullable and !column.not_null) return self.syntaxMessage(at, "conflicting NULL/NOT NULL declarations for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });
+                        saw_identity = true;
+                        saw_nullable = true;
+                        column.not_null = true;
                         column.default_kind = if (always) .identity_always else .identity_by_default;
                         if (try self.takeSymbol(.lparen)) {
                             try self.sequenceOptions(&column.sequence, null);
                             try self.expectSymbol(.rparen);
                         }
                     } else {
-                        if (!always) return error.Syntax;
+                        if (!always) return self.syntaxMessage(when_at, "for a generated column, GENERATED ALWAYS must be specified", .{});
+                        if (saw_generated) return self.syntaxMessage(at, "multiple generation clauses specified for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });
+                        if (saw_default) return self.syntaxMessage(at, "both default and generation expression specified for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });
+                        if (saw_identity) return self.syntaxMessage(at, "both identity and generation expression specified for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });
+                        saw_generated = true;
                         try self.expectSymbol(.lparen);
                         const start = self.tokenStart();
                         _ = try self.expression();
@@ -3692,31 +4766,53 @@ pub fn Parser(comptime config: types.Config) type {
                     // Column collations (ddl-alter, wave 5): stored by
                     // definition format 8; "default" is the same as no clause.
                     const value = try self.collationName();
-                    if (!collation_module.collatable(column.type_name) and column.user_type.len == 0) return error.TypeMismatch;
-                    if (value.state == .unsupported) return error.UnsupportedStatement;
+                    // A type without collations is the binder's 42804.
+                    if (value.state == .unsupported and (collation_module.collatable(column.type_name) or column.user_type.len != 0)) return error.UnsupportedStatement;
                     column.collation = value;
                 } else if (self.mode == .standard and self.isWord("NULL")) {
+                    if (saw_nullable and column.not_null) return self.syntaxMessage(at, "conflicting NULL/NOT NULL declarations for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });
+                    saw_nullable = true;
                     try self.advance();
+                } else if (self.mode == .standard and self.isWord("NOT") and wordIs(self.source, try self.peek(), "enforced")) {
+                    // NOT ENFORCED after a constraint that cannot take it
+                    // (transformConstraintAttrs).
+                    return self.syntaxMessage(at, "misplaced NOT ENFORCED clause", .{});
                 } else if (try self.takeWord("NOT")) {
-                    if (has_not_null) {if(if_not_exists) invalid.*=true else return error.Syntax;}
                     try self.expectWord("NULL");
-                    has_not_null = true;
-                    column.not_null = true;
-                    if (name != null) column.not_null_name = name;
+                    if (saw_nullable and !column.not_null) return self.syntaxMessage(at, "conflicting NULL/NOT NULL declarations for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });
+                    var no_inherit = false;
                     if (self.mode == .standard and self.isWord("NO") and wordIs(self.source, try self.peek(), "inherit")) {
                         try self.advance();
                         try self.advance();
-                        column.not_null_no_inherit = true;
+                        no_inherit = true;
                     }
+                    // PostgreSQL 18: a repeated NOT NULL must agree with the
+                    // first on its name and NO INHERIT.
+                    if (column.not_null_name != null or (column.not_null and !saw_identity and column.serial == 0 and !column.primary_key)) {
+                        if (name) |given| if (column.not_null_name) |earlier| {
+                            var first_text: [64]u8 = undefined;
+                            var second_text: [64]u8 = undefined;
+                            const first = identText(self.source, earlier, &first_text) orelse "";
+                            const second = identText(self.source, given, &second_text) orelse "";
+                            if (!std.mem.eql(u8, first, second)) return self.plainSyntaxMessage("conflicting not-null constraint names \"{s}\" and \"{s}\"", .{ first, second });
+                        };
+                        if (column.not_null_no_inherit != no_inherit) return self.plainSyntaxMessage("conflicting NO INHERIT declarations for not-null constraints on column \"{s}\"", .{column_name});
+                    } else column.not_null_no_inherit = no_inherit;
+                    saw_nullable = true;
+                    column.not_null = true;
+                    if (name != null and column.not_null_name == null) column.not_null_name = name;
                 } else if (try self.takeWord("PRIMARY")) {
                     // Multiple primary keys: 42P16, as PostgreSQL (ddl-dml).
                     if (has_primary.*) {if(if_not_exists) invalid.*=true else return error.InvalidTableDefinition;}
                     try self.expectWord("KEY");
                     has_primary.* = true;
-                    column.primary_key = true;
                     column.not_null = true;
-                    if (name != null) {
-                        var definition: Ast.ConstraintDef = .{ .name = name, .kind = .primary };
+                    var definition: Ast.ConstraintDef = .{ .name = name, .kind = .primary };
+                    if (self.mode == .standard) try self.deferrability(&definition);
+                    // A DEFERRABLE key is checked like a UNIQUE constraint
+                    // (at statement end or COMMIT), not by the key index.
+                    column.primary_key = !definition.deferrable;
+                    if (name != null or definition.deferrable) {
                         try self.pool.pushName(&definition.columns, column.name, 0);
                         try self.pushConstraint(sink, definition);
                     }
@@ -3735,9 +4831,12 @@ pub fn Parser(comptime config: types.Config) type {
                     try self.references(&definition);
                     try self.enforceability(&definition);
                     try self.pushConstraint(sink, definition);
+                } else if (self.mode == .standard and (self.rawWord("enforced") or (self.isWord("NOT") and wordIs(self.source, try self.peek(), "enforced")))) {
+                    // ENFORCED after a constraint that cannot take it.
+                    return self.syntaxMessage(at, "misplaced {s}ENFORCED clause", .{if (self.isWord("NOT")) "NOT " else ""});
                 } else if (self.mode == .standard and (self.rawWord("deferrable") or self.rawWord("initially") or (self.isWord("NOT") and wordIs(self.source, try self.peek(), "deferrable")))) {
-                    // After an unnamed column PRIMARY KEY: a deferrable
-                    // primary key index is outside the subset.
+                    // Deferrability after a constraint that cannot take it
+                    // (transformConstraintAttrs: misplaced clause).
                     var probe: Ast.ConstraintDef = .{};
                     try self.deferrability(&probe);
                     if (probe.deferrable) return error.UnsupportedStatement;
@@ -3746,6 +4845,10 @@ pub fn Parser(comptime config: types.Config) type {
                     break;
                 }
             }
+            // Implicit inheritable NOT NULLs (SERIAL, identity, PRIMARY KEY)
+            // conflict with a NO INHERIT one.
+            if (column.not_null_no_inherit and (column.serial != 0 or saw_identity or column.primary_key))
+                return self.plainSyntaxMessage("conflicting NO INHERIT declarations for not-null constraints on column \"{s}\"", .{column_name});
             return column;
         }
 
@@ -3753,17 +4856,53 @@ pub fn Parser(comptime config: types.Config) type {
             try self.expectWord("TABLE");
             const conditional = try self.ifNotExists();
             const reference = try self.qualifiedName();
-            var out: Ast.CreateTable = .{ .schema = reference.schema, .name = reference.name, .if_not_exists = conditional };
+            var out: Ast.CreateTable = .{ .schema = reference.schema, .name = reference.name, .if_not_exists = conditional, .unlogged = self.unlogged_prefix };
+            self.table_ident = reference.name;
             if (self.mode == .standard) {
+                // create_as_target's table_access_method_clause.
+                if (self.tokens.dialect == .postgres and try self.takeWord("USING")) out.access_method = try self.identifier();
                 out.on_commit = try self.onCommit();
                 if (try self.takeWord("AS")) return self.createAs(out);
-                if (out.on_commit != null) return error.Syntax;
+                if (out.on_commit != null or out.access_method != null) return error.Syntax;
                 if (try self.takeRaw("partition")) {
                     if (!try self.takeRaw("of")) return error.Syntax;
                     out.partition_of = try self.qualifiedName();
+                    // OptTypedTableElementList: column options and table
+                    // constraints (round 2, partitioning lane).
+                    if (self.isSymbol(.lparen)) try self.typedElements(&out);
                     try self.partitionBound(&out.bound);
-                    if (self.rawWord("partition")) return error.UnsupportedStatement;
+                    if (try self.takeRaw("partition")) try self.partitionSpec(&out);
+                    if (self.tokens.dialect == .postgres and try self.takeWord("USING")) out.access_method = try self.identifier();
+                    if (self.tokens.dialect == .postgres) try self.tableOptions(&out);
                     out.on_commit = try self.onCommit();
+                    try self.finish();
+                    return out;
+                }
+                // CREATE TABLE t OF type [(elements)] [clauses] (typed tables).
+                if (self.tokens.dialect == .postgres and self.rawWord("of")) {
+                    out.of_head = self.tokenStart();
+                    try self.advance();
+                    out.of_at = self.tokenStart();
+                    out.of_type = try self.qualifiedName();
+                    if (self.isSymbol(.lparen)) {
+                        try self.advance();
+                        const first = self.tokenStart();
+                        var depth: usize = 0;
+                        while (true) {
+                            if (self.current.kind == .end) return error.Syntax;
+                            if (self.isSymbol(.lparen)) depth += 1;
+                            if (self.isSymbol(.rparen)) {
+                                if (depth == 0) break;
+                                depth -= 1;
+                            }
+                            try self.advance();
+                        }
+                        out.of_elements = self.spanTo(first);
+                        try self.advance();
+                    }
+                    const rest = self.tokenStart();
+                    while (self.current.kind != .end and !self.isSymbol(.semicolon)) try self.advance();
+                    out.of_rest = self.spanTo(rest);
                     try self.finish();
                     return out;
                 }
@@ -3782,6 +4921,7 @@ pub fn Parser(comptime config: types.Config) type {
                                 if (!try self.takeSymbol(.comma)) break;
                             }
                             try self.expectSymbol(.rparen);
+                            if (self.tokens.dialect == .postgres and try self.takeWord("USING")) out.access_method = try self.identifier();
                             out.on_commit = try self.onCommit();
                             try self.expectWord("AS");
                             return self.createAs(out);
@@ -3797,7 +4937,7 @@ pub fn Parser(comptime config: types.Config) type {
             while (!empty) {
                 if (self.mode == .standard and self.isWord("LIKE")) {
                     try self.advance();
-                    if (out.like != null) return error.UnsupportedStatement;
+                    if (out.like_more != null) return error.UnsupportedStatement;
                     var like: Ast.Like = .{ .table = try self.qualifiedName(), .position = out.columns.len };
                     while (self.rawWord("including") or self.rawWord("excluding")) {
                         const including = try self.takeRaw("including");
@@ -3808,21 +4948,27 @@ pub fn Parser(comptime config: types.Config) type {
                         var indexes = all;
                         var identity = all;
                         var generated = all;
+                        var comments = all;
+                        var storage = all;
                         if (!all) {
                             if (try self.takeWord("DEFAULT") or try self.takeRaw("defaults")) defaults = true
                             else if (try self.takeWord("CONSTRAINT") or try self.takeRaw("constraints")) constraints = true
                             else if (try self.takeRaw("indexes")) indexes = true
                             else if (try self.takeWord("IDENTITY")) identity = true
                             else if (try self.takeWord("GENERATED")) generated = true
-                            else if (!try self.takeRaw("comments") and !try self.takeRaw("storage") and !try self.takeRaw("statistics") and !try self.takeRaw("compression")) return error.Syntax;
+                            else if (try self.takeRaw("comments")) comments = true
+                            else if (try self.takeRaw("storage")) storage = true
+                            else if (!try self.takeRaw("statistics") and !try self.takeRaw("compression")) return error.Syntax;
                         }
                         if (defaults) like.defaults = including;
                         if (constraints) like.constraints = including;
                         if (indexes) like.indexes = including;
                         if (identity) like.identity = including;
                         if (generated) like.generated = including;
+                        if (comments) like.comments = including;
+                        if (storage) like.storage = including;
                     }
-                    out.like = like;
+                    if (out.like != null) out.like_more = like else out.like = like;
                     if (!try self.takeSymbol(.comma)) break;
                     continue;
                 }
@@ -3857,14 +5003,8 @@ pub fn Parser(comptime config: types.Config) type {
                 }
                 try self.expectSymbol(.rparen);
             }
-            if (self.mode == .standard and try self.takeRaw("partition")) {
-                try self.expectWord("BY");
-                if (try self.takeWord("RANGE")) out.partition_by = .range else if (try self.takeRaw("list")) out.partition_by = .list else return error.UnsupportedStatement;
-                try self.expectSymbol(.lparen);
-                out.partition_key = try self.identifier();
-                if (!self.isSymbol(.rparen)) return error.UnsupportedStatement;
-                try self.expectSymbol(.rparen);
-            }
+            if (self.mode == .standard and try self.takeRaw("partition")) try self.partitionSpec(&out);
+            if (self.mode == .standard and self.tokens.dialect == .postgres and try self.takeWord("USING")) out.access_method = try self.identifier();
             if (self.mode == .standard and self.tokens.dialect == .postgres) try self.tableOptions(&out);
             if (self.mode == .standard) out.on_commit = try self.onCommit();
             try self.finish();
@@ -3883,14 +5023,22 @@ pub fn Parser(comptime config: types.Config) type {
             const next = try self.peek();
             if (next.kind != .symbol or next.symbol != .lparen) return;
             try self.advance();
-            try self.advance();
+            try self.relOptionList(&out.options, &out.option_count, true);
+        }
+
+        /// `( name [= value], ... )` after its `(`: storage parameters
+        /// (CREATE TABLE WITH, ALTER TABLE SET / RESET, a column's SET /
+        /// RESET). Without `values` (RESET) names only.
+        fn relOptionList(self: *Self, options: *[Ast.rel_options]Ast.RelOption, count: *u8, values: bool) Error!void {
+            try self.expectSymbol(.lparen);
             while (true) {
-                if (out.option_count == Ast.rel_options) return self.overList("storage parameters in one statement", Ast.rel_options, error.StatementTooComplex);
+                if (count.* == Ast.rel_options) return self.overList("storage parameters in one statement", Ast.rel_options, error.StatementTooComplex);
                 var option: Ast.RelOption = .{ .name = try self.label() };
                 if (try self.takeSymbol(.dot)) {
                     option.space = option.name;
                     option.name = try self.label();
                 }
+                if (!values and self.isSymbol(.eq)) return error.Syntax;
                 if (try self.takeSymbol(.eq)) {
                     option.has_value = true;
                     if (self.isSymbol(.minus)) {
@@ -3906,8 +5054,8 @@ pub fn Parser(comptime config: types.Config) type {
                     option.value = .{ .start = token.start, .len = token.end - token.start };
                     try self.advance();
                 }
-                out.options[out.option_count] = option;
-                out.option_count += 1;
+                options[count.*] = option;
+                count.* += 1;
                 if (!try self.takeSymbol(.comma)) break;
             }
             try self.expectSymbol(.rparen);
@@ -3916,37 +5064,164 @@ pub fn Parser(comptime config: types.Config) type {
         /// CREATE TABLE ... AS query [WITH [NO] DATA].
         fn createAs(self: *Self, initial: Ast.CreateTable) Error!Ast.CreateTable {
             var out = initial;
-            if (!self.isWord("SELECT") and !self.isWord("WITH")) return error.UnsupportedStatement;
+            if (self.rawWord("execute")) {
+                // CREATE TABLE ... AS EXECUTE name [(args)] [WITH [NO] DATA].
+                out.as_execute_at = self.current.start;
+                try self.advance();
+                out.as_execute = try self.identifier();
+                if (try self.takeSymbol(.lparen)) {
+                    var args: ArgList = .{};
+                    try self.expressionList(&args);
+                    try self.expectSymbol(.rparen);
+                    out.as_execute_args = args.head;
+                    var item = args.head;
+                    while (item != ast.none) : (item = self.pool.nodes[item].next) out.as_execute_count += 1;
+                }
+                out.with_data = try self.withData();
+                try self.finish();
+                return out;
+            }
+            if (!self.isWord("SELECT") and !self.isWord("WITH") and !self.isWord("VALUES") and !self.isWord("TABLE") and !self.isSymbol(.lparen)) return error.UnsupportedStatement;
             out.as_query = try self.query();
             out.with_data = try self.withData();
             try self.finish();
             return out;
         }
 
-        /// FOR VALUES FROM (v) TO (v) | FOR VALUES IN (v, ...) | DEFAULT.
+        /// PARTITION OF's `( column [WITH OPTIONS] constraints | table
+        /// constraint, ... )`: column options parse as column definitions
+        /// without a type (ColumnDef.options_only).
+        fn typedElements(self: *Self, out: *Ast.CreateTable) Error!void {
+            try self.expectSymbol(.lparen);
+            var has_primary = false;
+            const sink: ConstraintSink = .{ .items = out.constraints[0..], .count = &out.constraint_count };
+            while (true) {
+                if (try self.tableConstraint()) |constraint| {
+                    if (constraint.not_null_column) |column| {
+                        if (out.not_null_count == ast.not_null_elements) return error.UnsupportedStatement;
+                        out.not_nulls[out.not_null_count] = .{ .name = constraint.name, .column = column, .no_inherit = constraint.no_inherit };
+                        out.not_null_count += 1;
+                    } else {
+                        if (constraint.kind == .primary) has_primary = true;
+                        try self.pushConstraint(sink, constraint);
+                    }
+                } else {
+                    if (out.columns.len == config.columns) return self.over(.columns, error.ColumnCapacity);
+                    self.typed_column = true;
+                    defer self.typed_column = false;
+                    const column = try self.columnDef(false, &out.invalid_definition, &has_primary, sink);
+                    try self.pool.pushColumnDef(&out.columns, &column);
+                }
+                if (!try self.takeSymbol(.comma)) break;
+            }
+            try self.expectSymbol(.rparen);
+        }
+
+        /// PARTITION BY {RANGE | LIST | HASH} (element, ...): each element
+        /// a column, `(expression)` or a function call, then an optional
+        /// COLLATE and operator class (gram.y part_params).
+        fn partitionSpec(self: *Self, out: *Ast.CreateTable) Error!void {
+            try self.expectWord("BY");
+            const spec = &out.partition;
+            spec.start = @intCast(self.tokenStart());
+            if (try self.takeWord("RANGE")) spec.strategy = .range else if (try self.takeRaw("list")) spec.strategy = .list else if (try self.takeRaw("hash")) spec.strategy = .hash else {
+                if (self.current.kind != .word and self.current.kind != .quoted_word) return error.Syntax;
+                // An unknown strategy word: the binder reports it.
+                spec.unknown = .{ .start = @intCast(self.tokenStart()), .len = @intCast(self.current.end - self.tokenStart()) };
+                spec.strategy = .range;
+                try self.advance();
+            }
+            out.partition_by = spec.strategy;
+            try self.expectSymbol(.lparen);
+            while (true) {
+                if (spec.count == Ast.partition_elements) return error.ProgramLimitExceeded;
+                var element: Ast.PartitionElement = .{ .start = @intCast(self.tokenStart()) };
+                if (try self.takeSymbol(.lparen)) {
+                    const start = self.tokenStart();
+                    element.node = try self.expression();
+                    element.expression = try self.storedSpan(start);
+                    try self.expectSymbol(.rparen);
+                } else if (self.current.kind == .word and (try self.peek()).kind == .symbol and (try self.peek()).symbol == .lparen) {
+                    const start = self.tokenStart();
+                    self.b_expr = true;
+                    defer self.b_expr = false;
+                    element.node = try self.expression();
+                    element.expression = try self.storedSpan(start);
+                } else element.column = try self.identifier();
+                if (self.rawWord("collate")) {
+                    try self.advance();
+                    element.collation = try self.collationName();
+                }
+                if (!self.isSymbol(.comma) and !self.isSymbol(.rparen)) {
+                    var name = try self.identifier();
+                    if (try self.takeSymbol(.dot)) {
+                        element.opclass_schema = name;
+                        name = try self.identifier();
+                    }
+                    element.opclass = name;
+                }
+                spec.elements[spec.count] = element;
+                spec.count += 1;
+                if (!try self.takeSymbol(.comma)) break;
+            }
+            try self.expectSymbol(.rparen);
+        }
+
+        /// FOR VALUES FROM (datum, ...) TO (datum, ...) | IN (v, ...) |
+        /// WITH (MODULUS m, REMAINDER r), or DEFAULT.
         fn partitionBound(self: *Self, out: *Ast.PartitionBound) Error!void {
+            out.start = @intCast(self.tokenStart());
             if (try self.takeWord("DEFAULT")) {
                 out.kind = .default;
                 return;
             }
             try self.expectWord("FOR");
             try self.expectWord("VALUES");
+            out.start = @intCast(self.tokenStart());
             if (try self.takeWord("FROM")) {
                 out.kind = .range;
-                for (0..2) |position| {
-                    if (position == 1) try self.expectWord("TO");
+                for (0..2) |side| {
+                    if (side == 1) try self.expectWord("TO");
                     try self.expectSymbol(.lparen);
-                    if (try self.takeWord("MINVALUE")) {
-                        out.minvalue = true;
-                        out.values[position] = none;
-                    } else if (try self.takeWord("MAXVALUE")) {
-                        out.maxvalue = true;
-                        out.values[position] = none;
-                    } else out.values[position] = try self.expression();
-                    if (self.isSymbol(.comma)) return error.UnsupportedStatement;
+                    while (true) {
+                        if (out.count == out.values.len) return self.overList("values in one partition bound", out.values.len, error.ColumnCapacity);
+                        out.starts[out.count] = @intCast(self.tokenStart());
+                        if (self.rawWord("minvalue") and self.boundWordEnds()) {
+                            try self.advance();
+                            out.kinds[out.count] = 1;
+                        } else if (self.rawWord("maxvalue") and self.boundWordEnds()) {
+                            try self.advance();
+                            out.kinds[out.count] = 2;
+                        } else out.values[out.count] = try self.expression();
+                        out.count += 1;
+                        if (!try self.takeSymbol(.comma)) break;
+                    }
                     try self.expectSymbol(.rparen);
+                    if (side == 0) out.lower_count = out.count;
                 }
-                out.count = 2;
+                return;
+            }
+            if (try self.takeWord("WITH")) {
+                out.kind = .hash;
+                try self.expectSymbol(.lparen);
+                while (true) {
+                    const name_start = self.tokenStart();
+                    if (self.current.kind != .word and self.current.kind != .quoted_word) return error.Syntax;
+                    const span: ast.Span = .{ .start = @intCast(name_start), .len = @intCast(self.current.end - name_start) };
+                    const is_modulus = self.rawWord("modulus");
+                    const is_remainder = self.rawWord("remainder");
+                    try self.advance();
+                    const number = try self.signedInteger();
+                    if (is_modulus) {
+                        if (out.modulus != null and out.duplicate_option.len == 0) out.duplicate_option = span;
+                        out.modulus = number;
+                    } else if (is_remainder) {
+                        if (out.remainder != null and out.duplicate_option.len == 0) out.duplicate_option = span;
+                        out.remainder = number;
+                    } else if (out.bad_option.len == 0) out.bad_option = span;
+                    if (!try self.takeSymbol(.comma)) break;
+                }
+                try self.expectSymbol(.rparen);
                 return;
             }
             try self.expectWord("IN");
@@ -3954,11 +5229,19 @@ pub fn Parser(comptime config: types.Config) type {
             try self.expectSymbol(.lparen);
             while (true) {
                 if (out.count == out.values.len) return self.overList("values in one partition's IN list", out.values.len, error.ColumnCapacity);
+                out.starts[out.count] = @intCast(self.tokenStart());
                 out.values[out.count] = try self.expression();
                 out.count += 1;
                 if (!try self.takeSymbol(.comma)) break;
             }
             try self.expectSymbol(.rparen);
+        }
+
+        /// MINVALUE / MAXVALUE stand alone as a range datum (not a column
+        /// or function named so).
+        fn boundWordEnds(self: *Self) bool {
+            const next = self.peek() catch return false;
+            return next.kind == .symbol and (next.symbol == .comma or next.symbol == .rparen);
         }
 
         fn insert(self: *Self) Error!Ast.Insert {
@@ -4040,9 +5323,10 @@ pub fn Parser(comptime config: types.Config) type {
                     if (self.mode != .standard or !try self.takeSymbol(.comma)) break;
                 }
             }
+            const on_at = self.tokenStart();
             if (self.mode == .standard and try self.takeWord("ON")) {
                 try self.expectWord("CONFLICT");
-                var conflict: Ast.OnConflict = .{};
+                var conflict: Ast.OnConflict = .{ .at = @intCast(on_at) };
                 if (try self.takeSymbol(.lparen)) {
                     while (true) {
                         if (conflict.columns.len + conflict.expressions.len == config.columns) return self.over(.columns, error.ColumnCapacity);
@@ -4054,7 +5338,18 @@ pub fn Parser(comptime config: types.Config) type {
                             try self.pool.pushNodeList(&conflict.expressions, try self.expression());
                         } else {
                             try self.pool.pushName(&conflict.columns, try self.identifier(), 0);
+                            // `column COLLATE name`: the element's collation.
+                            if (self.rawWord("collate")) {
+                                try self.advance();
+                                _ = try self.collationName();
+                            }
                         }
+                        // An operator class (`fruit text_pattern_ops`).
+                        // PostgreSQL's inference only narrows the matching
+                        // unique indexes by collation and operator class;
+                        // both are read and every index keyed on the
+                        // elements stays a candidate.
+                        if (self.current.kind == .word and !self.isSymbol(.comma) and !self.isSymbol(.rparen)) _ = try self.qualifiedName();
                         if (!try self.takeSymbol(.comma)) break;
                     }
                     try self.expectSymbol(.rparen);
@@ -4169,7 +5464,16 @@ pub fn Parser(comptime config: types.Config) type {
         /// stay on the simple path (`.select`); the rest use the general
         /// query engine (`.query`).
         fn topQueryInto(self: *Self, dest: *Ast.Statement) Error!void {
+            self.into_depth = self.recursion + 1;
             const top = try self.query();
+            self.into_depth = 0;
+            if (self.into_target) |into| {
+                // SELECT ... INTO: CREATE TABLE name AS the query.
+                if (self.with_dml != none) return error.Syntax;
+                try self.finish();
+                dest.* = .{ .create_table = .{ .schema = into.reference.schema, .name = into.reference.name, .temporary = into.temporary, .as_query = top } };
+                return;
+            }
             if (self.with_dml != none) {
                 const with = self.with_dml;
                 self.with_dml = none;
@@ -4184,6 +5488,35 @@ pub fn Parser(comptime config: types.Config) type {
             dest.* = .{ .query = top };
         }
 
+        /// `(name type, ...)` after a ROWS FROM function's AS: column
+        /// alias nodes marked `boolean`, the type in cast_type / typmod (a
+        /// composite type named in `qualifier`, marked `star`), as the
+        /// FROM item's own column definition list.
+        fn columnDefinitionList(self: *Self) Error!u16 {
+            try self.expectSymbol(.lparen);
+            var head: u16 = none;
+            var last: u16 = none;
+            while (true) {
+                const node = try self.pool.add(.{ .kind = .column, .name = try self.columnAlias(), .boolean = true });
+                if (typeWord(self.current) or try self.catalogTypeAhead()) {
+                    const spec = try self.typeName();
+                    self.pool.nodes[node].cast_type = spec.ty;
+                    self.pool.nodes[node].typmod = spec.typmod;
+                } else {
+                    const named = try self.qualifiedName();
+                    if (named.schema != null or self.isSymbol(.lbracket)) return error.UnsupportedStatement;
+                    self.pool.nodes[node].qualifier = named.name;
+                    self.pool.nodes[node].star = true;
+                    self.pool.nodes[node].cast_type = .unknown;
+                }
+                if (last == none) head = node else self.pool.nodes[last].next = node;
+                last = node;
+                if (!try self.takeSymbol(.comma)) break;
+            }
+            try self.expectSymbol(.rparen);
+            return head;
+        }
+
         /// The data-modifying statement after a top-level WITH list (B12
         /// wave 7): its CTEs are visible to the statement's FROM / USING
         /// items and subqueries; an INSERT ... SELECT's query takes them.
@@ -4191,7 +5524,9 @@ pub fn Parser(comptime config: types.Config) type {
             if (try self.takeWord("INSERT")) {
                 var out = try self.insert();
                 const block = &self.pool.queries[with];
-                for (block.ctes[0..block.cte_count]) |*cte| if (cte.dml != .none) return error.UnsupportedStatement;
+                // Data-modifying entries run before an INSERT ... SELECT
+                // reads them (its query carries the WITH list).
+                if (out.query == none) for (block.ctes[0..block.cte_count]) |*cte| if (cte.dml != .none) return error.UnsupportedStatement;
                 if (out.query != none) {
                     const target = &self.pool.queries[out.query];
                     if (target.cte_count + block.cte_count > config.ctes) {
@@ -4218,6 +5553,13 @@ pub fn Parser(comptime config: types.Config) type {
                 var out = try self.delete();
                 out.with = with;
                 dest.* = .{ .delete = out };
+                return;
+            }
+            if (self.rawWord("merge")) {
+                try self.advance();
+                var out = try self.merge();
+                out.with = with;
+                dest.* = .{ .merge = out };
                 return;
             }
             return error.Syntax;
@@ -4265,13 +5607,13 @@ pub fn Parser(comptime config: types.Config) type {
                         cte.materialized = 2;
                     }
                     try self.expectSymbol(.lparen);
-                    if (self.mode == .standard and (self.isWord("INSERT") or self.isWord("UPDATE") or self.isWord("DELETE"))) {
+                    if (self.mode == .standard and (self.isWord("INSERT") or self.isWord("UPDATE") or self.isWord("DELETE") or self.rawWord("merge"))) {
                         // Data-modifying WITH entry (B11): checked here, bound
                         // again from its offset. PostgreSQL: only at the top
                         // level of the statement (0A000).
-                        if (self.recursion != 1) return error.UnsupportedStatement;
+                        cte.dml_nested = self.recursion != 1;
                         cte.dml_start = self.tokenStart();
-                        cte.dml = if (self.isWord("INSERT")) .insert else if (self.isWord("UPDATE")) .update else .delete;
+                        cte.dml = if (self.isWord("INSERT")) .insert else if (self.isWord("UPDATE")) .update else if (self.isWord("DELETE")) .delete else .merge;
                         try self.advance();
                         self.nested += 1;
                         defer self.nested -= 1;
@@ -4279,6 +5621,7 @@ pub fn Parser(comptime config: types.Config) type {
                             .insert => _ = try self.insert(),
                             .update => _ = try self.update(),
                             .delete => _ = try self.delete(),
+                            .merge => _ = try self.merge(),
                             .none => return error.Syntax,
                         }
                         self.pool.complex = true;
@@ -4291,7 +5634,7 @@ pub fn Parser(comptime config: types.Config) type {
                 }
                 // WITH ... INSERT / UPDATE / DELETE at the top level (B12
                 // wave 7): topQuery parses the statement.
-                if (self.recursion == 1 and self.with_dml == none and (self.isWord("INSERT") or self.isWord("UPDATE") or self.isWord("DELETE"))) {
+                if (self.recursion == 1 and self.with_dml == none and (self.isWord("INSERT") or self.isWord("UPDATE") or self.isWord("DELETE") or self.rawWord("merge"))) {
                     const with = try self.pool.newQuery();
                     const block = &self.pool.queries[with];
                     block.ctes = try self.pool.cteRun(cte_slots[0..cte_count]);
@@ -4315,8 +5658,14 @@ pub fn Parser(comptime config: types.Config) type {
                 try self.expectWord("BY");
                 while (true) {
                     if (block.order_count == config.list_keys) return self.over(.list_keys, error.ColumnCapacity);
+                    const key_start = self.pool.len;
                     var key: Ast.OrderKey = .{ .expr = try self.expression() };
-                    if (try self.takeWord("DESC")) key.descending = true else _ = try self.takeWord("ASC");
+                    // A set-returning call in ORDER BY (a ProjectSet
+                    // target): the query engine runs it.
+                    if (self.mode == .standard and self.tokens.dialect == .postgres and !self.pool.complex and self.setCallParsed(key_start)) self.pool.complex = true;
+                    if (!try self.orderUsing(&key)) {
+                        if (try self.takeWord("DESC")) key.descending = true else _ = try self.takeWord("ASC");
+                    }
                     if (try self.takeWord("NULLS")) {
                         if (try self.takeWord("FIRST")) key.nulls_first = true else if (try self.takeWord("LAST")) key.nulls_first = false else return error.Syntax;
                     } else if (has_core_limit) {
@@ -4336,18 +5685,28 @@ pub fn Parser(comptime config: types.Config) type {
             if ((inner_limit and (self.isWord("LIMIT") or self.isWord("FETCH"))) or (inner_offset and self.isWord("OFFSET"))) return error.Syntax;
             try self.limitClauses(block, &limited, &offset_seen, has_core_limit);
             // PostgreSQL: WITH TIES cannot be specified without ORDER BY (42601).
-            if (block.with_ties and block.order_count == 0) return error.Syntax;
+            if (block.with_ties and block.order_count == 0) return self.tiesWithoutOrder();
             if (self.mode == .standard and self.isWord("FOR")) {
                 // Every locking clause (B12 wave 7, ddl-compat):
                 // FOR strength [OF name, ...] [NOWAIT | SKIP LOCKED] ...;
                 // LIMIT / OFFSET / FETCH may follow them (PostgreSQL's
                 // for_locking_clause opt_select_limit).
-                if (block.set_op != .none) return error.Syntax;
+                // On a set operation the binder reports PostgreSQL's 0A000
+                // (or, in a recursive query, checkWellFormedRecursion's).
                 while (try self.takeWord("FOR")) try self.lockingClause(block);
                 if (!limited and !offset_seen) try self.limitClauses(block, &limited, &offset_seen, has_core_limit);
-                if (block.with_ties and block.order_count == 0) return error.Syntax;
+                if (block.with_ties and block.order_count == 0) return self.tiesWithoutOrder();
+                // insertSelectOptions (gram.y).
+                if (block.with_ties and (block.lock.wait == .skip_locked or block.lock.all_wait == .skip_locked))
+                    return self.syntaxMessage(self.ties_at, "SKIP LOCKED and WITH TIES options cannot be used together", .{});
             }
             return top;
+        }
+
+        pub const unknown_sample_method: u8 = 0xff;
+
+        fn tiesWithoutOrder(self: *Self) Error {
+            return self.syntaxMessage(self.ties_at, "WITH TIES cannot be specified without ORDER BY clause", .{});
         }
 
         /// LIMIT / OFFSET / FETCH of a query block (either order, each once).
@@ -4387,7 +5746,9 @@ pub fn Parser(comptime config: types.Config) type {
                     if (self.current.kind == .integer or self.isSymbol(.minus) or self.isSymbol(.lparen) or self.current.kind == .decimal or
                         (self.mode == .standard and (self.current.kind == .parameter or self.isWord("NULL")))) try self.countClause(&block.limit, &block.negative_limit, &block.limit_expr);
                     if (!(try self.takeWord("ROW"))) try self.expectWord("ROWS");
-                    if (self.mode == .standard and try self.takeWord("WITH")) {
+                    if (self.mode == .standard and self.isWord("WITH")) {
+                        self.ties_at = self.tokenStart();
+                        try self.advance();
                         try self.expectWord("TIES");
                         block.with_ties = true;
                         self.pool.complex = true;
@@ -4465,6 +5826,7 @@ pub fn Parser(comptime config: types.Config) type {
         /// after a WITH entry (B11). Columns are name-only nodes.
         fn searchCycle(self: *Self, cte: *Ast.Cte) Error!void {
             if (self.rawWord("search")) {
+                cte.search.location = @intCast(self.current.start);
                 try self.advance();
                 if (self.rawWord("breadth")) {
                     cte.search.breadth = true;
@@ -4478,6 +5840,7 @@ pub fn Parser(comptime config: types.Config) type {
                 cte.search.present = true;
             }
             if (self.isWord("CYCLE")) {
+                cte.cycle.location = @intCast(self.current.start);
                 try self.advance();
                 cte.cycle.columns = try self.nameList();
                 try self.expectWord("SET");
@@ -4586,6 +5949,67 @@ pub fn Parser(comptime config: types.Config) type {
         const max_paren_lookahead: usize = 64;
 
         /// A token that starts a query block: SELECT, WITH, VALUES, TABLE.
+        /// At `(`: a select_with_parens that a set operation or a query
+        /// clause continues (`((SELECT 2) UNION SELECT 2)`), so the
+        /// enclosing parentheses hold a query, not an expression.
+        fn parenthesizedQueryAhead(self: *Self) Error!bool {
+            const saved_tokens = self.tokens;
+            const saved_current = self.current;
+            const saved_peeked = self.peeked;
+            const saved_after = self.after_peek;
+            const saved_has = self.has_peek;
+            defer {
+                self.tokens = saved_tokens;
+                self.current = saved_current;
+                self.peeked = saved_peeked;
+                self.after_peek = saved_after;
+                self.has_peek = saved_has;
+            }
+            var depth: usize = 0;
+            while (self.isSymbol(.lparen)) {
+                depth += 1;
+                self.advance() catch return false;
+            }
+            if (!self.queryWord()) return false;
+            while (depth != 0) {
+                if (self.current.kind == .end) return false;
+                if (self.isSymbol(.lparen)) depth += 1 else if (self.isSymbol(.rparen)) depth -= 1;
+                self.advance() catch return false;
+            }
+            return self.isWord("UNION") or self.isWord("INTERSECT") or self.isWord("EXCEPT") or self.isWord("ORDER") or
+                self.isWord("LIMIT") or self.isWord("OFFSET") or self.isWord("FETCH");
+        }
+
+        /// `((SELECT ...))` closing right after: a select_with_parens, not
+        /// an a_expr such as `(SELECT ...)::text[]` (ANY's argument).
+        fn parenthesizedQueryOnly(self: *Self) Error!bool {
+            const saved_tokens = self.tokens;
+            const saved_current = self.current;
+            const saved_peeked = self.peeked;
+            const saved_after = self.after_peek;
+            const saved_has = self.has_peek;
+            defer {
+                self.tokens = saved_tokens;
+                self.current = saved_current;
+                self.peeked = saved_peeked;
+                self.after_peek = saved_after;
+                self.has_peek = saved_has;
+            }
+            var depth: usize = 0;
+            while (self.isSymbol(.lparen)) {
+                depth += 1;
+                self.advance() catch return false;
+            }
+            if (!self.queryWord()) return false;
+            while (depth != 0) {
+                if (self.current.kind == .end) return false;
+                if (self.isSymbol(.lparen)) depth += 1 else if (self.isSymbol(.rparen)) depth -= 1;
+                self.advance() catch return false;
+            }
+            return self.isSymbol(.rparen) or self.isWord("UNION") or self.isWord("INTERSECT") or self.isWord("EXCEPT") or
+                self.isWord("ORDER") or self.isWord("LIMIT") or self.isWord("OFFSET") or self.isWord("FETCH");
+        }
+
         fn queryWord(self: *const Self) bool {
             return self.isWord("SELECT") or (self.mode == .standard and (self.isWord("WITH") or self.isWord("VALUES") or self.isWord("TABLE")));
         }
@@ -4876,7 +6300,11 @@ pub fn Parser(comptime config: types.Config) type {
                 }
             }
             var star = false;
-            while (true) {
+            // An empty target list (PostgreSQL's opt_target_list): a
+            // zero-column row per input row. gram.y: DISTINCT needs targets.
+            const no_targets = self.mode == .standard and self.tokens.dialect == .postgres and !out.distinct and self.emptyTargetList();
+            if (no_targets) self.pool.complex = true;
+            while (!no_targets) {
                 if (out.count == types.projectionColumns(config)) return self.over(.projection_columns, error.ColumnCapacity);
                 if (out.count == config.columns) self.pool.complex = true;
                 var target: Ast.Target = .{};
@@ -4909,6 +6337,7 @@ pub fn Parser(comptime config: types.Config) type {
                 try self.pool.pushTarget(out, target);
                 if (!try self.takeSymbol(.comma)) break;
             }
+            if (self.mode == .standard and self.tokens.dialect == .postgres and self.isWord("INTO")) try self.selectInto();
             if (try self.takeWord("FROM")) {
                 try self.fromList(out);
             } else if (star) return error.Syntax;
@@ -4934,6 +6363,16 @@ pub fn Parser(comptime config: types.Config) type {
                 }
             }
             return index;
+        }
+
+        /// The token after SELECT [ALL | DISTINCT] ends an empty target list.
+        fn emptyTargetList(self: *const Self) bool {
+            if (self.current.kind == .end) return true;
+            if (self.isSymbol(.semicolon) or self.isSymbol(.rparen)) return true;
+            inline for (.{ "FROM", "WHERE", "GROUP", "HAVING", "WINDOW", "UNION", "INTERSECT", "EXCEPT", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "INTO", "RETURNING" }) |word| {
+                if (self.isWord(word)) return true;
+            }
+            return false;
         }
 
         fn fromList(self: *Self, out: *Ast.Select) Error!void {
@@ -5011,7 +6450,7 @@ pub fn Parser(comptime config: types.Config) type {
                 inner.item_count = count;
                 try self.pool.pushTarget(inner, .{ .star = true });
                 out.item_count = start;
-                var item: Ast.FromItem = .{ .join = kind, .query = index, .lateral = true };
+                var item: Ast.FromItem = .{ .join = kind, .query = index, .lateral = true, .join_alias = true };
                 try self.itemAliases(&item);
                 out.items[start] = item;
                 out.item_count = start + 1;
@@ -5135,6 +6574,61 @@ pub fn Parser(comptime config: types.Config) type {
                 item.query = try self.query();
                 try self.expectSymbol(.rparen);
                 self.pool.complex = true;
+            } else if (self.mode == .standard and self.isWord("ROWS") and wordIs(self.source, try self.peek(), "from")) {
+                // ROWS FROM (f(...)) [WITH ORDINALITY] (round 2, routines
+                // lane): one function is that function in FROM. Several
+                // zip their rows (nodeFunctionscan), which is not run here.
+                try self.advance();
+                try self.advance();
+                try self.expectSymbol(.lparen);
+                item.name = try self.identifier();
+                if (try self.takeSymbol(.dot)) {
+                    item.schema = item.name;
+                    item.name = try self.identifier();
+                }
+                if (!self.isSymbol(.lparen)) return error.Syntax;
+                item.function = try self.functionCall(item.name);
+                if (item.schema) |schema| if (self.tokens.dialect == .postgres and self.pool.nodes[item.function].kind == .function and self.pool.nodes[item.function].qualifier.len == 0) {
+                    self.pool.nodes[item.function].qualifier = schema;
+                };
+                // `f() AS (name type, ...)`: the function's column
+                // definition list; one function takes it as the item's.
+                if (self.isWord("AS")) {
+                    try self.advance();
+                    item.column_aliases = try self.columnDefinitionList();
+                }
+                // Several functions: the calls chain through `next`
+                // (binder bindRowsFrom zips their rows); each call's own
+                // column definition list is in its `a` (round 16).
+                var last = item.function;
+                while (try self.takeSymbol(.comma)) {
+                    if (item.column_aliases != none) {
+                        self.pool.nodes[item.function].a = item.column_aliases;
+                        item.column_aliases = none;
+                    }
+                    var name = try self.identifier();
+                    var qualifier: ?ast.Ident = null;
+                    if (try self.takeSymbol(.dot)) {
+                        qualifier = name;
+                        name = try self.identifier();
+                    }
+                    if (!self.isSymbol(.lparen)) return error.Syntax;
+                    const call = try self.functionCall(name);
+                    if (qualifier) |schema| self.pool.nodes[call].qualifier = schema;
+                    self.pool.nodes[last].next = call;
+                    last = call;
+                    if (self.isWord("AS")) {
+                        try self.advance();
+                        self.pool.nodes[call].a = try self.columnDefinitionList();
+                    }
+                }
+                try self.expectSymbol(.rparen);
+                self.pool.complex = true;
+                if (self.isWord("WITH") and wordIs(self.source, try self.peek(), "ordinality")) {
+                    try self.advance();
+                    try self.advance();
+                    item.ordinality = true;
+                }
             } else {
                 if (self.mode == .standard and try self.takeWord("ONLY")) item.only = true;
                 // ONLY (name): the parenthesized form (S111, ddl-dml).
@@ -5149,7 +6643,17 @@ pub fn Parser(comptime config: types.Config) type {
                 // A function call in FROM (B11), implicitly LATERAL, with
                 // optional WITH ORDINALITY.
                 if (self.mode == .standard and !item.only and self.isSymbol(.lparen)) {
-                    item.function = if (item.schema == null and !item.name.quoted and types.keyword(item.name.span.slice(self.source), "json_table")) try self.jsonTable(item.name) else if (item.schema == null and !item.name.quoted and types.keyword(item.name.span.slice(self.source), "xmltable")) try self.xmlTable(item.name) else try self.functionCall(item.name);
+                    item.function = if (item.schema == null and !item.name.quoted and types.keyword(item.name.span.slice(self.source), "json_table")) try self.jsonTable(item.name) else if (item.schema == null and !item.name.quoted and types.keyword(item.name.span.slice(self.source), "xmltable")) try self.xmlTable(item.name) else blk: {
+                        self.from_call = true;
+                        const call = try self.functionCall(item.name);
+                        // `schema.f(...)`: the call names its schema, as
+                        // in an expression (a stored view's qualified call,
+                        // pg_temp.f()).
+                        if (item.schema) |schema| if (self.tokens.dialect == .postgres and self.pool.nodes[call].kind == .function and self.pool.nodes[call].qualifier.len == 0) {
+                            self.pool.nodes[call].qualifier = schema;
+                        };
+                        break :blk call;
+                    };
                     self.pool.complex = true;
                     if (self.isWord("WITH") and wordIs(self.source, try self.peek(), "ordinality")) {
                         try self.advance();
@@ -5161,9 +6665,21 @@ pub fn Parser(comptime config: types.Config) type {
                     if (self.mode == .standard and !item.only) _ = try self.takeSymbol(.star);
                 }
             }
-            item.alias = if (self.mode == .standard and self.rawWord("tablesample")) null else try self.bareAlias();
+            // `AS (name type, ...)`: a column definition list with no
+            // alias (a function returning record keeps its own name).
+            var coldefs_only = false;
+            if (self.mode == .standard and item.function != none and self.isWord("AS") and blk: {
+                const after = try self.peek();
+                break :blk after.kind == .symbol and after.symbol == .lparen;
+            }) {
+                try self.advance();
+                coldefs_only = true;
+            }
+            item.alias = if (coldefs_only or (self.mode == .standard and self.rawWord("tablesample"))) null else try self.bareAlias();
             // `alias (column, ...)`: column aliases (B11).
-            if (self.mode == .standard and item.alias != null and self.isSymbol(.lparen)) {
+            if (self.mode == .standard and (item.alias != null or coldefs_only) and self.isSymbol(.lparen)) {
+                // ROWS FROM's own definition list and outer aliases.
+                if (item.column_aliases != none) return error.UnsupportedStatement;
                 try self.advance();
                 var last: u16 = none;
                 while (true) {
@@ -5173,9 +6689,20 @@ pub fn Parser(comptime config: types.Config) type {
                     // lane: jsonb_to_record): `boolean` marks it, the type
                     // is in cast_type / typmod.
                     if (item.function != none and !self.isSymbol(.comma) and !self.isSymbol(.rparen)) {
-                        const spec = try self.typeName();
-                        self.pool.nodes[node].cast_type = spec.ty;
-                        self.pool.nodes[node].typmod = spec.typmod;
+                        if (typeWord(self.current) or try self.catalogTypeAhead()) {
+                            const spec = try self.typeName();
+                            self.pool.nodes[node].cast_type = spec.ty;
+                            self.pool.nodes[node].typmod = spec.typmod;
+                        } else {
+                            // A user type (a composite type): `qualifier`
+                            // names it, `star` marks it; the binder
+                            // resolves it.
+                            const named = try self.qualifiedName();
+                            if (named.schema != null or self.isSymbol(.lbracket)) return error.UnsupportedStatement;
+                            self.pool.nodes[node].qualifier = named.name;
+                            self.pool.nodes[node].star = true;
+                            self.pool.nodes[node].cast_type = .unknown;
+                        }
                         self.pool.nodes[node].boolean = true;
                     }
                     if (last == none) item.column_aliases = node else self.pool.nodes[last].next = node;
@@ -5194,13 +6721,15 @@ pub fn Parser(comptime config: types.Config) type {
                 } else if (self.isWord("SYSTEM") or self.rawWord("system")) {
                     item.sample_method = 2;
                 } else {
-                    _ = try self.identifier();
-                    // PostgreSQL: tablesample method does not exist (42704).
-                    return error.UndefinedObject;
+                    // An unknown method: the binder reports it (42704, at
+                    // its name, kept as the argument list's name).
+                    item.sample_method = unknown_sample_method;
                 }
+                const method: ast.Ident = if (item.sample_method == unknown_sample_method) try self.identCurrent() else .{};
                 try self.advance();
                 // The argument list; the binder checks the count (2202H).
                 item.sample_percent = try self.arguments(.function, false);
+                if (item.sample_method == unknown_sample_method) self.pool.nodes[item.sample_percent].name = method;
                 if (try self.takeWord("REPEATABLE")) {
                     try self.expectSymbol(.lparen);
                     item.sample_seed = try self.expression();
@@ -5294,11 +6823,24 @@ pub fn Parser(comptime config: types.Config) type {
                 return self.pool.pushAssignment(items, .{ .column = column, .value = value, .indirection = indirection });
             }
             try self.advance();
-            // The target columns, kept in the statement's name list.
+            // The target columns, kept in the statement's name list; a
+            // subscripted one (`f2[1]`) assigns through array_set.
             var names: ast.Run = .{};
+            var targets: MultiTargets = .{};
             while (true) {
                 if (names.len == config.columns) return error.DuplicateColumn;
-                try self.pool.pushName(&names, try self.identifier(), 0);
+                const ident = try self.identifier();
+                if (self.mode == .standard and self.isSymbol(.lbracket)) {
+                    if (targets.count == targets.trees.len) return error.UnsupportedStatement;
+                    const base = try self.pool.add(.{ .kind = .column, .name = ident });
+                    const tree = try self.subscriptTail(base);
+                    if (self.pool.nodes[tree].kind != .function or self.pool.nodes[tree].b != base) return error.UnsupportedStatement;
+                    targets.positions[targets.count] = @intCast(names.len);
+                    targets.trees[targets.count] = tree;
+                    targets.bases[targets.count] = base;
+                    targets.count += 1;
+                }
+                try self.pool.pushName(&names, ident, 0);
                 if (!try self.takeSymbol(.comma)) break;
             }
             const width: usize = names.len;
@@ -5329,7 +6871,7 @@ pub fn Parser(comptime config: types.Config) type {
                     self.pool.complex = true;
                     if (items.len == config.columns) return error.DuplicateColumn;
                     const node = try self.pool.add(.{ .kind = .scalar_subquery, .integer = query_index, .boolean = true, .column = @intCast(index), .relation = @intCast(width) });
-                    try self.pool.pushAssignment(items, .{ .column = column, .value = node });
+                    try self.pool.pushAssignment(items, .{ .column = column, .value = try self.subscriptedTarget(&targets, index, node) });
                 }
                 return;
             }
@@ -5341,9 +6883,62 @@ pub fn Parser(comptime config: types.Config) type {
                 if (index != 0) try self.expectSymbol(.comma);
                 if (items.len == config.columns) return error.DuplicateColumn;
                 const value = try self.valueItem();
-                try self.pool.pushAssignment(items, .{ .column = column, .value = value });
+                if (index == 0 and width > 1 and self.isSymbol(.rparen)) {
+                    if (targets.count != 0) return error.UnsupportedStatement;
+                    return self.singleSourceSet(items, names, row, value);
+                }
+                try self.pool.pushAssignment(items, .{ .column = column, .value = try self.subscriptedTarget(&targets, index, value) });
             }
             try self.expectSymbol(.rparen);
+        }
+
+        /// The subscripted targets of a multiple-column SET list.
+        const MultiTargets = struct {
+            positions: [8]u16 = undefined,
+            trees: [8]u16 = undefined,
+            bases: [8]u16 = undefined,
+            count: usize = 0,
+        };
+
+        /// Target `index`'s value: as written, or array_set over the
+        /// column when the target is subscripted (as subscriptedSetItem).
+        fn subscriptedTarget(self: *Self, targets: *const MultiTargets, index: usize, value: u16) Error!u16 {
+            for (0..targets.count) |at| {
+                if (targets.positions[at] != index) continue;
+                if (self.pool.nodes[value].kind == .default_value) return error.UnsupportedStatement;
+                const tree = targets.trees[at];
+                const base = targets.bases[at];
+                self.pool.nodes[tree].func = .array_set;
+                self.pool.nodes[value].next = self.pool.nodes[base].next;
+                self.pool.nodes[base].next = value;
+                try self.pool.raise(tree, value);
+                return tree;
+            }
+            return value;
+        }
+
+        /// `(a, b) = ROW(v.*)`: the star's fields by position, one per
+        /// column (transformMultiAssignRef over the expanded RowExpr).
+        /// `(a, b) = (expr)` is no RowExpr: a field_select marked
+        /// `boolean` the binder refuses with PostgreSQL's 42601.
+        fn singleSourceSet(self: *Self, items: *ast.Run, names: ast.Run, row: bool, value: u16) Error!void {
+            try self.expectSymbol(.rparen);
+            const source = self.pool.nodes[value];
+            if (!row) {
+                const marker = try self.pool.add(.{ .kind = .field_select, .a = value, .boolean = true });
+                try self.pool.raise(marker, value);
+                return self.pool.pushAssignment(items, .{ .column = self.pool.names[names.start], .value = marker });
+            }
+            if (source.kind != .column or !source.star) return error.Syntax;
+            for (0..names.len) |index| {
+                if (index != 0 and items.len == config.columns) return error.DuplicateColumn;
+                const base = if (index == 0) value else try self.pool.add(.{ .kind = .column, .star = true, .qualifier = source.qualifier });
+                const record = try self.pool.add(.{ .kind = .row_constructor, .b = base });
+                try self.pool.raise(record, base);
+                const field = try self.pool.add(.{ .kind = .field_select, .a = record, .integer = @intCast(index) });
+                try self.pool.raise(field, record);
+                try self.pool.pushAssignment(items, .{ .column = self.pool.names[names.start + index], .value = field });
+            }
         }
 
         /// `column[...] = value` (B11 wave 4): the column becomes
@@ -5383,9 +6978,10 @@ pub fn Parser(comptime config: types.Config) type {
             if (try self.takeWord("AS")) {
                 attribute_name = if (self.current.kind == .quoted_word) try self.identifier() else try self.label();
             } else {
+                // An unnamed value that is not a column reference keeps an
+                // empty name: the binder reports it (42601).
                 const n = self.pool.nodes[value_node];
-                if (n.kind != .column) return error.Syntax;
-                attribute_name = n.name;
+                if (n.kind == .column) attribute_name = n.name;
             }
             const node = try self.pool.add(.{ .kind = .function, .func = .xml_attribute, .name = attribute_name, .b = value_node });
             try self.pool.raise(node, value_node);
@@ -5714,9 +7310,11 @@ pub fn Parser(comptime config: types.Config) type {
         fn comparison(self: *Self) Error!u16 {
             var left = try self.pattern();
             while (self.comparisonOp()) |op| {
+                // The operator's offset (+1) for op_error's position.
+                const op_at = self.current.start + 1;
                 try self.advance();
                 if (self.hasQuantifier()) {
-                    left = try self.quantified(left, op);
+                    left = try self.quantified(left, op, op_at);
                     left = try self.otherTail(left);
                     left = try self.patternTail(left);
                     continue;
@@ -5724,7 +7322,7 @@ pub fn Parser(comptime config: types.Config) type {
                 const right = try self.pattern();
                 // Ordinary comparisons are non-associative in PostgreSQL.
                 if (self.comparisonOp() != null) return error.Syntax;
-                return self.pool.add(.{ .kind = .binary, .op = op, .a = left, .b = right });
+                return self.pool.add(.{ .kind = .binary, .op = op, .a = left, .b = right, .text = .{ .start = op_at, .end = 0, .len = 0 } });
             }
             return left;
         }
@@ -5733,21 +7331,28 @@ pub fn Parser(comptime config: types.Config) type {
             return self.mode == .standard and (self.isWord("ANY") or self.isWord("SOME") or self.isWord("ALL"));
         }
 
-        fn quantified(self: *Self, left: u16, op: ast.Op) Error!u16 {
+        /// `op_at`: the operator's offset + 1 (0 none), the sublink's
+        /// location (gram.y's @2) for make_scalar_array_op's errors.
+        fn quantified(self: *Self, left: u16, op: ast.Op, op_at: usize) Error!u16 {
             const all = self.isWord("ALL");
             try self.advance();
             try self.expectSymbol(.lparen);
-            const comparison_op = if (all) oppositeComparison(op) else op;
+            // A non-comparison operator (`a @@ ANY (array)`) has no
+            // opposite: `symmetric` marks it, and ALL is evaluated as is.
+            const generic = !comparisonOperator(op);
+            const comparison_op = if (all and !generic) oppositeComparison(op) else op;
             var value: u16 = undefined;
-            if (self.isWord("SELECT") or self.isWord("WITH") or self.isSymbol(.lparen)) {
+            if (self.isWord("SELECT") or self.isWord("WITH") or self.isWord("VALUES") or self.isWord("TABLE") or (self.isSymbol(.lparen) and try self.parenthesizedQueryOnly())) {
                 const inner = try self.query();
                 try self.expectSymbol(.rparen);
                 self.pool.complex = true;
-                value = try self.pool.add(.{ .kind = .in_subquery, .op = comparison_op, .negated = all, .a = left, .integer = inner });
+                const at: usize = if (op_at != 0) op_at - 1 else 0;
+                value = try self.pool.add(.{ .kind = .in_subquery, .op = comparison_op, .negated = all, .a = left, .integer = inner, .text = .{ .start = at, .end = at, .len = 0 } });
             } else {
                 const array = try self.expression();
                 try self.expectSymbol(.rparen);
-                value = try self.pool.add(.{ .kind = .function, .func = .array_any, .op = comparison_op, .negated = all, .b = left });
+                if (generic and self.isWord("SELECT")) return error.UnsupportedStatement;
+                value = try self.pool.add(.{ .kind = .function, .func = .array_any, .op = comparison_op, .negated = all, .symmetric = generic, .b = left });
                 self.pool.nodes[left].next = array;
                 try self.pool.raise(value, left);
                 try self.pool.raise(value, array);
@@ -5756,8 +7361,70 @@ pub fn Parser(comptime config: types.Config) type {
             value = try self.castTail(value);
             value = try self.collateTail(value);
             value = try self.atZoneTail(value);
+            value = try self.exponentTail(value);
             value = try self.multiplicativeTail(value);
             return self.additiveTail(value);
+        }
+
+        fn comparisonOperator(op: ast.Op) bool {
+            return switch (op) {
+                .eq, .ne, .lt, .le, .gt, .ge => true,
+                else => false,
+            };
+        }
+
+        /// `a + ANY (array)` and the like: grammatical (a_expr subquery_Op
+        /// sub_type '(' a_expr ')'); the binder refuses an operator that
+        /// does not yield boolean (make_scalar_array_op). `text.start` is
+        /// the operator's offset + 1, for the error position.
+        fn quantifiedArithmetic(self: *Self, left: u16, op: ast.Op, op_at: usize) Error!u16 {
+            const all = self.isWord("ALL");
+            try self.advance();
+            try self.expectSymbol(.lparen);
+            if (self.isWord("SELECT") or self.isWord("WITH")) return error.Syntax;
+            const array = try self.expression();
+            try self.expectSymbol(.rparen);
+            const value = try self.pool.add(.{ .kind = .function, .func = .array_any, .op = op, .negated = all, .b = left, .text = .{ .start = op_at, .end = 0, .len = 0 } });
+            self.pool.nodes[left].next = array;
+            try self.pool.raise(value, left);
+            try self.pool.raise(value, array);
+            return value;
+        }
+
+        /// `x [NOT] [I]LIKE ANY|ALL (array)` (~~ ANY, !~~ ALL ...): an
+        /// array_any whose `integer` has like_flag, and not_like_flag for
+        /// NOT LIKE; `negated` is ALL, as for comparisons.
+        fn quantifiedLike(self: *Self, left: u16, not_like: bool, insensitive: bool) Error!u16 {
+            const all = self.isWord("ALL");
+            try self.advance();
+            try self.expectSymbol(.lparen);
+            if (self.isWord("SELECT") or self.isWord("WITH") or self.isSymbol(.lparen)) return error.Syntax;
+            const array = try self.expression();
+            try self.expectSymbol(.rparen);
+            const flags: i64 = ast.like_any_flag | if (not_like) ast.not_like_any_flag else 0;
+            const value = try self.pool.add(.{ .kind = .function, .func = .array_any, .op = .eq, .negated = all, .insensitive = insensitive, .integer = flags, .b = left });
+            self.pool.nodes[left].next = array;
+            try self.pool.raise(value, left);
+            try self.pool.raise(value, array);
+            return value;
+        }
+
+        /// `x ~ ANY|ALL (array)` (~*, !~, !~*): an array_any whose
+        /// `integer` has regex_any_flag, and not_like_any_flag for the
+        /// negated operators; `negated` is ALL, as for comparisons.
+        fn quantifiedRegex(self: *Self, left: u16, not_match: bool, insensitive: bool) Error!u16 {
+            const all = self.isWord("ALL");
+            try self.advance();
+            try self.expectSymbol(.lparen);
+            if (self.isWord("SELECT") or self.isWord("WITH") or self.isSymbol(.lparen)) return error.Syntax;
+            const array = try self.expression();
+            try self.expectSymbol(.rparen);
+            const flags: i64 = ast.regex_any_flag | if (not_match) ast.not_like_any_flag else 0;
+            const value = try self.pool.add(.{ .kind = .function, .func = .array_any, .op = .eq, .negated = all, .insensitive = insensitive, .integer = flags, .b = left });
+            self.pool.nodes[left].next = array;
+            try self.pool.raise(value, left);
+            try self.pool.raise(value, array);
+            return value;
         }
 
         fn oppositeComparison(op: ast.Op) ast.Op {
@@ -5811,16 +7478,21 @@ pub fn Parser(comptime config: types.Config) type {
                 const high = try self.other();
                 return self.pool.add(.{ .kind = .between, .negated = negated, .symmetric = symmetric, .a = left, .b = low, .c = high });
             }
+            // 0-based for in_subquery (psqlcopy: COPY FROM WHERE's sublink
+            // position), 1-based in in_list (query: 42883 at IN, end 0).
+            const in_at = self.tokenStart();
             if (try self.takeWord("IN")) {
                 try self.expectSymbol(.lparen);
                 if (self.mode == .standard and self.queryWord()) {
                     const inner = try self.query();
                     try self.expectSymbol(.rparen);
                     self.pool.complex = true;
-                    return self.pool.add(.{ .kind = .in_subquery, .op = .eq, .negated = negated, .a = left, .integer = inner });
+                    // `text` keeps the IN keyword's offset (the sublink's
+                    // location, for COPY FROM WHERE's 0A000).
+                    return self.pool.add(.{ .kind = .in_subquery, .op = .eq, .negated = negated, .a = left, .integer = inner, .text = .{ .start = in_at, .end = in_at, .len = 0 } });
                 }
                 const first = try self.expression();
-                const node = try self.pool.add(.{ .kind = .in_list, .negated = negated, .a = left, .b = first });
+                const node = try self.pool.add(.{ .kind = .in_list, .negated = negated, .a = left, .b = first, .text = .{ .start = in_at + 1, .end = 0, .len = 0 } });
                 var last = first;
                 while (try self.takeSymbol(.comma)) {
                     const item = try self.expression();
@@ -5834,6 +7506,7 @@ pub fn Parser(comptime config: types.Config) type {
             const insensitive = self.isWord("ILIKE");
             if (insensitive or self.isWord("LIKE")) {
                 try self.advance();
+                if (self.hasQuantifier()) return self.quantifiedLike(left, negated, insensitive);
                 const pattern_node = try self.other();
                 const escape_node = if (try self.takeRaw("escape")) try self.other() else none;
                 return self.pool.add(.{ .kind = .like, .negated = negated, .insensitive = insensitive, .a = left, .b = pattern_node, .c = escape_node });
@@ -5851,16 +7524,40 @@ pub fn Parser(comptime config: types.Config) type {
             while (true) {
                 const qualified = self.mode == .standard and self.tokens.dialect == .postgres and
                     self.rawWord("operator") and lparenNext(try self.peek());
+                // OPERATOR(schema.op) of a user operator: its schema.
+                var op_schema: ast.Ident = .{};
                 if (qualified) {
                     try self.advance();
                     try self.expectSymbol(.lparen);
-                    try self.requireCatalogQualifier(try self.identifier());
+                    const qualifier = try self.identifier();
+                    op_schema = qualifier;
                     try self.expectSymbol(.dot);
                     if (self.current.kind != .symbol) return error.Syntax;
+                    // A user operator may live in any schema (resolved on
+                    // the path; round 2, routines lane).
+                    if (self.current.symbol != .user_op) try self.requireCatalogQualifier(qualifier);
                 } else if (self.current.kind != .symbol) break;
                 const symbol = self.current.symbol;
+                if (!qualified and (symbol == .like_op or symbol == .not_like_op or symbol == .ilike_op or symbol == .not_ilike_op)) {
+                    // ~~ !~~ ~~* !~~*: LIKE / ILIKE at operator precedence.
+                    const like_at = self.current.start + 1;
+                    try self.advance();
+                    const like_pattern = try self.additive();
+                    runs.mixed = true;
+                    left = try self.pool.add(.{ .kind = .like, .negated = symbol == .not_like_op or symbol == .not_ilike_op, .insensitive = symbol == .ilike_op or symbol == .not_ilike_op, .a = left, .b = like_pattern, .c = none, .text = .{ .start = like_at, .end = 0, .len = 0 } });
+                    // The operator form takes no ESCAPE clause: the error
+                    // is at ESCAPE (not read as a column label).
+                    if (self.rawWord("escape")) return error.Syntax;
+
+                    continue;
+                }
                 const op: ast.Op = switch (symbol) {
                     .concat => .concat,
+                    .pattern_lt => .pattern_lt,
+                    .pattern_le => .pattern_le,
+                    .pattern_ge => .pattern_ge,
+                    .pattern_gt => .pattern_gt,
+
                     .arrow => .arrow,
                     .arrow_text => .arrow_text,
                     .path => .path,
@@ -5904,6 +7601,7 @@ pub fn Parser(comptime config: types.Config) type {
                     .star_le => .image_le,
                     .star_gt => .image_gt,
                     .star_ge => .image_ge,
+                    .user_op => .user_operator,
                     else => if (qualified) switch (symbol) {
                         .plus => .add,
                         .minus => .sub,
@@ -5916,17 +7614,37 @@ pub fn Parser(comptime config: types.Config) type {
                 const comparison_op = if (qualified) self.comparisonOp() else null;
                 // The operator's offset (+1; 0 none) for op_error's position.
                 const op_at = self.current.start + 1;
+                const op_len = if (symbol == .user_op) self.current.len else 0;
                 try self.advance();
                 if (qualified) try self.expectSymbol(.rparen);
+                // `a @@ ANY (array)`: a quantified non-comparison operator.
+                if (comparison_op == null and symbol == .at_at and self.hasQuantifier()) {
+                    const after = try self.peek();
+                    if (after.kind == .symbol and after.symbol == .lparen) {
+                        left = try self.quantified(left, op, op_at);
+                        runs.mixed = true;
+                        continue;
+                    }
+                }
+                // `a ~ ANY (array)` and ~*, !~, !~*: textregexeq and friends
+                // over the array's elements.
+                if (comparison_op == null and (symbol == .tilde or symbol == .regex_icase or symbol == .not_regex or symbol == .not_regex_icase) and self.hasQuantifier()) {
+                    const after = try self.peek();
+                    if (after.kind == .symbol and after.symbol == .lparen) {
+                        left = try self.quantifiedRegex(left, symbol == .not_regex or symbol == .not_regex_icase, symbol == .regex_icase or symbol == .not_regex_icase);
+                        runs.mixed = true;
+                        continue;
+                    }
+                }
                 if (comparison_op) |comparison_operator| {
                     if (self.hasQuantifier()) {
-                        left = try self.quantified(left, comparison_operator);
+                        left = try self.quantified(left, comparison_operator, op_at);
                         runs.mixed = true;
                         continue;
                     }
                 }
                 const right = try self.additive();
-                left = try runs.link(self, .{ .kind = .binary, .op = op, .a = left, .b = right, .text = .{ .start = if (qualified) 0 else op_at, .end = 0, .len = 0 },
+                left = try runs.link(self, .{ .kind = .binary, .op = op, .a = left, .b = right, .text = .{ .start = if (qualified and op_len == 0) 0 else op_at, .end = 0, .len = op_len }, .qualifier = if (op_len != 0) op_schema else .{},
                     .insensitive = symbol == .regex_icase or symbol == .not_regex_icase, .negated = symbol == .not_regex or symbol == .not_regex_icase });
             }
             return runs.finish(self, left);
@@ -5941,32 +7659,111 @@ pub fn Parser(comptime config: types.Config) type {
             var runs: Runs = .{};
             while (self.isSymbol(.plus) or self.isSymbol(.minus)) {
                 const op: ast.Op = if (self.isSymbol(.plus)) .add else .sub;
+                // The operator's offset (+1) for op_error's position.
+                const op_at = self.current.start + 1;
                 try self.advance();
+                if (self.hasQuantifier()) {
+                    left = try self.quantifiedArithmetic(left, op, op_at);
+                    continue;
+                }
                 const right = try self.multiplicative();
-                left = try runs.link(self, .{ .kind = .binary, .op = op, .a = left, .b = right });
+                left = try runs.link(self, .{ .kind = .binary, .op = op, .a = left, .b = right, .text = .{ .start = op_at, .end = 0, .len = 0 } });
             }
             return runs.finish(self, left);
         }
 
         fn multiplicative(self: *Self) Error!u16 {
-            return self.multiplicativeTail(try self.atZone());
+            return self.multiplicativeTail(try self.exponent());
+        }
+
+        /// `a ^ b` (gram.y: left-associative, tighter than `*`, looser
+        /// than AT TIME ZONE): a call of power(a, b).
+        fn exponent(self: *Self) Error!u16 {
+            return self.exponentTail(try self.atZone());
         }
 
         fn multiplicativeTail(self: *Self, initial: u16) Error!u16 {
-            var left = initial;
+            var left = try self.exponentTail(initial);
             var runs: Runs = .{};
             while (self.isSymbol(.star) or self.isSymbol(.slash) or self.isSymbol(.percent)) {
                 const op: ast.Op = if (self.isSymbol(.star)) .mul else if (self.isSymbol(.slash)) .div else .mod;
+                const op_at = self.current.start + 1;
                 try self.advance();
-                const right = try self.atZone();
-                left = try runs.link(self, .{ .kind = .binary, .op = op, .a = left, .b = right });
+                if (self.hasQuantifier()) {
+                    left = try self.quantifiedArithmetic(left, op, op_at);
+                    continue;
+                }
+                const right = try self.exponent();
+                left = try runs.link(self, .{ .kind = .binary, .op = op, .a = left, .b = right, .text = .{ .start = op_at, .end = 0, .len = 0 } });
             }
             return runs.finish(self, left);
+        }
+
+        /// `a ^ b` (left-associative, tighter than `*`, looser than AT
+        /// TIME ZONE): power(a, b) as an unnamed call (?column?).
+        fn exponentTail(self: *Self, initial: u16) Error!u16 {
+            var left = initial;
+            while (self.mode == .standard and self.isSymbol(.caret)) {
+                try self.enter();
+                defer self.leave();
+                try self.advance();
+                const right = try self.atZone();
+                self.pool.nodes[left].next = right;
+                const call = try self.pool.add(.{ .kind = .function, .func = .power, .b = left });
+                try self.pool.raise(call, left);
+                try self.pool.raise(call, right);
+                left = call;
+            }
+            return left;
         }
 
         /// `x AT TIME ZONE z` binds tighter than `*` and looser than COLLATE.
         fn atZone(self: *Self) Error!u16 {
             return self.atZoneTail(try self.collated());
+        }
+
+        /// `ORDER BY expr USING op` (transformSortClause's SORTBY_USING):
+        /// `<` sorts ascending and `>` descending (NULLS default as for
+        /// ASC/DESC); text_pattern_ops' `~<~` / `~>~` compare bytewise,
+        /// which is the "C" collation's order; record_image's `*<` / `*>`
+        /// order as `<` / `>`. Returns true when USING was written.
+        fn orderUsing(self: *Self, key: *Ast.OrderKey) Error!bool {
+            if (!try self.takeWord("USING")) return false;
+            const start = self.current.start;
+            var end = start;
+            while (self.current.kind == .symbol and (end == start or self.current.start == end)) {
+                const text = self.current.raw(self.source);
+                var operator = text.len != 0;
+                for (text) |byte| {
+                    var known = false;
+                    for ("~!@#^&|`?+-*/%<>=") |allowed| known = known or byte == allowed;
+                    if (!known) operator = false;
+                }
+                if (!operator) break;
+                end = self.current.end;
+                try self.advance();
+            }
+            const op = self.source[start..end];
+            for (Ast.using_operators, 0..) |known, index| {
+                if (types.same(known, op)) key.using = @intCast(index + 1);
+            }
+            if (key.using == 0) return error.Syntax;
+            if (types.same(op, "<") or types.same(op, "*<")) {
+                key.descending = false;
+            } else if (types.same(op, ">") or types.same(op, "*>")) {
+                key.descending = true;
+            } else if (types.same(op, "~<~") or types.same(op, "~>~")) {
+                key.descending = op[1] == '>';
+                const target = &self.pool.nodes[key.expr];
+                if (!target.collate_clause) {
+                    target.collation = collation_module.c_oid;
+                    target.collation_state = .explicit;
+                    target.collate_clause = true;
+                }
+            }
+            // Any other operator is refused by the binder once the key's
+            // type is known (addTargetToSortList).
+            return true;
         }
 
         /// `x COLLATE name` binds tighter than AT TIME ZONE and looser than
@@ -6101,6 +7898,7 @@ pub fn Parser(comptime config: types.Config) type {
                 .length => .length,
                 .horizontal => .horizontal,
                 .question_pipe => .exists_any,
+                .bang_bang => .tsquery_not,
                 else => null,
             };
             if (prefix) |op| {
@@ -6109,6 +7907,33 @@ pub fn Parser(comptime config: types.Config) type {
                 try self.advance();
                 const operand = try self.additive();
                 return self.pool.add(.{ .kind = .unary, .op = op, .a = operand });
+            }
+            // Numeric prefix operators @ |/ ||/ (abs, sqrt, cbrt) bind
+            // like the generic Op as well: unnamed calls (?column?).
+            const numeric_prefix: ?ast.Func = if (self.mode != .standard or self.current.kind != .symbol) null else switch (self.current.symbol) {
+                .at_sign => .abs,
+                .root => .sqrt,
+                .cube_root => .cbrt,
+                else => null,
+            };
+            if (numeric_prefix) |func| {
+                try self.enter();
+                defer self.leave();
+                try self.advance();
+                const operand = try self.additive();
+                const call = try self.pool.add(.{ .kind = .function, .func = func, .b = operand });
+                try self.pool.raise(call, operand);
+                return call;
+            }
+            // A user prefix operator (round 2, routines lane).
+            if (self.mode == .standard and self.isSymbol(.user_op)) {
+                try self.enter();
+                defer self.leave();
+                const op_at = self.current.start + 1;
+                const op_len = self.current.len;
+                try self.advance();
+                const operand = try self.additive();
+                return self.pool.add(.{ .kind = .unary, .op = .user_operator, .a = operand, .text = .{ .start = op_at, .end = 0, .len = op_len } });
             }
             if (!self.isSymbol(.minus) and !self.isSymbol(.plus)) return self.castExpr();
             const negative = self.isSymbol(.minus);
@@ -6136,10 +7961,20 @@ pub fn Parser(comptime config: types.Config) type {
 
         fn castTail(self: *Self, initial: u16) Error!u16 {
             var node = initial;
-            while (try self.takeSymbol(.cast)) {
+            while (self.isSymbol(.cast)) {
+                // The `::`'s offset (+1): a failed coercion's position.
+                const cast_at = self.current.start + 1;
+                try self.advance();
                 node = try self.castTarget(node);
+                self.notePosition(node, cast_at);
             }
             return node;
+        }
+
+        /// Records a cast's location (offset + 1, end 0) when it has none.
+        fn notePosition(self: *Self, id: u16, at: usize) void {
+            const n = &self.pool.nodes[id];
+            if (n.kind == .cast and n.text.start == 0 and n.text.end == 0) n.text = .{ .start = at, .end = 0, .len = 0 };
         }
 
         fn castTarget(self: *Self, inner: u16) Error!u16 {
@@ -6181,7 +8016,11 @@ pub fn Parser(comptime config: types.Config) type {
         }
 
         fn aggregateName(self: *const Self, name: ast.Ident) bool {
-            const raw = name.span.slice(self.source);
+            return builtinAggregateName(name.span.slice(self.source));
+        }
+
+        /// A built-in aggregate's name (case-insensitive).
+        pub fn builtinAggregateName(raw: []const u8) bool {
             for ([_][]const u8{ "count", "sum", "avg", "min", "max", "bool_and", "bool_or", "every",
                 "stddev", "stddev_pop", "stddev_samp", "variance", "var_pop", "var_samp", "corr", "covar_pop", "covar_samp",
                 "regr_count", "regr_sxx", "regr_syy", "regr_sxy", "regr_avgx", "regr_avgy", "regr_slope", "regr_intercept",
@@ -6189,7 +8028,7 @@ pub fn Parser(comptime config: types.Config) type {
                 "array_agg", "string_agg", "json_agg", "jsonb_agg", "json_object_agg", "jsonb_object_agg",
                 "json_agg_strict", "jsonb_agg_strict", "json_object_agg_strict", "jsonb_object_agg_strict", "json_object_agg_unique",
                 "jsonb_object_agg_unique", "json_object_agg_unique_strict", "jsonb_object_agg_unique_strict",
-                "percentile_cont", "percentile_disc", "mode", "xmlagg", "any_value" }) |word| {
+                "percentile_cont", "percentile_disc", "mode", "xmlagg", "any_value", "range_agg", "range_intersect_agg" }) |word| {
                 if (types.keyword(raw, word)) return true;
             }
             return false;
@@ -6197,6 +8036,11 @@ pub fn Parser(comptime config: types.Config) type {
 
         /// name(args) with `*`, DISTINCT/ALL and FILTER (WHERE ...) for aggregates.
         fn functionCall(self: *Self, name: ast.Ident) Error!u16 {
+            const from_call = self.from_call;
+            self.from_call = false;
+            // JSON_TABLE (a col_name_keyword) is no function name: only a
+            // FROM item (syntax error at its `(`).
+            if (!from_call and self.tokens.dialect == .postgres and !name.quoted and types.keyword(name.span.slice(self.source), "json_table")) return error.Syntax;
             try self.expectSymbol(.lparen);
             // Volatile sequence functions run on the general engine, which
             // evaluates every projection exactly once per row.
@@ -6259,10 +8103,14 @@ pub fn Parser(comptime config: types.Config) type {
             }
             // WITHIN GROUP (ORDER BY ...) of an ordered-set aggregate (B11).
             if (self.mode == .standard and self.rawWord("within") and (try self.peek()).isWord("GROUP")) {
+                const within_at = self.tokenStart();
                 try self.advance();
                 try self.advance();
                 try self.expectSymbol(.lparen);
-                if (call.star or call.distinct or self.pool.nodes[node].order != none) return error.Syntax;
+                // gram.y's func_expr checks, at WITHIN.
+                if (self.pool.nodes[node].order != none) return self.syntaxMessage(within_at, "cannot use multiple ORDER BY clauses with WITHIN GROUP", .{});
+                if (call.distinct) return self.syntaxMessage(within_at, "cannot use DISTINCT with WITHIN GROUP", .{});
+                if (call.star) return error.Syntax;
                 self.pool.nodes[node].order = try self.aggregateOrder(node);
                 self.pool.nodes[node].within_group = true;
                 try self.expectSymbol(.rparen);
@@ -6277,7 +8125,7 @@ pub fn Parser(comptime config: types.Config) type {
                 self.pool.nodes[node].c = filter;
                 try self.pool.raise(node, filter);
             }
-            if(self.mode==.standard and try self.takeWord("OVER")) {
+            if(self.mode==.standard and !from_call and try self.takeWord("OVER")) {
                 self.pool.complex=true;
                 self.pool.nodes[node].window=try self.windowSpec(node,true);
             }
@@ -6293,7 +8141,14 @@ pub fn Parser(comptime config: types.Config) type {
             return node;
         }
 
-        const CallNotation = struct { named: bool = false, variadic: bool = false };
+        const CallNotation = struct {
+            named: bool = false,
+            variadic: bool = false,
+            /// The argument names so far (ParseFuncOrColumn's duplicate
+            /// check; names past the capacity are not compared).
+            names: [16]ast.Ident = undefined,
+            name_count: usize = 0,
+        };
 
         /// One call argument: `[VARIADIC] [name => | name :=] expr` (B11
         /// wave 4). Named and VARIADIC arguments are wrapped in a
@@ -6309,11 +8164,25 @@ pub fn Parser(comptime config: types.Config) type {
             }
             var name: ast.Ident = .{};
             if (try self.namedArgumentAhead()) {
+                const name_at = self.current.start;
                 name = try self.identifier();
                 try self.advance();
                 try self.advance();
                 notation.named = true;
-            } else if (notation.named) return error.Syntax;
+                // "argument name used more than once" (42601, at the name).
+                var buffer: [64]u8 = undefined;
+                var earlier_buffer: [64]u8 = undefined;
+                if (identText(self.source, name, &buffer)) |text| {
+                    for (notation.names[0..notation.name_count]) |earlier| {
+                        const seen = identText(self.source, earlier, &earlier_buffer) orelse continue;
+                        if (std.mem.eql(u8, seen, text)) return self.syntaxMessage(name_at, "argument name \"{s}\" used more than once", .{text});
+                    }
+                }
+                if (notation.name_count < notation.names.len) {
+                    notation.names[notation.name_count] = name;
+                    notation.name_count += 1;
+                }
+            } else if (notation.named) return self.syntaxMessage(self.current.start, "positional argument cannot follow named argument", .{});
             const value = try self.expression();
             if (!variadic and name.len == 0) return value;
             const node = try self.pool.add(.{ .kind = .named_argument, .name = name, .a = value, .integer = @intFromBool(variadic) });
@@ -6368,7 +8237,9 @@ pub fn Parser(comptime config: types.Config) type {
             defer self.leave();
             const context_item = try self.expression();
             try self.expectSymbol(.comma);
-            const path = try self.jsonPathLiteral();
+            // The row path is an a_expr in PostgreSQL's grammar: anything
+            // but a string constant is refused by the binder (round 11).
+            const path = if (self.current.kind == .string) try self.expression() else try self.jsonPathLiteral();
             var list: ArgList = .{};
             if (try self.takeWord("AS")) list.push(self.pool, try self.pool.add(.{ .kind = .function, .func = .json_table_path_name, .name = try self.identifier() }));
             if (try self.takeRaw("passing")) {
@@ -6382,7 +8253,18 @@ pub fn Parser(comptime config: types.Config) type {
             }
             try self.jsonTableColumns(&list);
             var flags: i64 = 0;
-            if (self.rawWord("error") or self.rawWord("empty")) {
+            var bad_behavior: i32 = -1;
+            // NULL / TRUE / FALSE / UNKNOWN / DEFAULT expr ON ERROR: the
+            // binder reports PostgreSQL's "invalid ON ERROR behavior" at it.
+            if (self.isWord("NULL") or self.isWord("TRUE") or self.isWord("FALSE") or self.rawWord("unknown") or self.isWord("DEFAULT")) {
+                bad_behavior = @intCast(self.current.start);
+                if (try self.takeWord("DEFAULT")) {
+                    _ = try self.expression();
+                } else try self.advance();
+                try self.expectWord("ON");
+                if (!try self.takeRaw("error")) return error.Syntax;
+                flags |= 4;
+            } else if (self.rawWord("error") or self.rawWord("empty")) {
                 if (try self.takeRaw("error")) {
                     flags = 1;
                 } else {
@@ -6393,7 +8275,7 @@ pub fn Parser(comptime config: types.Config) type {
                 if (!try self.takeRaw("error")) return error.Syntax;
             }
             try self.expectSymbol(.rparen);
-            const node = try self.pool.add(.{ .kind = .function, .func = .json_table, .name = name, .a = context_item, .c = path, .b = list.head, .integer = flags });
+            const node = try self.pool.add(.{ .kind = .function, .func = .json_table, .name = name, .a = context_item, .c = path, .b = list.head, .integer = flags, .typmod = bad_behavior });
             var item = list.head;
             while (item != none) : (item = self.pool.nodes[item].next) try self.pool.raise(node, item);
             return node;
@@ -6487,8 +8369,18 @@ pub fn Parser(comptime config: types.Config) type {
                     has_path = true;
                     column.a = try self.comparison();
                 } else if (self.current.kind == .word) {
-                    // An unrecognized column option (42601).
-                    return error.Syntax;
+                    // xmltable_column_option_el's IDENT b_expr: the name
+                    // reserved for NOT NULL is refused as it is read, any
+                    // other is an unrecognized column option (42601).
+                    const at = self.current.start;
+                    const raw = self.current.raw(self.source);
+                    var lowered: [64]u8 = undefined;
+                    if (raw.len > lowered.len) return error.Syntax;
+                    const option = std.ascii.lowerString(&lowered, raw);
+                    try self.advance();
+                    _ = try self.comparison();
+                    if (std.mem.eql(u8, option, "__pg__is_not_null")) return self.syntaxMessage(at, "option name \"{s}\" cannot be used in XMLTABLE", .{option});
+                    return self.syntaxMessage(at, "unrecognized column option \"{s}\"", .{option});
                 } else break;
             }
             column.integer = spec.encode();
@@ -6540,9 +8432,19 @@ pub fn Parser(comptime config: types.Config) type {
                 column.integer = spec.encode();
                 return self.pool.add(column);
             }
-            const type_spec = try self.typeName();
-            column.cast_type = type_spec.ty;
-            column.typmod = type_spec.typmod;
+            if (typeWord(self.current) or try self.catalogTypeAhead()) {
+                const type_spec = try self.typeName();
+                column.cast_type = type_spec.ty;
+                column.typmod = type_spec.typmod;
+            } else {
+                // A user type (a domain): `qualifier` names it, `star`
+                // marks it; the binder resolves it.
+                const named = try self.qualifiedName();
+                if (named.schema != null or self.isSymbol(.lbracket)) return error.UnsupportedStatement;
+                column.qualifier = named.name;
+                column.star = true;
+                column.cast_type = .unknown;
+            }
             if (try self.takeRaw("exists")) spec.kind = .exists;
             if (spec.kind == .regular and try self.takeRaw("format")) {
                 if (!try self.takeRaw("json")) return error.Syntax;
@@ -6559,12 +8461,47 @@ pub fn Parser(comptime config: types.Config) type {
 
         /// [FORMAT JSON [ENCODING UTF8]] after a JSON value expression.
         fn jsonFormat(self: *Self) Error!bool {
-            if (!try self.takeRaw("format")) return false;
+            const info = try self.jsonFormatInfo();
+            if (info.encoding == .unsupported or info.encoding == .unrecognized) return error.Syntax;
+            return info.present;
+        }
+
+        const JsonEncoding = enum { none, utf8, unsupported, unrecognized };
+        const JsonFormatInfo = struct { present: bool = false, encoding: JsonEncoding = .none, format_at: usize = 0, encoding_at: usize = 0 };
+
+        /// [FORMAT JSON [ENCODING name]]: UTF8, or UTF16 / UTF32 (PostgreSQL
+        /// knows them and refuses them), or an unrecognized name; with the
+        /// offsets errors point at.
+        fn jsonFormatInfo(self: *Self) Error!JsonFormatInfo {
+            var info: JsonFormatInfo = .{ .format_at = self.current.start };
+            if (!try self.takeRaw("format")) return info;
             if (!try self.takeRaw("json")) return error.Syntax;
+            info.present = true;
             if (try self.takeRaw("encoding")) {
-                if (!try self.takeRaw("utf8")) return error.Syntax;
+                info.encoding_at = self.current.start;
+                if (try self.takeRaw("utf8")) {
+                    info.encoding = .utf8;
+                } else if ((try self.takeRaw("utf16")) or (try self.takeRaw("utf32"))) {
+                    info.encoding = .unsupported;
+                } else if (self.current.kind == .word) {
+                    try self.advance();
+                    info.encoding = .unrecognized;
+                } else return error.Syntax;
             }
-            return true;
+            return info;
+        }
+
+        /// A RETURNING clause's FORMAT JSON [ENCODING]: constructor flag
+        /// bits 7 (unsupported encoding) / 8 (unrecognized) / 10 (ENCODING
+        /// UTF8), the offset the binder's error points at from bit 32.
+        fn jsonReturningFormat(self: *Self) Error!i64 {
+            const info = try self.jsonFormatInfo();
+            return switch (info.encoding) {
+                .unsupported => 128 | (@as(i64, @intCast(info.format_at)) << 32),
+                .unrecognized => 256 | (@as(i64, @intCast(info.encoding_at)) << 32),
+                .utf8 => 1024 | (@as(i64, @intCast(info.format_at)) << 32),
+                else => 0,
+            };
         }
 
         /// JSON_EXISTS / JSON_VALUE / JSON_QUERY (wave 4 text-json) after
@@ -6603,10 +8540,25 @@ pub fn Parser(comptime config: types.Config) type {
                 },
             }
             if (which != 0 and try self.takeRaw("returning")) {
-                const type_spec = try self.typeName();
-                column.cast_type = type_spec.ty;
-                column.typmod = type_spec.typmod;
-                _ = try self.jsonFormat();
+                if (typeWord(self.current) or try self.catalogTypeAhead()) {
+                    const type_spec = try self.typeName();
+                    column.cast_type = type_spec.ty;
+                    column.typmod = type_spec.typmod;
+                } else {
+                    // RETURNING a user type (a domain) or a pseudo-type:
+                    // `qualifier` names it, `star` marks it; the binder
+                    // resolves it.
+                    const named = try self.qualifiedName();
+                    if (named.schema != null or self.isSymbol(.lbracket) or self.isSymbol(.lparen)) return error.UnsupportedStatement;
+                    column.qualifier = named.name;
+                    column.star = true;
+                    column.cast_type = .unknown;
+                }
+                // JSON_VALUE refuses FORMAT JSON here (the binder raises it
+                // at the FORMAT keyword, `text.start`; `text.len` 1).
+                const format = try self.jsonFormatInfo();
+                if (format.encoding == .unsupported or format.encoding == .unrecognized) return error.Syntax;
+                if (format.present and which == 1) column.text = .{ .start = format.format_at, .end = format.format_at, .len = 1 };
             }
             if (which == 1) {
                 // JSON_VALUE has no wrapper or quotes clauses.
@@ -6629,7 +8581,11 @@ pub fn Parser(comptime config: types.Config) type {
         /// as json).
         fn jsonValueArgument(self: *Self) Error!u16 {
             const value_node = try self.expression();
-            if (try self.jsonFormat()) return self.pool.add(.{ .kind = .cast, .cast_type = .json, .a = value_node });
+            const info = try self.jsonFormatInfo();
+            if (info.encoding == .unsupported or info.encoding == .unrecognized) return error.Syntax;
+            // `integer`: bit 0 FORMAT JSON, bit 1 ENCODING, FORMAT's
+            // offset from bit 8 (the binder's checks point at it).
+            if (info.present) return self.pool.add(.{ .kind = .cast, .cast_type = .json, .a = value_node, .integer = 1 | (@as(i64, @intFromBool(info.encoding != .none)) << 1) | (@as(i64, @intCast(info.format_at)) << 8) });
             return value_node;
         }
 
@@ -6668,9 +8624,11 @@ pub fn Parser(comptime config: types.Config) type {
             defer self.leave();
             const argument = try self.expression();
             var flags: i64 = 3 | 16;
+            const format_at = self.current.start;
             if (try self.takeRaw("format")) {
                 if (!try self.takeRaw("json")) return error.Syntax;
-                flags |= 32;
+                // FORMAT's offset from bit 32 (the ENCODING error points at it).
+                flags |= 32 | (@as(i64, @intCast(format_at)) << 32);
                 if (try self.takeRaw("encoding")) {
                     if (!try self.takeRaw("utf8")) return error.Syntax;
                     flags |= 64;
@@ -6690,6 +8648,24 @@ pub fn Parser(comptime config: types.Config) type {
         fn jsonConstructor(self: *Self, name: ast.Ident, form: u8) Error!u16 {
             try self.enter();
             defer self.leave();
+            // JSON_ARRAY(select_no_parens [FORMAT JSON] [RETURNING type]):
+            // a sublink aggregating the query's one column, located at the
+            // JSON_ARRAY (transformJsonArrayQueryConstructor; round 11).
+            if (form == 1 and self.mode == .standard and self.queryWord()) {
+                const query_index = try self.query();
+                _ = try self.jsonFormat();
+                var sublink: ast.Node = .{ .kind = .scalar_subquery, .func = .json_array_subquery, .integer = query_index, .cast_type = .json, .typmod = -1,
+                    .text = .{ .start = @intCast(name.span.start + 1), .end = 0, .len = 0 } };
+                if (try self.takeRaw("returning")) {
+                    const type_spec = try self.typeName();
+                    sublink.cast_type = type_spec.ty;
+                    sublink.typmod = type_spec.typmod;
+                    _ = try self.jsonFormat();
+                }
+                try self.expectSymbol(.rparen);
+                self.pool.complex = true;
+                return self.pool.add(sublink);
+            }
             var list: ArgList = .{};
             var flags: i64 = form;
             // JSON_ARRAY defaults to ABSENT ON NULL.
@@ -6739,10 +8715,21 @@ pub fn Parser(comptime config: types.Config) type {
                 }
             }
             if (try self.takeRaw("returning")) {
-                const type_spec = try self.typeName();
-                node.cast_type = type_spec.ty;
-                node.typmod = type_spec.typmod;
-                _ = try self.jsonFormat();
+                if (self.tokens.dialect != .postgres or typeWord(self.current) or try self.catalogTypeAhead()) {
+                    const type_spec = try self.typeName();
+                    node.cast_type = type_spec.ty;
+                    node.typmod = type_spec.typmod;
+                } else {
+                    // RETURNING a domain (round 11 json): `qualifier` names
+                    // it, `star` marks it; the binder resolves it.
+                    const named = try self.qualifiedName();
+                    if (named.schema != null or self.isSymbol(.lbracket) or self.isSymbol(.lparen)) return error.UnsupportedStatement;
+                    node.qualifier = named.name;
+                    node.star = true;
+                    node.cast_type = .unknown;
+                }
+                // Bit 9: RETURNING given (else the binder derives it).
+                flags |= 512 | try self.jsonReturningFormat();
             }
             try self.expectSymbol(.rparen);
             node.b = list.head;
@@ -6840,6 +8827,7 @@ pub fn Parser(comptime config: types.Config) type {
             while (true) {
                 var behavior: ast.JsonTableColumn.Behavior = .unspecified;
                 var expression_node: u16 = none;
+                const behavior_at: u32 = @intCast(@min(self.current.start, 0xffff_ffff));
                 if (try self.takeRaw("error")) {
                     behavior = .error_value;
                 } else if (try self.takeWord("NULL")) {
@@ -6860,13 +8848,18 @@ pub fn Parser(comptime config: types.Config) type {
                     behavior = .unknown;
                 } else break;
                 try self.expectWord("ON");
+                // EXISTS has json_on_error_clause_opt only: ON EMPTY is a
+                // syntax error at EMPTY (round 11 json).
+                if (spec.kind == .exists and self.rawWord("empty")) return error.Syntax;
                 if (try self.takeRaw("empty")) {
                     if (spec.on_empty != .unspecified or spec.on_error != .unspecified) return error.Syntax;
                     spec.on_empty = behavior;
+                    spec.on_empty_at = behavior_at;
                     column.b = expression_node;
                 } else if (try self.takeRaw("error")) {
                     if (spec.on_error != .unspecified) return error.Syntax;
                     spec.on_error = behavior;
+                    spec.on_error_at = behavior_at;
                     column.c = expression_node;
                 } else return error.Syntax;
             }
@@ -6892,7 +8885,9 @@ pub fn Parser(comptime config: types.Config) type {
                 const item = try self.expression();
                 try self.pool.raise(owner, item);
                 var key: Ast.OrderKey = .{ .expr = item };
-                if (try self.takeWord("DESC")) key.descending = true else _ = try self.takeWord("ASC");
+                if (!try self.orderUsing(&key)) {
+                        if (try self.takeWord("DESC")) key.descending = true else _ = try self.takeWord("ASC");
+                    }
                 if (try self.takeWord("NULLS")) {
                     if (try self.takeWord("FIRST")) key.nulls_first = true else {
                         try self.expectWord("LAST");
@@ -6916,6 +8911,7 @@ pub fn Parser(comptime config: types.Config) type {
             if(allow_bare and !self.isSymbol(.lparen)) {
                 spec.base=try self.identifier();spec.direct=true;return @intCast(index);
             }
+            spec.location=@intCast(self.current.start);
             try self.expectSymbol(.lparen);
             if((self.current.kind==.word or self.current.kind==.quoted_word) and !self.isWord("PARTITION") and !self.isWord("ORDER") and !self.isWord("ROWS") and !self.isWord("RANGE") and !self.isWord("GROUPS")) spec.base=try self.identifier();
                 // Keys collect here and enter the pool together (a key may
@@ -6937,7 +8933,7 @@ pub fn Parser(comptime config: types.Config) type {
                         if (order_count==config.window_keys) return self.over(.window_keys, error.StatementTooComplex);
                         const item=try self.expression();try self.pool.raise(owner,item);
                         var key:Ast.OrderKey=.{.expr=item};
-                        if(try self.takeWord("DESC")) key.descending=true else _=try self.takeWord("ASC");
+                        if(!try self.orderUsing(&key)) {if(try self.takeWord("DESC")) key.descending=true else _=try self.takeWord("ASC");}
                         if(try self.takeWord("NULLS")) {
                             if(try self.takeWord("FIRST")) key.nulls_first=true else {try self.expectWord("LAST");key.nulls_first=false;}
                         }
@@ -6949,6 +8945,7 @@ pub fn Parser(comptime config: types.Config) type {
                 if(self.isWord("ROWS") or self.isWord("GROUPS") or self.isWord("RANGE")) {
                     spec.framed=true;spec.frame=if(self.isWord("ROWS")) .rows else if(self.isWord("GROUPS")) .groups else .range;
                     try self.advance();const between=try self.takeWord("BETWEEN");
+                    spec.between=between;
                     spec.start=try self.frameBound(owner);
                     if(between) {try self.expectWord("AND");spec.end=try self.frameBound(owner);}
                     if(spec.start.kind==.unbounded_following or spec.end.kind==.unbounded_preceding or @intFromEnum(spec.end.kind)<@intFromEnum(spec.start.kind)) return error.WindowingError;
@@ -6962,8 +8959,17 @@ pub fn Parser(comptime config: types.Config) type {
             try self.expectSymbol(.rparen);return @intCast(index);
         }
 
+        /// UNBOUNDED is a frame keyword only before PRECEDING or FOLLOWING;
+        /// otherwise it starts an offset expression (a column, parameter
+        /// or function named unbounded).
+        fn unboundedKeyword(next: lexer.Token) bool {
+            if (next.kind != .word) return false;
+            return next.keyword == .preceding or next.keyword == .following;
+        }
+
         fn frameBound(self:*Self,owner:u16) Error!Ast.FrameBound {
-            if(try self.takeWord("UNBOUNDED")) {
+            if(self.isWord("UNBOUNDED") and unboundedKeyword(try self.peek())) {
+                try self.advance();
                 if(try self.takeWord("PRECEDING")) return .{.kind=.unbounded_preceding};
                 try self.expectWord("FOLLOWING");return .{.kind=.unbounded_following};
             }
@@ -7238,7 +9244,7 @@ pub fn Parser(comptime config: types.Config) type {
                 },
                 .parameter => {
                     try self.advance();
-                    const param = try self.pool.add(.{ .kind = .param, .integer = @intCast(token.integer) });
+                    const param = try self.pool.add(.{ .kind = .param, .integer = @intCast(token.integer), .text = .{ .start = @intCast(token.start), .end = @intCast(token.start), .len = 0 } });
                     // `$1.field` / `$1[i]` (ParamRef indirection; B11 wave 6
                     // records lane).
                     return self.fieldTail(try self.subscriptTail(param));
@@ -7246,12 +9252,21 @@ pub fn Parser(comptime config: types.Config) type {
                 .symbol => {
                     if (token.symbol != .lparen) return error.Syntax;
                     try self.advance();
-                    if (self.mode == .standard and self.queryWord()) {
+                    if (self.mode == .standard and (self.queryWord() or (self.isSymbol(.lparen) and try self.parenthesizedQueryAhead()))) {
                         const query_index = try self.query();
                         try self.expectSymbol(.rparen);
                         self.pool.complex = true;
-                        return self.pool.add(.{ .kind = .scalar_subquery, .integer = query_index });
+                        // Located at its "(" (the SubLink's location), one past
+                        // the offset as an operator's.
+                        const sublink = try self.pool.add(.{ .kind = .scalar_subquery, .integer = query_index, .text = .{ .start = @intCast(token.start + 1), .end = 0, .len = 0 } });
+                        // `(SELECT ...)[i]` / `(SELECT ...).f` (select_with_parens
+                        // indirection).
+                        if (self.isSymbol(.lbracket) or self.isSymbol(.dot)) return self.fieldTail(try self.subscriptTail(sublink));
+                        return sublink;
                     }
+                    // exprLocation of the parenthesized expression: its
+                    // first token (a missing field's error position).
+                    const inner_start = self.current.start;
                     const inner = try self.expression();
                     if (self.mode == .standard and try self.takeSymbol(.comma)) {
                         const row = try self.pool.add(.{ .kind = .row_constructor, .b = inner });
@@ -7267,7 +9282,7 @@ pub fn Parser(comptime config: types.Config) type {
                         return self.overlapsTail(row);
                     }
                     try self.expectSymbol(.rparen);
-                    return self.fieldTail(try self.subscriptTail(inner));
+                    return self.fieldTailFrom(try self.subscriptTail(inner), inner_start);
                 },
                 .end => return error.Syntax,
                 .word, .quoted_word => {},
@@ -7280,9 +9295,17 @@ pub fn Parser(comptime config: types.Config) type {
                 return self.pool.add(.{ .kind = .cast, .cast_type = .pg_internal_char, .a = inner, .typmod = -1 });
             }
             if (token.kind == .word) {
+                // VALUES is a col_name_keyword: a column reference (a domain
+                // CHECK's `values > 1`), never a function name.
+                if (token.keyword == .values and self.mode == .standard and !lparenNext(try self.peek())) {
+                    if (token.len > config.name_bytes) return error.NameCapacity;
+                    try self.advance();
+                    return self.pool.add(.{ .kind = .column, .name = .{ .span = .{ .start = token.start, .len = token.len }, .len = token.len } });
+                }
                 if (try self.takeWord("NULL")) return self.pool.add(.{ .kind = .null_literal });
-                if (try self.takeWord("TRUE")) return self.pool.add(.{ .kind = .bool_literal, .boolean = true });
-                if (try self.takeWord("FALSE")) return self.pool.add(.{ .kind = .bool_literal, .boolean = false });
+                // TRUE / FALSE keep their token's place (exprLocation of an A_Const).
+                if (try self.takeWord("TRUE")) return self.pool.add(.{ .kind = .bool_literal, .boolean = true, .text = token.quoted() });
+                if (try self.takeWord("FALSE")) return self.pool.add(.{ .kind = .bool_literal, .boolean = false, .text = token.quoted() });
                 if (try self.takeWord("CASE")) return self.caseExpr();
                 if (self.mode == .standard and self.isWord("ROW") and lparenNext(try self.peek())) {
                     try self.advance();
@@ -7313,6 +9336,7 @@ pub fn Parser(comptime config: types.Config) type {
                         });
                     }
                     const target = try self.castTarget(inner);
+                    self.notePosition(target, token.start + 1);
                     try self.expectSymbol(.rparen);
                     return target;
                 }
@@ -7328,15 +9352,20 @@ pub fn Parser(comptime config: types.Config) type {
                         return self.pool.add(.{ .kind = .cast, .cast_type = .bpchar, .typmod = -1, .a = inner });
                     }
                 }
-                // Bit-string constant B'...' (the quote follows the B directly):
-                // BIT without a typmod, read by bit_in.
-                if (token.len == 1 and wordIs(self.source, token, "b")) {
+                // Bit-string constants B'...' and X'...' (the quote follows
+                // the letter directly): BIT without a typmod, read by bit_in
+                // (an X literal reaches it as x and the hex digits).
+                const hex_bits = token.len == 1 and wordIs(self.source, token, "x") and self.tokens.dialect == .postgres;
+                if (token.len == 1 and (hex_bits or wordIs(self.source, token, "b"))) {
                     const after = try self.peek();
-                    if (after.kind == .string and after.start == token.end + 1) {
+                    if (after.kind == .string and after.form == .standard and after.start == token.end + 1) {
                         try self.advance();
                         const literal = self.current;
                         try self.advance();
-                        const inner = try self.pool.add(.{ .kind = .text_literal, .text = literal.quoted() });
+                        var quoted = literal.quoted();
+                        quoted.form = if (hex_bits) .hex_bits else .bin_bits;
+                        if (hex_bits) quoted.len += 1;
+                        const inner = try self.pool.add(.{ .kind = .text_literal, .text = quoted });
                         return self.pool.add(.{ .kind = .cast, .cast_type = .bit, .typmod = -1, .a = inner });
                     }
                 }
@@ -7362,9 +9391,13 @@ pub fn Parser(comptime config: types.Config) type {
                     }
                 }
                 // Typed literal: DATE '...', TIMESTAMP [WITH TIME ZONE] '...', ...
-                if (typeWord(token)) {
+                if (typeWord(token) or (self.mode == .standard and self.tokens.dialect == .postgres and catalogPlainWord(self.source, token))) {
                     const after = try self.peek();
-                    if (after.kind == .string or multiwordType(token, after)) {
+                    // `timestamptz(date '...', time '...')` is a call: a
+                    // type's precision is an integer.
+                    const call = after.kind == .symbol and after.symbol == .lparen and self.tokens.dialect == .postgres and
+                        (token.isWord("TIMESTAMPTZ") or token.isWord("TIMETZ")) and if (self.peekSecond()) |second| second.kind != .integer else false;
+                    if (after.kind == .string or (typeWord(token) and !call and multiwordType(token, after))) {
                         const target = try self.typeName();
                         if (self.current.kind != .string) return error.Syntax;
                         // CHAR 'x' without a length is unrestricted (gram.y
@@ -7374,6 +9407,22 @@ pub fn Parser(comptime config: types.Config) type {
                         try self.advance();
                         const inner = try self.pool.add(.{ .kind = .text_literal, .text = literal.quoted() });
                         return self.pool.add(.{ .kind = .cast, .cast_type = target.ty, .typmod = if (unrestricted) -1 else target.typmod, .a = inner });
+                    }
+                }
+                // A typed literal of any other type name (gram.y AexprConst
+                // `func_name Sconst`): `widget '(0,0,3)'` is CAST('(0,0,3)'
+                // AS widget), the type resolved when bound.
+                if (self.mode == .standard and self.tokens.dialect == .postgres and token.keyword == .none and
+                    !reservedWord(token.raw(self.source)) and !wordIs(self.source, token, "escape") and !wordIs(self.source, token, "uescape"))
+                {
+                    const after = try self.peek();
+                    if (after.kind == .string) {
+                        const name = try self.identifier();
+                        if (self.current.kind != .string) return error.Syntax;
+                        const literal = self.current;
+                        try self.advance();
+                        const inner = try self.pool.add(.{ .kind = .text_literal, .text = literal.quoted() });
+                        return self.pool.add(.{ .kind = .cast, .cast_type = .unknown, .a = inner, .name = name });
                     }
                 }
                 // XMLEXISTS(path PASSING [BY {REF|VALUE}] document [BY {REF|VALUE}])
@@ -7418,7 +9467,11 @@ pub fn Parser(comptime config: types.Config) type {
                         } else if (try self.takeRaw("no")) {
                             if (!try self.takeRaw("indent")) return error.Syntax;
                         }
-                    } else if ((try self.takeRaw("preserve")) or (try self.takeRaw("strip"))) {
+                    } else if (try self.takeRaw("preserve")) {
+                        // Bit 2: PRESERVE WHITESPACE (ruleutils prints it).
+                        call.integer |= 4;
+                        if (!try self.takeRaw("whitespace")) return error.Syntax;
+                    } else if (try self.takeRaw("strip")) {
                         if (!try self.takeRaw("whitespace")) return error.Syntax;
                     }
                     try self.expectSymbol(.rparen);
@@ -7457,7 +9510,9 @@ pub fn Parser(comptime config: types.Config) type {
                     if (!wordIs(self.source, token, "current_date") and self.isSymbol(.lparen)) {
                         try self.advance();
                         if (self.current.kind != .integer or self.current.integer > 2147483647) return error.Syntax;
-                        precision_typmod = @intCast(@min(self.current.integer, 6));
+                        // Above 6 is reduced to 6 by the binder, with
+                        // PostgreSQL's WARNING.
+                        precision_typmod = @intCast(@min(self.current.integer, 1000));
                         try self.advance();
                         try self.expectSymbol(.rparen);
                     }
@@ -7534,7 +9589,11 @@ pub fn Parser(comptime config: types.Config) type {
             }
             // KEY is an unreserved word in PostgreSQL: a column name here
             // (B11 wave 6, catalog lane; Django reads `idx.key`).
-            const name = if (self.mode == .standard and self.current.kind == .word and self.current.keyword == .key) try self.label() else try self.identifier();
+            // KEY, and SET before `(` (a function named set), are
+            // unreserved words in PostgreSQL.
+            const unreserved = self.mode == .standard and self.current.kind == .word and
+                (self.current.keyword == .key or (self.current.keyword == .set and lparenNext(try self.peek())));
+            const name = if (unreserved) try self.label() else try self.identifier();
             if (self.isSymbol(.lparen)) return self.functionCall(name);
             if (try self.takeSymbol(.dot)) {
                 if (self.mode == .standard and try self.takeSymbol(.star)) return self.pool.add(.{ .kind = .column, .star = true, .qualifier = name });
@@ -7552,6 +9611,14 @@ pub fn Parser(comptime config: types.Config) type {
                 var schema: ?ast.Ident = null;
                 if (self.mode == .standard and self.isSymbol(.dot)) {
                     try self.advance();
+                    // `A.B.*` (columnref with a star third field):
+                    // schema.table.* or, in a SQL function,
+                    // function.parameter.* (sql_fn_post_column_ref).
+                    if (try self.takeSymbol(.star)) {
+                        const star = try self.pool.add(.{ .kind = .column, .star = true, .qualifier = column });
+                        ast.setColumnSchema(&self.pool.nodes[star], name);
+                        return star;
+                    }
                     const third = try self.identifier();
                     if (self.isSymbol(.dot)) {
                         try self.advance();
@@ -7567,10 +9634,18 @@ pub fn Parser(comptime config: types.Config) type {
                 }
                 const node = try self.pool.add(.{ .kind = .column, .name = column, .qualifier = qualifier });
                 if (schema) |named| ast.setColumnSchema(&self.pool.nodes[node], named);
-                return self.subscriptTail(node);
+                return self.columnTail(node);
             }
-            return self.subscriptTail(try self.pool.add(.{ .kind = .column, .name = name }));
+            return self.columnTail(try self.pool.add(.{ .kind = .column, .name = name }));
         }
+
+        /// A column's subscripts, then field selections after them
+        /// (`c2[2].f2`: indirection, as in a_expr's columnref).
+        fn columnTail(self: *Self, column: u16) Error!u16 {
+            const tree = try self.subscriptTail(column);
+            return if (tree == column) tree else self.fieldTail(tree);
+        }
+
 
         /// `[elem, ...]` after ARRAY (and nested `[...]` sub-arrays): an
         /// array_constructor call named `array`.
@@ -7603,7 +9678,8 @@ pub fn Parser(comptime config: types.Config) type {
                 const name = identText(self.source, n.name, &buf) orelse continue;
                 if (types.same(name, "generate_series") or types.same(name, "unnest") or types.same(name, "generate_subscripts") or
                     types.same(name, "regexp_matches") or types.same(name, "regexp_split_to_table") or types.same(name, "jsonb_path_query") or
-                    types.same(name, "_pg_expandarray") or types.same(name, "aclexplode") or @import("json_sets.sig").lookup(name) != null) return true;
+                    types.same(name, "_pg_expandarray") or types.same(name, "aclexplode") or @import("json_sets.sig").lookup(name) != null or
+                    types.same(name, "pg_snapshot_xip") or types.same(name, "txid_snapshot_xip") or types.same(name, "pg_listening_channels")) return true;
             }
             return false;
         }
@@ -7611,6 +9687,12 @@ pub fn Parser(comptime config: types.Config) type {
         /// `(base).name` and `(base).*` field selection (B11 wave 5,
         /// composite lane), repeated and mixed with subscripts.
         fn fieldTail(self: *Self, base: u16) Error!u16 {
+            return self.fieldTailFrom(base, 0);
+        }
+
+        /// The same; `start`: the offset of the parenthesized base's first
+        /// token (a missing field's error position; 0: none).
+        fn fieldTailFrom(self: *Self, base: u16, start: usize) Error!u16 {
             var current = base;
             while (self.mode == .standard and self.tokens.dialect == .postgres and self.isSymbol(.dot)) {
                 try self.advance();
@@ -7621,7 +9703,7 @@ pub fn Parser(comptime config: types.Config) type {
                 }
                 // A field name is any label (attr_name: ColLabel).
                 const name = try self.label();
-                const node = try self.pool.add(.{ .kind = .field_select, .a = current, .name = name });
+                const node = try self.pool.add(.{ .kind = .field_select, .a = current, .name = name, .text = .{ .start = @intCast(start), .end = @intCast(start), .len = 0 } });
                 try self.pool.raise(node, current);
                 current = try self.subscriptTail(node);
             }
@@ -7636,7 +9718,7 @@ pub fn Parser(comptime config: types.Config) type {
             var layout: array_module.Subscripts = .{};
             var last = base;
             while (try self.takeSymbol(.lbracket)) {
-                if (layout.count == array_module.max_dims) return self.overList("dimensions in one array", array_module.max_dims, error.ProgramLimitExceeded);
+                if (layout.count == array_module.max_dims) return self.tooManySubscripts();
                 var flag: u3 = 0;
                 var bounds: [2]u16 = .{ none, none };
                 if (!self.isSymbol(.colon)) {

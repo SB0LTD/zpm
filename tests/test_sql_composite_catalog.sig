@@ -166,7 +166,13 @@ fn contract() !void {
 
     try rejects("CREATE TYPE duplicate_fields AS (x INT, x TEXT)", error.DuplicateColumn);
     try rejects("CREATE TYPE trailing_comma AS (x INT,)", error.Syntax);
-    try rejects("CREATE TYPE nested AS (x old_domain)", error.UnsupportedStatement);
+    // A domain attribute (PostgreSQL allows it): replayed, checked on
+    // input, and the domain cannot be dropped while the type uses it.
+    try durable("CREATE TYPE nested AS (x old_domain)");
+    try restored.execute("SELECT ROW(7)::nested", &result);
+    try check(result.row_count == 1);
+    try rejects("DROP DOMAIN old_domain", error.DependentObjects);
+    try durable("DROP TYPE nested");
     try rejects("CREATE TYPE collated AS (x TEXT COLLATE \"C\")", error.UnsupportedStatement);
     try rejects("CREATE DOMAIN coords.\"Point\" AS INT", error.DuplicateObject);
     try rejects("CREATE TABLE coords.\"Point\" (id INT)", error.DuplicateObject);

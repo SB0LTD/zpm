@@ -63,10 +63,43 @@ const privilege_graph = @import("privilege_graph.sig");
 const routine_types = @import("routine_types.sig");
 const execute_privilege = @import("catalog_objects.sig").priv_execute;
 const storage = @import("storage.sig");
+const polymorphic = @import("polymorphic.sig");
+const aggregate_def = @import("aggregate_def.sig");
 const Error = types.Error;
 
 pub const void_oid: u32 = 2278;
 pub const trigger_oid: u32 = 2279;
+/// RETURNS event_trigger (event_trigger.c).
+pub const event_trigger_oid: u32 = 3838;
+/// suppress_redundant_updates_trigger (trigfuncs.c): a built-in trigger
+/// function triggers may name (round 14).
+pub const suppress_redundant_updates_oid: u32 = 1291;
+/// tsvector_update_trigger / tsvector_update_trigger_column
+/// (tsvector_op.c): built-in trigger functions (round 16).
+pub const tsvector_update_trigger_oid: u32 = 3752;
+pub const tsvector_update_trigger_column_oid: u32 = 3753;
+
+/// A built-in trigger function the engine runs itself.
+pub fn builtinTrigger(oid: u32) bool {
+    return oid == suppress_redundant_updates_oid or oid == tsvector_update_trigger_oid or oid == tsvector_update_trigger_column_oid;
+}
+
+/// The built-in trigger function of `name` (pg_catalog), or null.
+pub fn builtinTriggerByName(name: []const u8) ?u32 {
+    if (types.same(name, "suppress_redundant_updates_trigger")) return suppress_redundant_updates_oid;
+    if (types.same(name, "tsvector_update_trigger")) return tsvector_update_trigger_oid;
+    if (types.same(name, "tsvector_update_trigger_column")) return tsvector_update_trigger_column_oid;
+    return null;
+}
+
+/// A built-in trigger function's name.
+pub fn builtinTriggerName(oid: u32) []const u8 {
+    return switch (oid) {
+        tsvector_update_trigger_oid => "tsvector_update_trigger",
+        tsvector_update_trigger_column_oid => "tsvector_update_trigger_column",
+        else => "suppress_redundant_updates_trigger",
+    };
+}
 /// pg_proc.prorettype of a routine with several OUT parameters.
 pub const record_oid: u32 = 2249;
 /// The extended creation op (B11 wave 4, routines-sig lane: ops 80-84).
@@ -83,6 +116,16 @@ pub const trigger_new_table: u8 = 2;
 pub const trigger_constraint: u8 = 4;
 pub const trigger_deferrable: u8 = 8;
 pub const trigger_initially_deferred: u8 = 16;
+/// Op 120 tgenabled bits (round 2): 0 'O', 32 'D', 64 'R', 96 'A'.
+pub const trigger_enabled_mask: u8 = 96;
+pub fn enabledFlags(enabled: u8) u8 {
+    return switch (enabled) {
+        'D' => 32,
+        'R' => 64,
+        'A' => 96,
+        else => 0,
+    };
+}
 /// Logged tgtype bit 128: UPDATE OF column count and numbers are u16.
 pub const trigger_wide_columns: u8 = 128;
 
@@ -177,6 +220,20 @@ pub const Reader = struct {
 /// Routine.language of LANGUAGE internal (B11 wave 6; 0 sql, 1 plpgsql).
 pub const internal_language: u8 = 3;
 
+/// Routine.language of a regression-test library C function (TEST BUILDS
+/// ONLY, Config.regress_helpers; regress_helpers.sig): the body is the link
+/// symbol of a native helper. Product builds never store it.
+pub const regress_language: u8 = 5;
+
+/// Round 2 (routines lane): user aggregates are routines of kind 'a'
+/// with this language; their body is the aggregate_def encoding.
+pub const aggregate_language: u8 = 4;
+/// The "any" and internal pseudo-types (aggregate signatures).
+pub const any_oid: u32 = 2276;
+pub const internal_oid: u32 = 2281;
+/// cstring: a type input function's argument, an output function's result.
+pub const cstring_oid: u32 = 2275;
+
 /// LANGUAGE internal symbols (PostgreSQL's fmgr_builtins names, as
 /// pg_proc.prosrc spells them) and the SQL body each runs as here:
 /// the routine's arguments are $1, $2, .... A symbol not listed is
@@ -196,6 +253,16 @@ const internal_operators = [_]Internal{
     .{ .symbol = "smaller", .body = "SELECT least($1, $2)" },
 };
 const internal_routines = [_]Internal{
+    // Round 4 (ddl lane): type I/O functions a base type names (CREATE
+    // TYPE reads its representation from them; a direct call relabels).
+    .{ .symbol = "int4in", .body = "SELECT $1" },    .{ .symbol = "int4out", .body = "SELECT $1" },
+    .{ .symbol = "int8in", .body = "SELECT $1" },    .{ .symbol = "int8out", .body = "SELECT $1" },
+    .{ .symbol = "textin", .body = "SELECT $1" },    .{ .symbol = "textout", .body = "SELECT $1" },
+    .{ .symbol = "boolin", .body = "SELECT $1" },    .{ .symbol = "boolout", .body = "SELECT $1" },
+    .{ .symbol = "varcharin", .body = "SELECT $1" }, .{ .symbol = "varcharout", .body = "SELECT $1" },
+    .{ .symbol = "varcharsend", .body = "SELECT $1" }, .{ .symbol = "varcharrecv", .body = "SELECT $1" },
+    .{ .symbol = "lower", .body = "SELECT lower($1)" },
+    .{ .symbol = "hashint4", .body = "SELECT hashint4($1::int4)" },
     .{ .symbol = "numeric_add", .body = "SELECT $1 + $2" }, .{ .symbol = "numeric_sub", .body = "SELECT $1 - $2" },
     .{ .symbol = "numeric_mul", .body = "SELECT $1 * $2" }, .{ .symbol = "numeric_div", .body = "SELECT $1 / $2" },
     .{ .symbol = "numeric_mod", .body = "SELECT $1 % $2" }, .{ .symbol = "numeric_eq", .body = "SELECT $1 = $2" },
@@ -204,6 +271,12 @@ const internal_routines = [_]Internal{
     .{ .symbol = "numeric_ge", .body = "SELECT $1 >= $2" }, .{ .symbol = "numeric_abs", .body = "SELECT abs($1)" },
     .{ .symbol = "numeric_uminus", .body = "SELECT -$1" },  .{ .symbol = "numeric_larger", .body = "SELECT greatest($1, $2)" },
     .{ .symbol = "numeric_smaller", .body = "SELECT least($1, $2)" },
+    // Round 2 (routines lane): CREATE OPERATOR's factorial.
+    .{ .symbol = "numeric_fac", .body = "SELECT factorial($1)" },
+    // geo_selfuncs.c: the geometric estimators' constant selectivities.
+    .{ .symbol = "contsel", .body = "SELECT 0.001::float8" },       .{ .symbol = "contjoinsel", .body = "SELECT 0.001::float8" },
+    .{ .symbol = "areasel", .body = "SELECT 0.005::float8" },       .{ .symbol = "areajoinsel", .body = "SELECT 0.005::float8" },
+    .{ .symbol = "positionsel", .body = "SELECT 0.1::float8" },     .{ .symbol = "positionjoinsel", .body = "SELECT 0.1::float8" },
     .{ .symbol = "texteq", .body = "SELECT $1 = $2" },          .{ .symbol = "textne", .body = "SELECT $1 <> $2" },
     .{ .symbol = "booleq", .body = "SELECT $1 = $2" },          .{ .symbol = "boolne", .body = "SELECT $1 <> $2" },
     .{ .symbol = "text_lt", .body = "SELECT $1 < $2" },         .{ .symbol = "text_le", .body = "SELECT $1 <= $2" },
@@ -212,6 +285,8 @@ const internal_routines = [_]Internal{
     .{ .symbol = "int4xor", .body = "SELECT $1 # $2" },         .{ .symbol = "int4not", .body = "SELECT ~$1" },
     .{ .symbol = "int4shl", .body = "SELECT $1 << $2" },        .{ .symbol = "int4shr", .body = "SELECT $1 >> $2" },
     .{ .symbol = "int4inc", .body = "SELECT $1 + 1" },          .{ .symbol = "int8inc", .body = "SELECT $1 + 1" },
+    // int4_sum: NULL state takes the value; a NULL value keeps the state.
+    .{ .symbol = "int4_sum", .body = "SELECT CASE WHEN $2 IS NULL THEN $1 ELSE coalesce($1, 0) + $2 END" },
     .{ .symbol = "numeric_sqrt", .body = "SELECT sqrt($1)" },   .{ .symbol = "dsqrt", .body = "SELECT sqrt($1)" },
     .{ .symbol = "numeric_power", .body = "SELECT power($1, $2)" }, .{ .symbol = "dpow", .body = "SELECT power($1, $2)" },
     .{ .symbol = "numeric_round", .body = "SELECT round($1, $2)" }, .{ .symbol = "dround", .body = "SELECT round($1)" },
@@ -219,6 +294,14 @@ const internal_routines = [_]Internal{
     .{ .symbol = "numeric_ceil", .body = "SELECT ceil($1)" },   .{ .symbol = "dceil", .body = "SELECT ceil($1)" },
     .{ .symbol = "numeric_floor", .body = "SELECT floor($1)" }, .{ .symbol = "dfloor", .body = "SELECT floor($1)" },
     .{ .symbol = "drandom", .body = "SELECT random()" },
+    // float.c / numeric.c transcendental functions (round 7, psqlmisc lane:
+    // psql's \df+ test declares LANGUAGE internal AS 'dsin').
+    .{ .symbol = "dsin", .body = "SELECT sin($1)" },          .{ .symbol = "dcos", .body = "SELECT cos($1)" },
+    .{ .symbol = "dtan", .body = "SELECT tan($1)" },          .{ .symbol = "dasin", .body = "SELECT asin($1)" },
+    .{ .symbol = "dacos", .body = "SELECT acos($1)" },        .{ .symbol = "datan", .body = "SELECT atan($1)" },
+    .{ .symbol = "dexp", .body = "SELECT exp($1)" },          .{ .symbol = "numeric_exp", .body = "SELECT exp($1)" },
+    .{ .symbol = "dlog1", .body = "SELECT ln($1)" },          .{ .symbol = "numeric_ln", .body = "SELECT ln($1)" },
+    .{ .symbol = "dlog10", .body = "SELECT log($1)" },        .{ .symbol = "dcbrt", .body = "SELECT cbrt($1)" },
     .{ .symbol = "i4tod", .body = "SELECT $1::float8" },        .{ .symbol = "int4_numeric", .body = "SELECT $1::numeric" },
     .{ .symbol = "int4_bool", .body = "SELECT $1::boolean" },   .{ .symbol = "bool_int4", .body = "SELECT $1::int4" },
     .{ .symbol = "text_name", .body = "SELECT $1::name" },      .{ .symbol = "name_text", .body = "SELECT $1::text" },
@@ -247,6 +330,17 @@ const internal_routines = [_]Internal{
     .{ .symbol = "session_user", .body = "SELECT session_user" }, .{ .symbol = "current_database", .body = "SELECT current_database()" },
     .{ .symbol = "array_length", .body = "SELECT array_length($1, $2)" }, .{ .symbol = "array_upper", .body = "SELECT array_upper($1, $2)" },
     .{ .symbol = "array_lower", .body = "SELECT array_lower($1, $2)" }, .{ .symbol = "array_ndims", .body = "SELECT array_ndims($1)" },
+    // Aggregate support functions (round 2, routines lane): int4_avg_accum's
+    // state is {count, sum}; float8_accum's {N, Sx, Sxx} (Youngs-Cramer).
+    .{ .symbol = "int8inc_any", .body = "SELECT $1 + 1" },
+    .{ .symbol = "int4_avg_accum", .body = "SELECT ARRAY[$1[1] + 1, $1[2] + $2]::int8[]" },
+    .{ .symbol = "int8_avg", .body = "SELECT CASE WHEN $1[1] = 0 THEN NULL ELSE $1[2]::numeric / $1[1] END" },
+    .{ .symbol = "float8_accum", .body = "SELECT ARRAY[$1[1] + 1, $1[2] + $2, CASE WHEN $1[1] > 0 THEN $1[3] + ($2 * ($1[1] + 1) - ($1[2] + $2)) * ($2 * ($1[1] + 1) - ($1[2] + $2)) / ($1[1] * ($1[1] + 1)) ELSE 0 END]::float8[]" },
+    .{ .symbol = "float8_avg", .body = "SELECT CASE WHEN $1[1] = 0 THEN NULL ELSE $1[2] / $1[1] END" },
+    .{ .symbol = "array_append", .body = "SELECT array_append($1, $2)" },
+    // array_cmp's order: the larger / smaller whole array.
+    .{ .symbol = "array_larger", .body = "SELECT greatest($1, $2)" },
+    .{ .symbol = "array_smaller", .body = "SELECT least($1, $2)" },
 };
 
 /// The SQL body a LANGUAGE internal symbol runs as (null: unknown).
@@ -261,11 +355,17 @@ pub fn internalBody(symbol: []const u8) ?[]const u8 {
 }
 
 pub fn Catalog(comptime config: types.Config) type {
-    if (config.routines > 255 or config.triggers > 255 or config.rules > 255) @compileError("routine capacities must fit write-set slots");
+    // Write-set entries name an object version by its index in their
+    // table-slot field (create_object / drop_object).
+    if (config.routines > std.math.maxInt(types.TableSlot(config)) or config.triggers > std.math.maxInt(types.TableSlot(config)) or
+        config.rules > std.math.maxInt(types.TableSlot(config))) @compileError("routine capacities must fit write-set slots");
     if (config.routine_args > 255 or config.routine_bytes > 0xffff) @compileError("routine capacities must fit change records");
     const V = types.Values(config);
     return struct {
         pub const Name = V.Name;
+        /// A trigger or rule version index in per-table lists.
+        pub const TriggerIndex = if (config.triggers <= 256) u8 else u16;
+        pub const RuleIndex = if (config.rules <= 256) u8 else u16;
         pub const arg_bytes: usize = @max(config.routine_bytes / 4, 16);
         /// Largest object payload (a routine with every argument named).
         pub const payload_bytes: usize = config.routine_bytes + arg_bytes + config.routine_args * (config.name_bytes + 10) + config.columns + 2 * config.name_bytes + 64 + 9 * @as(usize, config.routine_acl_entries) +
@@ -394,6 +494,13 @@ pub fn Catalog(comptime config: types.Config) type {
             /// pg_proc.provolatile: 'i', 's' or 'v'.
             volatility: u8 = 'v',
             strict: bool = false,
+            /// pg_proc.proleakproof (round 4, ddl lane; bit 1 of the logged
+            /// strictness byte).
+            leakproof: bool = false,
+            /// A SQL-standard body's form (prosqlbody; bits 2-3 of the
+            /// logged strictness byte): 0 none (prosrc), 1 RETURN, 2 BEGIN
+            /// ATOMIC, 3 BEGIN ATOMIC ending with a RETURN statement.
+            sql_form: u8 = 0,
             arg_count: usize = 0,
             arg_names: [config.routine_args]Name = @splat(.{}),
             arg_oids: [config.routine_args]u32 = @splat(0),
@@ -511,10 +618,26 @@ pub fn Catalog(comptime config: types.Config) type {
             initially_deferred: bool = false,
             constraint_oid: u32 = 0,
             constraint_relid: u32 = 0,
+            /// pg_trigger.tgenabled (round 2, routines lane): 'O' origin,
+            /// 'D' disabled, 'R' replica, 'A' always (ALTER TABLE ENABLE /
+            /// DISABLE TRIGGER). Op 120 carries other values than 'O' in
+            /// flag bits 32 / 64.
+            enabled: u8 = 'O',
 
             /// Whether the trigger needs the extended record (op 120).
             pub fn extended(self: *const Trigger) bool {
-                return self.old_table.len != 0 or self.new_table.len != 0 or self.constraint;
+                return self.old_table.len != 0 or self.new_table.len != 0 or self.constraint or self.enabled != 'O';
+            }
+
+            /// Whether the trigger fires under session_replication_role
+            /// `replica` (false: origin / local).
+            pub fn fires(self: *const Trigger, replica: bool) bool {
+                return switch (self.enabled) {
+                    'D' => false,
+                    'R' => replica,
+                    'A' => true,
+                    else => !replica,
+                };
             }
 
             pub fn transitions(self: *const Trigger) bool {
@@ -549,6 +672,23 @@ pub fn Catalog(comptime config: types.Config) type {
             /// `multiple` when written in parentheses.
             action: Text = .{},
             multiple: bool = false,
+            /// pg_rewrite.ev_enabled: 'O' origin, 'D' disabled, 'R' replica,
+            /// 'A' always (ALTER TABLE ENABLE / DISABLE RULE); kept in bits
+            /// 1-2 of the record's INSTEAD byte.
+            enabled: u8 = 'O',
+
+            /// Whether the rule fires under session_replication_role
+            /// `replica` (false: origin / local), as matchLocks: replica
+            /// skips ORIGIN and disabled rules, origin REPLICA and
+            /// disabled ones.
+            pub fn fires(self: *const Rule, replica: bool) bool {
+                return switch (self.enabled) {
+                    'D' => false,
+                    'R' => replica,
+                    'A' => true,
+                    else => !replica,
+                };
+            }
         };
 
         /// A user cast (pg_cast; B11 wave 5, composite lane): `function`
@@ -657,7 +797,7 @@ pub fn Catalog(comptime config: types.Config) type {
 
             /// Visible triggers of a table, in name order (PostgreSQL fires
             /// triggers of the same kind alphabetically).
-            pub fn tableTriggers(self: *const Set, table_oid: u32, snap: storage.Snapshot, out: *[config.triggers]u8) usize {
+            pub fn tableTriggers(self: *const Set, table_oid: u32, snap: storage.Snapshot, out: *[config.triggers]TriggerIndex) usize {
                 var count: usize = 0;
                 for (self.triggers[0..self.triggers_end], 0..) |*item, index| {
                     if (!item.live or item.table_oid != table_oid or !item.stamp.visible(snap)) continue;
@@ -701,11 +841,12 @@ pub fn Catalog(comptime config: types.Config) type {
                 return null;
             }
 
-            /// Visible rules of a table for one event, in name order.
-            pub fn tableRules(self: *const Set, table_oid: u32, event: u8, snap: storage.Snapshot, out: *[config.rules]u8) usize {
+            /// Visible rules of a table for one event that fire under the
+            /// session's replication role, in name order.
+            pub fn tableRules(self: *const Set, table_oid: u32, event: u8, snap: storage.Snapshot, replica: bool, out: *[config.rules]RuleIndex) usize {
                 var count: usize = 0;
                 for (self.rules[0..self.rules_end], 0..) |*item, index| {
-                    if (!item.live or item.table_oid != table_oid or item.event != event or !item.stamp.visible(snap)) continue;
+                    if (!item.live or item.table_oid != table_oid or item.event != event or !item.stamp.visible(snap) or !item.fires(replica)) continue;
                     var at = count;
                     while (at > 0 and types.bytesOrder(self.rules[out[at - 1]].name.slice(), item.name.slice()) > 0) : (at -= 1) out[at] = out[at - 1];
                     out[at] = @intCast(index);
@@ -783,7 +924,10 @@ pub fn Catalog(comptime config: types.Config) type {
             typmod: i32 = -1,
             /// A domain value's domain (or domain array type) OID; 0 for
             /// others (B11 wave 6, domain-routines lane).
-            nominal: u32 = 0 };
+            nominal: u32 = 0,
+            /// User base types this argument's type converts to by an
+            /// implicit pg_cast entry (round 4, ddl lane); 0 ends the list.
+            implicit_to: [4]u32 = @splat(0) };
 
         pub const default_slot: u8 = 0xff;
         pub const expanded_slot: u8 = 0xfe;
@@ -801,6 +945,8 @@ pub fn Catalog(comptime config: types.Config) type {
             /// Every supplied argument has exactly its parameter's type
             /// (func_get_detail's exact match; domains count as themselves).
             identical: bool = false,
+            /// A polymorphic parameter took an argument (round 2).
+            polymorphic: bool = false,
         };
 
         pub const Param = struct { name: Name = .{}, oid: u32 = 0, typmod: i32 = -1, mode: u8 = 'i', default: bool = false, input: u8 = default_slot,
@@ -894,10 +1040,21 @@ pub fn Catalog(comptime config: types.Config) type {
             }
             // Types.
             out.identical = supplied.len != 0;
+            // Polymorphic parameters (round 2, routines lane): their
+            // arguments must agree (check_generic_type_consistency).
+            var resolver: polymorphic.Resolver = .{};
             for (params, 0..) |param, position| {
                 const slot = out.slots[position];
                 if (slot == default_slot) continue;
                 if (slot == expanded_slot or suppliedOid(supplied[slot]) != param.oid) out.identical = false;
+                if (polymorphic.isPolymorphic(param.oid)) {
+                    out.polymorphic = true;
+                    if (slot == expanded_slot) {
+                        const element: u32 = if (param.oid == polymorphic.anyarray) polymorphic.anyelement else if (param.oid == polymorphic.anycompatiblearray) polymorphic.anycompatible else return false;
+                        for (supplied[out.expand_from..]) |arg| if (!resolver.add(element, polyArg(arg))) return false;
+                    } else if (!resolver.add(param.oid, polyArg(supplied[slot]))) return false;
+                    continue;
+                }
                 // A domain or enum parameter (domain-routines lane).
                 if (param.value) |typed| {
                     if (slot == expanded_slot) {
@@ -918,17 +1075,31 @@ pub fn Catalog(comptime config: types.Config) type {
                     if (arg.ty != .record) return false;
                     if (arg.typmod == @as(i64, param.oid)) {
                         out.exact += 2;
-                    } else if (arg.typmod > 0) return false;
+                    } else if (arg.typmod > 0) {
+                        // A typed table's row to its OF type (the binder
+                        // lists it among the implicit targets).
+                        for (arg.implicit_to) |target| {
+                            if (target != 0 and target == param.oid) break;
+                        } else return false;
+                    }
                     continue;
                 }
-                const data = types.typeFromOid(param.oid) orelse return false;
-                const declared = types.typeOfData(data);
+                // A reg type parameter (regclass, ...; round 15) takes an
+                // OID value, as the type's binary-coercible oid casts.
+                const declared = if (routine_types.regType(param.oid)) |reg| reg.ty else types.typeOfData(types.typeFromOid(param.oid) orelse return false);
                 if (slot == expanded_slot) {
                     const element = types.elementType(declared) orelse return false;
                     for (supplied[out.expand_from..]) |arg| if (!accepts(arg, element, &out.exact)) return false;
                 } else if (!accepts(supplied[slot], declared, &out.exact)) return false;
             }
+            if (out.polymorphic and !resolver.consistent()) return false;
             return true;
+        }
+
+        /// A supplied argument as a polymorphic resolution input.
+        pub fn polyArg(arg: Supplied) polymorphic.Arg {
+            if (arg.unknown or arg.ty == .unknown) return .{};
+            return polymorphic.known(arg.ty, arg.typmod);
         }
 
         /// An argument of exactly the candidate's types wins (PostgreSQL
@@ -946,6 +1117,7 @@ pub fn Catalog(comptime config: types.Config) type {
             if (arg.nominal != 0) return arg.nominal;
             if (arg.ty == .record) return types.recordTypeOid(arg.typmod);
             if (types.enumType(arg.ty)) return if (arg.typmod > 0) @as(u32, @intCast(arg.typmod)) + @intFromBool(arg.ty != .enum_value) else 0;
+            if (types.userBaseType(arg.ty)) return if (arg.typmod > 0) types.userBaseOid(types.dataTypeOf(arg.ty), arg.typmod) else 0;
             return types.typeOid(types.dataTypeOf(arg.ty));
         }
 
@@ -972,10 +1144,20 @@ pub fn Catalog(comptime config: types.Config) type {
             if (arg.unknown or arg.ty == .unknown) return true;
             if (arg.nominal == oid) return true;
             switch (typed.kind) {
-                .enum_type, .enum_array => {
+                .enum_type, .enum_array, .composite_array => {
                     if (arg.ty != typed.ty or arg.typmod != typed.typmod) return false;
                     exact.* += 2;
                     return true;
+                },
+                // A base type takes itself, or a type with an implicit cast
+                // to it (round 4, ddl lane).
+                .base_type, .base_array => {
+                    if (arg.ty == typed.ty and arg.typmod == typed.typmod) {
+                        exact.* += 2;
+                        return true;
+                    }
+                    for (arg.implicit_to) |target| if (target != 0 and target == oid) return true;
+                    return false;
                 },
                 .domain, .domain_array => {
                     // A domain over an enum or composite type takes values
@@ -1055,7 +1237,7 @@ pub fn Catalog(comptime config: types.Config) type {
             try out.int(u8, item.kind);
             try out.int(u8, item.language);
             try out.int(u8, item.volatility);
-            try out.int(u8, @intFromBool(item.strict));
+            try out.int(u8, @as(u8, @intFromBool(item.strict)) | (@as(u8, @intFromBool(item.leakproof)) << 1) | (item.sql_form << 2));
             try out.int(u8, @intCast(item.arg_count));
             for (0..item.arg_count) |index| {
                 try out.name(item.arg_names[index].slice());
@@ -1154,6 +1336,7 @@ pub fn Catalog(comptime config: types.Config) type {
             if (item.constraint) flags |= trigger_constraint;
             if (item.deferrable) flags |= trigger_deferrable;
             if (item.initially_deferred) flags |= trigger_initially_deferred;
+            flags |= enabledFlags(item.enabled);
             try out.int(u8, flags);
             if (item.old_table.len != 0) try out.name(item.old_table.slice());
             if (item.new_table.len != 0) try out.name(item.new_table.slice());
@@ -1203,7 +1386,13 @@ pub fn Catalog(comptime config: types.Config) type {
             try out.name(item.name.slice());
             try out.int(u32, item.table_oid);
             try out.int(u8, item.event);
-            try out.int(u8, @intFromBool(item.instead));
+            const enabled: u8 = switch (item.enabled) {
+                'D' => 1,
+                'R' => 2,
+                'A' => 3,
+                else => 0,
+            };
+            try out.int(u8, @intFromBool(item.instead) | enabled << 1);
             try out.text(item.where.slice());
         }
 
@@ -1225,8 +1414,24 @@ pub fn Catalog(comptime config: types.Config) type {
 
         /// A built-in type, or an allocated OID: a composite type (B11
         /// wave 5, composite lane) that replay checks against the catalog.
+        /// "any" and internal: aggregate arguments only (round 2).
+        fn pseudoAggregateType(oid: u32) bool {
+            return oid == any_oid or oid == internal_oid;
+        }
+
+        /// LANGUAGE internal (and the regression helpers') routines may
+        /// take or return cstring and take internal, as CREATE FUNCTION
+        /// lets them (type I/O and support functions; round 16).
+        fn nativeLanguage(language: u8) bool {
+            return language == internal_language or (config.regress_helpers and language == regress_language);
+        }
+
+        fn nativePseudoType(oid: u32) bool {
+            return oid == cstring_oid or oid == internal_oid;
+        }
+
         fn knownType(oid: u32) bool {
-            return types.typeFromOid(oid) != null or (oid >= 16384 and oid != 0xffffffff);
+            return types.typeFromOid(oid) != null or routine_types.regType(oid) != null or polymorphic.isPolymorphic(oid) or (oid >= 16384 and oid != 0xffffffff);
         }
 
         /// Whether `oid` names no built-in type (a composite type).
@@ -1277,9 +1482,13 @@ pub fn Catalog(comptime config: types.Config) type {
             out.volatility = try reader.int(u8);
             const strict = try reader.int(u8);
             const count = try reader.int(u8);
-            if ((out.kind != 'f' and out.kind != 'p') or (out.language > 1 and out.language != internal_language) or strict > 1 or count > config.routine_args) return error.InvalidChangeRecord;
+            if ((out.kind != 'f' and out.kind != 'p' and out.kind != 'a') or (out.language > 1 and out.language != internal_language and out.language != aggregate_language and !(config.regress_helpers and out.language == regress_language)) or strict > 15 or count > config.routine_args) return error.InvalidChangeRecord;
+            // A user aggregate (round 2): kind 'a' with the aggregate body.
+            if ((out.kind == 'a') != (out.language == aggregate_language)) return error.InvalidChangeRecord;
             if (out.volatility != 'i' and out.volatility != 's' and out.volatility != 'v') return error.InvalidChangeRecord;
-            out.strict = strict == 1;
+            out.strict = strict & 1 != 0;
+            out.leakproof = strict & 2 != 0;
+            out.sql_form = strict >> 2;
             out.arg_count = count;
             for (0..count) |index| {
                 // Unnamed arguments (`f(INT)`) have an empty name.
@@ -1289,16 +1498,20 @@ pub fn Catalog(comptime config: types.Config) type {
                 } else try readName(&reader, &out.arg_names[index]);
                 out.arg_oids[index] = try reader.int(u32);
                 out.arg_typmods[index] = try reader.int(i32);
-                if (!knownType(out.arg_oids[index])) return error.InvalidChangeRecord;
+                if (!knownType(out.arg_oids[index]) and !(out.kind == 'a' and pseudoAggregateType(out.arg_oids[index])) and
+                    !(nativeLanguage(out.language) and nativePseudoType(out.arg_oids[index]))) return error.InvalidChangeRecord;
             }
             out.return_oid = try reader.int(u32);
             out.return_typmod = try reader.int(i32);
             // record needs the extension (several OUT parameters).
-            if (out.return_oid != void_oid and out.return_oid != trigger_oid and out.return_oid != record_oid and !knownType(out.return_oid)) return error.InvalidChangeRecord;
+            if (out.return_oid != void_oid and out.return_oid != trigger_oid and out.return_oid != event_trigger_oid and out.return_oid != record_oid and !knownType(out.return_oid) and !(out.kind == 'a' and pseudoAggregateType(out.return_oid)) and
+                !(nativeLanguage(out.language) and nativePseudoType(out.return_oid))) return error.InvalidChangeRecord;
             if (out.kind == 'p' and out.return_oid != void_oid and out.return_oid != record_oid) return error.InvalidChangeRecord;
             out.body.len = try readText(&reader, &out.body.bytes);
             // LANGUAGE internal (B11 wave 6): a known built-in symbol.
             if (out.language == internal_language and internalBody(out.body.slice()) == null) return error.InvalidChangeRecord;
+            if (comptime config.regress_helpers) if (out.language == regress_language and !@import("regress_helpers.sig").native(out.body.slice())) return error.InvalidChangeRecord;
+            if (out.kind == 'a') _ = aggregate_def.decode(out.body.slice()) catch return error.InvalidChangeRecord;
             if (!reader.finished()) {
                 out.owner = try reader.int(u32);
                 if (out.owner == 0) return error.InvalidChangeRecord;
@@ -1390,7 +1603,11 @@ pub fn Catalog(comptime config: types.Config) type {
                 // A domain's or enum's array type (domain-routines lane):
                 // validateOp checks it against the catalog.
                 if (userTypeOid(out.arg_oids[index])) continue;
-                if (types.typeFromOid(out.arg_oids[index]) == null or types.elementData(types.typeFromOid(out.arg_oids[index]).?) == null) return error.InvalidChangeRecord;
+                const variadic_oid = out.arg_oids[index];
+                if (variadic_oid == polymorphic.anyarray or variadic_oid == polymorphic.anycompatiblearray) continue;
+                // VARIADIC "any" of an aggregate (round 2).
+                if (out.kind == 'a' and variadic_oid == any_oid) continue;
+                if (types.typeFromOid(variadic_oid) == null or types.elementData(types.typeFromOid(variadic_oid).?) == null) return error.InvalidChangeRecord;
             }
             for (out.param_modes[0..count]) |mode| if (mode == 't' and !out.retset) return error.InvalidChangeRecord;
             out.default_count = try ext.int(u8);
@@ -1408,7 +1625,11 @@ pub fn Catalog(comptime config: types.Config) type {
             // The result type follows the outputs (one: its type; more: record).
             if (out.kind == 'f' and out.out_count == 1 and out.return_oid != out.out_oids[0]) return error.InvalidChangeRecord;
             if (out.out_count > 1 and out.return_oid != record_oid) return error.InvalidChangeRecord;
-            if (out.return_oid == record_oid and out.out_count < (if (out.kind == 'p') @as(usize, 1) else 2)) return error.InvalidChangeRecord;
+            // A function's RETURNS record without OUT parameters takes its
+            // row's shape from the call (a column definition list) or from
+            // the record a PL/pgSQL body returns; one OUT parameter is its
+            // own type.
+            if (out.return_oid == record_oid and (if (out.kind == 'p') out.out_count == 0 else out.out_count == 1)) return error.InvalidChangeRecord;
             if (out.kind == 'p' and out.out_count == 0 and out.return_oid != void_oid) return error.InvalidChangeRecord;
             if (out.kind == 'p' and out.retset) return error.InvalidChangeRecord;
             if (!out.extended()) return error.InvalidChangeRecord;
@@ -1428,7 +1649,7 @@ pub fn Catalog(comptime config: types.Config) type {
         pub fn decodeTriggerExtended(payload: []const u8, out: *Trigger) Error!void {
             var reader = Reader{ .bytes = payload };
             const flags = try reader.int(u8);
-            if (flags == 0 or flags & ~@as(u8, 31) != 0) return error.InvalidChangeRecord;
+            if (flags == 0 or flags & ~@as(u8, 127) != 0) return error.InvalidChangeRecord;
             var old_table: Name = .{};
             var new_table: Name = .{};
             if (flags & trigger_old_table != 0) try readName(&reader, &old_table);
@@ -1451,6 +1672,13 @@ pub fn Catalog(comptime config: types.Config) type {
             out.initially_deferred = flags & trigger_initially_deferred != 0;
             out.constraint_oid = constraint_oid;
             out.constraint_relid = constraint_relid;
+            out.enabled = switch (flags & trigger_enabled_mask) {
+                0 => 'O',
+                32 => 'D',
+                64 => 'R',
+                else => 'A',
+            };
+            if (!out.extended()) return error.InvalidChangeRecord;
             const kind = out.tgtype;
             const events = kind & (tg_insert | tg_delete | tg_update | tg_truncate);
             if (out.transitions()) {
@@ -1516,8 +1744,9 @@ pub fn Catalog(comptime config: types.Config) type {
             out.table_oid = try reader.int(u32);
             out.event = try reader.int(u8);
             const instead = try reader.int(u8);
-            if (out.event < '2' or out.event > '4' or instead > 1) return error.InvalidChangeRecord;
-            out.instead = instead == 1;
+            if (out.event < '2' or out.event > '4' or instead > 7) return error.InvalidChangeRecord;
+            out.instead = instead & 1 == 1;
+            out.enabled = ("ODRA")[instead >> 1];
             out.where.len = try readText(reader, &out.where.bytes);
         }
 
@@ -1663,8 +1892,11 @@ pub fn Catalog(comptime config: types.Config) type {
                         if (item.constraint_oid < 16384 or item.constraint_oid == 0xffffffff or item.constraint_oid == item.oid or overlayHas(overlay, item.constraint_oid) or context.oidTaken(item.constraint_oid)) return error.ChangeRecordConflict;
                         if (item.constraint_relid != 0 and !context.tableLive(item.constraint_relid)) return error.ChangeRecordConflict;
                     }
-                    const function = overlayFind(overlay, .routine, item.function_oid) orelse return error.ChangeRecordConflict;
-                    if (function.return_oid != trigger_oid or function.arg_count != 0) return error.ChangeRecordConflict;
+                    // suppress_redundant_updates_trigger is built in (round 14).
+                    if (!builtinTrigger(item.function_oid)) {
+                        const function = overlayFind(overlay, .routine, item.function_oid) orelse return error.ChangeRecordConflict;
+                        if (function.return_oid != trigger_oid or function.arg_count != 0) return error.ChangeRecordConflict;
+                    }
                     for (&overlay.objects) |*object| {
                         if (object.live and object.class == .trigger and object.table_oid == item.table_oid and types.same(object.name.slice(), item.name.slice())) return error.ChangeRecordConflict;
                     }
@@ -1686,10 +1918,17 @@ pub fn Catalog(comptime config: types.Config) type {
                     var item: Cast = undefined;
                     try decodeCast(payload, &item);
                     if (item.oid < 16384 or item.oid == 0xffffffff or overlayHas(overlay, item.oid) or context.oidTaken(item.oid)) return error.ChangeRecordConflict;
-                    for ([_]u32{ item.source, item.target }) |oid| if (userTypeOid(oid) and !context.compositeLive(oid)) return error.ChangeRecordConflict;
+                    // Domains and enums too (a cast of a domain is kept,
+                    // though never applied; round 16, security lane).
+                    for ([_]u32{ item.source, item.target }) |oid| if (userTypeOid(oid) and !context.userTypeLive(oid)) return error.ChangeRecordConflict;
                     if (item.method == 'f') {
                         const function = overlayFind(overlay, .routine, item.function) orelse return error.ChangeRecordConflict;
-                        if (function.kind != 'f' or function.arg_count < 1 or function.arg_count > 3 or function.arg_oids[0] != item.source or function.return_oid != item.target) return error.ChangeRecordConflict;
+                        if (function.kind != 'f' or function.arg_count < 1 or function.arg_count > 3) return error.ChangeRecordConflict;
+                        // A user type may reach the function's own types
+                        // through a domain or binary coercion (CreateCast
+                        // checked it on the primary).
+                        if (function.arg_oids[0] != item.source and !userTypeOid(item.source)) return error.ChangeRecordConflict;
+                        if (function.return_oid != item.target and !userTypeOid(function.return_oid)) return error.ChangeRecordConflict;
                     }
                     for (&overlay.objects) |*object| {
                         if (object.live and object.class == .cast and object.arg_oids[0] == item.source and object.arg_oids[1] == item.target) return error.ChangeRecordConflict;
@@ -1735,7 +1974,7 @@ pub fn Catalog(comptime config: types.Config) type {
                     .cast => if (object.function_oid != 0) {
                         _ = overlayFind(overlay, .routine, object.function_oid) orelse return error.ChangeRecordConflict;
                     },
-                    .trigger => {
+                    .trigger => if (!builtinTrigger(object.function_oid)) {
                         const function = overlayFind(overlay, .routine, object.function_oid) orelse return error.ChangeRecordConflict;
                         if (function.return_oid != trigger_oid or function.arg_count != 0 or function.kind != 'f') return error.ChangeRecordConflict;
                     },

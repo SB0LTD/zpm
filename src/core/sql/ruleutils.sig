@@ -30,6 +30,7 @@ const value_module = @import("value.sig");
 const numeric = @import("numeric.sig");
 const collation = @import("collation.sig");
 const R = @import("ruleutils_types.sig");
+const index_catalog = @import("index_catalog.sig");
 const Error = types.Error;
 const none = ast.none;
 
@@ -182,12 +183,13 @@ pub fn formatType(oid: u32, typmod: i32, out: *Out) Error!void {
             try out.add(if (oid == R.BIT) "bit(" else "bit varying(");
             try out.number(typmod);
             return out.byte(')');
-        },
+        } else if (oid == R.BIT) return out.add("\"bit\""),
         R.REGCLASS => return out.add("regclass"),
         R.REGTYPE => return out.add("regtype"),
         R.REGNAMESPACE => return out.add("regnamespace"),
         R.REGPROCEDURE => return out.add("regprocedure"),
         R.REGROLE => return out.add("regrole"),
+        2203, 2204, 4191, 3734, 3769 => return out.add(@tagName(ast.regFromOid(oid))),
         R.UNKNOWN => return out.add("unknown"),
         R.PG_NODE_TREE => return out.add("pg_node_tree"),
         else => {},
@@ -203,12 +205,21 @@ pub fn Ruleutils(comptime config: types.Config) type {
     const Ast = ast.Ast(config);
     const Io = value_module.Io(config);
     const Num = numeric.Ops(config.numeric_digits);
-    const max_rtes = config.relations + 2;
+    // FROM items, a JOIN entry per join between them, OLD / NEW.
+    const max_rtes = 2 * config.relations + 2;
+    // USING column names a query level assigns (set_using_names).
+    const max_using = 32;
+    // Star-expanded target columns of one deparse (their names).
+    const max_expanded = 256;
+    const no_rte: u8 = 0xff;
     return struct {
         pub const Name = V.Name;
 
         /// A column of a relation a deparse reads: name, type OID, typmod.
-        pub const Column = struct { name: []const u8 = "", oid: u32 = 0, typmod: i32 = -1 };
+        /// `print`: the name a reference prints with when it is not the
+        /// name the text resolves (a rewrite before RENAME COLUMN: the
+        /// stored text still says `name`, the catalog will say `print`).
+        pub const Column = struct { name: []const u8 = "", oid: u32 = 0, typmod: i32 = -1, print: []const u8 = "" };
 
         /// A relation a FROM item (or an expression's owner) names.
         pub const Relation = struct {
@@ -220,7 +231,44 @@ pub fn Ruleutils(comptime config: types.Config) type {
             /// The unqualified name finds this relation on the search path.
             visible: bool = true,
             width: usize = 0,
+            /// Columns an ALTER TABLE ADD COLUMN is about to append (a view
+            /// text written before the add): a printed column alias list
+            /// names them too, made unique (set_relation_column_names over
+            /// the columns the relation will have).
+            added: []const []const u8 = &.{},
         };
+
+        /// The most inputs a FROM item's user function has here.
+        pub const max_function_arguments = R.max_arguments;
+
+        /// A user function a FROM item calls, as the engine resolves it
+        /// (by name and argument types; an argument type of 0 matches any).
+        pub const FromFunction = struct {
+            /// The engine's handle (the routine).
+            handle: usize = 0,
+            schema: []const u8 = "",
+            /// The unqualified name finds the function on the search path.
+            visible: bool = true,
+            /// The declared input types (the call's arguments coerce to
+            /// them; 0: polymorphic, left as written).
+            arg_count: usize = 0,
+            args: [R.max_arguments]u32 = @splat(0),
+            /// The result (expandRTE): a table's row type, `count` OUT
+            /// columns read through Env.function_column, a scalar (`oid`;
+            /// `out_name`: its single OUT parameter's name), or a record
+            /// without OUT columns (the call needs a column definition
+            /// list).
+            kind: enum { rowtype, columns, scalar, record } = .scalar,
+            rowtype: Relation = .{},
+            count: usize = 0,
+            oid: u32 = 0,
+            typmod: i32 = -1,
+            out_name: []const u8 = "",
+        };
+
+        /// A domain a JSON_TABLE column is typed with: its base type
+        /// (the column reads as it; near lane r13).
+        pub const Domain = struct { oid: u32 = 0, typmod: i32 = -1 };
 
         /// The engine side of a deparse: catalog lookups under the
         /// statement snapshot.
@@ -228,18 +276,39 @@ pub fn Ruleutils(comptime config: types.Config) type {
             ptr: *const anyopaque,
             relation: *const fn (ptr: *const anyopaque, schema: ?[]const u8, name: []const u8, out: *Relation) bool,
             column: *const fn (ptr: *const anyopaque, rel: *const Relation, index: usize) Column,
+            /// A user function called in FROM (none: such items stay
+            /// outside the deparser's subset).
+            function: ?*const fn (ptr: *const anyopaque, schema: ?[]const u8, name: []const u8, args: []const u32, out: *FromFunction) bool = null,
+            /// OUT column `index` of a `.columns` function.
+            function_column: ?*const fn (ptr: *const anyopaque, function: *const FromFunction, index: usize) Column = null,
+            /// The domain an unqualified type name finds on the path
+            /// (none: a domain-typed JSON_TABLE column stays outside).
+            domain: ?*const fn (ptr: *const anyopaque, name: []const u8, out: *Domain) bool = null,
             session: *const value_module.Session,
             quote_all: bool = false,
+            /// The text is a stored definition (not shown): an alias
+            /// set_rtable_names made up is marked (generated_alias).
+            stored_form: bool = false,
         };
 
-        const RteKind = enum { relation, query, values, cte, old, new };
+        /// After a made-up alias in a stored text: the alias the entry
+        /// had before (empty: none), so a later deparse names the entry
+        /// as PostgreSQL does (`/*rtname a2*/`).
+        pub const generated_alias = "/*rtname";
+
+        const RteKind = enum { relation, query, values, cte, old, new, join, function, table_func };
 
         /// A range table entry of one query level.
         const Rte = struct {
             kind: RteKind = .relation,
             refname: Name = .{},
+            /// The name printed for the entry: refname, or refname_N when
+            /// an outer level or an earlier entry has it (set_rtable_names).
+            /// Empty: refname.
+            display: Name = .{},
             /// FROM item index in its block (none for OLD / NEW / the
-            /// expression owner).
+            /// expression owner). A JOIN entry: the item holding the join
+            /// (kind, ON, USING): its right operand's first item.
             item: usize = 0,
             relation: Relation = .{},
             /// The block of a subquery, CTE or VALUES item.
@@ -248,6 +317,34 @@ pub fn Ruleutils(comptime config: types.Config) type {
             aliases: u16 = none,
             cte: ?*const Ast.Cte = null,
             width: usize = 0,
+            /// A JOIN entry's operands (entries of the same level).
+            left: u8 = no_rte,
+            right: u8 = no_rte,
+            /// The JOIN entry this entry is an operand of.
+            parent: u8 = no_rte,
+            /// Unqualified column names find this entry's columns (a FROM
+            /// list operand: a lone item or the top join of a join tree).
+            cols_visible: bool = true,
+            /// The refname qualifies its columns (an unnamed join: no).
+            rel_visible: bool = true,
+            /// A JOIN USING entry's merged column names as assigned
+            /// (set_using_names): Scope.using_names[using_first..].
+            using_first: u16 = 0,
+            using_count: u16 = 0,
+            /// `JOIN ... USING (...) AS alias`.
+            using_alias: Name = .{},
+            /// The written alias is one a stored text made up
+            /// (generated_alias); `user_alias` is the entry's own, if any.
+            generated: bool = false,
+            user_alias: Name = .{},
+            /// A function entry: its first call (ROWS FROM chains the
+            /// others through `next`), WITH ORDINALITY, and whether
+            /// `aliases` is the call's column definition list.
+            call: u16 = none,
+            ordinality: bool = false,
+            coldefs: bool = false,
+            /// The function entry has a written alias.
+            aliased: bool = false,
         };
 
         const Scope = struct {
@@ -256,16 +353,63 @@ pub fn Ruleutils(comptime config: types.Config) type {
             /// The range table length PostgreSQL would have (JOINs count).
             rtable: usize = 0,
             parent: ?*const Scope = null,
+            /// The parent level only names entries (set_rtable_names), its
+            /// columns are not in reach: a FROM subquery or a CTE body.
+            sealed: bool = false,
             block: ?*const Ast.Select = null,
+            /// The entry of each FROM item.
+            item_rte: [config.relations]u8 = undefined,
+            /// The FROM list operands (comma-separated), as entries.
+            tops: [config.relations]u8 = undefined,
+            top_count: usize = 0,
+            /// set_using_names: every JOIN USING name of the level, and
+            /// whether they must be unique across it (a merged column that
+            /// is not a plain column of an input: has_dangerous_join_using).
+            using_names: [max_using]Name = undefined,
+            using_len: usize = 0,
+            unique_using: bool = false,
+            /// A FROM subquery's width is not known yet (its stars are
+            /// expanded by its own analysis): the first scope pass.
+            partial: bool = false,
         };
+
+        /// A star-expanded target column: its name (FigureColname).
+        const Expanded = struct { name: Name = .{} };
 
         const Self = @This();
 
         env: *const Env,
         pool: *Ast.Pool,
         source: []const u8,
+        expanded: [max_expanded]Expanded = undefined,
+        expanded_len: usize = 0,
+        /// The view's stored column names: its top block's stars expand
+        /// to the columns it had when it was created (PostgreSQL expands
+        /// them in CREATE VIEW), not to columns added since.
+        view_root: u16 = none,
+        view_names: ?*const ResultNames = null,
+        /// A SQL-standard function body's routine: names no column
+        /// resolves and `$n` are its parameters (sql_fn_post_column_ref).
+        routine: ?*const Function = null,
+        /// The statement is a RETURN (Query.isReturn): RETURN for SELECT,
+        /// and its target has no name to show.
+        is_return: bool = false,
+        /// Column references bound to the level they are analyzed in (a
+        /// FROM function's arguments reading earlier items are LATERAL).
+        level_refs: usize = 0,
+        /// A rule action's ON CONFLICT / RETURNING clauses: whole rows of
+        /// its target and EXCLUDED entries are in reach.
+        rule_rows: bool = false,
 
+        /// A missing link (none, or past the pool) reads as a NULL constant
+        /// node instead of indexing out of the pool: a deparse of a tree
+        /// with an absent optional part degrades, it does not panic.
+        threadlocal var absent: ast.Node = .{};
         fn node(self: *const Self, id: u16) *ast.Node {
+            if (id >= self.pool.nodes.len) {
+                absent = .{};
+                return &absent;
+            }
             return &self.pool.nodes[id];
         }
 
@@ -296,6 +440,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 .regnamespace => R.REGNAMESPACE,
                 .regprocedure => R.REGPROCEDURE,
                 .regrole => R.REGROLE,
+                .regoper, .regoperator, .regcollation, .regconfig, .regdictionary => |reg| ast.regOid(reg),
                 .none => R.OID,
             };
             return types.typeOid(types.dataTypeOf(n.ty));
@@ -311,13 +456,14 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     n.ty = .unknown;
                     n.typmod = -1;
                 },
-                R.REGCLASS, R.REGTYPE, R.REGNAMESPACE, R.REGPROCEDURE, R.REGROLE => {
+                R.REGCLASS, R.REGTYPE, R.REGNAMESPACE, R.REGPROCEDURE, R.REGROLE, 2203, 2204, 4191, 3734, 3769 => {
                     n.ty = .oid;
                     n.typmod = switch (oid) {
                         R.REGCLASS => ast.regclass_typmod,
                         R.REGTYPE => ast.regtype_typmod,
                         R.REGPROCEDURE => ast.regprocedure_typmod,
                         R.REGROLE => ast.regrole_typmod,
+                        2203, 2204, 4191, 3734, 3769 => ast.regTypmod(ast.regFromOid(oid)),
                         else => ast.regnamespace_typmod,
                     };
                 },
@@ -338,6 +484,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 .regnamespace => R.REGNAMESPACE,
                 .regprocedure => R.REGPROCEDURE,
                 .regrole => R.REGROLE,
+                .regoper, .regoperator, .regcollation, .regconfig, .regdictionary => |reg| ast.regOid(reg),
                 .none => R.OID,
             };
             return types.typeOid(types.dataTypeOf(n.cast_type));
@@ -348,6 +495,35 @@ pub fn Ruleutils(comptime config: types.Config) type {
         }
 
         // ---- scopes --------------------------------------------------------
+
+        /// set_rtable_names: a name no entry of this level or an outer one
+        /// prints, `name_N` (the first free N from 1) when `name` is taken.
+        fn uniqueName(scope: *const Scope, name: Name) Name {
+            if (!nameTaken(scope, name.slice())) return name;
+            var number: usize = 1;
+            while (number < 10000) : (number += 1) {
+                var candidate = name;
+                var digits: [8]u8 = undefined;
+                const suffix = std.fmt.bufPrint(&digits, "_{d}", .{number}) catch return name;
+                const keep = @min(candidate.len, candidate.bytes.len - suffix.len);
+                @memcpy(candidate.bytes[keep..][0..suffix.len], suffix);
+                candidate.len = keep + suffix.len;
+                if (!nameTaken(scope, candidate.slice())) return candidate;
+            }
+            return name;
+        }
+
+        fn nameTaken(scope: *const Scope, name: []const u8) bool {
+            var level: ?*const Scope = scope;
+            while (level) |current| : (level = current.parent) {
+                for (current.rtes[0..current.count]) |*rte| if (std.mem.eql(u8, displayName(rte), name)) return true;
+            }
+            return false;
+        }
+
+        fn displayName(rte: *const Rte) []const u8 {
+            return if (rte.display.len != 0) rte.display.slice() else rte.refname.slice();
+        }
 
         fn addRte(scope: *Scope, rte: Rte) Error!void {
             if (scope.count == max_rtes) return error.StatementTooComplex;
@@ -366,47 +542,455 @@ pub fn Ruleutils(comptime config: types.Config) type {
             return null;
         }
 
-        /// The range table of `block`: its FROM items in order.
-        fn blockScope(self: *const Self, block: *const Ast.Select, parent: ?*const Scope, scope: *Scope) Error!void {
-            scope.* = .{ .parent = parent, .block = block };
-            for (block.items[0..block.item_count], 0..) |*item, index| {
-                if (item.function != none or item.group_end != none or item.natural or item.using.len != 0 or item.lateral or item.sample_method != 0) return error.UnsupportedStatement;
-                var rte: Rte = .{ .item = index, .aliases = item.column_aliases };
-                if (item.query != none) {
-                    const sub = &self.pool.queries[item.query];
-                    // A VALUES block (the parser sets `count` to its width but
-                    // no targets; B12 wave 7, RB-09).
-                    rte.kind = if (sub.values != none and sub.set_op == .none) .values else .query;
-                    rte.query = item.query;
-                    if (item.alias == null) return error.UnsupportedStatement;
-                } else {
-                    const name = self.ident(item.name);
-                    const cte = if (item.schema == null) findCte(scope, self.source, name.slice()) orelse findCte(parent, self.source, name.slice()) else null;
-                    if (cte) |definition| {
-                        rte.kind = .cte;
-                        rte.cte = definition;
-                        rte.query = definition.query;
-                    } else {
-                        const schema = if (item.schema) |qualifier| self.ident(qualifier) else Name{};
-                        if (!self.env.relation(self.env.ptr, if (item.schema != null) schema.slice() else null, name.slice(), &rte.relation)) return error.UnsupportedStatement;
-                    }
-                    rte.refname = name;
-                }
-                if (item.alias) |alias| rte.refname = self.ident(alias);
-                rte.width = try self.rteWidth(&rte);
-                try addRte(scope, rte);
-                if (index != 0 and !item.comma_separated) scope.rtable += 1;
-                scope.rtable += 1;
+        /// The range table of `block`: its FROM items in order, a JOIN
+        /// entry after the operands of each join (transformFromClause).
+        /// `sealed`: the parent level names entries only (a FROM subquery,
+        /// a CTE body).
+        fn blockScope(self: *const Self, block: *const Ast.Select, parent: ?*const Scope, sealed: bool, scope: *Scope) Error!void {
+            scope.* = .{ .parent = parent, .block = block, .sealed = sealed };
+            if (block.item_count > config.relations) return error.StatementTooComplex;
+            var index: usize = 0;
+            while (index < block.item_count) {
+                // A FROM list operand: items joined left-deep up to the
+                // next comma-separated item.
+                var end = index + 1;
+                while (end < block.item_count and !block.items[end].comma_separated) end += 1;
+                scope.tops[scope.top_count] = try self.joinRun(block, scope, index, end);
+                scope.top_count += 1;
+                index = end;
             }
+            // A join's operands are reached by their names alone; the
+            // join's own columns are the unqualified ones.
+            for (scope.rtes[0..scope.count]) |*rte| rte.cols_visible = false;
+            for (scope.tops[0..scope.top_count]) |top| scope.rtes[top].cols_visible = true;
+            self.assignUsingNames(scope) catch |err| if (!scope.partial) return err;
+        }
+
+        /// Items `first`..`end` - 1 as one left-deep join tree; a
+        /// parenthesized right operand (`group_end`) nests. Its top entry.
+        fn joinRun(self: *const Self, block: *const Ast.Select, scope: *Scope, first: usize, end: usize) Error!u8 {
+            var left = try self.itemRte(block, scope, first);
+            var index = first + 1;
+            while (index < end) {
+                const item = &block.items[index];
+                var next = index + 1;
+                var right: u8 = undefined;
+                if (item.group_end != none and item.group_end > index) {
+                    next = @as(usize, item.group_end) + 1;
+                    if (next > end) return error.UnsupportedStatement;
+                    right = try self.joinRun(block, scope, index, next);
+                } else right = try self.itemRte(block, scope, index);
+                const at: u8 = @intCast(scope.count);
+                var join: Rte = .{ .kind = .join, .item = index, .left = left, .right = right, .rel_visible = false };
+                if (item.using_alias) |alias| join.using_alias = self.ident(alias);
+                try addRte(scope, join);
+                scope.rtes[left].parent = at;
+                scope.rtes[right].parent = at;
+                const width_left = scope.rtes[left].width;
+                const width_right = scope.rtes[right].width;
+                const merged = self.usingCount(scope, at) catch 0;
+                scope.rtes[at].width = (width_left + width_right) -| merged;
+                scope.rtable += 1;
+                left = at;
+                index = next;
+            }
+            return left;
+        }
+
+        /// The entry of FROM item `index` (a table, CTE, subquery, VALUES
+        /// list or aliased join group).
+        fn itemRte(self: *const Self, block: *const Ast.Select, scope: *Scope, index: usize) Error!u8 {
+            const item = &block.items[index];
+            if (item.function == none and item.lateral and !item.join_alias) return error.UnsupportedStatement;
+            // TABLESAMPLE: BERNOULLI or SYSTEM over a relation.
+            if (item.sample_method != 0 and (item.sample_method > 2 or item.query != none)) return error.UnsupportedStatement;
+            var rte: Rte = .{ .item = index, .aliases = item.column_aliases };
+            if (item.function != none) {
+                // addRangeTableEntryForFunction: named by its alias, else
+                // by its first function.
+                const call = self.node(item.function);
+                if (call.kind == .function and (call.func == .json_table or call.func == .xmltable)) {
+                    // addRangeTableEntryForTableFunc: eref "json_table" /
+                    // "xmltable".
+                    if (item.column_aliases != none or item.ordinality) return error.UnsupportedStatement;
+                    rte.kind = .table_func;
+                    rte.call = item.function;
+                    const eref: []const u8 = if (call.func == .json_table) "json_table" else "xmltable";
+                    rte.refname = .{ .len = eref.len };
+                    @memcpy(rte.refname.bytes[0..eref.len], eref);
+                    if (item.alias) |alias| rte.refname = self.ident(alias);
+                    rte.display = uniqueName(scope, rte.refname);
+                    rte.width = try self.rteWidth(&rte);
+                    const at: u8 = @intCast(scope.count);
+                    try addRte(scope, rte);
+                    scope.item_rte[index] = at;
+                    scope.rtable += 1;
+                    return at;
+                }
+                if (call.kind != .function or call.func != .none) return error.UnsupportedStatement;
+                rte.kind = .function;
+                rte.call = item.function;
+                rte.ordinality = item.ordinality;
+                rte.coldefs = item.column_aliases != none and self.node(item.column_aliases).boolean;
+                rte.aliased = item.alias != null;
+                rte.refname = self.ident(call.name);
+            } else if (item.query != none) {
+                const sub = &self.pool.queries[item.query];
+                // A VALUES block (the parser sets `count` to its width but
+                // no targets; B12 wave 7, RB-09).
+                rte.kind = if (sub.values != none and sub.set_op == .none) .values else .query;
+                rte.query = item.query;
+                if (item.alias == null) return error.UnsupportedStatement;
+                // An aliased join group's items are entries of this level
+                // in PostgreSQL's range table.
+                if (item.join_alias) scope.rtable += 2;
+            } else {
+                const name = self.ident(item.name);
+                const cte = if (item.schema == null) findCte(scope, self.source, name.slice()) orelse findCte(scope.parent, self.source, name.slice()) else null;
+                if (cte) |definition| {
+                    rte.kind = .cte;
+                    rte.cte = definition;
+                    rte.query = definition.query;
+                } else {
+                    const schema = if (item.schema) |qualifier| self.ident(qualifier) else Name{};
+                    if (!self.env.relation(self.env.ptr, if (item.schema != null) schema.slice() else null, name.slice(), &rte.relation)) return error.UnsupportedStatement;
+                }
+                rte.refname = name;
+            }
+            if (item.alias) |alias| rte.refname = self.ident(alias);
+            // set_rtable_names: an unaliased relation is named by its
+            // current name (get_rel_name), not the name the text was
+            // written with (a rewrite after RENAME prints the new one;
+            // `refname` keeps resolving the text's own qualifiers).
+            var printed = rte.refname;
+            if (item.alias != null and rte.kind == .relation) if (self.generatedBase(item.alias.?, &rte.user_alias)) {
+                rte.generated = true;
+                printed = rte.user_alias;
+            };
+            if ((item.alias == null or (rte.generated and rte.user_alias.len == 0)) and rte.kind == .relation and rte.relation.name.len != 0 and rte.relation.name.len <= printed.bytes.len) {
+                @memcpy(printed.bytes[0..rte.relation.name.len], rte.relation.name);
+                printed.len = rte.relation.name.len;
+            }
+            rte.display = uniqueName(scope, printed);
+            rte.width = try self.rteWidth(&rte);
+            if ((rte.kind == .query or rte.kind == .cte) and rte.width == 0) scope.partial = true;
+            const at: u8 = @intCast(scope.count);
+            try addRte(scope, rte);
+            scope.item_rte[index] = at;
+            scope.rtable += 1;
+            return at;
+        }
+
+        /// The alias a stored text's made-up alias stands for (empty:
+        /// none); false when `alias` is written by the user.
+        fn generatedBase(self: *const Self, alias: ast.Ident, out: *Name) bool {
+            var at = alias.span.start + alias.span.len + @intFromBool(alias.quoted);
+            while (at < self.source.len and lexer.isSpace(self.source[at])) at += 1;
+            if (!std.mem.startsWith(u8, self.source[at..], generated_alias)) return false;
+            at += generated_alias.len;
+            while (at < self.source.len and self.source[at] == ' ') at += 1;
+            const end = std.mem.indexOfPos(u8, self.source, at, "*/") orelse return false;
+            const base = self.source[at..end];
+            if (base.len > out.bytes.len) return false;
+            out.* = .{ .len = base.len };
+            @memcpy(out.bytes[0..base.len], base);
+            return true;
+        }
+
+        // ---- join columns (expandRTE over a JOIN, buildMergedJoinVar) ----
+
+        /// The number of merged columns of JOIN entry `at`: its USING
+        /// list, or for NATURAL the column names its operands share.
+        fn usingCount(self: *const Self, scope: *const Scope, at: u8) Error!usize {
+            const rte = &scope.rtes[at];
+            const item = &scope.block.?.items[rte.item];
+            if (!item.natural) return item.using.len;
+            var count: usize = 0;
+            var scratch: Name = .{};
+            for (0..scope.rtes[rte.left].width) |column| {
+                const info = try self.columnOf(scope, rte.left, column, &scratch);
+                if (try self.findColumn(scope, rte.right, info.name) != null) count += 1;
+            }
+            return count;
+        }
+
+        /// Merged column `k` of JOIN entry `at` as written (or, for
+        /// NATURAL, the k-th shared name in the left operand's order).
+        fn usingName(self: *const Self, scope: *const Scope, at: u8, k: usize) Error!Name {
+            const rte = &scope.rtes[at];
+            const item = &scope.block.?.items[rte.item];
+            if (!item.natural) return self.ident(self.pool.namesOf(item.using)[k]);
+            var seen: usize = 0;
+            var scratch: Name = .{};
+            for (0..scope.rtes[rte.left].width) |column| {
+                const info = try self.columnOf(scope, rte.left, column, &scratch);
+                if (try self.findColumn(scope, rte.right, info.name) == null) continue;
+                if (seen == k) {
+                    var out: Name = .{};
+                    out.len = @min(info.name.len, out.bytes.len);
+                    @memcpy(out.bytes[0..out.len], info.name[0..out.len]);
+                    return out;
+                }
+                seen += 1;
+            }
+            return error.UnsupportedStatement;
+        }
+
+        fn isUsing(self: *const Self, scope: *const Scope, at: u8, name: []const u8) Error!bool {
+            const count = try self.usingCount(scope, at);
+            for (0..count) |k| if (types.same((try self.usingName(scope, at, k)).slice(), name)) return true;
+            return false;
+        }
+
+        /// The first column of entry `at` named `name`.
+        fn findColumn(self: *const Self, scope: *const Scope, at: u8, name: []const u8) Error!?usize {
+            var scratch: Name = .{};
+            for (0..scope.rtes[at].width) |column| {
+                if (types.same((try self.columnOf(scope, at, column, &scratch)).name, name)) return column;
+            }
+            return null;
+        }
+
+        /// A column of an entry as a JOIN entry's input: entry and column.
+        const VarRef = struct { rte: u8, column: u16 };
+
+        /// Which operand column JOIN column `index` stands for: merged
+        /// columns first, then the left operand's others, then the right's.
+        const JoinPart = struct { merged: bool, side: u8, column: usize, right_column: usize = 0 };
+
+        fn joinPart(self: *const Self, scope: *const Scope, at: u8, index: usize) Error!JoinPart {
+            const rte = &scope.rtes[at];
+            const merged = try self.usingCount(scope, at);
+            if (index < merged) {
+                const name = try self.usingName(scope, at, index);
+                const left = (try self.findColumn(scope, rte.left, name.slice())) orelse return error.UnsupportedStatement;
+                const right = (try self.findColumn(scope, rte.right, name.slice())) orelse return error.UnsupportedStatement;
+                return .{ .merged = true, .side = rte.left, .column = left, .right_column = right };
+            }
+            var rest = index - merged;
+            var scratch: Name = .{};
+            for ([_]u8{ rte.left, rte.right }) |side| {
+                for (0..scope.rtes[side].width) |column| {
+                    const info = try self.columnOf(scope, side, column, &scratch);
+                    if (merged != 0 and try self.isUsing(scope, at, info.name)) continue;
+                    if (rest == 0) return .{ .merged = false, .side = side, .column = column };
+                    rest -= 1;
+                }
+            }
+            return error.UnsupportedStatement;
+        }
+
+        /// Name, type and typmod of column `index` of entry `at` (a JOIN
+        /// entry's columns as expandRTE lists them).
+        fn columnOf(self: *const Self, scope: *const Scope, at: u8, index: usize, name: *Name) Error!Column {
+            const rte = &scope.rtes[at];
+            if (rte.kind != .join) return self.rteColumn(rte, index, name);
+            const part = try self.joinPart(scope, at, index);
+            if (!part.merged) return self.columnOf(scope, part.side, part.column, name);
+            var left_name: Name = .{};
+            var right_name: Name = .{};
+            const left = try self.columnOf(scope, rte.left, part.column, &left_name);
+            const right = try self.columnOf(scope, rte.right, part.right_column, &right_name);
+            const common = R.commonType(&.{ left.oid, right.oid }) orelse return error.UnsupportedStatement;
+            name.* = try self.usingName(scope, at, index);
+            return .{ .name = name.slice(), .oid = common, .typmod = mergedTypmod(left, right, common) };
+        }
+
+        /// select_common_typmod over a merged column's two inputs.
+        fn mergedTypmod(left: Column, right: Column, common: u32) i32 {
+            if (left.oid != common or right.oid != common or left.typmod != right.typmod) return -1;
+            return left.typmod;
+        }
+
+        /// The input column JOIN column `index` of entry `at` is (a JOIN
+        /// alias variable that is a plain Var), or null for a merged
+        /// column that is an expression: FULL JOIN's COALESCE, or an input
+        /// coerced to the common type (buildMergedJoinVar).
+        fn joinSource(self: *const Self, scope: *const Scope, at: u8, index: usize) Error!?VarRef {
+            const rte = &scope.rtes[at];
+            const part = try self.joinPart(scope, at, index);
+            if (!part.merged) return .{ .rte = part.side, .column = @intCast(part.column) };
+            var left_name: Name = .{};
+            var right_name: Name = .{};
+            const left = try self.columnOf(scope, rte.left, part.column, &left_name);
+            const right = try self.columnOf(scope, rte.right, part.right_column, &right_name);
+            const common = R.commonType(&.{ left.oid, right.oid }) orelse return error.UnsupportedStatement;
+            const typmod = mergedTypmod(left, right, common);
+            const left_plain = left.oid == common and left.typmod == typmod;
+            const right_plain = right.oid == common and right.typmod == typmod;
+            const left_ref: VarRef = .{ .rte = rte.left, .column = @intCast(part.column) };
+            const right_ref: VarRef = .{ .rte = rte.right, .column = @intCast(part.right_column) };
+            return switch (scope.block.?.items[rte.item].join) {
+                .full => null,
+                .left => if (left_plain) left_ref else null,
+                .right => if (right_plain) right_ref else null,
+                else => if (left_plain) left_ref else if (right_plain) right_ref else null,
+            };
+        }
+
+        // ---- column names (set_using_names, set_relation_column_names) --
+
+        /// set_using_names over the level's join trees, after
+        /// has_dangerous_join_using decides whether USING names must be
+        /// unique across the level.
+        fn assignUsingNames(self: *const Self, scope: *Scope) Error!void {
+            for (scope.rtes[0..scope.count], 0..) |*rte, at| {
+                if (rte.kind != .join) continue;
+                const merged = self.usingCount(scope, @intCast(at)) catch 0;
+                for (0..merged) |k| {
+                    if ((try self.joinSource(scope, @intCast(at), k)) == null) scope.unique_using = true;
+                }
+            }
+            for (scope.tops[0..scope.top_count]) |top| try self.setUsingNames(scope, top);
+        }
+
+        fn setUsingNames(self: *const Self, scope: *Scope, at: u8) Error!void {
+            if (scope.rtes[at].kind != .join) return;
+            const merged = self.usingCount(scope, at) catch return;
+            if (scope.using_len + merged > max_using) return error.StatementTooComplex;
+            scope.rtes[at].using_first = @intCast(scope.using_len);
+            scope.rtes[at].using_count = 0;
+            for (0..merged) |k| {
+                var name: Name = .{};
+                if (!try self.pushedName(scope, at, k, &name)) {
+                    name = try self.usingName(scope, at, k);
+                    name = uniqueColumnName(scope, at, name, null);
+                }
+                scope.using_names[scope.using_len] = name;
+                scope.using_len += 1;
+                scope.rtes[at].using_count += 1;
+            }
+            try self.setUsingNames(scope, scope.rtes[at].left);
+            try self.setUsingNames(scope, scope.rtes[at].right);
+        }
+
+        /// The name a parent join pushes down to column `index` of entry
+        /// `at`: the USING name of the topmost unnamed join merging it.
+        fn pushedName(self: *const Self, scope: *const Scope, at: u8, index: usize, out: *Name) Error!bool {
+            const parent = scope.rtes[at].parent;
+            if (parent == no_rte) return false;
+            const join = &scope.rtes[parent];
+            const merged = try self.usingCount(scope, parent);
+            // The parent's column standing for this one.
+            var position: ?usize = null;
+            for (0..join.width) |candidate| {
+                const part = try self.joinPart(scope, parent, candidate);
+                const hit = if (part.merged)
+                    (join.left == at and part.column == index) or (join.right == at and part.right_column == index)
+                else
+                    part.side == at and part.column == index;
+                if (hit) {
+                    position = candidate;
+                    break;
+                }
+            }
+            const found = position orelse return false;
+            if (found < merged and join.using_count > found) {
+                out.* = scope.using_names[join.using_first + found];
+                return true;
+            }
+            return self.pushedName(scope, parent, found, out);
+        }
+
+        /// make_colname_unique against the level's USING names (when they
+        /// must be unique), the USING names of the joins above `at` and
+        /// `others` (an entry's other columns).
+        fn uniqueColumnName(scope: *const Scope, at: u8, name: Name, others: ?*const OtherNames) Name {
+            if (columnNameFree(scope, at, name.slice(), others)) return name;
+            var number: usize = 1;
+            while (number < 10000) : (number += 1) {
+                var candidate = name;
+                var digits: [8]u8 = undefined;
+                const suffix = std.fmt.bufPrint(&digits, "_{d}", .{number}) catch return name;
+                const keep = @min(candidate.len, candidate.bytes.len - suffix.len);
+                @memcpy(candidate.bytes[keep..][0..suffix.len], suffix);
+                candidate.len = keep + suffix.len;
+                if (columnNameFree(scope, at, candidate.slice(), others)) return candidate;
+            }
+            return name;
+        }
+
+        const OtherNames = struct { rules: *const Self, rte: u8, column: usize };
+
+        fn columnNameFree(scope: *const Scope, at: u8, name: []const u8, others: ?*const OtherNames) bool {
+            if (scope.unique_using) {
+                for (scope.using_names[0..scope.using_len]) |*used| if (std.mem.eql(u8, used.slice(), name)) return false;
+            }
+            // The USING names of the joins above (parentUsing), and this
+            // join's own earlier ones.
+            var level = at;
+            while (level != no_rte) : (level = scope.rtes[level].parent) {
+                const rte = &scope.rtes[level];
+                if (rte.kind != .join) continue;
+                for (scope.using_names[rte.using_first..][0..rte.using_count]) |*used| if (std.mem.eql(u8, used.slice(), name)) return false;
+            }
+            if (others) |list| {
+                var scratch: Name = .{};
+                // make_colname_unique: the names given to the entry's
+                // earlier columns.
+                for (0..@min(list.column, scope.rtes[list.rte].width)) |column| {
+                    const info = list.rules.columnOf(scope, list.rte, column, &scratch) catch continue;
+                    const own = if (info.print.len != 0) info.print else info.name;
+                    if (std.mem.eql(u8, own, name)) return false;
+                }
+            }
+            return true;
+        }
+
+        /// The name a variable of column `index` of entry `at` prints
+        /// with: a pushed-down USING name, else its own name made unique.
+        fn columnName(self: *const Self, scope: *const Scope, at: u8, index: usize, out: *Name) Error!void {
+            const rte = &scope.rtes[at];
+            if (rte.kind == .join and index < rte.using_count) {
+                out.* = scope.using_names[rte.using_first + index];
+                return;
+            }
+            if (try self.pushedName(scope, at, index, out)) return;
+            var scratch: Name = .{};
+            const info = try self.columnOf(scope, at, index, &scratch);
+            const own = if (info.print.len != 0) info.print else info.name;
+            var name: Name = .{};
+            name.len = @min(own.len, name.bytes.len);
+            @memcpy(name.bytes[0..name.len], own[0..name.len]);
+            const others: OtherNames = .{ .rules = self, .rte = at, .column = index };
+            out.* = uniqueColumnName(scope, at, name, &others);
+        }
+
+        /// The entry's columns print under other names than their own
+        /// (set_relation_column_names' changed_any: a USING name above it,
+        /// or make_colname_unique among the entry's own columns, as in a
+        /// join group whose sides share a name).
+        fn columnsRenamed(self: *const Self, scope: *const Scope, at: u8) Error!bool {
+            var scratch: Name = .{};
+            var printed: Name = .{};
+            for (0..scope.rtes[at].width) |column| {
+                const info = try self.columnOf(scope, at, column, &scratch);
+                try self.columnName(scope, at, column, &printed);
+                const own = if (info.print.len != 0) info.print else info.name;
+                if (!std.mem.eql(u8, own, printed.slice())) return true;
+            }
+            return false;
         }
 
         fn rteWidth(self: *const Self, rte: *const Rte) Error!usize {
             return switch (rte.kind) {
                 .relation, .old, .new => rte.relation.width,
+                .join => rte.width,
                 .query, .cte => blk: {
+                    // Before the block's analysis expands its stars its
+                    // width is not known yet (the first scope pass).
                     const block = self.outputBlock(rte.query);
-                    for (block.targets[0..block.count]) |*target| if (target.star) return error.UnsupportedStatement;
+                    // A VALUES block has no targets: its count is its width.
+                    if (isValuesBlock(block)) break :blk block.count;
+                    for (block.targets[0..@min(block.count, block.targets.len)]) |*target| if (target.star) break :blk 0;
                     break :blk block.count;
+                },
+                .function => try self.functionWidth(rte),
+                .table_func => blk: {
+                    var ids: [json_table_columns]u16 = undefined;
+                    var count: usize = 0;
+                    try self.tableFuncColumns(rte.call, &ids, &count);
+                    break :blk count;
                 },
                 .values => blk: {
                     const first = self.pool.queries[rte.query].values;
@@ -416,6 +1000,25 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     break :blk width;
                 },
             };
+        }
+
+        /// A bare VALUES block (no targets; `count` is its width).
+        fn isValuesBlock(block: *const Ast.Select) bool {
+            return block.values != none and block.set_op == .none;
+        }
+
+        /// The expression of output column `column` of a leftmost block:
+        /// a VALUES block's first row item, else its target (none when
+        /// out of range).
+        fn outputColumnExpr(self: *const Self, block: *const Ast.Select, column: usize) u16 {
+            if (isValuesBlock(block)) {
+                var item = self.node(block.values).b;
+                var position: usize = 0;
+                while (item != none and position < column) : (position += 1) item = self.node(item).next;
+                return item;
+            }
+            if (column >= block.targets.len) return none;
+            return block.targets[column].expr;
         }
 
         /// The leftmost SELECT of a (set-operation) block.
@@ -428,7 +1031,33 @@ pub fn Ruleutils(comptime config: types.Config) type {
         /// The name, type and typmod of column `index` of `rte`.
         fn rteColumn(self: *const Self, rte: *const Rte, index: usize, name: *Name) Column {
             switch (rte.kind) {
-                .relation, .old, .new => return self.env.column(self.env.ptr, &rte.relation, index),
+                .relation, .old, .new => {
+                    var out = self.env.column(self.env.ptr, &rte.relation, index);
+                    // `name alias (c1, ...)`: the aliases name the first
+                    // columns (and print as written).
+                    var alias = rte.aliases;
+                    var position: usize = 0;
+                    while (alias != none and position < index) : (position += 1) alias = self.node(alias).next;
+                    if (alias != none) {
+                        name.* = self.ident(self.node(alias).name);
+                        out.name = name.slice();
+                        out.print = "";
+                    }
+                    return out;
+                },
+                // columnOf resolves a JOIN entry's columns.
+                .join => return .{},
+                .function => return self.functionColumn(rte, index, name) catch .{},
+                .table_func => {
+                    var ids: [json_table_columns]u16 = undefined;
+                    var count: usize = 0;
+                    self.tableFuncColumns(rte.call, &ids, &count) catch return .{};
+                    if (index >= count) return .{};
+                    const n = self.node(ids[index]);
+                    name.* = self.ident(n.name);
+                    const column_type = self.jsonColumnType(n) catch return .{ .name = name.slice() };
+                    return .{ .name = name.slice(), .oid = column_type.oid, .typmod = column_type.typmod };
+                },
                 .query, .cte, .values => {
                     var out: Column = .{};
                     // Column aliases win over the block's output names.
@@ -451,6 +1080,11 @@ pub fn Ruleutils(comptime config: types.Config) type {
                             const text = std.fmt.bufPrint(&label, "column{d}", .{index + 1}) catch unreachable;
                             name.* = .{ .len = text.len };
                             @memcpy(name.bytes[0..text.len], text);
+                        } else if (isValuesBlock(self.outputBlock(rte.query))) {
+                            var label: [24]u8 = undefined;
+                            const text = std.fmt.bufPrint(&label, "column{d}", .{index + 1}) catch unreachable;
+                            name.* = .{ .len = text.len };
+                            @memcpy(name.bytes[0..text.len], text);
                         } else name.* = self.targetName(self.outputBlock(rte.query), index);
                     }
                     out.name = name.slice();
@@ -461,13 +1095,245 @@ pub fn Ruleutils(comptime config: types.Config) type {
                         out.typmod = typmodOf(self.node(item));
                     } else {
                         const block = self.outputBlock(rte.query);
-                        const target = self.node(block.targets[index].expr);
-                        out.oid = typeOf(target);
-                        out.typmod = typmodOf(target);
+                        const expr_id = self.outputColumnExpr(block, index);
+                        if (expr_id != none) {
+                            const target = self.node(expr_id);
+                            out.oid = typeOf(target);
+                            out.typmod = typmodOf(target);
+                        }
                     }
                     return out;
                 },
             }
+        }
+
+        // ---- functions in FROM (RangeTblFunction) ------------------------
+
+        /// Functions of one entry (ROWS FROM's, a multi-argument unnest's).
+        const max_rtfuncs = 16;
+
+        /// One function of a function entry: a call, or argument `arg` of
+        /// a multi-argument unnest, which transformRangeFunction splits
+        /// into one unnest per argument.
+        /// One function of a function entry; `coldefs` is its column
+        /// definition list (the item's for a lone call, else the call's
+        /// own inside ROWS FROM, parsed into its `a`).
+        const RtFunc = struct { call: u16, arg: u16 = none, unnest: bool = false, coldefs: u16 = none };
+
+        /// A call to the built-in set-returning function `name`
+        /// (unqualified or pg_catalog).
+        fn builtinCall(self: *const Self, call: u16, name: []const u8) bool {
+            const n = self.node(call);
+            if (n.qualifier.len != 0 and !types.same(self.ident(n.qualifier).slice(), "pg_catalog")) return false;
+            return !n.name.quoted and types.same(self.ident(n.name).slice(), name);
+        }
+
+        fn builtinSrf(self: *const Self, call: u16) bool {
+            return self.builtinCall(call, "unnest") or self.builtinCall(call, "generate_series");
+        }
+
+        fn rtFuncs(self: *const Self, rte: *const Rte, out: *[max_rtfuncs]RtFunc) Error!usize {
+            var count: usize = 0;
+            var call = rte.call;
+            while (call != none) : (call = self.node(call).next) {
+                const unnest = self.builtinCall(call, "unnest");
+                const first = self.node(call).b;
+                if (unnest and !rte.coldefs and first != none and self.node(first).next != none) {
+                    var arg = first;
+                    while (arg != none) : (arg = self.node(arg).next) {
+                        if (count == out.len) return error.StatementTooComplex;
+                        out[count] = .{ .call = call, .arg = arg, .unnest = true };
+                        count += 1;
+                    }
+                    continue;
+                }
+                if (count == out.len) return error.StatementTooComplex;
+                const own = self.node(call).a;
+                out[count] = .{ .call = call, .unnest = unnest, .coldefs = if (own != none) own else if (rte.coldefs and call == rte.call) rte.aliases else none };
+                count += 1;
+            }
+            return count;
+        }
+
+        /// The user function `call` names, resolved by its argument types
+        /// (unknown ones match any).
+        fn userFunction(self: *const Self, call: u16, out: *FromFunction) Error!void {
+            const resolve = self.env.function orelse return error.UnsupportedStatement;
+            const n = self.node(call);
+            var inputs: [R.max_arguments]u32 = undefined;
+            var count: usize = 0;
+            var arg = n.b;
+            while (arg != none) : (arg = self.node(arg).next) {
+                if (self.node(arg).kind == .named_argument or count == inputs.len) return error.UnsupportedStatement;
+                const oid = typeOf(self.node(arg));
+                inputs[count] = if (oid == R.UNKNOWN) 0 else oid;
+                count += 1;
+            }
+            const schema = if (n.qualifier.len != 0) self.ident(n.qualifier) else Name{};
+            out.* = .{};
+            if (!resolve(self.env.ptr, if (n.qualifier.len != 0) schema.slice() else null, self.ident(n.name).slice(), inputs[0..count], out)) return error.UnsupportedStatement;
+        }
+
+        /// The result of function `f` (expandRTE): a built-in's scalar
+        /// (its type once the arguments are analyzed), else the user
+        /// function's.
+        fn rtFuncResult(self: *const Self, f: RtFunc, out: *FromFunction) Error!void {
+            if (f.unnest) {
+                const arg = if (f.arg != none) f.arg else self.node(f.call).b;
+                if (arg == none) return error.UnsupportedStatement;
+                out.* = .{ .oid = R.arrayElement(typeOf(self.node(arg))) orelse R.UNKNOWN };
+                return;
+            }
+            if (self.builtinCall(f.call, "generate_series")) {
+                const first = self.node(f.call).b;
+                if (first == none) return error.UnsupportedStatement;
+                out.* = .{ .oid = typeOf(self.node(first)) };
+                return;
+            }
+            try self.userFunction(f.call, out);
+        }
+
+        fn rtFuncWidth(self: *const Self, f: RtFunc, result: *const FromFunction) Error!usize {
+            // A column definition list is only for a function returning
+            // record.
+            if (f.coldefs != none and result.kind != .record) return error.UnsupportedStatement;
+            return switch (result.kind) {
+                .rowtype => result.rowtype.width,
+                .columns => result.count,
+                .scalar => 1,
+                .record => blk: {
+                    if (f.coldefs == none) return error.UnsupportedStatement;
+                    var width: usize = 0;
+                    var coldef = f.coldefs;
+                    while (coldef != none) : (coldef = self.node(coldef).next) width += 1;
+                    break :blk width;
+                },
+            };
+        }
+
+        /// The most columns of a JSON_TABLE the deparser takes.
+        const json_table_columns = 128;
+
+        /// The column nodes of a table function (TableFunc's colnames):
+        /// XMLTABLE's in order, JSON_TABLE's as jsonTableColumns.
+        fn tableFuncColumns(self: *const Self, call: u16, out: []u16, count: *usize) Error!void {
+            const table = self.node(call);
+            if (table.func != .xmltable) return self.jsonTableColumns(table.b, out, count);
+            var entry = table.b;
+            while (entry != none) : (entry = self.node(entry).next) {
+                if (self.node(entry).func != .xmltable_column) continue;
+                if (count.* == out.len) return error.UnsupportedStatement;
+                out[count.*] = entry;
+                count.* += 1;
+            }
+        }
+
+        /// The column nodes of a JSON_TABLE level in TableFunc order
+        /// (transformJsonTableColumns): the level's own columns, then each
+        /// NESTED level's, depth first.
+        fn jsonTableColumns(self: *const Self, first: u16, out: []u16, count: *usize) Error!void {
+            var entry = first;
+            while (entry != none) : (entry = self.node(entry).next) {
+                if (self.node(entry).func != .json_table_column) continue;
+                if (count.* == out.len) return error.UnsupportedStatement;
+                out[count.*] = entry;
+                count.* += 1;
+            }
+            entry = first;
+            while (entry != none) : (entry = self.node(entry).next) {
+                if (self.node(entry).func == .json_table_nested) try self.jsonTableColumns(self.node(entry).b, out, count);
+            }
+        }
+
+        const JsonColumnType = struct { oid: u32, typmod: i32, domain: bool = false };
+
+        /// A JSON_TABLE column's type: FOR ORDINALITY integer, the written
+        /// type, or a domain's base type (`domain`: printed by its name).
+        fn jsonColumnType(self: *const Self, n: *const ast.Node) Error!JsonColumnType {
+            if (n.func == .xmltable_column) {
+                if (ast.XmlTableColumn.decode(n.integer).ordinality) return .{ .oid = R.INT4, .typmod = -1 };
+                return .{ .oid = try castTarget(n), .typmod = castTypmod(n) };
+            }
+            const spec = ast.JsonTableColumn.decode(n.integer);
+            if (spec.kind == .ordinality) return .{ .oid = R.INT4, .typmod = -1 };
+            if (n.star) {
+                const lookup = self.env.domain orelse return error.UnsupportedStatement;
+                var found: Domain = .{};
+                const type_name = self.ident(n.qualifier);
+                if (!lookup(self.env.ptr, type_name.slice(), &found)) return error.UnsupportedStatement;
+                return .{ .oid = found.oid, .typmod = found.typmod, .domain = true };
+            }
+            return .{ .oid = try castTarget(n), .typmod = castTypmod(n) };
+        }
+
+        fn functionWidth(self: *const Self, rte: *const Rte) Error!usize {
+            var funcs: [max_rtfuncs]RtFunc = undefined;
+            const count = try self.rtFuncs(rte, &funcs);
+            var width: usize = @intFromBool(rte.ordinality);
+            for (funcs[0..count]) |f| {
+                var result: FromFunction = .{};
+                try self.rtFuncResult(f, &result);
+                width += try self.rtFuncWidth(f, &result);
+            }
+            return width;
+        }
+
+        /// Column `index` of a function entry: a written alias (or column
+        /// definition) names it, else the function's own column name
+        /// (chooseScalarFunctionAlias for a scalar).
+        fn functionColumn(self: *const Self, rte: *const Rte, index: usize, name: *Name) Error!Column {
+            var funcs: [max_rtfuncs]RtFunc = undefined;
+            const count = try self.rtFuncs(rte, &funcs);
+            var alias = rte.aliases;
+            var position: usize = 0;
+            while (alias != none and position < index) : (position += 1) alias = self.node(alias).next;
+            var out: Column = .{};
+            var rest = index;
+            var found = false;
+            for (funcs[0..count]) |f| {
+                var result: FromFunction = .{};
+                try self.rtFuncResult(f, &result);
+                const width = try self.rtFuncWidth(f, &result);
+                if (rest >= width) {
+                    rest -= width;
+                    continue;
+                }
+                found = true;
+                switch (result.kind) {
+                    .rowtype => out = self.env.column(self.env.ptr, &result.rowtype, rest),
+                    .columns => out = (self.env.function_column orelse return error.UnsupportedStatement)(self.env.ptr, &result, rest),
+                    .scalar => {
+                        out = .{ .oid = result.oid, .typmod = result.typmod };
+                        if (result.out_name.len != 0) {
+                            out.name = result.out_name;
+                        } else {
+                            const item_alias = rte.refname;
+                            const call_name = self.ident(self.node(f.call).name);
+                            name.* = if (count == 1 and rte.aliased) item_alias else call_name;
+                            out.name = name.slice();
+                        }
+                    },
+                    .record => {
+                        var at = f.coldefs;
+                        for (0..rest) |_| at = self.node(at).next;
+                        const coldef = self.node(at);
+                        out = .{ .oid = try castTarget(coldef), .typmod = castTypmod(coldef) };
+                        name.* = self.ident(coldef.name);
+                        out.name = name.slice();
+                    },
+                }
+                break;
+            }
+            if (!found) {
+                if (!rte.ordinality or rest != 0) return error.UnsupportedStatement;
+                out = .{ .name = "ordinality", .oid = R.INT8 };
+            }
+            if (alias != none) {
+                name.* = self.ident(self.node(alias).name);
+                out.name = name.slice();
+                out.print = "";
+            }
+            return out;
         }
 
         /// FigureColname of target `index` (its alias when written).
@@ -487,7 +1353,8 @@ pub fn Ruleutils(comptime config: types.Config) type {
             const n = self.node(id);
             return switch (n.kind) {
                 .column => blk: {
-                    scratch.* = self.ident(n.name);
+                    // A star-expanded column keeps its name aside.
+                    scratch.* = if (n.name.len == 0 and !n.star and n.integer >= 0 and n.integer < self.expanded_len) self.expanded[@intCast(n.integer)].name else self.ident(n.name);
                     break :blk scratch.slice();
                 },
                 .cast => if (n.distinct or n.a == none) "?column?" else blk: {
@@ -518,6 +1385,11 @@ pub fn Ruleutils(comptime config: types.Config) type {
                         break :blk scratch.slice();
                     },
                 },
+                .param => if (n.name.len != 0) blk: {
+                    scratch.* = self.ident(n.name);
+                    break :blk scratch.slice();
+                } else "?column?",
+                .at_zone => "timezone",
                 .case_expr => "case",
                 .coalesce => "coalesce",
                 .nullif => "nullif",
@@ -537,13 +1409,22 @@ pub fn Ruleutils(comptime config: types.Config) type {
             try out.add(types.typeInfo(data_type).name);
         }
 
+        /// colNameToVar / refnameNamespaceItem: an unqualified name in
+        /// the columns of the level's FROM list operands, a qualified one
+        /// in the entry the qualifier names (a USING alias names the
+        /// join's merged columns); then the enclosing levels.
         fn lookupColumn(self: *const Self, scope: *const Scope, qualifier: ?[]const u8, wanted: []const u8, levels: u8, out: *ColumnRef) Error!bool {
             var found = false;
             for (scope.rtes[0..scope.count], 0..) |*rte, rte_index| {
-                if (qualifier) |name| if (!types.same(rte.refname.slice(), name)) continue;
+                var limit = rte.width;
+                if (qualifier) |name| {
+                    if (rte.rel_visible and types.same(rte.refname.slice(), name)) {} else if (rte.kind == .join and rte.using_alias.len != 0 and types.same(rte.using_alias.slice(), name)) {
+                        limit = try self.usingCount(scope, @intCast(rte_index));
+                    } else continue;
+                } else if (!rte.cols_visible) continue;
                 var scratch: Name = .{};
-                for (0..rte.width) |column| {
-                    const info = self.rteColumn(rte, column, &scratch);
+                for (0..limit) |column| {
+                    const info = try self.columnOf(scope, @intCast(rte_index), column, &scratch);
                     if (!types.same(info.name, wanted)) continue;
                     if (found) return error.AmbiguousColumn;
                     found = true;
@@ -552,11 +1433,24 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 if (qualifier != null and found) return true;
             }
             if (found) return true;
-            if (scope.parent) |parent| return self.lookupColumn(parent, qualifier, wanted, levels + 1, out);
-            return false;
+            const parent = scope.parent orelse return false;
+            if (!scope.sealed) return self.lookupColumn(parent, qualifier, wanted, levels + 1, out);
+            const grand = parent.parent orelse return false;
+            return self.lookupColumn(grand, qualifier, wanted, levels + 2, out);
         }
 
         const ColumnRef = struct { rte: u8 = 0, level: u8 = 0, column: u16 = 0, oid: u32 = 0, typmod: i32 = -1 };
+
+        /// sql_fn_resolve_param_name: `name` or `function.name` names
+        /// parameter N (0-based).
+        fn functionParameter(self: *const Self, qualifier: ?[]const u8, wanted: []const u8) ?usize {
+            const body_fn = self.routine orelse return null;
+            if (qualifier) |name| if (!types.same(name, body_fn.name)) return null;
+            for (body_fn.arg_names, 0..) |name, position| {
+                if (name.len != 0 and types.same(name, wanted)) return position;
+            }
+            return null;
+        }
 
         // ---- analysis ------------------------------------------------------
 
@@ -585,7 +1479,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
             const cast = self.node(wrapped);
             try setType(cast, target, typmod);
             cast.cast_type = cast.ty;
-            cast.typmod = if (target == R.REGCLASS or target == R.REGTYPE or target == R.REGNAMESPACE or target == R.REGPROCEDURE or target == R.REGROLE) cast.typmod else typmod;
+            cast.typmod = if (target == R.REGCLASS or target == R.REGTYPE or target == R.REGNAMESPACE or target == R.REGPROCEDURE or target == R.REGROLE or ast.regFromOid(target) != .none) cast.typmod else typmod;
             slot.* = wrapped;
         }
 
@@ -595,6 +1489,22 @@ pub fn Ruleutils(comptime config: types.Config) type {
             if (source == R.BOOL) return;
             if (source == R.UNKNOWN) return self.coerce(slot, R.BOOL, -1);
             return error.UnsupportedStatement;
+        }
+
+        /// array.Subscripts' layout word (ast array_subscript `integer`):
+        /// the count at bit 32, three flag bits per subscript.
+        const subscript_slice: u3 = 1;
+        const subscript_lower: u3 = 2;
+        const subscript_upper: u3 = 4;
+        const SubscriptLayout = struct { count: usize = 0, flags: [8]u3 = @splat(0), slice: bool = false };
+
+        fn subscriptLayout(word: i64) SubscriptLayout {
+            var out: SubscriptLayout = .{ .count = @min(@as(usize, @intCast((word >> 32) & 7)), 6) };
+            for (0..out.count) |index| {
+                out.flags[index] = @truncate(@as(u64, @bitCast(word)) >> @intCast(index * 3));
+                if (out.flags[index] & subscript_slice != 0) out.slice = true;
+            }
+            return out;
         }
 
         fn opName(n: *const ast.Node) Error![]const u8 {
@@ -643,28 +1553,74 @@ pub fn Ruleutils(comptime config: types.Config) type {
         fn expr(self: *Self, scope: *const Scope, id: u16) Error!void {
             if (id == none) return error.UnsupportedStatement;
             const n = self.node(id);
-            if (n.window != none or n.order != none or n.within_group) return error.UnsupportedStatement;
+            if (n.order != none or n.within_group) return error.UnsupportedStatement;
+            if (n.window != none) return self.windowFunction(scope, id);
             switch (n.kind) {
                 .null_literal, .text_literal => try setType(n, R.UNKNOWN, -1),
                 .bool_literal => try setType(n, R.BOOL, -1),
+                .param => {
+                    const body_fn = self.routine orelse return error.UnsupportedStatement;
+                    if (n.integer < 1 or n.integer > body_fn.arg_types.len) return error.UnsupportedStatement;
+                    try setType(n, body_fn.arg_types[@intCast(n.integer - 1)], -1);
+                },
                 .int_literal => try setType(n, if (n.integer >= -2147483648 and n.integer <= 2147483647) R.INT4 else R.INT8, -1),
                 .decimal_literal => try setType(n, R.NUMERIC, -1),
                 .column => {
-                    if (n.star) return error.UnsupportedStatement;
+                    if (n.star) {
+                        // A trigger WHEN's whole-row `old.*` / `new.*`
+                        // (a whole-row Var of the OLD / NEW entry).
+                        if (n.qualifier.len == 0) return error.UnsupportedStatement;
+                        const qualifier = self.ident(n.qualifier);
+                        for (scope.rtes[0..scope.count], 0..) |*rte, rte_index| {
+                            // A rule action's target and EXCLUDED rows too
+                            // (`hat_data.* <> excluded.*`).
+                            const whole = rte.rel_visible and (rte.kind == .old or rte.kind == .new or (self.rule_rows and rte.kind == .relation));
+                            if (whole and types.same(rte.refname.slice(), qualifier.slice())) {
+                                n.relation = @intCast(rte_index);
+                                n.level = 0;
+                                return setType(n, R.RECORD, -1);
+                            }
+                        }
+                        return error.UnsupportedStatement;
+                    }
+                    // A star-expanded column is bound already.
+                    if (n.name.len == 0) return;
                     const qualifier = if (n.qualifier.len != 0) self.ident(n.qualifier) else null;
                     var ref: ColumnRef = .{};
                     const wanted = self.ident(n.name);
-                    if (!try self.lookupColumn(scope, if (qualifier) |q| q.slice() else null, wanted.slice(), 0, &ref)) return error.ColumnNotFound;
+                    if (!try self.lookupColumn(scope, if (qualifier) |q| q.slice() else null, wanted.slice(), 0, &ref)) {
+                        // A table column wins over a parameter of the same name.
+                        const position = self.functionParameter(if (qualifier) |q| q.slice() else null, wanted.slice()) orelse return error.ColumnNotFound;
+                        n.kind = .param;
+                        n.integer = @intCast(position + 1);
+                        return setType(n, self.routine.?.arg_types[position], -1);
+                    }
                     n.relation = ref.rte;
                     n.level = ref.level;
                     n.column = ref.column;
+                    if (ref.level == 0) self.level_refs += 1;
                     try setType(n, ref.oid, ref.typmod);
                 },
                 .binary => {
                     if (n.op == .is_distinct or n.op == .is_not_distinct) {
+                        // Two whole rows compare with record_eq (no cast shown).
+                        if (self.node(n.a).kind == .column and self.node(n.a).star and self.node(n.b).kind == .column and self.node(n.b).star) {
+                            try self.expr(scope, n.a);
+                            try self.expr(scope, n.b);
+                            return setType(n, R.BOOL, -1);
+                        }
                         try self.binaryOperator(scope, id, "=");
                         return setType(n, R.BOOL, -1);
                     }
+                    // Two whole rows compare with the record operators.
+                    if (self.rule_rows and self.node(n.a).kind == .column and self.node(n.a).star and self.node(n.b).kind == .column and self.node(n.b).star) switch (n.op) {
+                        .eq, .ne, .lt, .le, .gt, .ge => {
+                            try self.expr(scope, n.a);
+                            try self.expr(scope, n.b);
+                            return setType(n, R.BOOL, -1);
+                        },
+                        else => {},
+                    };
                     try self.binaryOperator(scope, id, try opName(n));
                 },
                 .unary => {
@@ -727,24 +1683,25 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 },
                 .cast => try self.castExpr(scope, id),
                 .function => try self.function(scope, id),
+                .at_zone => try self.atZone(scope, id),
                 .aggregate => return error.UnsupportedStatement,
                 .scalar_subquery => {
-                    if (n.func == .array_subquery) return error.UnsupportedStatement;
-                    try self.query(@intCast(n.integer), scope);
+                    if (n.func == .array_subquery or n.func == .json_array_subquery) return error.UnsupportedStatement;
+                    try self.query(@intCast(n.integer), scope, false);
                     const block = self.outputBlock(@intCast(n.integer));
-                    if (block.count != 1 or block.targets[0].star) return error.UnsupportedStatement;
+                    if (block.count != 1 or isValuesBlock(block) or block.targets.len == 0 or block.targets[0].star) return error.UnsupportedStatement;
                     const result = self.node(block.targets[0].expr);
                     try setType(n, typeOf(result), typmodOf(result));
                 },
                 .exists_subquery => {
-                    try self.query(@intCast(n.integer), scope);
+                    try self.query(@intCast(n.integer), scope, false);
                     try setType(n, R.BOOL, -1);
                 },
                 .in_subquery => {
                     try self.expr(scope, n.a);
-                    try self.query(@intCast(n.integer), scope);
+                    try self.query(@intCast(n.integer), scope, false);
                     const block = self.outputBlock(@intCast(n.integer));
-                    if (block.count != 1 or block.targets[0].star) return error.UnsupportedStatement;
+                    if (block.count != 1 or isValuesBlock(block) or block.targets.len == 0 or block.targets[0].star) return error.UnsupportedStatement;
                     const name = try opName(&.{ .op = quantifiedOp(n) });
                     const signature = R.operator(name, typeOf(self.node(n.a)), typeOf(self.node(block.targets[0].expr))) orelse return error.UnsupportedStatement;
                     if (signature.args[1] != typeOf(self.node(block.targets[0].expr))) return error.UnsupportedStatement;
@@ -876,16 +1833,92 @@ pub fn Ruleutils(comptime config: types.Config) type {
         fn castExpr(self: *Self, scope: *const Scope, id: u16) Error!void {
             const n = self.node(id);
             if (n.domain_cast or n.enum_cast or n.flat_record_cast) return error.UnsupportedStatement;
+            // `'literal'::unknown` is the literal (an unknown Const).
+            if (n.cast_type == .unknown and !n.star and n.name.len != 0 and types.same(self.ident(n.name).slice(), "unknown")) {
+                try self.expr(scope, n.a);
+                const inner = self.node(n.a);
+                if (typeOf(inner) != R.UNKNOWN) return error.UnsupportedStatement;
+                const next = n.next;
+                n.* = inner.*;
+                n.next = next;
+                return;
+            }
             const target = try castTarget(n);
+            // transformTypeCast over ARRAY[...] (transformArrayExpr with the
+            // cast's type): the elements are coerced to its element type
+            // and no cast remains.
+            const argument = self.node(n.a);
+            if (argument.kind == .function and argument.func == .array_constructor and argument.b != none and castTypmod(n) == -1 and !argument.collate_clause) {
+                if (R.arrayElement(target)) |element| {
+                    var slot: *u16 = &argument.b;
+                    while (slot.* != none) {
+                        try self.expr(scope, slot.*);
+                        const item = self.node(slot.*);
+                        if (typeOf(item) == R.UNKNOWN and (item.kind == .text_literal or item.kind == .null_literal)) {
+                            try setType(item, element, -1);
+                        } else if (typeOf(item) != element) {
+                            if (!R.canCoerce(typeOf(item), element)) return error.UnsupportedStatement;
+                            try self.coerce(slot, element, -1);
+                            // COERCION_EXPLICIT: shown as written.
+                            self.node(slot.*).distinct = false;
+                        }
+                        slot = &self.node(slot.*).next;
+                    }
+                    try setType(argument, target, -1);
+                    const next = n.next;
+                    n.* = argument.*;
+                    n.next = next;
+                    return;
+                }
+            }
             try self.expr(scope, n.a);
             const inner = self.node(n.a);
+            // coerce_type adds nothing for an expression already of the
+            // type (and no typmod): `(SELECT array[...])::text[]`.
+            if (inner.kind == .scalar_subquery and typeOf(inner) == target and castTypmod(n) == -1 and typmodOf(inner) == -1) {
+                const next = n.next;
+                n.* = inner.*;
+                n.next = next;
+                return;
+            }
             if (typeOf(inner) == R.UNKNOWN and (inner.kind == .text_literal or inner.kind == .null_literal)) {
                 // coerce_type turns an unknown literal into a constant.
                 try setType(inner, target, -1);
             }
+            // coerce_type adds nothing for a column already of the type
+            // and typmod: `f2::numeric` over a numeric column is `f2`.
+            if (inner.kind == .column and typeOf(inner) == target and castTypmod(n) == -1 and typmodOf(inner) == -1) {
+                const next = n.next;
+                n.* = inner.*;
+                n.next = next;
+                return;
+            }
             // `symmetric` marks a cast that is not a FuncExpr.
             n.symmetric = R.castMethod(typeOf(inner), target) != .function;
             try setType(n, target, castTypmod(n));
+        }
+
+        /// `x AT TIME ZONE z` is timezone(z, x) and `x AT LOCAL` is
+        /// timezone(x), both FuncExprs with COERCE_SQL_SYNTAX: `a` keeps
+        /// the value, `b` the zone (none: AT LOCAL).
+        fn atZone(self: *Self, scope: *const Scope, id: u16) Error!void {
+            const n = self.node(id);
+            try self.expr(scope, n.a);
+            var inputs: [2]u32 = undefined;
+            var count: usize = 0;
+            if (n.b != none) {
+                try self.expr(scope, n.b);
+                inputs[0] = typeOf(self.node(n.b));
+                count = 1;
+            }
+            inputs[count] = typeOf(self.node(n.a));
+            count += 1;
+            const chosen = R.function("timezone", inputs[0..count]) orelse return error.UnsupportedStatement;
+            if (n.b != none) {
+                try self.coerce(&n.b, chosen.args[0], -1);
+                try self.coerce(&n.a, chosen.args[1], -1);
+            } else try self.coerce(&n.a, chosen.args[0], -1);
+            try setType(n, chosen.result, -1);
         }
 
         /// SQL-syntax niladic functions (SQLValueFunction).
@@ -904,6 +1937,104 @@ pub fn Ruleutils(comptime config: types.Config) type {
             return null;
         }
 
+        /// transformWindowFuncCall: a window function or an aggregate over
+        /// an inline window (no WINDOW clause name), its FILTER, the
+        /// window's keys and its frame offsets (transformFrameOffset: ROWS
+        /// and GROUPS take bigint, RANGE the in_range type of its one
+        /// ORDER BY key: an untyped offset of a date/time key is an
+        /// interval).
+        fn windowFunction(self: *Self, scope: *const Scope, id: u16) Error!void {
+            const n = self.node(id);
+            if (n.kind != .function or n.func != .none or n.distinct or n.window >= self.pool.window_len) return error.UnsupportedStatement;
+            const spec = &self.pool.windows[n.window];
+            if (spec.direct or spec.base != null or spec.definition != null) return error.UnsupportedStatement;
+            const name = self.ident(n.name);
+            if (n.qualifier.len != 0 and !types.same(self.ident(n.qualifier).slice(), "pg_catalog")) return error.UnsupportedStatement;
+            const window = n.window;
+            const filter = n.c;
+            const arg_count = blk: {
+                var count: usize = 0;
+                var item = n.b;
+                while (item != none) : (item = self.node(item).next) count += 1;
+                break :blk count;
+            };
+            const ranking = [_][]const u8{ "row_number", "rank", "dense_rank", "percent_rank", "cume_dist" };
+            var handled = false;
+            for (ranking) |candidate| if (types.same(name.slice(), candidate)) {
+                if (arg_count != 0 or n.star) return error.UnsupportedStatement;
+                try setType(n, if (candidate[0] == 'p' or candidate[0] == 'c') R.FLOAT8 else R.INT8, -1);
+                handled = true;
+            };
+            if (!handled and (types.same(name.slice(), "lag") or types.same(name.slice(), "lead") or types.same(name.slice(), "first_value") or
+                types.same(name.slice(), "last_value") or types.same(name.slice(), "nth_value") or types.same(name.slice(), "ntile")))
+            {
+                if (n.star or arg_count == 0) return error.UnsupportedStatement;
+                const ntile = types.same(name.slice(), "ntile");
+                const nth = types.same(name.slice(), "nth_value");
+                const shifts = name.slice()[0] == 'l' and name.slice().len <= 4;
+                const most: usize = if (ntile) 1 else if (nth) 2 else if (shifts) 3 else 1;
+                if (arg_count > most or (nth and arg_count != 2)) return error.UnsupportedStatement;
+                try self.expr(scope, n.b);
+                if (ntile) {
+                    try self.coerce(&n.b, R.INT4, -1);
+                    try setType(n, R.INT4, -1);
+                } else {
+                    const value = self.node(n.b);
+                    if (typeOf(value) == R.UNKNOWN) return error.UnsupportedStatement;
+                    var slot: *u16 = &value.next;
+                    var position: usize = 1;
+                    while (slot.* != none) : (position += 1) {
+                        try self.expr(scope, slot.*);
+                        // lag / lead's offset is integer, the default the
+                        // value's type (nth_value's n integer).
+                        try self.coerce(slot, if (position == 1) R.INT4 else typeOf(self.node(n.b)), -1);
+                        slot = &self.node(slot.*).next;
+                    }
+                    try setType(n, typeOf(self.node(n.b)), typmodOf(self.node(n.b)));
+                }
+                handled = true;
+            }
+            if (!handled) {
+                // An aggregate as a window function.
+                n.window = none;
+                n.c = none;
+                defer {
+                    self.node(id).window = window;
+                    self.node(id).c = filter;
+                }
+                try self.function(scope, id);
+                if (n.integer != 2) return error.UnsupportedStatement;
+            }
+            if (filter != none) {
+                if (handled) return error.UnsupportedStatement;
+                try self.expr(scope, filter);
+                try self.coerceBool(&self.node(id).c);
+            }
+            for (self.pool.partitionOf(spec)) |key| try self.expr(scope, key);
+            const order = self.pool.orderOf(spec);
+            for (order) |*key| try self.expr(scope, key.expr);
+            if (!spec.framed) return;
+            for ([_]*Ast.FrameBound{ &spec.start, &spec.end }) |bound| {
+                if (bound.offset == none) continue;
+                try self.expr(scope, bound.offset);
+                const offset = typeOf(self.node(bound.offset));
+                const target: u32 = switch (spec.frame) {
+                    .rows, .groups => R.INT8,
+                    .range => blk: {
+                        if (order.len != 1) return error.UnsupportedStatement;
+                        const key = typeOf(self.node(order[0].expr));
+                        if (offset != R.UNKNOWN) break :blk offset;
+                        break :blk switch (key) {
+                            R.DATE, R.TIMESTAMP, R.TIMESTAMPTZ, R.TIME, R.TIMETZ => R.INTERVAL,
+                            else => key,
+                        };
+                    },
+                    else => return error.UnsupportedStatement,
+                };
+                try self.coerce(&bound.offset, target, -1);
+            }
+        }
+
         fn function(self: *Self, scope: *const Scope, id: u16) Error!void {
             const n = self.node(id);
             // A chain cut into runs (ast.Func.chain) keeps its source text.
@@ -915,8 +2046,34 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 return setType(n, oid, -1);
             }
             switch (n.func) {
-                .none => {},
+                .none => if (n.qualifier.len == 0 and !n.name.quoted and !n.star and !n.distinct and n.c == none and n.window == none and
+                    types.same(self.ident(n.name).slice(), "xmlconcat"))
+                {
+                    // transformXmlExpr's IS_XMLCONCAT: the arguments as xml.
+                    n.func = .xmlconcat;
+                    return self.xmlExpr(scope, id);
+                },
                 .greatest, .least => return self.commonArgs(scope, id, n.b),
+                // transformContainerSubscripts over an array: int4
+                // subscripts, the element type (a slice: the array type).
+                .array_subscript => {
+                    try self.expr(scope, n.b);
+                    const base = self.node(n.b);
+                    const array = typeOf(base);
+                    const element = R.arrayElement(array) orelse return error.UnsupportedStatement;
+                    const layout = subscriptLayout(n.integer);
+                    var bounds: usize = 0;
+                    for (layout.flags[0..layout.count]) |flag| bounds += @as(usize, @intFromBool(flag & subscript_lower != 0)) + @intFromBool(flag & subscript_upper != 0);
+                    var slot: *u16 = &base.next;
+                    var seen: usize = 0;
+                    while (slot.* != none) : (seen += 1) {
+                        try self.expr(scope, slot.*);
+                        try self.coerce(slot, R.INT4, -1);
+                        slot = &self.node(slot.*).next;
+                    }
+                    if (seen != bounds or layout.count == 0) return error.UnsupportedStatement;
+                    return if (layout.slice) setType(n, array, typmodOf(base)) else setType(n, element, typmodOf(base));
+                },
                 .array_constructor => {
                     var inputs: [32]u32 = undefined;
                     var count: usize = 0;
@@ -937,6 +2094,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     return setType(n, R.arrayOf(common) orelse return error.UnsupportedStatement, -1);
                 },
                 .array_any => {
+                    if (n.integer & ast.regex_any_flag != 0) return error.UnsupportedStatement;
                     try self.expr(scope, n.b);
                     const array = self.node(n.b).next;
                     if (array == none) return error.UnsupportedStatement;
@@ -948,6 +2106,8 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     try self.coerce(&n.b, signature.args[0], -1);
                     return setType(n, R.BOOL, -1);
                 },
+                .json_query_function => return self.jsonFunction(scope, id),
+                .xmlelement, .xmlforest, .xmlpi, .xmlroot, .xmlparse, .xmlserialize => return self.xmlExpr(scope, id),
                 else => return error.UnsupportedStatement,
             }
             if (n.distinct or n.c != none) return error.UnsupportedStatement;
@@ -983,32 +2143,69 @@ pub fn Ruleutils(comptime config: types.Config) type {
             try setType(n, result, if (chosen.polymorphic and chosen.result != R.ANYARRAY) typmodOf(self.node(n.b)) else -1);
         }
 
-        /// Analyzes query block `index` under `parent` (transformSelectStmt).
-        fn query(self: *Self, index: u16, parent: ?*const Scope) Error!void {
+        /// Analyzes query block `index` under `parent` (transformSelectStmt);
+        /// `sealed`: the parent level's columns are out of reach (a FROM
+        /// subquery or CTE body).
+        fn query(self: *Self, index: u16, parent: ?*const Scope, sealed: bool) Error!void {
             const block = &self.pool.queries[index];
-            if (block.lock.strength != .none or block.grouping_sets != none or block.window_defs != none or block.distinct_on_count != 0 or
-                block.with_ties or block.rollup or block.limit_expr != none or block.offset_expr != none or block.recursive)
+            if (block.lock.strength != .none or block.grouping_sets != none or block.window_defs != none or block.distinct_on_count != 0 or block.rollup)
+                return error.UnsupportedStatement;
+            // Count expressions are analyzed below for a plain SELECT only.
+            if ((block.limit_expr != none or block.offset_expr != none) and (block.set_op != .none or block.values != none))
                 return error.UnsupportedStatement;
             var scope: Scope = .{};
-            try self.blockScope(block, parent, &scope);
+            try self.blockScope(block, parent, sealed, &scope);
+            var marked = false;
             for (block.ctes[0..block.cte_count]) |*cte| {
-                if (cte.dml != .none or cte.search.present or cte.cycle.present or cte.materialized != 0) return error.UnsupportedStatement;
-                try self.query(cte.query, &scope);
+                if (cte.dml != .none) return error.UnsupportedStatement;
+                try self.query(cte.query, &scope, true);
+                if (cte.search.present or cte.cycle.present) {
+                    // The added SEARCH / CYCLE columns are not among the
+                    // body's targets: a star over the CTE stays outside.
+                    marked = true;
+                    if (cte.cycle.present and (cte.cycle.mark_value != none) != (cte.cycle.mark_default != none)) return error.UnsupportedStatement;
+                    if (cte.cycle.mark_value != none) {
+                        // transformCycleClause: both values to their common type.
+                        const value: *u16 = @constCast(&cte.cycle.mark_value);
+                        const default: *u16 = @constCast(&cte.cycle.mark_default);
+                        try self.expr(&scope, value.*);
+                        try self.expr(&scope, default.*);
+                        var inputs = [_]u32{ typeOf(self.node(value.*)), typeOf(self.node(default.*)) };
+                        const common = R.commonType(&inputs) orelse return error.UnsupportedStatement;
+                        try self.coerce(value, common, -1);
+                        try self.coerce(default, common, -1);
+                    }
+                }
             }
+            if (marked) for (block.targets[0..@min(block.count, block.targets.len)]) |*target| if (target.star) return error.UnsupportedStatement;
             if (block.set_op != .none) return self.setOperation(index, &scope);
             if (block.values != none and block.set_op == .none) return self.valuesBlock(index, &scope);
             for (block.items[0..block.item_count]) |*item| {
-                if (item.query != none) try self.query(item.query, parent);
+                if (item.query != none) try self.query(item.query, &scope, true);
+                if (item.function != none) try self.fromFunction(@constCast(item), &scope);
             }
             // Scope again: subquery columns are typed now.
-            try self.blockScope(block, parent, &scope);
+            try self.blockScope(block, parent, sealed, &scope);
+            try self.expandStars(index, &scope);
             for (block.items[0..block.item_count]) |*item| {
                 if (item.on == none) continue;
                 try self.expr(&scope, item.on);
                 try self.coerceBool(@constCast(&item.on));
             }
+            // transformRangeTableSample: the percentage to real, the
+            // REPEATABLE seed to double precision (implicit casts).
+            for (block.items[0..block.item_count]) |*item| {
+                if (item.sample_method == 0 or item.sample_percent == none) continue;
+                const call = self.node(item.sample_percent);
+                if (call.b == none or self.node(call.b).next != none) return error.UnsupportedStatement;
+                try self.expr(&scope, call.b);
+                try self.coerce(&call.b, R.FLOAT4, -1);
+                if (item.sample_seed != none) {
+                    try self.expr(&scope, item.sample_seed);
+                    try self.coerce(@constCast(&item.sample_seed), R.FLOAT8, -1);
+                }
+            }
             for (block.targets[0..block.count]) |*target| {
-                if (target.star) continue;
                 try self.expr(&scope, target.expr);
                 // An untyped literal in the select list becomes text.
                 if (typeOf(self.node(target.expr)) == R.UNKNOWN) try self.coerce(@constCast(&target.expr), R.TEXT, -1);
@@ -1023,6 +2220,336 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 try self.coerceBool(@constCast(&block.having));
             }
             for (block.order[0..block.order_count]) |*key| try self.sortKey(block, &scope, &key.expr);
+            // transformLimitClause: the counts to bigint (implicit casts).
+            for ([_]*u16{ @constCast(&block.offset_expr), @constCast(&block.limit_expr) }) |count| {
+                if (count.* == none) continue;
+                try self.expr(&scope, count.*);
+                try self.coerce(count, R.INT8, -1);
+            }
+        }
+
+        /// transformRangeFunction: a FROM item's calls, their arguments
+        /// analyzed and coerced to the function's input types (a
+        /// built-in's as func_select_candidate picks); arguments reading
+        /// this level's items make it LATERAL.
+        fn fromFunction(self: *Self, item: *Ast.FromItem, scope: *const Scope) Error!void {
+            if (self.node(item.function).kind == .function and self.node(item.function).func == .json_table) return self.jsonTableAnalysis(item, scope);
+            if (self.node(item.function).kind == .function and self.node(item.function).func == .xmltable) return self.xmlTableAnalysis(item, scope);
+            const refs = self.level_refs;
+            var call = item.function;
+            while (call != none) : (call = self.node(call).next) {
+                const n = self.node(call);
+                if (n.kind != .function or n.func != .none or n.distinct or n.star or n.c != none or n.window != none or n.order != none or n.within_group) return error.UnsupportedStatement;
+                var arg = n.b;
+                var count: usize = 0;
+                while (arg != none) : (arg = self.node(arg).next) {
+                    if (self.node(arg).kind == .named_argument) return error.UnsupportedStatement;
+                    try self.expr(scope, arg);
+                    count += 1;
+                }
+                if (self.builtinCall(call, "unnest")) {
+                    if (count == 0) return error.UnsupportedStatement;
+                    arg = n.b;
+                    while (arg != none) : (arg = self.node(arg).next) {
+                        if (R.arrayElement(typeOf(self.node(arg))) == null) return error.UnsupportedStatement;
+                    }
+                } else if (self.builtinCall(call, "generate_series")) {
+                    try self.seriesArguments(n, count);
+                } else {
+                    var result: FromFunction = .{};
+                    try self.userFunction(call, &result);
+                    if (result.arg_count != count) return error.UnsupportedStatement;
+                    var slot: *u16 = &n.b;
+                    var position: usize = 0;
+                    while (slot.* != none) : (position += 1) {
+                        if (result.args[position] != 0) try self.coerce(slot, result.args[position], -1);
+                        slot = &self.node(slot.*).next;
+                    }
+                }
+            }
+            if (self.level_refs != refs) item.lateral = true;
+        }
+
+        /// transformXmlExpr / transformXmlSerialize: XMLCONCAT's and
+        /// XMLROOT's xml argument as xml, XMLPI's and XMLPARSE's as text,
+        /// XMLROOT's version as text, XMLELEMENT's content and the named
+        /// arguments as they are; XMLSERIALIZE is text (its argument xml)
+        /// coerced to the target type.
+        fn xmlExpr(self: *Self, scope: *const Scope, id: u16) Error!void {
+            const n = self.node(id);
+            var slot: *u16 = &n.b;
+            var position: usize = 0;
+            while (slot.* != none) : (position += 1) {
+                const arg = self.node(slot.*);
+                if (arg.kind == .function and arg.func == .xml_name) {} else if (arg.kind == .function and arg.func == .xml_attribute) {
+                    try self.expr(scope, arg.b);
+                    // The name of an attribute without AS: its column's.
+                    if (arg.name.len == 0 and self.node(arg.b).kind != .column) return error.UnsupportedStatement;
+                } else {
+                    try self.expr(scope, slot.*);
+                    const target: u32 = switch (n.func) {
+                        .xmlconcat, .xmlserialize => R.XML,
+                        .xmlroot => if (position == 0) R.XML else R.TEXT,
+                        .xmlpi, .xmlparse => R.TEXT,
+                        else => 0,
+                    };
+                    if (target != 0) {
+                        const source = typeOf(self.node(slot.*));
+                        if (source != target and source != R.UNKNOWN) return error.UnsupportedStatement;
+                        try self.coerce(slot, target, -1);
+                    }
+                }
+                slot = &self.node(slot.*).next;
+            }
+            if (n.func != .xmlserialize) return setType(n, R.XML, -1);
+            // The XmlExpr is text; a coercion to the target type above it
+            // (an implicit cast, shown at the top of a target).
+            const target = try castTarget(n);
+            const typmod = castTypmod(n);
+            try setType(n, R.TEXT, -1);
+            if (target == R.TEXT and typmod < 0) return;
+            const inner = try self.pool.add(n.*);
+            self.node(inner).next = none;
+            // The XmlExpr's own `AS type` keeps the written typmod (text
+            // ignores one).
+            self.node(inner).typmod = typmod;
+            const next = n.next;
+            const relabel = R.castMethod(R.TEXT, target) != .function;
+            n.* = .{ .kind = .cast, .a = inner, .distinct = true, .symmetric = relabel, .next = next };
+            try setType(n, target, typmod);
+            n.cast_type = n.ty;
+            n.typmod = typmod;
+        }
+
+        /// transformJsonFuncExpr (JSON_EXISTS / JSON_VALUE / JSON_QUERY):
+        /// the context item (jsonb; an unknown literal taken as jsonb), the
+        /// path (a string constant), the PASSING values and the DEFAULT
+        /// behaviors of the RETURNING type, which the call returns.
+        fn jsonFunction(self: *Self, scope: *const Scope, id: u16) Error!void {
+            const n = self.node(id);
+            try self.expr(scope, n.a);
+            switch (typeOf(self.node(n.a))) {
+                R.JSONB => {},
+                R.UNKNOWN => try self.coerce(&n.a, R.JSONB, -1),
+                else => return error.UnsupportedStatement,
+            }
+            const column = self.node(n.c);
+            if (column.a == none or self.node(column.a).kind != .text_literal) return error.UnsupportedStatement;
+            var item = n.b;
+            while (item != none) : (item = self.node(item).next) {
+                const passing = self.node(item);
+                if (passing.func != .json_table_passing) return error.UnsupportedStatement;
+                try self.expr(scope, passing.b);
+                if (typeOf(self.node(passing.b)) == R.UNKNOWN) try self.coerce(&passing.b, R.TEXT, -1);
+            }
+            const returning = try self.jsonColumnType(column);
+            try self.jsonBehaviorDefault(scope, &column.b, returning.oid);
+            try self.jsonBehaviorDefault(scope, &column.c, returning.oid);
+            return setType(n, returning.oid, returning.typmod);
+        }
+
+        /// transformRangeTableFunc (XMLTABLE): the row expression and the
+        /// PATHs as text, the document as xml, DEFAULTs as the column's
+        /// type, namespace URIs as text (unknown literals take the type);
+        /// reading this level's items makes the entry LATERAL.
+        fn xmlTableAnalysis(self: *Self, item: *Ast.FromItem, scope: *const Scope) Error!void {
+            const refs = self.level_refs;
+            const table = self.node(item.function);
+            try self.xmlOperand(scope, &table.c, R.TEXT);
+            try self.xmlOperand(scope, &table.a, R.XML);
+            var entry = table.b;
+            while (entry != none) : (entry = self.node(entry).next) {
+                const n = self.node(entry);
+                switch (n.func) {
+                    .xmltable_namespace => try self.xmlOperand(scope, &n.b, R.TEXT),
+                    .xmltable_column => {
+                        if (n.a != none) try self.xmlOperand(scope, &n.a, R.TEXT);
+                        if (n.b != none) {
+                            const column_type = try self.jsonColumnType(n);
+                            try self.jsonBehaviorDefault(scope, &n.b, column_type.oid);
+                        }
+                    },
+                    else => return error.UnsupportedStatement,
+                }
+            }
+            if (self.level_refs != refs) item.lateral = true;
+        }
+
+        /// coerce_to_specific_type: the expression of `target` (an unknown
+        /// literal taken as one; others stay outside).
+        fn xmlOperand(self: *Self, scope: *const Scope, slot: *u16, target: u32) Error!void {
+            try self.expr(scope, slot.*);
+            const source = typeOf(self.node(slot.*));
+            if (source == target) return;
+            if (source != R.UNKNOWN) return error.UnsupportedStatement;
+            try self.coerce(slot, target, -1);
+        }
+
+        /// transformJsonTable's expressions: the context item (an unknown
+        /// literal as text), the PASSING values and the columns' DEFAULT
+        /// behaviors (an unknown literal as the column's type); one
+        /// reading this level's items makes the entry LATERAL.
+        fn jsonTableAnalysis(self: *Self, item: *Ast.FromItem, scope: *const Scope) Error!void {
+            const refs = self.level_refs;
+            const table = self.node(item.function);
+            try self.expr(scope, table.a);
+            switch (typeOf(self.node(table.a))) {
+                R.UNKNOWN => try self.coerce(&table.a, R.TEXT, -1),
+                R.JSONB, R.JSON, R.TEXT, R.VARCHAR, R.BPCHAR, R.NAME => {},
+                else => return error.UnsupportedStatement,
+            }
+            if (self.node(table.c).kind != .text_literal) return error.UnsupportedStatement;
+            try self.jsonTableLevel(table.b, scope);
+            if (self.level_refs != refs) item.lateral = true;
+        }
+
+        fn jsonTableLevel(self: *Self, first: u16, scope: *const Scope) Error!void {
+            var entry = first;
+            while (entry != none) : (entry = self.node(entry).next) {
+                const n = self.node(entry);
+                switch (n.func) {
+                    .json_table_path_name => {},
+                    .json_table_passing => {
+                        try self.expr(scope, n.b);
+                        if (typeOf(self.node(n.b)) == R.UNKNOWN) try self.coerce(&n.b, R.TEXT, -1);
+                    },
+                    .json_table_nested => {
+                        if (self.node(n.c).kind != .text_literal) return error.UnsupportedStatement;
+                        try self.jsonTableLevel(n.b, scope);
+                    },
+                    .json_table_column => {
+                        if (n.a != none and self.node(n.a).kind != .text_literal) return error.UnsupportedStatement;
+                        const column_type = try self.jsonColumnType(n);
+                        try self.jsonBehaviorDefault(scope, &n.b, column_type.oid);
+                        try self.jsonBehaviorDefault(scope, &n.c, column_type.oid);
+                    },
+                    else => return error.UnsupportedStatement,
+                }
+            }
+        }
+
+        /// transformJsonBehavior's DEFAULT expression: of the target type,
+        /// or an unknown literal taken as one (a Const of the type).
+        fn jsonBehaviorDefault(self: *Self, scope: *const Scope, slot: *u16, target: u32) Error!void {
+            if (slot.* == none) return;
+            try self.expr(scope, slot.*);
+            const source = typeOf(self.node(slot.*));
+            if (source == target) return;
+            if (source != R.UNKNOWN) return error.UnsupportedStatement;
+            try self.coerce(slot, target, -1);
+        }
+
+        /// generate_series' candidates: (int4 | int8 | numeric) with an
+        /// optional step of the same type, or timestamp / timestamptz
+        /// with an interval step.
+        fn seriesArguments(self: *Self, n: *ast.Node, count: usize) Error!void {
+            if (count != 2 and count != 3) return error.UnsupportedStatement;
+            const first = n.b;
+            const second = self.node(first).next;
+            const step = self.node(second).next;
+            const a = typeOf(self.node(first));
+            const b = typeOf(self.node(second));
+            const time = a == R.TIMESTAMP or a == R.TIMESTAMPTZ or b == R.TIMESTAMP or b == R.TIMESTAMPTZ;
+            var target: u32 = undefined;
+            if (time) {
+                if (step == none) return error.UnsupportedStatement;
+                const plain = (a == R.TIMESTAMP or a == R.UNKNOWN) and (b == R.TIMESTAMP or b == R.UNKNOWN);
+                target = if (plain) R.TIMESTAMP else R.TIMESTAMPTZ;
+                try self.coerce(&self.node(second).next, R.INTERVAL, -1);
+            } else {
+                const inputs = [_]u32{ a, b, if (step != none) typeOf(self.node(step)) else a };
+                const common = R.commonType(&inputs) orelse return error.UnsupportedStatement;
+                target = switch (common) {
+                    R.INT2, R.INT4 => R.INT4,
+                    R.INT8, R.NUMERIC => common,
+                    else => return error.UnsupportedStatement,
+                };
+                if (step != none) try self.coerce(&self.node(second).next, target, -1);
+            }
+            try self.coerce(&n.b, target, -1);
+            try self.coerce(&self.node(n.b).next, target, -1);
+        }
+
+        /// ExpandColumnRefStar: `*` and `name.*` in the select list become
+        /// one column per column of the FROM list operands (of the named
+        /// entry), bound here; their names are kept aside.
+        fn expandStars(self: *Self, index: u16, scope: *const Scope) Error!void {
+            const block = &self.pool.queries[index];
+            var any = false;
+            for (block.targets[0..block.count]) |*target| any = any or target.star;
+            if (!any) return;
+            const old = block.targets[0..block.count];
+            // A view's lone star keeps the width it had at CREATE VIEW
+            // (PostgreSQL stores the expanded list): columns added to its
+            // relations since are not the view's.
+            var stars: usize = 0;
+            for (old) |target| stars += @intFromBool(target.star);
+            var star_room: usize = std.math.maxInt(usize);
+            if (index == self.view_root and stars == 1) if (self.view_names) |names| {
+                star_room = names.count -| (old.len - 1);
+            };
+            var emitted: usize = 0;
+            block.targets = &.{};
+            block.target_room = 0;
+            block.count = 0;
+            for (old) |target| {
+                if (!target.star) {
+                    try self.pool.pushTarget(block, target);
+                    continue;
+                }
+                const qualifier = if (target.expr != none and self.node(target.expr).qualifier.len != 0) self.ident(self.node(target.expr).qualifier) else null;
+                var matched = false;
+                for (scope.rtes[0..scope.count], 0..) |*rte, at| {
+                    var limit = rte.width;
+                    if (qualifier) |name| {
+                        if (rte.rel_visible and types.same(rte.refname.slice(), name.slice())) {} else if (rte.kind == .join and rte.using_alias.len != 0 and types.same(rte.using_alias.slice(), name.slice())) {
+                            limit = try self.usingCount(scope, @intCast(at));
+                        } else continue;
+                    } else if (!rte.cols_visible) continue;
+                    matched = true;
+                    for (0..limit) |column| {
+                        if (self.expanded_len == max_expanded) return error.StatementTooComplex;
+                        var scratch: Name = .{};
+                        const info = try self.columnOf(scope, @intCast(at), column, &scratch);
+                        if (emitted == star_room) break;
+                        emitted += 1;
+                        self.expanded[self.expanded_len] = .{};
+                        const length = @min(info.name.len, config.name_bytes);
+                        @memcpy(self.expanded[self.expanded_len].name.bytes[0..length], info.name[0..length]);
+                        self.expanded[self.expanded_len].name.len = length;
+                        const id = try self.pool.add(.{ .kind = .column, .relation = @intCast(at), .column = @intCast(column), .integer = @intCast(self.expanded_len) });
+                        self.expanded_len += 1;
+                        try setType(self.node(id), info.oid, info.typmod);
+                        try self.pool.pushTarget(block, .{ .expr = id });
+                    }
+                    if (qualifier != null) break;
+                }
+                if (qualifier != null and !matched) {
+                    // A rule action's sub-select reads the rule's OLD / NEW
+                    // (an entry of the rule level): `NEW.*` is its columns.
+                    const parent = scope.parent orelse return error.UnsupportedStatement;
+                    if (scope.sealed) return error.UnsupportedStatement;
+                    for (parent.rtes[0..parent.count], 0..) |*rte, at| {
+                        if ((rte.kind != .old and rte.kind != .new) or !rte.rel_visible or !types.same(rte.refname.slice(), qualifier.?.slice())) continue;
+                        matched = true;
+                        for (0..rte.width) |column| {
+                            if (self.expanded_len == max_expanded) return error.StatementTooComplex;
+                            var scratch: Name = .{};
+                            const info = try self.columnOf(parent, @intCast(at), column, &scratch);
+                            self.expanded[self.expanded_len] = .{};
+                            const length = @min(info.name.len, config.name_bytes);
+                            @memcpy(self.expanded[self.expanded_len].name.bytes[0..length], info.name[0..length]);
+                            self.expanded[self.expanded_len].name.len = length;
+                            const id = try self.pool.add(.{ .kind = .column, .relation = @intCast(at), .level = 1, .column = @intCast(column), .integer = @intCast(self.expanded_len) });
+                            self.expanded_len += 1;
+                            try setType(self.node(id), info.oid, info.typmod);
+                            try self.pool.pushTarget(block, .{ .expr = id });
+                        }
+                        break;
+                    }
+                    if (!matched) return error.UnsupportedStatement;
+                }
+            }
         }
 
         /// ORDER BY / GROUP BY: a target position or output name refers
@@ -1082,18 +2609,32 @@ pub fn Ruleutils(comptime config: types.Config) type {
             }
         }
 
+        /// A set operation's branches, each under `scope` (the set
+        /// operation block's own level), nested set operations inline.
         fn setOperation(self: *Self, index: u16, scope: *const Scope) Error!void {
             const block = &self.pool.queries[index];
-            try self.query(block.left, scope.parent);
-            try self.query(block.right, scope.parent);
+            for ([_]u16{ block.left, block.right }) |branch| {
+                if (self.pool.queries[branch].set_op != .none) try self.setOperation(branch, scope) else try self.query(branch, scope, false);
+            }
             const left = self.outputBlock(block.left);
             const right = self.outputBlock(block.right);
             if (left.count != right.count) return error.UnsupportedStatement;
             for (0..left.count) |column| {
-                const types_in = [_]u32{ typeOf(self.node(left.targets[column].expr)), typeOf(self.node(right.targets[column].expr)) };
+                const left_expr = self.outputColumnExpr(left, column);
+                const right_expr = self.outputColumnExpr(right, column);
+                if (left_expr == none or right_expr == none) return error.UnsupportedStatement;
+                const types_in = [_]u32{ typeOf(self.node(left_expr)), typeOf(self.node(right_expr)) };
                 const common = R.commonType(&types_in) orelse return error.UnsupportedStatement;
-                if (common != types_in[0] or common != types_in[1]) return error.UnsupportedStatement;
+                if (common == types_in[0] and common == types_in[1]) continue;
+                // transformSetOperationTree leaves a typed leaf column as
+                // it is (the planner converts it): a right leaf coercing
+                // implicitly to the left's type, which the operation's
+                // output keeps (an untyped literal would be coerced in
+                // place, printed with its cast: not here).
+                const leaves = self.pool.queries[block.left].set_op == .none and self.pool.queries[block.right].set_op == .none;
+                if (!leaves or common != types_in[0] or types_in[1] == R.UNKNOWN or !R.canCoerce(types_in[1], common)) return error.UnsupportedStatement;
             }
+            if (block.order_count != 0 and isValuesBlock(left)) return error.UnsupportedStatement;
             for (block.order[0..block.order_count]) |*key| {
                 if (try self.targetReference(left, key.expr) == null) {
                     const n = self.node(key.expr);
@@ -1125,6 +2666,11 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 return self.out.ident(name, self.rules.env.quote_all);
             }
 
+            /// `context->indentLevel += delta` under PRETTY_INDENT.
+            fn shift(self: *Printer, delta: i32) void {
+                if (self.flags.indent) self.indent += delta;
+            }
+
             /// appendContextKeyword.
             fn keyword(self: *Printer, text: []const u8, before: i32, after: i32, plus: i32) Error!void {
                 if (self.flags.indent) {
@@ -1146,6 +2692,27 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 return &self.rules.pool.nodes[id];
             }
 
+            /// get_parameter: a named parameter of the function body, as
+            /// `function.name` when any query level has a range table.
+            fn parameter(self: *Printer, n: *const ast.Node) Error!void {
+                if (self.rules.routine) |body_fn| if (n.integer >= 1 and n.integer <= body_fn.arg_names.len) {
+                    const name = body_fn.arg_names[@intCast(n.integer - 1)];
+                    if (name.len != 0) {
+                        var level = self.scope;
+                        const qualify = while (level) |scope| : (level = scope.parent) {
+                            if (scope.count != 0) break true;
+                        } else false;
+                        if (qualify) {
+                            try self.quote(body_fn.name);
+                            try self.add(".");
+                        }
+                        return self.quote(name);
+                    }
+                };
+                try self.add("$");
+                try self.out.number(n.integer);
+            }
+
             fn isImplicit(n: *const ast.Node) bool {
                 return n.kind == .cast and n.distinct;
             }
@@ -1155,8 +2722,9 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 const n = self.node(id);
                 const p = self.node(parent);
                 switch (n.kind) {
-                    .column, .null_literal, .bool_literal, .int_literal, .text_literal, .decimal_literal => return true,
+                    .column, .param, .null_literal, .bool_literal, .int_literal, .text_literal, .decimal_literal => return true,
                     .function => return n.func != .array_any,
+                    .at_zone => return true,
                     .coalesce, .nullif, .case_expr => return true,
                     .scalar_subquery => {},
                     .cast => {
@@ -1261,7 +2829,11 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 const n = self.node(id);
                 switch (n.kind) {
                     .null_literal, .text_literal, .bool_literal, .int_literal, .decimal_literal => try self.constant(id, 0),
-                    .column => try self.variable(n),
+                    .column => {
+                        var attname: Name = .{};
+                        try self.variable(n, &attname);
+                    },
+                    .param => try self.parameter(n),
                     .unary => if (n.boolean) {
                         try self.constant(id, 0);
                     } else {
@@ -1350,7 +2922,22 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     },
                     .cast => try self.cast(id, show_implicit),
                     .function => try self.function(id),
+                    .at_zone => {
+                        // get_func_sql_syntax: F_TIMEZONE_* (arguments
+                        // reversed for AT TIME ZONE).
+                        try self.out.byte('(');
+                        try self.exprParen(n.a, false, id);
+                        if (n.b == none) {
+                            try self.add(" AT LOCAL)");
+                        } else {
+                            try self.add(" AT TIME ZONE ");
+                            try self.exprParen(n.b, false, id);
+                            try self.out.byte(')');
+                        }
+                    },
                     .scalar_subquery, .exists_subquery, .in_subquery => try self.sublink(id),
+                    // SetToDefault (an INSERT VALUES item).
+                    .default_value => try self.add("DEFAULT"),
                     else => return error.UnsupportedStatement,
                 }
             }
@@ -1386,6 +2973,11 @@ pub fn Ruleutils(comptime config: types.Config) type {
 
             fn function(self: *Printer, id: u16) Error!void {
                 const n = self.node(id);
+                if (n.func == .json_query_function) return self.jsonFunctionText(id);
+                switch (n.func) {
+                    .xmlconcat, .xmlelement, .xmlforest, .xmlpi, .xmlroot, .xmlparse, .xmlserialize => return self.xmlExprText(id),
+                    else => {},
+                }
                 if (n.integer == 1 and n.b == none) {
                     // SQLValueFunction.
                     try self.add(switch (n.func) {
@@ -1414,6 +3006,40 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 switch (n.func) {
                     .greatest => return self.call("GREATEST", n.b),
                     .least => return self.call("LEAST", n.b),
+                    // get_rule_expr's SubscriptingRef: the container
+                    // parenthesized unless a Var or FieldSelect, then
+                    // printSubscripts (a slice access gives every
+                    // subscript a lower bound: 1 when not written).
+                    .array_subscript => {
+                        const base = self.node(n.b);
+                        const parens = base.kind != .column and base.kind != .field_select;
+                        if (parens) try self.out.byte('(');
+                        try self.expr(n.b, false);
+                        if (parens) try self.out.byte(')');
+                        const layout = subscriptLayout(n.integer);
+                        var bound = base.next;
+                        for (layout.flags[0..layout.count]) |flag| {
+                            try self.out.byte('[');
+                            if (flag & subscript_slice == 0) {
+                                // One subscript (in a slice access: 1:n).
+                                if (layout.slice) try self.add("1:");
+                                try self.expr(bound, false);
+                                bound = self.node(bound).next;
+                            } else {
+                                if (flag & subscript_lower != 0) {
+                                    try self.expr(bound, false);
+                                    bound = self.node(bound).next;
+                                }
+                                try self.out.byte(':');
+                                if (flag & subscript_upper != 0) {
+                                    try self.expr(bound, false);
+                                    bound = self.node(bound).next;
+                                }
+                            }
+                            try self.out.byte(']');
+                        }
+                        return;
+                    },
                     .array_constructor => {
                         try self.add("ARRAY[");
                         var item = n.b;
@@ -1431,7 +3057,14 @@ pub fn Ruleutils(comptime config: types.Config) type {
                         try self.add(" ");
                         try self.add(try opName(&.{ .op = quantifiedOp(n) }));
                         try self.add(if (n.negated) " ALL (" else " ANY (");
-                        try self.exprParen(self.node(n.b).next, true, id);
+                        const array = self.node(n.b).next;
+                        try self.exprParen(array, true, id);
+                        // A bare sub-SELECT would read as an ANY / ALL
+                        // SubLink: ruleutils adds a dummy coercion.
+                        if (self.node(array).kind == .scalar_subquery) {
+                            try self.add("::");
+                            try formatType(typeOf(self.node(array)), typmodOf(self.node(array)), self.out);
+                        }
                         try self.out.byte(')');
                         if (!self.flags.paren) try self.out.byte(')');
                         return;
@@ -1453,6 +3086,221 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     }
                 }
                 try self.out.byte(')');
+                // get_windowfunc_expr_helper: FILTER, then OVER (...).
+                if (n.window != none) {
+                    if (n.c != none) {
+                        try self.add(" FILTER (WHERE ");
+                        try self.expr(n.c, false);
+                        try self.out.byte(')');
+                    }
+                    try self.add(" OVER ");
+                    try self.windowSpec(&self.rules.pool.windows[n.window]);
+                }
+            }
+
+            /// get_rule_expr's XmlExpr: XMLCONCAT / XMLELEMENT / XMLFOREST /
+            /// XMLPARSE / XMLPI / XMLROOT / XMLSERIALIZE.
+            fn xmlExprText(self: *Printer, id: u16) Error!void {
+                const n = self.node(id);
+                try self.add(switch (n.func) {
+                    .xmlconcat => "XMLCONCAT(",
+                    .xmlelement => "XMLELEMENT(",
+                    .xmlforest => "XMLFOREST(",
+                    .xmlparse => "XMLPARSE(",
+                    .xmlpi => "XMLPI(",
+                    .xmlroot => "XMLROOT(",
+                    else => "XMLSERIALIZE(",
+                });
+                if (n.func == .xmlparse or n.func == .xmlserialize) try self.add(if (n.integer & 1 != 0) "DOCUMENT " else "CONTENT ");
+                var comma = false;
+                var attributes = false;
+                var item = n.b;
+                var position: usize = 0;
+                while (item != none) : ({
+                    item = self.node(item).next;
+                    position += 1;
+                }) {
+                    const arg = self.node(item);
+                    if (arg.kind == .function and arg.func == .xml_name) {
+                        try self.add("NAME ");
+                        const name = self.rules.ident(arg.name);
+                        try self.quote(name.slice());
+                        comma = true;
+                        continue;
+                    }
+                    if (arg.kind == .function and arg.func == .xml_attribute) {
+                        if (n.func != .xmlforest and !attributes) {
+                            if (comma) try self.add(", ");
+                            try self.add("XMLATTRIBUTES(");
+                            comma = false;
+                            attributes = true;
+                        }
+                        if (comma) try self.add(", ");
+                        try self.expr(arg.b, true);
+                        try self.add(" AS ");
+                        const name = if (arg.name.len != 0) self.rules.ident(arg.name) else self.rules.ident(self.node(arg.b).name);
+                        try self.quote(name.slice());
+                        comma = true;
+                        continue;
+                    }
+                    if (attributes) {
+                        try self.out.byte(')');
+                        attributes = false;
+                    }
+                    if (comma) try self.add(", ");
+                    if (n.func == .xmlroot and position == 1) {
+                        try self.add("VERSION ");
+                        try self.expr(item, false);
+                    } else try self.expr(item, true);
+                    comma = true;
+                }
+                if (attributes) try self.out.byte(')');
+                switch (n.func) {
+                    .xmlparse => try self.add(if (n.integer & 4 != 0) " PRESERVE WHITESPACE" else " STRIP WHITESPACE"),
+                    .xmlroot => {
+                        if (n.integer & 1 == 0) try self.add(", VERSION NO VALUE");
+                        try self.add(switch ((n.integer >> 1) & 3) {
+                            1 => ", STANDALONE YES",
+                            2 => ", STANDALONE NO",
+                            3 => ", STANDALONE NO VALUE",
+                            else => "",
+                        });
+                    },
+                    .xmlserialize => {
+                        try self.add(" AS ");
+                        try formatType(try castTarget(n), castTypmod(n), self.out);
+                        try self.add(if (n.integer & 2 != 0) " INDENT" else " NO INDENT");
+                    },
+                    else => {},
+                }
+                try self.out.byte(')');
+            }
+
+            /// get_rule_expr's JsonExpr: JSON_EXISTS / JSON_VALUE /
+            /// JSON_QUERY(context, path [PASSING value AS name, ...]
+            /// [RETURNING type] options) (get_json_returning prints no
+            /// FORMAT for the default formats).
+            fn jsonFunctionText(self: *Printer, id: u16) Error!void {
+                const n = self.node(id);
+                const column = self.node(n.c);
+                const spec = ast.JsonTableColumn.decode(column.integer);
+                try self.add(switch (n.integer) {
+                    0 => "JSON_EXISTS(",
+                    1 => "JSON_VALUE(",
+                    else => "JSON_QUERY(",
+                });
+                try self.expr(n.a, false);
+                try self.add(", ");
+                try self.rules.jsonPathText(self, column.a);
+                var item = n.b;
+                var first = true;
+                while (item != none) : (item = self.node(item).next) {
+                    const passing = self.node(item);
+                    try self.add(if (first) " PASSING " else ", ");
+                    first = false;
+                    try self.expr(passing.b, false);
+                    try self.add(" AS ");
+                    const name = self.rules.ident(passing.name);
+                    try self.quote(name.slice());
+                }
+                const returning = try self.rules.jsonColumnType(column);
+                if (n.integer != 0 or returning.oid != R.BOOL) {
+                    try self.add(" RETURNING ");
+                    if (returning.domain) {
+                        const type_name = self.rules.ident(column.qualifier);
+                        try self.quote(type_name.slice());
+                    } else try formatType(returning.oid, returning.typmod, self.out);
+                }
+                if (n.integer == 2) {
+                    try self.add(switch (spec.wrapper) {
+                        .conditional => " WITH CONDITIONAL WRAPPER",
+                        .unconditional => " WITH UNCONDITIONAL WRAPPER",
+                        else => " WITHOUT WRAPPER",
+                    });
+                    try self.add(if (spec.quotes == .omit) " OMIT QUOTES" else " KEEP QUOTES");
+                }
+                const default_behavior: ast.JsonTableColumn.Behavior = if (n.integer == 0) .false_value else .null_value;
+                try Self.jsonBehaviorText(self, spec.on_empty, column.b, default_behavior, " ON EMPTY");
+                try Self.jsonBehaviorText(self, spec.on_error, column.c, default_behavior, " ON ERROR");
+                try self.out.byte(')');
+            }
+
+            /// get_rule_windowspec of an inline window: PARTITION BY,
+            /// ORDER BY and a written frame (get_window_frame_options).
+            fn windowSpec(self: *Printer, spec: *const Ast.Window) Error!void {
+                try self.out.byte('(');
+                var space = false;
+                const partition = self.rules.pool.partitionOf(spec);
+                if (partition.len != 0) {
+                    try self.add("PARTITION BY ");
+                    for (partition, 0..) |key, position| {
+                        if (position != 0) try self.add(", ");
+                        try self.windowKey(key);
+                    }
+                    space = true;
+                }
+                const order = self.rules.pool.orderOf(spec);
+                if (order.len != 0) {
+                    if (space) try self.out.byte(' ');
+                    try self.add("ORDER BY ");
+                    for (order, 0..) |*key, position| {
+                        if (position != 0) try self.add(", ");
+                        try self.windowKey(key.expr);
+                        try self.rules.orderOptions(self, key);
+                    }
+                    space = true;
+                }
+                if (spec.framed) {
+                    if (space) try self.out.byte(' ');
+                    try self.add(switch (spec.frame) {
+                        .range => "RANGE ",
+                        .groups => "GROUPS ",
+                        else => "ROWS ",
+                    });
+                    if (spec.between) try self.add("BETWEEN ");
+                    try self.frameBound(spec.start);
+                    if (spec.between) {
+                        try self.add("AND ");
+                        try self.frameBound(spec.end);
+                    }
+                    try self.add(switch (spec.exclude) {
+                        .current_row => "EXCLUDE CURRENT ROW ",
+                        .group => "EXCLUDE GROUP ",
+                        .ties => "EXCLUDE TIES ",
+                        .no_others => "",
+                    });
+                    // The trailing space goes.
+                    self.out.len -= 1;
+                }
+                try self.out.byte(')');
+            }
+
+            fn frameBound(self: *Printer, bound: Ast.FrameBound) Error!void {
+                switch (bound.kind) {
+                    .unbounded_preceding => try self.add("UNBOUNDED PRECEDING "),
+                    .unbounded_following => try self.add("UNBOUNDED FOLLOWING "),
+                    .current_row => try self.add("CURRENT ROW "),
+                    .preceding, .following => {
+                        try self.expr(bound.offset, false);
+                        try self.add(if (bound.kind == .preceding) " PRECEDING " else " FOLLOWING ");
+                    },
+                }
+            }
+
+            /// get_rule_sortgroupclause of a window key: a constant with
+            /// its type, a column bare, anything else parenthesized when
+            /// it is a function call (or when not pretty).
+            fn windowKey(self: *Printer, id: u16) Error!void {
+                const n = self.node(id);
+                if (!n.collate_clause) switch (n.kind) {
+                    .column => return self.expr(id, true),
+                    .int_literal, .decimal_literal, .text_literal, .bool_literal, .null_literal => return self.constant(id, 1),
+                    else => {},
+                };
+                const paren = self.flags.paren or n.kind == .function;
+                if (paren) try self.out.byte('(');
+                try self.expr(id, true);
+                if (paren) try self.out.byte(')');
             }
 
             /// FuncExpr / RelabelType casts: an implicit cast shows only
@@ -1578,19 +3426,50 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 return Io.format(&cell, false, self.rules.env.session, buffer) catch error.UnsupportedStatement;
             }
 
-            /// get_variable: `refname.column` when the query prefixes.
-            fn variable(self: *Printer, n: *const ast.Node) Error!void {
+            /// get_variable: `refname.column` when the query prefixes. A
+            /// column of an unnamed join prints as the input column it
+            /// stands for, or bare when it is an expression (a FULL JOIN
+            /// merged column). `attname` receives the printed column name.
+            fn variable(self: *Printer, n: *const ast.Node, attname: *Name) Error!void {
                 var scope = self.scope orelse return error.UnsupportedStatement;
                 var level = n.level;
                 while (level > 0) : (level -= 1) scope = scope.parent orelse return error.UnsupportedStatement;
-                const rte = &scope.rtes[n.relation];
+                // A whole-row Var: `refname.*`.
+                if (n.star) {
+                    try self.quote(displayName(&scope.rtes[n.relation]));
+                    return self.add(".*");
+                }
+                var at: u8 = n.relation;
+                var column: usize = n.column;
+                while (scope.rtes[at].kind == .join) {
+                    const source = (try self.rules.joinSource(scope, at, column)) orelse {
+                        try self.rules.columnName(scope, at, column, attname);
+                        return self.quote(attname.slice());
+                    };
+                    at = source.rte;
+                    column = source.column;
+                }
                 if (self.varprefix) {
-                    try self.quote(rte.refname.slice());
+                    try self.quote(displayName(&scope.rtes[at]));
                     try self.out.byte('.');
                 }
-                var scratch: Name = .{};
-                const column = self.rules.rteColumn(rte, n.column, &scratch);
-                try self.quote(column.name);
+                try self.rules.columnName(scope, at, column, attname);
+                try self.quote(attname.slice());
+            }
+
+            /// The name get_variable prints for a column reference.
+            fn variableName(self: *Printer, n: *const ast.Node, attname: *Name) Error!void {
+                var scope = self.scope orelse return error.UnsupportedStatement;
+                var level = n.level;
+                while (level > 0) : (level -= 1) scope = scope.parent orelse return error.UnsupportedStatement;
+                var at: u8 = n.relation;
+                var column: usize = n.column;
+                while (scope.rtes[at].kind == .join) {
+                    const source = (try self.rules.joinSource(scope, at, column)) orelse break;
+                    at = source.rte;
+                    column = source.column;
+                }
+                try self.rules.columnName(scope, at, column, attname);
             }
 
             fn sublink(self: *Printer, id: u16) Error!void {
@@ -1619,7 +3498,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     else => paren = false,
                 }
                 if (paren) try self.out.byte('(');
-                try self.rules.printQuery(self, @intCast(n.integer), self.scope, null, false, self.indent);
+                try self.rules.printQuery(self, @intCast(n.integer), self.scope, false, null, false, self.indent);
                 try self.add(if (paren) "))" else ")");
                 if (not_in and !self.flags.paren) try self.out.byte(')');
             }
@@ -1627,11 +3506,12 @@ pub fn Ruleutils(comptime config: types.Config) type {
 
         // ---- query printing (get_query_def) ------------------------------
 
-        /// Prints query block `index` with `parent` as the enclosing scope.
-        fn printQuery(self: *const Self, outer: *Printer, index: u16, parent: ?*const Scope, result_names: ?*const ResultNames, col_names_visible: bool, start_indent: i32) Error!void {
+        /// Prints query block `index` with `parent` as the enclosing scope
+        /// (`sealed`: for names only, a FROM subquery or CTE body).
+        fn printQuery(self: *const Self, outer: *Printer, index: u16, parent: ?*const Scope, sealed: bool, result_names: ?*const ResultNames, col_names_visible: bool, start_indent: i32) Error!void {
             const block = &self.pool.queries[index];
             var scope: Scope = .{};
-            try self.blockScope(block, parent, &scope);
+            try self.blockScope(block, parent, sealed, &scope);
             var printer: Printer = .{ .rules = self, .out = outer.out, .flags = outer.flags, .indent = start_indent, .scope = &scope };
             printer.varprefix = parent != null or scope.rtable != 1;
             try self.withClause(&printer, block, &scope);
@@ -1654,17 +3534,30 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 try self.basicSelect(&printer, index, &scope, result_names, col_names_visible);
                 for (block.order[0..block.order_count], 0..) |*key, position| {
                     if (position == 0) try printer.keyword(" ORDER BY ", -indent_std, indent_std, 1) else try printer.add(", ");
-                    try self.sortExpression(&printer, block, key.expr);
+                    try self.sortExpression(&printer, block, key.expr, result_names, true);
                     try self.orderOptions(&printer, key);
                 }
             }
             if (block.offset_present) {
                 try printer.keyword(" OFFSET ", -indent_std, indent_std, 0);
-                try countText(&printer, block.offset);
+                if (block.offset_expr != none) try printer.expr(block.offset_expr, false) else try countText(&printer, block.offset);
             }
             if (block.limit_present) {
-                try printer.keyword(" LIMIT ", -indent_std, indent_std, 0);
-                if (block.limit == 0xffffffffffffffff) try printer.add("ALL") else try countText(&printer, block.limit);
+                if (block.with_ties) {
+                    // The count is a c_expr: always parenthesized.
+                    try printer.keyword(" FETCH FIRST ", -indent_std, indent_std, 0);
+                    try printer.out.byte('(');
+                    if (block.limit_expr != none) try printer.expr(block.limit_expr, false) else try countText(&printer, block.limit);
+                    try printer.add(") ROWS WITH TIES");
+                } else {
+                    try printer.keyword(" LIMIT ", -indent_std, indent_std, 0);
+                    // A NULL count (a null Const) is LIMIT ALL.
+                    if (block.limit_expr != none and self.node(block.limit_expr).kind == .null_literal) {
+                        try printer.add("ALL");
+                    } else if (block.limit_expr != none) {
+                        try printer.expr(block.limit_expr, false);
+                    } else if (block.limit == 0xffffffffffffffff) try printer.add("ALL") else try countText(&printer, block.limit);
+                }
             }
         }
 
@@ -1688,21 +3581,96 @@ pub fn Ruleutils(comptime config: types.Config) type {
         }
 
         /// get_rule_sortgroupclause for an expression or target reference.
-        fn sortExpression(self: *const Self, printer: *Printer, block: *const Ast.Select, key: u16) Error!void {
+        fn sortExpression(self: *const Self, printer: *Printer, block: *const Ast.Select, key: u16, result_names: ?*const ResultNames, in_order_by: bool) Error!void {
             const sort_expr = if (try self.targetReference(block, key)) |index| block.targets[index].expr else key;
             const n = self.node(sort_expr);
-            switch (n.kind) {
-                .column => return printer.variable(n),
-                .int_literal, .decimal_literal, .text_literal, .bool_literal, .null_literal => {
-                    try printer.constant(sort_expr, 1);
-                    return;
-                },
-                else => {},
+            // A COLLATE clause makes it a CollateExpr (printed in parens).
+            if (!n.collate_clause) {
+                switch (n.kind) {
+                    .column => {
+                        var attname: Name = .{};
+                        // get_variable's varInOrderBy: a plain Var whose name is
+                        // another output column's is qualified, so that
+                        // findTargetlistEntrySQL92 does not take it for that
+                        // column.
+                        const saved = printer.varprefix;
+                        defer printer.varprefix = saved;
+                        if (in_order_by and !saved) {
+                            try printer.variableName(n, &attname);
+                            for (block.targets[0..block.count], 0..) |*target, column| {
+                                var buffer: Name = .{};
+                                const colname: []const u8 = if (result_names) |names| (if (column < names.count) names.name(names.ptr, column) else "") else blk: {
+                                    buffer = self.targetName(block, column);
+                                    break :blk buffer.slice();
+                                };
+                                if (!std.mem.eql(u8, colname, attname.slice()) or self.sameVariable(target.expr, sort_expr)) continue;
+                                printer.varprefix = true;
+                                break;
+                            }
+                            attname = .{};
+                        }
+                        return printer.variable(n, &attname);
+                    },
+                    .int_literal, .decimal_literal, .text_literal, .bool_literal, .null_literal => {
+                        try printer.constant(sort_expr, 1);
+                        return;
+                    },
+                    else => {},
+                }
             }
             const paren = printer.flags.paren or n.kind == .function;
             if (paren) try printer.out.byte('(');
             try printer.expr(sort_expr, true);
             if (paren) try printer.out.byte(')');
+        }
+
+        /// equal() of two analyzed column references.
+        fn sameVariable(self: *const Self, a: u16, b: u16) bool {
+            if (a == b) return true;
+            const x = self.node(a);
+            const y = self.node(b);
+            return x.kind == .column and y.kind == .column and x.relation == y.relation and x.level == y.level and x.column == y.column;
+        }
+
+        /// get_with_clause's SEARCH and CYCLE clauses of `cte`.
+        fn searchCycle(self: *const Self, printer: *Printer, cte: *const Ast.Cte) Error!void {
+            if (cte.search.present) {
+                try printer.add(if (cte.search.breadth) " SEARCH BREADTH FIRST BY " else " SEARCH DEPTH FIRST BY ");
+                try self.nameList(printer, cte.search.columns);
+                try printer.add(" SET ");
+                try printer.quote(self.ident(cte.search.set).slice());
+            }
+            if (cte.cycle.present) {
+                try printer.add(" CYCLE ");
+                try self.nameList(printer, cte.cycle.columns);
+                try printer.add(" SET ");
+                try printer.quote(self.ident(cte.cycle.mark).slice());
+                // TO / DEFAULT unless they are boolean true / false.
+                if (cte.cycle.mark_value != none) {
+                    const value = self.node(cte.cycle.mark_value);
+                    const default = self.node(cte.cycle.mark_default);
+                    const plain = value.kind == .bool_literal and value.boolean and default.kind == .bool_literal and !default.boolean;
+                    if (!plain) {
+                        try printer.add(" TO ");
+                        try printer.expr(cte.cycle.mark_value, false);
+                        try printer.add(" DEFAULT ");
+                        try printer.expr(cte.cycle.mark_default, false);
+                    }
+                }
+                try printer.add(" USING ");
+                try printer.quote(self.ident(cte.cycle.path).slice());
+            }
+        }
+
+        /// Column name nodes linked by `next`, quoted, comma separated.
+        fn nameList(self: *const Self, printer: *Printer, head: u16) Error!void {
+            var item = head;
+            var first = true;
+            while (item != none) : (item = self.node(item).next) {
+                if (!first) try printer.add(", ");
+                first = false;
+                try printer.quote(self.ident(self.node(item).name).slice());
+            }
         }
 
         fn withClause(self: *const Self, printer: *Printer, block: *const Ast.Select, scope: *const Scope) Error!void {
@@ -1712,7 +3680,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 try printer.out.byte(' ');
             }
             for (block.ctes[0..block.cte_count], 0..) |*cte, index| {
-                try printer.add(if (index == 0) "WITH " else ", ");
+                try printer.add(if (index != 0) ", " else if (block.recursive) "WITH RECURSIVE " else "WITH ");
                 try printer.quote(self.ident(cte.name).slice());
                 if (cte.columns.len != 0) {
                     try printer.out.byte('(');
@@ -1722,11 +3690,17 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     }
                     try printer.out.byte(')');
                 }
-                try printer.add(" AS (");
+                // get_with_clause: CTEMaterializeAlways / Never as written.
+                try printer.add(switch (cte.materialized) {
+                    1 => " AS MATERIALIZED (",
+                    2 => " AS NOT MATERIALIZED (",
+                    else => " AS (",
+                });
                 if (printer.flags.indent) try printer.keyword("", 0, 0, 0);
-                try self.printQuery(printer, cte.query, scope, null, true, printer.indent);
+                try self.printQuery(printer, cte.query, scope, true, null, true, printer.indent);
                 if (printer.flags.indent) try printer.keyword("", 0, 0, 0);
                 try printer.out.byte(')');
+                try self.searchCycle(printer, cte);
             }
             if (printer.flags.indent) {
                 printer.indent -= indent_std;
@@ -1739,7 +3713,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
             if (block.set_op == .none) {
                 const paren = block.cte_count != 0 or block.order_count != 0 or block.limit_present or block.offset_present;
                 if (paren) try printer.out.byte('(');
-                try self.printQuery(printer, index, scope, result_names, col_names_visible, printer.indent);
+                try self.printQuery(printer, index, scope, false, result_names, col_names_visible, printer.indent);
                 if (paren) try printer.out.byte(')');
                 return;
             }
@@ -1775,8 +3749,14 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 printer.indent += indent_std;
                 try printer.out.byte(' ');
             }
-            if (block.values != none and block.set_op == .none) return self.valuesText(printer, index);
-            try printer.add("SELECT");
+            if (block.values != none and block.set_op == .none) {
+                // get_simple_values_rte: a bare VALUES unless the result
+                // names differ from column1...; then the query
+                // transformValuesClause built, over "*VALUES*".
+                if (result_names) |names| if (!self.simpleValues(index, names)) return self.valuesSelect(printer, index, names);
+                return self.valuesText(printer, index);
+            }
+            try printer.add(if (self.is_return) "RETURN" else "SELECT");
             if (block.distinct) try printer.add(" DISTINCT");
             try self.targetList(printer, block, scope, result_names, col_names_visible);
             try self.fromClause(printer, block, scope);
@@ -1786,12 +3766,57 @@ pub fn Ruleutils(comptime config: types.Config) type {
             }
             for (block.group[0..block.group_count], 0..) |key, position| {
                 if (position == 0) try printer.keyword(" GROUP BY ", -indent_std, indent_std, 1) else try printer.add(", ");
-                try self.sortExpression(printer, block, key);
+                try self.sortExpression(printer, block, key, result_names, false);
             }
             if (block.having != none) {
                 try printer.keyword(" HAVING ", -indent_std, indent_std, 0);
                 try printer.expr(block.having, false);
             }
+        }
+
+        fn valuesWidth(self: *const Self, index: u16) usize {
+            var width: usize = 0;
+            var item = self.node(self.pool.queries[index].values).b;
+            while (item != none) : (item = self.node(item).next) width += 1;
+            return width;
+        }
+
+        fn valuesLabel(column: usize, out: *[24]u8) []const u8 {
+            return std.fmt.bufPrint(out, "column{d}", .{column + 1}) catch unreachable;
+        }
+
+        fn simpleValues(self: *const Self, index: u16, names: *const ResultNames) bool {
+            const width = self.valuesWidth(index);
+            var label: [24]u8 = undefined;
+            for (0..@min(width, names.count)) |column| {
+                if (!std.mem.eql(u8, names.name(names.ptr, column), valuesLabel(column, &label))) return false;
+            }
+            return true;
+        }
+
+        /// SELECT column1 [AS name], ... FROM (VALUES ...) "*VALUES*".
+        fn valuesSelect(self: *const Self, printer: *Printer, index: u16, names: *const ResultNames) Error!void {
+            try printer.add("SELECT");
+            var label: [24]u8 = undefined;
+            for (0..self.valuesWidth(index)) |column| {
+                if (column == 0) {
+                    try printer.add(" ");
+                } else {
+                    try printer.add(", ");
+                    if (printer.flags.indent) try printer.keyword("", -indent_std, indent_std, indent_var);
+                }
+                const own = valuesLabel(column, &label);
+                try printer.add(own);
+                const name = if (column < names.count) names.name(names.ptr, column) else "";
+                if (name.len != 0 and !std.mem.eql(u8, name, own)) {
+                    try printer.add(" AS ");
+                    try printer.quote(name);
+                }
+            }
+            try printer.keyword(" FROM ", -indent_std, indent_std, 2);
+            try printer.out.byte('(');
+            try self.valuesText(printer, index);
+            try printer.add(") \"*VALUES*\"");
         }
 
         fn valuesText(self: *const Self, printer: *Printer, index: u16) Error!void {
@@ -1817,19 +3842,10 @@ pub fn Ruleutils(comptime config: types.Config) type {
         /// first starts a new line.
         fn targetList(self: *const Self, printer: *Printer, block: *const Ast.Select, scope: *const Scope, result_names: ?*const ResultNames, col_names_visible: bool) Error!void {
             var column: usize = 0;
+            _ = scope;
             for (block.targets[0..block.count]) |*target| {
-                if (target.star) {
-                    const qualifier = if (target.expr != none) self.node(target.expr) else null;
-                    for (scope.rtes[0..scope.count], 0..) |*rte, rte_index| {
-                        if (qualifier) |q| if (q.qualifier.len != 0 and !types.same(rte.refname.slice(), self.ident(q.qualifier).slice())) continue;
-                        for (0..rte.width) |position| {
-                            var expanded: ast.Node = .{ .kind = .column, .relation = @intCast(rte_index), .column = @intCast(position) };
-                            try self.targetEntry(printer, &expanded, none, null, column, result_names, col_names_visible);
-                            column += 1;
-                        }
-                    }
-                    continue;
-                }
+                // Analysis expanded every star.
+                if (target.star) return error.UnsupportedStatement;
                 try self.targetEntry(printer, self.node(target.expr), target.expr, target.alias, column, result_names, col_names_visible);
                 column += 1;
             }
@@ -1844,11 +3860,8 @@ pub fn Ruleutils(comptime config: types.Config) type {
             var attname: ?[]const u8 = null;
             var scratch: Name = .{};
             if (n.kind == .column) {
-                try printer.variable(n);
-                var scope = printer.scope.?;
-                var level = n.level;
-                while (level > 0) : (level -= 1) scope = scope.parent.?;
-                attname = self.rteColumn(&scope.rtes[n.relation], n.column, &scratch).name;
+                try printer.variable(n, &scratch);
+                attname = scratch.slice();
             } else {
                 try printer.expr(id, true);
                 attname = if (col_names_visible) null else "?column?";
@@ -1862,7 +3875,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 if (n.kind == .column) break :blk attname.?;
                 break :blk self.figureColname(id, &name_buffer);
             };
-            if (colname.len != 0 and (attname == null or !std.mem.eql(u8, attname.?, colname))) {
+            if (!self.is_return and colname.len != 0 and (attname == null or !std.mem.eql(u8, attname.?, colname))) {
                 try printer.add(" AS ");
                 try printer.quote(colname);
             }
@@ -1889,52 +3902,67 @@ pub fn Ruleutils(comptime config: types.Config) type {
         }
 
         fn fromClause(self: *const Self, printer: *Printer, block: *const Ast.Select, scope: *const Scope) Error!void {
-            var index: usize = 0;
-            while (index < block.item_count) : (index += 1) {
-                const item = &block.items[index];
-                if (index == 0) {
+            for (scope.tops[0..scope.top_count], 0..) |top, position| {
+                if (position == 0) {
                     try printer.keyword(" FROM ", -indent_std, indent_std, 2);
-                } else if (item.comma_separated) {
+                } else {
                     try printer.add(", ");
                     try printer.keyword("", -indent_std, indent_std, indent_var);
-                } else return error.UnsupportedStatement;
-                // A run of JOINs after this item nests left-deep:
-                // ((a JOIN b ON ..) JOIN c ON ..).
-                var end = index + 1;
-                while (end < block.item_count and !block.items[end].comma_separated) end += 1;
-                try self.joinTree(printer, block, scope, index, end);
-                index = end - 1;
+                }
+                try self.fromNode(printer, block, scope, top);
             }
         }
 
-        fn joinTree(self: *const Self, printer: *Printer, block: *const Ast.Select, scope: *const Scope, first: usize, end: usize) Error!void {
-            if (end - first == 1) return self.fromItem(printer, block, scope, first);
-            const item = &block.items[end - 1];
+        /// get_from_clause_item: an entry, or a JOIN entry's operands
+        /// joined (left-deep, a nested right operand parenthesized).
+        fn fromNode(self: *const Self, printer: *Printer, block: *const Ast.Select, scope: *const Scope, at: u8) Error!void {
+            const rte = &scope.rtes[at];
+            if (rte.kind != .join) return self.fromItem(printer, block, scope, at);
+            const item = &block.items[rte.item];
+            // NATURAL without a shared column is a join without quals.
+            const merged = rte.using_count != 0;
+            const right_join = scope.rtes[rte.right].kind == .join;
+            const paren_right = printer.flags.paren and right_join;
             if (!printer.flags.paren) try printer.out.byte('(');
-            try self.joinTree(printer, block, scope, first, end - 1);
+            try self.fromNode(printer, block, scope, rte.left);
             const word: []const u8 = switch (item.join) {
-                .inner => if (item.on != none) " JOIN " else " CROSS JOIN ",
+                .inner, .first => if (item.on != none or merged) " JOIN " else " CROSS JOIN ",
                 .cross => " CROSS JOIN ",
                 .left => " LEFT JOIN ",
                 .right => " RIGHT JOIN ",
                 .full => " FULL JOIN ",
-                .first => return error.UnsupportedStatement,
             };
             try printer.keyword(word, -indent_std, indent_std, indent_join);
-            try self.fromItem(printer, block, scope, end - 1);
-            if (item.on != none) {
+            if (paren_right) try printer.out.byte('(');
+            try self.fromNode(printer, block, scope, rte.right);
+            if (paren_right) try printer.out.byte(')');
+            if (merged) {
+                // The names set_using_names assigned.
+                try printer.add(" USING (");
+                for (scope.using_names[rte.using_first..][0..rte.using_count], 0..) |*name, position| {
+                    if (position != 0) try printer.add(", ");
+                    try printer.quote(name.slice());
+                }
+                try printer.out.byte(')');
+                if (rte.using_alias.len != 0) {
+                    try printer.add(" AS ");
+                    try printer.quote(rte.using_alias.slice());
+                }
+            } else if (item.on != none) {
                 try printer.add(" ON ");
                 if (!printer.flags.paren) try printer.out.byte('(');
                 try printer.expr(item.on, false);
                 if (!printer.flags.paren) try printer.out.byte(')');
-            } else if (item.join != .inner and item.join != .cross) try printer.add(" ON TRUE");
+            } else if (item.join != .inner and item.join != .cross and item.join != .first) try printer.add(" ON TRUE");
             if (!printer.flags.paren) try printer.out.byte(')');
         }
 
-        fn fromItem(self: *const Self, printer: *Printer, block: *const Ast.Select, scope: *const Scope, index: usize) Error!void {
-            const item = &block.items[index];
-            const rte = &scope.rtes[index];
-            var print_alias = item.alias != null;
+        fn fromItem(self: *const Self, printer: *Printer, block: *const Ast.Select, scope: *const Scope, at: u8) Error!void {
+            const rte = &scope.rtes[at];
+            const item = &block.items[rte.item];
+            // get_rte_alias: a user's alias always prints.
+            var print_alias = item.alias != null and (!rte.generated or rte.user_alias.len != 0);
+            const renamed = try self.columnsRenamed(scope, at);
             switch (rte.kind) {
                 .relation, .old, .new => {
                     if (item.only) try printer.add("ONLY ");
@@ -1943,12 +3971,21 @@ pub fn Ruleutils(comptime config: types.Config) type {
                         try printer.out.byte('.');
                     }
                     try printer.quote(rte.relation.name);
-                    if (print_alias and types.same(rte.refname.slice(), rte.relation.name) and item.column_aliases == none) print_alias = true;
+                    // get_rte_alias: a written alias, column aliases to
+                    // print, or a name set_rtable_names had to change.
+                    if (renamed or !std.mem.eql(u8, displayName(rte), rte.relation.name)) print_alias = true;
                 },
                 .query => {
-                    try printer.out.byte('(');
-                    try self.printQuery(printer, rte.query, scope.parent, null, true, printer.indent);
-                    try printer.out.byte(')');
+                    if (item.join_alias) {
+                        // `(a JOIN b ...) alias`: the group's items are
+                        // this level's in PostgreSQL; its block prints
+                        // only its FROM clause.
+                        try self.joinGroupText(printer, rte.query, scope);
+                    } else {
+                        try printer.out.byte('(');
+                        try self.printQuery(printer, rte.query, scope, true, null, true, printer.indent);
+                        try printer.out.byte(')');
+                    }
                     print_alias = true;
                 },
                 .values => {
@@ -1962,22 +3999,480 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 },
                 .cte => {
                     try printer.quote(self.ident(item.name).slice());
-                    print_alias = !types.same(rte.refname.slice(), self.ident(item.name).slice());
+                    print_alias = renamed or !types.same(displayName(rte), self.ident(item.name).slice());
                 },
+                .function => {
+                    try self.functionItem(printer, rte, item.lateral);
+                    // get_rte_alias: a function entry always prints it.
+                    print_alias = true;
+                },
+                .table_func => {
+                    if (item.lateral) try printer.add("LATERAL ");
+                    if (self.node(rte.call).func == .xmltable) try self.xmlTableText(printer, rte) else try self.jsonTableText(printer, rte);
+                },
+                .join => unreachable,
             }
             if (print_alias) {
                 try printer.out.byte(' ');
-                try printer.quote(rte.refname.slice());
+                try printer.quote(displayName(rte));
+                // A stored text marks an alias set_rtable_names made up.
+                if (self.env.stored_form and rte.kind == .relation) {
+                    const own = if (item.alias != null and !rte.generated) self.ident(item.alias.?) else rte.user_alias;
+                    const base = if (item.alias == null or (rte.generated and rte.user_alias.len == 0)) rte.relation.name else own.slice();
+                    if (!std.mem.eql(u8, displayName(rte), base)) {
+                        const user = if (item.alias == null or (rte.generated and rte.user_alias.len == 0)) "" else own.slice();
+                        if (std.mem.indexOf(u8, user, "*/") != null) return error.UnsupportedStatement;
+                        try printer.add(" " ++ generated_alias);
+                        if (user.len != 0) {
+                            try printer.out.byte(' ');
+                            try printer.add(user);
+                        }
+                        try printer.add("*/");
+                    }
+                }
             }
-            if (item.column_aliases != none or rte.kind == .values) {
+            if (rte.kind == .function) return self.functionAliases(printer, scope, at);
+            // set_relation_column_names' printaliases: written column
+            // aliases, or names that had to change.
+            if (item.column_aliases != none or renamed) {
                 try printer.out.byte('(');
-                var scratch: Name = .{};
+                var name: Name = .{};
                 for (0..rte.width) |column| {
                     if (column != 0) try printer.add(", ");
-                    try printer.quote(self.rteColumn(rte, column, &scratch).name);
+                    try self.columnName(scope, at, column, &name);
+                    try printer.quote(name.slice());
                 }
+                if (rte.kind == .relation) try self.addedAliases(printer, scope, at);
                 try printer.out.byte(')');
             }
+            // get_tablesample_def: after any alias.
+            if (item.sample_method != 0 and item.sample_percent != none) {
+                try printer.add(if (item.sample_method == 1) " TABLESAMPLE bernoulli (" else " TABLESAMPLE system (");
+                try printer.expr(self.node(item.sample_percent).b, false);
+                try printer.out.byte(')');
+                if (item.sample_seed != none) {
+                    try printer.add(" REPEATABLE (");
+                    try printer.expr(item.sample_seed, false);
+                    try printer.out.byte(')');
+                }
+            }
+        }
+
+        /// get_from_clause_item's RTE_FUNCTION: one function as its call
+        /// (unless a column definition list and WITH ORDINALITY need
+        /// ROWS FROM), unnests alone collapsed into UNNEST(...), else
+        /// ROWS FROM(...).
+        fn functionItem(self: *const Self, printer: *Printer, rte: *const Rte, lateral: bool) Error!void {
+            if (lateral) try printer.add("LATERAL ");
+            var funcs: [max_rtfuncs]RtFunc = undefined;
+            const count = try self.rtFuncs(rte, &funcs);
+            if (count == 1 and !(rte.coldefs and rte.ordinality)) {
+                try self.fromCall(printer, rte.call);
+            } else {
+                var all_unnest = !rte.coldefs;
+                for (funcs[0..count]) |f| all_unnest = all_unnest and f.unnest and f.coldefs == none;
+                if (all_unnest) {
+                    try printer.add("UNNEST(");
+                    for (funcs[0..count], 0..) |f, position| {
+                        if (position != 0) try printer.add(", ");
+                        try printer.expr(if (f.arg != none) f.arg else self.node(f.call).b, true);
+                    }
+                    try printer.out.byte(')');
+                } else {
+                    try printer.add("ROWS FROM(");
+                    for (funcs[0..count], 0..) |f, position| {
+                        if (position != 0) try printer.add(", ");
+                        if (f.arg != none) {
+                            try printer.add("unnest(");
+                            try printer.expr(f.arg, true);
+                            try printer.out.byte(')');
+                        } else try self.fromCall(printer, f.call);
+                        if (f.coldefs != none) {
+                            try printer.add(" AS ");
+                            try self.coldefList(printer, f.coldefs);
+                        }
+                    }
+                    try printer.out.byte(')');
+                }
+            }
+            if (rte.ordinality) try printer.add(" WITH ORDINALITY");
+        }
+
+        /// get_xmltable: XMLTABLE([XMLNAMESPACES (uri AS name | DEFAULT
+        /// uri, ...), ](row) PASSING (document) COLUMNS name type
+        /// [DEFAULT (expr)] [PATH (expr)] [NOT NULL], ...).
+        fn xmlTableText(self: *const Self, printer: *Printer, rte: *const Rte) Error!void {
+            const table = self.node(rte.call);
+            try printer.add("XMLTABLE(");
+            var first = true;
+            var entry = table.b;
+            while (entry != none) : (entry = self.node(entry).next) {
+                const n = self.node(entry);
+                if (n.func != .xmltable_namespace) continue;
+                try printer.add(if (first) "XMLNAMESPACES (" else ", ");
+                first = false;
+                if (n.integer == 1) {
+                    try printer.add("DEFAULT ");
+                    try printer.expr(n.b, true);
+                } else {
+                    try printer.expr(n.b, true);
+                    try printer.add(" AS ");
+                    const name = self.ident(n.name);
+                    try printer.quote(name.slice());
+                }
+            }
+            if (!first) try printer.add("), ");
+            try printer.out.byte('(');
+            try printer.expr(table.c, true);
+            try printer.add(") PASSING (");
+            try printer.expr(table.a, true);
+            try printer.out.byte(')');
+            first = true;
+            entry = table.b;
+            while (entry != none) : (entry = self.node(entry).next) {
+                const n = self.node(entry);
+                if (n.func != .xmltable_column) continue;
+                try printer.add(if (first) " COLUMNS " else ", ");
+                first = false;
+                const name = self.ident(n.name);
+                try printer.quote(name.slice());
+                try printer.out.byte(' ');
+                const spec = ast.XmlTableColumn.decode(n.integer);
+                if (spec.ordinality) {
+                    try printer.add("FOR ORDINALITY");
+                    continue;
+                }
+                try formatType(try castTarget(n), castTypmod(n), printer.out);
+                if (n.b != none) {
+                    try printer.add(" DEFAULT (");
+                    try printer.expr(n.b, true);
+                    try printer.out.byte(')');
+                }
+                if (n.a != none) {
+                    try printer.add(" PATH (");
+                    try printer.expr(n.a, true);
+                    try printer.out.byte(')');
+                }
+                if (spec.not_null) try printer.add(" NOT NULL");
+            }
+            try printer.out.byte(')');
+        }
+
+        /// get_json_table: JSON_TABLE(context, path AS name [PASSING
+        /// value AS name, ...] COLUMNS (...) [ERROR ON ERROR]); unnamed
+        /// paths take json_table_path_N (generateJsonTablePathName: the
+        /// root first, then the NESTED levels depth first).
+        fn jsonTableText(self: *const Self, printer: *Printer, rte: *const Rte) Error!void {
+            const table = self.node(rte.call);
+            try printer.add("JSON_TABLE(");
+            printer.shift(indent_var);
+            try printer.keyword("", 0, 0, 0);
+            try printer.expr(table.a, true);
+            try printer.add(", ");
+            try self.jsonPathText(printer, table.c);
+            try printer.add(" AS ");
+            var generated: usize = 0;
+            var root: ?Name = null;
+            var entry = table.b;
+            while (entry != none) : (entry = self.node(entry).next) {
+                if (self.node(entry).func == .json_table_path_name) root = self.ident(self.node(entry).name);
+            }
+            const root_name = root orelse try jsonPathName(&generated);
+            try printer.quote(root_name.slice());
+            var passing = false;
+            entry = table.b;
+            while (entry != none) : (entry = self.node(entry).next) {
+                const n = self.node(entry);
+                if (n.func != .json_table_passing) continue;
+                if (passing) try printer.add(", ") else {
+                    try printer.out.byte(' ');
+                    try printer.keyword("PASSING ", 0, 0, 0);
+                    printer.shift(indent_var);
+                }
+                passing = true;
+                try printer.keyword("", 0, 0, 0);
+                try printer.expr(n.b, false);
+                try printer.add(" AS ");
+                const name = self.ident(n.name);
+                try printer.quote(name.slice());
+            }
+            if (passing) printer.shift(-indent_var);
+            try self.jsonTableColumnsText(printer, table.b, &generated);
+            // The top-level ON ERROR prints unless EMPTY [ARRAY].
+            if (table.integer & 1 != 0) try printer.add(" ERROR ON ERROR");
+            printer.shift(-indent_var);
+            try printer.keyword(")", 0, 0, 0);
+        }
+
+        fn jsonPathName(generated: *usize) Error!Name {
+            var out: Name = .{};
+            const text = std.fmt.bufPrint(&out.bytes, "json_table_path_{d}", .{generated.*}) catch return error.UnsupportedStatement;
+            out.len = text.len;
+            generated.* += 1;
+            return out;
+        }
+
+        /// get_json_table_columns: a level's columns, then its NESTED
+        /// levels (get_json_table_nested_columns).
+        fn jsonTableColumnsText(self: *const Self, printer: *Printer, first: u16, generated: *usize) Error!void {
+            try printer.out.byte(' ');
+            try printer.keyword("COLUMNS (", 0, 0, 0);
+            printer.shift(indent_var);
+            var comma = false;
+            var entry = first;
+            while (entry != none) : (entry = self.node(entry).next) {
+                const n = self.node(entry);
+                if (n.func != .json_table_column) continue;
+                if (comma) try printer.add(", ");
+                comma = true;
+                try printer.keyword("", 0, 0, 0);
+                try self.jsonColumnText(printer, n);
+            }
+            entry = first;
+            while (entry != none) : (entry = self.node(entry).next) {
+                const n = self.node(entry);
+                if (n.func != .json_table_nested) continue;
+                if (comma) try printer.out.byte(',');
+                comma = true;
+                try printer.out.byte(' ');
+                try printer.keyword("NESTED PATH ", 0, 0, 0);
+                try self.jsonPathText(printer, n.c);
+                try printer.add(" AS ");
+                const name = if (n.name.len != 0) self.ident(n.name) else try jsonPathName(generated);
+                try printer.quote(name.slice());
+                try self.jsonTableColumnsText(printer, n.b, generated);
+            }
+            printer.shift(-indent_var);
+            try printer.keyword(")", 0, 0, 0);
+        }
+
+        /// One JSON_TABLE column: `name FOR ORDINALITY`, or its type,
+        /// EXISTS or (JSON_QUERY of a string type) FORMAT JSON, its path
+        /// (`$."name"` when none is written) and get_json_expr_options.
+        fn jsonColumnText(self: *const Self, printer: *Printer, n: *const ast.Node) Error!void {
+            const name = self.ident(n.name);
+            try printer.quote(name.slice());
+            try printer.out.byte(' ');
+            const spec = ast.JsonTableColumn.decode(n.integer);
+            if (spec.kind == .ordinality) return printer.add("FOR ORDINALITY");
+            const column_type = try self.jsonColumnType(n);
+            if (column_type.domain) {
+                const type_name = self.ident(n.qualifier);
+                try printer.quote(type_name.slice());
+            } else try formatType(column_type.oid, column_type.typmod, printer.out);
+            var default_behavior: ast.JsonTableColumn.Behavior = .null_value;
+            var json_query = false;
+            if (spec.kind == .exists) {
+                try printer.add(" EXISTS");
+                default_behavior = .false_value;
+            } else {
+                // isCompositeType or a FORMAT / WRAPPER / QUOTES clause:
+                // JSON_QUERY (parse_jsontable.c).
+                const oid = column_type.oid;
+                json_query = spec.format_json or spec.wrapper != .unspecified or spec.quotes != .unspecified or
+                    oid == R.JSON or oid == R.JSONB or oid == R.RECORD or R.arrayElement(oid) != null;
+                if (json_query and (oid == R.TEXT or oid == R.VARCHAR or oid == R.BPCHAR or oid == R.NAME)) try printer.add(" FORMAT JSON");
+            }
+            try printer.add(" PATH ");
+            if (n.a != none) try self.jsonPathText(printer, n.a) else {
+                // transformJsonTableColumn's default path: $."name".
+                var path: [2 + 2 * @as(usize, config.name_bytes) + 2]u8 = undefined;
+                var len: usize = 0;
+                for ("$.\"") |c| {
+                    path[len] = c;
+                    len += 1;
+                }
+                for (name.slice()) |c| {
+                    if (c < 0x20) return error.UnsupportedStatement;
+                    if (c == '"' or c == '\\') {
+                        path[len] = '\\';
+                        len += 1;
+                    }
+                    path[len] = c;
+                    len += 1;
+                }
+                path[len] = '"';
+                len += 1;
+                try jsonPathCanonical(printer, path[0..len]);
+            }
+            if (json_query) {
+                try printer.add(switch (spec.wrapper) {
+                    .conditional => " WITH CONDITIONAL WRAPPER",
+                    .unconditional => " WITH UNCONDITIONAL WRAPPER",
+                    else => " WITHOUT WRAPPER",
+                });
+                try printer.add(if (spec.quotes == .omit) " OMIT QUOTES" else " KEEP QUOTES");
+            }
+            try jsonBehaviorText(printer, spec.on_empty, n.b, default_behavior, " ON EMPTY");
+            try jsonBehaviorText(printer, spec.on_error, n.c, default_behavior, " ON ERROR");
+        }
+
+        /// get_json_behavior, when the behavior is not the default.
+        fn jsonBehaviorText(printer: *Printer, written: ast.JsonTableColumn.Behavior, behavior_expr: u16, default_behavior: ast.JsonTableColumn.Behavior, on: []const u8) Error!void {
+            const behavior = if (written == .unspecified) default_behavior else written;
+            if (behavior == default_behavior) return;
+            try printer.add(switch (behavior) {
+                .null_value, .unspecified => " NULL",
+                .error_value => " ERROR",
+                .empty_array => " EMPTY ARRAY",
+                .empty_object => " EMPTY OBJECT",
+                .default_value => " DEFAULT ",
+                .true_value => " TRUE",
+                .false_value => " FALSE",
+                .unknown => " UNKNOWN",
+            });
+            if (behavior == .default_value) {
+                if (behavior_expr == none) return error.UnsupportedStatement;
+                try printer.expr(behavior_expr, false);
+            }
+            try printer.add(on);
+        }
+
+        /// A jsonpath constant (get_const_expr, no label): its canonical
+        /// text (jsonpath_out of jsonpath_in).
+        fn jsonPathText(self: *const Self, printer: *Printer, id: u16) Error!void {
+            const n = self.node(id);
+            if (n.kind != .text_literal) return error.UnsupportedStatement;
+            var text_buffer: [256]u8 = undefined;
+            if (n.text.len > text_buffer.len) return error.UnsupportedStatement;
+            lexer.decodeQuoted(self.source, n.text, &text_buffer);
+            return jsonPathCanonical(printer, text_buffer[0..n.text.len]);
+        }
+
+        fn jsonPathCanonical(printer: *Printer, text: []const u8) Error!void {
+            var value_buffer: [Io.format_bytes]u8 = undefined;
+            const output = try printer.typedText(R.JSONPATH, text, &value_buffer);
+            try printer.out.literal(output);
+        }
+
+        /// get_func_expr's call in FROM: a user function qualified when
+        /// its name alone would not find it.
+        fn fromCall(self: *const Self, printer: *Printer, call: u16) Error!void {
+            const n = self.node(call);
+            if (!self.builtinSrf(call)) {
+                var result: FromFunction = .{};
+                try self.userFunction(call, &result);
+                if (!result.visible) {
+                    try printer.quote(result.schema);
+                    try printer.out.byte('.');
+                }
+            }
+            try printer.quote(self.ident(n.name).slice());
+            try printer.out.byte('(');
+            var arg = n.b;
+            var position: usize = 0;
+            while (arg != none) : (arg = self.node(arg).next) {
+                if (position != 0) try printer.add(", ");
+                position += 1;
+                try printer.expr(arg, true);
+            }
+            try printer.out.byte(')');
+        }
+
+        /// get_from_clause_coldeflist: `(name type, ...)`, the names as
+        /// assigned (`scope`) or as written.
+        fn columnDefinitions(self: *const Self, printer: *Printer, scope: ?*const Scope, rte: *const Rte, at: u8) Error!void {
+            try printer.out.byte('(');
+            var alias = rte.aliases;
+            var column: usize = 0;
+            while (alias != none) : (alias = self.node(alias).next) {
+                if (column != 0) try printer.add(", ");
+                const coldef = self.node(alias);
+                var name: Name = self.ident(coldef.name);
+                if (scope) |level| try self.columnName(level, at, column, &name);
+                try printer.quote(name.slice());
+                try printer.out.byte(' ');
+                try formatType(try castTarget(coldef), castTypmod(coldef), printer.out);
+                column += 1;
+            }
+            try printer.out.byte(')');
+        }
+
+        /// get_from_clause_coldeflist inside ROWS FROM: a function's own
+        /// column definitions, named as written.
+        fn coldefList(self: *const Self, printer: *Printer, first: u16) Error!void {
+            try printer.out.byte('(');
+            var coldef = first;
+            while (coldef != none) : (coldef = self.node(coldef).next) {
+                if (coldef != first) try printer.add(", ");
+                const n = self.node(coldef);
+                try printer.quote(self.ident(n.name).slice());
+                try printer.out.byte(' ');
+                try formatType(try castTarget(n), castTypmod(n), printer.out);
+            }
+            try printer.out.byte(')');
+        }
+
+        /// A function entry's column list: the column definitions of a
+        /// lone call that has them, else every column's assigned name
+        /// (printaliases is always true for a function).
+        fn functionAliases(self: *const Self, printer: *Printer, scope: *const Scope, at: u8) Error!void {
+            const rte = &scope.rtes[at];
+            if (rte.coldefs and !rte.ordinality) return self.columnDefinitions(printer, scope, rte, at);
+            try printer.out.byte('(');
+            var name: Name = .{};
+            for (0..rte.width) |column| {
+                if (column != 0) try printer.add(", ");
+                try self.columnName(scope, at, column, &name);
+                try printer.quote(name.slice());
+            }
+            try printer.out.byte(')');
+        }
+
+        /// The names an alias list gives the columns an ADD COLUMN is
+        /// about to append: their own, made unique against the entry's
+        /// other printed names (make_colname_unique).
+        fn addedAliases(self: *const Self, printer: *Printer, scope: *const Scope, at: u8) Error!void {
+            const rte = &scope.rtes[at];
+            const max_added = 8;
+            if (rte.relation.added.len > max_added) return error.UnsupportedStatement;
+            var given: [max_added]Name = undefined;
+            for (rte.relation.added, 0..) |own, index| {
+                var base: Name = .{};
+                base.len = @min(own.len, base.bytes.len);
+                @memcpy(base.bytes[0..base.len], own[0..base.len]);
+                var candidate = base;
+                var number: usize = 0;
+                while (try self.aliasTaken(scope, at, candidate.slice(), given[0..index])) {
+                    number += 1;
+                    if (number == 10000) return error.UnsupportedStatement;
+                    var digits: [8]u8 = undefined;
+                    const suffix = std.fmt.bufPrint(&digits, "_{d}", .{number}) catch return error.UnsupportedStatement;
+                    candidate = base;
+                    const keep = @min(candidate.len, candidate.bytes.len - suffix.len);
+                    @memcpy(candidate.bytes[keep..][0..suffix.len], suffix);
+                    candidate.len = keep + suffix.len;
+                }
+                given[index] = candidate;
+                try printer.add(", ");
+                try printer.quote(candidate.slice());
+            }
+        }
+
+        fn aliasTaken(self: *const Self, scope: *const Scope, at: u8, name: []const u8, given: []const Name) Error!bool {
+            var printed: Name = .{};
+            for (0..scope.rtes[at].width) |column| {
+                try self.columnName(scope, at, column, &printed);
+                if (std.mem.eql(u8, printed.slice(), name)) return true;
+            }
+            for (given) |*other| if (std.mem.eql(u8, other.slice(), name)) return true;
+            return false;
+        }
+
+        /// An aliased join group's tree, parenthesized (its alias follows).
+        fn joinGroupText(self: *const Self, printer: *Printer, index: u16, parent: *const Scope) Error!void {
+            const block = &self.pool.queries[index];
+            var scope: Scope = .{};
+            try self.blockScope(block, parent, true, &scope);
+            if (scope.top_count != 1) return error.UnsupportedStatement;
+            var inner: Printer = .{ .rules = self, .out = printer.out, .flags = printer.flags, .indent = printer.indent, .varprefix = true, .scope = &scope };
+            // One pair of parentheses: a join prints its own when not
+            // pretty (PRETTY_PAREN).
+            const own = printer.flags.paren or scope.rtes[scope.tops[0]].kind != .join;
+            if (own) try printer.out.byte('(');
+            try self.fromNode(&inner, block, &scope, scope.tops[0]);
+            printer.indent = inner.indent;
+            if (own) try printer.out.byte(')');
         }
 
         // ---- public API ----------------------------------------------------
@@ -2020,24 +4515,75 @@ pub fn Ruleutils(comptime config: types.Config) type {
             try printer.expr(root, false);
         }
 
-        /// A rule action `INSERT INTO t [(columns)] VALUES (...)` over the
-        /// rule's OLD / NEW (get_insert_query_def): every target column
-        /// listed, each value coerced to its column.
-        pub fn ruleInsert(env: *const Env, pool: *Ast.Pool, source: []const u8, insert: *const Ast.Insert, owner: Owner, flags: Flags, out: *Out) Error!void {
-            var self: Self = .{ .env = env, .pool = pool, .source = source };
-            if (insert.source != .values or insert.row_count != 1 or insert.conflict != null or insert.returning.targets.len != 0 or insert.overriding != .none) return error.UnsupportedStatement;
-            var target: Relation = .{};
-            const schema = if (insert.schema) |qualifier| self.ident(qualifier) else Name{};
-            if (!env.relation(env.ptr, if (insert.schema != null) schema.slice() else null, self.ident(insert.table).slice(), &target)) return error.UnsupportedStatement;
-            var scope: Scope = .{};
-            var old: Rte = .{ .kind = .old, .relation = owner.relation, .width = owner.relation.width };
+        /// The OLD / NEW entries of a rule action's range table: reached
+        /// by their names only (transformRuleStmt adds them to the
+        /// relation namespace, not the column namespace).
+        fn ruleScope(scope: *Scope, owner: Owner) Error!void {
+            var old: Rte = .{ .kind = .old, .relation = owner.relation, .width = owner.relation.width, .cols_visible = false };
             old.refname.len = 3;
             @memcpy(old.refname.bytes[0..3], "old");
             var new: Rte = old;
             new.kind = .new;
             @memcpy(new.refname.bytes[0..3], "new");
-            try addRte(&scope, old);
-            try addRte(&scope, new);
+            try addRte(scope, old);
+            try addRte(scope, new);
+        }
+
+        /// A VALUES row's `old.*` / `new.*` items become one bound column
+        /// per column of the entry (transformExpressionList's star
+        /// expansion).
+        fn expandRowStars(self: *Self, scope: *const Scope, head: *u16) Error!void {
+            var slot: *u16 = head;
+            while (slot.* != none) {
+                const n = self.node(slot.*);
+                if (n.kind != .column or !n.star) {
+                    slot = &n.next;
+                    continue;
+                }
+                if (n.qualifier.len == 0) return error.UnsupportedStatement;
+                const qualifier = self.ident(n.qualifier);
+                var at: ?usize = null;
+                for (scope.rtes[0..scope.count], 0..) |*rte, index| {
+                    if (types.same(rte.refname.slice(), qualifier.slice())) at = index;
+                }
+                const found = at orelse return error.UnsupportedStatement;
+                const rte = &scope.rtes[found];
+                if (rte.width == 0) return error.UnsupportedStatement;
+                const rest = n.next;
+                var scratch: Name = .{};
+                for (0..rte.width) |column| {
+                    const info = self.rteColumn(rte, column, &scratch);
+                    const id = try self.pool.add(.{ .kind = .column, .relation = @intCast(found), .column = @intCast(column), .integer = -1 });
+                    try setType(self.node(id), info.oid, info.typmod);
+                    slot.* = id;
+                    slot = &self.node(id).next;
+                }
+                slot.* = rest;
+            }
+        }
+
+        /// A rule action `INSERT INTO t [(columns)] VALUES (...)[, ...]`
+        /// over the rule's OLD / NEW (get_insert_query_def): every target
+        /// column listed, each value coerced to its column; several rows
+        /// print as get_values_def does.
+        pub fn ruleInsert(env: *const Env, pool: *Ast.Pool, source: []const u8, insert: *const Ast.Insert, owner: Owner, flags: Flags, out: *Out) Error!void {
+            var self: Self = .{ .env = env, .pool = pool, .source = source };
+            const selected = insert.source == .query;
+            if (!(insert.source == .values and insert.rows != none) and !(selected and insert.query != none)) return error.UnsupportedStatement;
+            if (insert.overriding != .none or insert.indirection != none or insert.with != none) return error.UnsupportedStatement;
+            if (insert.returning.output or insert.returning.old_alias != null or insert.returning.new_alias != null) return error.UnsupportedStatement;
+            var target: Relation = .{};
+            const schema = if (insert.schema) |qualifier| self.ident(qualifier) else Name{};
+            if (!env.relation(env.ptr, if (insert.schema != null) schema.slice() else null, self.ident(insert.table).slice(), &target)) return error.UnsupportedStatement;
+            var scope: Scope = .{};
+            try ruleScope(&scope, owner);
+            if (selected) return self.ruleInsertSelect(insert, &target, &scope, flags, out);
+            var row = insert.rows;
+            var rows: usize = 0;
+            while (row != none) : (row = self.node(row).next) {
+                try self.expandRowStars(&scope, &self.node(row).b);
+                rows += 1;
+            }
             // The target columns, by name or position.
             var columns: [config.columns]usize = undefined;
             var count: usize = 0;
@@ -2060,14 +4606,34 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 }
                 count += 1;
             }
-            var slot: *u16 = &self.node(insert.rows).b;
-            var position: usize = 0;
-            while (slot.* != none) : (position += 1) {
-                try self.expr(&scope, slot.*);
-                const column = env.column(env.ptr, &target, columns[position]);
-                try self.coerceAs(slot, column.oid, column.typmod, true);
-                slot = &self.node(slot.*).next;
+            row = insert.rows;
+            while (row != none) : (row = self.node(row).next) {
+                var slot: *u16 = &self.node(row).b;
+                var position: usize = 0;
+                while (slot.* != none) : (position += 1) {
+                    if (position == count) return error.UnsupportedStatement;
+                    if (self.node(slot.*).kind != .default_value) {
+                        try self.expr(&scope, slot.*);
+                        const column = env.column(env.ptr, &target, columns[position]);
+                        try self.coerceAs(slot, column.oid, column.typmod, true);
+                    }
+                    slot = &self.node(slot.*).next;
+                }
+                if (position != count) return error.UnsupportedStatement;
             }
+            var tail: RuleTail = .{};
+            if (insert.conflict != null or insert.returning.targets.len != 0) {
+                // transformInsertStmt: ON CONFLICT and RETURNING see the
+                // target alone (OLD / NEW leave the namespace).
+                for (scope.rtes[0..scope.count]) |*rte| rte.rel_visible = false;
+                var entry: Rte = .{ .relation = target, .width = target.width };
+                entry.refname = if (insert.alias) |alias| self.ident(alias) else relationName(target);
+                try addRte(&scope, entry);
+                tail.target = @intCast(scope.count - 1);
+                self.rule_rows = true;
+            }
+            if (insert.conflict) |*conflict| try self.ruleConflict(&scope, &tail, conflict);
+            try self.ruleReturning(&scope, &tail, insert.returning);
             var printer: Printer = .{ .rules = &self, .out = out, .flags = flags, .scope = &scope, .varprefix = true };
             if (flags.indent) {
                 printer.indent += indent_std;
@@ -2079,21 +4645,363 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 try out.byte('.');
             }
             try printer.quote(target.name);
+            if (insert.alias) |alias| {
+                try out.add(" AS ");
+                try printer.quote(self.ident(alias).slice());
+            }
             try out.add(" (");
             for (columns[0..count], 0..) |column, index| {
                 if (index != 0) try out.add(", ");
                 try printer.quote(env.column(env.ptr, &target, column).name);
             }
-            try out.byte(')');
-            try printer.keyword("VALUES (", -indent_std, indent_std, 2);
-            item = self.node(insert.rows).b;
-            var first = true;
-            while (item != none) : (item = self.node(item).next) {
-                if (!first) try out.add(", ");
-                first = false;
-                try printer.expr(item, false);
+            try out.add(") ");
+            if (rows > 1) {
+                // get_values_def: rows ", ", items "," apart.
+                try out.add("VALUES ");
+                row = insert.rows;
+                var first_row = true;
+                while (row != none) : (row = self.node(row).next) {
+                    if (!first_row) try out.add(", ");
+                    first_row = false;
+                    try out.byte('(');
+                    item = self.node(row).b;
+                    var first = true;
+                    while (item != none) : (item = self.node(item).next) {
+                        if (!first) try out.byte(',');
+                        first = false;
+                        try printer.expr(item, false);
+                    }
+                    try out.byte(')');
+                }
+            } else {
+                try printer.keyword("VALUES (", -indent_std, indent_std, 2);
+                item = self.node(insert.rows).b;
+                var first = true;
+                while (item != none) : (item = self.node(item).next) {
+                    if (!first) try out.add(", ");
+                    first = false;
+                    try printer.expr(item, false);
+                }
+                try out.byte(')');
             }
-            try out.byte(')');
+            if (insert.conflict) |*conflict| try self.printConflict(&printer, &tail, conflict);
+            try self.printReturning(&printer, &tail);
+        }
+
+        /// A rule action `INSERT INTO t [(columns)] SELECT ...`
+        /// (get_insert_query_def with a SELECT entry): the sub-select sees
+        /// the rule's OLD / NEW (transformRuleStmt adds them to its range
+        /// table) and prints with get_query_def; the target columns are
+        /// the listed ones, else the first ones of the table.
+        fn ruleInsertSelect(self: *Self, insert: *const Ast.Insert, target: *const Relation, scope: *Scope, flags: Flags, out: *Out) Error!void {
+            const env = self.env;
+            try self.query(insert.query, scope, false);
+            const block = self.outputBlock(insert.query);
+            const count = block.count;
+            if (count == 0 or count > config.columns or count > target.width) return error.UnsupportedStatement;
+            var columns: [config.columns]usize = undefined;
+            if (insert.explicit_columns) {
+                if (insert.columns.len != count) return error.UnsupportedStatement;
+                const rte: Rte = .{ .relation = target.*, .width = target.width };
+                for (self.pool.namesOf(insert.columns), 0..) |name, index| {
+                    const wanted = self.ident(name);
+                    var scratch: Name = .{};
+                    var found: ?usize = null;
+                    for (0..target.width) |position| {
+                        if (types.same(self.rteColumn(&rte, position, &scratch).name, wanted.slice())) found = position;
+                    }
+                    columns[index] = found orelse return error.UnsupportedStatement;
+                }
+            } else {
+                for (0..count) |index| columns[index] = index;
+            }
+            var tail: RuleTail = .{};
+            if (insert.conflict != null or insert.returning.targets.len != 0) {
+                for (scope.rtes[0..scope.count]) |*rte| rte.rel_visible = false;
+                var entry: Rte = .{ .relation = target.*, .width = target.width };
+                entry.refname = if (insert.alias) |alias| self.ident(alias) else relationName(target.*);
+                try addRte(scope, entry);
+                tail.target = @intCast(scope.count - 1);
+                self.rule_rows = true;
+            }
+            if (insert.conflict) |*conflict| try self.ruleConflict(scope, &tail, conflict);
+            try self.ruleReturning(scope, &tail, insert.returning);
+            var printer: Printer = .{ .rules = self, .out = out, .flags = flags, .scope = scope, .varprefix = true };
+            if (flags.indent) {
+                printer.indent += indent_std;
+                try out.byte(' ');
+            }
+            try out.add("INSERT INTO ");
+            if (!target.visible) {
+                try printer.quote(target.schema);
+                try out.byte('.');
+            }
+            try printer.quote(target.name);
+            if (insert.alias) |alias| {
+                try out.add(" AS ");
+                try printer.quote(self.ident(alias).slice());
+            }
+            try out.add(" (");
+            for (columns[0..count], 0..) |column, index| {
+                if (index != 0) try out.add(", ");
+                try printer.quote(env.column(env.ptr, target, column).name);
+            }
+            try out.add(") ");
+            // The sub-select's OLD / NEW: the rule's entries, still named.
+            for (scope.rtes[0..scope.count]) |*rte| {
+                if (rte.kind == .old or rte.kind == .new) rte.rel_visible = true;
+            }
+            try self.printQuery(&printer, insert.query, scope, false, null, true, printer.indent);
+            if (insert.conflict) |*conflict| try self.printConflict(&printer, &tail, conflict);
+            try self.printReturning(&printer, &tail);
+        }
+
+        /// A rule action's analyzed ON CONFLICT and RETURNING parts.
+        const RuleTail = struct {
+            /// The action target's entry (OLD / NEW come first).
+            target: u8 = no_rte,
+            /// The target column each DO UPDATE SET item assigns.
+            set_columns: [config.columns]usize = undefined,
+            /// RETURNING items after star expansion.
+            returning: [config.columns]u16 = undefined,
+            aliases: [config.columns]?ast.Ident = undefined,
+            returning_count: usize = 0,
+        };
+
+        fn relationName(relation: Relation) Name {
+            var name: Name = .{};
+            name.len = @min(relation.name.len, name.bytes.len);
+            @memcpy(name.bytes[0..name.len], relation.name[0..name.len]);
+            return name;
+        }
+
+        /// transformOnConflictClause over the target entry: the inference
+        /// WHERE; for DO UPDATE the EXCLUDED entry joins the namespace,
+        /// the SET values coerce to their columns, the WHERE to boolean.
+        fn ruleConflict(self: *Self, scope: *Scope, tail: *RuleTail, conflict: *const Ast.OnConflict) Error!void {
+            if (conflict.expressions.len != 0) return error.UnsupportedStatement;
+            const target = &scope.rtes[tail.target];
+            var scratch: Name = .{};
+            for (self.pool.namesOf(conflict.columns)) |column| {
+                const wanted = self.ident(column);
+                var found = false;
+                for (0..target.width) |position| found = found or types.same(self.rteColumn(target, position, &scratch).name, wanted.slice());
+                if (!found) return error.UnsupportedStatement;
+            }
+            if (conflict.index_where != none) {
+                try self.expr(scope, conflict.index_where);
+                try self.coerceBool(@constCast(&conflict.index_where));
+            }
+            if (conflict.action != .update) return;
+            var excluded: Rte = .{ .relation = target.relation, .width = target.width };
+            excluded.refname.len = 8;
+            @memcpy(excluded.refname.bytes[0..8], "excluded");
+            try addRte(scope, excluded);
+            const assignments = self.pool.assignmentsOf(conflict.assignments);
+            if (assignments.len > tail.set_columns.len) return error.UnsupportedStatement;
+            const entry = &scope.rtes[tail.target];
+            for (assignments, 0..) |*assignment, index| {
+                if (assignment.indirection != none or self.node(assignment.value).kind == .default_value) return error.UnsupportedStatement;
+                const wanted = self.ident(assignment.column);
+                var found: ?usize = null;
+                for (0..entry.width) |position| {
+                    if (types.same(self.rteColumn(entry, position, &scratch).name, wanted.slice())) found = position;
+                }
+                tail.set_columns[index] = found orelse return error.UnsupportedStatement;
+                const value: *u16 = @constCast(&assignment.value);
+                try self.expr(scope, value.*);
+                const column = self.env.column(self.env.ptr, &entry.relation, tail.set_columns[index]);
+                try self.coerceAs(value, column.oid, column.typmod, true);
+            }
+            if (conflict.where != none) {
+                try self.expr(scope, conflict.where);
+                try self.coerceBool(@constCast(&conflict.where));
+            }
+        }
+
+        /// transformReturningClause: stars expand to their entry's columns
+        /// (an unqualified one to the target's).
+        fn ruleReturning(self: *Self, scope: *const Scope, tail: *RuleTail, list: Ast.Returning) Error!void {
+            for (self.pool.returningOf(list.targets)) |item| {
+                if (!item.star) {
+                    if (tail.returning_count == tail.returning.len) return error.UnsupportedStatement;
+                    try self.expr(scope, item.expr);
+                    tail.returning[tail.returning_count] = item.expr;
+                    tail.aliases[tail.returning_count] = item.alias;
+                    tail.returning_count += 1;
+                    continue;
+                }
+                var at: u8 = tail.target;
+                if (item.expr != none and self.node(item.expr).qualifier.len != 0) {
+                    const qualifier = self.ident(self.node(item.expr).qualifier);
+                    at = no_rte;
+                    for (scope.rtes[0..scope.count], 0..) |*rte, index| {
+                        if (rte.rel_visible and types.same(rte.refname.slice(), qualifier.slice())) at = @intCast(index);
+                    }
+                }
+                if (at == no_rte) return error.UnsupportedStatement;
+                const rte = &scope.rtes[at];
+                var scratch: Name = .{};
+                for (0..rte.width) |column| {
+                    if (tail.returning_count == tail.returning.len) return error.UnsupportedStatement;
+                    const info = self.rteColumn(rte, column, &scratch);
+                    const id = try self.pool.add(.{ .kind = .column, .relation = at, .column = @intCast(column), .integer = -1 });
+                    try setType(self.node(id), info.oid, info.typmod);
+                    tail.returning[tail.returning_count] = id;
+                    tail.aliases[tail.returning_count] = null;
+                    tail.returning_count += 1;
+                }
+            }
+        }
+
+        /// get_insert_query_def's ON CONFLICT clause.
+        fn printConflict(self: *const Self, printer: *Printer, tail: *const RuleTail, conflict: *const Ast.OnConflict) Error!void {
+            try printer.add(" ON CONFLICT");
+            if (conflict.columns.len != 0) {
+                try printer.add("(");
+                for (self.pool.namesOf(conflict.columns), 0..) |column, index| {
+                    if (index != 0) try printer.add(", ");
+                    try printer.quote(self.ident(column).slice());
+                    try self.inferenceSuffix(printer, column);
+                }
+                try printer.add(")");
+                if (conflict.index_where != none) {
+                    // The parser takes the WHERE's columns as the target's.
+                    const saved = printer.varprefix;
+                    printer.varprefix = false;
+                    defer printer.varprefix = saved;
+                    try printer.keyword(" WHERE ", -indent_std, indent_std, 1);
+                    try printer.expr(conflict.index_where, false);
+                }
+            } else if (conflict.constraint) |name| {
+                try printer.add(" ON CONSTRAINT ");
+                try printer.quote(self.ident(name).slice());
+            }
+            if (conflict.action != .update) return printer.add(" DO NOTHING");
+            try printer.add(" DO UPDATE SET ");
+            const entry = &printer.scope.?.rtes[tail.target];
+            for (self.pool.assignmentsOf(conflict.assignments), 0..) |*assignment, index| {
+                if (index != 0) try printer.add(", ");
+                try printer.quote(self.env.column(self.env.ptr, &entry.relation, tail.set_columns[index]).name);
+                try printer.add(" = ");
+                try printer.expr(assignment.value, false);
+            }
+            if (conflict.where != none) {
+                try printer.keyword(" WHERE ", -indent_std, indent_std, 1);
+                try printer.expr(conflict.where, false);
+            }
+        }
+
+        /// An inference column's written COLLATE and operator class (the
+        /// parser reads past them): InferenceElem's ` COLLATE name` and a
+        /// non-default class's name.
+        fn inferenceSuffix(self: *const Self, printer: *Printer, column: ast.Ident) Error!void {
+            var tokens: lexer.Tokenizer = .{ .source = self.source, .position = column.span.start + column.span.len + @intFromBool(column.quoted), .text_limit = std.math.maxInt(usize) };
+            var token = tokens.next() catch return error.UnsupportedStatement;
+            if (token.kind == .word and std.ascii.eqlIgnoreCase(self.source[token.start..token.end], "collate")) {
+                var name = tokens.next() catch return error.UnsupportedStatement;
+                token = tokens.next() catch return error.UnsupportedStatement;
+                // A qualified name prints its last part (pg_catalog's
+                // collations are visible).
+                while (token.kind == .symbol and token.symbol == .dot) {
+                    name = tokens.next() catch return error.UnsupportedStatement;
+                    token = tokens.next() catch return error.UnsupportedStatement;
+                }
+                if (name.kind != .word and name.kind != .quoted_word) return error.UnsupportedStatement;
+                try printer.add(" COLLATE ");
+                try printer.quote(decodeIdent(self.source, .{ .span = .{ .start = name.start, .len = name.end - name.start }, .quoted = name.kind == .quoted_word, .len = name.len }).slice());
+            }
+            if (token.kind != .word) return;
+            const opclass = decodeIdent(self.source, .{ .span = .{ .start = token.start, .len = token.end - token.start }, .len = token.len });
+            // get_opclass_name: the default class prints nothing.
+            for (1..index_catalog.opclass_count) |index| {
+                if (!types.same(index_catalog.opclassName(@enumFromInt(index)), opclass.slice())) continue;
+                try printer.add(" ");
+                return printer.quote(opclass.slice());
+            }
+        }
+
+        /// get_returning_clause.
+        fn printReturning(self: *const Self, printer: *Printer, tail: *const RuleTail) Error!void {
+            if (tail.returning_count == 0) return;
+            try printer.keyword(" RETURNING", -indent_std, indent_std, 1);
+            for (tail.returning[0..tail.returning_count], tail.aliases[0..tail.returning_count], 0..) |id, alias, column| {
+                try self.targetEntry(printer, self.node(id), id, alias, column, null, true);
+            }
+        }
+
+        /// A rule action `UPDATE t [AS alias] SET c = v, ... [WHERE ...]`
+        /// over the rule's OLD / NEW (get_update_query_def).
+        pub fn ruleUpdate(env: *const Env, pool: *Ast.Pool, source: []const u8, update: *const Ast.Update, owner: Owner, flags: Flags, out: *Out) Error!void {
+            var self: Self = .{ .env = env, .pool = pool, .source = source };
+            if (update.from != none or update.current_of != null or update.with != none or update.security != none or update.assignments.len == 0) return error.UnsupportedStatement;
+            if (update.returning.output or update.returning.old_alias != null or update.returning.new_alias != null) return error.UnsupportedStatement;
+            var scope: Scope = .{};
+            try ruleScope(&scope, owner);
+            var target: Rte = .{};
+            const schema = if (update.schema) |qualifier| self.ident(qualifier) else Name{};
+            if (!env.relation(env.ptr, if (update.schema != null) schema.slice() else null, self.ident(update.table).slice(), &target.relation)) return error.UnsupportedStatement;
+            target.width = target.relation.width;
+            target.refname = if (update.alias) |alias| self.ident(alias) else blk: {
+                var name: Name = .{};
+                name.len = @min(target.relation.name.len, name.bytes.len);
+                @memcpy(name.bytes[0..name.len], target.relation.name[0..name.len]);
+                break :blk name;
+            };
+            try addRte(&scope, target);
+            const target_rte = &scope.rtes[scope.count - 1];
+            const assignments = self.pool.assignmentsOf(update.assignments);
+            var columns: [config.columns]usize = undefined;
+            if (assignments.len > columns.len) return error.UnsupportedStatement;
+            for (assignments, 0..) |*assignment, index| {
+                if (assignment.indirection != none or self.node(assignment.value).kind == .default_value) return error.UnsupportedStatement;
+                const wanted = self.ident(assignment.column);
+                var scratch: Name = .{};
+                var found: ?usize = null;
+                for (0..target_rte.width) |position| {
+                    if (types.same(self.rteColumn(target_rte, position, &scratch).name, wanted.slice())) found = position;
+                }
+                columns[index] = found orelse return error.UnsupportedStatement;
+                const value: *u16 = @constCast(&assignment.value);
+                try self.expr(&scope, value.*);
+                const column = env.column(env.ptr, &target_rte.relation, columns[index]);
+                try self.coerceAs(value, column.oid, column.typmod, true);
+            }
+            if (update.where != none) {
+                try self.expr(&scope, update.where);
+                try self.coerceBool(@constCast(&update.where));
+            }
+            var tail: RuleTail = .{ .target = @intCast(scope.count - 1) };
+            self.rule_rows = true;
+            try self.ruleReturning(&scope, &tail, update.returning);
+            var printer: Printer = .{ .rules = &self, .out = out, .flags = flags, .scope = &scope, .varprefix = true };
+            if (flags.indent) {
+                printer.indent += indent_std;
+                try out.byte(' ');
+            }
+            try out.add("UPDATE ");
+            if (update.only) try out.add("ONLY ");
+            if (!target_rte.relation.visible) {
+                try printer.quote(target_rte.relation.schema);
+                try out.byte('.');
+            }
+            try printer.quote(target_rte.relation.name);
+            if (update.alias) |alias| {
+                try out.add(" AS ");
+                try printer.quote(self.ident(alias).slice());
+            }
+            try out.add(" SET ");
+            for (assignments, 0..) |*assignment, index| {
+                if (index != 0) try out.add(", ");
+                try printer.quote(env.column(env.ptr, &target_rte.relation, columns[index]).name);
+                try out.add(" = ");
+                try printer.expr(assignment.value, false);
+            }
+            if (update.where != none) {
+                try printer.keyword(" WHERE ", -indent_std, indent_std, 1);
+                try printer.expr(update.where, false);
+            }
+            try self.printReturning(&printer, &tail);
         }
 
         /// The result type of expression `source` over `owner` (an index
@@ -2114,11 +5022,123 @@ pub fn Ruleutils(comptime config: types.Config) type {
         /// pg_get_viewdef's text of the query block `index`: the view's
         /// SELECT with its output column names, ending with ';'.
         pub fn view(env: *const Env, pool: *Ast.Pool, source: []const u8, index: u16, result_names: *const ResultNames, flags: Flags, out: *Out) Error!void {
-            var self: Self = .{ .env = env, .pool = pool, .source = source };
-            try self.query(index, null);
+            var self: Self = .{ .env = env, .pool = pool, .source = source, .view_root = index, .view_names = result_names };
+            try self.query(index, null, false);
             var printer: Printer = .{ .rules = &self, .out = out, .flags = flags };
-            try self.printQuery(&printer, index, null, result_names, true, 0);
+            try self.printQuery(&printer, index, null, false, result_names, true, 0);
             try out.byte(';');
+        }
+
+        /// print_function_sqlbody's routine: name and input parameters.
+        pub const Function = struct {
+            name: []const u8,
+            arg_names: []const []const u8,
+            arg_types: []const u32,
+        };
+
+        /// One statement of a SQL-standard function body (the SELECT
+        /// block `index`): get_query_def with colNamesVisible false, as
+        /// RETURN when `is_return`; `atomic`: inside BEGIN ATOMIC
+        /// (PRETTYFLAG_INDENT, start indent 1), else no pretty flags.
+        pub fn functionStatement(env: *const Env, pool: *Ast.Pool, source: []const u8, index: u16, body_fn: *const Function, is_return: bool, atomic: bool, out: *Out) Error!void {
+            var self: Self = .{ .env = env, .pool = pool, .source = source, .routine = body_fn, .is_return = is_return };
+            try self.query(index, null, false);
+            const flags: Flags = if (atomic) .{} else .{ .indent = false };
+            var printer: Printer = .{ .rules = &self, .out = out, .flags = flags };
+            try self.printQuery(&printer, index, null, false, null, false, if (atomic) 1 else 0);
+        }
+
+        /// A BEGIN ATOMIC body's `INSERT INTO t [(columns)] VALUES (...)`
+        /// (one row) or `INSERT INTO t [(columns)] SELECT ...`
+        /// (get_insert_query_def under print_function_sqlbody): the
+        /// target columns the values fill, listed; parameters print as
+        /// `function.name` (the INSERT level has a range table).
+        pub fn functionInsert(env: *const Env, pool: *Ast.Pool, source: []const u8, insert: *const Ast.Insert, body_fn: *const Function, out: *Out) Error!void {
+            var self: Self = .{ .env = env, .pool = pool, .source = source, .routine = body_fn };
+            if (insert.overriding != .none or insert.indirection != none or insert.with != none or insert.conflict != null or insert.alias != null) return error.UnsupportedStatement;
+            if (insert.returning.targets.len != 0 or insert.returning.output) return error.UnsupportedStatement;
+            var target: Relation = .{};
+            const schema = if (insert.schema) |qualifier| self.ident(qualifier) else Name{};
+            if (!env.relation(env.ptr, if (insert.schema != null) schema.slice() else null, self.ident(insert.table).slice(), &target)) return error.UnsupportedStatement;
+            // The INSERT level's range table: the target (its columns are
+            // not in the values' reach).
+            var scope: Scope = .{};
+            var entry: Rte = .{ .relation = target, .width = target.width, .rel_visible = false, .cols_visible = false };
+            entry.refname = relationName(target);
+            try addRte(&scope, entry);
+            scope.rtable = 1;
+            // How many values each row gives.
+            var width: usize = 0;
+            switch (insert.source) {
+                .values => {
+                    if (insert.rows == none or self.node(insert.rows).next != none) return error.UnsupportedStatement;
+                    var item = self.node(insert.rows).b;
+                    while (item != none) : (item = self.node(item).next) {
+                        if (self.node(item).kind == .default_value or (self.node(item).kind == .column and self.node(item).star)) return error.UnsupportedStatement;
+                        width += 1;
+                    }
+                },
+                .query => {
+                    const block = &self.pool.queries[insert.query];
+                    if (block.set_op != .none or block.values != none or block.count > block.targets.len) return error.UnsupportedStatement;
+                    for (block.targets[0..block.count]) |*item| if (item.star) return error.UnsupportedStatement;
+                    width = block.count;
+                },
+                .default_values => return error.UnsupportedStatement,
+            }
+            var columns: [config.columns]usize = undefined;
+            if (width == 0 or width > columns.len) return error.UnsupportedStatement;
+            var scratch: Name = .{};
+            for (0..width) |count| {
+                if (insert.explicit_columns) {
+                    if (count >= insert.columns.len) return error.UnsupportedStatement;
+                    const wanted = self.ident(self.pool.namesOf(insert.columns)[count]);
+                    var found: ?usize = null;
+                    for (0..target.width) |position| {
+                        if (types.same(self.rteColumn(&entry, position, &scratch).name, wanted.slice())) found = position;
+                    }
+                    columns[count] = found orelse return error.UnsupportedStatement;
+                } else {
+                    if (count >= target.width) return error.UnsupportedStatement;
+                    columns[count] = count;
+                }
+            }
+            if (insert.explicit_columns and insert.columns.len != width) return error.UnsupportedStatement;
+            if (insert.source == .values) {
+                var slot: *u16 = &self.node(insert.rows).b;
+                var position: usize = 0;
+                while (slot.* != none) : (position += 1) {
+                    try self.expr(&scope, slot.*);
+                    const column = env.column(env.ptr, &target, columns[position]);
+                    try self.coerceAs(slot, column.oid, column.typmod, true);
+                    slot = &self.node(slot.*).next;
+                }
+            } else try self.query(insert.query, &scope, true);
+            var printer: Printer = .{ .rules = &self, .out = out, .flags = .{}, .scope = &scope, .varprefix = true, .indent = 1 + indent_std };
+            try out.byte(' ');
+            try out.add("INSERT INTO ");
+            if (!target.visible) {
+                try printer.quote(target.schema);
+                try out.byte('.');
+            }
+            try printer.quote(target.name);
+            try out.add(" (");
+            for (columns[0..width], 0..) |column, index| {
+                if (index != 0) try out.add(", ");
+                try printer.quote(env.column(env.ptr, &target, column).name);
+            }
+            try out.add(") ");
+            if (insert.source == .values) {
+                try printer.keyword("VALUES (", -indent_std, indent_std, 2);
+                var item = self.node(insert.rows).b;
+                var first = true;
+                while (item != none) : (item = self.node(item).next) {
+                    if (!first) try out.add(", ");
+                    first = false;
+                    try printer.expr(item, false);
+                }
+                try out.byte(')');
+            } else try self.printQuery(&printer, insert.query, &scope, true, null, false, printer.indent);
         }
 
         /// A view's output column names (its tuple descriptor).

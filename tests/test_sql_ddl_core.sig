@@ -10,7 +10,9 @@
 const std = @import("std");
 const sql = @import("sql");
 
-const DB = sql.Database(.{ .tables = 8, .columns = 8, .rows_per_table = 32, .name_bytes = 32, .text_bytes = 96, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .sequences = 8, .expr_nodes = 1024 });
+// work_rows 192: pg_class lists the system catalogs and pg_toast relations
+// and pg_attribute a table's system columns, more than 32 rows per scan.
+const DB = sql.Database(.{ .tables = 8, .columns = 8, .rows_per_table = 32, .work_rows = 192, .name_bytes = 32, .text_bytes = 96, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .sequences = 8, .expr_nodes = 1024 });
 
 var assertions: usize = 0;
 var db: DB = .{};
@@ -740,8 +742,13 @@ fn latePrimaryRecordFence() !void {
     try statement(second, late);
     try statementFails(second, "INSERT INTO mixed VALUES (2)", error.UnsupportedStatement);
     db.abort(second);
-    try rejects("ALTER TABLE mixed ADD PRIMARY KEY (id), ADD COLUMN another INT", error.UnsupportedStatement,
-        "SELECT id FROM mixed", "1");
+    // PostgreSQL 18.7 accepts a late key with another action (round 15
+    // late-primary-key work); undone here so the record below is the
+    // key alone.
+    const both = try db.begin();
+    try statement(both, "ALTER TABLE mixed ADD PRIMARY KEY (id), ADD COLUMN another INT");
+    db.abort(both);
+    try expect("SELECT id FROM mixed", "1");
 
     var late_bytes: [4096]u8 = undefined;
     const late_record = try recordOf(late, &late_bytes);
@@ -797,26 +804,41 @@ fn alterErrors() !void {
     // A failing later action leaves nothing of the earlier ones.
     try rejects("ALTER TABLE a ADD COLUMN x INT, DROP COLUMN nope", error.ColumnNotFound, probe, "id;v");
     try rejects("ALTER TABLE a ADD COLUMN x INT DEFAULT nextval('s')", error.UnsupportedStatement, probe, "id;v");
-    try rejects("ALTER TABLE a ADD COLUMN x INT PRIMARY KEY", error.UnsupportedStatement, probe, "id;v");
+    // `a` has a key already: index_check_primary_key (42P16) runs before
+    // the new column's NOT NULL check.
+    try rejects("ALTER TABLE a ADD COLUMN x INT PRIMARY KEY", error.InvalidTableDefinition, probe, "id;v");
+    // Without one, the rows' NULLs in the new key column are 23502.
+    try run("CREATE TABLE anull (v INT)");
+    try run("INSERT INTO anull VALUES (1)");
+    try rejects("ALTER TABLE anull ADD COLUMN x INT PRIMARY KEY", error.NotNullViolation,
+        "SELECT column_name FROM information_schema.columns WHERE table_name = 'anull' ORDER BY ordinal_position", "v");
     // ALTER COLUMN TYPE without an assignment cast (42804, ddl-alter).
     try rejects("ALTER TABLE a ALTER COLUMN v TYPE DATE", error.TypeMismatch, probe, "id;v");
     try rejects("ALTER TABLE a ADD COLUMN x INT DEFAULT 'text'", error.InvalidTextRepresentation, probe, "id;v");
-    try rejects("ALTER TABLE ident DROP COLUMN id", error.UnsupportedStatement, "SELECT COUNT(*) FROM ident", "0");
     try rejects("ALTER TABLE ident ALTER COLUMN id SET DEFAULT 1", error.Syntax, "SELECT COUNT(*) FROM ident", "0");
     // An owned-sequence column (identity or SERIAL) keeps its position:
-    // dropping it or a column before it is refused (0A000, a documented
-    // gap; PostgreSQL drops or renumbers), so replay never sees a moved owner.
+    // dropping a column before it is refused (0A000, a documented gap;
+    // PostgreSQL renumbers), so replay never sees a moved owner.
     try run("CREATE TABLE sr (a INT, s SERIAL, b INT)");
     try rejects("ALTER TABLE sr DROP COLUMN a", error.UnsupportedStatement, "SELECT column_name FROM information_schema.columns WHERE table_name = 'sr' ORDER BY ordinal_position", "a;s;b");
-    try rejects("ALTER TABLE sr DROP COLUMN s", error.UnsupportedStatement, "SELECT column_name FROM information_schema.columns WHERE table_name = 'sr' ORDER BY ordinal_position", "a;s;b");
     try run("ALTER TABLE sr DROP COLUMN b");
     try run("INSERT INTO sr (a) VALUES (1)");
     try sameState(&.{"SELECT a, s FROM sr"});
+    // Dropping the owner column drops its sequence too (the sequence's
+    // auto dependency on the column, PostgreSQL 18.7).
+    try run("ALTER TABLE sr DROP COLUMN s");
+    try expect("SELECT count(*) FROM pg_class WHERE relname = 'sr_s_seq'", "0");
+    try sameState(&.{"SELECT a FROM sr"});
     // A column after the identity column may go.
     try run("ALTER TABLE ident DROP COLUMN y");
     try run("INSERT INTO ident (x) VALUES (5)");
     try expect("SELECT id, x FROM ident", "1|5");
     try sameState(&.{ "SELECT id, x FROM ident", probe });
+    // And the identity column itself, with its sequence.
+    try run("ALTER TABLE ident DROP COLUMN id");
+    try expect("SELECT x FROM ident", "5");
+    try expect("SELECT count(*) FROM pg_class WHERE relname = 'ident_id_seq'", "0");
+    try sameState(&.{ "SELECT x FROM ident", probe });
 }
 
 fn legacyAttributeOptions() !void {
@@ -840,9 +862,13 @@ fn legacyAttributeOptions() !void {
     try rejects("ALTER TABLE a ALTER ctid SET (pg_attver=1)", error.UnsupportedStatement, probe, "1|10");
     try rejects("ALTER TABLE a ALTER id SET ()", error.Syntax, probe, "1|10");
     try rejects("ALTER TABLE a ALTER id RESET (pg_attver=1)", error.Syntax, probe, "1|10");
-    try rejects("ALTER TABLE a ALTER id SET (pg_attver=1, n_distinct=2)", error.UnsupportedStatement, probe, "1|10");
+    // Real attribute options are stored (attoptions, tableddl lane); the
+    // reserved key beside them is still ignored.
+    try run("ALTER TABLE a ALTER id SET (pg_attver=1, n_distinct=2)");
+    try expect("SELECT attoptions FROM pg_attribute WHERE attrelid='a'::regclass AND attname='id'", "{n_distinct=2}");
+    try run("ALTER TABLE a ALTER id RESET (n_distinct)");
     try rejects("ALTER TABLE a ALTER id SET (pg_attver=1+2)", error.Syntax, probe, "1|10");
-    try rejects("ALTER TABLE a ALTER id SET (\"PG_ATTVER\"=1)", error.UnsupportedStatement, probe, "1|10");
+    try rejects("ALTER TABLE a ALTER id SET (\"PG_ATTVER\"=1)", error.InvalidParameterValue, probe, "1|10");
     try rejects("ALTER TABLE a ADD COLUMN extra INT, ALTER missing SET (pg_attver=1)", error.ColumnNotFound, probe, "1|10");
     try run("ALTER TABLE a ALTER extra SET (pg_attver=1), ADD COLUMN extra INT DEFAULT 20");
     try expect(probe, "1|10|20");
@@ -909,7 +935,7 @@ fn alterTransactions() !void {
         try run("ALTER TABLE fresh ADD COLUMN t INT DEFAULT 1");
         try run("ALTER TABLE fresh DROP COLUMN t");
     }
-    try sameState(&.{ "SELECT * FROM fresh ORDER BY k", "SELECT COUNT(*) FROM pg_class" });
+    try sameState(&.{ "SELECT * FROM fresh ORDER BY k", "SELECT COUNT(*) FROM pg_class WHERE relnamespace <> 11" });
 }
 
 fn alterIsolation() !void {
@@ -1485,6 +1511,20 @@ fn catalogDependencies() !void {
     try sameState(&.{ self_foreign });
 }
 
+// A view that names a system column reads its table through a heap-rows
+// block; it still depends on the table (DROP needs CASCADE and removes it).
+fn systemColumnViews() !void {
+    reset();
+    try run("CREATE TABLE sysdep (a INT, b TEXT)");
+    try run("INSERT INTO sysdep VALUES (1, 'x')");
+    try run("CREATE VIEW sysdep_v AS SELECT ctid, a, b FROM sysdep");
+    try expect("SELECT a, b FROM sysdep_v", "1|x");
+    const views = "SELECT COUNT(*) FROM pg_class WHERE relname = 'sysdep_v'";
+    try rejects("DROP TABLE sysdep", error.DependentObjects, views, "1");
+    try run("DROP TABLE sysdep CASCADE");
+    try expect(views, "0");
+}
+
 fn attributeLayout() !void {
     reset();
     try run("CREATE TABLE layout (b bool, s smallint, n name, t text, u uuid, m macaddr, a bigint[], r int8range)");
@@ -1567,6 +1607,7 @@ pub fn main(init: std.process.Init) !void {
     try walFormats();
     try newTypes();
     try catalogDependencies();
+    try systemColumnViews();
     try attributeLayout();
     try internalChar();
     var buffer: [200]u8 = undefined;

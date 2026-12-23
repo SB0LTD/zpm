@@ -461,6 +461,18 @@ fn noticeCapacity() !void {
     try check((try frameCount(long, 'C')) == 1);
 }
 
+/// Releasing an advisory lock the session does not hold: false and
+/// PostgreSQL's WARNING naming the lock mode, one per call.
+fn advisoryUnlockWarnings() !void {
+    try fresh();
+    const bytes = try run(0, "SELECT pg_advisory_unlock(1), pg_advisory_unlock_shared(2)");
+    try check((try frameCount(bytes, 'N')) == 2 and (try frameCount(bytes, 'E')) == 0);
+    try check(std.mem.eql(u8, try responseField(bytes, 'N', 'M'), "you don't own a lock of type ExclusiveLock"));
+    try check(std.mem.eql(u8, try responseField(bytes, 'N', 'V'), "WARNING"));
+    const held = try run(0, "SELECT pg_advisory_lock(3), pg_advisory_unlock(3)");
+    try check((try frameCount(held, 'N')) == 0);
+}
+
 /// The report itself: fields cut at UTF-8 boundaries, appends, positions,
 /// a SQLSTATE override and the cleared state.
 fn reportBounds() !void {
@@ -561,6 +573,38 @@ fn extendedPositions() !void {
     try check(std.mem.eql(u8, try responseField(bytes, 'E', 'P'), "10"));
 }
 
+/// Near lane (round 11): error positions PostgreSQL reports. The ORDER BY
+/// column error comes before the GROUP BY one (transformSelectStmt's
+/// order), a boolean literal locates EXECUTE's coercion error, and a
+/// regtype name's grammar error is located in the type string.
+fn nearPositions() !void {
+    try fresh();
+    _ = try run(0, "CREATE TABLE tmt (a int, b int)");
+    var bytes = try run(0, "SELECT count(*) FROM tmt x, tmt y WHERE x.a = y.a GROUP BY b ORDER BY b");
+    try check(std.mem.eql(u8, try nearField(bytes, 'M'), "column reference \"b\" is ambiguous"));
+    try check(std.mem.eql(u8, try nearField(bytes, 'P'), "71"));
+    bytes = try run(0, "SELECT count(x.a) FROM tmt x, tmt y WHERE x.a = y.a GROUP BY b/2 ORDER BY b/2");
+    try check(std.mem.eql(u8, try nearField(bytes, 'P'), "75"));
+    _ = try run(0, "PREPARE q3(smallint, float8) AS SELECT $1, $2");
+    bytes = try run(0, "EXECUTE q3(5::smallint, false)");
+    try check(std.mem.eql(u8, try nearField(bytes, 'M'), "parameter $2 of type boolean cannot be coerced to the expected type double precision"));
+    try check(std.mem.eql(u8, try nearField(bytes, 'P'), "25"));
+    bytes = try run(0, "SELECT * FROM pg_input_error_info('incorrect type name syntax', 'regtype')");
+    try check(std.mem.eql(u8, try nearField(bytes, 'C'), "42601"));
+    try check(std.mem.eql(u8, try nearField(bytes, 'M'), "syntax error at or near \"type\""));
+    try check(std.mem.eql(u8, try nearField(bytes, 'P'), "11"));
+    try check(std.mem.eql(u8, try nearField(bytes, 'W'), "invalid type name \"incorrect type name syntax\""));
+}
+
+/// An ErrorResponse field of a near-lane statement (the reply printed
+/// when it has none).
+fn nearField(bytes: []const u8, tag: u8) ![]const u8 {
+    return responseField(bytes, 'E', tag) catch |err| {
+        std.debug.print("no ErrorResponse: {s}\n", .{bytes});
+        return err;
+    };
+}
+
 /// MySQL and TDS sessions share the engine errors with their own codes and
 /// receive no PostgreSQL notices.
 fn otherDialects() !void {
@@ -593,7 +637,9 @@ pub fn main(init: std.process.Init) !void {
     try reportBounds();
     try timers();
     try noticeCapacity();
+    try advisoryUnlockWarnings();
     try extendedPositions();
+    try nearPositions();
     try otherDialects();
     var summary: [160]u8 = undefined;
     try std.Io.File.stdout().writeStreamingAll(init.io, try std.fmt.bufPrint(&summary,

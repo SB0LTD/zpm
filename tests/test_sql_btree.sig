@@ -43,11 +43,14 @@ var replay_scratch: DB.ReplayScratch = .{};
 var record: [1 << 18]u8 = undefined;
 var text_buffer: [1 << 16]u8 = undefined;
 var saved_buffer: [1 << 16]u8 = undefined;
+var keyed_buffer: [1024]u8 = undefined;
+const tie_order = @import("sql_tie_order.sig");
 
 fn check(value: bool) !void {
     assertions += 1;
     if (!value) {
         std.debug.print("btree contract failed at assertion {d}\n", .{assertions});
+        std.debug.dumpCurrentStackTrace(.{});
         return error.BtreeContractFailed;
     }
 }
@@ -122,13 +125,28 @@ fn plain(source: []const u8) !void {
     };
 }
 
-/// The same rows, in the same order, with and without the indexes.
+/// The same rows, in the same order, with and without the indexes; where
+/// ORDER BY keys tie, what PostgreSQL promises (sql_tie_order): the same
+/// keys in order and the same rows, whatever order the plan gives equal
+/// keys.
 fn agree(source: []const u8) !void {
     const left = try query(&with, source, &text_buffer);
     @memcpy(saved_buffer[0..left.len], left);
     const right = try query(&without, source, &text_buffer);
-    if (!std.mem.eql(u8, saved_buffer[0..left.len], right)) std.debug.print("index path differs: {s}\n  with    {s}\n  without {s}\n", .{ source, saved_buffer[0..left.len], right });
-    try check(std.mem.eql(u8, saved_buffer[0..left.len], right));
+    if (std.mem.eql(u8, saved_buffer[0..left.len], right)) return check(true);
+    if (tie_order.keyed(source, &keyed_buffer)) |k| {
+        const keyed_left = try query(&with, k.text, &text_buffer);
+        @memcpy(saved_buffer[0..keyed_left.len], keyed_left);
+        const keyed_right = try query(&without, k.text, &text_buffer);
+        const ok = tie_order.sameKeyed(saved_buffer[0..keyed_left.len], keyed_right, k.keys, k.bounded, k.offset);
+        if (!ok) std.debug.print("index path differs beyond ties: {s}\n  with    {s}\n  without {s}\n", .{ k.text, saved_buffer[0..keyed_left.len], keyed_right });
+        // The statement itself ran last on `with`: callers read its
+        // index statistics.
+        _ = try query(&with, source, &text_buffer);
+        return check(ok);
+    }
+    std.debug.print("index path differs: {s}\n  with    {s}\n  without {s}\n", .{ source, saved_buffer[0..left.len], right });
+    try check(false);
 }
 
 /// The same answer on the replica as on the primary.
@@ -317,6 +335,7 @@ fn randomized() !void {
         }
     }
     // Most generated predicates narrow by an index.
+    if (used_index <= 500) std.debug.print("index used in {d} of 1500 rounds\n", .{used_index});
     try check(used_index > 500);
     try valid(&replica, "r");
     try replicated("SELECT id, a, b, t, c FROM r ORDER BY id");
@@ -351,8 +370,25 @@ fn concurrent() !void {
             const left = try render(DB, &left_result, &text_buffer);
             @memcpy(saved_buffer[0..left.len], left);
             const right = try render(DB, &right_result, &text_buffer);
-            if (!std.mem.eql(u8, saved_buffer[0..left.len], right)) std.debug.print("in-transaction differs: {s}\n  with    {s}\n  without {s}\n", .{ source, saved_buffer[0..left.len], right });
-            try check(std.mem.eql(u8, saved_buffer[0..left.len], right));
+            if (std.mem.eql(u8, saved_buffer[0..left.len], right)) {
+                try check(true);
+                continue;
+            }
+            // Tied ORDER BY keys: PostgreSQL's promise (sql_tie_order).
+            if (tie_order.keyed(source, &keyed_buffer)) |k| {
+                statements += 2;
+                try with.statement(w1, k.text, &left_result, .{});
+                try without.statement(w2, k.text, &right_result, .{});
+                const keyed_left = try render(DB, &left_result, &text_buffer);
+                @memcpy(saved_buffer[0..keyed_left.len], keyed_left);
+                const keyed_right = try render(DB, &right_result, &text_buffer);
+                const ok = tie_order.sameKeyed(saved_buffer[0..keyed_left.len], keyed_right, k.keys, k.bounded, k.offset);
+                if (!ok) std.debug.print("in-transaction differs beyond ties: {s}\n  with    {s}\n  without {s}\n", .{ k.text, saved_buffer[0..keyed_left.len], keyed_right });
+                try check(ok);
+                continue;
+            }
+            std.debug.print("in-transaction differs: {s}\n  with    {s}\n  without {s}\n", .{ source, saved_buffer[0..left.len], right });
+            try check(false);
         }
         if (round % 2 == 0) {
             with.abort(w1);
@@ -455,11 +491,15 @@ fn minMax() !void {
         try agree(source);
         try check(streamProbes(&with) != 0);
     }
-    // Not served: no index on c, a WHERE, DISTINCT, FILTER.
-    for ([_][]const u8{ "SELECT min(c) FROM r", "SELECT min(a) FROM r WHERE b = 1", "SELECT max(DISTINCT a) FROM r", "SELECT max(a) FILTER (WHERE b > 2) FROM r" }) |source| {
+    // Not served: no index on c, DISTINCT, FILTER.
+    for ([_][]const u8{ "SELECT min(c) FROM r", "SELECT max(DISTINCT a) FROM r", "SELECT max(a) FILTER (WHERE b > 2) FROM r" }) |source| {
         try agree(source);
         try check(streamProbes(&with) == 0);
     }
+    // A WHERE pinning r_ba's leading key b is served through that index
+    // since d7242a89, as PostgreSQL's planagg.c does.
+    try agree("SELECT min(a) FROM r WHERE b = 1");
+    try check(streamProbes(&with) != 0);
     // An open deleter: other snapshots keep the old extreme, the deleter
     // sees the next one.
     const w1 = try with.begin();

@@ -425,6 +425,7 @@ pub fn canonical(guc: *const Guc, input: []const u8, out: *[96]u8) ValueError![]
     const text = trimmed(input);
     switch (guc.kind) {
         .string => {
+            if (listParameter(guc.name) and !listSyntaxValid(input)) return error.InvalidSettingValue;
             if (input.len > out.len) return error.InvalidSettingValue;
             @memcpy(out[0..input.len], input);
             return out[0..input.len];
@@ -448,12 +449,62 @@ pub fn canonical(guc: *const Guc, input: []const u8, out: *[96]u8) ValueError![]
             const value = if (guc.kind == .integer) @round(base) else base;
             if (!(value >= guc.min and value <= guc.max)) return error.OutOfRange;
             if (guc.kind == .integer) return formatInteger(@intFromFloat(value), guc.unit, out);
-            return std.fmt.bufPrint(out, "{d}{s}", .{ value, if (value > 0) unitName(guc.unit) else "" }) catch error.InvalidSettingValue;
+            return formatReal(value, guc.unit, out);
         },
     }
 }
 
 const std = @import("std");
+
+/// Parameters whose check hook splits the value as a list (SplitGUCList:
+/// check_output_plugin_libraries), refusing bad syntax with the DETAIL
+/// "List syntax is invalid.".
+pub fn listParameter(name: []const u8) bool {
+    return equalInsensitive(name, "output_plugin_libraries");
+}
+
+/// SplitGUCList's syntax (varlena.c, separator ','): optional whitespace,
+/// then elements, each a double-quoted name ("" for a quote) or a run
+/// without whitespace and separators, separated by ',' with optional
+/// whitespace; an empty element (a trailing comma) is invalid. An empty
+/// value is an empty list.
+pub fn listSyntaxValid(text: []const u8) bool {
+    var at: usize = 0;
+    const space = struct {
+        fn is(byte: u8) bool {
+            return byte == ' ' or byte == '\t' or byte == '\n' or byte == '\r' or byte == 0x0b or byte == 0x0c;
+        }
+    };
+    while (at < text.len and space.is(text[at])) at += 1;
+    if (at == text.len) return true;
+    while (true) {
+        if (text[at] == '"') {
+            at += 1;
+            while (true) {
+                if (at == text.len) return false;
+                if (text[at] == '"') {
+                    if (at + 1 < text.len and text[at + 1] == '"') {
+                        at += 2;
+                        continue;
+                    }
+                    break;
+                }
+                at += 1;
+            }
+            at += 1;
+        } else {
+            const start = at;
+            while (at < text.len and text[at] != ',' and !space.is(text[at])) at += 1;
+            if (at == start) return false;
+        }
+        while (at < text.len and space.is(text[at])) at += 1;
+        if (at == text.len) return true;
+        if (text[at] != ',') return false;
+        at += 1;
+        while (at < text.len and space.is(text[at])) at += 1;
+        if (at == text.len) return false;
+    }
+}
 
 fn trimmed(text: []const u8) []const u8 {
     return std.mem.trim(u8, text, " \t\r\n\x0b\x0c");
@@ -563,6 +614,26 @@ pub fn rangeMessage(guc: *const Guc, input: []const u8, out: *[160]u8) []const u
             @as(i64, @intFromFloat(@round(std.math.clamp(value, -9.0e18, 9.0e18)))), space, unit, guc.name, @as(i64, @intFromFloat(guc.min)), space, unit, @as(i64, @intFromFloat(guc.max)), space, unit,
         }) catch "value is outside the valid range";
     return std.fmt.bufPrint(out, "{d}{s}{s} is outside the valid range for parameter \"{s}\" ({d}{s}{s} .. {d}{s}{s})", .{ value, space, unit, guc.name, guc.min, space, unit, guc.max, space, unit }) catch "value is outside the valid range";
+}
+
+/// ShowGUCOption of a real (convert_real_from_base_unit): the first unit,
+/// largest first, that leaves a whole number within 1e-8; else the
+/// smallest one.
+pub fn formatReal(value: f64, unit: Unit, out: *[96]u8) ValueError![]const u8 {
+    if (!(value > 0) or unit == .none or memoryUnit(unit)) return std.fmt.bufPrint(out, "{d}{s}", .{ value, if (value > 0) unitName(unit) else "" }) catch error.InvalidSettingValue;
+    const units = [_]struct { name: []const u8, ms: f64 }{
+        .{ .name = "d", .ms = 86400000 }, .{ .name = "h", .ms = 3600000 }, .{ .name = "min", .ms = 60000 }, .{ .name = "s", .ms = 1000 }, .{ .name = "ms", .ms = 1 }, .{ .name = "us", .ms = 0.001 },
+    };
+    const base = value * unitScale(unit);
+    var shown = base;
+    var name: []const u8 = "ms";
+    for (units) |entry| {
+        shown = base / entry.ms;
+        name = entry.name;
+        if (@abs(@round(shown) / shown - 1.0) <= 1e-8 and @abs(shown) < 9.0e15)
+            return std.fmt.bufPrint(out, "{d}{s}", .{ @as(i64, @intFromFloat(@round(shown))), name }) catch error.InvalidSettingValue;
+    }
+    return std.fmt.bufPrint(out, "{d}{s}", .{ shown, name }) catch error.InvalidSettingValue;
 }
 
 /// ShowGUCOption of an integer: the largest unit that divides it.

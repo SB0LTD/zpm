@@ -13,12 +13,14 @@ var db:DB=.{};var scalar:Scalar=.{};
 var cells:[256*8]DB.Cell=undefined;var scalar_cells:[256*8]Scalar.Cell=undefined;
 var result:DB.Result=.{};var other:Scalar.Result=.{};
 var assertions:usize=0;
-fn check(ok:bool) !void {assertions+=1;if(!ok) return error.ProjectedFilterContract;}
+var current:[]const u8="";
+fn check(ok:bool) !void {assertions+=1;if(!ok) {std.debug.print("projected filter assertion {d} ({s})\n",.{assertions,current});return error.ProjectedFilterContract;}}
 fn both(source:[]const u8) !void {try db.execute(source,&result);try scalar.execute(source,&other);}
 fn same(source:[]const u8,expected:usize) !void {
     var a:sql.ExecutionControl=.{};var b:sql.ExecutionControl=.{};
     db.session.control=&a;scalar.session.control=&b;
     defer {db.session.control=null;scalar.session.control=null;}
+    current=source;
     try both(source);
     try check(result.row_count==expected and other.row_count==expected);
     try check(a.used==b.used);
@@ -28,6 +30,39 @@ fn same(source:[]const u8,expected:usize) !void {
         if(x==.integer) try check(x.integer==y.integer);
         if(x==.text) try check(std.mem.eql(u8,x.text.slice(),y.text.slice()));
     };
+}
+fn sameRow(i:usize,j:usize) bool {
+    for(0..result.column_count) |column| {
+        const x=result.row(i)[column];const y=other.row(j)[column];
+        if(std.meta.activeTag(x)!=std.meta.activeTag(y)) return false;
+        if(x==.integer and x.integer!=y.integer) return false;
+        if(x==.text and !std.mem.eql(u8,x.text.slice(),y.text.slice())) return false;
+    }
+    return true;
+}
+/// `same` for ORDER BY ... LIMIT over tied keys (result column `key`):
+/// PostgreSQL's bounded sort promises the keys in order and the same rows
+/// apart from those equal to the page's last key, not which of the tied
+/// rows fill it (4d78b422, sql_tie_order). The work counts stay exact.
+fn sameTied(source:[]const u8,expected:usize,key:usize) !void {
+    var a:sql.ExecutionControl=.{};var b:sql.ExecutionControl=.{};
+    db.session.control=&a;scalar.session.control=&b;
+    defer {db.session.control=null;scalar.session.control=null;}
+    current=source;
+    try both(source);
+    try check(result.row_count==expected and other.row_count==expected);
+    try check(a.used==b.used);
+    for(0..expected) |i| try check(result.row(i)[key].integer==other.row(i)[key].integer);
+    if(expected==0) return;
+    const last=other.row(expected-1)[key].integer;
+    var used:[16]bool=@splat(false);
+    try check(expected<=used.len);
+    for(0..expected) |j| {
+        if(other.row(j)[key].integer==last) continue;
+        var found=false;
+        for(0..expected) |i| if(!used[i] and sameRow(i,j)) {used[i]=true;found=true;break;};
+        try check(found);
+    }
 }
 fn canceled(_: ?*anyopaque) sql.Error!void {return error.QueryCanceled;}
 pub fn main() !void {
@@ -72,18 +107,19 @@ pub fn main() !void {
     try db.execute("SET synchronize_seqscans TO off", &result);
     try same("SELECT id FROM data WHERE g=3", 64);
     const top = "SELECT id,g,label FROM data ORDER BY g DESC LIMIT 7";
-    try same(top,7);
+    try sameTied(top,7,1);
     try check(db.workspace.query.read_stats.projected_topk_scans==1);
-    try check(result.row(0)[0].integer==15 and result.row(1)[0].integer==31);
-    try same("SELECT id,g FROM data ORDER BY g ASC LIMIT 5",5);
-    try check(db.workspace.query.read_stats.projected_topk_scans==1 and result.row(0)[0].integer==0);
+    for(0..7) |i| try check(result.row(i)[1].integer==15);
+    try sameTied("SELECT id,g FROM data ORDER BY g ASC LIMIT 5",5,1);
+    for(0..5) |i| try check(db.workspace.query.read_stats.projected_topk_scans==1 and result.row(i)[1].integer==0);
     try same("SELECT id FROM data ORDER BY g ASC,n DESC LIMIT 5",5);
     try check(db.workspace.query.read_stats.projected_topk_scans==1);
     try both("DELETE FROM data WHERE id=15");
-    try same(top,7);
-    try check(db.workspace.query.read_stats.projected_topk_scans==1 and result.row(0)[0].integer==31);
+    try sameTied(top,7,1);
+    try check(db.workspace.query.read_stats.projected_topk_scans==1);
+    for(0..7) |i| try check(result.row(i)[1].integer==15 and result.row(i)[0].integer!=15);
     try both("UPDATE data SET g=100 WHERE id=10");
-    try same(top,7);
+    try sameTied(top,7,1);
     try check(db.workspace.query.read_stats.projected_topk_scans==1 and result.row(0)[0].integer==10);
     try both("DELETE FROM data WHERE id=515");
     try same("SELECT id FROM data WHERE g=3 AND n>511",31);
@@ -100,7 +136,7 @@ pub fn main() !void {
     try db.statement(owner,top,&result,.{});
     try check(db.workspace.query.read_stats.projected_topk_scans==0 and result.row(0)[0].integer==11);
     db.abort(owner);
-    try same(top,7);
+    try sameTied(top,7,1);
     try check(db.workspace.query.read_stats.projected_topk_scans==1 and result.row(0)[0].integer==10);
     // An old snapshot uses the original versions, never the current projection.
     const ContextDB=DB;
@@ -116,7 +152,7 @@ pub fn main() !void {
     try db.beginModes(old_reader,.{.isolation=.repeatable_read});
     try db.statement(old_reader,top,&result,.{});
     try both("UPDATE data SET g=200 WHERE id=11");
-    try same(top,7);
+    try sameTied(top,7,1);
     try check(db.workspace.query.read_stats.projected_topk_scans==1 and result.row(0)[0].integer==11);
     try context.execute(&db,top,.{.csn=old_top_csn},&result);
     try check(context.workspace.query.read_stats.projected_topk_scans==0 and result.row(0)[0].integer==10);

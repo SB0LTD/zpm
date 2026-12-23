@@ -22,6 +22,7 @@ const value = @import("value.sig");
 const xml = @import("xml.sig");
 const tree = @import("xml_tree.sig");
 const xpath = @import("xpath.sig");
+const temporal = @import("temporal.sig");
 const lexer = @import("lexer.sig");
 const Error = types.Error;
 const none = ast.none;
@@ -110,12 +111,26 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
 
         /// XPath's document (xpath_internal, XmlTableSetDocument): a well
         /// formed document whose namespaces resolve, else 2200M.
+        /// Its failure is xml_ereport's "could not parse XML document".
         fn document(ctx: *const E.Context, s: Scratch, text: []const u8) Error!tree.Tree {
-            if (!xml.validDocument(text)) return error.InvalidXmlDocument;
+            if (!xml.validDocument(text)) return documentFailure(ctx, text);
             var parsed: tree.Tree = .{ .source = text, .nodes = try s.take(tree.Node, nodeCapacity(text)), .text = try s.take(u8, text.len + 64), .control = ctx.session.control };
             try tree.parse(&parsed, .{});
-            if (parsed.namespace_error) return error.InvalidXmlDocument;
+            if (parsed.namespace_error) return documentFailure(ctx, text);
+            relativeNamespaceWarnings(ctx, text);
             return parsed;
+        }
+
+        /// The WARNINGs libxml2 raises while parsing the document under
+        /// PG_XML_STRICTNESS_ALL: namespace URIs that are not absolute.
+        fn relativeNamespaceWarnings(ctx: *const E.Context, text: []const u8) void {
+            if (ctx.planning or std.mem.indexOf(u8, text, "xmlns") == null) return;
+            const engine = ctx.session.engine orelse return;
+            var walk: xml.RelativeNamespaces = .{ .text = text };
+            var buffer: [512]u8 = undefined;
+            var empty: [0]u8 = undefined;
+            // flags 1: a WARNING (01000).
+            while (walk.next(&buffer)) |message| _ = engine.call(engine.ptr, .notice, message, "", 0, 0, 1, &empty) catch {};
         }
 
         /// Node storage for a document: what it can need, at most
@@ -212,9 +227,21 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
                 count += 1;
             }
             for (args[0..count]) |*cell| if (cell.* == .null_value) return .null_value;
+            // xpath(text, xml) and xpath_exists(text, xml) are pg_proc's SQL
+            // functions calling the three-argument forms: their errors
+            // carry that function's context.
+            if (count == 2 and which != .xmlexists) return pathResult(ctx, which, &args, count) catch |err| {
+                if (ctx.session.report) |report| if (report.describes(err))
+                    report.appendPrint(.context, "SQL function \"{s}\" statement 1", .{if (which == .xpath) "xpath" else "xpath_exists"});
+                return err;
+            };
+            return pathResult(ctx, which, &args, count);
+        }
+
+        fn pathResult(ctx: *const E.Context, which: ast.XmlFn, args: *[3]V.Cell, count: usize) Error!V.Cell {
             if (count == 3) try checkNamespaces(&args[2]);
             const path_text = textArgument(&args[0]);
-            if (path_text.len == 0) return error.InvalidArgumentForXquery;
+            if (path_text.len == 0) return raise(ctx, error.InvalidArgumentForXquery, "empty XPath expression", .{});
             const s = try scratch(ctx);
             const mark = s.mark();
             defer s.release(mark);
@@ -365,7 +392,7 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
                 if (n.func != .xmltable_namespace) continue;
                 const uri_cell = try E.eval(ctx, n.b);
                 if (uri_cell == .null_value) return error.NullValueNotAllowed;
-                if (n.integer == 1) return error.UnsupportedStatement;
+                if (n.integer == 1) return raise(ctx, error.UnsupportedStatement, "DEFAULT namespace is not supported", .{});
                 var name_buffer: [256]u8 = undefined;
                 const prefix = try identifier(ctx, n.name, &name_buffer);
                 const prefix_copy = try s.take(u8, prefix.len);
@@ -380,7 +407,7 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
             const row_cell = try E.eval(ctx, table.c);
             if (row_cell == .null_value) return error.NullValueNotAllowed;
             const row_text = textArgument(&row_cell);
-            if (row_text.len == 0) return error.InvalidArgumentForXquery;
+            if (row_text.len == 0) return raise(ctx, error.InvalidArgumentForXquery, "row path filter must not be empty string", .{});
             const row_path = try compile(s, row_text, bindings);
             // Column paths (column-sized storage lives in scratch).
             var declared: usize = 0;
@@ -417,7 +444,7 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
                     @memcpy(copy, name);
                     path_text = copy;
                 }
-                if (path_text.len == 0) return error.InvalidArgumentForXquery;
+                if (path_text.len == 0) return raise(ctx, error.InvalidArgumentForXquery, "column path filter must not be empty string", .{});
                 column.compiled = try compile(s, path_text, bindings);
             }
             // Rows: the row path's nodes, kept apart from evaluation storage.
@@ -446,7 +473,10 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
                     } else {
                         cell = try columnValue(ctx, s, &parsed, column, bindings, row_node, tys[column_index], typmods[column_index]);
                         if (cell == .null_value and n.b != none) cell = try E.eval(ctx, n.b);
-                        if (cell == .null_value and spec.not_null) return error.NullValueNotAllowed;
+                        if (cell == .null_value and spec.not_null) {
+                            var column_name: [256]u8 = undefined;
+                            return raise(ctx, error.NullValueNotAllowed, "null is not allowed in column \"{s}\"", .{try identifier(ctx, n.name, &column_name)});
+                        }
                     }
                     cells[column_index] = cell;
                     column_index += 1;
@@ -473,7 +503,7 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
                         for (items) |item| try nodeText(parsed, &xctx, item, &out);
                         text = out.slice();
                     } else {
-                        if (items.len > 1) return error.CardinalityViolation;
+                        if (items.len > 1) return raise(ctx, error.CardinalityViolation, "more than one value returned by column XPath expression", .{});
                         text = try xpath.nodeString(&xctx, items[0]);
                     }
                 },
@@ -498,8 +528,8 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
             if (text.len > config.text_bytes and (ty == .text or ty == .xml)) {
                 if (ty == .xml) {
                     if (ctx.session.xml_document) {
-                        if (!xml.validDocument(text)) return error.InvalidXmlDocument;
-                    } else if (!xml.validContent(text)) return error.InvalidXmlContent;
+                        if (!xml.validDocument(text)) return parseFailure(ctx, error.InvalidXmlDocument, text);
+                    } else if (!xml.validContent(text)) return parseFailure(ctx, error.InvalidXmlContent, text);
                     return wideCell(ctx, .xml, text);
                 }
                 return wideCell(ctx, .text, text);
@@ -640,29 +670,59 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
                 .text, .bpchar => |*text| try escapeTo(text.slice(), w),
                 else => {
                     var buffer: [Io.format_bytes]u8 = undefined;
-                    var shown = try Io.format(cell, false, ctx.session, &buffer);
-                    switch (cell.*) {
-                        .date => |days| if (days == std.math.minInt(i32) or days == std.math.maxInt(i32)) return error.DatetimeFieldOverflow,
-                        .timestamp, .timestamptz => |us| {
-                            if (us == std.math.minInt(i64) or us == std.math.maxInt(i64)) return error.DatetimeFieldOverflow;
-                            // XML Schema dateTime: 'T' between date and
-                            // time, a +hh offset as +hh:mm.
-                            for (buffer[0..shown.len]) |*c| if (c.* == ' ') {
-                                c.* = 'T';
-                                break;
-                            };
-                            if (cell.* == .timestamptz and shown.len >= 3 and (shown[shown.len - 3] == '+' or shown[shown.len - 3] == '-')) {
-                                buffer[shown.len] = ':';
-                                buffer[shown.len + 1] = '0';
-                                buffer[shown.len + 2] = '0';
-                                shown = buffer[0 .. shown.len + 3];
-                            }
+                    // XML Schema dates and dateTimes whatever the DateStyle
+                    // (USE_XSD_DATES); infinite ones are 22008.
+                    const shown = switch (cell.*) {
+                        .date => |days| blk: {
+                            if (days == std.math.minInt(i32) or days == std.math.maxInt(i32)) return infiniteValue(ctx, "date");
+                            break :blk temporal.formatXsdDate(days, &buffer);
                         },
-                        else => {},
-                    }
+                        .timestamp => |us| blk: {
+                            if (us == std.math.minInt(i64) or us == std.math.maxInt(i64)) return infiniteValue(ctx, "timestamp");
+                            break :blk temporal.formatXsdTimestamp(us, null, &buffer);
+                        },
+                        .timestamptz => |us| blk: {
+                            if (us == std.math.minInt(i64) or us == std.math.maxInt(i64)) return infiniteValue(ctx, "timestamp");
+                            break :blk temporal.formatXsdTimestamp(us, &ctx.session.zone, &buffer);
+                        },
+                        else => try Io.format(cell, false, ctx.session, &buffer),
+                    };
                     try escapeTo(shown, w);
                 },
             }
+        }
+
+        /// An error with its PostgreSQL message.
+        /// xml_parse's 2200M / 2200N ("invalid XML document" / "content")
+        /// with xml_errorHandler's DETAIL of libxml2's errors.
+        pub noinline fn parseFailure(ctx: *const E.Context, err: Error, text: []const u8) Error {
+            const report = ctx.session.report orelse return err;
+            var detail: [1024]u8 = undefined;
+            const described = xml.describeFailure(text, err == error.InvalidXmlDocument, false, &detail);
+            const builder = report.begin(err).message("invalid XML {s}", .{if (err == error.InvalidXmlDocument) "document" else "content"});
+            if (described.len != 0) _ = builder.detail("{s}", .{described});
+            return err;
+        }
+
+        /// xpath_internal's 2200M "could not parse XML document", with the
+        /// DETAIL of libxml2's errors (undeclared prefixes count).
+        noinline fn documentFailure(ctx: *const E.Context, text: []const u8) Error {
+            const report = ctx.session.report orelse return error.InvalidXmlDocument;
+            var detail: [1024]u8 = undefined;
+            const described = xml.describeFailure(text, true, true, &detail);
+            const builder = report.begin(error.InvalidXmlDocument).message("could not parse XML document", .{});
+            if (described.len != 0) _ = builder.detail("{s}", .{described});
+            return error.InvalidXmlDocument;
+        }
+
+        noinline fn raise(ctx: *const E.Context, err: Error, comptime format: []const u8, args: anytype) Error {
+            if (ctx.session.report) |report| _ = report.begin(err).message(format, args);
+            return err;
+        }
+
+        noinline fn infiniteValue(ctx: *const E.Context, what: []const u8) Error {
+            if (ctx.session.report) |report| _ = report.begin(error.DatetimeFieldOverflow).message("{s} out of range", .{what}).detail("XML does not support infinite {s} values.", .{what});
+            return error.DatetimeFieldOverflow;
         }
 
         fn escapeTo(data: []const u8, w: *Writer) Error!void {
@@ -821,6 +881,7 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
             display: [300]u8 = undefined,
             display_len: usize = 0,
             found: bool = false,
+            oid: i64 = 0,
 
             fn nameSlice(self: *const Relation) []const u8 {
                 return self.name[0..self.name_len];
@@ -869,7 +930,7 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
             var query_buffer: [400]u8 = undefined;
             var number_buffer: [24]u8 = undefined;
             const text = std.fmt.bufPrint(&query_buffer, "SELECT c.relname::text, n.nspname::text, c.oid::regclass::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = {s}", .{integerText(oid, &number_buffer)}) catch return error.TextCapacity;
-            var result: Relation = .{};
+            var result: Relation = .{ .oid = oid };
             try query(ctx, text, .{ .context = &result, .columns = &Relation.columns, .row = &Relation.row });
             if (!result.found) return error.TableNotFound;
             return result;
@@ -1094,12 +1155,67 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
             try w.add("</xsd:simpleType>\n");
         }
 
+        /// A domain-typed column of a relation (its type's name and
+        /// schema; the shape's type is the domain's base type).
+        const DomainColumn = struct {
+            index: usize = 0,
+            name: [64]u8 = undefined,
+            name_len: usize = 0,
+            schema: [64]u8 = undefined,
+            schema_len: usize = 0,
+
+            fn nameSlice(self: *const DomainColumn) []const u8 {
+                return self.name[0..self.name_len];
+            }
+            fn schemaSlice(self: *const DomainColumn) []const u8 {
+                return self.schema[0..self.schema_len];
+            }
+            fn same(self: *const DomainColumn, other: *const DomainColumn) bool {
+                return std.mem.eql(u8, self.nameSlice(), other.nameSlice()) and std.mem.eql(u8, self.schemaSlice(), other.schemaSlice());
+            }
+        };
+
+        /// Types already in a schema's type collection.
+        const Seen = struct {
+            tys: [256]bool = @splat(false),
+            domains: [16]DomainColumn = undefined,
+            domain_count: usize = 0,
+        };
+
+        /// map_sql_type_to_xml_name of a domain: Domain.db.schema.name.
+        fn domainName(ctx: *const E.Context, w: *Writer, domain: *const DomainColumn) Error!void {
+            try multipart(w, &.{ "Domain", ctx.session.database, domain.schemaSlice(), domain.nameSlice() });
+        }
+
         /// map_sql_typecoll_to_xmlschema_types: each distinct column type
-        /// once, in order of first use (`seen` carries over across tables).
-        fn typeCollection(ctx: *const E.Context, w: *Writer, tys: []const types.Type, seen: *[256]bool) Error!void {
-            for (tys) |ty| {
-                if (seen[@intFromEnum(ty)]) continue;
-                seen[@intFromEnum(ty)] = true;
+        /// once, in order of first use (`seen` carries over across tables),
+        /// then the base types of domains not yet listed.
+        fn typeCollection(ctx: *const E.Context, w: *Writer, shape: *const ShapeSink, seen: *Seen) Error!void {
+            for (shape.tys[0..shape.count], 0..) |ty, index| {
+                if (shape.domainOf(index)) |domain| {
+                    const known = for (seen.domains[0..seen.domain_count]) |*other| {
+                        if (other.same(domain)) break true;
+                    } else false;
+                    if (known) continue;
+                    if (seen.domain_count == seen.domains.len) return error.ProgramLimitExceeded;
+                    seen.domains[seen.domain_count] = domain.*;
+                    seen.domain_count += 1;
+                    try w.add("<xsd:simpleType name=\"");
+                    try domainName(ctx, w, domain);
+                    try w.add("\">\n  <xsd:restriction base=\"");
+                    try typeName(ctx, w, ty);
+                    try w.add("\"/>\n</xsd:simpleType>\n\n");
+                    continue;
+                }
+                if (seen.tys[@intFromEnum(ty)]) continue;
+                seen.tys[@intFromEnum(ty)] = true;
+                try schemaType(ctx, w, ty);
+                try w.add("\n");
+            }
+            for (shape.domains[0..shape.domain_count]) |*domain| {
+                const ty = shape.tys[domain.index];
+                if (seen.tys[@intFromEnum(ty)]) continue;
+                seen.tys[@intFromEnum(ty)] = true;
                 try schemaType(ctx, w, ty);
                 try w.add("\n");
             }
@@ -1110,6 +1226,13 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
             count: usize = 0,
             names: [config.columns]V.Name = undefined,
             tys: [config.columns]types.Type = undefined,
+            domains: [16]DomainColumn = undefined,
+            domain_count: usize = 0,
+
+            fn domainOf(self: *const ShapeSink, index: usize) ?*const DomainColumn {
+                for (self.domains[0..self.domain_count]) |*domain| if (domain.index == index) return domain;
+                return null;
+            }
 
             fn columns(raw: *anyopaque, count: usize, names_raw: *const anyopaque, tys: [*]const types.Type, _: [*]const i32) Error!void {
                 const self: *ShapeSink = @ptrCast(@alignCast(raw));
@@ -1127,14 +1250,49 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
 
         fn queryShape(ctx: *const E.Context, text: []const u8, shape: *ShapeSink) Error!void {
             shape.count = 0;
+            shape.domain_count = 0;
             try query(ctx, text, .{ .context = shape, .columns = &ShapeSink.columns, .row = &ShapeSink.row });
+        }
+
+        /// A relation's column shape with its domain-typed columns.
+        fn relationShape(ctx: *const E.Context, rel: *const Relation, shape: *ShapeSink) Error!void {
+            var buffer: [400]u8 = undefined;
+            try queryShape(ctx, try selectAll(rel, &buffer), shape);
+            const Domains = struct {
+                shape: *ShapeSink,
+                index: usize = 0,
+
+                fn columns(_: *anyopaque, _: usize, _: *const anyopaque, _: [*]const types.Type, _: [*]const i32) Error!void {}
+
+                fn row(raw: *anyopaque, cells_raw: *const anyopaque) Error!void {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    const cells: [*]const V.Cell = @ptrCast(@alignCast(cells_raw));
+                    defer self.index += 1;
+                    if (cells[0] == .null_value) return;
+                    const target = self.shape;
+                    if (target.domain_count == target.domains.len) return error.ProgramLimitExceeded;
+                    const name = textArgument(&cells[0]);
+                    const schema = textArgument(&cells[1]);
+                    if (name.len > 64 or schema.len > 64) return error.NameCapacity;
+                    var domain: DomainColumn = .{ .index = self.index, .name_len = name.len, .schema_len = schema.len };
+                    @memcpy(domain.name[0..name.len], name);
+                    @memcpy(domain.schema[0..schema.len], schema);
+                    target.domains[target.domain_count] = domain;
+                    target.domain_count += 1;
+                }
+            };
+            var number_buffer: [24]u8 = undefined;
+            var text_buffer: [480]u8 = undefined;
+            const text = std.fmt.bufPrint(&text_buffer, "SELECT CASE WHEN t.typtype = 'd' THEN t.typname::text END, n.nspname::text FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_type t ON t.oid = a.atttypid JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace WHERE a.attrelid = {s} AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum", .{integerText(rel.oid, &number_buffer)}) catch return error.TextCapacity;
+            var sink_state: Domains = .{ .shape = shape };
+            try query(ctx, text, .{ .context = &sink_state, .columns = &Domains.columns, .row = &Domains.row });
         }
 
         /// map_sql_table_to_xmlschema (`rel` null for a query or cursor).
         fn tableSchema(ctx: *const E.Context, w: *Writer, shape: *const ShapeSink, rel: ?*const Relation, options: Options) Error!void {
             try xsdStart(w, options.targetns);
-            var seen: [256]bool = @splat(false);
-            try typeCollection(ctx, w, shape.tys[0..shape.count], &seen);
+            var seen: Seen = .{};
+            try typeCollection(ctx, w, shape, &seen);
             var row_type: Small = .{};
             var table_type: Small = .{};
             if (rel) |r| {
@@ -1154,7 +1312,7 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
                 try w.add("    <xsd:element name=\"");
                 try w.name(shape.names[index].slice(), true, false);
                 try w.add("\" type=\"");
-                try typeName(ctx, w, shape.tys[index]);
+                if (shape.domainOf(index)) |domain| try domainName(ctx, w, domain) else try typeName(ctx, w, shape.tys[index]);
                 try w.add(if (options.nulls) "\" nillable=\"true\"></xsd:element>\n" else "\" minOccurs=\"0\"></xsd:element>\n");
             }
             try w.add("  </xsd:sequence>\n</xsd:complexType>\n\n");
@@ -1200,12 +1358,11 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
 
         /// The type collection of every relation in `oids` (one query shape
         /// at a time).
-        fn relationsTypes(ctx: *const E.Context, w: *Writer, work: *const Work, oids: []const u32, seen: *[256]bool) Error!void {
+        fn relationsTypes(ctx: *const E.Context, w: *Writer, work: *const Work, oids: []const u32, seen: *Seen) Error!void {
             for (oids) |oid| {
                 const rel = try relation(ctx, oid);
-                var buffer: [400]u8 = undefined;
-                try queryShape(ctx, try selectAll(&rel, &buffer), work.shape);
-                try typeCollection(ctx, w, work.shape.tys[0..work.shape.count], seen);
+                try relationShape(ctx, &rel, work.shape);
+                try typeCollection(ctx, w, work.shape, seen);
             }
         }
 
@@ -1235,7 +1392,7 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
             const nsp = try schemaOid(ctx, schema);
             try xsdStart(w, options.targetns);
             const oids = try schemaTables(ctx, nsp, work.oids);
-            var seen: [256]bool = @splat(false);
+            var seen: Seen = .{};
             try relationsTypes(ctx, w, work, oids, &seen);
             try schemaTypes(ctx, w, schema, oids, options);
             try w.add("</xsd:schema>");
@@ -1244,7 +1401,7 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
         /// database_to_xmlschema_internal.
         fn databaseSchema(ctx: *const E.Context, w: *Writer, work: *const Work, options: Options) Error!void {
             try xsdStart(w, options.targetns);
-            var seen: [256]bool = @splat(false);
+            var seen: Seen = .{};
             try relationsTypes(ctx, w, work, try oidQuery(ctx, database_tables_query, work.oids), &seen);
             // map_sql_catalog_to_xmlschema_types.
             try w.add("<xsd:complexType name=\"");
@@ -1304,8 +1461,7 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
                 },
                 .table_to_xmlschema, .table_to_xml_and_xmlschema => {
                     const rel = try relation(ctx, args[0].integer);
-                    var buffer: [400]u8 = undefined;
-                    try queryShape(ctx, try selectAll(&rel, &buffer), work.shape);
+                    try relationShape(ctx, &rel, work.shape);
                     try tableSchema(ctx, &w, work.shape, &rel, options);
                     if (which == .table_to_xml_and_xmlschema) {
                         const schema_text = w.slice();

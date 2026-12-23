@@ -70,9 +70,9 @@ pub fn Collect(comptime config: types.Config) type {
                 return .{ .array = text };
             }
             const first = rows.at(0, 0);
-            if (first.* == .null_value) return error.NullValueNotAllowed;
+            if (first.* == .null_value) return accumulateFailure(session, error.NullValueNotAllowed, "cannot accumulate null arrays");
             const inner = A.shape(first.array.slice());
-            if (inner.ndim == 0) return error.ArraySubscriptError;
+            if (inner.ndim == 0) return accumulateFailure(session, error.ArraySubscriptError, "cannot accumulate empty arrays");
             if (inner.ndim + 1 > array_module.max_dims) return error.ProgramLimitExceeded;
             var layout: array_module.Shape = .{ .element = inner.element, .ndim = inner.ndim + 1 };
             if (rows.handles.len > 0x7ffffff) return error.ProgramLimitExceeded;
@@ -83,11 +83,11 @@ pub fn Collect(comptime config: types.Config) type {
             }
             for (0..rows.handles.len) |index| {
                 const cell = rows.at(index, 0);
-                if (cell.* == .null_value) return error.NullValueNotAllowed;
+                if (cell.* == .null_value) return accumulateFailure(session, error.NullValueNotAllowed, "cannot accumulate null arrays");
                 const shape = A.shape(cell.array.slice());
-                if (shape.ndim == 0) return error.ArraySubscriptError;
-                if (shape.ndim != inner.ndim) return error.ArraySubscriptError;
-                for (0..inner.ndim) |dim| if (shape.dims[dim] != inner.dims[dim] or shape.lbounds[dim] != inner.lbounds[dim]) return error.ArraySubscriptError;
+                if (shape.ndim == 0) return accumulateFailure(session, error.ArraySubscriptError, "cannot accumulate empty arrays");
+                if (shape.ndim != inner.ndim) return accumulateFailure(session, error.ArraySubscriptError, "cannot accumulate arrays of different dimensionality");
+                for (0..inner.ndim) |dim| if (shape.dims[dim] != inner.dims[dim] or shape.lbounds[dim] != inner.lbounds[dim]) return accumulateFailure(session, error.ArraySubscriptError, "cannot accumulate arrays of different dimensionality");
             }
             var writer = try Io.arrayWriter(&text, &layout, session);
             var element: V.Cell = undefined;
@@ -98,6 +98,12 @@ pub fn Collect(comptime config: types.Config) type {
             }
             try Io.finishArray(&writer, session);
             return .{ .array = text };
+        }
+
+        /// accumArrayResultArr's refusals.
+        noinline fn accumulateFailure(session: *const Session, err: Error, message: []const u8) Error {
+            if (session.report) |report| _ = report.begin(err).message("{s}", .{message});
+            return err;
         }
 
         /// string_agg(value, delimiter): every non-NULL value preceded by
@@ -197,7 +203,8 @@ pub fn Collect(comptime config: types.Config) type {
 
         fn jsonAggInto(out: *json_build.Out, rows: Rows, arg_ty: Type, jsonb: bool, session: *const Session) Error!void {
             try out.byte('[');
-            const structured = json_build.category(arg_ty) == .array;
+            // json_agg_transfn: arrays and composites start a new line.
+            const structured = json_build.category(arg_ty) == .array or json_build.category(arg_ty) == .composite;
             for (0..rows.handles.len) |index| {
                 try poll(session);
                 const cell = rows.at(index, 0);
@@ -212,24 +219,25 @@ pub fn Collect(comptime config: types.Config) type {
 
         /// json_object_agg `{ "k" : v, ... }` / jsonb_object_agg (keys
         /// sorted, the last duplicate wins). A NULL key is 22004; with
-        /// `unique` (the *_unique variants) a repeated key is 22030.
-        pub fn objectAgg(rows: Rows, key_ty: Type, value_ty: Type, jsonb: bool, unique: bool, session: *const Session) Error!V.Cell {
+        /// `unique` (the *_unique variants) a repeated key is 22030, the
+        /// keys of pairs `strict` leaves out (NULL values) included.
+        pub fn objectAgg(rows: Rows, key_ty: Type, value_ty: Type, jsonb: bool, unique: bool, strict: bool, session: *const Session) Error!V.Cell {
             if (rows.handles.len == 0) return .null_value;
             // A result longer than a cell is out of line (Io.Growing).
             var result: Io.Growing = undefined;
             result.init(session);
-            objectAggInto(&result.out, rows, key_ty, value_ty, jsonb, unique, session) catch |err| return result.failure(err);
+            objectAggInto(&result.out, rows, key_ty, value_ty, jsonb, unique, strict, session) catch |err| return result.failure(err);
             if (jsonb) return result.finishJsonb(session);
             return .{ .text = try result.finish(session) };
         }
 
-        fn objectAggInto(out: *json_build.Out, rows: Rows, key_ty: Type, value_ty: Type, jsonb: bool, unique: bool, session: *const Session) Error!void {
+        fn objectAggInto(out: *json_build.Out, rows: Rows, key_ty: Type, value_ty: Type, jsonb: bool, unique: bool, strict: bool, session: *const Session) Error!void {
             try out.append(if (jsonb) "{" else "{ ");
+            var written: usize = 0;
             for (0..rows.handles.len) |index| {
                 try poll(session);
                 const key = rows.at(index, 0);
                 if (key.* == .null_value) return error.NullValueNotAllowed;
-                if (index != 0) try out.append(", ");
                 if (unique) {
                     var mine: [JB.buffer_bytes]u8 = undefined;
                     var rendered: json_build.Out = .{ .bytes = &mine };
@@ -239,9 +247,21 @@ pub fn Collect(comptime config: types.Config) type {
                         var theirs: [JB.buffer_bytes]u8 = undefined;
                         var other: json_build.Out = .{ .bytes = &theirs };
                         try JB.append(&other, rows.at(earlier, 0), key_ty, true, jsonb, session);
-                        if (types.same(rendered.slice(), other.slice())) return error.DuplicateJsonObjectKeyValue;
+                        if (types.same(rendered.slice(), other.slice())) {
+                            // json_unique_check names the key; jsonb's
+                            // uniqueness check does not.
+                            if (session.report) |report| {
+                                if (jsonb) {
+                                    _ = report.begin(error.DuplicateJsonObjectKeyValue).message("duplicate JSON object key value", .{});
+                                } else _ = report.begin(error.DuplicateJsonObjectKeyValue).message("duplicate JSON object key value: {s}", .{rendered.slice()});
+                            }
+                            return error.DuplicateJsonObjectKeyValue;
+                        }
                     }
                 }
+                if (strict and rows.at(index, 1).* == .null_value) continue;
+                if (written != 0) try out.append(", ");
+                written += 1;
                 try JB.append(out, key, key_ty, true, jsonb, session);
                 try out.append(if (jsonb) ": " else " : ");
                 try JB.append(out, rows.at(index, 1), value_ty, false, jsonb, session);
@@ -288,6 +308,37 @@ pub fn Collect(comptime config: types.Config) type {
             if (rownum == 0) rownum = 1;
             if (rownum > count) rownum = count;
             return rows.at(rownum - 1, 0).*;
+        }
+
+        /// percentile_cont/percentile_disc(float8[]) (orderedsetaggs.c's
+        /// percentile_*_multi_final): the input array's shape, each element
+        /// the percentile of its fraction; a NULL fraction gives NULL.
+        pub fn percentileArray(rows: Rows, fractions: *const V.Cell, discrete: bool, element: Type, session: *const Session) Error!V.Cell {
+            const input = A.shape(fractions.array.slice());
+            var layout: array_module.Shape = .{ .element = types.dataTypeOf(element), .ndim = input.ndim };
+            for (0..input.ndim) |dim| {
+                layout.dims[dim] = input.dims[dim];
+                layout.lbounds[dim] = input.lbounds[dim];
+            }
+            // Every fraction is checked before any result is written.
+            var check = A.Reader.init(fractions.array.slice());
+            var item: V.Cell = undefined;
+            while (check.next(&item)) _ = try fraction(&item);
+            var text: V.Text = .{};
+            var writer = try Io.arrayWriter(&text, &layout, session);
+            var reader = A.Reader.init(fractions.array.slice());
+            while (reader.next(&item)) {
+                try poll(session);
+                const percentile = (try fraction(&item)) orelse {
+                    const missing: V.Cell = .null_value;
+                    try writer.append(&missing);
+                    continue;
+                };
+                const result = if (discrete) percentileDisc(rows, percentile) else try percentileCont(rows, percentile, element);
+                try writer.append(&result);
+            }
+            try Io.finishArray(&writer, session);
+            return .{ .array = text };
         }
 
         /// mode: the most frequent key; ties go to the first in sort order.

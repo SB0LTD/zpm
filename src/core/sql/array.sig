@@ -28,6 +28,9 @@ const DataType = types.DataType;
 
 /// MAXDIM.
 pub const max_dims: usize = 6;
+/// Ast.Pool.limit_what for too many subscripts (compared by address):
+/// PostgreSQL's "number of array dimensions (n) exceeds the maximum".
+pub const dimensions_limit_what: []const u8 = "array dimensions";
 const header_bytes: usize = 4;
 
 /// Header byte 3 of an int2vector / oidvector (B11 wave 6, catalog lane):
@@ -444,7 +447,7 @@ pub fn Arrays(comptime V: type) type {
                     try putInt(out, u32, @intCast(value.len));
                     try put(out, value.slice());
                 },
-                .pg_lsn, .xid8 => |value| try putInt(out, u64, value),
+                .pg_lsn, .xid8, .tid => |value| try putInt(out, u64, value),
                 .inet => |*value| {
                     try put(out, &.{ value.family, value.bits, @intFromBool(value.cidr) });
                     try put(out, &value.address);
@@ -465,7 +468,13 @@ pub fn Arrays(comptime V: type) type {
                     try putInt(out, u32, value.type_oid);
                     try putInt(out, u64, value.key);
                 },
-                .array => return error.TypeMismatch,
+                // An array is no array element (no arrays of arrays); an
+                // array-typed range bound (round 15, types lane: a range
+                // over int4[]) keeps its array bytes.
+                .array => |*text| {
+                    if (types.elementData(element) == null) return error.TypeMismatch;
+                    try putText(out, text.slice());
+                },
             }
         }
 
@@ -478,7 +487,8 @@ pub fn Arrays(comptime V: type) type {
 
         fn decode(bytes: []const u8, at: *usize, element: DataType) Cell {
             return switch (V.cellTag(element)) {
-                .null_value, .array => unreachable,
+                .null_value => unreachable,
+                .array => .{ .array = takeText(bytes, at) },
                 .record => .{ .record = takeText(bytes, at) },
                 .integer => .{ .integer = switch (element) {
                     .smallint => getInt(i16, bytes, at),
@@ -547,6 +557,7 @@ pub fn Arrays(comptime V: type) type {
                 },
                 .pg_lsn => .{ .pg_lsn = getInt(u64, bytes, at) },
                 .xid8 => .{ .xid8 = getInt(u64, bytes, at) },
+                .tid => .{ .tid = getInt(u64, bytes, at) },
                 .inet => blk: {
                     var value: V.Cell = .{ .inet = .{ .family = bytes[at.*], .bits = bytes[at.* + 1], .cidr = bytes[at.* + 2] != 0 } };
                     @memcpy(&value.inet.address, bytes[at.* + 3 ..][0..16]);

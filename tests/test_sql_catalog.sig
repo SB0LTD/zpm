@@ -13,6 +13,29 @@ const sql = @import("sql");
 const DB = sql.Database(.{ .tables = 2, .columns = 6, .projection_columns = 48, .rows_per_table = 16, .name_bytes = 32, .text_bytes = 128, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .work_rows = 512 });
 var assertions: usize = 0;
 var db: DB = .{};
+// indexDependencies needs a partitioned table, its partition and their
+// indexes at once: more table slots than the two-table fixture above.
+const WideDB = sql.Database(.{ .tables = 8, .columns = 6, .projection_columns = 48, .rows_per_table = 16, .name_bytes = 32, .text_bytes = 128, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .work_rows = 512 });
+var wide: WideDB = .{};
+
+fn wideRun(source: []const u8) !void {
+    var result: WideDB.Result = .{};
+    wide.execute(source, &result) catch |err| {
+        std.debug.print("{s}: {s}\n", .{ source, @errorName(err) });
+        return err;
+    };
+}
+
+fn wideExpect(source: []const u8, wanted: []const u8) !void {
+    var result: WideDB.Result = .{};
+    wide.execute(source, &result) catch |err| {
+        std.debug.print("{s}: {s}\n", .{ source, @errorName(err) });
+        return err;
+    };
+    const got = try renderOf(WideDB, &result);
+    if (!std.mem.eql(u8, got, wanted)) std.debug.print("{s}\n  got  {s}\n  want {s}\n", .{ source, got, wanted });
+    try check(std.mem.eql(u8, got, wanted));
+}
 
 fn check(ok: bool) !void {
     assertions += 1;
@@ -24,8 +47,12 @@ fn check(ok: bool) !void {
 
 var text_buffer: [4096]u8 = undefined;
 fn render(result: *const DB.Result) ![]const u8 {
+    return renderOf(DB, result);
+}
+
+fn renderOf(comptime T: type, result: *const T.Result) ![]const u8 {
     var at: usize = 0;
-    var cell_buffer: [DB.Io.format_bytes]u8 = undefined;
+    var cell_buffer: [T.Io.format_bytes]u8 = undefined;
     for (0..result.row_count) |row| {
         if (row != 0) {
             text_buffer[at] = ';';
@@ -37,7 +64,7 @@ fn render(result: *const DB.Result) ![]const u8 {
                 at += 1;
             }
             const cell = &result.row(row)[column];
-            const text = if (cell.* == .null_value) "NULL" else try DB.Io.format(cell, false, DB.Result.default_session, &cell_buffer);
+            const text = if (cell.* == .null_value) "NULL" else try T.Io.format(cell, false, T.Result.default_session, &cell_buffer);
             @memcpy(text_buffer[at..][0..text.len], text);
             at += text.len;
         }
@@ -101,7 +128,8 @@ const public_classes = "SELECT relname, relkind FROM pg_class WHERE relnamespace
 fn types() !void {
     try expect("SELECT oid, typname FROM pg_catalog.pg_type WHERE typname = 'int4'", "23|int4");
     // record and _record are pseudo-types since B11 wave 5 (composite lane).
-    try expect("SELECT COUNT(*), MIN(typnamespace), MAX(typnamespace) FROM pg_type", "144|11|11");
+    // pg_snapshot, txid_snapshot and their arrays (xid8funcs.c types).
+    try expect("SELECT COUNT(*), MIN(typnamespace), MAX(typnamespace) FROM pg_type", "148|11|11");
     try expect("SELECT oid, typname, typlen, typarray, typelem FROM pg_type WHERE oid IN (1033,1034) ORDER BY oid", "1033|aclitem|16|1034|0;1034|_aclitem|-1|0|1033");
     try expect("SELECT oid, typname, typlen, typarray, typelem FROM pg_type WHERE oid IN (18,1002) ORDER BY oid", "18|char|1|1002|0;1002|_char|-1|0|18");
     try expect("SELECT typname, typlen, typcategory, typarray, typinput FROM pg_type WHERE oid IN (4072, 4073) ORDER BY oid", "jsonpath|-1|U|4073|jsonpath_in;_jsonpath|-1|A|0|array_in");
@@ -193,6 +221,8 @@ fn indexOperatorDiscovery() !void {
         "2616|1978|btree|int4|integer_ops|t|0");
     try expect("SELECT tableoid,oid,opfmethod,opfnamespace,opfowner FROM pg_opfamily WHERE opfname='integer_ops'",
         "2753|1976|403|11|10");
+    // Physical order as pg_opclass.dat lists the family (psql \dAf).
+    try expect("SELECT string_agg(format_type(opcintype, NULL), ', ') FROM pg_opclass WHERE opcfamily = 1976", "smallint, integer, bigint");
 }
 
 fn textParserDiscovery() !void {
@@ -281,6 +311,63 @@ fn defaultAclDiscovery() !void {
     try expect("SELECT acldefault('d',10)::text,acldefault('p',10)::text,acldefault('c',10)::text,"
         ++ "acldefault(NULL,10) IS NULL,acldefault('n',NULL) IS NULL",
         "{=Tc/ramsql,ramsql=CTc/ramsql}|{ramsql=sA/ramsql}|{}|t|t");
+}
+
+/// CREATE / DROP TABLESPACE (near lane, round 11): in-place tablespaces
+/// only (allow_in_place_tablespaces), PostgreSQL's checks and messages.
+fn tablespaceObjects() !void {
+    try failsAt("CREATE TABLESPACE regress_ts LOCATION ''", error.InvalidObjectDefinition, "tablespace location must be an absolute path", 0);
+    try run("SET allow_in_place_tablespaces = true");
+    try failsAt("CREATE TABLESPACE pg_regress_ts LOCATION ''", error.ReservedName, "unacceptable tablespace name \"pg_regress_ts\"", 0);
+    try failsAt("CREATE TABLESPACE regress_ts LOCATION 'a''b'", error.InvalidName, "tablespace location cannot contain single quotes", 0);
+    try failsAt("CREATE TABLESPACE regress_ts LOCATION '' WITH (some_nonexistent_parameter = true)", error.InvalidParameterValue, "unrecognized parameter \"some_nonexistent_parameter\"", 0);
+    try run("CREATE TABLESPACE regress_ts LOCATION '' WITH (random_page_cost = 3.0)");
+    try failsAt("CREATE TABLESPACE regress_ts LOCATION ''", error.DuplicateObject, "tablespace \"regress_ts\" already exists", 0);
+    try expect("SELECT spcname,pg_get_userbyid(spcowner),array_to_string(spcoptions,', ') FROM pg_tablespace WHERE spcname='regress_ts'",
+        "regress_ts|ramsql|random_page_cost=3.0");
+    try run("DROP TABLESPACE regress_ts");
+    try run("DROP TABLESPACE IF EXISTS regress_ts");
+    try rejects("DROP TABLESPACE regress_ts", error.UndefinedObject);
+    try run("RESET allow_in_place_tablespaces");
+    // A whitespace-only search_path keeps its text (namespace).
+    try expect("SELECT pg_catalog.set_config('search_path', ' ', false)", " ");
+    try run("RESET search_path");
+}
+
+/// CREATE / DROP ACCESS METHOD and CREATE ... USING (near lane, round
+/// 14): create_am.out's handler checks and messages, pg_am rows,
+/// pg_class.relam, the dependency check and change-record replay.
+fn accessMethodObjects() !void {
+    db = .{};
+    try failsAt("CREATE ACCESS METHOD bogus TYPE INDEX HANDLER int4in", error.UndefinedFunction, "function int4in(internal) does not exist", 0);
+    try failsAt("CREATE ACCESS METHOD bogus TYPE INDEX HANDLER heap_tableam_handler", error.WrongObjectType, "function heap_tableam_handler must return type index_am_handler", 0);
+    try failsAt("CREATE ACCESS METHOD bogus TYPE TABLE HANDLER bthandler", error.WrongObjectType, "function bthandler must return type table_am_handler", 0);
+    try run("CREATE ACCESS METHOD heap2 TYPE TABLE HANDLER heap_tableam_handler");
+    try failsAt("CREATE ACCESS METHOD heap2 TYPE TABLE HANDLER heap_tableam_handler", error.DuplicateObject, "access method \"heap2\" already exists", 0);
+    try expect("SELECT amname, amhandler, amtype FROM pg_am where amtype = 't' ORDER BY 1, 2", "heap|heap_tableam_handler|t;heap2|heap_tableam_handler|t");
+    try run("CREATE TABLE am_heap2(f1 int) USING heap2");
+    try run("INSERT INTO am_heap2 VALUES (1)");
+    try expect("SELECT f1 FROM am_heap2", "1");
+    try run("CREATE TABLE am_heap(f1 int) USING heap");
+    try expect("SELECT c.relname, a.amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE c.relname LIKE 'am_heap%' ORDER BY 1", "am_heap|heap;am_heap2|heap2");
+    try expect("SELECT reloptions FROM pg_class WHERE relname = 'am_heap2'", "NULL");
+    try failsAt("CREATE TABLE i_am_a_failure() USING i_do_not_exist_am", error.UndefinedObject, "access method \"i_do_not_exist_am\" does not exist", 0);
+    try failsAt("CREATE TABLE i_am_a_failure() USING \"btree\"", error.WrongObjectType, "access method \"btree\" is not of type TABLE", 0);
+    try failsAt("DROP ACCESS METHOD heap2", error.DependentObjects, "cannot drop access method heap2 because other objects depend on it", 0);
+    try failsAt("DROP ACCESS METHOD heap", error.DependentObjects, "cannot drop access method heap because it is required by the database system", 0);
+    try run("DROP TABLE am_heap2");
+    try run("DROP TABLE am_heap");
+    try run("DROP ACCESS METHOD heap2");
+    try run("DROP ACCESS METHOD IF EXISTS heap2");
+    try failsAt("DROP ACCESS METHOD heap2", error.UndefinedObject, "access method \"heap2\" does not exist", 0);
+    try expect("SELECT count(*) FROM pg_am WHERE amname = 'heap2'", "0");
+    // Replay keeps the method and the relation's relam.
+    primary = .{};
+    replica = .{};
+    try replicated("CREATE ACCESS METHOD heap3 TYPE TABLE HANDLER heap_tableam_handler");
+    try replicated("CREATE TABLE am_replayed(f1 int) USING heap3");
+    try expectOn(&replica, "SELECT a.amname, a.amtype FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE c.relname = 'am_replayed'", "heap3|t");
+    db = .{};
 }
 
 fn conversionDiscovery() !void {
@@ -464,8 +551,8 @@ fn relationMetadata() !void {
     try expect("SELECT to_regproc('pg_catalog.bthandler')::oid, '-'::regproc::text, (NULL::regproc)::oid, to_regproc('nonexistent')::oid",
         "330|-|NULL|NULL");
     try rejects("SELECT 'nonexistent'::regproc", error.UndefinedFunction);
-    try expect("SELECT c.relname,c.relkind,c.relchecks,c.relhasindex,c.relhasrules,a.amname FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_am a ON c.relam=a.oid ORDER BY c.relname", "t|r|1|t|f|heap;t_amount|i|0|f|f|btree;t_pkey|i|0|f|f|btree;v|v|0|f|t|NULL");
-    try expect("SELECT relname,relpersistence,relreplident,reltablespace,reloftype,reltoastrelid FROM pg_class ORDER BY relname", "t|p|d|0|0|0;t_amount|p|n|0|0|0;t_pkey|p|n|0|0|0;v|p|n|0|0|0");
+    try expect("SELECT c.relname,c.relkind,c.relchecks,c.relhasindex,c.relhasrules,a.amname FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_am a ON c.relam=a.oid WHERE c.relnamespace <> 11 ORDER BY c.relname", "t|r|1|t|f|heap;t_amount|i|0|f|f|btree;t_pkey|i|0|f|f|btree;v|v|0|f|t|NULL");
+    try expect("SELECT relname,relpersistence,relreplident,reltablespace,reloftype,reltoastrelid FROM pg_class WHERE relnamespace <> 11 ORDER BY relname", "t|p|d|0|0|0;t_amount|p|n|0|0|0;t_pkey|p|n|0|0|0;v|p|n|0|0|0");
     try expect("SELECT relhastriggers,relrowsecurity,relforcerowsecurity,relispartition,relispopulated FROM pg_class WHERE relname='t'", "f|f|f|f|t");
     const writer = try db.begin();
     var result: DB.Result = .{};
@@ -539,7 +626,7 @@ fn collationMetadata() !void {
     db = .{};
     try run("CREATE DOMAIN shown_int AS INT");
     try run("CREATE TABLE t(a TEXT,b VARCHAR(3),c NAME,d NAME[],e TEXT[],f INT)");
-    try expect("SELECT oid,collname,collnamespace,collprovider,collisdeterministic,collencoding FROM pg_catalog.pg_collation ORDER BY oid", "100|default|11|d|t|-1;950|C|11|c|t|-1;951|POSIX|11|c|t|-1;962|ucs_basic|11|b|t|6;12359|C.utf8|11|c|t|6");
+    try expect("SELECT oid,collname,collnamespace,collprovider,collisdeterministic,collencoding FROM pg_catalog.pg_collation ORDER BY oid", "100|default|11|d|t|-1;811|pg_c_utf8|11|b|t|6;812|pg_unicode_fast|11|b|t|6;950|C|11|c|t|-1;951|POSIX|11|c|t|-1;962|ucs_basic|11|b|t|6;12359|C.utf8|11|c|t|6");
     try expect("SELECT typname,typcollation FROM pg_type WHERE typname IN ('name','_name','text','_text','int4','_int4','shown_int','_shown_int') ORDER BY typname", "_int4|0;_name|950;_shown_int|0;_text|100;int4|0;name|950;shown_int|0;text|100");
     try expect("SELECT attname,attcollation FROM pg_attribute WHERE attrelid='t'::regclass AND attnum>0 ORDER BY attnum", "a|100;b|100;c|950;d|950;e|100;f|0");
     try expect("SELECT a.attname,(SELECT c.collname FROM pg_catalog.pg_collation c,pg_catalog.pg_type t WHERE c.oid=a.attcollation AND t.oid=a.atttypid AND a.attcollation<>t.typcollation) FROM pg_catalog.pg_attribute a WHERE a.attrelid='t'::regclass AND a.attnum>0 ORDER BY a.attnum", "a|NULL;b|NULL;c|NULL;d|NULL;e|NULL;f|NULL");
@@ -570,6 +657,7 @@ pub fn main(init: std.process.Init) !void {
     try textConfigurationDiscovery();
     try foreignWrapperDiscovery();
     try defaultAclDiscovery();
+    try tablespaceObjects();
     try conversionDiscovery();
     try rangeDiscovery();
     try eventTriggerDiscovery();
@@ -582,7 +670,37 @@ pub fn main(init: std.process.Init) !void {
     try relationMetadata();
     try regprocInput();
     try collationMetadata();
+    try accessMethodObjects();
+    try builtinLeakproof();
+    try indexDependencies();
     var buffer: [160]u8 = undefined;
     const report = try std.fmt.bufPrint(&buffer, "{{\"suite\":\"sql-catalog\",\"pass\":true,\"assertions\":{d},\"database_bytes\":{d}}}\n", .{ assertions, DB.storageBytes() });
     try std.Io.File.stdout().writeStreamingAll(init.io, report);
+}
+
+/// pg_proc.proleakproof of built-in functions is pg_proc.dat's (psql
+/// \dAo+ Leakproof?, opr_sanity's list); others stay false.
+fn builtinLeakproof() !void {
+    try expect("SELECT proname, proleakproof FROM pg_proc WHERE oid IN (65, 177, 295) ORDER BY oid", "int4eq|t;int4pl|f;float8lt|t");
+    try expect("SELECT count(*) FROM pg_proc WHERE proleakproof AND pronargs = 0", "0");
+}
+
+/// pg_depend rows of secondary indexes, UNIQUE constraint indexes,
+/// partition keys, partitions and index partitions (index_create,
+/// StorePartitionKey, StoreCatalogInheritance1; create_index.out).
+fn indexDependencies() !void {
+    try wideRun("CREATE TABLE dep_t (c1 int, c2 int, CONSTRAINT dep_u UNIQUE (c2))");
+    try wideRun("CREATE INDEX dep_i2 ON dep_t (c2)");
+    try wideRun("CREATE INDEX dep_i3 ON dep_t (abs(c1))");
+    try wideRun("CREATE INDEX dep_i4 ON dep_t (c1, c1, c2) WHERE c2 > 0");
+    try wideExpect("SELECT objid::regclass::text, refobjsubid, deptype FROM pg_depend WHERE classid = 'pg_class'::regclass AND objid IN ('dep_i2'::regclass, 'dep_i3'::regclass, 'dep_i4'::regclass) ORDER BY objid::regclass::text, refobjsubid",
+        "dep_i2|2|a;dep_i3|0|a;dep_i3|1|a;dep_i4|1|a;dep_i4|2|a;dep_i4|2|a");
+    try wideExpect("SELECT deptype FROM pg_depend WHERE objid = 'dep_u'::regclass AND refclassid = 'pg_constraint'::regclass", "i");
+    try wideRun("CREATE TABLE dep_p (a int, b int) PARTITION BY RANGE (a)");
+    try wideRun("CREATE TABLE dep_p1 PARTITION OF dep_p FOR VALUES FROM (0) TO (10)");
+    try wideRun("CREATE INDEX dep_pi ON dep_p (b)");
+    try wideExpect("SELECT objsubid, refobjid::regclass::text, deptype FROM pg_depend WHERE classid = 'pg_class'::regclass AND objid = 'dep_p'::regclass AND refclassid = 'pg_class'::regclass", "1|dep_p|i");
+    try wideExpect("SELECT objsubid, refobjid::regclass::text, deptype FROM pg_depend WHERE classid = 'pg_class'::regclass AND objid = 'dep_p1'::regclass AND refclassid = 'pg_class'::regclass", "0|dep_p|a");
+    try wideExpect("SELECT refobjid::regclass::text, refobjsubid, deptype FROM pg_depend WHERE objid = 'dep_p1_b_idx'::regclass ORDER BY deptype, refobjid::regclass::text",
+        "dep_pi|0|P;dep_p1|0|S;dep_p1|2|a");
 }

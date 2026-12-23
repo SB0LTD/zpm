@@ -1770,6 +1770,53 @@ fn detachedPrimaryKeys() !void {
     try check(context.primary_key_cache_hits == 2);
     try check(try context.runPrimaryKey(&store.database, after, &old_key, &s.result));
     try check(s.result.row_count == 0);
+
+    // A detached statement Describe of an untyped parameter binds in the
+    // read context, never in the Database's node pool: a writer holding
+    // the store parses there at the same time (a regression run bound a
+    // shorter statement's text with the writer's identifiers).
+    p.* = Packet.init('P');
+    p.string("typed");
+    p.string("SELECT id, $1 AS other FROM pk WHERE id=8");
+    p.number16(0);
+    try tags(store_output[0..(try storeSend(s, db, p)).written], "1");
+    const shared_nodes = store.database.workspace.nodes.len;
+    const shared_first = store.database.workspace.nodes.nodes[0];
+    p.* = Packet.init('D');
+    p.byte('S');
+    p.string("typed");
+    db.read_context = context;
+    db.running_statement = true;
+    const described = store_output[0..(try storeSend(s, db, p)).written];
+    db.read_context = null;
+    db.running_statement = false;
+    try tags(described, "tT");
+    try check(store.database.workspace.nodes.len == shared_nodes);
+    try check(std.mem.eql(u8, std.mem.asBytes(&store.database.workspace.nodes.nodes[0]), std.mem.asBytes(&shared_first)));
+    var described_frames: Frames = .{ .bytes = described };
+    const parameters = (try described_frames.next()).?;
+    try check(std.mem.readInt(u16, parameters.body[0..2], .big) == 1 and std.mem.readInt(u32, parameters.body[2..6], .big) == 25);
+    // The same for a statement without parameters (psql's \gdesc): the
+    // reactor takes its Describe detached.
+    p.* = Packet.init('P');
+    p.string("plain");
+    p.string("SELECT 1 AS x, id FROM pk");
+    p.number16(0);
+    try tags(store_output[0..(try storeSend(s, db, p)).written], "1");
+    const plain_nodes = store.database.workspace.nodes.len;
+    const plain_first = store.database.workspace.nodes.nodes[0];
+    p.* = Packet.init('D');
+    p.byte('S');
+    p.string("plain");
+    try check(s.detachedCandidate(p.slice()) != null);
+    db.read_context = context;
+    db.running_statement = true;
+    const plain = store_output[0..(try storeSend(s, db, p)).written];
+    db.read_context = null;
+    db.running_statement = false;
+    try tags(plain, "tT");
+    try check(store.database.workspace.nodes.len == plain_nodes);
+    try check(std.mem.eql(u8, std.mem.asBytes(&store.database.workspace.nodes.nodes[0]), std.mem.asBytes(&plain_first)));
 }
 
 fn commandTag(bytes: []const u8, wanted: []const u8) !void {
@@ -2551,6 +2598,87 @@ fn detachedTransactionDescriptions() !void {
     db.disconnect();
 }
 
+/// A search_path whose first schema is not public (pg_catalog, public)
+/// keeps the detached read path: names resolve through the path and
+/// current_schema answers the path's first schema without the serialized
+/// catalog hook. A path without public resolves no public table.
+fn detachedRun(db: *Store.Connection, context: *Raw.ReadContext, source: []const u8, result: *Raw.Result) !void {
+    try context.prepare(&db.store.database, source, .{ .csn = db.store.database.csn });
+    try db.execute(source, result);
+}
+
+fn detachedSearchPath() !void {
+    const store = &struct { var fixture: Store = undefined; }.fixture;
+        store.* = .{};
+    const db = &struct { var fixture: Store.Connection = undefined; }.fixture;
+        db.* = .{ .store = store, .id = 1 };
+    const session = &struct { var fixture: StoreSession = undefined; }.fixture;
+        session.* = .{};
+    const context = &struct { var fixture: Raw.ReadContext = undefined; }.fixture;
+        context.* = .{};
+    const result = &struct { var fixture: Raw.Result = undefined; }.fixture;
+        result.* = .{};
+    _ = try storeStartup(session, db, "");
+    _ = try storeQuery(session, db, "CREATE TABLE path_items (v INT)");
+    _ = try storeQuery(session, db, "INSERT INTO path_items VALUES (7)");
+    _ = try storeQuery(session, db, "SET search_path = pg_catalog, public");
+    try check(db.detachedReadEligible());
+    context.session = db.detachedReadSession(&db.execution, null);
+    db.read_context = context;
+    try detachedRun(db, context, "SELECT v FROM path_items", result);
+    try check(db.valueSession() == &context.session);
+    try check(result.row_count == 1 and result.row(0)[0].integer == 7);
+    try detachedRun(db, context, "SELECT current_schema", result);
+    try check(equal(result.row(0)[0].text.slice(), "pg_catalog"));
+    db.read_context = null;
+    _ = try storeQuery(session, db, "SET search_path = pg_catalog");
+    try check(db.detachedReadEligible());
+    context.session = db.detachedReadSession(&db.execution, null);
+    db.read_context = context;
+    if (context.prepare(&store.database, "SELECT v FROM path_items", .{ .csn = store.database.csn })) |_| return error.DetachedPathIgnored else |_| {}
+    try detachedRun(db, context, "SELECT current_schema", result);
+    try check(equal(result.row(0)[0].text.slice(), "pg_catalog"));
+    db.read_context = null;
+    _ = try storeQuery(session, db, "RESET search_path");
+    context.session = db.detachedReadSession(&db.execution, null);
+    db.read_context = context;
+    try detachedRun(db, context, "SELECT current_schema", result);
+    try check(equal(result.row(0)[0].text.slice(), "public"));
+    db.read_context = null;
+    db.disconnect();
+}
+
+/// bytea_output = escape formats bytea in escape form on both lanes: the
+/// serialized lane (whose rows format through the database session after
+/// the statement) and a detached read (its own session copy).
+fn byteaOutputBothLanes() !void {
+    const store = &struct { var fixture: Store = undefined; }.fixture;
+        store.* = .{};
+    const db = &struct { var fixture: Store.Connection = undefined; }.fixture;
+        db.* = .{ .store = store, .id = 1 };
+    const session = &struct { var fixture: StoreSession = undefined; }.fixture;
+        session.* = .{};
+    const context = &struct { var fixture: Raw.ReadContext = undefined; }.fixture;
+        context.* = .{};
+    _ = try storeStartup(session, db, "");
+    _ = try storeQuery(session, db, "SET bytea_output = escape");
+    const bytea_query = "SELECT E'\\\\000ab'::bytea";
+    try check(std.mem.indexOf(u8, try storeQuery(session, db, bytea_query), "\\000ab") != null);
+    try check(db.detachedReadEligible());
+    context.session = db.detachedReadSession(&db.execution, null);
+    try check(context.session.bytea_escape);
+    try context.prepare(&store.database, bytea_query, .{ .csn = store.database.csn });
+    db.read_context = context;
+    db.running_statement = true;
+    const wire = try storeQuery(session, db, bytea_query);
+    db.read_context = null;
+    db.running_statement = false;
+    try check(std.mem.indexOf(u8, wire, "\\000ab") != null);
+    _ = try storeQuery(session, db, "SET bytea_output = hex");
+    try check(std.mem.indexOf(u8, try storeQuery(session, db, bytea_query), "\\x006162") != null);
+    db.disconnect();
+}
+
 fn postgresVersionProfiles() !void {
     for ([_]stores.PostgresVersion{ .pg16, .pg18 }) |profile_version| {
         const store = &struct { var fixture: Store = undefined; }.fixture;
@@ -2748,6 +2876,8 @@ pub fn main(init: std.process.Init) !void {
     try initializedProtocolPrefixes();
     try detachedCandidates();
     try detachedTransactionDescriptions();
+    try detachedSearchPath();
+    try byteaOutputBothLanes();
     try postgresVersionProfiles();
     try detachedPrimaryKeys();
     try oversizedFrames();

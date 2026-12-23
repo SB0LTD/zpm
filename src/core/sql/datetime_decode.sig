@@ -870,6 +870,19 @@ fn decodeTimezoneAbbrev(token: []const u8, ctx: *const Context) AbbrevResult {
 /// one its `zone`, whose meaning the caller resolves at the parsed time.
 pub const AbbrevPrefix = struct { len: usize = 0, offset: i32 = 0, dynamic: bool = false, zone: Zone = .{} };
 
+/// The longest fixed-offset abbreviation of the default set that `text`
+/// starts with (seconds east of UTC); len 0 when none. No session zone:
+/// SQL/JSON .datetime() reads its input this way (round 11 json).
+pub fn fixedAbbrevPrefix(text: []const u8) AbbrevPrefix {
+    var low: [10]u8 = undefined;
+    var len: usize = 0;
+    while (len < low.len and len < text.len and isAlpha(text[len])) : (len += 1) low[len] = toLower(text[len]);
+    while (len > 0) : (len -= 1) {
+        if (searchAbbrevs(low[0..len])) |entry| if (entry.zone.len == 0) return .{ .len = len, .offset = entry.offset };
+    }
+    return .{};
+}
+
 pub fn timezoneAbbrevPrefix(text: []const u8, ctx: *const Context) AbbrevPrefix {
     var low: [10]u8 = undefined;
     var len: usize = 0;
@@ -1460,6 +1473,9 @@ pub fn decodeTimeOnly(fields: *Fields, ctx: *const Context, want_tz: bool) Outco
         if (fmask & m(DTZMOD) != 0) return .{ .failed = .bad_format };
         var probe: Tm = undefined;
         if ((fmask & date_m) == 0) {
+            // A zone of one offset (UTC, a fixed offset) needs no date: the
+            // clock is not read (sessions without one decode TIMETZ).
+            if (temporal.zoneSingleOffset(ctx.zone)) |east| return .{ .ok = .{ .dtype = .time, .tm = tm, .tz = -east } };
             probe = currentTm(ctx) orelse return .{ .failed = .clock_unavailable };
         } else {
             if ((fmask & date_m) != date_m) return .{ .failed = .bad_format };
@@ -1571,11 +1587,13 @@ pub fn timestampIn(text: []const u8, with_zone: bool, ctx: *const Context) Times
 pub fn timeIn(text: []const u8, with_zone: bool, ctx: *const Context) TimeResult {
     var fields: Fields = .{};
     if (!parseFields(text, date_work, &fields)) return .{ .failed = .syntax };
-    const decoded = switch (decodeTimeOnly(&fields, ctx, true)) {
+    // time_in also asks for the zone, but discards it: TIME decodes
+    // without one, so it needs no clock (a session without a clock reads
+    // TIME '12:34:56').
+    const decoded = switch (decodeTimeOnly(&fields, ctx, with_zone)) {
         .ok => |d| d,
         .failed => |f| return .{ .failed = inputFailure(f) },
     };
-    _ = with_zone;
     const tm = decoded.tm;
     const us = (((tm.hour * 60) + tm.min) * 60 + tm.sec) * temporal.usecs_per_second + tm.fsec;
     return .{ .ok = .{ .us = us, .zone = decoded.tz } };

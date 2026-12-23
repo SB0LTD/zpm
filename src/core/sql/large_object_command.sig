@@ -44,7 +44,8 @@ pub const Input = union(enum) {
 };
 
 pub const Request = union(enum) {
-    create: u32,
+    /// `creat`: called as lo_creat (error messages name it).
+    create: struct { oid: u32, creat: bool = false },
     unlink: u32,
     open: struct { oid: u32, mode: u32 },
     close: i32,
@@ -52,7 +53,7 @@ pub const Request = union(enum) {
     write: struct { fd: i32, bytes: Input },
     seek: struct { fd: i32, offset: i64, whence: i32, wide: bool },
     tell: struct { fd: i32, wide: bool },
-    truncate: struct { fd: i32, length: i64 },
+    truncate: struct { fd: i32, length: i64, wide: bool = false },
     from_bytes: struct { oid: u32, bytes: Input },
     get: struct { oid: u32, offset: i64 = 0, count: ?i32 = null },
     put: struct { oid: u32, offset: i64, bytes: Input },
@@ -133,8 +134,8 @@ pub const Function = enum(u32) {
     /// Arguments have been validated against argumentTypes and are non-null.
     pub fn request(self: Function, args: []const Argument) Request {
         return switch (self) {
-            .lo_create => .{ .create = @intCast(args[0].number) },
-            .lo_creat => .{ .create = 0 },
+            .lo_create => .{ .create = .{ .oid = @intCast(args[0].number) } },
+            .lo_creat => .{ .create = .{ .oid = 0, .creat = true } },
             .lo_unlink => .{ .unlink = @intCast(args[0].number) },
             .lo_open => .{ .open = .{ .oid = @intCast(args[0].number), .mode = @bitCast(@as(i32, @intCast(args[1].number))) } },
             .lo_close => .{ .close = @intCast(args[0].number) },
@@ -142,7 +143,7 @@ pub const Function = enum(u32) {
             .lowrite => .{ .write = .{ .fd = @intCast(args[0].number), .bytes = args[1].bytes } },
             .lo_lseek, .lo_lseek64 => .{ .seek = .{ .fd = @intCast(args[0].number), .offset = args[1].number, .whence = @intCast(args[2].number), .wide = self == .lo_lseek64 } },
             .lo_tell, .lo_tell64 => .{ .tell = .{ .fd = @intCast(args[0].number), .wide = self == .lo_tell64 } },
-            .lo_truncate, .lo_truncate64 => .{ .truncate = .{ .fd = @intCast(args[0].number), .length = args[1].number } },
+            .lo_truncate, .lo_truncate64 => .{ .truncate = .{ .fd = @intCast(args[0].number), .length = args[1].number, .wide = self == .lo_truncate64 } },
             .lo_from_bytea => .{ .from_bytes = .{ .oid = @intCast(args[0].number), .bytes = args[1].bytes } },
             .lo_get => .{ .get = .{ .oid = @intCast(args[0].number) } },
             .lo_get_fragment => .{ .get = .{ .oid = @intCast(args[0].number), .offset = args[1].number, .count = @intCast(args[2].number) } },
@@ -181,16 +182,18 @@ pub fn argumentNumber(oid: u32, data: []const u8) types.Error!i64 {
 pub fn parseSql(source: []const u8) types.Error!?SqlCall {
     const lexer = @import("lexer.sig");
     var tokens: lexer.Tokenizer = .{ .source = source, .text_limit = source.len };
-    if (!tokenName(try tokens.next(), source, "select")) return null;
-    var word = try tokens.next();
+    // Text the scanner rejects before the call's `(` is not a call: the
+    // statement parser reports it, with its message and position.
+    if (!tokenName(tokens.next() catch return null, source, "select")) return null;
+    var word = tokens.next() catch return null;
     if (word.kind != .word and word.kind != .quoted_word) return null;
     const spelling = word.raw(source);
     if (spelling.len == 0 or ((spelling[0] | 0x20) != 'l' and (spelling[0] | 0x20) != 'p')) return null;
-    var token = try tokens.next();
+    var token = tokens.next() catch return null;
     if (token.symbol == .dot) {
         if (!tokenName(word, source, "pg_catalog")) return null;
-        word = try tokens.next();
-        token = try tokens.next();
+        word = tokens.next() catch return null;
+        token = tokens.next() catch return null;
     }
     if (token.symbol != .lparen) return null;
     var selected: ?Function = null;

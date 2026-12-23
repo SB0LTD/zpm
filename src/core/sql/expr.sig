@@ -9,6 +9,7 @@
 //! tree, whose depth the parser limits to Config.expr_depth.
 const std = @import("std");
 const types = @import("types.sig");
+const polymorphic = @import("polymorphic.sig");
 const lexer = @import("lexer.sig");
 const interval_text = @import("interval_text.sig");
 const catalog = @import("catalog.sig");
@@ -33,10 +34,13 @@ const geometric = @import("geometric.sig");
 const xml_module = @import("xml.sig");
 const xml_eval = @import("xml_eval.sig");
 const json_eval = @import("json_eval.sig");
+const json_sets = @import("json_sets.sig");
 const regex_eval = @import("regex_eval.sig");
 const regex = @import("regex.sig");
+const text_search_dict = @import("text_search_dict.sig");
 const unicode_case = @import("unicode_case.sig");
 const flat_record = @import("flat_record.sig");
+const encoding_module = @import("encoding.sig");
 const Error = types.Error;
 const none = ast.none;
 
@@ -228,7 +232,7 @@ pub fn likeEscape(text: []const u8, pattern: []const u8, escape: []const u8, ins
 
 /// `ascii`: ILIKE under the C ctype of a "C", "POSIX" or ucs_basic
 /// collation (B11 wave 6): lower() leaves non-ASCII characters alone.
-fn likeMatch(text: []const u8, pattern: []const u8, escape: []const u8, insensitive: bool, ascii: bool, control: ?*types.ExecutionControl) Error!bool {
+pub fn likeMatch(text: []const u8, pattern: []const u8, escape: []const u8, insensitive: bool, ascii: bool, control: ?*types.ExecutionControl) Error!bool {
     var t: usize = 0;
     var p: usize = 0;
     var star_p: ?usize = null;
@@ -309,6 +313,9 @@ pub fn Eval(comptime config: types.Config) type {
         pub const Hook = struct {
             ptr: *anyopaque,
             run: *const fn (ptr: *anyopaque, ctx: *const Context, id: u16) Error!V.Cell,
+            /// The name of visible column `index` of FROM item plan `plan`
+            /// (a whole-row record's field names); null: none.
+            column_name: ?*const fn (ptr: *anyopaque, plan: u16, index: usize) ?[]const u8 = null,
         };
 
         pub const Context = struct {
@@ -318,6 +325,16 @@ pub fn Eval(comptime config: types.Config) type {
             /// the table's column_count cells (not a config.columns array).
             row: ?[*]const V.Cell = null,
             grouping_mask:u64=0,
+            /// RETURNING: the OID of the relation the row was written to
+            /// (a partition through its root), for tableoid; 0: bound.
+            row_tableoid: u32 = 0,
+            /// RETURNING of a row an UPDATE moved to another partition: the
+            /// partition its OLD image was in (relation 1); 0: row_tableoid.
+            old_tableoid: u32 = 0,
+            /// The row an INSERT / UPDATE is building: its per-column value
+            /// expressions (none: not written), for the failing row's
+            /// description (round 16, security lane).
+            modified_columns: ?*const [config.columns]u16 = null,
             session: *const Session = &value_module.default_session,
             /// General engine: one row per FROM item plus the grouped row
             /// (ast.groupRelation); null is a NULL-extended row.
@@ -334,6 +351,9 @@ pub fn Eval(comptime config: types.Config) type {
             /// The value a chain has reached, read by the chain_carry leaf
             /// its next run starts from (evalChain).
             carry: ?*const V.Cell = null,
+            /// A planning-time probe (binder planningEvalContext): what it
+            /// computes may be thrown away, so it sends no NOTICE.
+            planning: bool = false,
         };
 
         /// A set-returning call node and its value for the current row.
@@ -388,6 +408,7 @@ pub fn Eval(comptime config: types.Config) type {
                 count += 1;
             }
             var out: V.Cell = .null_value;
+            if (n.symmetric) notePolymorphic(&ctx.pool.nodes, hook, n);
             if (n.c != none) {
                 // An inlined SQL body (B11 wave 4): its plan runs as a
                 // correlated scalar subquery over the arguments' frame.
@@ -410,6 +431,21 @@ pub fn Eval(comptime config: types.Config) type {
                 try call(hook.ptr, @intCast(n.integer), &args, count, defaulted, &out);
             } else try hook.call(hook.ptr, @intCast(n.integer), &args, count, &out);
             return out;
+        }
+
+        /// Tells the routine hook the resolved argument types of a
+        /// polymorphic call (Node.symmetric, set by the binder) before it
+        /// runs (round 2, routines lane).
+        pub fn notePolymorphic(nodes: anytype, hook: anytype, n: *const ast.Node) void {
+            const note = hook.polymorphic orelse return;
+            var arg_types: [config.routine_args]polymorphic.Arg = @splat(.{});
+            var count: usize = 0;
+            var item = n.b;
+            while (item != none and count < arg_types.len) : (item = nodes[item].next) {
+                arg_types[count] = polymorphic.known(nodes[item].ty, nodes[item].typmod);
+                count += 1;
+            }
+            note(hook.ptr, @intCast(n.integer), &arg_types, count);
         }
 
         // ---- host functions (value.HostFunctionHook) ------------------------
@@ -708,7 +744,82 @@ pub fn Eval(comptime config: types.Config) type {
             return Acl.catalogDefaults(name, privileges, public, ctx.session.value_bytes);
         }
 
+        /// enum_first / enum_last / enum_range (enum.c): the type's values
+        /// in sort order; each value returned must be safe to use (a label
+        /// this transaction added to an older type is 55P04).
+        fn enumFunction(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
+            const hook = ctx.session.domains orelse return error.UnsupportedStatement;
+            const list = hook.enum_keys orelse return error.UnsupportedStatement;
+            const type_oid: u32 = @intCast(n.integer);
+            var keys: [2048]u64 = undefined;
+            const count = try list(hook.ptr, type_oid, &keys);
+            // Bounds of enum_range(lower, upper): NULL is open.
+            var lower: ?u64 = null;
+            var upper: ?u64 = null;
+            if (n.func == .enum_range and n.b != none and node(ctx, n.b).next != none) {
+                const bounds = [2]u16{ n.b, node(ctx, n.b).next };
+                for (bounds, 0..) |id, at| {
+                    const value = try eval(ctx, id);
+                    const key: ?u64 = switch (value) {
+                        .null_value => null,
+                        .enum_value => |enum_value| enum_value.key,
+                        .text => |text| try hook.enum_key(hook.ptr, type_oid, text.slice()),
+                        else => return error.TypeMismatch,
+                    };
+                    if (at == 0) lower = key else upper = key;
+                }
+            }
+            var first: usize = 0;
+            var end: usize = count;
+            if (lower) |key| {
+                while (first < count and keys[first] < key) first += 1;
+            }
+            if (upper) |key| {
+                end = first;
+                while (end < count and keys[end] <= key) end += 1;
+            }
+            const Safe = struct {
+                fn check(h: *const value_module.DomainHook, oid: u32, key: u64) Error!void {
+                    var label: [256]u8 = undefined;
+                    const used = try h.enum_label(h.ptr, oid, key, &label);
+                    _ = try h.enum_key(h.ptr, oid, label[0..used]);
+                }
+            };
+            switch (n.func) {
+                .enum_first, .enum_last => {
+                    if (count == 0) return .null_value;
+                    const key = if (n.func == .enum_first) keys[0] else keys[count - 1];
+                    try Safe.check(hook, type_oid, key);
+                    return .{ .enum_value = .{ .type_oid = type_oid, .key = key } };
+                },
+                else => {
+                    const total = if (end > first) end - first else 0;
+                    var result: V.Text = .{};
+                    var writer = try V.Arrays.Writer.begin(&result, &.{
+                        .element = .enum_value, .ndim = if (total == 0) 0 else 1,
+                        .dims = .{ @intCast(total), 0, 0, 0, 0, 0 },
+                    });
+                    for (keys[first..first + total]) |key| {
+                        try Safe.check(hook, type_oid, key);
+                        const cell: V.Cell = .{ .enum_value = .{ .type_oid = type_oid, .key = key } };
+                        try writer.append(&cell);
+                    }
+                    return .{ .array = result };
+                },
+            }
+        }
+
         /// Discovery functions and regclass/regtype conversions (design Ã‚Â§4.10).
+        /// current_schema without the catalog hook (a detached read): the
+        /// path's first built-in schema, as the session classified it.
+        fn firstPathSchema(ctx: *const Context) Error!V.Cell {
+            return switch (ctx.session.path_first) {
+                .public => textCell("public"),
+                .pg_catalog => textCell("pg_catalog"),
+                .none => .null_value,
+            };
+        }
+
         fn currentSchemas(ctx: *const Context, implicit: bool) Error!V.Cell {
             const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
             const read = hook.schema_path orelse return error.UnsupportedStatement;
@@ -728,9 +839,76 @@ pub fn Eval(comptime config: types.Config) type {
 
         const encoding_names = catalog.encoding_names;
 
+        /// satisfies_hash_partition(parent, modulus, remainder, VARIADIC
+        /// "any") (partbounds.c): NULL parent, modulus, remainder or
+        /// VARIADIC array is false; the modulus and remainder are checked
+        /// before the parent is opened; the database checks the key.
+        fn satisfiesHashPartition(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
+            const parent = try eval(ctx, n.b);
+            const modulus_id = node(ctx, n.b).next;
+            const modulus = try eval(ctx, modulus_id);
+            const remainder_id = node(ctx, modulus_id).next;
+            const remainder = try eval(ctx, remainder_id);
+            if (parent == .null_value or modulus == .null_value or remainder == .null_value) return .{ .boolean = false };
+            const problem: ?[]const u8 = if (modulus.integer <= 0)
+                "modulus for hash partition must be an integer value greater than zero"
+            else if (remainder.integer < 0)
+                "remainder for hash partition must be an integer value greater than or equal to zero"
+            else if (remainder.integer >= modulus.integer)
+                "remainder for hash partition must be less than modulus"
+            else
+                null;
+            if (problem) |text| {
+                if (ctx.session.report) |report| _ = report.begin(error.InvalidParameterValue).message("{s}", .{text});
+                return error.InvalidParameterValue;
+            }
+            const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+            const satisfies = hook.hash_partition_satisfies orelse return error.UnsupportedStatement;
+            const oid: u32 = if (parent.integer < 0 or parent.integer > 0xffffffff) 0 else @intCast(parent.integer);
+            var keys: [64]V.Cell = undefined;
+            var key_types: [64]ast.Type = undefined;
+            var count: usize = 0;
+            const variadic = n.integer & functions_builtin.variadic_flag != 0;
+            var item = node(ctx, remainder_id).next;
+            if (variadic) {
+                const array_cell = try eval(ctx, item);
+                if (array_cell == .null_value) return .{ .boolean = false };
+                const bytes = array_cell.array.slice();
+                const element = types.typeOfData(V.Arrays.shape(bytes).element);
+                var reader = V.Arrays.Reader.init(bytes);
+                var cell: V.Cell = undefined;
+                while (reader.next(&cell)) {
+                    if (count == keys.len) return error.ProgramLimitExceeded;
+                    keys[count] = cell;
+                    key_types[count] = element;
+                    count += 1;
+                }
+                // An empty array still names its element type.
+                if (count == 0) key_types[0] = element;
+            } else {
+                while (item != none) : (item = node(ctx, item).next) {
+                    if (count == keys.len) return error.ProgramLimitExceeded;
+                    keys[count] = try eval(ctx, item);
+                    key_types[count] = node(ctx, item).ty;
+                    count += 1;
+                }
+            }
+            return .{ .boolean = try satisfies(hook.ptr, oid, modulus.integer, remainder.integer, @ptrCast(&keys), key_types[0..count], variadic) };
+        }
+
+        /// `name(modifiers)`: the name before the modifiers.
+        fn modifiedTypeName(text: []const u8) ?[]const u8 {
+            const trimmed = std.mem.trim(u8, text, " \t\r\n");
+            const open = std.mem.indexOfScalar(u8, trimmed, '(') orelse return null;
+            if (trimmed.len == 0 or trimmed[trimmed.len - 1] != ')' or open == 0) return null;
+            return std.mem.trim(u8, trimmed[0..open], " \t\r\n");
+        }
+
         fn catalogValue(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
             switch (n.func) {
                 .current_database => return textCell(ctx.session.database),
+                // Read at bind time (binder regTypmodCall).
+                .to_regtypemod => return if (n.planned_null) .null_value else .{ .integer = n.integer },
                 .version => return switch (ctx.session.postgres_version_num) {
                     160000 => textCell(if (config.product.len == 0) catalog.pg16_version_text else comptime catalog.productVersionText(config.product, "16.0")),
                     180007 => textCell(if (config.product.len == 0) catalog.version_text else comptime catalog.productVersionText(config.product, catalog.server_version)),
@@ -738,8 +916,8 @@ pub fn Eval(comptime config: types.Config) type {
                 },
                 // The first schema of the search path (ddl-dml, wave 4).
                 .current_schema => {
-                    const hook = ctx.session.sequences orelse return if (ctx.session.public_schema_on_path) textCell("public") else .null_value;
-                    const read = hook.schema_path orelse return if (ctx.session.public_schema_on_path) textCell("public") else .null_value;
+                    const hook = ctx.session.sequences orelse return firstPathSchema(ctx);
+                    const read = hook.schema_path orelse return firstPathSchema(ctx);
                     var names: [value_module.schema_path_names][]const u8 = undefined;
                     return if (read(hook.ptr, false, &names) == 0) .null_value else textCell(names[0]);
                 },
@@ -789,18 +967,28 @@ pub fn Eval(comptime config: types.Config) type {
                     return if (visible(hook.ptr, @intCast(first.integer & 0xffff_ffff))) |found| boolCell(found) else .null_value;
                 },
                 .to_regtype, .regtype_in => {
+                    if (n.func == .regtype_in) try value_module.regtypeNameCheck(ctx.session, first.text.slice());
                     if (types.typeByName(first.text.slice())) |data_type| return .{ .integer = types.typeOid(data_type) };
+                    // A built-in name with type modifiers (`varchar(32)`):
+                    // parseTypeString's type, without the typmod.
+                    if (modifiedTypeName(first.text.slice())) |base| if (types.typeByName(base)) |data_type| return .{ .integer = types.typeOid(data_type) };
                     // A user type (composite lane).
                     if (ctx.session.sequences) |hook| if (hook.type_oid) |lookup| {
-                        const found = lookup(hook.ptr, first.text.slice()) catch |err| {
+                        const found = lookup(hook.ptr, first.text.slice()) catch |err| blk: {
                             if (n.func == .to_regtype) return .null_value;
-                            return err;
+                            // Not a user type: the catalog-only names and
+                            // typenameTypeId's message below.
+                            if (err != error.UndefinedObject) return err;
+                            break :blk null;
                         };
                         if (found) |oid| return .{ .integer = oid };
                     };
                     // Catalog-only types (regclass, regnamespace, regrole, ...).
                     if (types.regtypeInput(first.text.slice())) |oid| return .{ .integer = oid } else |_| {}
                     if (n.func == .to_regtype) return .null_value;
+                    if (ctx.session.report) |report| {
+                        if (!report.active) _ = report.begin(error.UndefinedObject).message("type \"{s}\" does not exist", .{std.mem.trim(u8, first.text.slice(), " \t\r\n")});
+                    }
                     return error.UndefinedObject;
                 },
                 .to_regproc => {
@@ -809,7 +997,7 @@ pub fn Eval(comptime config: types.Config) type {
                 },
                 .to_regclass, .regclass_in => {
                     const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
-                    const oid = try hook.call(hook.ptr, .regclass, first.text.slice(), 0, 0, n.func == .regclass_in);
+                    const oid = try hook.call(hook.ptr, .regclass, first.text.slice(), 0, @intFromBool(n.func == .regclass_in and n.boolean), n.func == .regclass_in);
                     if (oid < 0) return .null_value;
                     return .{ .integer = oid };
                 },
@@ -820,12 +1008,16 @@ pub fn Eval(comptime config: types.Config) type {
                     return .{ .integer = oid };
                 },
                 .regtype_out => {
+                    // InvalidOid prints as "-" (regtypeout).
+                    if (first.integer == 0) return textCell("-");
                     const data_type = if (first.integer >= 0 and first.integer <= 0xffffffff) types.typeFromOid(@intCast(first.integer)) else null;
                     if (data_type != null) return formatType(first.integer, null, ctx.session.quote_all_identifiers);
                     if (first.integer >= 0 and first.integer <= 0xffffffff) if (ctx.session.sequences) |hook| if (hook.type_name) |name| {
                         var buffer: [config.text_bytes]u8 = undefined;
                         if (try name(hook.ptr, @intCast(first.integer), &buffer)) |length| return textCell(buffer[0..length]);
                     };
+                    // Catalog and pseudo types (regtypeout's format_type_be).
+                    if (first.integer > 0 and first.integer <= 0xffffffff) if (types.regtypeName(@intCast(first.integer))) |name| return textCell(name);
                     return digitsCell(first.integer);
                 },
                 .regclass_out => {
@@ -858,19 +1050,36 @@ pub fn Eval(comptime config: types.Config) type {
                     const length = try name(hook.ptr, @intCast(first.integer), &buffer) orelse return digitsCell(first.integer);
                     return textCell(buffer[0..length]);
                 },
+                .to_regoper, .to_regoperator, .to_regcollation, .regx_in => {
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    const lookup = hook.reg_lookup orelse return error.UnsupportedStatement;
+                    const reg: ast.Reg = switch (n.func) { .to_regoper => .regoper, .to_regoperator => .regoperator, .to_regcollation => .regcollation, else => n.reg };
+                    const oid = try lookup(hook.ptr, @intFromEnum(reg), first.text.slice(), n.func == .regx_in) orelse return .null_value;
+                    return .{ .integer = oid };
+                },
+                .regx_out => {
+                    const reg: ast.Reg = @enumFromInt(@as(u8, @intCast(n.integer)));
+                    if (first.integer == 0) return textCell(if (reg == .regoper or reg == .regoperator) "0" else "-");
+                    if (first.integer < 0 or first.integer > 0xffffffff) return digitsCell(first.integer);
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    const name = hook.reg_name orelse return error.UnsupportedStatement;
+                    var buffer: [config.text_bytes]u8 = undefined;
+                    const length = try name(hook.ptr, @intFromEnum(reg), @intCast(first.integer), &buffer) orelse return digitsCell(first.integer);
+                    return textCell(buffer[0..length]);
+                },
                 .to_regrole, .regrole_in => {
                     const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
-                    const lookup = hook.role_lookup orelse return error.UnsupportedStatement;
-                    const oid = try lookup(hook.ptr, first.text.slice(), n.func == .regrole_in) orelse return .null_value;
+                    const lookup = hook.reg_lookup orelse return error.UnsupportedStatement;
+                    const oid = try lookup(hook.ptr, @intFromEnum(ast.Reg.regrole), first.text.slice(), n.func == .regrole_in) orelse return .null_value;
                     return .{ .integer = oid };
                 },
                 .regrole_out => {
                     if (first.integer == 0) return textCell("-");
                     const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
-                    const name = hook.role_name orelse return error.UnsupportedStatement;
+                    const name = hook.reg_name orelse return error.UnsupportedStatement;
                     var buffer: [config.text_bytes]u8 = undefined;
                     if (first.integer < 0 or first.integer > 0xffffffff) return digitsCell(first.integer);
-                    const length = try name(hook.ptr, @intCast(first.integer), &buffer) orelse return digitsCell(first.integer);
+                    const length = try name(hook.ptr, @intFromEnum(ast.Reg.regrole), @intCast(first.integer), &buffer) orelse return digitsCell(first.integer);
                     return textCell(buffer[0..length]);
                 },
                 .regnamespace_out => {
@@ -940,12 +1149,36 @@ pub fn Eval(comptime config: types.Config) type {
                     }
                     return renderCatalogDefinition(hook.ptr, definition, @intCast(first.integer), pretty.boolean, ctx.session.value_bytes);
                 },
-                .pg_get_statisticsobjdef_columns, .pg_get_partkeydef => {
+                .pg_partition_root => {
                     const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
-                    const render = if (n.func == .pg_get_partkeydef) hook.partition_key_definition else hook.statistics_columns;
+                    const lookup = hook.partition_ancestors orelse return error.UnsupportedStatement;
+                    if (first.integer < 0 or first.integer > 0xffffffff) return .null_value;
+                    var ancestors: [config.tables]u32 = undefined;
+                    const count = try lookup(hook.ptr, @intCast(first.integer), &ancestors);
+                    if (count == 0) return .null_value;
+                    return .{ .integer = ancestors[count - 1] };
+                },
+                .pg_get_statisticsobjdef_columns, .pg_get_partkeydef, .pg_get_partition_constraintdef => {
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    const render = switch (n.func) {
+                        .pg_get_partkeydef => hook.partition_key_definition,
+                        .pg_get_partition_constraintdef => hook.partition_constraint_definition,
+                        else => hook.statistics_columns,
+                    };
                     const definition = render orelse return error.UnsupportedStatement;
                     var buffer: [config.text_bytes]u8 = undefined;
-                    const length = try definition(hook.ptr, @intCast(first.integer), &buffer) orelse return .null_value;
+                    const oid: u32 = @intCast(first.integer);
+                    const length = (definition(hook.ptr, oid, &buffer) catch |err| {
+                        // Wider than a text cell: the statement's value
+                        // region, 54000 only beyond it.
+                        if (err != error.TextCapacity) return err;
+                        const region = ctx.session.value_bytes orelse return err;
+                        const available = region.available();
+                        const used = (definition(hook.ptr, oid, available) catch |wide_err|
+                            return if (wide_err == error.TextCapacity) error.WorkspaceCapacity else wide_err) orelse return .null_value;
+                        region.used += used;
+                        return .{ .text = V.Text.fromValueBytes(available[0..used]) };
+                    }) orelse return .null_value;
                     return textCell(buffer[0..length]);
                 },
                 .pg_relation_is_publishable => {
@@ -1095,6 +1328,9 @@ pub fn Eval(comptime config: types.Config) type {
             const names = [_][]const u8{ "pg_class", "pg_namespace", "pg_authid", "pg_foreign_data_wrapper", "pg_foreign_server", "pg_publication", "pg_policy", "pg_largeobject", "pg_collation" };
             const oids = [_]u32{ 1259, 2615, 1260, 2328, 1417, 6104, 3256, 2613, 3456 };
             for (names, oids) |known, oid| if (types.same(known, name)) return oid;
+            // obj_description's subquery: any pg_catalog relation by name
+            // (pg_proc, pg_type, pg_am, pg_operator, ...).
+            for (catalog.bootstrap_relations) |relation| if (types.same(@tagName(relation.view), name)) return relation.oid;
             return null;
         }
 
@@ -1185,8 +1421,8 @@ pub fn Eval(comptime config: types.Config) type {
                     const reply = try hook.call(hook.ptr, .recovery_status, "", "", 0, 0, 0, &out.bytes);
                     return .{ .boolean = reply.integer != 0 };
                 },
-                .pg_backend_pid => {
-                    const reply = try hook.call(hook.ptr, .backend_pid, "", "", 0, 0, 0, &out.bytes);
+                .pg_backend_pid, .pg_trigger_depth => {
+                    const reply = try hook.call(hook.ptr, if (n.func == .pg_trigger_depth) .trigger_depth else .backend_pid, "", "", 0, 0, 0, &out.bytes);
                     return .{ .integer = reply.integer };
                 },
                 .pg_cancel_backend, .pg_terminate_backend => {
@@ -1229,8 +1465,17 @@ pub fn Eval(comptime config: types.Config) type {
                 },
                 // void results (B11 wave 4): the empty text of void_out.
                 .pg_notify => {
-                    if (args[0] == .null_value) return error.InvalidParameterValue;
+                    // Async_Notify's checks (a NULL channel is the empty name).
+                    const channel = if (args[0] == .null_value) "" else args[0].text.slice();
+                    if (channel.len == 0 or channel.len >= 64) {
+                        if (ctx.session.report) |report| _ = report.begin(error.InvalidParameterValue).message("{s}", .{if (channel.len == 0) "channel name cannot be empty" else "channel name too long"});
+                        return error.InvalidParameterValue;
+                    }
                     const payload = if (args[1] == .null_value) "" else args[1].text.slice();
+                    if (payload.len >= 8000) {
+                        if (ctx.session.report) |report| _ = report.begin(error.InvalidParameterValue).message("payload string too long", .{});
+                        return error.InvalidParameterValue;
+                    }
                     _ = try hook.call(hook.ptr, .notify, args[0].text.slice(), payload, 0, 0, 0, &out.bytes);
                     return .{ .text = .{} };
                 },
@@ -1317,6 +1562,14 @@ pub fn Eval(comptime config: types.Config) type {
             return Io.cast(cell, from, to, typmod, session);
         }
 
+        /// check_collation_set and friends (42P22): a collation-aware
+        /// function met two values without a collation to use.
+        fn indeterminateCollation(ctx: *const Context, comptime what: []const u8) Error {
+            if (ctx.session.report) |report| _ = report.begin(error.IndeterminateCollation).message("could not determine which collation to use for " ++ what, .{})
+                .hint("Use the COLLATE clause to set the collation explicitly.", .{});
+            return error.IndeterminateCollation;
+        }
+
         fn node(ctx: *const Context, id: u16) *const ast.Node {
             return &ctx.pool.nodes[id];
         }
@@ -1370,7 +1623,55 @@ pub fn Eval(comptime config: types.Config) type {
             return n.kind == .null_literal or (n.kind == .cast and nullConstant(ctx, n.a));
         }
 
+        /// text_pattern_cmp / bpchar_pattern_cmp: bytes in order, then the
+        /// shorter first (a bpchar without its trailing blanks).
+        fn patternOrder(a: *const V.Cell, a_ty: ast.Type, b: *const V.Cell, b_ty: ast.Type) i8 {
+            const x = patternBytes(a, a_ty);
+            const y = patternBytes(b, b_ty);
+            const common = @min(x.len, y.len);
+            for (x[0..common], y[0..common]) |p, q| if (p != q) return if (p < q) -1 else 1;
+            return if (x.len < y.len) -1 else if (x.len > y.len) 1 else 0;
+        }
+
+        fn patternBytes(cell: *const V.Cell, ty: ast.Type) []const u8 {
+            var bytes: []const u8 = switch (cell.*) {
+                .text => |*text| text.slice(),
+                .bpchar => |*text| text.slice(),
+                else => "",
+            };
+            if (ty == .bpchar or cell.* == .bpchar) {
+
+                while (bytes.len > 0 and bytes[bytes.len - 1] == ' ') bytes = bytes[0 .. bytes.len - 1];
+            }
+            return bytes;
+        }
+
+        fn patternHolds(op: ast.Op, order: i8) bool {
+            return switch (op) {
+                .pattern_lt => order < 0,
+                .pattern_le => order <= 0,
+                .pattern_gt => order > 0,
+                else => order >= 0,
+            };
+        }
+
+        /// record_eq / record_cmp over a column type without the operator.
+
+        noinline fn recordOperators(ctx: *const Context, op: ast.Op, a: []const u8, b: []const u8) Error!void {
+            const equality = op == .eq or op == .ne or op == .is_distinct or op == .is_not_distinct;
+            const missing = V.Records.missingOperator(a, b, equality) orelse return;
+            if (ctx.session.report) |report| {
+                const name = types.sqlTypeName(missing);
+                if (equality)
+                    _ = report.begin(error.UndefinedFunction).message("could not identify an equality operator for type {s}", .{name})
+                else
+                    _ = report.begin(error.UndefinedFunction).message("could not identify a comparison function for type {s}", .{name});
+            }
+            return error.UndefinedFunction;
+        }
+
         fn rowTruth(ctx: *const Context, n: *const ast.Node) Error!?bool {
+
             if (n.a != none) return null; // Strict comparison to a NULL record.
             var unknown = false;
             var item = n.b;
@@ -1400,11 +1701,16 @@ pub fn Eval(comptime config: types.Config) type {
                         const order = V.compare(left, right);
                         if (order != 0) return if (n.op == .lt or n.op == .le) order < 0 else order > 0;
                     },
+                    .pattern_lt, .pattern_le, .pattern_ge, .pattern_gt => {
+                        if (left.* == .null_value or right.* == .null_value) return null;
+                        const order = patternOrder(left, node(ctx, pair.a).ty, right, node(ctx, pair.b).ty);
+                        if (order != 0) return patternHolds(n.op, order);
+                    },
                     else => unreachable,
                 }
             }
             if (unknown) return null;
-            return switch (n.op) { .eq, .le, .ge, .is_not_distinct => true, .ne, .lt, .gt, .is_distinct => false, else => unreachable };
+            return switch (n.op) { .eq, .le, .ge, .is_not_distinct, .pattern_le, .pattern_ge => true, .ne, .lt, .gt, .is_distinct, .pattern_lt, .pattern_gt => false, else => unreachable };
         }
 
         /// Evaluates a boolean-typed expression to TRUE, FALSE or NULL.
@@ -1474,6 +1780,12 @@ pub fn Eval(comptime config: types.Config) type {
                 },
                 .binary => {
                     switch (n.op) {
+                        .pattern_lt, .pattern_le, .pattern_ge, .pattern_gt => {
+                            const left = try eval(ctx, n.a);
+                            const right = try eval(ctx, n.b);
+                            if (left == .null_value or right == .null_value) return null;
+                            return patternHolds(n.op, patternOrder(&left, node(ctx, n.a).ty, &right, node(ctx, n.b).ty));
+                        },
                         // record_image_* (records lane): binary images.
                         .image_eq, .image_ne, .image_lt, .image_le, .image_gt, .image_ge => {
                             const left = try eval(ctx, n.a);
@@ -1506,10 +1818,10 @@ pub fn Eval(comptime config: types.Config) type {
                         const subject = try eval(ctx, n.a);
                         const pattern = try eval(ctx, n.b);
                         if (subject == .null_value or pattern == .null_value) return null;
-                        if (n.input_ctype == .indeterminate) return error.IndeterminateCollation;
+                        if (n.input_ctype == .indeterminate) return indeterminateCollation(ctx, "regular expression");
                         // bpchar ~ text reads the padded value (bpcharregexeq).
                         const bytes = if (subject == .bpchar) subject.bpchar.slice() else subject.text.slice();
-                        return try regexMatch(ctx, bytes, pattern.text.slice(), .{ .icase = n.insensitive, .ascii = n.input_ctype == .c }) != n.negated;
+                        return try regexMatch(ctx, bytes, pattern.text.slice(), .{ .icase = n.insensitive, .ascii = n.input_ctype == .c, .unicode = n.input_ctype == .unicode_fast }) != n.negated;
                     }
                     if (n.op == .eq or n.op == .ne or n.op == .lt or n.op == .le or n.op == .gt or n.op == .ge or n.op == .is_distinct or n.op == .is_not_distinct) {
                         // Column operands compare in place, without a cell copy.
@@ -1519,11 +1831,15 @@ pub fn Eval(comptime config: types.Config) type {
                         const right = try operandRef(ctx, n.b, &right_value);
                         // Conflicting implicit collations (B11 wave 6): 42P22
                         // when two values meet (texteq is strict).
-                        if (n.input_ctype == .indeterminate and left.* != .null_value and right.* != .null_value) return error.IndeterminateCollation;
+                        if (n.input_ctype == .indeterminate and left.* != .null_value and right.* != .null_value) return indeterminateCollation(ctx, "string comparison");
                         // record_eq / record_cmp check the column counts and
                         // types of two record values (42804; records lane).
-                        if (left.* == .record and right.* == .record) try V.Records.comparable(left.record.slice(), right.record.slice());
+                        if (left.* == .record and right.* == .record) {
+                            try V.Records.comparable(left.record.slice(), right.record.slice());
+                            try recordOperators(ctx, n.op, left.record.slice(), right.record.slice());
+                        }
                         return compareOp(n.op, left, right);
+
                     }
                     if (n.op == .contains or n.op == .contained or n.op == .exists or n.op == .overlap or n.op == .over_left or n.op == .over_right or n.op == .adjacent or n.op == .within_eq or n.op == .contains_eq or n.op == .same or
                         ((n.op == .shift_left or n.op == .shift_right) and n.ty == .boolean))
@@ -1558,7 +1874,7 @@ pub fn Eval(comptime config: types.Config) type {
                     // expands it); NOT BETWEEN is its 3VL negation.
                     const value = try eval(ctx, n.a);
                     const low = try eval(ctx, n.b);
-                    if (n.input_ctype == .indeterminate and value != .null_value and low != .null_value) return error.IndeterminateCollation;
+                    if (n.input_ctype == .indeterminate and value != .null_value and low != .null_value) return indeterminateCollation(ctx, "string comparison");
                     const first = compareOp(.ge, &value, &low);
                     var result: ?bool = false;
                     if (first != false) {
@@ -1576,7 +1892,7 @@ pub fn Eval(comptime config: types.Config) type {
                     var item = n.b;
                     while (item != none) : (item = node(ctx, item).next) {
                         const candidate = try eval(ctx, item);
-                        if (n.input_ctype == .indeterminate and value != .null_value and candidate != .null_value) return error.IndeterminateCollation;
+                        if (n.input_ctype == .indeterminate and value != .null_value and candidate != .null_value) return indeterminateCollation(ctx, "string comparison");
                         if (compareOp(.eq, &value, &candidate)) |equal| {
                             if (equal) found = true;
                         } else saw_null = true;
@@ -1595,15 +1911,16 @@ pub fn Eval(comptime config: types.Config) type {
                     if (n.op == .regex_match) {
                         // SIMILAR TO: textregexeq(value, similar_to_escape(pattern, escape)).
                         var converted: [3 * config.text_bytes + 23]u8 = undefined;
-                        const re = try regex.similarToRegex(pattern.text.slice(), if (n.c == none) null else escape.text.slice(), &converted);
+                        const re = try regex.similarToRegexReported(pattern.text.slice(), if (n.c == none) null else escape.text.slice(), &converted, ctx.session.report);
                         if (value == .null_value) return null;
-                        if (n.input_ctype == .indeterminate) return error.IndeterminateCollation;
+                        if (n.input_ctype == .indeterminate) return indeterminateCollation(ctx, "regular expression");
                         const subject = if (value == .bpchar) value.bpchar.slice() else value.text.slice();
-                        return try regexMatch(ctx, subject, re, .{ .ascii = n.input_ctype == .c }) != n.negated;
+                        return try regexMatch(ctx, subject, re, .{ .ascii = n.input_ctype == .c, .unicode = n.input_ctype == .unicode_fast }) != n.negated;
                     }
-                    const escape_text: []const u8 = if (n.c == none) "\\" else escape.text.slice();
+                    const escape_text: []const u8 = if (n.c == none) "\\" else if (escape == .bytea) escape.bytea.slice() else escape.text.slice();
                     try validateLikeEscape(escape_text);
                     if (value == .null_value) return null;
+                    if (pattern == .bytea) return try likeMatch(value.bytea.slice(), pattern.bytea.slice(), escape_text, false, true, ctx.session.control) != n.negated;
                     if (n.input_ctype == .indeterminate) return error.IndeterminateCollation;
                     // bpchar LIKE text matches the padded value (bpcharlike).
                     const subject = if (value == .bpchar) value.bpchar.slice() else value.text.slice();
@@ -1672,7 +1989,10 @@ pub fn Eval(comptime config: types.Config) type {
                     var reader = A.Reader.init(args[1].array.slice());
                     var element: V.Cell = undefined;
                     while (reader.next(&element)) {
-                        if (element == .null_value) return error.NullValueNotAllowed;
+                        if (element == .null_value) {
+                            if (ctx.session.report) |report| _ = report.begin(error.NullValueNotAllowed).message("weight array may not contain nulls", .{});
+                            return error.NullValueNotAllowed;
+                        }
                         mask |= @as(u4, 1) << @intCast(try TS.weightCode(element.pg_internal_char));
                     }
                     try TS.editVector(args[0].tsvector.slice(), .{ .filter = mask }, &out);
@@ -1680,7 +2000,15 @@ pub fn Eval(comptime config: types.Config) type {
                 .array_to_tsvector => {
                     const total = A.textSlices(args[0].array.slice(), &list);
                     if (total > list.len) return error.ProgramLimitExceeded;
-                    try TS.vectorOfLexemes(list[0..total], &out);
+                    TS.vectorOfLexemes(list[0..total], &out) catch |err| {
+                        // array_to_tsvector's refusals (22004, 2200F).
+                        if (ctx.session.report) |report| switch (err) {
+                            error.NullValueNotAllowed => _ = report.begin(err).message("lexeme array may not contain nulls", .{}),
+                            error.ZeroLengthCharacterString => _ = report.begin(err).message("lexeme array may not contain empty strings", .{}),
+                            else => {},
+                        };
+                        return err;
+                    };
                 },
                 .tsvector_to_array => {
                     var vector: TS.Vector = .{};
@@ -1698,6 +2026,75 @@ pub fn Eval(comptime config: types.Config) type {
             return .{ .tsvector = try Io.textIn(out.slice(), ctx.session) };
         }
 
+        /// The map and dictionary catalog of a text search configuration
+        /// of the user's own; false when there is none (or no hook).
+        pub fn userTextSearchConfig(ctx: *const Context, name: []const u8, out: *text_search_dict.UserConfig) Error!bool {
+            const ts_catalog = textSearchCatalog(ctx) orelse return false;
+            if ((try ts_catalog.config(ts_catalog.ptr, name, &out.mapping)) == null) return false;
+            out.registry = .{ .catalog = ts_catalog };
+            return true;
+        }
+
+        /// The dictionaries' view of the Database (null without the hooks).
+        pub fn textSearchCatalog(ctx: *const Context) ?text_search_dict.Catalog {
+            return value_module.textSearchCatalog(ctx.session);
+        }
+
+        /// to_tsvector / to_tsquery / plainto_tsquery / phraseto_tsquery.
+        noinline fn textSearchFunction(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
+            if (n.func == .to_tsvector and n.integer & 6 != 0) return jsonToVector(ctx, n);
+            const TS = Io.TextSearch;
+            // One argument: default_text_search_config.
+            const default_config = n.integer & 1 != 0;
+            const config_cell = if (default_config) V.Cell{ .text = .{} } else try eval(ctx, n.b);
+            const input = try eval(ctx, if (default_config) n.b else ctx.pool.nodes[n.b].next);
+            if (config_cell == .null_value or input == .null_value) return .null_value;
+            const text = input.text.slice();
+            const ts_config = if (default_config) defaultTextSearch(ctx) else TS.configByName(config_cell.text.slice()) catch |err| {
+                if (err != error.UndefinedObject) return err;
+                // A configuration of the user's own (types lane round 5).
+                var user: text_search_dict.UserConfig = undefined;
+                if (!try userTextSearchConfig(ctx, config_cell.text.slice(), &user)) return err;
+                var out: TS.Out = .{};
+                switch (n.func) {
+                    .to_tsvector => {
+                        try TS.toVectorUser(text, &user, &out, ctx.session.control);
+                        return .{ .tsvector = try Io.textIn(out.slice(), ctx.session) };
+                    },
+                    .to_tsquery => textSearchNotice(ctx, try TS.toQueryUser(text, .to, &user, &out), text),
+                    .plainto_tsquery => textSearchNotice(ctx, try TS.toQueryUser(text, .plain, &user, &out), text),
+                    else => textSearchNotice(ctx, try TS.toQueryUser(text, .phrase, &user, &out), text),
+                }
+                return .{ .tsquery = try Io.textIn(out.slice(), ctx.session) };
+            };
+            var out: TS.Out = .{};
+            switch (n.func) {
+                .to_tsvector => {
+                    try TS.toVector(text, ts_config, &out, ctx.session.control);
+                    return .{ .tsvector = try Io.textIn(out.slice(), ctx.session) };
+                },
+                .to_tsquery => textSearchNotice(ctx, try TS.toQuery(text, .to, ts_config, &out), text),
+                .plainto_tsquery => textSearchNotice(ctx, try TS.toQuery(text, .plain, ts_config, &out), text),
+                else => textSearchNotice(ctx, try TS.toQuery(text, .phrase, ts_config, &out), text),
+            }
+            return .{ .tsquery = try Io.textIn(out.slice(), ctx.session) };
+        }
+
+        /// parse_tsquery's nuisance NOTICEs (tsquery.c, tsquery_cleanup.c)
+        /// for a query built from `text`, sent through the engine.
+        pub fn textSearchNotice(ctx: *const Context, lexemes: Io.TextSearch.QueryLexemes, text: []const u8) void {
+            if (ctx.planning) return;
+            const hook = ctx.session.engine orelse return;
+            var buffer: [1024]u8 = undefined;
+            const message = switch (lexemes) {
+                .some => return,
+                .none => std.fmt.bufPrint(&buffer, "text-search query doesn't contain lexemes: \"{s}\"", .{text[0..@min(text.len, 960)]}) catch return,
+                .stop_words => "text-search query contains only stop words or doesn't contain lexemes, ignored",
+            };
+            var empty: [0]u8 = undefined;
+            _ = hook.call(hook.ptr, .notice, message, "", 0, 0, 0, &empty) catch {};
+        }
+
         fn defaultTextSearch(ctx: *const Context) Io.TextSearch.Configuration {
             return if (ctx.session.text_search_config == 0) .simple else .english;
         }
@@ -1711,15 +2108,15 @@ pub fn Eval(comptime config: types.Config) type {
             try TS.toVector(left.text.slice(), ts_config, &vector, ctx.session.control);
             if (!plain) return TS.matches(vector.slice(), right.tsquery.slice(), ctx.session.control);
             var query: TS.Out = .{};
-            try TS.toQuery(right.text.slice(), .plain, ts_config, &query);
+            _ = try TS.toQuery(right.text.slice(), .plain, ts_config, &query);
             return TS.matches(vector.slice(), query.slice(), ctx.session.control);
         }
 
         /// Compiles `pattern` (an ARE under `flags`) and searches `subject`;
         /// every text position of the simulation is a checkpoint.
-        fn regexMatch(ctx: *const Context, subject: []const u8, pattern: []const u8, flags: regex.Flags) Error!bool {
+        pub fn regexMatch(ctx: *const Context, subject: []const u8, pattern: []const u8, flags: regex.Flags) Error!bool {
             var program: regex.Matcher(config.regex_states, config.text_bytes) = .{};
-            try program.compile(pattern, flags, config.expr_depth);
+            try program.compileReported(pattern, flags, config.expr_depth, ctx.session.report);
             return program.search(subject, ctx.session.control);
         }
 
@@ -1817,7 +2214,7 @@ pub fn Eval(comptime config: types.Config) type {
                     const right = try evalRef(ctx, n.b, &right_value);
                     if (left.* == .null_value or right.* == .null_value) return .null_value;
                     if (left.* == .integer and right.* == .integer and value_module.integral(n.ty))
-                        return .{ .integer = try arithmetic(n.op, n.ty, left.integer, right.integer) };
+                        return .{ .integer = arithmetic(n.op, n.ty, left.integer, right.integer) catch |err| return integerFailure(ctx, err, n.ty) };
                     if (n.ty == .interval and (n.op == .mul or n.op == .div)) {
                         const span = if (left.* == .interval) left.interval else right.interval;
                         const factor = if (left.* == .interval) right.float8 else left.float8;
@@ -1827,10 +2224,17 @@ pub fn Eval(comptime config: types.Config) type {
 
         }
 
+        /// int2/int4/int8 arithmetic overflow: `smallint out of range`
+        /// and its kin (division by zero keeps its own message).
+        noinline fn integerFailure(ctx: *const Context, err: Error, ty: ast.Type) Error {
+            if (err != error.IntegerOverflow and err != error.NumericValueOutOfRange) return err;
+            return Io.integerRangeFailure(ctx.session, err, ty);
+        }
+
         fn evalBinaryGeneral(ctx: *const Context, n: *const ast.Node, id: u16) Error!V.Cell {
             switch (n.op) {
                 .eq, .ne, .lt, .le, .gt, .ge, .is_distinct, .is_not_distinct, .contains, .contained, .exists, .overlap, .over_left, .over_right, .adjacent, .within_eq, .contains_eq, .same, .regex_match, .text_match => return boolCell(try truth(ctx, id)),
-                .image_eq, .image_ne, .image_lt, .image_le, .image_gt, .image_ge => return boolCell(try truth(ctx, id)),
+                .image_eq, .image_ne, .image_lt, .image_le, .image_gt, .image_ge, .pattern_lt, .pattern_le, .pattern_ge, .pattern_gt => return boolCell(try truth(ctx, id)),
                 .distance => {
                     const left = try eval(ctx, n.a);
                     const right = try eval(ctx, n.b);
@@ -1891,7 +2295,7 @@ pub fn Eval(comptime config: types.Config) type {
                         var out: J.Buffer = .{};
                         if (Io.spillRegion(ctx.session)) |region| out.wide = region.available();
                         const selector: J.JsonSelector = if (right == .integer) .{ .index = right.integer } else .{ .field = right.text.slice() };
-                        if (!try J.extractJsonControlled(left.text.slice(), selector, n.op == .arrow_text, &out, ctx.session.control)) return .null_value;
+                        if (!(J.extractJsonControlled(left.text.slice(), selector, n.op == .arrow_text, &out, ctx.session.control) catch |err| return Io.jsonOperandFailure(ctx.session, err, left.text.slice()))) return .null_value;
                         return .{ .text = try extractedJson(ctx, &out) };
                     }
                     const bytes = left.jsonb.slice();
@@ -1905,7 +2309,7 @@ pub fn Eval(comptime config: types.Config) type {
                     if (node(ctx, n.a).ty == .json) {
                         var out: J.Buffer = .{};
                         if (Io.spillRegion(ctx.session)) |region| out.wide = region.available();
-                        if (!try J.extractJsonControlled(left.text.slice(), .{ .path = right.text.slice() }, n.op == .path_text, &out, ctx.session.control)) return .null_value;
+                        if (!(J.extractJsonControlled(left.text.slice(), .{ .path = right.text.slice() }, n.op == .path_text, &out, ctx.session.control) catch |err| return Io.jsonOperandFailure(ctx.session, err, left.text.slice()))) return .null_value;
                         return .{ .text = try extractedJson(ctx, &out) };
                     }
                     const bytes = left.jsonb.slice();
@@ -2048,8 +2452,17 @@ pub fn Eval(comptime config: types.Config) type {
                 .float8 => |value| formatting.floatToChar(value, false, template, out, report, control),
                 .numeric => |*value| blk: {
                     var digits: [2048]u8 = undefined;
-                    const text = Io.Numerics.format(value, &digits) catch |err| break :blk err;
-                    break :blk formatting.numericToChar(text, template, out, report, control);
+                    const length = Io.Numerics.formatLength(value);
+                    if (length <= digits.len) {
+                        const text = Io.Numerics.format(value, &digits) catch |err| break :blk err;
+                        break :blk formatting.numericToChar(text, template, out, report, control);
+                    }
+                    // A long value's numeric_out text (up to 147457 bytes)
+                    // sits at the end of the output space and the result is
+                    // written in front of it.
+                    if (length >= out.len) break :blk error.TextCapacity;
+                    const text = Io.Numerics.format(value, out[out.len - length ..]) catch |err| break :blk err;
+                    break :blk formatting.numericToChar(text, template, out[0 .. out.len - length], report, control);
                 },
                 else => return error.UndefinedFunction,
             } catch |err| {
@@ -2153,16 +2566,24 @@ pub fn Eval(comptime config: types.Config) type {
                 .pg_get_function_identity_arguments => .function_identity_arguments,
                 .pg_get_function_result => .function_result,
                 .pg_get_functiondef => .function_definition,
+                .pg_get_function_arg_default => .function_arg_default,
                 else => .function_sqlbody,
             };
+            // pg_get_function_arg_default's argument number.
+            var sub: i32 = 0;
+            if (n.func == .pg_get_function_arg_default) {
+                const second = try eval(ctx, node(ctx, n.b).next);
+                if (second == .null_value) return .null_value;
+                sub = @import("std").math.cast(i32, second.integer) orelse return .null_value;
+            }
             const oid = @import("std").math.cast(u32, first.integer) orelse return error.NumericValueOutOfRange;
             var buffer: [config.text_bytes]u8 = undefined;
-            const used = (get_text(hook.ptr, kind, oid, 0, 0, &buffer) catch |err| {
+            const used = (get_text(hook.ptr, kind, oid, 0, sub, &buffer) catch |err| {
                 // A definition wider than a cell goes to the value region.
                 if (err != error.TextCapacity) return err;
                 const region = ctx.session.value_bytes orelse return err;
                 const available = region.available();
-                const wide = (get_text(hook.ptr, kind, oid, 0, 0, available) catch |wide_err|
+                const wide = (get_text(hook.ptr, kind, oid, 0, sub, available) catch |wide_err|
                     return if (wide_err == error.TextCapacity) error.WorkspaceCapacity else wide_err) orelse return .null_value;
                 region.used += wide;
                 return .{ .text = V.Text.fromValueBytes(available[0..wide]) };
@@ -2190,6 +2611,49 @@ pub fn Eval(comptime config: types.Config) type {
                 try transfer.call(hooks.ptr, .export_file, oid, second.text.slice()) };
         }
 
+        /// PreventCommandIfReadOnly's message naming the large-object
+        /// function (`lo_open(INV_WRITE)` for a write open).
+        noinline fn readOnlyCall(ctx: *const Context, err: Error, n: *const ast.Node) Error {
+            if (err != error.ReadOnlyTransaction) return err;
+            const report = ctx.session.report orelse return err;
+            // The database hook cannot tell lo_creat from lo_create or
+            // lo_truncate64 from lo_truncate: the SQL name is known here.
+            if (report.active and report.err == err and n.func != .lo_creat and n.func != .lo_truncate64) return err;
+            const name: []const u8 = if (n.func == .lo_open) "lo_open(INV_WRITE)" else @tagName(n.func);
+            _ = report.begin(err).message("cannot execute {s}{s} in a read-only transaction", .{ name, if (n.func == .lo_open) "" else "()" });
+            return err;
+        }
+
+        /// lo_open ... lo_put through the database's descriptor hook.
+        fn evalLargeObjectDescriptor(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
+            var numbers: [3]i64 = .{ 0, 0, 0 };
+            var bytes: []const u8 = &.{};
+            var count: usize = 0;
+            var item = n.b;
+            while (item != ast.none) : (item = node(ctx, item).next) {
+                const value = try eval(ctx, item);
+                if (value == .null_value) return .null_value;
+                if (value == .bytea) {
+                    bytes = value.bytea.slice();
+                } else if (count < numbers.len) numbers[count] = value.integer;
+                count += 1;
+            }
+            const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+            const call = hook.large_object_function orelse return error.UnsupportedStatement;
+            const function: u32 = switch (n.func) {
+                .lo_open => 952, .lo_close => 953, .loread => 954, .lowrite => 955, .lo_lseek => 956,
+                .lo_tell => 958, .lo_lseek64 => 3170, .lo_tell64 => 3171, else => 3460,
+            };
+            if (n.func == .loread) {
+                var result: V.Cell = .{ .bytea = .{} };
+                result.bytea.len = @intCast(try call(hook.ptr, function, numbers, bytes, &result.bytea.bytes));
+                return result;
+            }
+            const value = try call(hook.ptr, function, numbers, bytes, &.{});
+            if (n.func == .lo_put) return .null_value;
+            return .{ .integer = value };
+        }
+
         fn evalLargeObject(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
             switch (n.func) {
                 .lo_truncate, .lo_truncate64 => {
@@ -2197,8 +2661,11 @@ pub fn Eval(comptime config: types.Config) type {
                     const length = try eval(ctx, node(ctx, n.b).next);
                     if (descriptor == .null_value or length == .null_value) return .null_value;
                     const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
-                    const call = hook.large_object_truncate orelse return error.UnsupportedStatement;
-                    return .{ .integer = try call(hook.ptr, @intCast(descriptor.integer), length.integer) };
+                    const call = hook.large_object_function orelse return error.UnsupportedStatement;
+                    const function: u32 = if (n.func == .lo_truncate) 1004 else 3172;
+                    const numbers: [3]i64 = .{ descriptor.integer, length.integer, 0 };
+                    var empty: [0]u8 = .{};
+                    return .{ .integer = try call(hook.ptr, function, numbers, empty[0..], empty[0..]) };
                 },
                 .lo_from_bytea, .lo_get => {
                     const a = try eval(ctx, n.b);
@@ -2222,9 +2689,18 @@ pub fn Eval(comptime config: types.Config) type {
                         if (length.integer < 0) return error.InvalidParameterValue;
                         requested = @intCast(length.integer);
                     }
-                    var result: V.Cell = .{ .bytea = .{} };
-                    result.bytea.len = try call(hook.ptr, .read, oid, offset, &.{}, &result.bytea.bytes, requested);
-                    return result;
+                    // A large object longer than a cell is out of line
+                    // (Io.Growing): lo_from_bytea(0, lo_get(loid)).
+                    var result: Io.Growing = undefined;
+                    result.init(ctx.session);
+                    result.out.len = call(hook.ptr, .read, oid, offset, &.{}, result.out.bytes, requested) catch |err| {
+                        // No room left: inline a full cell, else a full region.
+                        if (err == error.TextCapacity) result.out.full = true;
+                        return result.failure(err);
+                    };
+
+                    return .{ .bytea = try result.finish(ctx.session) };
+
                 },
                 .lo_create, .lo_creat, .lo_unlink => {
                     const arg = try eval(ctx, n.b);
@@ -2243,10 +2719,13 @@ pub fn Eval(comptime config: types.Config) type {
                 .mysql_date_add => return mysqlDateAdd(ctx, n),
                 .mysql_last_insert_id => return .{ .numeric = Io.Numerics.fromInt(@intCast(ctx.session.mysql_last_insert_id)) },
                 .grouping => {
+                    // An enclosing block's GROUPING reads its grouped row's mask.
+                    var owner=ctx;
+                    for(0..n.level) |_| owner=owner.outer orelse return error.InternalError;
                     var value:i64=0;var item=n.b;
                     while(item!=none):(item=node(ctx,item).next) {
                         const shift:u6=@intCast(n.integer-1-node(ctx,item).integer);
-                        value=value*2+@as(i64,@intCast((ctx.grouping_mask>>shift)&1));
+                        value=value*2+@as(i64,@intCast((owner.grouping_mask>>shift)&1));
                     }
                     return .{.integer=value};
                 },
@@ -2258,7 +2737,7 @@ pub fn Eval(comptime config: types.Config) type {
                         const candidate = try eval(ctx, item);
                         if (candidate == .null_value) continue;
                         if (best == .null_value) { best = candidate; continue; }
-                        if (n.input_ctype == .indeterminate) return error.IndeterminateCollation;
+                        if (n.input_ctype == .indeterminate) return indeterminateCollation(ctx, "string comparison");
                         const order = V.compare(&candidate, &best);
                         if ((n.func == .greatest and order > 0) or (n.func == .least and order < 0)) best = candidate;
                     }
@@ -2281,8 +2760,8 @@ pub fn Eval(comptime config: types.Config) type {
                         .sqrt=>blk:{if(argument.float8<0) return negativeRoot(ctx, error.InvalidArgumentForPowerFunction);break :blk @sqrt(argument.float8);},
                         .abs=>@abs(argument.float8),.ceil=>@ceil(argument.float8),.floor=>@floor(argument.float8),.trunc=>@trunc(argument.float8),
                         .sign=>if(argument.float8>0) @as(f64,1) else if(argument.float8<0) -1 else 0,else=>unreachable}};
-                    if(argument.integer==(-0x7fffffffffffffff-1)) return error.IntegerOverflow;
-                    return .{.integer=try checkRange(if(argument.integer<0) -argument.integer else argument.integer,n.ty)};
+                    if(argument.integer==(-0x7fffffffffffffff-1)) return integerFailure(ctx, error.IntegerOverflow, n.ty);
+                    return .{.integer=checkRange(if(argument.integer<0) -argument.integer else argument.integer,n.ty) catch |err| return integerFailure(ctx, err, n.ty)};
                 },
                 .round => {
                     const argument = try eval(ctx, n.b);
@@ -2290,7 +2769,13 @@ pub fn Eval(comptime config: types.Config) type {
                     const scale: V.Cell = if (scale_id == none) .{ .integer = 0 } else try eval(ctx, scale_id);
                     if (argument == .null_value or scale == .null_value) return .null_value;
                     if (n.ty == .float8) return .{ .float8 = float_text.rint(argument.float8) };
-                    return .{ .numeric = try Io.Numerics.roundIn(&argument.numeric, @intCast(scale.integer), Io.spillRegion(ctx.session)) };
+                    return .{ .numeric = Io.Numerics.roundIn(&argument.numeric, @intCast(scale.integer), Io.spillRegion(ctx.session)) catch |err| {
+                        // round_var carried past the largest weight (make_result).
+                        if (err == error.NumericValueOutOfRange) if (ctx.session.report) |report| {
+                            _ = report.begin(err).message("value overflows numeric format", .{});
+                        };
+                        return err;
+                    } };
                 },
                 .now, .transaction_timestamp, .statement_timestamp, .clock_timestamp, .current_timestamp, .current_date, .localtime, .localtimestamp, .current_time => return clockValue(ctx, n.func, n.typmod),
                 .jsonb_typeof, .jsonb_array_length => {
@@ -2310,39 +2795,24 @@ pub fn Eval(comptime config: types.Config) type {
                 },
                 .nextval, .currval, .setval, .lastval, .identity_next => return sequenceValue(ctx, n),
                 .lo_truncate, .lo_truncate64, .lo_from_bytea, .lo_get, .lo_create, .lo_creat, .lo_unlink, .lo_import, .lo_export => unreachable,
+                .lo_open, .lo_close, .loread, .lowrite, .lo_lseek, .lo_lseek64, .lo_tell, .lo_tell64, .lo_put => unreachable,
                 .current_database, .current_schema, .current_schemas, .version, .pg_encoding_to_char, .to_regtype, .to_regclass, .to_regproc, .format_type, .pg_get_expr, .regclass_in, .regtype_in, .regclass_out, .regtype_out,
                 .to_regnamespace, .regnamespace_in, .regnamespace_out, .to_regprocedure, .regprocedure_in, .regprocedure_out, .to_regrole, .regrole_in, .regrole_out,
-                .acldefault, .pg_get_userbyid, .pg_tablespace_location, .pg_table_is_visible, .pg_function_is_visible, .pg_type_is_visible, .pg_get_indexdef, .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef, .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef => return catalogValue(ctx, n),
-                .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody, .pg_get_functiondef => return functionCatalogValue(ctx, n),
-                .pg_partition_ancestors, .array_subquery => return error.UnsupportedStatement,
+                .to_regoper, .to_regoperator, .to_regcollation, .to_regtypemod, .regx_in, .regx_out,
+                .acldefault, .pg_get_userbyid, .pg_tablespace_location, .pg_table_is_visible, .pg_function_is_visible, .pg_type_is_visible, .pg_get_indexdef, .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef, .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef, .pg_partition_root, .pg_get_partition_constraintdef => return catalogValue(ctx, n),
+                .satisfies_hash_partition => return satisfiesHashPartition(ctx, n),
+                .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody, .pg_get_functiondef, .pg_get_function_arg_default => return functionCatalogValue(ctx, n),
+                .pg_partition_ancestors, .array_subquery, .json_array_subquery => return error.UnsupportedStatement,
                 .obj_description, .col_description, .shobj_description, .current_user, .session_user => return objectText(ctx, n),
                 .has_table_privilege, .has_column_privilege, .has_any_column_privilege, .has_schema_privilege,
                 .has_sequence_privilege, .has_type_privilege, .pg_has_role, .has_database_privilege, .has_function_privilege,
                 .has_language_privilege, .has_foreign_data_wrapper_privilege, .has_server_privilege, .has_tablespace_privilege,
                 .has_parameter_privilege, .has_largeobject_privilege, .row_security_active => return privilegeInquiry(ctx, n),
                 .makeaclitem => return makeAclItem(ctx, n),
-                .to_tsvector, .to_tsquery, .plainto_tsquery, .phraseto_tsquery => {
-                    if (n.func == .to_tsvector and n.integer & 6 != 0) return jsonToVector(ctx, n);
-                    const TS = Io.TextSearch;
-                    // One argument: default_text_search_config.
-                    const default_config = n.integer & 1 != 0;
-                    const config_cell = if (default_config) V.Cell{ .text = .{} } else try eval(ctx, n.b);
-                    const input = try eval(ctx, if (default_config) n.b else ctx.pool.nodes[n.b].next);
-                    if (config_cell == .null_value or input == .null_value) return .null_value;
-                    const ts_config = if (default_config) defaultTextSearch(ctx) else try TS.configByName(config_cell.text.slice());
-                    var out: TS.Out = .{};
-                    const text = input.text.slice();
-                    switch (n.func) {
-                        .to_tsvector => {
-                            try TS.toVector(text, ts_config, &out, ctx.session.control);
-                            return .{ .tsvector = try Io.textIn(out.slice(), ctx.session) };
-                        },
-                        .to_tsquery => try TS.toQuery(text, .to, ts_config, &out),
-                        .plainto_tsquery => try TS.toQuery(text, .plain, ts_config, &out),
-                        else => try TS.toQuery(text, .phrase, ts_config, &out),
-                    }
-                    return .{ .tsquery = try Io.textIn(out.slice(), ctx.session) };
-                },
+                // Its text search configuration and output buffers are large:
+                // kept out of evalFunction's frame, which nested calls
+                // (abs(abs(...))) stack once per level.
+                .to_tsvector, .to_tsquery, .plainto_tsquery, .phraseto_tsquery => return textSearchFunction(ctx, n),
                 .regexp_like => {
                     const subject = try eval(ctx, n.b);
                     const pattern = try eval(ctx, ctx.pool.nodes[n.b].next);
@@ -2350,8 +2820,8 @@ pub fn Eval(comptime config: types.Config) type {
                     const options = if (options_id != none) try eval(ctx, options_id) else V.Cell{ .text = .{} };
                     if (subject == .null_value or pattern == .null_value or options == .null_value) return .null_value;
                     if (n.input_ctype == .indeterminate) return error.IndeterminateCollation;
-                    const parsed = try regex.parseOptions(options.text.slice(), .{ .ascii = n.input_ctype == .c });
-                    if (parsed.global) return error.InvalidParameterValue;
+                    const parsed = try regex.parseOptionsReported(options.text.slice(), .{ .ascii = n.input_ctype == .c, .unicode = n.input_ctype == .unicode_fast }, "regexp_like()", ctx.session.report);
+
                     return .{ .boolean = try regexMatch(ctx, subject.text.slice(), pattern.text.slice(), parsed.flags) };
                 },
                 .similar_to_escape => {
@@ -2360,8 +2830,9 @@ pub fn Eval(comptime config: types.Config) type {
                     const escape = if (escape_id != none) try eval(ctx, escape_id) else V.Cell.null_value;
                     if (pattern == .null_value or (escape_id != none and escape == .null_value)) return .null_value;
                     var converted: [3 * config.text_bytes + 23]u8 = undefined;
-                    return textCell(try regex.similarToRegex(pattern.text.slice(), if (escape_id == none) null else escape.text.slice(), &converted));
+                    return textCell(try regex.similarToRegexReported(pattern.text.slice(), if (escape_id == none) null else escape.text.slice(), &converted, ctx.session.report));
                 },
+                .enum_first, .enum_last, .enum_range => return enumFunction(ctx, n),
                 .pg_typeof => {
                     // The argument is evaluated (its errors surface); its
                     // bound type is the result.
@@ -2372,7 +2843,11 @@ pub fn Eval(comptime config: types.Config) type {
                     // Not strict: the argument is evaluated, then its type
                     // must have collations (42804); no collation is NULL.
                     _ = try eval(ctx, n.b);
-                    if (n.integer < 0) return error.TypeMismatch;
+                    if (n.integer < 0) {
+                        const ty = ctx.pool.nodes[n.b].ty;
+                        if (ctx.session.report) |report| _ = report.begin(error.TypeMismatch).message("collations are not supported by type {s}", .{types.sqlTypeName(types.dataTypeOf(ty))});
+                        return error.TypeMismatch;
+                    }
                     if (n.integer == 0) return .null_value;
                     var buffer: [2 * 64 + 4 + 2 * 64]u8 = undefined;
                     const hook = ctx.session.engine orelse return error.UnsupportedStatement;
@@ -2395,7 +2870,7 @@ pub fn Eval(comptime config: types.Config) type {
                 .overlay, .to_hex => return builtins.Builtins(config, @This()).call(ctx, n),
                 .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2, .gcd, .lcm, .scale, .min_scale, .trim_scale,
                 .width_bucket, .sinh, .cosh, .tanh, .asinh, .acosh, .atanh, .tand, .cotd, .asind, .acosd, .atand, .atan2d, .factorial => return builtins.Builtins(config, @This()).call(ctx, n),
-                .extract, .extract_tz, .date_part, .date_part_tz, .date_trunc, .date_trunc_tz, .date_bin, .age, .age_tz, .justify_days, .justify_hours, .justify_interval, .make_date, .make_time, .make_timestamp, .make_timestamptz, .isfinite => return builtins.Builtins(config, @This()).call(ctx, n),
+                .extract, .extract_tz, .date_part, .date_part_tz, .date_trunc, .date_trunc_tz, .date_bin, .age, .age_tz, .justify_days, .justify_hours, .justify_interval, .make_date, .make_time, .make_timestamp, .make_timestamptz, .date_add, .date_subtract, .isfinite => return builtins.Builtins(config, @This()).call(ctx, n),
                 .tds_dateadd => {
                     const number = try eval(ctx, n.b);
                     const date = try eval(ctx, node(ctx, n.b).next);
@@ -2442,7 +2917,8 @@ pub fn Eval(comptime config: types.Config) type {
                 .regexp_match, .regexp_replace, .regexp_split_to_array, .regexp_count, .regexp_instr, .regexp_substr, .substring_regex, .substring_similar => return regex_eval.RegexEval(config, @This()).call(ctx, n),
                 // A set-returning call reads the value exec is expanding.
                 // Set-returning calls are expanded by Exec.projectSets.
-                .regexp_matches, .regexp_split_to_table, .jsonb_path_query, .srf_series, .srf_unnest, .srf_subscripts, .srf_expandarray, .srf_aclexplode, .json_set_call => return error.UnsupportedStatement,
+                .json_set_call => return json_sets.Rows(config, @This()).compositeValue(ctx, n),
+                .regexp_matches, .regexp_split_to_table, .jsonb_path_query, .srf_series, .srf_unnest, .srf_subscripts, .srf_expandarray, .srf_aclexplode => return error.UnsupportedStatement,
                 .json_query_function => return json_eval.JsonEval(config, @This()).queryFunction(ctx, n),
                 .json_constructor => return json_eval.JsonEval(config, @This()).constructor(ctx, n),
                 .tsvector_length, .ts_strip, .ts_setweight, .tsvector_to_array, .array_to_tsvector, .ts_delete, .ts_filter, .ts_numnode, .ts_querytree => return textSearchUtility(ctx, n),
@@ -2459,7 +2935,17 @@ pub fn Eval(comptime config: types.Config) type {
                     if (operand == .jsonb) {
                         tag = operand.jsonb.slice()[0];
                     } else {
-                        const bytes = if (operand == .bpchar) operand.bpchar.slice() else operand.text.slice();
+                        const bytes = switch (operand) {
+                            .bpchar => |*text| text.slice(),
+                            .bytea => |*text| text.slice(),
+                            else => operand.text.slice(),
+                        };
+                        // bytea is converted from UTF8 first (convert_from).
+                        if (operand == .bytea) if (encoding_module.verify(encoding_module.utf8, bytes)) |failure| {
+                            var list: [64]u8 = undefined;
+                            if (ctx.session.report) |report| _ = report.begin(error.CharacterNotInRepertoire).message("invalid byte sequence for encoding \"UTF8\": {s}", .{encoding_module.byteList(bytes[failure.at..][0..failure.len], &list)});
+                            return error.CharacterNotInRepertoire;
+                        };
                         const inspected = J.inspectJson(bytes, ctx.session.control) catch |err| switch (err) {
                             error.InvalidTextRepresentation => return .{ .boolean = n.integer & 8 != 0 },
                             else => return err,
@@ -2477,7 +2963,7 @@ pub fn Eval(comptime config: types.Config) type {
                     return .{ .boolean = holds != (n.integer & 8 != 0) };
                 },
                 .range_constructor, .range_lower, .range_upper, .isempty, .lower_inc, .upper_inc, .lower_inf, .upper_inf => return range_eval.RangeEval(config, @This()).call(ctx, n),
-                .current_setting, .set_config, .pg_try_advisory_lock, .pg_try_advisory_lock_shared, .pg_try_advisory_xact_lock, .pg_try_advisory_xact_lock_shared, .pg_advisory_unlock, .pg_advisory_unlock_shared, .pg_backend_pid, .pg_is_in_recovery, .pg_my_temp_schema, .pg_is_other_temp_schema, .pg_cancel_backend, .pg_terminate_backend => return sessionFunction(ctx, n),
+                .current_setting, .set_config, .pg_try_advisory_lock, .pg_try_advisory_lock_shared, .pg_try_advisory_xact_lock, .pg_try_advisory_xact_lock_shared, .pg_advisory_unlock, .pg_advisory_unlock_shared, .pg_backend_pid, .pg_trigger_depth, .pg_is_in_recovery, .pg_my_temp_schema, .pg_is_other_temp_schema, .pg_cancel_backend, .pg_terminate_backend => return sessionFunction(ctx, n),
                 .pg_notify, .pg_advisory_lock, .pg_advisory_lock_shared, .pg_advisory_xact_lock, .pg_advisory_xact_lock_shared, .pg_advisory_unlock_all => return sessionFunction(ctx, n),
                 .xmlparse, .xmlserialize, .xml_is_well_formed, .xml_is_well_formed_document, .xml_is_well_formed_content => {
                     const argument = try eval(ctx, n.b);
@@ -2487,8 +2973,8 @@ pub fn Eval(comptime config: types.Config) type {
                     switch (n.func) {
                         .xmlparse => {
                             const bytes = argument.text.slice();
-                            if (document and !xml_module.validDocument(bytes)) return error.InvalidXmlDocument;
-                            if (!document and !xml_module.validContent(bytes)) return error.InvalidXmlContent;
+                            if (document and !xml_module.validDocument(bytes)) return xml_eval.XmlEval(config, @This()).parseFailure(ctx, error.InvalidXmlDocument, bytes);
+                            if (!document and !xml_module.validContent(bytes)) return xml_eval.XmlEval(config, @This()).parseFailure(ctx, error.InvalidXmlContent, bytes);
                             return .{ .xml = argument.text };
                         },
                         .xmlserialize => {
@@ -2579,11 +3065,28 @@ pub fn Eval(comptime config: types.Config) type {
                 .bool_literal => .{ .boolean = n.boolean },
                 .int_literal => .{ .integer = n.integer },
                 .column => columnRef(ctx, n).*,
-                .binary => evalBinary(ctx, n, id),
-                .function => evalCallable(ctx, n),
-                else => evalCompound(ctx, n, id),
+                .binary => if (temporalResult(n.ty)) evalBinary(ctx, n, id) catch |err| temporalRange(ctx, n, err) else evalBinary(ctx, n, id),
+                .function => if (temporalResult(n.ty)) evalCallable(ctx, n) catch |err| temporalRange(ctx, n, err) else evalCallable(ctx, n),
+                else => if (temporalResult(n.ty)) evalCompound(ctx, n, id) catch |err| temporalRange(ctx, n, err) else evalCompound(ctx, n, id),
             };
         }
+
+        fn temporalResult(ty: ast.Type) bool {
+            return ty == .interval or ty == .timestamp or ty == .timestamptz;
+        }
+
+        /// A temporal result past its type's range when nothing described
+        /// it (22008): timestamp.c's "interval out of range" / "timestamp
+        /// out of range", date2timestamp's "date out of range for timestamp".
+        noinline fn temporalRange(ctx: *const Context, n: *const ast.Node, err: Error) Error {
+            if (err != error.DatetimeFieldOverflow) return err;
+            const report = ctx.session.report orelse return err;
+            if (report.describes(err)) return err;
+            const from_date = n.kind == .cast and n.a != none and node(ctx, n.a).ty == .date;
+            _ = report.begin(err).message("{s}", .{if (n.ty == .interval) "interval out of range" else if (from_date) "date out of range for timestamp" else "timestamp out of range"});
+            return err;
+        }
+
 
         /// A long chain of binary operators (ast.Func.chain): its runs in
         /// order, each starting from the value of the one before. A loop,
@@ -2615,8 +3118,9 @@ pub fn Eval(comptime config: types.Config) type {
                     .routine => return if (n.boolean) error.UnsupportedStatement else routineCall(ctx, n),
                     .routine_param => return routineValue(ctx, n),
                     .host_function => return hostCall(ctx, n),
-                    .lo_import, .lo_export => return evalLargeObjectFile(ctx, n),
-                    .lo_truncate, .lo_truncate64, .lo_from_bytea, .lo_get, .lo_create, .lo_creat, .lo_unlink => return evalLargeObject(ctx, n),
+                    .lo_import, .lo_export => return evalLargeObjectFile(ctx, n) catch |err| readOnlyCall(ctx, err, n),
+                    .lo_open, .lo_close, .loread, .lowrite, .lo_lseek, .lo_lseek64, .lo_tell, .lo_tell64, .lo_put => return evalLargeObjectDescriptor(ctx, n) catch |err| readOnlyCall(ctx, err, n),
+                    .lo_truncate, .lo_truncate64, .lo_from_bytea, .lo_get, .lo_create, .lo_creat, .lo_unlink => return evalLargeObject(ctx, n) catch |err| readOnlyCall(ctx, err, n),
                     else => {},
             }
             // Functions evaluated outside evalFunction (other modules and the
@@ -2634,7 +3138,7 @@ pub fn Eval(comptime config: types.Config) type {
                 .overlay, .to_hex, .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2,
                 .gcd, .lcm, .scale, .min_scale, .trim_scale, .width_bucket, .sinh, .cosh, .tanh, .asinh, .acosh, .atanh, .tand, .cotd, .asind, .acosd, .atand, .atan2d, .factorial,
                 .extract, .extract_tz, .date_part, .date_part_tz, .date_trunc, .date_trunc_tz, .date_bin, .age, .age_tz, .justify_days, .justify_hours, .justify_interval, .make_date,
-                .make_time, .make_timestamp, .make_timestamptz, .isfinite, .overlaps, .overlaps_tz, .to_date, .to_number, .to_timestamp, .normalize, .is_normalized => &builtins.Builtins(config, @This()).call,
+                .make_time, .make_timestamp, .make_timestamptz, .date_add, .date_subtract, .isfinite, .overlaps, .overlaps_tz, .to_date, .to_number, .to_timestamp, .normalize, .is_normalized => &builtins.Builtins(config, @This()).call,
                 .builtin_immutable, .builtin_stable, .builtin_volatile => &functions_builtin.Eval(config, @This()).call,
                 .array_constructor, .array_subscript, .array_any, .array_length, .cardinality, .array_ndims, .array_dims, .array_lower, .array_upper,
                 .array_append, .array_prepend, .array_cat, .array_to_string, .array_remove, .array_position, .array_positions, .array_replace, .trim_array, .array_fill,
@@ -2653,12 +3157,14 @@ pub fn Eval(comptime config: types.Config) type {
                 .tsvector_length, .ts_strip, .ts_setweight, .tsvector_to_array, .array_to_tsvector, .ts_delete, .ts_filter, .ts_numnode, .ts_querytree => &textSearchUtility,
                 .current_database, .current_schema, .current_schemas, .version, .pg_encoding_to_char, .to_regtype, .to_regclass, .to_regproc, .format_type, .pg_get_expr, .regclass_in, .regtype_in, .regclass_out, .regtype_out,
                 .to_regnamespace, .regnamespace_in, .regnamespace_out, .to_regprocedure, .regprocedure_in, .regprocedure_out, .to_regrole, .regrole_in, .regrole_out,
-                .acldefault, .pg_get_userbyid, .pg_tablespace_location, .pg_table_is_visible, .pg_function_is_visible, .pg_type_is_visible, .pg_get_indexdef, .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef, .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef => &catalogValue,
-                .current_setting, .set_config, .pg_try_advisory_lock, .pg_try_advisory_lock_shared, .pg_try_advisory_xact_lock, .pg_try_advisory_xact_lock_shared, .pg_advisory_unlock, .pg_advisory_unlock_shared, .pg_backend_pid, .pg_is_in_recovery, .pg_my_temp_schema, .pg_is_other_temp_schema, .pg_cancel_backend, .pg_terminate_backend,
+                .to_regoper, .to_regoperator, .to_regcollation, .to_regtypemod, .regx_in, .regx_out,
+                .acldefault, .pg_get_userbyid, .pg_tablespace_location, .pg_table_is_visible, .pg_function_is_visible, .pg_type_is_visible, .pg_get_indexdef, .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef, .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef, .pg_partition_root, .pg_get_partition_constraintdef => &catalogValue,
+                .satisfies_hash_partition => &satisfiesHashPartition,
+                .current_setting, .set_config, .pg_try_advisory_lock, .pg_try_advisory_lock_shared, .pg_try_advisory_xact_lock, .pg_try_advisory_xact_lock_shared, .pg_advisory_unlock, .pg_advisory_unlock_shared, .pg_backend_pid, .pg_trigger_depth, .pg_is_in_recovery, .pg_my_temp_schema, .pg_is_other_temp_schema, .pg_cancel_backend, .pg_terminate_backend,
                 .pg_notify, .pg_advisory_lock, .pg_advisory_lock_shared, .pg_advisory_xact_lock, .pg_advisory_xact_lock_shared, .pg_advisory_unlock_all => &sessionFunction,
                 .mysql_date_add => &mysqlDateAdd,
                 .nextval, .currval, .setval, .lastval, .identity_next => &sequenceValue,
-                .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody, .pg_get_functiondef => &functionCatalogValue,
+                .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody, .pg_get_functiondef, .pg_get_function_arg_default => &functionCatalogValue,
                 .obj_description, .col_description, .shobj_description, .current_user, .session_user => &objectText,
                 .has_table_privilege, .has_column_privilege, .has_any_column_privilege, .has_schema_privilege,
                 .has_sequence_privilege, .has_type_privilege, .pg_has_role, .has_database_privilege, .has_function_privilege,
@@ -2684,6 +3190,11 @@ pub fn Eval(comptime config: types.Config) type {
                     const owner = columnOwner(ctx, first);
                     if (!(owner.row != null and first.relation == 0) and owner.tuple[first.relation] == null) return .null_value;
                 }
+            } else if (n.star and n.a != none and node(ctx, n.a).kind == .catalog_tableoid) {
+                // A whole row of no columns: its item's tableoid reference.
+                const marker = node(ctx, n.a);
+                const owner = columnOwner(ctx, marker);
+                if (!(owner.row != null and marker.relation == 0) and owner.tuple[marker.relation] == null) return .null_value;
             }
             // A record longer than a cell is out of line (value-heap lane);
             // a field may spill while it is written (held).
@@ -2703,8 +3214,25 @@ pub fn Eval(comptime config: types.Config) type {
                 };
                 try builder.append(types.dataTypeOf(field.ty), typmod, &cell);
             }
+            // An anonymous whole row of a derived table keeps its column
+            // names (PostgreSQL's blessed row type), for row_to_json.
+            if (n.star and n.integer > 0 and n.typmod <= 0) try appendFieldNames(ctx, n, &builder);
             try Io.finishRecord(&builder, ctx.session);
             return .{ .record = out };
+        }
+
+        fn appendFieldNames(ctx: *const Context, n: *const ast.Node, builder: *V.Records.Builder) Error!void {
+            var current: ?*const Context = ctx;
+            const hook = while (current) |entry| : (current = entry.outer) {
+                if (entry.hook) |h| break h;
+            } else return;
+            const column_name = hook.column_name orelse return;
+            const plan: u16 = @intCast(n.integer - 1);
+            var count: usize = 0;
+            var item = n.b;
+            while (item != none) : (item = node(ctx, item).next) count += 1;
+            for (0..count) |index| if (column_name(hook.ptr, plan, index) == null) return;
+            for (0..count) |index| try builder.appendName(column_name(hook.ptr, plan, index).?);
         }
 
         /// A typed literal its type's input function rejects at run time
@@ -2726,7 +3254,8 @@ pub fn Eval(comptime config: types.Config) type {
         pub noinline fn inputCheck(ctx: *const Context, n: *const ast.Node, info: bool) Error!V.Cell {
             if (n.planned_null) return .null_value;
             const target = node(ctx, n.b);
-            const value = try eval(ctx, target.a);
+            // A reg type's input function call carries the value in `b`.
+            const value = try eval(ctx, if (target.kind == .function) target.b else target.a);
             if (value == .null_value) return .null_value;
             if (value != .text) return error.TypeMismatch;
             const input = value.text.slice();
@@ -2737,7 +3266,8 @@ pub fn Eval(comptime config: types.Config) type {
             const failure: ?Error = blk: {
                 if (target.kind == .cast and target.cast_type != .unknown and !target.flat_record_cast) {
                     const ty = target.cast_type;
-                    const split = target.typmod >= 0 and !types.isArray(ty) and ty != .interval and ty != .record and !types.enumType(ty);
+                    // A user base type's typmod is its OID (its input function's).
+                    const split = target.typmod >= 0 and !types.isArray(ty) and ty != .interval and ty != .record and !types.enumType(ty) and !types.userBaseType(ty);
                     const parsed = Io.parse(ty, if (split) -1 else target.typmod, input, ctx.session) catch |err| break :blk err;
                     const converted = if (split) Io.applyTypmodIn(parsed, ty, target.typmod, Io.spillRegion(ctx.session)) catch |err| {
                         typmod_failure = true;
@@ -2759,6 +3289,8 @@ pub fn Eval(comptime config: types.Config) type {
                 if (!info) return .{ .boolean = true };
                 return inputErrorRecord(ctx, &.{ .null_value, .null_value, .null_value, .null_value });
             };
+            // regtypein's grammar error (parseTypeString) is not soft yet.
+            if (err == error.Syntax and ((target.kind == .cast and target.cast_type == .regtype) or (target.kind == .function and target.func == .regtype_in))) return err;
             const state = messages.softInputState(err) orelse return err;
             var local_bytes: [512]u8 = undefined;
             var local: messages.Report = .{ .bytes = &local_bytes };
@@ -2823,6 +3355,8 @@ pub fn Eval(comptime config: types.Config) type {
                     // A single-table row (columnRef) or a joined tuple.
                     const owner = columnOwner(ctx, n);
                     const present = (owner.row != null and n.relation == 0) or owner.tuple[n.relation] != null;
+                    if (present and n.level == 0 and n.relation == 1 and ctx.old_tableoid != 0) return .{ .integer = ctx.old_tableoid };
+                    if (present and n.level == 0 and ctx.row_tableoid != 0) return .{ .integer = ctx.row_tableoid };
                     return if (present) .{ .integer = n.integer } else .null_value;
                 },
                 .scalar_subquery, .exists_subquery, .in_subquery => {
@@ -2836,7 +3370,11 @@ pub fn Eval(comptime config: types.Config) type {
                     const base = try eval(ctx, n.a);
                     if (base == .null_value) return .null_value;
                     if (base != .record) return error.TypeMismatch;
-                    const field = V.Records.field(base.record.slice(), @intCast(n.integer)) orelse return error.ColumnNotFound;
+                    // A field added to the type after the value was stored
+                    // (ADD COLUMN on a table's row type) reads as NULL.
+                    const field = V.Records.field(base.record.slice(), @intCast(n.integer)) orelse
+                        return if (n.integer >= @import("record.sig").fieldCount(base.record.slice())) .null_value else error.ColumnNotFound;
+
                     return field.cell;
                 },
                 .row_compare, .row_in => return boolCell(try truth(ctx, id)),
@@ -2848,6 +3386,7 @@ pub fn Eval(comptime config: types.Config) type {
                     if (value == .null_value) return .null_value;
                     if (n.op == .pos) return value;
                     if (n.op == .bit_not) return .{ .integer = try checkRange(~value.integer, n.ty) };
+                    if (value == .integer) return Io.negate(&value, n.ty) catch |err| return integerFailure(ctx, err, n.ty);
                     return Io.negate(&value, n.ty);
                 },
                 .binary => unreachable,
@@ -2860,7 +3399,7 @@ pub fn Eval(comptime config: types.Config) type {
                         const hit = if (n.a == none) (try truth(ctx, entry.a)) == true else blk: {
                             const candidate = try eval(ctx, entry.a);
                             // The arm's comparison collation (B11 wave 6).
-                            if (entry.input_ctype == .indeterminate and operand != .null_value and candidate != .null_value) return error.IndeterminateCollation;
+                            if (entry.input_ctype == .indeterminate and operand != .null_value and candidate != .null_value) return indeterminateCollation(ctx, "string comparison");
                             break :blk compareOp(.eq, &operand, &candidate) == true;
                         };
                         if (hit) return eval(ctx, entry.b);
@@ -2885,13 +3424,13 @@ pub fn Eval(comptime config: types.Config) type {
                         const original = try eval(ctx, conversion.a);
                         const left = try cast(original, n.ty, conversion.cast_type, conversion.typmod, ctx.session);
                         const right = try eval(ctx, n.b);
-                        if (n.input_ctype == .indeterminate and left != .null_value and right != .null_value) return error.IndeterminateCollation;
+                        if (n.input_ctype == .indeterminate and left != .null_value and right != .null_value) return indeterminateCollation(ctx, "string comparison");
                         if (compareOp(.eq, &left, &right) == true) return .null_value;
                         return original;
                     }
                     const left = try eval(ctx, n.a);
                     const right = try eval(ctx, n.b);
-                    if (n.input_ctype == .indeterminate and left != .null_value and right != .null_value) return error.IndeterminateCollation;
+                    if (n.input_ctype == .indeterminate and left != .null_value and right != .null_value) return indeterminateCollation(ctx, "string comparison");
                     if (compareOp(.eq, &left, &right) == true) return .null_value;
                     return left;
                 },
@@ -2919,8 +3458,14 @@ pub fn Eval(comptime config: types.Config) type {
                     var converted = try cast(value, node(ctx, n.a).ty, n.cast_type, n.typmod, ctx.session);
                     // int2vector / oidvector to an array (B11 wave 6).
                     const source_typmod = node(ctx, n.a).typmod;
-                    if ((source_typmod == ast.int2vector_typmod or source_typmod == ast.oidvector_typmod) and converted == .array and !converted.array.indirect())
+                    // (int2vector[] / oidvector[] are text arrays marked so.)
+                    const to_vector = (n.typmod == ast.int2vector_typmod or n.typmod == ast.oidvector_typmod) and n.cast_type != comptime types.arrayType(.text).?;
+                    if (to_vector and converted == .array) {
+                        // An array becoming an int2vector / oidvector.
+                        if (source_typmod != n.typmod) converted = try Io.toVector(&converted, n.typmod == ast.oidvector_typmod, ctx.session);
+                    } else if ((source_typmod == ast.int2vector_typmod or source_typmod == ast.oidvector_typmod) and converted == .array and !converted.array.indirect())
                         @import("array.sig").markVector(&converted.array.bytes, false);
+
                     if (n.domain_cast) try coerceToDomain(ctx, n, &converted);
                     return converted;
                 },

@@ -86,7 +86,24 @@ fn lowerByte(byte: u8) u8 {
     return if (byte >= 'A' and byte <= 'Z') byte + 32 else byte;
 }
 
+/// parse_bool: true/false, yes/no (unique prefixes), on/off (at least
+/// two letters), 1/0; null otherwise.
+fn parseBoolSetting(value: []const u8) ?bool {
+    if (value.len == 0) return null;
+    const words = [_]struct { word: []const u8, min: usize, truth: bool }{
+        .{ .word = "true", .min = 1, .truth = true },  .{ .word = "false", .min = 1, .truth = false },
+        .{ .word = "yes", .min = 1, .truth = true },   .{ .word = "no", .min = 1, .truth = false },
+        .{ .word = "on", .min = 2, .truth = true },    .{ .word = "off", .min = 2, .truth = false },
+        .{ .word = "1", .min = 1, .truth = true },     .{ .word = "0", .min = 1, .truth = false },
+    };
+    for (words) |entry| {
+        if (value.len >= entry.min and value.len <= entry.word.len and sameInsensitive(value, entry.word[0..value.len])) return entry.truth;
+    }
+    return null;
+}
+
 fn sameInsensitive(a: []const u8, b: []const u8) bool {
+
     if (a.len != b.len) return false;
     for (a, b) |x, y| if (lowerByte(x) != lowerByte(y)) return false;
     return true;
@@ -253,6 +270,8 @@ pub const ClientNotice = struct {
     context: []const u8 = "",
     /// Raised while the statement was parsed: it precedes RowDescription.
     parse_time: bool = false,
+    /// Statement position + 1 (0: none), as an error's.
+    position: u32 = 0,
 };
 
 /// The notices one session queues while a statement runs (messages lane,
@@ -272,6 +291,8 @@ pub fn NoticeQueue(comptime entries: usize, comptime capacity: usize) type {
             /// message, detail, hint, context
             spans: [4]Span = @splat(.{}),
             parse_time: bool = false,
+            position: u32 = 0,
+            after_rows: bool = false,
         };
         items: [entries]Entry = undefined,
         head: usize = 0,
@@ -313,6 +334,21 @@ pub fn NoticeQueue(comptime entries: usize, comptime capacity: usize) type {
             self.len += 1;
         }
 
+        /// The statement position of the notice queued last.
+        pub fn positionLast(self: *Self, position: u32) void {
+            if (self.len != 0) self.items[self.head + self.len - 1].position = position;
+        }
+
+        /// The notice queued last was raised after the statement's rows.
+        pub fn afterRowsLast(self: *Self) void {
+            if (self.len != 0) self.items[self.head + self.len - 1].after_rows = true;
+        }
+
+        /// Whether the oldest queued notice was raised after the rows.
+        pub fn afterRowsNext(self: *const Self) bool {
+            return self.len != 0 and self.items[self.head].after_rows;
+        }
+
         /// Whether the oldest queued notice was raised at parse time.
         pub fn parseTimeNext(self: *const Self) bool {
             return self.len != 0 and self.items[self.head].parse_time;
@@ -339,6 +375,7 @@ pub fn NoticeQueue(comptime entries: usize, comptime capacity: usize) type {
                 .hint = self.slice(entry.spans[2]),
                 .context = self.slice(entry.spans[3]),
                 .parse_time = entry.parse_time,
+                .position = entry.position,
             };
         }
 
@@ -357,6 +394,8 @@ pub fn SettingsOf(comptime Zone: type) type {
         idle_in_transaction_session_timeout_ms: u32 = 0,
         transaction_timeout_ms: u32 = 0,
         xml_document: bool = false,
+        /// standard_conforming_strings = off.
+        nonstandard_strings: bool = false,
         /// xmlbinary = hex (B11 wave 5 xml lane; base64 by default).
         xml_binary_hex: bool = false,
         client_min_messages: ClientMessageLevel = .notice,
@@ -735,6 +774,7 @@ pub fn Store(comptime Raw: type) type {
     const ExecutionControl = if (has_control) Raw.ExecutionControl else struct {};
     const ExecutionError = if (@hasDecl(Raw, "SqlError")) Raw.SqlError else anyerror;
     const has_engine_session = @hasDecl(Raw, "SessionState");
+    const has_chain_modes = @hasDecl(Raw, "ChainModes");
     const EngineSession = if (has_engine_session) Raw.SessionState else struct {};
     // Lazy transaction blocks (round 3): BEGIN's modes, the isolation level
     // type and one bit per table the block has read.
@@ -750,8 +790,9 @@ pub fn Store(comptime Raw: type) type {
     const has_read_cache = @hasDecl(Raw, "ReadResultCache") and has_engine_session;
     // Client messages (B11 wave 6): the engine's notice and error records.
     const MessageNotice = if (@hasDecl(Raw, "MessageNotice")) Raw.MessageNotice else void;
-    // A session's notices per statement (LIM-20): at least 128 and 16 KiB.
-    const Notices = NoticeQueue(@max(if (@hasDecl(Raw, "notice_entries")) Raw.notice_entries else 4, 128), @max(if (@hasDecl(Raw, "notice_bytes")) Raw.notice_bytes else 4 * notice_capacity, 16384));
+    // A session's notices per statement (LIM-20): at least 256 and 32 KiB
+    // (object_address's pg_get_object_address loop warns 205 times, 19 KB).
+    const Notices = NoticeQueue(@max(if (@hasDecl(Raw, "notice_entries")) Raw.notice_entries else 4, 256), @max(if (@hasDecl(Raw, "notice_bytes")) Raw.notice_bytes else 4 * notice_capacity, 32768));
     const PreparedWal = if (@hasDecl(Raw, "PreparedWal")) Raw.PreparedWal else void;
     return struct {
         const Self = @This();
@@ -1290,11 +1331,25 @@ pub fn Store(comptime Raw: type) type {
             postgres_version: PostgresVersion = .pg18,
             failed: bool = false,
             autocommit: bool = true,
+            /// The characteristics COMMIT / ROLLBACK AND CHAIN began the
+            /// open block with (null: the session defaults).
+            chain_modes: if (has_chain_modes) ?Raw.ChainModes else ?void = null,
             /// Transaction slot (explicit block or a parked implicit statement).
             tx: ?u16 = null,
             in_transaction: bool = false,
             simple_query_batch: ?SimpleQueryBatch = null,
             postgres_extended_implicit: bool = false,
+            /// Statements run in the open implicit extended group: from the
+            /// second on, PostgreSQL's XACT_FLAGS_PIPELINING (the group is
+            /// a transaction block to PreventInTransactionBlock, and LOCK,
+            /// SET LOCAL see one).
+            extended_statements: u32 = 0,
+            /// A detached read ran in the open extended group before any
+            /// serialized statement: PostgreSQL has set XACT_FLAGS_PIPELINING.
+            extended_detached_read: bool = false,
+            /// The running statement is its implicit group's first (run's
+            /// `outside_block` option).
+            outside_block: bool = false,
             /// Opt-in immutable autocommit SELECT route. The caller owns the
             /// context and excludes ALL storage mutations for the entire codec
             /// call, including result formatting. Never set for transaction,
@@ -1511,6 +1566,27 @@ pub fn Store(comptime Raw: type) type {
                 self.applyRoleSettings();
             }
 
+            /// A named Parse: the statement joins the session's prepared
+            /// statements (PREPARE's namespace, pg_prepared_statements).
+            pub fn registerStatement(self: *Connection, name: []const u8, source: []const u8, oids: []const u32) !void {
+                if (comptime !has_engine_session or !@hasDecl(EngineSession, "registerProtocolStatement")) return;
+                // The wire session keeps its own statements (up to its own
+                // limit, what Bind and Execute use): one the engine's
+                // catalog has no room for (Config.prepared_statements /
+                // prepared_text_bytes / prepared_bytes) still runs, it is
+                // only left out of pg_prepared_statements and EXECUTE.
+                self.engine_session.registerProtocolStatement(name, source, oids, self.store.wallNow()) catch |err| switch (err) {
+                    error.SessionCapacity => {},
+                    else => return err,
+                };
+            }
+
+            /// Close (or replacement) of a named protocol statement.
+            pub fn closeStatement(self: *Connection, name: []const u8) void {
+                if (comptime !has_engine_session or !@hasDecl(EngineSession, "dropProtocolStatement")) return;
+                self.engine_session.dropProtocolStatement(name);
+            }
+
             /// Backend pid reported with this session's NOTIFY (codec-set).
             pub fn setBackendPid(self: *Connection, pid: u32) void {
                 if (comptime has_engine_session) self.engine_session.pid = pid;
@@ -1559,7 +1635,7 @@ pub fn Store(comptime Raw: type) type {
             fn setParameter(self: *Connection, which: Parameter, local: bool, reset: bool, value: []const u8) !void {
                 if (readOnly(which)) return self.describedState(error.ObjectNotInPrerequisiteState, "55P02", "parameter \"{s}\" cannot be changed", .{canonical(which)});
                 self.applySet(which, local, reset, value) catch |err| return switch (err) {
-                    error.InvalidSettingValue => if (which == .datestyle) self.dateStyleFailure(value) else self.described(error.InvalidSettingValue, "invalid value for parameter \"{s}\": \"{s}\"", .{ canonical(which), value }),
+                    error.InvalidSettingValue => if (which == .datestyle) self.dateStyleFailure(value) else self.invalidSetting(which, value),
                     else => err,
                 };
                 // check_application_name keeps NAMEDATALEN - 1 bytes.
@@ -1591,6 +1667,9 @@ pub fn Store(comptime Raw: type) type {
                 if (comptime has_session) if (which == .xmlbinary) {
                     self.store.database.session.xml_binary_hex = self.settings.xml_binary_hex;
                 };
+                if (comptime has_session) if (which == .standard_conforming_strings) {
+                    self.store.database.session.nonstandard_strings = self.settings.nonstandard_strings;
+                };
             }
 
             pub const CopyInfo = Raw.CopyInfo;
@@ -1603,14 +1682,22 @@ pub fn Store(comptime Raw: type) type {
                 return &reported_parameters;
             }
 
+            /// standard_conforming_strings: how '...' scans (the wire
+            /// layer splits a simple Query with it).
+            pub fn standardConformingStrings(self: *const Connection) bool {
+                return !self.settings.nonstandard_strings;
+            }
+
             /// Current value of reported_parameters[index].
+
             pub fn parameterValue(self: *const Connection, index: usize, out: *[parameter_value_bytes]u8) []const u8 {
                 const value: []const u8 = switch (index) {
                     0 => self.settings.applicationName(),
                     1 => self.settings.client_encoding.label(),
                     5 => "UTF8",
                     2 => self.settings.dateStyle(),
-                    3, 7 => "on",
+                    3 => "on",
+                    7 => if (self.settings.nonstandard_strings) "off" else "on",
                     4 => @tagName(self.settings.interval_style),
                     6 => reportedVersion(self.postgres_version),
                     8 => self.settings.timeZone(),
@@ -1655,7 +1742,10 @@ pub fn Store(comptime Raw: type) type {
                     if (self.engine_session.listener != null) return false;
                 }
                 return self.detachedIdentity() and self.id!=0 and self.staged_sequence==0 and !self.staged_failed and !self.failed and self.detachedTransactionState() and
-                    self.settings.transaction_timeout_ms == 0 and !self.pending.active and !self.running_statement and self.read_context==null;
+                    self.settings.transaction_timeout_ms == 0 and !self.pending.active and !self.running_statement and self.read_context==null and
+                    // standard_conforming_strings off: its scanning and
+                    // escape warnings belong to the serialized path.
+                    !self.settings.nonstandard_strings;
             }
             /// Autocommit, or (PERF-05) an explicit READ COMMITTED block that
             /// has written nothing: its reads take a fresh snapshot each, so
@@ -1698,6 +1788,9 @@ pub fn Store(comptime Raw: type) type {
                 if (comptime has_engine_session and @hasField(Raw.SessionValues, "public_schema_on_path")) {
                     session.public_schema_on_path = self.engine_session.values.publicSchemaOnPath();
                 }
+                if (comptime has_engine_session and @hasField(Raw.SessionValues, "path_first")) {
+                    session.path_first = self.engine_session.values.search_path.class.first;
+                }
                 if (comptime has_engine_session and @hasField(Raw.SessionValues, "row_security")) {
                     session.row_security = self.engine_session.values.row_security;
                 }
@@ -1707,10 +1800,25 @@ pub fn Store(comptime Raw: type) type {
                 if (comptime has_engine_session and @hasField(Raw.SessionValues, "quote_all_identifiers")) {
                     session.quote_all_identifiers = self.engine_session.values.quote_all_identifiers;
                 }
+                // to_tsvector(text) and friends read it: without it a detached
+                // read ignored SET default_text_search_config (tsearch).
+                if (comptime has_engine_session and @hasField(Raw.SessionValues, "text_search_config")) {
+                    session.text_search_config = Raw.textSearchSetting(self.engine_session.values.text_search_config.slice());
+                }
+                if (comptime has_engine_session and @hasField(Raw.SessionValues, "bytea_escape")) session.bytea_escape = self.byteaEscape();
                 if (comptime has_engine_session and @hasField(Raw.SessionValues, "restricted_relation_kinds")) {
                     session.restricted_relation_kinds = self.engine_session.values.restricted_relation_kinds;
                 }
                 return session;
+            }
+
+            /// bytea_output = escape in this session (an engine custom
+            /// setting): output of both lanes formats bytea with it.
+            pub fn byteaEscape(self: *const Connection) bool {
+                if (comptime !has_engine_session) return false;
+                const state = &self.engine_session;
+                const index = state.values.findCustom(&state.custom_text, "bytea_output") orelse return false;
+                return std.ascii.eqlIgnoreCase(state.customValue(&state.values.custom[index]), "escape");
             }
 
             pub fn prepareDetachedRead(self: *const Connection, context: *Raw.ReadContext,
@@ -1791,7 +1899,9 @@ pub fn Store(comptime Raw: type) type {
                     .zone = self.settings.zone,
                     .xml_document = self.settings.xml_document,
                     .xml_binary_hex = self.settings.xml_binary_hex,
+                    .nonstandard_strings = self.settings.nonstandard_strings,
                     .resolver = .{ .context = @ptrCast(self.store), .lookup = &resolverLookup },
+
                     .transaction_us = self.transaction_us orelse self.statement_us,
                     .statement_us = self.statement_us,
                     .clock = self.store.wall_clock,
@@ -1804,6 +1914,10 @@ pub fn Store(comptime Raw: type) type {
                 if (comptime has_session and @hasField(@TypeOf(raw.session), "extra_float_digits")) raw.session.extra_float_digits = self.settings.extra_float_digits;
                 if (comptime has_session and @hasField(@TypeOf(raw.session), "interval_style")) raw.session.interval_style = @enumFromInt(@intFromEnum(self.settings.interval_style));
                 if (comptime has_session and @hasField(@TypeOf(raw.session), "date_style")) raw.session.date_style = .{ .style = @enumFromInt(@intFromEnum(self.settings.date_style)), .order = @enumFromInt(@intFromEnum(self.settings.date_order)) };
+                // Rows are formatted through this session after the
+                // statement (valueSession): without it a serialized read
+                // printed bytea in hex under bytea_output = escape.
+                if (comptime has_session and @hasField(@TypeOf(raw.session), "bytea_escape")) raw.session.bytea_escape = self.byteaEscape();
                 if (comptime has_session and @hasField(@TypeOf(raw.session), "entropy")) raw.session.entropy = self.store.entropy;
                 if (comptime has_session and @hasField(@TypeOf(raw.session), "sleep")) raw.session.sleep = self.store.sleep;
                 if (comptime has_session and @hasField(@TypeOf(raw.session), "monotonic_clock")) raw.session.monotonic_clock = self.store.monotonic_clock;
@@ -2041,6 +2155,7 @@ pub fn Store(comptime Raw: type) type {
                 self.tx_start = self.settings;
                 self.base = self.settings;
                 self.saved_len = 0;
+                if (comptime has_chain_modes) self.chain_modes = null;
             }
 
             fn endTransaction(self: *Connection, committed: bool) void {
@@ -2098,11 +2213,13 @@ pub fn Store(comptime Raw: type) type {
 
             /// Sync ends an implicit extended group.
             pub fn finishExtended(self: *Connection) !void {
+                self.extended_detached_read = false;
                 if (self.postgres_extended_implicit) try self.commitTransaction();
             }
 
             /// Sync with statement storage for deferred constraint triggers.
             pub fn finishExtendedWith(self: *Connection, result: *Result) !void {
+                self.extended_detached_read = false;
                 if (self.postgres_extended_implicit) try self.commitTransactionWith(result);
             }
 
@@ -2110,12 +2227,20 @@ pub fn Store(comptime Raw: type) type {
                 if (self.in_transaction) return;
                 try self.beginTransaction();
                 self.postgres_extended_implicit = true;
+                self.extended_statements = 0;
+            }
+
+            /// XACT_FLAGS_PIPELINING: a statement already ran in the open
+            /// implicit extended group.
+            fn pipelining(self: *const Connection) bool {
+                return self.postgres_extended_implicit and (self.extended_statements != 0 or self.extended_detached_read);
             }
 
             /// Errors at a simple Query or Sync boundary abort the open
             /// implicit group immediately, even if Flush exposed earlier
             /// statement results to the client.
             pub fn abortExtended(self: *Connection) void {
+                self.extended_detached_read = false;
                 if (!self.postgres_extended_implicit) return;
                 if (self.tx) |slot| self.db().abort(slot);
                 self.endTransaction(false);
@@ -2227,6 +2352,13 @@ pub fn Store(comptime Raw: type) type {
                 return self.notices.pop();
             }
 
+            /// The next notice raised before the statement's rows were
+            /// produced (COPY (query) TO sends the rest after its data).
+            pub fn takeNoticeBeforeRows(self: *Connection) ?ClientNotice {
+                if (self.notices.len == 0 or self.notices.afterRowsNext()) return null;
+                return self.notices.pop();
+            }
+
             /// The next notice only when it was raised at parse time.
             pub fn takeParseNotice(self: *Connection) ?ClientNotice {
                 return if (self.notices.parseTimeNext()) self.notices.pop() else null;
@@ -2267,7 +2399,11 @@ pub fn Store(comptime Raw: type) type {
                     .notice => .notice,
                     .warning => .warning,
                 };
+                const queued = self.notices.len;
                 self.queueNoticeAt(level, &notice.state, .{ notice.message, notice.detail, notice.hint, notice.context }, notice.parse_time);
+                if (comptime @hasField(MessageNotice, "position")) if (notice.position != 0 and self.notices.len > queued) self.notices.positionLast(notice.position);
+                if (comptime @hasField(MessageNotice, "after_rows")) if (notice.after_rows and self.notices.len > queued) self.notices.afterRowsLast();
+
             }
 
             /// The engine's description of `err` for the client (messages
@@ -2283,6 +2419,22 @@ pub fn Store(comptime Raw: type) type {
             }
 
             /// `described` with a DETAIL.
+            /// guc.c's invalid value, with an enum's visible values as HINT.
+            fn invalidSetting(self: *Connection, which: Parameter, value: []const u8) error{InvalidSettingValue} {
+                const options: []const u8 = switch (which) {
+                    .intervalstyle => "postgres, postgres_verbose, sql_standard, iso_8601",
+                    .xmloption => "content, document",
+                    .xmlbinary => "base64, hex",
+                    .client_min_messages => "debug5, debug4, debug3, debug2, debug1, log, notice, warning, error",
+                    else => "",
+                };
+                if (comptime @hasDecl(Raw, "raiseWith")) {
+                    const builder = self.raise(error.InvalidSettingValue).message("invalid value for parameter \"{s}\": \"{s}\"", .{ canonical(which), value });
+                    if (options.len != 0) _ = builder.hint("Available values: {s}.", .{options});
+                }
+                return error.InvalidSettingValue;
+            }
+
             fn describedDetail(self: *Connection, comptime err: anytype, comptime format: []const u8, args: anytype, comptime detail_format: []const u8, detail_args: anytype) @TypeOf(err) {
                 if (comptime @hasDecl(Raw, "raiseWith")) _ = self.raise(err).message(format, args).detail(detail_format, detail_args);
                 return err;
@@ -2547,7 +2699,7 @@ pub fn Store(comptime Raw: type) type {
             /// PostgreSQL's text for a store setting's failed assignment.
             fn settingFailure(self: *Connection, err: anyerror, which: Parameter, value: []const u8) anyerror {
                 if (err == error.InvalidSettingValue and which == .datestyle) return self.dateStyleFailure(value);
-                if (err == error.InvalidSettingValue) return self.described(error.InvalidSettingValue, "invalid value for parameter \"{s}\": \"{s}\"", .{ canonical(which), value });
+                if (err == error.InvalidSettingValue) return self.invalidSetting(which, value);
                 return err;
             }
 
@@ -2588,7 +2740,7 @@ pub fn Store(comptime Raw: type) type {
                     },
                     .client_min_messages => target.client_min_messages = if (is_default and value.len == 0) .notice else
                         ClientMessageLevel.threshold(value) orelse return error.InvalidSettingValue,
-                    .standard_conforming_strings => if (!(value.len == 0 or sameInsensitive(value, "on") or sameInsensitive(value, "true"))) return error.InvalidSettingValue,
+                    .standard_conforming_strings => target.nonstandard_strings = if (value.len == 0 and is_default) false else !(parseBoolSetting(value) orelse return error.InvalidSettingValue),
                     .datestyle => {
                         if (value.len == 0 and is_default) {
                             target.date_style = self.startup.date_style;
@@ -2741,7 +2893,8 @@ pub fn Store(comptime Raw: type) type {
                     .client_encoding => self.settings.client_encoding.label(),
                     .server_encoding => "UTF8",
                     .client_min_messages => @tagName(self.settings.client_min_messages),
-                    .standard_conforming_strings, .integer_datetimes => "on",
+                    .standard_conforming_strings => if (self.settings.nonstandard_strings) "off" else "on",
+                    .integer_datetimes => "on",
                     .datestyle => self.settings.dateStyle(),
                     .intervalstyle => @tagName(self.settings.interval_style),
                     .default_table_access_method => "heap",
@@ -2783,6 +2936,15 @@ pub fn Store(comptime Raw: type) type {
             pub fn describeParameters(self: *Connection, source: []const u8, oids: []u32, scratch: []u8, result: *Result) !void {
                 if (comptime !@hasDecl(Raw, "describeParameters")) return error.UnsupportedStatement;
                 if (self.id == 0) return error.InvalidConnection;
+                // A detached read (the reactor's shared gate, beside a writer
+                // holding the store) describes in its own read context, as
+                // describe() does: the Database's workspace is the writer's.
+                // The reactor takes a statement Describe without parameters
+                // detached (psql's \gdesc); it parsed into the shared pool.
+                if (comptime @hasDecl(Raw, "ReadContext")) if (self.read_context) |context| {
+                    if (self.failed or !self.detachedTransactionState() or self.pending.active) return error.InvalidParameterValue;
+                    return context.describeParameters(&self.store.database, source, .{ .csn = self.store.database.csn }, oids, scratch, result);
+                };
                 const raw = self.db();
                 const command = try raw.control(source);
                 if (command != .none) {
@@ -2899,11 +3061,12 @@ pub fn Store(comptime Raw: type) type {
                         if (!explicit) return self.described(error.NoActiveTransaction, "{s} AND CHAIN can only be used in transaction blocks", .{if (command == .commit_chain) "COMMIT" else "ROLLBACK"});
                         if (comptime !has_engine_session) return error.UnsupportedStatement;
                         const failed = self.failed;
-                        const modes = self.db().chainCharacteristics(self.tx.?, failed);
+                        const modes = self.db().chainCharacteristics(self.tx.?, failed, if (comptime has_chain_modes) self.chain_modes else null);
                         const committing = command == .commit_chain;
                         if (committing) try self.commitTransactionWith(result) else try self.rollbackTransaction();
                         try self.beginTransaction();
                         if (modes) |chained| try self.db().beginModes(self.tx.?, chained);
+                        if (comptime has_chain_modes) self.chain_modes = modes;
                         result.clear(0);
                         result.command = if (committing and !failed) .commit else .rollback;
                     },
@@ -2922,6 +3085,12 @@ pub fn Store(comptime Raw: type) type {
                                 }
                                 // Deferred constraint triggers fire first (B11 wave 5).
                                 if (comptime @hasDecl(Raw, "fireDeferredTriggers")) self.db().fireDeferredTriggers(slot, result) catch |err| {
+                                    self.db().abort(slot);
+                                    self.endTransaction(false);
+                                    return err;
+                                };
+                                if (comptime @hasDecl(Raw, "touchedTemporaryObjects")) if (self.db().touchedTemporaryObjects(slot)) {
+                                    const err = self.described(error.UnsupportedStatement, "cannot PREPARE a transaction that has operated on temporary objects", .{});
                                     self.db().abort(slot);
                                     self.endTransaction(false);
                                     return err;
@@ -2978,7 +3147,7 @@ pub fn Store(comptime Raw: type) type {
                     },
                     .set => |set| {
                         if (self.failed) return error.TransactionFailed;
-                        if (set.local and (!self.in_transaction or self.postgres_extended_implicit)) self.warn("25P01", "SET LOCAL can only be used in transaction blocks");
+                        if (set.local and (!self.in_transaction or (self.postgres_extended_implicit and !self.pipelining()))) self.warn("25P01", "SET LOCAL can only be used in transaction blocks");
                         const which = parameter(set.name.slice()) orelse {
                             if (comptime !has_engine_session) return error.UndefinedSetting;
                             try self.db().sessionSet(self.blockSlot(), set.local, set.name.slice(), set.kind, set.value.slice());
@@ -3000,7 +3169,7 @@ pub fn Store(comptime Raw: type) type {
                             // Outside a block SET TRANSACTION only warns.
                             if (self.in_transaction) try self.db().setTransaction(self.tx.?, modes);
                         } else if (modes.isolation == .repeatable_read or modes.isolation == .serializable) return error.UnsupportedStatement;
-                        if (!self.in_transaction or self.postgres_extended_implicit) self.warn("25P01", "SET TRANSACTION can only be used in transaction blocks");
+                        if (!self.in_transaction or (self.postgres_extended_implicit and !self.pipelining())) self.warn("25P01", "SET TRANSACTION can only be used in transaction blocks");
                         result.clear(0);
                         result.command = .set;
                     },
@@ -3049,6 +3218,7 @@ pub fn Store(comptime Raw: type) type {
                     .transaction_timeout => target.transaction_timeout_ms = source.transaction_timeout_ms,
                     .xmloption => target.xml_document = source.xml_document,
                     .xmlbinary => target.xml_binary_hex = source.xml_binary_hex,
+                    .standard_conforming_strings => target.nonstandard_strings = source.nonstandard_strings,
                     .client_min_messages => target.client_min_messages = source.client_min_messages,
                     .application_name => {
                         target.application_name = source.application_name;
@@ -3208,7 +3378,9 @@ pub fn Store(comptime Raw: type) type {
                 return self.finish(slot, implicit, result);
             }
 
-            fn runStatement(self: *Connection, slot: u16, source: []const u8, result: *Result, options: @typeInfo(@TypeOf(Raw.statement)).@"fn".param_types[4].?) !void {
+            fn runStatement(self: *Connection, slot: u16, source: []const u8, result: *Result, given: @typeInfo(@TypeOf(Raw.statement)).@"fn".param_types[4].?) !void {
+                var options = given;
+                if (comptime @hasField(@TypeOf(options), "outside_block")) options.outside_block = self.outside_block;
                 if (comptime has_result_scans) if (self.result_scan_requested and self.read_context == null)
                     return self.db().statementStreaming(slot, source, result, &self.result_scan, options);
                 return self.db().statement(slot, source, result, options);
@@ -3551,8 +3723,37 @@ pub fn Store(comptime Raw: type) type {
                 return self.insertCopyRow(slot);
             }
 
+            /// copyRow with the row's origin (line number, text, extra
+            /// fields, DEFAULT markers): errors carry PostgreSQL's COPY
+            /// CONTEXT line and ON_ERROR IGNORE applies.
+            pub const CopyAt = if (@hasDecl(Raw, "CopyAt")) Raw.CopyAt else void;
+            pub fn copyRowAt(self: *Connection, source: []const u8, fields: []const ?[]const u8, at: CopyAt) !void {
+                const slot = self.tx orelse return error.NoActiveTransaction;
+                if (self.pending.active) return error.QueryCanceled;
+                try self.checkTransactionTimeout();
+                self.db().copyBuildAt(slot, source, fields, at, &self.copy_row) catch |err| {
+                    self.terminal(self.copy_implicit);
+                    return err;
+                };
+                return self.insertCopyRowAt(slot, at);
+            }
+
+            /// Describe an error the COPY data stream itself has (framing,
+            /// header line, end-of-copy marker), as PostgreSQL words it.
+            pub fn copyRaise(self: *Connection, err: anytype) RaiseBuilder {
+                return self.raise(err);
+            }
+
             fn insertCopyRow(self: *Connection, slot: u16) !void {
-                self.db().copyInsert(slot, &self.copy_row) catch |err| {
+                return self.insertCopyRowAt(slot, null);
+            }
+
+            fn insertCopyRowAt(self: *Connection, slot: u16, at: ?CopyAt) !void {
+                const inserted = if (comptime @hasDecl(Raw, "copyInsertAt") and CopyAt != void)
+                    (if (at) |origin| self.db().copyInsertAt(slot, &self.copy_row, origin) else self.db().copyInsert(slot, &self.copy_row))
+                else
+                    self.db().copyInsert(slot, &self.copy_row);
+                inserted catch |err| {
                     if (err == error.WouldBlock) {
                         self.park("", self.copy_implicit);
                         self.pending.copy = true;
@@ -3772,6 +3973,7 @@ pub fn Store(comptime Raw: type) type {
                         self.recordLazyReads(context);
                         self.noteLazyActivity(source);
                     }
+                    self.extended_detached_read = extended;
                     if (comptime has_read_cache) if (self.store.read_result_cache) |cache| {
                         if (self.detachedCacheProfile()) return context.runCached(result, cache);
                     };
@@ -3848,7 +4050,13 @@ pub fn Store(comptime Raw: type) type {
                 // PostgreSQL runs the first command of an extended group
                 // outside a transaction block: a CALL / DO there may end the
                 // transaction; a later pipelined one may not (proc-tx).
-                const fresh_group = extended and !self.in_transaction;
+                const fresh_group = extended and !self.in_transaction and !self.extended_detached_read;
+                // The group's first statement runs before PostgreSQL sets
+                // XACT_FLAGS_PIPELINING; every later one sees a block.
+                const outside_block = extended and (fresh_group or (self.postgres_extended_implicit and self.extended_statements == 0 and !self.extended_detached_read));
+                defer if (extended and self.postgres_extended_implicit) {
+                    self.extended_statements +|= 1;
+                };
                 if (extended and !self.in_transaction) switch (command_kind) {
                     .none, .set, .reset, .set_transaction, .set_session_characteristics, .show => {
                         try self.beginExtendedGroup();
@@ -3874,6 +4082,8 @@ pub fn Store(comptime Raw: type) type {
                     break :blk slot;
                 };
                 const nonatomic = implicit or (fresh_group and self.postgres_extended_implicit);
+                self.outside_block = outside_block and self.postgres_extended_implicit;
+                defer self.outside_block = false;
                 return self.run(source, result, slot, implicit, false, nonatomic);
             }
 

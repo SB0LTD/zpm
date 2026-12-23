@@ -114,6 +114,10 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-large-object-pages", "tests/test_sql_large_object_pages.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-change-log", "tests/test_sql_change_log.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-base-snapshot", "tests/test_sql_base_snapshot.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    // More than 255 sequences: 16-bit write-set slots, replay and base images.
+    _ = try addContract(ctx, test_sql, "contract-sql-sequences-wide", "tests/test_sql_sequences_wide.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    // Sequence slots are reclaimed: thousands of create / alter / drop cycles in 16 slots.
+    _ = try addContract(ctx, test_sql, "contract-sql-sequence-slots", "tests/test_sql_sequence_slots.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-full-image", "tests/test_sql_full_image.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-two-phase", "tests/test_sql_two_phase.sig", &.{importEntry("sql", "src/core/sql.sig"), importEntry("db_store", "src/db/store.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-expr", "tests/test_sql_expr.sig", &.{importEntry("sql", "src/core/sql.sig")});
@@ -175,6 +179,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-windows", "tests/test_sql_windows.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-window-frames", "tests/test_sql_window_frames.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-window-offsets", "tests/test_sql_window_offsets.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-query-lane", "tests/test_sql_query_lane.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-window-ranking", "tests/test_sql_window_ranking.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-window-values", "tests/test_sql_window_values.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-conditional-ddl", "tests/test_sql_conditional_ddl.sig", &.{importEntry("sql", "src/core/sql.sig")});
@@ -218,6 +223,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-runtime-workspace", "tests/test_sql_runtime_workspace.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-runtime-schema", "tests/test_sql_runtime_schema.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-runtime-storage", "tests/test_sql_runtime_storage.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-bank-lean-growth", "tests/test_sql_bank_lean_growth.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-ddl-core", "tests/test_sql_ddl_core.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-schema-objects", "tests/test_sql_schema_objects.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-ddl-dml", "tests/test_sql_ddl_dml.sig", &.{importEntry("sql", "src/core/sql.sig")});
@@ -225,16 +231,22 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-value-heap", "tests/test_sql_value_heap.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-jsonpath-long", "tests/test_sql_jsonpath_long.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-ddl-compat", "tests/test_sql_ddl_compat.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    // Regression round 2 (viewsdml lane): SELECT INTO, PREPARE, rules, cursors.
+    _ = try addContract(ctx, test_sql, "contract-sql-viewsdml", "tests/test_sql_viewsdml.sig", &.{importEntry("sql", "src/core/sql.sig")});
     // B11 wave 6 (collations lane): CREATE / ALTER / DROP COLLATION, COLLATE
     // and collation derivation, checked against native PostgreSQL 18.7.
     _ = try addContract(ctx, test_sql, "contract-sql-collations", "tests/test_sql_collations.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-index-external", "tests/test_sql_index_external.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-btree", "tests/test_sql_btree.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-planner", "tests/test_sql_planner.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-explain-plans", "tests/test_sql_explain_plans.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-routines", "tests/test_sql_routines.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-routines-sig", "tests/test_sql_routines_sig.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-nested-stmts", "tests/test_sql_nested_stmts.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-routines-trig", "tests/test_sql_routines_trig.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    // Round 10 regress lane: PostgreSQL's regression-library functions as
+    // test-only pure-Sig helpers (Config.regress_helpers).
+    _ = try addContract(ctx, test_sql, "contract-sql-regress-helpers", "tests/test_sql_regress_helpers.sig", &.{importEntry("sql", "src/core/sql.sig")});
     // Functions the embedding program defines (docs/SQL_HOST_FUNCTIONS.md).
     _ = try addContract(ctx, test_sql, "contract-sql-host-functions", "tests/test_sql_host_functions.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-json-agg", "tests/test_sql_json_agg.sig", &.{importEntry("sql", "src/core/sql.sig")});
@@ -485,6 +497,41 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
         .compiler_path = "",
         .imports = &.{ importEntry("sql", "src/core/sql.sig"), importEntry("page_region", "src/platform/page_region.sig") },
     });
+    // ORDER BY sort probe: merge sort vs pgSort vs abbreviated keys over
+    // every input shape (exact-order check included); not part of `test`.
+    _ = try ctx.addCompileStep(.{
+        .source_path = "tools/sort_bench.sig",
+        .output_name = "sort-bench",
+        .cache_dir = ctx.cache_dir[0..ctx.cache_dir_len],
+        .optimize = ctx.optimize,
+        .target = null,
+        .compiler_path = "",
+        .imports = &.{ importEntry("sql", "src/core/sql.sig"), importEntry("page_region", "src/platform/page_region.sig") },
+    });
+    // Join probe: ordinary join shapes, work units and time per query; the
+    // same source builds against older checkouts for comparisons.
+    _ = try ctx.addCompileStep(.{
+        .source_path = "tools/join_bench.sig",
+        .output_name = "join-bench",
+        .cache_dir = ctx.cache_dir[0..ctx.cache_dir_len],
+        .optimize = ctx.optimize,
+        .target = null,
+        .compiler_path = "",
+        .imports = &.{ importEntry("sql", "src/core/sql.sig"), importEntry("page_region", "src/platform/page_region.sig") },
+    });
+    // MIN/MAX through an ordered index under a WHERE against ordinary
+    // aggregates (median times, fingerprints); not part of `test`.
+    _ = try ctx.addCompileStep(.{
+        .source_path = "tools/sql_minmax_bench.sig",
+        .output_name = "sql-minmax-bench",
+        .cache_dir = ctx.cache_dir[0..ctx.cache_dir_len],
+        .optimize = ctx.optimize,
+        .target = null,
+        .compiler_path = "",
+        .imports = &.{ importEntry("sql", "src/core/sql.sig"), importEntry("page_region", "src/platform/page_region.sig") },
+    });
+    // MIN/MAX through an ordered index equals the full aggregate pass.
+    _ = try addContract(ctx, test_sql, "contract-sql-minmax-index", "tests/test_sql_minmax_index.sig", &.{importEntry("sql", "src/core/sql.sig")});
     // B12 wave 7: in-place default initialisation (src/core/mem_init.sig)
     // equals `.{}` for the database, store, read context and sessions.
     _ = try addContract(ctx, test_sql, "contract-init-in-place", "tests/test_init_in_place.sig", &.{

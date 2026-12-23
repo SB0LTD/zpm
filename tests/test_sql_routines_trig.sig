@@ -563,6 +563,15 @@ fn transitionTables() !void {
     try run("CREATE TRIGGER rr AFTER INSERT ON r REFERENCING NEW TABLE AS nt FOR EACH ROW EXECUTE FUNCTION both_rows()");
     try run("INSERT INTO r VALUES (1), (2)");
     try expect("SELECT what FROM log WHERE what LIKE 'row%' ORDER BY what", "row 1 sees 2;row 2 sees 2");
+    // A data-modifying WITH entry of a query fires its statement
+    // triggers (with r11: ExecModifyTable's fireBSTriggers / fireASTriggers).
+    try run("CREATE TABLE ct(a INT)");
+    try run("CREATE FUNCTION ct_stmt() RETURNS TRIGGER LANGUAGE plpgsql AS $$BEGIN INSERT INTO log VALUES ('ct:' || TG_WHEN || ':' || TG_OP); RETURN NULL; END$$");
+    try run("CREATE TRIGGER ctb BEFORE INSERT ON ct FOR EACH STATEMENT EXECUTE FUNCTION ct_stmt()");
+    try run("CREATE TRIGGER cta AFTER INSERT ON ct FOR EACH STATEMENT EXECUTE FUNCTION ct_stmt()");
+    try run("WITH w AS (INSERT INTO ct VALUES (1), (2) RETURNING a) SELECT sum(a) FROM w");
+    try expect("SELECT sum(a) FROM ct", "3");
+    try expect("SELECT what FROM log WHERE what LIKE 'ct:%' ORDER BY what", "ct:AFTER:INSERT;ct:BEFORE:INSERT");
     try sameState(&.{ "SELECT what FROM log ORDER BY what", triggers, "SELECT pg_get_triggerdef(oid) FROM pg_trigger ORDER BY tgname" });
     // Partitioned tables and ON CONFLICT DO UPDATE.
     reset();
@@ -809,6 +818,164 @@ fn setReturning() !void {
     try idle();
 }
 
+/// The statement fails with `wanted` and PostgreSQL's message text.
+fn failsWith(source: []const u8, wanted: anyerror, message: []const u8) !void {
+    var result: DB.Result = .{};
+    if (db.execute(source, &result)) |_| {
+        std.debug.print("accepted: {s}\n", .{source});
+        return error.InvalidStatementAccepted;
+    } else |err| {
+        if (err != wanted) std.debug.print("{s}: {s} (wanted {s})\n", .{ source, @errorName(err), @errorName(wanted) });
+        try check(err == wanted);
+        const report = db.errorReport(err) orelse return error.ErrorNotDescribed;
+        try same(report.text(.message), message);
+    }
+}
+
+/// Round 2 (routines lane): whole-row NEW / OLD in expressions, ALTER
+/// TRIGGER RENAME and COMMENT ON TRIGGER, replayed.
+fn roundTwoTriggers() !void {
+    // Triggers: row(old.*) / new.* in expressions, ALTER TRIGGER RENAME,
+    // COMMENT ON TRIGGER (round 2).
+    try run("CREATE TABLE trg_rows (a int, b text)");
+    try run("INSERT INTO trg_rows VALUES (1, 'x')");
+    try run("CREATE FUNCTION trg_same() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF row(old.*) IS NOT DISTINCT FROM row(new.*) THEN new.b := 'same'; ELSIF old.* IS DISTINCT FROM new.* THEN new.b := new.b || '!'; END IF; RETURN new; END $$");
+    try run("CREATE TRIGGER trg_same_t BEFORE UPDATE ON trg_rows FOR EACH ROW EXECUTE FUNCTION trg_same()");
+    try run("UPDATE trg_rows SET a = 1");
+    try expect("SELECT b FROM trg_rows", "same");
+    try run("UPDATE trg_rows SET a = 2");
+    try expect("SELECT b FROM trg_rows", "same!");
+    try run("ALTER TABLE trg_rows DISABLE TRIGGER trg_same_t");
+    try expect("SELECT tgenabled FROM pg_trigger", "D");
+    try run("UPDATE trg_rows SET b = 'off'");
+    try expect("SELECT b FROM trg_rows", "off");
+    try run("ALTER TABLE trg_rows ENABLE ALWAYS TRIGGER ALL");
+    try expect("SELECT tgenabled FROM pg_trigger", "A");
+    try run("ALTER TABLE trg_rows ENABLE TRIGGER trg_same_t");
+    try expect("SELECT tgenabled FROM pg_trigger", "O");
+    try run("UPDATE trg_rows SET b = 'same!'");
+    try run("ALTER TRIGGER trg_same_t ON trg_rows RENAME TO trg_renamed");
+    try expect("SELECT tgname FROM pg_trigger", "trg_renamed");
+    try failsWith("ALTER TRIGGER trg_same_t ON trg_rows RENAME TO x", error.UndefinedObject, "trigger \"trg_same_t\" for table \"trg_rows\" does not exist");
+    try run("COMMENT ON TRIGGER trg_renamed ON trg_rows IS 'right'");
+    try failsWith("COMMENT ON TRIGGER nope ON trg_rows IS 'wrong'", error.UndefinedObject, "trigger \"nope\" for table \"trg_rows\" does not exist");
+    try expect("SELECT count(*) FROM pg_description WHERE classoid = 2620", "1");
+    // UPDATE OF columns depend on the table's columns.
+    try run("ALTER TABLE trg_rows ADD COLUMN c int, ADD COLUMN d int");
+    try run("CREATE TRIGGER trg_of_d AFTER UPDATE OF d ON trg_rows FOR EACH ROW EXECUTE FUNCTION trg_same()");
+    try run("CREATE TRIGGER trg_of_c AFTER UPDATE OF c, d ON trg_rows FOR EACH ROW EXECUTE FUNCTION trg_same()");
+    try failsWith("ALTER TABLE trg_rows DROP COLUMN d", error.DependentObjects, "cannot drop column d of table trg_rows because other objects depend on it");
+    try run("DROP TRIGGER trg_of_c ON trg_rows");
+    try run("ALTER TABLE trg_rows DROP COLUMN c");
+    try expect("SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'trg_of_d'", "CREATE TRIGGER trg_of_d AFTER UPDATE OF d ON public.trg_rows FOR EACH ROW EXECUTE FUNCTION trg_same()");
+    try run("ALTER TABLE trg_rows DROP COLUMN d CASCADE");
+    try expect("SELECT count(*) FROM pg_trigger", "1");
+    // CREATE TRIGGER errors in PostgreSQL's words.
+    try failsWith("CREATE TRIGGER e1 BEFORE INSERT OR INSERT ON trg_rows FOR EACH ROW EXECUTE FUNCTION trg_same()", error.Syntax, "duplicate trigger events specified at or near \"ON\"");
+    try failsWith("CREATE TRIGGER e2 BEFORE UPDATE OF a, a ON trg_rows FOR EACH ROW EXECUTE FUNCTION trg_same()", error.DuplicateColumn, "column \"a\" specified more than once");
+    try failsWith("CREATE TRIGGER e3 BEFORE INSERT ON trg_rows FOR EACH ROW WHEN (old.a = 1) EXECUTE FUNCTION trg_same()", error.InvalidObjectDefinition, "INSERT trigger's WHEN condition cannot reference OLD values");
+    try failsWith("CREATE TRIGGER e4 BEFORE DELETE ON trg_rows FOR EACH ROW WHEN (new.a = 1) EXECUTE FUNCTION trg_same()", error.InvalidObjectDefinition, "DELETE trigger's WHEN condition cannot reference NEW values");
+    try failsWith("CREATE TRIGGER e5 BEFORE UPDATE ON trg_rows WHEN (old.* IS DISTINCT FROM new.*) EXECUTE FUNCTION trg_same()", error.InvalidObjectDefinition, "statement trigger's WHEN condition cannot reference column values");
+    try failsWith("CREATE TRIGGER e6 INSTEAD OF UPDATE ON trg_rows FOR EACH ROW EXECUTE FUNCTION trg_same()", error.WrongObjectType, "\"trg_rows\" is a table");
+    try failsWith("CREATE TRIGGER trg_renamed AFTER UPDATE ON trg_rows EXECUTE FUNCTION trg_same()", error.DuplicateObject, "trigger \"trg_renamed\" for relation \"trg_rows\" already exists");
+    try run("CREATE VIEW trg_view AS SELECT a FROM trg_rows");
+    try failsWith("CREATE TRIGGER e7 BEFORE UPDATE ON trg_view FOR EACH ROW EXECUTE FUNCTION trg_same()", error.WrongObjectType, "\"trg_view\" is a view");
+    try failsWith("CREATE TRIGGER e8 INSTEAD OF UPDATE ON trg_view EXECUTE FUNCTION trg_same()", error.UnsupportedStatement, "INSTEAD OF triggers must be FOR EACH ROW");
+    try run("DROP VIEW trg_view");
+    try run("DROP TABLE trg_rows");
+    try run("DROP FUNCTION trg_same()");
+}
+
+/// Round 2 leftovers (routines lane): BEFORE triggers' NEW system
+/// columns, rows a trigger already modified, DDL on a table in use.
+fn roundTwoLeftovers() !void {
+    try run("CREATE TABLE trg_main (a int, b int)");
+    try run("CREATE FUNCTION trg_noop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN new; END $$");
+    try failsWith("CREATE TRIGGER e9 BEFORE INSERT OR UPDATE ON trg_main FOR EACH ROW WHEN (new.tableoid <> 0) EXECUTE FUNCTION trg_noop()", error.InvalidObjectDefinition, "BEFORE trigger's WHEN condition cannot reference NEW system columns");
+    try run("CREATE TABLE parent (aid int, val1 text, bcnt int NOT NULL DEFAULT 0)");
+    try run("CREATE TABLE child (bid int, aid int, val1 text)");
+    try run("CREATE FUNCTION parent_upd_func() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF old.val1 <> new.val1 THEN DELETE FROM child WHERE child.aid = new.aid AND child.val1 = new.val1; END IF; RETURN new; END $$");
+    try run("CREATE TRIGGER parent_upd_trig BEFORE UPDATE ON parent FOR EACH ROW EXECUTE FUNCTION parent_upd_func()");
+    try run("CREATE FUNCTION parent_del_func() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN DELETE FROM child WHERE aid = old.aid; RETURN old; END $$");
+    try run("CREATE TRIGGER parent_del_trig BEFORE DELETE ON parent FOR EACH ROW EXECUTE FUNCTION parent_del_func()");
+    try run("CREATE FUNCTION child_ins_func() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE parent SET bcnt = bcnt + 1 WHERE aid = new.aid; RETURN new; END $$");
+    try run("CREATE TRIGGER child_ins_trig AFTER INSERT ON child FOR EACH ROW EXECUTE FUNCTION child_ins_func()");
+    try run("CREATE FUNCTION child_del_func() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE parent SET bcnt = bcnt - 1 WHERE aid = old.aid; RETURN old; END $$");
+    try run("CREATE TRIGGER child_del_trig AFTER DELETE ON child FOR EACH ROW EXECUTE FUNCTION child_del_func()");
+    try run("INSERT INTO parent VALUES (1, 'a', 0)");
+    try run("INSERT INTO child VALUES (10, 1, 'b')");
+    try returns("SELECT * FROM parent", "1|a|1");
+    try failsWith("UPDATE parent SET val1 = 'b' WHERE aid = 1", error.TriggeredDataChangeViolation, "tuple to be updated was already modified by an operation triggered by the current command");
+    try returns("SELECT * FROM parent", "1|a|1");
+    try failsWith("DELETE FROM parent WHERE aid = 1", error.TriggeredDataChangeViolation, "tuple to be deleted was already modified by an operation triggered by the current command");
+    try returns("SELECT * FROM parent", "1|a|1");
+    try returns("SELECT * FROM child", "10|1|b");
+    try run("CREATE TABLE trigger_ddl_table (col1 int, col2 int)");
+    try run("CREATE FUNCTION trigger_ddl_func() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN ALTER TABLE trigger_ddl_table ADD PRIMARY KEY (col1); RETURN new; END $$");
+    try run("CREATE TRIGGER trigger_ddl_func BEFORE INSERT ON trigger_ddl_table FOR EACH ROW EXECUTE FUNCTION trigger_ddl_func()");
+    try failsWith("INSERT INTO trigger_ddl_table VALUES (1, 42)", error.ObjectInUse, "cannot ALTER TABLE \"trigger_ddl_table\" because it is being used by active queries in this session");
+    try run("CREATE OR REPLACE FUNCTION trigger_ddl_func() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN CREATE INDEX ON trigger_ddl_table (col2); RETURN new; END $$");
+    try failsWith("INSERT INTO trigger_ddl_table VALUES (1, 42)", error.ObjectInUse, "cannot CREATE INDEX \"trigger_ddl_table\" because it is being used by active queries in this session");
+    try returns("SELECT count(*) FROM trigger_ddl_table", "0");
+}
+
+/// Round 12 (plpgsql lane): partitions' clones of their parents' row
+/// triggers, routine lookup without parameter modes, PL/pgSQL compile
+/// checks.
+fn roundTwelve() !void {
+    try run("CREATE TABLE r12_parted (a int) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE r12_part1 PARTITION OF r12_parted FOR VALUES FROM (0) TO (10)");
+    try run("CREATE FUNCTION r12_noop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$");
+    try run("CREATE TRIGGER r12_trg AFTER INSERT ON r12_parted FOR EACH ROW EXECUTE FUNCTION r12_noop()");
+    try expect("SELECT tgrelid::regclass::text, tgname, tgparentid <> 0 FROM pg_trigger WHERE tgname = 'r12_trg' ORDER BY 1", "r12_part1|r12_trg|t;r12_parted|r12_trg|f");
+    try expect("SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgrelid = 'r12_part1'::regclass", "CREATE TRIGGER r12_trg AFTER INSERT ON public.r12_part1 FOR EACH ROW EXECUTE FUNCTION r12_noop()");
+    try failsWith("CREATE OR REPLACE TRIGGER r12_trg AFTER INSERT ON r12_part1 FOR EACH ROW EXECUTE FUNCTION r12_noop()", error.DuplicateObject, "trigger \"r12_trg\" for relation \"r12_part1\" is an internal or a child trigger");
+    try failsWith("ALTER TRIGGER r12_trg ON r12_part1 RENAME TO r12_other", error.UnsupportedStatement, "cannot rename trigger \"r12_trg\" on table \"r12_part1\"");
+    try run("CREATE TABLE r12_part2 (a int)");
+    try run("CREATE TRIGGER r12_trg AFTER INSERT ON r12_part2 FOR EACH ROW EXECUTE FUNCTION r12_noop()");
+    try failsWith("ALTER TABLE r12_parted ATTACH PARTITION r12_part2 FOR VALUES FROM (10) TO (20)", error.DuplicateObject, "trigger \"r12_trg\" for relation \"r12_part2\" already exists");
+    try run("DROP TABLE r12_part2");
+    try run("DROP TRIGGER r12_trg ON r12_parted");
+    try run("CREATE TRIGGER r12_trg AFTER INSERT ON r12_part1 FOR EACH ROW EXECUTE FUNCTION r12_noop()");
+    try failsWith("CREATE TRIGGER r12_trg AFTER INSERT ON r12_parted FOR EACH ROW EXECUTE FUNCTION r12_noop()", error.DuplicateObject, "trigger \"r12_trg\" for relation \"r12_part1\" already exists");
+    try run("CREATE OR REPLACE TRIGGER r12_trg AFTER INSERT ON r12_parted FOR EACH ROW EXECUTE FUNCTION r12_noop()");
+    try expect("SELECT count(*) FROM pg_trigger WHERE tgname = 'r12_trg' AND tgparentid = 0", "1");
+    try run("DROP TABLE r12_parted");
+    try run("DROP FUNCTION r12_noop()");
+    // DROP PROCEDURE p(types) also matches all parameters (OUT included).
+    try run("CREATE PROCEDURE r12_p(OUT a int, IN b int, IN c int) LANGUAGE sql AS $$ SELECT b - c $$");
+    try run("CREATE PROCEDURE r12_p(IN a int, IN b int, IN c int) LANGUAGE sql AS $$ SELECT a + b - c $$");
+    try failsWith("DROP PROCEDURE r12_p(int, int, int)", error.AmbiguousFunction, "procedure name \"r12_p\" is not unique");
+    try run("DROP PROCEDURE r12_p(OUT int, int, int)");
+    try run("DROP PROCEDURE r12_p(int, int, int)");
+    try expect("SELECT count(*) FROM pg_proc WHERE proname = 'r12_p'", "0");
+    // CREATE FUNCTION and PL/pgSQL compile checks in PostgreSQL's words.
+    try failsWith("CREATE FUNCTION r12_as() RETURNS int LANGUAGE sql AS 'select 1', 'x'", error.InvalidFunctionDefinition, "only one AS item needed for language \"sql\"");
+    try run("CREATE FUNCTION r12_ret() RETURNS int LANGUAGE plpgsql AS $$ DECLARE return int := 1; BEGIN return := return + 1; RETURN return; END $$");
+    try expect("SELECT r12_ret()", "2");
+    try failsWith("CREATE FUNCTION r12_diag() RETURNS int LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN GET DIAGNOSTICS r = ROW_COUNT; RETURN 1; END $$", error.Syntax, "\"r\" is not a scalar variable");
+    try run("DROP FUNCTION r12_ret()");
+}
+
+/// Round 14 (plpgsql lane): suppress_redundant_updates_trigger
+/// (triggers.sql min_updates_test, drop_if_exists.sql).
+fn roundFourteen() !void {
+    // suppress_redundant_updates_trigger is covered by the plpgsql
+    // contract (its 34-byte name exceeds name_bytes here).
+    // A DELETE trigger assigning a field of NEW (triggers.sql
+    // parted_trigfunc): NEW becomes a row, RETURN NEW lets the delete go on.
+    try run("CREATE TABLE r14_del (a int, c text)");
+    try run("INSERT INTO r14_del VALUES (1, 'x'), (2, 'y')");
+    try run("CREATE FUNCTION r14_keep() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN new; END $$");
+    try run("CREATE TRIGGER r14_keep BEFORE DELETE ON r14_del FOR EACH ROW EXECUTE FUNCTION r14_keep()");
+    try completes("DELETE FROM r14_del WHERE a = 1", .delete, 0);
+    try run("CREATE OR REPLACE FUNCTION r14_keep() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN new.c = new.c || ' did ' || TG_OP; RETURN new; END $$");
+    try completes("DELETE FROM r14_del WHERE a = 1", .delete, 1);
+    try returns("SELECT a FROM r14_del", "2");
+    try run("DROP TABLE r14_del");
+    try run("DROP FUNCTION r14_keep()");
+}
+
 pub fn main() !void {
     try schemaStatements();
     try dynamicStatements();
@@ -821,5 +988,9 @@ pub fn main() !void {
     try referentialTriggers();
     try copyTriggers();
     try setReturning();
+    try roundTwoTriggers();
+    try roundTwoLeftovers();
+    try roundTwelve();
+    try roundFourteen();
     std.debug.print("routines-trig: {d} assertions, {d} records replayed\n", .{ assertions, records_applied });
 }

@@ -256,6 +256,11 @@ pub fn Types(comptime Result: type) type {
                 },
                 .money => |value| try putInt(i64, out, &at, value),
                 .pg_lsn, .xid8 => |value| try putInt(u64, out, &at, value),
+                // tidsend: the block number, then the line pointer.
+                .tid => |value| {
+                    try putInt(u32, out, &at, @truncate(value >> 16));
+                    try putInt(u16, out, &at, @truncate(value));
+                },
                 .inet => |*value| {
                     const size: u8 = if (value.family == 4) 4 else 16;
                     try put(out, &at, &.{ if (value.family == 4) 2 else 3, value.bits, @intFromBool(value.cidr), size });

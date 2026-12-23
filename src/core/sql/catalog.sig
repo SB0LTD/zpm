@@ -61,6 +61,8 @@ pub const View = enum(u8) { pg_type, pg_namespace, pg_class, pg_attribute, pg_in
     pg_seclabel, pg_shseclabel, pg_seclabels, pg_db_role_setting, pg_amop, pg_amproc, pg_largeobject, pg_largeobject_metadata, sequence_state, pg_parameter_acl,
     // Role views over pg_authid (roles lane, 0.5.0).
     pg_user, pg_shadow, pg_group,
+    // User aggregates (round 2, routines lane).
+    pg_aggregate,
     // The session's open cursors (E121-08, B11 wave 5).
     pg_cursors,
     // The rest of information_schema (B11 wave 5, information_schema.sig).
@@ -83,7 +85,27 @@ pub const View = enum(u8) { pg_type, pg_namespace, pg_class, pg_attribute, pg_in
     pg_available_extensions,
     // The embedding server's statistics (operations lane 0.5.0;
     // activity.Registry.server_stats / .memory).
-    ramsql_stat_server, ramsql_stat_memory };
+    ramsql_stat_server, ramsql_stat_memory,
+    // The session's prepared statements (PREPARE and named protocol
+    // Parse; PostgreSQL 18's pg_prepared_statements).
+    pg_prepared_statements,
+    // Server internals system_views.sql grants to pg_read_all_stats only
+    // (round 13, security lane): no asynchronous I/O, memory contexts or
+    // shared memory segments exist here, so they read no rows.
+    pg_aios, pg_backend_memory_contexts, pg_shmem_allocations, pg_shmem_allocations_numa,
+    // A text search configuration's dictionaries per token type (types
+    // lane round 5).
+    pg_ts_config_map,
+    // User mappings (round 6, catalog lane).
+    pg_user_mapping,
+    // system_views.sql's pg_sequences (round 7).
+    pg_sequences,
+    // Dependencies on roles (shared objects): owners, ACL grantees and
+    // policy roles (round 9).
+    pg_shdepend,
+    // Planner statistics (round 10, catalog lane): the engine keeps none,
+    // so both have their columns and no rows.
+    pg_statistic, pg_stats };
 
 /// The server_version the PostgreSQL wire reports (src/db/store.sig) and
 /// version()'s text: PostgreSQL's format with this build's target.
@@ -107,6 +129,9 @@ pub const DatabaseCatalogRow = struct {
     name: []const u8,
     is_template: bool = false,
     allow_connections: bool = true,
+    /// With use_session_database_name and session_rows: this row is the
+    /// store's own database, listed under the session's database name.
+    session: bool = false,
 };
 pub const DatabaseCatalogProvider = struct {
     context: ?*const anyopaque = null,
@@ -114,7 +139,28 @@ pub const DatabaseCatalogProvider = struct {
     row: *const fn (?*const anyopaque, usize) ?DatabaseCatalogRow,
     /// A single-store listener may admit aliases for its only database.
     use_session_database_name: bool = false,
+    /// With use_session_database_name: only rows marked `session` take the
+    /// session's database name; the others (postgres, template1,
+    /// template0, ...) keep their own, and one named like the session's
+    /// database is hidden behind it. Without it every row is the session's
+    /// database (the provider's single-row form).
+    session_rows: bool = false,
 };
+
+/// A pg_database entry as the session sees it: its name and whether it is
+/// the session's (current) database.
+pub const DatabaseEntry = struct { row: DatabaseCatalogRow, name: []const u8, current: bool };
+
+/// Entry `index` of `provider` for a session connected to
+/// `session_database`, or null (no row, or hidden behind the session's).
+pub fn databaseEntry(provider: DatabaseCatalogProvider, index: usize, session_database: []const u8) ?DatabaseEntry {
+    const row = provider.row(provider.context, index) orelse return null;
+    if (!provider.use_session_database_name)
+        return .{ .row = row, .name = row.name, .current = types.same(row.name, session_database) };
+    if (row.session or !provider.session_rows) return .{ .row = row, .name = session_database, .current = true };
+    if (types.same(row.name, session_database)) return null;
+    return .{ .row = row, .name = row.name, .current = false };
+}
 
 /// A system view column. information_schema columns carry their domain
 /// (sql_identifier, cardinal_number, character_data, yes_or_no,
@@ -125,6 +171,42 @@ const information_schema = @import("information_schema.sig");
 
 fn col(name: []const u8, ty: types.Type) ViewColumn {
     return .{ .name = name, .ty = ty };
+}
+
+/// The built-in functions pg_proc.dat marks proleakproof (PostgreSQL
+/// 18.7; opr_sanity lists them), sorted by OID.
+const leakproof_builtins = [_]u16{
+    56, 57, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 72, 73, 74, 84, 144, 145, 146,
+    147, 148, 149, 150, 151, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 184, 185,
+    235, 236, 240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 287, 288, 289, 290,
+    291, 292, 293, 294, 295, 296, 297, 298, 299, 300, 301, 302, 303, 304, 305, 306, 307, 308, 309, 310,
+    311, 313, 316, 318, 350, 351, 354, 355, 356, 358, 359, 360, 377, 404, 406, 407, 409, 458, 459, 467,
+    468, 469, 470, 471, 472, 474, 475, 476, 477, 478, 479, 481, 482, 619, 652, 655, 656, 657, 658, 659,
+    677, 678, 679, 680, 681, 716, 717, 740, 741, 742, 743, 754, 830, 831, 832, 833, 834, 835, 836, 842,
+    852, 853, 854, 855, 856, 857, 888, 889, 890, 891, 892, 893, 920, 921, 922, 923, 924, 925, 926, 999,
+    1048, 1049, 1050, 1051, 1052, 1053, 1063, 1064, 1078, 1086, 1087, 1088, 1089, 1090, 1091, 1092, 1102, 1103, 1104, 1105,
+    1106, 1107, 1145, 1152, 1153, 1154, 1155, 1156, 1157, 1162, 1163, 1164, 1165, 1166, 1167, 1246, 1265, 1288, 1292, 1314,
+    1315, 1319, 1352, 1353, 1354, 1355, 1356, 1357, 1358, 1370, 1400, 1401, 1462, 1463, 1464, 1465, 1466, 1467, 1482, 1483,
+    1484, 1485, 1486, 1581, 1582, 1592, 1593, 1594, 1595, 1596, 1638, 1639, 1666, 1667, 1668, 1669, 1670, 1671, 1672, 1691,
+    1692, 1693, 1740, 1742, 1743, 1781, 1782, 1850, 1851, 1852, 1853, 1854, 1855, 1856, 1857, 1858, 1859, 1860, 1861, 1948,
+    1949, 1950, 1951, 1952, 1953, 1954, 2045, 2052, 2053, 2054, 2055, 2056, 2057, 2160, 2161, 2163, 2164, 2166, 2174, 2175,
+    2177, 2178, 2180, 2188, 2189, 2190, 2191, 2192, 2193, 2194, 2195, 2311, 2321, 2557, 2558, 2790, 2791, 2792, 2793, 2794,
+    2954, 2955, 2956, 2957, 2958, 2959, 2960, 3231, 3232, 3233, 3234, 3235, 3236, 3251, 3308, 3309, 3419, 3420, 3421, 3422,
+    3696, 4113, 4114, 4115, 4116, 4117, 4118, 4119, 4123, 5034, 5035, 5036, 5037, 5084, 5085, 5096, 6342, 6343, 6364, 6365,
+    6367, 6368, 6369, 6393, 6394,
+};
+
+/// pg_proc.proleakproof of built-in function `oid`.
+pub fn leakproofBuiltin(oid: i64) bool {
+    if (oid <= 0 or oid > std.math.maxInt(u16)) return false;
+    const wanted: u16 = @intCast(oid);
+    var low: usize = 0;
+    var high: usize = leakproof_builtins.len;
+    while (low < high) {
+        const middle = (low + high) / 2;
+        if (leakproof_builtins[middle] < wanted) low = middle + 1 else high = middle;
+    }
+    return low < leakproof_builtins.len and leakproof_builtins[low] == wanted;
 }
 
 const pg_type_columns = [_]ViewColumn{
@@ -144,6 +226,8 @@ const pg_type_columns = [_]ViewColumn{
 /// The columns every pg_type row producer writes before typeRow adds the
 /// I/O columns (U-06).
 pub const pg_type_base_columns = 20;
+/// pg_type.typacl (round 6 ddl: computed only when read).
+pub const pg_type_acl_column = 16;
 const pg_namespace_columns = [_]ViewColumn{ col("oid", .oid), col("nspname", .name), col("nspowner", .oid), col("nspacl", types.arrayType(.aclitem).?) };
 pub const pg_namespace_acl_column = pg_namespace_columns.len - 1;
 const pg_enum_columns = [_]ViewColumn{ col("oid", .oid), col("enumtypid", .oid), col("enumsortorder", .float4), col("enumlabel", .name) };
@@ -172,6 +256,26 @@ pub const access_methods = [_]struct { oid: u32, name: []const u8, kind: u8, han
     .{ .oid = 3580, .name = "brin", .kind = 'i', .handler = 335, .handler_name = "brinhandler", .result = 325 },
     .{ .oid = 4000, .name = "spgist", .kind = 'i', .handler = 334, .handler_name = "spghandler", .result = 325 },
 };
+/// pg_description rows initdb loads for built-in objects (pg_am.dat and
+/// pg_operator.dat descr fields; round 7, psqlmisc lane): the ones psql's
+/// describe commands show here. A COMMENT ON replaces one.
+pub const builtin_descriptions = [_]struct { objoid: u32, classoid: u32, text: []const u8 }{
+    .{ .objoid = heap_access_method, .classoid = 2601, .text = "heap table access method" },
+    .{ .objoid = btree_access_method, .classoid = 2601, .text = "b-tree index access method" },
+    .{ .objoid = hash_access_method, .classoid = 2601, .text = "hash index access method" },
+    .{ .objoid = 783, .classoid = 2601, .text = "GiST index access method" },
+    .{ .objoid = 2742, .classoid = 2601, .text = "GIN index access method" },
+    .{ .objoid = 4000, .classoid = 2601, .text = "SP-GiST index access method" },
+    .{ .objoid = 3580, .classoid = 2601, .text = "block range index (BRIN) access method" },
+    .{ .objoid = 558, .classoid = 2617, .text = "negate" },
+};
+
+/// The built-in description of (objoid, classoid); classoid 0 matches any.
+pub fn builtinDescription(objoid: u32, classoid: u32) ?[]const u8 {
+    for (builtin_descriptions) |row| if (row.objoid == objoid and (classoid == 0 or row.classoid == classoid)) return row.text;
+    return null;
+}
+
 pub const internal_type_oid: u32 = 2281;
 pub const builtin_pseudo_types = [_]struct { oid: u32, name: []const u8, bytes: i16, input: []const u8, storage: u8 = 'p' }{
     .{ .oid = 269, .name = "table_am_handler", .bytes = 4, .input = "table_am_handler_in" },
@@ -187,7 +291,6 @@ pub const builtin_pseudo_types = [_]struct { oid: u32, name: []const u8, bytes: 
 /// wave 6, catalog lane).
 pub const catalog_types = [_]struct { oid: u32, name: []const u8, len: i16, category: u8, array: u32, element: u32 = 0, input: []const u8, storage: u8 = 'p', array_name: []const u8 = "" }{
     .{ .oid = 22, .name = "int2vector", .len = -1, .category = 'A', .array = 1006, .element = 21, .input = "int2vectorin", .array_name = "_int2vector" },
-    .{ .oid = 27, .name = "tid", .len = 6, .category = 'U', .array = 1010, .input = "tidin", .array_name = "_tid" },
     .{ .oid = 29, .name = "cid", .len = 4, .category = 'U', .array = 1012, .input = "cidin", .array_name = "_cid" },
     .{ .oid = 30, .name = "oidvector", .len = -1, .category = 'A', .array = 1013, .element = 26, .input = "oidvectorin", .array_name = "_oidvector" },
     .{ .oid = 194, .name = "pg_node_tree", .len = -1, .category = 'Z', .array = 0, .input = "pg_node_tree_in", .storage = 'x' },
@@ -201,8 +304,296 @@ pub fn builtinRoutineName(oid: u32) ?[]const u8 {
     for (access_methods) |am| if (am.handler == oid) return am.handler_name;
     for (builtin_callbacks) |callback| if (callback.oid == oid) return callback.name;
     for (@import("operator_catalog.sig").functions) |op| if (op.function_oid == oid) return op.function_name;
+    for (io_function_names) |entry| if (entry.oid == oid) return entry.name;
     return null;
 }
+
+/// The names of the built-in types' I/O and support functions pg_type
+/// names (typreceive ... typsubscript; PostgreSQL 18.7's pg_proc.dat).
+const io_function_names = [_]struct { oid: u32, name: []const u8 }{
+    .{ .oid = 31, .name = "byteaout" },
+    .{ .oid = 33, .name = "charout" },
+    .{ .oid = 35, .name = "nameout" },
+    .{ .oid = 39, .name = "int2out" },
+    .{ .oid = 41, .name = "int2vectorout" },
+    .{ .oid = 43, .name = "int4out" },
+    .{ .oid = 45, .name = "regprocout" },
+    .{ .oid = 47, .name = "textout" },
+    .{ .oid = 49, .name = "tidout" },
+    .{ .oid = 51, .name = "xidout" },
+    .{ .oid = 53, .name = "cidout" },
+    .{ .oid = 55, .name = "oidvectorout" },
+    .{ .oid = 87, .name = "pg_ddl_command_out" },
+    .{ .oid = 88, .name = "pg_ddl_command_recv" },
+    .{ .oid = 90, .name = "pg_ddl_command_send" },
+    .{ .oid = 110, .name = "unknownout" },
+    .{ .oid = 118, .name = "point_out" },
+    .{ .oid = 120, .name = "lseg_out" },
+    .{ .oid = 122, .name = "path_out" },
+    .{ .oid = 124, .name = "box_out" },
+    .{ .oid = 196, .name = "pg_node_tree_out" },
+    .{ .oid = 197, .name = "pg_node_tree_recv" },
+    .{ .oid = 198, .name = "pg_node_tree_send" },
+    .{ .oid = 201, .name = "float4out" },
+    .{ .oid = 215, .name = "float8out" },
+    .{ .oid = 268, .name = "table_am_handler_out" },
+    .{ .oid = 322, .name = "json_out" },
+    .{ .oid = 323, .name = "json_recv" },
+    .{ .oid = 324, .name = "json_send" },
+    .{ .oid = 327, .name = "index_am_handler_out" },
+    .{ .oid = 348, .name = "poly_out" },
+    .{ .oid = 437, .name = "macaddr_out" },
+    .{ .oid = 461, .name = "int8out" },
+    .{ .oid = 751, .name = "array_out" },
+    .{ .oid = 887, .name = "cash_out" },
+    .{ .oid = 911, .name = "inet_out" },
+    .{ .oid = 1032, .name = "aclitemout" },
+    .{ .oid = 1045, .name = "bpcharout" },
+    .{ .oid = 1047, .name = "varcharout" },
+    .{ .oid = 1085, .name = "date_out" },
+    .{ .oid = 1144, .name = "time_out" },
+    .{ .oid = 1151, .name = "timestamptz_out" },
+    .{ .oid = 1161, .name = "interval_out" },
+    .{ .oid = 1243, .name = "boolout" },
+    .{ .oid = 1313, .name = "timestamp_out" },
+    .{ .oid = 1351, .name = "timetz_out" },
+    .{ .oid = 1427, .name = "cidr_out" },
+    .{ .oid = 1451, .name = "circle_out" },
+    .{ .oid = 1491, .name = "line_out" },
+    .{ .oid = 1565, .name = "bit_out" },
+    .{ .oid = 1580, .name = "varbit_out" },
+    .{ .oid = 1702, .name = "numeric_out" },
+    .{ .oid = 1799, .name = "oidout" },
+    .{ .oid = 2213, .name = "regprocedureout" },
+    .{ .oid = 2215, .name = "regoperout" },
+    .{ .oid = 2217, .name = "regoperatorout" },
+    .{ .oid = 2219, .name = "regclassout" },
+    .{ .oid = 2221, .name = "regtypeout" },
+    .{ .oid = 2291, .name = "record_out" },
+    .{ .oid = 2293, .name = "cstring_out" },
+    .{ .oid = 2295, .name = "any_out" },
+    .{ .oid = 2297, .name = "anyarray_out" },
+    .{ .oid = 2299, .name = "void_out" },
+    .{ .oid = 2301, .name = "trigger_out" },
+    .{ .oid = 2303, .name = "language_handler_out" },
+    .{ .oid = 2305, .name = "internal_out" },
+    .{ .oid = 2313, .name = "anyelement_out" },
+    .{ .oid = 2400, .name = "array_recv" },
+    .{ .oid = 2401, .name = "array_send" },
+    .{ .oid = 2402, .name = "record_recv" },
+    .{ .oid = 2403, .name = "record_send" },
+    .{ .oid = 2404, .name = "int2recv" },
+    .{ .oid = 2405, .name = "int2send" },
+    .{ .oid = 2406, .name = "int4recv" },
+    .{ .oid = 2407, .name = "int4send" },
+    .{ .oid = 2408, .name = "int8recv" },
+    .{ .oid = 2409, .name = "int8send" },
+    .{ .oid = 2410, .name = "int2vectorrecv" },
+    .{ .oid = 2411, .name = "int2vectorsend" },
+    .{ .oid = 2412, .name = "bytearecv" },
+    .{ .oid = 2413, .name = "byteasend" },
+    .{ .oid = 2414, .name = "textrecv" },
+    .{ .oid = 2415, .name = "textsend" },
+    .{ .oid = 2416, .name = "unknownrecv" },
+    .{ .oid = 2417, .name = "unknownsend" },
+    .{ .oid = 2418, .name = "oidrecv" },
+    .{ .oid = 2419, .name = "oidsend" },
+    .{ .oid = 2420, .name = "oidvectorrecv" },
+    .{ .oid = 2421, .name = "oidvectorsend" },
+    .{ .oid = 2422, .name = "namerecv" },
+    .{ .oid = 2423, .name = "namesend" },
+    .{ .oid = 2424, .name = "float4recv" },
+    .{ .oid = 2425, .name = "float4send" },
+    .{ .oid = 2426, .name = "float8recv" },
+    .{ .oid = 2427, .name = "float8send" },
+    .{ .oid = 2428, .name = "point_recv" },
+    .{ .oid = 2429, .name = "point_send" },
+    .{ .oid = 2430, .name = "bpcharrecv" },
+    .{ .oid = 2431, .name = "bpcharsend" },
+    .{ .oid = 2432, .name = "varcharrecv" },
+    .{ .oid = 2433, .name = "varcharsend" },
+    .{ .oid = 2434, .name = "charrecv" },
+    .{ .oid = 2435, .name = "charsend" },
+    .{ .oid = 2436, .name = "boolrecv" },
+    .{ .oid = 2437, .name = "boolsend" },
+    .{ .oid = 2438, .name = "tidrecv" },
+    .{ .oid = 2439, .name = "tidsend" },
+    .{ .oid = 2440, .name = "xidrecv" },
+    .{ .oid = 2441, .name = "xidsend" },
+    .{ .oid = 2442, .name = "cidrecv" },
+    .{ .oid = 2443, .name = "cidsend" },
+    .{ .oid = 2444, .name = "regprocrecv" },
+    .{ .oid = 2445, .name = "regprocsend" },
+    .{ .oid = 2446, .name = "regprocedurerecv" },
+    .{ .oid = 2447, .name = "regproceduresend" },
+    .{ .oid = 2448, .name = "regoperrecv" },
+    .{ .oid = 2449, .name = "regopersend" },
+    .{ .oid = 2450, .name = "regoperatorrecv" },
+    .{ .oid = 2451, .name = "regoperatorsend" },
+    .{ .oid = 2452, .name = "regclassrecv" },
+    .{ .oid = 2453, .name = "regclasssend" },
+    .{ .oid = 2454, .name = "regtyperecv" },
+    .{ .oid = 2455, .name = "regtypesend" },
+    .{ .oid = 2456, .name = "bit_recv" },
+    .{ .oid = 2457, .name = "bit_send" },
+    .{ .oid = 2458, .name = "varbit_recv" },
+    .{ .oid = 2459, .name = "varbit_send" },
+    .{ .oid = 2460, .name = "numeric_recv" },
+    .{ .oid = 2461, .name = "numeric_send" },
+    .{ .oid = 2468, .name = "date_recv" },
+    .{ .oid = 2469, .name = "date_send" },
+    .{ .oid = 2470, .name = "time_recv" },
+    .{ .oid = 2471, .name = "time_send" },
+    .{ .oid = 2472, .name = "timetz_recv" },
+    .{ .oid = 2473, .name = "timetz_send" },
+    .{ .oid = 2474, .name = "timestamp_recv" },
+    .{ .oid = 2475, .name = "timestamp_send" },
+    .{ .oid = 2476, .name = "timestamptz_recv" },
+    .{ .oid = 2477, .name = "timestamptz_send" },
+    .{ .oid = 2478, .name = "interval_recv" },
+    .{ .oid = 2479, .name = "interval_send" },
+    .{ .oid = 2480, .name = "lseg_recv" },
+    .{ .oid = 2481, .name = "lseg_send" },
+    .{ .oid = 2482, .name = "path_recv" },
+    .{ .oid = 2483, .name = "path_send" },
+    .{ .oid = 2484, .name = "box_recv" },
+    .{ .oid = 2485, .name = "box_send" },
+    .{ .oid = 2486, .name = "poly_recv" },
+    .{ .oid = 2487, .name = "poly_send" },
+    .{ .oid = 2488, .name = "line_recv" },
+    .{ .oid = 2489, .name = "line_send" },
+    .{ .oid = 2490, .name = "circle_recv" },
+    .{ .oid = 2491, .name = "circle_send" },
+    .{ .oid = 2492, .name = "cash_recv" },
+    .{ .oid = 2493, .name = "cash_send" },
+    .{ .oid = 2494, .name = "macaddr_recv" },
+    .{ .oid = 2495, .name = "macaddr_send" },
+    .{ .oid = 2496, .name = "inet_recv" },
+    .{ .oid = 2497, .name = "inet_send" },
+    .{ .oid = 2498, .name = "cidr_recv" },
+    .{ .oid = 2499, .name = "cidr_send" },
+    .{ .oid = 2500, .name = "cstring_recv" },
+    .{ .oid = 2501, .name = "cstring_send" },
+    .{ .oid = 2502, .name = "anyarray_recv" },
+    .{ .oid = 2503, .name = "anyarray_send" },
+    .{ .oid = 2598, .name = "domain_recv" },
+    .{ .oid = 2778, .name = "anynonarray_out" },
+    .{ .oid = 2894, .name = "xml_out" },
+    .{ .oid = 2898, .name = "xml_recv" },
+    .{ .oid = 2899, .name = "xml_send" },
+    .{ .oid = 2902, .name = "varbittypmodin" },
+    .{ .oid = 2903, .name = "intervaltypmodin" },
+    .{ .oid = 2904, .name = "intervaltypmodout" },
+    .{ .oid = 2905, .name = "timestamptypmodin" },
+    .{ .oid = 2906, .name = "timestamptypmodout" },
+    .{ .oid = 2907, .name = "timestamptztypmodin" },
+    .{ .oid = 2908, .name = "timestamptztypmodout" },
+    .{ .oid = 2909, .name = "timetypmodin" },
+    .{ .oid = 2910, .name = "timetypmodout" },
+    .{ .oid = 2911, .name = "timetztypmodin" },
+    .{ .oid = 2912, .name = "timetztypmodout" },
+    .{ .oid = 2913, .name = "bpchartypmodin" },
+    .{ .oid = 2914, .name = "bpchartypmodout" },
+    .{ .oid = 2915, .name = "varchartypmodin" },
+    .{ .oid = 2916, .name = "varchartypmodout" },
+    .{ .oid = 2917, .name = "numerictypmodin" },
+    .{ .oid = 2918, .name = "numerictypmodout" },
+    .{ .oid = 2919, .name = "bittypmodin" },
+    .{ .oid = 2920, .name = "bittypmodout" },
+    .{ .oid = 2921, .name = "varbittypmodout" },
+    .{ .oid = 2940, .name = "txid_snapshot_out" },
+    .{ .oid = 2941, .name = "txid_snapshot_recv" },
+    .{ .oid = 2942, .name = "txid_snapshot_send" },
+    .{ .oid = 2953, .name = "uuid_out" },
+    .{ .oid = 2961, .name = "uuid_recv" },
+    .{ .oid = 2962, .name = "uuid_send" },
+    .{ .oid = 3117, .name = "fdw_handler_out" },
+    .{ .oid = 3120, .name = "void_recv" },
+    .{ .oid = 3121, .name = "void_send" },
+    .{ .oid = 3230, .name = "pg_lsn_out" },
+    .{ .oid = 3238, .name = "pg_lsn_recv" },
+    .{ .oid = 3239, .name = "pg_lsn_send" },
+    .{ .oid = 3312, .name = "tsm_handler_out" },
+    .{ .oid = 3356, .name = "pg_ndistinct_out" },
+    .{ .oid = 3357, .name = "pg_ndistinct_recv" },
+    .{ .oid = 3358, .name = "pg_ndistinct_send" },
+    .{ .oid = 3405, .name = "pg_dependencies_out" },
+    .{ .oid = 3406, .name = "pg_dependencies_recv" },
+    .{ .oid = 3407, .name = "pg_dependencies_send" },
+    .{ .oid = 3446, .name = "macaddr8_recv" },
+    .{ .oid = 3447, .name = "macaddr8_send" },
+    .{ .oid = 3505, .name = "anyenum_out" },
+    .{ .oid = 3507, .name = "enum_out" },
+    .{ .oid = 3532, .name = "enum_recv" },
+    .{ .oid = 3533, .name = "enum_send" },
+    .{ .oid = 3595, .name = "event_trigger_out" },
+    .{ .oid = 3611, .name = "tsvectorout" },
+    .{ .oid = 3613, .name = "tsqueryout" },
+    .{ .oid = 3638, .name = "tsvectorsend" },
+    .{ .oid = 3639, .name = "tsvectorrecv" },
+    .{ .oid = 3640, .name = "tsquerysend" },
+    .{ .oid = 3641, .name = "tsqueryrecv" },
+    .{ .oid = 3647, .name = "gtsvectorout" },
+    .{ .oid = 3688, .name = "ts_typanalyze" },
+    .{ .oid = 3737, .name = "regconfigout" },
+    .{ .oid = 3738, .name = "regconfigrecv" },
+    .{ .oid = 3739, .name = "regconfigsend" },
+    .{ .oid = 3772, .name = "regdictionaryout" },
+    .{ .oid = 3773, .name = "regdictionaryrecv" },
+    .{ .oid = 3774, .name = "regdictionarysend" },
+    .{ .oid = 3803, .name = "jsonb_send" },
+    .{ .oid = 3804, .name = "jsonb_out" },
+    .{ .oid = 3805, .name = "jsonb_recv" },
+    .{ .oid = 3816, .name = "array_typanalyze" },
+    .{ .oid = 3833, .name = "anyrange_out" },
+    .{ .oid = 3835, .name = "range_out" },
+    .{ .oid = 3836, .name = "range_recv" },
+    .{ .oid = 3837, .name = "range_send" },
+    .{ .oid = 3916, .name = "range_typanalyze" },
+    .{ .oid = 4002, .name = "jsonpath_recv" },
+    .{ .oid = 4003, .name = "jsonpath_out" },
+    .{ .oid = 4004, .name = "jsonpath_send" },
+    .{ .oid = 4085, .name = "regnamespaceout" },
+    .{ .oid = 4087, .name = "regnamespacerecv" },
+    .{ .oid = 4088, .name = "regnamespacesend" },
+    .{ .oid = 4092, .name = "regroleout" },
+    .{ .oid = 4094, .name = "regrolerecv" },
+    .{ .oid = 4095, .name = "regrolesend" },
+    .{ .oid = 4111, .name = "macaddr8_out" },
+    .{ .oid = 4194, .name = "regcollationout" },
+    .{ .oid = 4196, .name = "regcollationrecv" },
+    .{ .oid = 4197, .name = "regcollationsend" },
+    .{ .oid = 4227, .name = "anycompatiblemultirange_out" },
+    .{ .oid = 4230, .name = "anymultirange_out" },
+    .{ .oid = 4232, .name = "multirange_out" },
+    .{ .oid = 4233, .name = "multirange_recv" },
+    .{ .oid = 4234, .name = "multirange_send" },
+    .{ .oid = 4242, .name = "multirange_typanalyze" },
+    .{ .oid = 4597, .name = "brin_bloom_summary_out" },
+    .{ .oid = 4598, .name = "brin_bloom_summary_recv" },
+    .{ .oid = 4599, .name = "brin_bloom_summary_send" },
+    .{ .oid = 4639, .name = "brin_minmax_multi_summary_out" },
+    .{ .oid = 4640, .name = "brin_minmax_multi_summary_recv" },
+    .{ .oid = 4641, .name = "brin_minmax_multi_summary_send" },
+    .{ .oid = 5019, .name = "pg_mcv_list_out" },
+    .{ .oid = 5020, .name = "pg_mcv_list_recv" },
+    .{ .oid = 5021, .name = "pg_mcv_list_send" },
+    .{ .oid = 5056, .name = "pg_snapshot_out" },
+    .{ .oid = 5057, .name = "pg_snapshot_recv" },
+    .{ .oid = 5058, .name = "pg_snapshot_send" },
+    .{ .oid = 5081, .name = "xid8out" },
+    .{ .oid = 5082, .name = "xid8recv" },
+    .{ .oid = 5083, .name = "xid8send" },
+    .{ .oid = 5087, .name = "anycompatible_out" },
+    .{ .oid = 5089, .name = "anycompatiblearray_out" },
+    .{ .oid = 5090, .name = "anycompatiblearray_recv" },
+    .{ .oid = 5091, .name = "anycompatiblearray_send" },
+    .{ .oid = 5093, .name = "anycompatiblenonarray_out" },
+    .{ .oid = 5095, .name = "anycompatiblerange_out" },
+    .{ .oid = 6098, .name = "jsonb_subscript_handler" },
+    .{ .oid = 6179, .name = "array_subscript_handler" },
+    .{ .oid = 6180, .name = "raw_array_subscript_handler" },
+};
 
 const BuiltinCallback = struct {
     oid: u32,
@@ -218,6 +609,12 @@ const BuiltinCallback = struct {
     outs: []const u32 = &.{},
     /// proargnames: the IN then the OUT parameters' names (empty: none).
     names: []const []const u8 = &.{},
+    /// The last argument is VARIADIC (round 2: ordered_set_transition_multi).
+    variadic: bool = false,
+    /// pg_proc.prokind ('a': an aggregate, prosrc aggregate_dummy).
+    kind: u8 = 'f',
+    /// pg_proc.proretset (RETURNS SETOF).
+    retset: bool = false,
 };
 
 /// Catalog identities of the tokenizer used by the simple configuration.
@@ -669,24 +1066,23 @@ pub const encoding_names = [_][]const u8{
 /// pg_char_to_encoding: an encoding name, compared ignoring case and the
 /// characters other than letters and digits.
 pub fn encodingId(name: []const u8) ?u8 {
-    for (encoding_names, 0..) |candidate, id| {
-        if (encodingSame(candidate, name)) return @intCast(id);
-    }
+    // pg_char_to_encoding: empty or NAMEDATALEN-long names are none.
+    if (name.len == 0 or name.len >= 64) return null;
+    var clean: [64]u8 = undefined;
+    var used: usize = 0;
+    for (name) |byte| if (std.ascii.isAlphanumeric(byte)) {
+        clean[used] = std.ascii.toLower(byte);
+        used += 1;
+    };
+    for (encoding_aliases) |entry| if (std.mem.eql(u8, entry[0], clean[0..used])) {
+        for (encoding_names, 0..) |candidate, id| if (std.mem.eql(u8, candidate, entry[1])) return @intCast(id);
+    };
     return null;
 }
 
-fn encodingSame(a: []const u8, b: []const u8) bool {
-    var i: usize = 0;
-    var j: usize = 0;
-    while (true) {
-        while (i < a.len and !std.ascii.isAlphanumeric(a[i])) i += 1;
-        while (j < b.len and !std.ascii.isAlphanumeric(b[j])) j += 1;
-        if (i == a.len or j == b.len) return i == a.len and j == b.len;
-        if (std.ascii.toLower(a[i]) != std.ascii.toLower(b[j])) return false;
-        i += 1;
-        j += 1;
-    }
-}
+/// PostgreSQL's pg_encname_tbl (encnames.c): every accepted spelling,
+/// cleaned as clean_encoding_name does, and the encoding it names.
+const encoding_aliases = [_][2][]const u8{ .{ "abc", "WIN1258" }, .{ "alt", "WIN866" }, .{ "big5", "BIG5" }, .{ "euccn", "EUC_CN" }, .{ "eucjis2004", "EUC_JIS_2004" }, .{ "eucjp", "EUC_JP" }, .{ "euckr", "EUC_KR" }, .{ "euctw", "EUC_TW" }, .{ "gb18030", "GB18030" }, .{ "gbk", "GBK" }, .{ "iso88591", "LATIN1" }, .{ "iso885910", "LATIN6" }, .{ "iso885913", "LATIN7" }, .{ "iso885914", "LATIN8" }, .{ "iso885915", "LATIN9" }, .{ "iso885916", "LATIN10" }, .{ "iso88592", "LATIN2" }, .{ "iso88593", "LATIN3" }, .{ "iso88594", "LATIN4" }, .{ "iso88595", "ISO_8859_5" }, .{ "iso88596", "ISO_8859_6" }, .{ "iso88597", "ISO_8859_7" }, .{ "iso88598", "ISO_8859_8" }, .{ "iso88599", "LATIN5" }, .{ "johab", "JOHAB" }, .{ "koi8", "KOI8R" }, .{ "koi8r", "KOI8R" }, .{ "koi8u", "KOI8U" }, .{ "latin1", "LATIN1" }, .{ "latin10", "LATIN10" }, .{ "latin2", "LATIN2" }, .{ "latin3", "LATIN3" }, .{ "latin4", "LATIN4" }, .{ "latin5", "LATIN5" }, .{ "latin6", "LATIN6" }, .{ "latin7", "LATIN7" }, .{ "latin8", "LATIN8" }, .{ "latin9", "LATIN9" }, .{ "mskanji", "SJIS" }, .{ "muleinternal", "MULE_INTERNAL" }, .{ "shiftjis", "SJIS" }, .{ "shiftjis2004", "SHIFT_JIS_2004" }, .{ "sjis", "SJIS" }, .{ "sqlascii", "SQL_ASCII" }, .{ "tcvn", "WIN1258" }, .{ "tcvn5712", "WIN1258" }, .{ "uhc", "UHC" }, .{ "unicode", "UTF8" }, .{ "utf8", "UTF8" }, .{ "vscii", "WIN1258" }, .{ "win", "WIN1251" }, .{ "win1250", "WIN1250" }, .{ "win1251", "WIN1251" }, .{ "win1252", "WIN1252" }, .{ "win1253", "WIN1253" }, .{ "win1254", "WIN1254" }, .{ "win1255", "WIN1255" }, .{ "win1256", "WIN1256" }, .{ "win1257", "WIN1257" }, .{ "win1258", "WIN1258" }, .{ "win866", "WIN866" }, .{ "win874", "WIN874" }, .{ "win932", "SJIS" }, .{ "win936", "GBK" }, .{ "win949", "UHC" }, .{ "win950", "BIG5" }, .{ "windows1250", "WIN1250" }, .{ "windows1251", "WIN1251" }, .{ "windows1252", "WIN1252" }, .{ "windows1253", "WIN1253" }, .{ "windows1254", "WIN1254" }, .{ "windows1255", "WIN1255" }, .{ "windows1256", "WIN1256" }, .{ "windows1257", "WIN1257" }, .{ "windows1258", "WIN1258" }, .{ "windows866", "WIN866" }, .{ "windows874", "WIN874" }, .{ "windows932", "SJIS" }, .{ "windows936", "GBK" }, .{ "windows949", "UHC" }, .{ "windows950", "BIG5" } };
 
 /// The encoding conversion functions PostgreSQL ships (the conproc of
 /// pg_conversion.dat): CREATE CONVERSION may name one.
@@ -717,6 +1113,14 @@ pub const builtin_callbacks = [_]BuiltinCallback{
     simple_template.init, simple_template.lexize,
     int4range_canonical, int8range_canonical, daterange_canonical,
     .{ .oid = 3778, .name = "pg_tablespace_location", .args = &.{26}, .result = 25, .volatility = 's' },
+    // The built-in foreign-data wrapper validator (round 6, catalog lane):
+    // fdwvalidator of CREATE FOREIGN DATA WRAPPER ... VALIDATOR.
+    .{ .oid = 2316, .name = "postgresql_fdw_validator", .args = &.{ 1009, 26 }, .result = 16 },
+    // regproc / regprocedure names of two built-ins (regproc.sql).
+    .{ .oid = 1299, .name = "now", .args = &.{}, .result = 1184, .volatility = 's' },
+    .{ .oid = 1705, .name = "abs", .args = &.{1700}, .result = 1700, .source = "numeric_abs" },
+    // btree_index.sql orders the abs rows of pg_proc by proargtypes.
+    .{ .oid = 1396, .name = "abs", .args = &.{20}, .result = 20, .source = "int8abs" },
     .{ .oid = 2162, .name = "pg_get_function_arguments", .args = &.{26}, .result = 25, .volatility = 's' },
     .{ .oid = 2165, .name = "pg_get_function_result", .args = &.{26}, .result = 25, .volatility = 's' },
     .{ .oid = 2232, .name = "pg_get_function_identity_arguments", .args = &.{26}, .result = 25, .volatility = 's' },
@@ -743,7 +1147,128 @@ pub const builtin_callbacks = [_]BuiltinCallback{
     .{ .oid = 3459, .name = "lo_get", .args = &.{ 26, 20, 23 }, .result = 17, .volatility = 'v', .source = "be_lo_get_fragment" },
     .{ .oid = 6177, .name = "date_bin", .args = &.{ 1186, 1114, 1114 }, .result = 1114, .source = "timestamp_bin" },
     .{ .oid = 6178, .name = "date_bin", .args = &.{ 1186, 1184, 1184 }, .result = 1184, .source = "timestamptz_bin" },
-} ++ overlap_callbacks ++ wave7_callbacks;
+} ++ psql_described_callbacks ++ overlap_callbacks ++ wave7_callbacks ++ aggregate_support_callbacks ++ operator_support_callbacks ++ btree_support_callbacks ++ foreign_key_trigger_callbacks;
+
+/// The trigger functions of foreign keys' internal triggers (pg_trigger
+/// tgfoid; round 13, ddl lane). Catalog rows only: the engine checks
+/// foreign keys itself.
+const foreign_key_trigger_callbacks = [_]BuiltinCallback{
+    .{ .oid = 1644, .name = "RI_FKey_check_ins", .args = &.{}, .result = 2279, .volatility = 'v' },
+    .{ .oid = 1645, .name = "RI_FKey_check_upd", .args = &.{}, .result = 2279, .volatility = 'v' },
+    .{ .oid = 1646, .name = "RI_FKey_cascade_del", .args = &.{}, .result = 2279, .volatility = 'v' },
+    .{ .oid = 1647, .name = "RI_FKey_cascade_upd", .args = &.{}, .result = 2279, .volatility = 'v' },
+    .{ .oid = 1648, .name = "RI_FKey_restrict_del", .args = &.{}, .result = 2279, .volatility = 'v' },
+    .{ .oid = 1649, .name = "RI_FKey_restrict_upd", .args = &.{}, .result = 2279, .volatility = 'v' },
+    .{ .oid = 1650, .name = "RI_FKey_setnull_del", .args = &.{}, .result = 2279, .volatility = 'v' },
+    .{ .oid = 1651, .name = "RI_FKey_setnull_upd", .args = &.{}, .result = 2279, .volatility = 'v' },
+    .{ .oid = 1652, .name = "RI_FKey_setdefault_del", .args = &.{}, .result = 2279, .volatility = 'v' },
+    .{ .oid = 1653, .name = "RI_FKey_setdefault_upd", .args = &.{}, .result = 2279, .volatility = 'v' },
+    .{ .oid = 1654, .name = "RI_FKey_noaction_del", .args = &.{}, .result = 2279, .volatility = 'v' },
+    .{ .oid = 1655, .name = "RI_FKey_noaction_upd", .args = &.{}, .result = 2279, .volatility = 'v' },
+    // trigfuncs.c (round 14, plpgsql lane): the engine runs it as a
+    // trigger function (sql.sig builtinTrigger).
+    .{ .oid = 1291, .name = "suppress_redundant_updates_trigger", .args = &.{}, .result = 2279, .volatility = 'v' },
+    // tsvector_op.c (round 16): run by sql.sig tsvectorUpdateTrigger.
+    .{ .oid = 3752, .name = "tsvector_update_trigger", .args = &.{}, .result = 2279, .volatility = 'v' },
+    .{ .oid = 3753, .name = "tsvector_update_trigger_column", .args = &.{}, .result = 2279, .volatility = 'v' },
+};
+
+/// pg_proc rows of built-ins psql's \df describes (round 7, psqlmisc
+/// lane; PostgreSQL 18.7's OIDs, signatures and prosrc). Catalog rows:
+/// calls bind through the binder's own tables.
+const psql_described_callbacks = [_]BuiltinCallback{
+    .{ .oid = 1347, .name = "exp", .args = &.{701}, .result = 701, .source = "dexp" },
+    .{ .oid = 1732, .name = "exp", .args = &.{1700}, .result = 1700, .source = "numeric_exp" },
+    .{ .oid = 1733, .name = "numeric_exp", .args = &.{1700}, .result = 1700 },
+    .{ .oid = 1344, .name = "sqrt", .args = &.{701}, .result = 701, .source = "dsqrt" },
+    .{ .oid = 1730, .name = "sqrt", .args = &.{1700}, .result = 1700, .source = "numeric_sqrt" },
+    .{ .oid = 1731, .name = "numeric_sqrt", .args = &.{1700}, .result = 1700 },
+    .{ .oid = 1035, .name = "aclinsert", .args = &.{ 1034, 1033 }, .result = 1034 },
+    .{ .oid = 1036, .name = "aclremove", .args = &.{ 1034, 1033 }, .result = 1034 },
+    .{ .oid = 1037, .name = "aclcontains", .args = &.{ 1034, 1033 }, .result = 16 },
+    .{ .oid = 1689, .name = "aclexplode", .args = &.{1034}, .outs = &.{ 26, 26, 25, 16 }, .names = &.{ "acl", "grantor", "grantee", "privilege_type", "is_grantable" }, .result = 2249, .volatility = 's', .retset = true },
+    .{ .oid = 2250, .name = "has_database_privilege", .args = &.{ 19, 25, 25 }, .result = 16, .volatility = 's', .source = "has_database_privilege_name_name" },
+    .{ .oid = 2251, .name = "has_database_privilege", .args = &.{ 19, 26, 25 }, .result = 16, .volatility = 's', .source = "has_database_privilege_name_id" },
+    .{ .oid = 2252, .name = "has_database_privilege", .args = &.{ 26, 25, 25 }, .result = 16, .volatility = 's', .source = "has_database_privilege_id_name" },
+    .{ .oid = 2253, .name = "has_database_privilege", .args = &.{ 26, 26, 25 }, .result = 16, .volatility = 's', .source = "has_database_privilege_id_id" },
+    .{ .oid = 2254, .name = "has_database_privilege", .args = &.{ 25, 25 }, .result = 16, .volatility = 's', .source = "has_database_privilege_name" },
+    .{ .oid = 2255, .name = "has_database_privilege", .args = &.{ 26, 25 }, .result = 16, .volatility = 's', .source = "has_database_privilege_id" },
+    .{ .oid = 2236, .name = "bit_and", .args = &.{21}, .result = 21, .strict = false, .kind = 'a', .source = "aggregate_dummy" },
+    .{ .oid = 2237, .name = "bit_or", .args = &.{21}, .result = 21, .strict = false, .kind = 'a', .source = "aggregate_dummy" },
+    .{ .oid = 6164, .name = "bit_xor", .args = &.{21}, .result = 21, .strict = false, .kind = 'a', .source = "aggregate_dummy" },
+};
+
+/// btree support procedures ALTER OPERATOR FAMILY ... FUNCTION may name
+/// (round 2, routines lane). Catalog rows only: indexes compare with the
+/// store's typed comparator.
+const btree_support_callbacks = [_]BuiltinCallback{
+    .{ .oid = 2191, .name = "btint42cmp", .args = &.{ 23, 21 }, .result = 23 },
+    .{ .oid = 5051, .name = "btequalimage", .args = &.{26}, .result = 16 },
+    .{ .oid = 6403, .name = "btint4skipsupport", .args = &.{internal_type_oid}, .result = 2278 },
+};
+
+/// pg_proc rows CREATE OPERATOR may name (round 2, routines lane):
+/// factorial, and the selectivity estimators of RESTRICT (internal, oid,
+/// internal, int4) and JOIN (internal, oid, internal, int2, internal).
+/// The estimators are catalog rows only: no planner runs them.
+const operator_support_callbacks = [_]BuiltinCallback{
+    .{ .oid = 1376, .name = "factorial", .args = &.{20}, .result = 1700, .source = "numeric_fac" },
+    .{ .oid = 101, .name = "eqsel", .args = &.{ 2281, 26, 2281, 23 }, .result = 701, .volatility = 's' },
+    .{ .oid = 102, .name = "neqsel", .args = &.{ 2281, 26, 2281, 23 }, .result = 701, .volatility = 's' },
+    .{ .oid = 103, .name = "scalarltsel", .args = &.{ 2281, 26, 2281, 23 }, .result = 701, .volatility = 's' },
+    .{ .oid = 104, .name = "scalargtsel", .args = &.{ 2281, 26, 2281, 23 }, .result = 701, .volatility = 's' },
+    .{ .oid = 336, .name = "scalarlesel", .args = &.{ 2281, 26, 2281, 23 }, .result = 701, .volatility = 's' },
+    .{ .oid = 337, .name = "scalargesel", .args = &.{ 2281, 26, 2281, 23 }, .result = 701, .volatility = 's' },
+    .{ .oid = 139, .name = "areasel", .args = &.{ 2281, 26, 2281, 23 }, .result = 701, .volatility = 's' },
+    .{ .oid = 1300, .name = "positionsel", .args = &.{ 2281, 26, 2281, 23 }, .result = 701, .volatility = 's' },
+    .{ .oid = 1302, .name = "contsel", .args = &.{ 2281, 26, 2281, 23 }, .result = 701, .volatility = 's' },
+    .{ .oid = 3437, .name = "matchingsel", .args = &.{ 2281, 26, 2281, 23 }, .result = 701, .volatility = 's' },
+    .{ .oid = 105, .name = "eqjoinsel", .args = &.{ 2281, 26, 2281, 21, 2281 }, .result = 701, .volatility = 's' },
+    .{ .oid = 106, .name = "neqjoinsel", .args = &.{ 2281, 26, 2281, 21, 2281 }, .result = 701, .volatility = 's' },
+    .{ .oid = 107, .name = "scalarltjoinsel", .args = &.{ 2281, 26, 2281, 21, 2281 }, .result = 701, .volatility = 's' },
+    .{ .oid = 108, .name = "scalargtjoinsel", .args = &.{ 2281, 26, 2281, 21, 2281 }, .result = 701, .volatility = 's' },
+    .{ .oid = 386, .name = "scalarlejoinsel", .args = &.{ 2281, 26, 2281, 21, 2281 }, .result = 701, .volatility = 's' },
+    .{ .oid = 398, .name = "scalargejoinsel", .args = &.{ 2281, 26, 2281, 21, 2281 }, .result = 701, .volatility = 's' },
+    .{ .oid = 140, .name = "areajoinsel", .args = &.{ 2281, 26, 2281, 21, 2281 }, .result = 701, .volatility = 's' },
+    .{ .oid = 1301, .name = "positionjoinsel", .args = &.{ 2281, 26, 2281, 21, 2281 }, .result = 701, .volatility = 's' },
+    .{ .oid = 1303, .name = "contjoinsel", .args = &.{ 2281, 26, 2281, 21, 2281 }, .result = 701, .volatility = 's' },
+    .{ .oid = 3438, .name = "matchingjoinsel", .args = &.{ 2281, 26, 2281, 21, 2281 }, .result = 701, .volatility = 's' },
+};
+
+/// pg_proc rows of the aggregate support functions CREATE AGGREGATE may
+/// name (round 2, routines lane; PostgreSQL's OIDs, signatures and
+/// strictness). 2281 is internal, 2276 "any", 2283 anyelement, 2275
+/// cstring. The ones with an SQL-expressible body run through
+/// routine_catalog.internalBody; the internal-state ones are catalog rows.
+const aggregate_support_callbacks = [_]BuiltinCallback{
+    .{ .oid = 1219, .name = "int8inc", .args = &.{20}, .result = 20 },
+    .{ .oid = 2804, .name = "int8inc_any", .args = &.{ 20, 2276 }, .result = 20 },
+    // sum(int4)'s transition (privileges.sql priv_testagg1, aggregates.sql
+    // balk; round 16, security lane): not strict.
+    .{ .oid = 1841, .name = "int4_sum", .args = &.{ 20, 23 }, .result = 20, .strict = false },
+    .{ .oid = 1963, .name = "int4_avg_accum", .args = &.{ 1016, 23 }, .result = 1016 },
+    .{ .oid = 1964, .name = "int8_avg", .args = &.{1016}, .result = 1700 },
+    .{ .oid = 222, .name = "float8_accum", .args = &.{ 1022, 701 }, .result = 1022 },
+    .{ .oid = 1830, .name = "float8_avg", .args = &.{1022}, .result = 701 },
+    .{ .oid = 768, .name = "int4larger", .args = &.{ 23, 23 }, .result = 23 },
+    .{ .oid = 769, .name = "int4smaller", .args = &.{ 23, 23 }, .result = 23 },
+    .{ .oid = 1236, .name = "int8larger", .args = &.{ 20, 20 }, .result = 20 },
+    .{ .oid = 1237, .name = "int8smaller", .args = &.{ 20, 20 }, .result = 20 },
+    .{ .oid = 378, .name = "array_append", .args = &.{ 5078, 5077 }, .result = 5078, .strict = false },
+    // array_larger / array_smaller (polymorphism.sql array_larger_accum).
+    .{ .oid = 515, .name = "array_larger", .args = &.{ 2277, 2277 }, .result = 2277 },
+    .{ .oid = 516, .name = "array_smaller", .args = &.{ 2277, 2277 }, .result = 2277 },
+    .{ .oid = 1702, .name = "numeric_out", .args = &.{1700}, .result = 2275 },
+    .{ .oid = 2858, .name = "numeric_avg_accum", .args = &.{ 2281, 1700 }, .result = 2281, .strict = false },
+    .{ .oid = 1837, .name = "numeric_avg", .args = &.{2281}, .result = 1700, .strict = false },
+    .{ .oid = 3337, .name = "numeric_avg_combine", .args = &.{ 2281, 2281 }, .result = 2281, .strict = false },
+    .{ .oid = 2740, .name = "numeric_avg_serialize", .args = &.{2281}, .result = 17 },
+    .{ .oid = 2741, .name = "numeric_avg_deserialize", .args = &.{ 17, 2281 }, .result = 2281 },
+    .{ .oid = 3970, .name = "ordered_set_transition", .args = &.{ 2281, 2276 }, .result = 2281, .strict = false },
+    .{ .oid = 3971, .name = "ordered_set_transition_multi", .args = &.{ 2281, 2276 }, .result = 2281, .strict = false, .variadic = true },
+    .{ .oid = 3973, .name = "percentile_disc_final", .args = &.{ 2281, 701, 2283 }, .result = 2283, .strict = false },
+    .{ .oid = 3987, .name = "rank_final", .args = &.{ 2281, 2276 }, .result = 20, .strict = false, .variadic = true },
+};
 
 /// pg_proc rows of the B11 wave 7 built-ins (functions lane,
 /// functions_builtin.sig): native OIDs, volatility, strictness and C
@@ -793,6 +1318,9 @@ const wave7_callbacks = [_]BuiltinCallback{
     .{ .oid = 5060, .name = "pg_current_xact_id_if_assigned", .args = &.{}, .result = 5069, .volatility = 's' },
     // PostgreSQL 18 (sequence_data.sig): regclass -> record (OUT int8, OUT bool).
     .{ .oid = 6427, .name = "pg_get_sequence_data", .args = &.{2205}, .outs = &.{ 20, 16 }, .names = &.{ "sequence_oid", "last_value", "is_called" }, .result = 2249, .volatility = 'v' },
+    // sequence.c (sequence_data.sig): oid -> record of pg_sequence's row.
+    .{ .oid = 3078, .name = "pg_sequence_parameters", .args = &.{26}, .outs = &.{ 20, 20, 20, 20, 16, 20, 26 }, .names = &.{ "sequence_oid", "start_value", "minimum_value", "maximum_value", "increment", "cycle_option", "cache_size", "data_type" }, .result = 2249, .volatility = 's' },
+
     // PostgreSQL 16 soft input checks (expr.sig inputCheck).
     .{ .oid = 6210, .name = "pg_input_is_valid", .args = &.{ 25, 25 }, .result = 16, .volatility = 's' },
     .{ .oid = 6211, .name = "pg_input_error_info", .args = &.{ 25, 25 }, .outs = &.{ 25, 25, 25, 25 }, .names = &.{ "value", "type_name", "message", "detail", "hint", "sql_error_code" }, .result = 2249, .volatility = 's' },
@@ -859,11 +1387,12 @@ const pg_foreign_table_columns = [_]ViewColumn{
 const pg_class_columns = [_]ViewColumn{
     col("oid", .oid), col("relname", .name), col("relnamespace", .oid), col("relkind", .pg_internal_char), col("relnatts", .int2),
     col("relchecks", .int2), col("relhasindex", .boolean), col("relhasrules", .boolean), col("relhastriggers", .boolean),
-    col("relrowsecurity", .boolean), col("relforcerowsecurity", .boolean), col("relispartition", .boolean),
+    col("relhassubclass", .boolean), col("relrowsecurity", .boolean), col("relforcerowsecurity", .boolean), col("relispartition", .boolean),
     col("reltablespace", .oid), col("reloftype", .oid), col("relpersistence", .pg_internal_char), col("relreplident", .pg_internal_char),
     col("reltoastrelid", .oid), col("relam", .oid), col("relispopulated", .boolean), col("relpartbound", .text),
     col("reltype", .oid), col("relowner", .oid), col("relpages", .int4), col("reltuples", .float4),
     col("relallvisible", .int4), col("relallfrozen", .int4), col("relfrozenxid", .xid), col("relminmxid", .xid),
+    col("relfilenode", .oid),
     col("relacl", types.arrayType(.aclitem).?), col("reloptions", types.arrayType(.text).?),
 };
 pub const pg_class_acl_column = pg_class_columns.len - 2;
@@ -919,6 +1448,10 @@ const pg_depend_columns = [_]ViewColumn{
     col("classid", .oid), col("objid", .oid), col("objsubid", .int4),
     col("refclassid", .oid), col("refobjid", .oid), col("refobjsubid", .int4), col("deptype", .pg_internal_char),
 };
+const pg_shdepend_columns = [_]ViewColumn{
+    col("dbid", .oid), col("classid", .oid), col("objid", .oid), col("objsubid", .int4),
+    col("refclassid", .oid), col("refobjid", .oid), col("deptype", .pg_internal_char),
+};
 const pg_statistic_ext_columns = [_]ViewColumn{
     col("oid", .oid), col("stxrelid", .oid), col("stxname", .name), col("stxnamespace", .oid),
     col("stxowner", .oid), col("stxstattarget", .int2), col("stxkeys", .text), col("stxkind", text_array), col("stxexprs", .text),
@@ -952,6 +1485,15 @@ const pg_parameter_acl_columns = [_]ViewColumn{
 const pg_conversion_columns = [_]ViewColumn{
     col("oid", .oid), col("conname", .name), col("connamespace", .oid), col("conowner", .oid),
     col("conforencoding", .int4), col("contoencoding", .int4), col("conproc", .regproc), col("condefault", .boolean),
+};
+/// pg_aggregate (PostgreSQL 18's columns; round 2, routines lane).
+const pg_aggregate_columns = [_]ViewColumn{
+    col("aggfnoid", .regproc), col("aggkind", .pg_internal_char), col("aggnumdirectargs", .int2), col("aggtransfn", .regproc),
+    col("aggfinalfn", .regproc), col("aggcombinefn", .regproc), col("aggserialfn", .regproc), col("aggdeserialfn", .regproc),
+    col("aggmtransfn", .regproc), col("aggminvtransfn", .regproc), col("aggmfinalfn", .regproc), col("aggfinalextra", .boolean),
+    col("aggmfinalextra", .boolean), col("aggfinalmodify", .pg_internal_char), col("aggmfinalmodify", .pg_internal_char), col("aggsortop", .oid),
+    col("aggtranstype", .oid), col("aggtransspace", .int4), col("aggmtranstype", .oid), col("aggmtransspace", .int4),
+    col("agginitval", .text), col("aggminitval", .text),
 };
 const pg_range_columns = [_]ViewColumn{
     col("rngtypid", .oid), col("rngsubtype", .oid), col("rngmultitypid", .oid),
@@ -994,6 +1536,9 @@ const pg_ts_template_columns = [_]ViewColumn{
 const pg_ts_dict_columns = [_]ViewColumn{
     col("oid", .oid), col("dictname", .name), col("dictnamespace", .oid),
     col("dictowner", .oid), col("dicttemplate", .oid), col("dictinitoption", .text),
+};
+const pg_ts_config_map_columns = [_]ViewColumn{
+    col("mapcfg", .oid), col("maptokentype", .int4), col("mapseqno", .int4), col("mapdict", .oid),
 };
 const pg_ts_config_columns = [_]ViewColumn{
     col("oid", .oid), col("cfgname", .name), col("cfgnamespace", .oid),
@@ -1055,13 +1600,37 @@ const pg_description_columns = [_]ViewColumn{ col("objoid", .oid), col("classoid
 const pg_shdescription_columns = [_]ViewColumn{ col("objoid", .oid), col("classoid", .oid), col("description", .text) };
 const pg_foreign_data_wrapper_columns = [_]ViewColumn{ col("oid", .oid), col("fdwname", .name), col("fdwowner", .oid), col("fdwhandler", .oid), col("fdwvalidator", .oid), col("fdwacl", types.arrayType(.aclitem).?), col("fdwoptions", text_array) };
 const pg_foreign_server_columns = [_]ViewColumn{ col("oid", .oid), col("srvname", .name), col("srvowner", .oid), col("srvfdw", .oid), col("srvtype", .text), col("srvversion", .text), col("srvacl", text_array), col("srvoptions", text_array) };
+const pg_user_mapping_columns = [_]ViewColumn{ col("oid", .oid), col("umuser", .oid), col("umserver", .oid), col("umoptions", text_array) };
 const pg_publication_columns = [_]ViewColumn{ col("oid", .oid), col("pubname", .name), col("pubowner", .oid), col("puballtables", .boolean), col("pubinsert", .boolean), col("pubupdate", .boolean), col("pubdelete", .boolean), col("pubtruncate", .boolean), col("pubviaroot", .boolean), col("pubgencols", .text) };
 const pg_publication_rel_columns = [_]ViewColumn{
     col("oid", .oid), col("prpubid", .oid), col("prrelid", .oid), col("prqual", .text), col("prattrs", types.arrayType(.int2).?),
 };
 const pg_publication_namespace_columns = [_]ViewColumn{ col("oid", .oid), col("pnpubid", .oid), col("pnnspid", .oid) };
 const pg_extension_columns = [_]ViewColumn{ col("oid", .oid), col("extname", .name), col("extowner", .oid), col("extnamespace", .oid), col("extrelocatable", .boolean), col("extversion", .text), col("extconfig", oid_array), col("extcondition", text_array) };
+/// pg_statistic (PostgreSQL 18.7, STATISTIC_NUM_SLOTS 5).
+const pg_statistic_columns = [_]ViewColumn{
+    col("starelid", .oid), col("staattnum", .int2), col("stainherit", .boolean), col("stanullfrac", .float4),
+    col("stawidth", .int4), col("stadistinct", .float4),
+    col("stakind1", .int2), col("stakind2", .int2), col("stakind3", .int2), col("stakind4", .int2), col("stakind5", .int2),
+    col("staop1", .oid), col("staop2", .oid), col("staop3", .oid), col("staop4", .oid), col("staop5", .oid),
+    col("stacoll1", .oid), col("stacoll2", .oid), col("stacoll3", .oid), col("stacoll4", .oid), col("stacoll5", .oid),
+    col("stanumbers1", types.arrayType(.float4).?), col("stanumbers2", types.arrayType(.float4).?), col("stanumbers3", types.arrayType(.float4).?),
+    col("stanumbers4", types.arrayType(.float4).?), col("stanumbers5", types.arrayType(.float4).?),
+    col("stavalues1", types.catalog_anyarray), col("stavalues2", types.catalog_anyarray), col("stavalues3", types.catalog_anyarray),
+    col("stavalues4", types.catalog_anyarray), col("stavalues5", types.catalog_anyarray),
+};
+/// system_views.sql's pg_stats.
+const pg_stats_columns = [_]ViewColumn{
+    col("schemaname", .name), col("tablename", .name), col("attname", .name), col("inherited", .boolean),
+    col("null_frac", .float4), col("avg_width", .int4), col("n_distinct", .float4),
+    col("most_common_vals", types.catalog_anyarray), col("most_common_freqs", types.arrayType(.float4).?),
+    col("histogram_bounds", types.catalog_anyarray), col("correlation", .float4),
+    col("most_common_elems", types.catalog_anyarray), col("most_common_elem_freqs", types.arrayType(.float4).?),
+    col("elem_count_histogram", types.arrayType(.float4).?), col("range_length_histogram", types.catalog_anyarray),
+    col("range_empty_frac", .float4), col("range_bounds_histogram", types.catalog_anyarray),
+};
 const pg_available_extensions_columns = [_]ViewColumn{ col("name", .name), col("default_version", .text), col("installed_version", .text), col("comment", .text) };
+const pg_sequences_columns = [_]ViewColumn{ col("schemaname", .name), col("sequencename", .name), col("sequenceowner", .name), col("data_type", .regtype), col("start_value", .int8), col("min_value", .int8), col("max_value", .int8), col("increment_by", .int8), col("cycle", .boolean), col("cache_size", .int8), col("last_value", .int8) };
 const pg_tables_columns = [_]ViewColumn{ col("schemaname", .name), col("tablename", .name), col("tableowner", .name), col("tablespace", .name), col("hasindexes", .boolean), col("hasrules", .boolean), col("hastriggers", .boolean), col("rowsecurity", .boolean) };
 
 // Monitoring views (B12 wave 7, ddl-compat): PostgreSQL 18.7's columns.
@@ -1122,6 +1691,20 @@ const ramsql_stat_memory_columns = [_]ViewColumn{
     col("datid", .oid), col("datname", .name), col("region", .text), col("used_bytes", .int8), col("capacity_bytes", .int8),
 };
 
+const regtype_array = types.arrayType(.regtype).?;
+const pg_prepared_statements_columns = [_]ViewColumn{ col("name", .text), col("statement", .text), col("prepare_time", .timestamptz), col("parameter_types", regtype_array),
+    col("result_types", regtype_array), col("from_sql", .boolean), col("generic_plans", .int8), col("custom_plans", .int8) };
+const pg_aios_columns = [_]ViewColumn{
+    col("pid", .int4), col("io_id", .int4), col("io_generation", .int8), col("state", .text), col("operation", .text),
+    col("off", .int8), col("length", .int8), col("target", .text), col("handle_data_len", .int2), col("raw_result", .int4),
+    col("result", .text), col("target_desc", .text), col("f_sync", .boolean), col("f_localmem", .boolean), col("f_buffered", .boolean),
+};
+const pg_backend_memory_contexts_columns = [_]ViewColumn{
+    col("name", .text), col("ident", .text), col("type", .text), col("level", .int4), col("path", types.arrayType(.int4).?),
+    col("total_bytes", .int8), col("total_nblocks", .int8), col("free_bytes", .int8), col("free_chunks", .int8), col("used_bytes", .int8),
+};
+const pg_shmem_allocations_columns = [_]ViewColumn{ col("name", .text), col("off", .int8), col("size", .int8), col("allocated_size", .int8) };
+const pg_shmem_allocations_numa_columns = [_]ViewColumn{ col("name", .text), col("numa_node", .int4), col("size", .int8) };
 const pg_cursors_columns = [_]ViewColumn{ col("name", .text), col("statement", .text), col("is_holdable", .boolean), col("is_binary", .boolean), col("is_scrollable", .boolean), col("creation_time", .timestamptz) };
 
 const pg_settings_columns = [_]ViewColumn{
@@ -1144,10 +1727,16 @@ pub fn viewColumns(view: View) []const ViewColumn {
         .pg_foreign_table => &pg_foreign_table_columns,
         .pg_settings => &pg_settings_columns,
         .pg_cursors => &pg_cursors_columns,
+        .pg_prepared_statements => &pg_prepared_statements_columns,
+        .pg_aios => &pg_aios_columns,
+        .pg_backend_memory_contexts => &pg_backend_memory_contexts_columns,
+        .pg_shmem_allocations => &pg_shmem_allocations_columns,
+        .pg_shmem_allocations_numa => &pg_shmem_allocations_numa_columns,
         .pg_attribute => &pg_attribute_columns,
         .pg_index => &pg_index_columns,
         .pg_constraint => &pg_constraint_columns,
         .pg_depend => &pg_depend_columns,
+        .pg_shdepend => &pg_shdepend_columns,
         .pg_statistic_ext => &pg_statistic_ext_columns,
         .pg_attrdef => &pg_attrdef_columns,
         .pg_sequence => &pg_sequence_columns,
@@ -1162,6 +1751,7 @@ pub fn viewColumns(view: View) []const ViewColumn {
         .pg_parameter_acl => &pg_parameter_acl_columns,
         .pg_conversion => &pg_conversion_columns,
         .pg_range => &pg_range_columns,
+        .pg_aggregate => &pg_aggregate_columns,
         .pg_event_trigger => &pg_event_trigger_columns,
         .pg_partitioned_table => &pg_partitioned_table_columns,
         .pg_subscription => &pg_subscription_columns,
@@ -1183,6 +1773,7 @@ pub fn viewColumns(view: View) []const ViewColumn {
         .pg_ts_template => &pg_ts_template_columns,
         .pg_ts_dict => &pg_ts_dict_columns,
         .pg_ts_config => &pg_ts_config_columns,
+        .pg_ts_config_map => &pg_ts_config_map_columns,
         .pg_trigger => &pg_trigger_columns,
         .pg_rewrite => &pg_rewrite_columns,
         .pg_rules => &pg_rules_columns,
@@ -1197,11 +1788,13 @@ pub fn viewColumns(view: View) []const ViewColumn {
         .pg_shdescription => &pg_shdescription_columns,
         .pg_foreign_data_wrapper => &pg_foreign_data_wrapper_columns,
         .pg_foreign_server => &pg_foreign_server_columns,
+        .pg_user_mapping => &pg_user_mapping_columns,
         .pg_publication => &pg_publication_columns,
         .pg_publication_rel => &pg_publication_rel_columns,
         .pg_publication_namespace => &pg_publication_namespace_columns,
         .pg_extension => &pg_extension_columns,
         .pg_tables => &pg_tables_columns,
+        .pg_sequences => &pg_sequences_columns,
         .pg_stat_activity => &pg_stat_activity_columns,
         .pg_locks => &pg_locks_columns,
         .pg_stat_all_tables, .pg_stat_user_tables => &pg_stat_tables_columns,
@@ -1210,6 +1803,8 @@ pub fn viewColumns(view: View) []const ViewColumn {
         .pg_stat_all_indexes, .pg_stat_user_indexes => &pg_stat_indexes_columns,
         .pg_statio_all_indexes, .pg_statio_user_indexes => &pg_statio_indexes_columns,
         .pg_available_extensions => &pg_available_extensions_columns,
+        .pg_statistic => &pg_statistic_columns,
+        .pg_stats => &pg_stats_columns,
         .ramsql_stat_server => &ramsql_stat_server_columns,
         .ramsql_stat_memory => &ramsql_stat_memory_columns,
         else => information_schema.columnsOf(view),
@@ -1223,11 +1818,12 @@ pub fn findView(schema: ?[]const u8, name: []const u8) ?View {
         .pg_tablespace, .pg_foreign_table, .pg_roles, .pg_authid, .pg_auth_members, .pg_policy, .pg_policies, .pg_description, .pg_shdescription, .pg_foreign_data_wrapper, .pg_foreign_server, .pg_publication, .pg_publication_rel, .pg_publication_namespace, .pg_extension, .pg_tables,
         .pg_init_privs, .pg_cast, .pg_transform, .pg_language, .pg_operator, .pg_opclass, .pg_opfamily, .pg_ts_parser, .pg_ts_template, .pg_ts_dict, .pg_ts_config, .pg_default_acl, .pg_conversion, .pg_range, .pg_event_trigger, .pg_partitioned_table, .pg_subscription,
         .pg_seclabel, .pg_shseclabel, .pg_seclabels, .pg_db_role_setting, .pg_amop, .pg_amproc, .pg_largeobject, .pg_largeobject_metadata, .pg_parameter_acl,
-        .pg_user, .pg_shadow, .pg_group,
-        .pg_cursors,
+        .pg_user, .pg_shadow, .pg_group, .pg_aggregate,
+        .pg_cursors, .pg_prepared_statements, .pg_ts_config_map, .pg_user_mapping, .pg_sequences, .pg_shdepend,
         .pg_stat_activity, .pg_locks, .pg_stat_all_tables, .pg_stat_user_tables, .pg_statio_all_tables, .pg_statio_user_tables,
         .pg_stat_database, .pg_stat_all_indexes, .pg_stat_user_indexes, .pg_statio_all_indexes, .pg_statio_user_indexes,
-        .pg_available_extensions };
+        .pg_available_extensions, .pg_statistic, .pg_stats,
+        .pg_aios, .pg_backend_memory_contexts, .pg_shmem_allocations, .pg_shmem_allocations_numa };
     comptime {
         for (catalog_views) |view| {
             const tag = @tagName(view);
@@ -1269,6 +1865,7 @@ pub const bootstrap_relations = [_]struct { view: View, oid: u32 }{
     .{ .view = .pg_parameter_acl, .oid = 6243 },
     .{ .view = .pg_conversion, .oid = 2607 },
     .{ .view = .pg_range, .oid = 3541 },
+    .{ .view = .pg_aggregate, .oid = 2600 },
     .{ .view = .pg_event_trigger, .oid = 3466 },
     .{ .view = .pg_partitioned_table, .oid = 3350 },
     .{ .view = .pg_subscription, .oid = 6100 },
@@ -1283,9 +1880,13 @@ pub const bootstrap_relations = [_]struct { view: View, oid: u32 }{
     .{ .view = .pg_ts_template, .oid = 3764 },
     .{ .view = .pg_ts_dict, .oid = 3600 },
     .{ .view = .pg_ts_config, .oid = 3602 },
+    .{ .view = .pg_ts_config_map, .oid = 3603 },
     .{ .view = .pg_tablespace, .oid = 1213 }, .{ .view = .pg_foreign_table, .oid = 3118 },
     .{ .view = .pg_authid, .oid = 1260 }, .{ .view = .pg_auth_members, .oid = 1261 },
+    .{ .view = .pg_shdepend, .oid = 1214 },
+    .{ .view = .pg_statistic, .oid = 2619 },
     .{ .view = .pg_database, .oid = 1262 }, .{ .view = .pg_foreign_server, .oid = 1417 },
+    .{ .view = .pg_user_mapping, .oid = 1418 },
     .{ .view = .pg_sequence, .oid = 2224 }, .{ .view = .pg_foreign_data_wrapper, .oid = 2328 },
     .{ .view = .pg_shdescription, .oid = 2396 }, .{ .view = .pg_am, .oid = 2601 },
     .{ .view = .pg_attrdef, .oid = attrdef_catalog }, .{ .view = .pg_constraint, .oid = constraint_catalog },
@@ -1297,6 +1898,37 @@ pub const bootstrap_relations = [_]struct { view: View, oid: u32 }{
     .{ .view = .pg_collation, .oid = 3456 }, .{ .view = .pg_publication, .oid = 6104 },
     .{ .view = .pg_publication_rel, .oid = 6106 }, .{ .view = .pg_publication_namespace, .oid = 6237 },
 };
+
+/// initdb-assigned OIDs (PostgreSQL 18.7) of system views that regclass
+/// and the privilege inquiries name (heap_create_with_catalog: the view,
+/// then its array and row types, as the _<view> rows above list).
+pub const system_view_relations = [_]struct { view: View, oid: u32 }{
+    .{ .view = .pg_shmem_allocations, .oid = 12134 }, .{ .view = .pg_shmem_allocations_numa, .oid = 12138 },
+    .{ .view = .pg_backend_memory_contexts, .oid = 12142 }, .{ .view = .pg_aios, .oid = 12355 },
+};
+
+pub fn systemViewOid(view: View) ?u32 {
+    for (system_view_relations) |relation| if (relation.view == view) return relation.oid;
+    return null;
+}
+
+/// pg_class.reltype of a system catalog: the row types PostgreSQL fixes
+/// with BKI_ROWTYPE_OID (pg_type.h etc.); the other catalogs' row types
+/// get initdb-assigned OIDs, which this engine does not list (0).
+pub fn bootstrapRowType(relation: u32) u32 {
+    return switch (relation) {
+        1247 => 71, // pg_type
+        1249 => 75, // pg_attribute
+        1255 => 81, // pg_proc
+        1259 => 83, // pg_class
+        1260 => 2842, // pg_authid
+        1261 => 2843, // pg_auth_members
+        1262 => 1248, // pg_database
+        3592 => 4066, // pg_shseclabel
+        6100 => 6101, // pg_subscription
+        else => 0,
+    };
+}
 
 pub fn bootstrapRelationOid(view: View) ?u32 {
     for (bootstrap_relations) |relation| {
@@ -1421,6 +2053,26 @@ pub fn Catalog(comptime config: types.Config) type {
             return null;
         }
 
+        /// Relation rows visible to `from` and not to `to` (or, with
+        /// `changed`, whose visible version differs): a command's dropped
+        /// or written relations. Schemas are kind 'n' with their OID as
+        /// the slot.
+        pub fn relationDiff(self: *const Self, from: storage.Snapshot, to: storage.Snapshot, changed: bool, out: *[relation_rows]Found) usize {
+            const relations = self.relationConst(.relations);
+            var row_scratch: SC.VersionRowScratch = undefined;
+            var count: usize = 0;
+            for (0..relations.row_high) |row| {
+                const version = SC.visibleAt(relations, row, from) orelse continue;
+                const other = SC.visibleAt(relations, row, to);
+                if (other != null and !(changed and other.? != version)) continue;
+                const cells = SC.borrowVersionRow(relations, version, &row_scratch);
+                const kind = cells[2].text.bytes[0];
+                out[count] = .{ .kind = kind, .slot = @intCast(if (kind == 'n') cells[0].integer else cells[4].integer) };
+                count += 1;
+            }
+            return count;
+        }
+
         /// Every user schema visible to `snap`, in catalog row order.
         pub fn visibleSchemas(self: *const Self, snap: storage.Snapshot, out: *[relation_rows]SchemaFound) usize {
             const relations = self.relationConst(.relations);
@@ -1489,6 +2141,16 @@ pub fn Catalog(comptime config: types.Config) type {
         /// `snap` (one hashed row probe; pg_get_sequence_data).
         pub fn sequenceVisible(self: *const Self, slot: usize, snap: storage.Snapshot) bool {
             return visibleRow(self.relationConst(.relations), sequenceRow(slot), snap) != null;
+        }
+
+        /// The schema of sequence slot `slot` as `snap` sees it (null: not
+        /// visible).
+        pub fn sequenceNamespace(self: *const Self, slot: usize, snap: storage.Snapshot) ?u32 {
+            const relations = self.relationConst(.relations);
+            const version = visibleRow(relations, sequenceRow(slot), snap) orelse return null;
+            var row_scratch: SC.VersionRowScratch = undefined;
+            const cells = SC.borrowVersionRow(relations, version, &row_scratch);
+            return @intCast(cells[3].integer);
         }
 
         /// Every relation (table or sequence) visible to `snap`, in

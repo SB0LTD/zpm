@@ -443,7 +443,9 @@ fn bytea() !void {
     try rows("SELECT label::bytea = k FROM blobs WHERE k = '\\x01'", "t");
     try rejects("UPDATE blobs SET k = label", error.TypeMismatch);
     try rejects("SELECT k = label FROM blobs", error.UndefinedFunction);
-    try rejects("SELECT 1::bytea", error.CannotCoerce);
+    // PostgreSQL 18 casts integers to bytea (int4_bytea: big-endian).
+    try rows("SELECT 1::bytea", "\\x00000001");
+
     try rows("SELECT NULL::bytea, NULL::bytea || '\\x01', format_type(17, NULL), 'bytea'::regtype::text", "NULL|NULL|bytea|bytea");
     try exec("DROP TABLE blobs");
 
@@ -539,7 +541,9 @@ fn time() !void {
     try rows("SELECT DATE '2026-01-02' + TIME '03:04:05', TIME '03:04:05' + DATE '2026-01-02', DATE 'infinity' + TIME '01:00'", "2026-01-02 03:04:05|2026-01-02 03:04:05|infinity");
     try meta(0, 1114, -1);
     try rejects("SELECT TIME '10:00' + '1 hour'", error.AmbiguousFunction);
-    try rejects("SELECT TIME '10:00' + TIME '01:00'", error.UndefinedFunction);
+    // time + interval, date + time and interval + time all take it: 42725.
+    try rejects("SELECT TIME '10:00' + TIME '01:00'", error.AmbiguousFunction);
+
     try rejects("SELECT TIME '10:00' * 2", error.UndefinedFunction);
     // Casts.
     try rows("SELECT TIME '12:34:56'::text, TIMESTAMP '2026-01-02 03:04:05.5'::time, 'infinity'::timestamp::time, TIME '01:02:03'::interval, INTERVAL '1 day 02:00'::time, INTERVAL '-1 hour'::time",
@@ -809,8 +813,11 @@ fn timeZones() !void {
     try rows("SELECT '12:00 Test/Plus2'::timetz, '12:00 Test/Plus2'::time, '2026-07-01 12:00 Test/Plus2'::timetz", "12:00:00+02|12:00:00|12:00:00+02");
     try rejects("SELECT '12:00 Nowhere/Zone'::time", error.InvalidParameterValue);
     try rejects("SELECT '12:00 Nowhere/Zone'::timetz", error.InvalidParameterValue);
-    // A date far beyond the timestamp range has no offset: 22008, no overflow.
-    try rejects("SELECT '999999999-01-01 12:00 Test/Plus2'::timetz", error.DatetimeFieldOverflow);
+    // A zone of one fixed offset needs no date (DecodeTimeOnly's
+    // pg_get_timezone_offset branch): a date far beyond the timestamp
+    // range is not checked, as with an explicit +02.
+    try rows("SELECT '999999999-01-01 12:00 Test/Plus2'::timetz", "12:00:00+02");
+
     // Without a zone in the input, TIMETZ takes the session zone's offset.
     db.session.zone = .{ .kind = .fixed, .offset = 5 * 3600 + 1800 };
     defer db.session.zone = .{};

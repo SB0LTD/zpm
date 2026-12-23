@@ -1166,6 +1166,20 @@ pub fn addIntervals(a: Interval, b: Interval) Error!Interval {
     return sum;
 }
 
+/// interval_mi: infinities as interval_pl with b negated (same
+/// infinities are 22008); finite fields subtract with overflow checks.
+pub fn subIntervals(a: Interval, b: Interval) Error!Interval {
+    if (finiteInterval(b) and !finiteInterval(a)) return a;
+    if (!finiteInterval(b)) return addIntervals(a, try negateInterval(b));
+    const months = @subWithOverflow(a.months, b.months);
+    const days = @subWithOverflow(a.days, b.days);
+    const us = @subWithOverflow(a.us, b.us);
+    if (months[1] != 0 or days[1] != 0 or us[1] != 0) return error.DatetimeFieldOverflow;
+    const difference: Interval = .{ .months = months[0], .days = days[0], .us = us[0] };
+    if (!finiteInterval(difference)) return error.DatetimeFieldOverflow;
+    return difference;
+}
+
 /// timestamp_pl_interval with an infinite interval: the infinite
 /// timestamp of its sign; an opposite infinite timestamp is 22008.
 fn infiniteShift(us: i64, span: Interval) Error!i64 {
@@ -1191,7 +1205,13 @@ fn addCalendar(local: i64, months: i32, days: i32) Error!i64 {
         const day = @min(civil.day, monthLength(year, month));
         value = try checkedAdd(try checkedMul(dateOf(year, month, day), usecs_per_day), time);
     }
-    if (days != 0) value = try checkedAdd(value, try checkedMul(days, usecs_per_day));
+    if (days != 0) {
+        // Through the day number (date2j + days), so a span of days wider
+        // than the microsecond range still lands inside it.
+        const day_index = @divFloor(value, usecs_per_day);
+        const time = value - day_index * usecs_per_day;
+        value = try checkedAdd(try checkedMul(day_index + days, usecs_per_day), time);
+    }
     return value;
 }
 
@@ -1266,4 +1286,29 @@ pub fn timestampToDate(us: i64) i32 {
 /// Unix microseconds (wall clock) to the PostgreSQL epoch.
 pub fn fromUnixUs(unix_us: i64) i64 {
     return unix_us - unix_epoch_seconds * usecs_per_second;
+}
+
+/// map_sql_value_to_xml_value's XML Schema form of a timestamp (USE_XSD_DATES,
+/// whatever the DateStyle): ISO output with 'T' between date and time and an
+/// offset (`zone` non-null: TIMESTAMPTZ) as +hh:mm. `buffer` needs room for
+/// the three bytes an +hh offset grows by.
+pub fn formatXsdTimestamp(us: i64, zone: ?*const Zone, buffer: []u8) []const u8 {
+    const shown = formatTimestampStyle(us, zone, .{ .style = .iso }, buffer[0 .. buffer.len - 3]);
+    for (buffer[0..shown.len]) |*c| if (c.* == ' ') {
+        c.* = 'T';
+        break;
+    };
+    var len = shown.len;
+    if (zone != null and len >= 3 and (buffer[len - 3] == '+' or buffer[len - 3] == '-')) {
+        buffer[len] = ':';
+        buffer[len + 1] = '0';
+        buffer[len + 2] = '0';
+        len += 3;
+    }
+    return buffer[0..len];
+}
+
+/// The XML Schema date form (ISO, whatever the DateStyle).
+pub fn formatXsdDate(days: i32, buffer: []u8) []const u8 {
+    return formatDateStyle(days, .{ .style = .iso }, buffer);
 }

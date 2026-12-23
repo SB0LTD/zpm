@@ -116,10 +116,12 @@ count against `tables` and `sequences`.
   unqualified names (42704 where PostgreSQL finds a temporary row type).
 - Permanent definitions of a temporary row type (records lane): a
   permanent table or view column of it or of its array, a composite type
-  field, a routine argument / result or a cast. PostgreSQL creates them
-  and the session end drops them (cascade); here the transaction fails at
-  COMMIT / PREPARE TRANSACTION with 0A000 (the replica could not replay
-  them), as for temporary collations. A domain over a row type is 0A000
+  field or a cast. PostgreSQL creates them and the session end drops them
+  (cascade); here the transaction fails at COMMIT / PREPARE TRANSACTION
+  with 0A000 (the replica could not replay them), as for temporary
+  collations. A routine whose argument or result names one is created as
+  in PostgreSQL and is temporary itself (never durable; dropped with the
+  table or at the session end). A domain over a row type is 0A000
   for any table (records lane).
 - A permanent table's `DEFAULT nextval('temp_seq')` keeps its default when
   the session ends (PostgreSQL's cascade drops it).

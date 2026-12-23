@@ -13,7 +13,9 @@
 const std = @import("std");
 const sql = @import("sql");
 
-const DB = sql.Database(.{ .tables = 8, .columns = 12, .rows_per_table = 32, .name_bytes = 32, .text_bytes = 128, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .sequences = 4, .expr_nodes = 1024, .routines = 16, .triggers = 8, .rules = 4 });
+// work_rows 192: pg_class lists the system catalogs and pg_toast relations
+// (round 10), more than rows_per_table's 32 rows per catalog scan.
+const DB = sql.Database(.{ .tables = 8, .columns = 12, .rows_per_table = 32, .work_rows = 192, .name_bytes = 32, .text_bytes = 128, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .sequences = 4, .expr_nodes = 1024, .routines = 16, .triggers = 8, .rules = 4 });
 /// Two routine slots and a shallow routine depth.
 const Small = sql.Database(.{ .tables = 2, .columns = 4, .rows_per_table = 8, .name_bytes = 32, .text_bytes = 64, .nulls_first_ascending = false, .integer_bits = 32, .routines = 2, .triggers = 1, .rules = 1, .routine_depth = 3, .routine_bytes = 256 });
 
@@ -273,7 +275,7 @@ fn reset() void {
 
 const proc_probe = "SELECT oid, proname, prokind, prolang, provolatile, proisstrict, pronargs, prorettype, proargtypes FROM pg_proc WHERE pronamespace=2200 ORDER BY oid";
 const trigger_probe = "SELECT oid, tgrelid, tgname, tgfoid, tgtype, tgenabled, tgnargs FROM pg_trigger ORDER BY oid";
-const rule_probe = "SELECT r.oid, r.rulename, r.ev_type, r.is_instead, p.definition FROM pg_rewrite r JOIN pg_rules p ON p.rulename = r.rulename ORDER BY r.oid";
+const rule_probe = "SELECT r.oid, r.rulename, r.ev_type, r.is_instead, p.definition FROM pg_rewrite r JOIN pg_rules p ON p.rulename = r.rulename WHERE p.schemaname <> 'pg_catalog' ORDER BY r.oid";
 
 fn routineDiscovery() !void {
     reset();
@@ -351,7 +353,7 @@ fn oraclePrograms() !void {
     // constraint) since constraints share the OID counter (wave 6).
     try expect(proc_probe, "16390|tdd_fn|f|14|i|f|1|23|23;16391|tdd_proc|p|14|v|f|0|2278|;16392|tdd_trigger_fn|f|13002|v|f|0|2279|");
     try expect(trigger_probe, "16393|16384|tdd_trigger|16392|7|O|0");
-    try expect("SELECT schemaname, tablename, rulename, definition FROM pg_rules", "public|tdd_a|tdd_rule|CREATE RULE tdd_rule AS\n    ON DELETE TO public.tdd_a DO INSTEAD NOTHING;");
+    try expect("SELECT schemaname, tablename, rulename, definition FROM pg_rules WHERE schemaname <> 'pg_catalog'", "public|tdd_a|tdd_rule|CREATE RULE tdd_rule AS\n    ON DELETE TO public.tdd_a DO INSTEAD NOTHING;");
     try run("REVOKE EXECUTE ON FUNCTION tdd_trigger_fn() FROM PUBLIC");
     try sameState(&.{ proc_probe, trigger_probe, rule_probe, "SELECT id, g, v FROM tdd_a ORDER BY id", "SELECT tdd_fn(41)" });
     // The replica fires the replayed trigger and rule the same way.
@@ -525,6 +527,12 @@ fn plpgsqlFunctions() !void {
     try same(try render(&wrote), "1");
     try rejects("SELECT writes()", error.PrimaryKeyViolation, "SELECT count(*) FROM tdd_b", "4");
     try run("DELETE FROM tdd_b WHERE id = 9");
+    // transactions.out (revalidate_bug): ANALYZE in a volatile function,
+    // its failure caught by the block's handler.
+    try run("CREATE FUNCTION inverse(int) RETURNS float8 LANGUAGE plpgsql VOLATILE AS $$BEGIN ANALYZE tdd_b; RETURN 1::float8/$1; EXCEPTION WHEN division_by_zero THEN RETURN 0; END$$");
+    try expect("SELECT inverse(0), inverse(2)", "0|0.5");
+    try run("CREATE FUNCTION inverse_stable(int) RETURNS float8 LANGUAGE plpgsql STABLE AS $$BEGIN ANALYZE tdd_b; RETURN 1; END$$");
+    try fails("SELECT inverse_stable(1)", error.UnsupportedStatement);
     // Compile errors at CREATE (42601, 22005, 22004, 42704).
     try fails("CREATE FUNCTION e1() RETURNS INT LANGUAGE plpgsql AS $$BEGIN x := ; RETURN 1; END$$", error.Syntax);
     try fails("CREATE FUNCTION e2() RETURNS INT LANGUAGE plpgsql AS $$BEGIN y := 1; RETURN 1; END$$", error.Syntax);
@@ -1059,6 +1067,17 @@ fn bodyValidationSetting() !void {
     try same(try query(&replica, "SELECT deferred_body()"), "31");
     try expect("SELECT value FROM body_dependency", "31");
     try same(try query(&replica, "SELECT value FROM body_dependency"), "31");
+    // A SET clause naming no text search configuration (guc.sql's
+    // func_with_bad_set): CREATE refuses it while bodies are checked,
+    // keeps it (after a NOTICE) when they are not, and the call refuses
+    // it with guc.c's texts.
+    const bad_set = "CREATE FUNCTION func_with_bad_set() RETURNS integer LANGUAGE SQL AS $$SELECT 1$$ SET default_text_search_config = no_such_config";
+    const bad_value = "invalid value for parameter \"default_text_search_config\": \"no_such_config\"";
+    try failsWith(bad_set, error.InvalidSettingValue, bad_value, null, null);
+    try run("SET check_function_bodies = off");
+    try run(bad_set);
+    try run("RESET check_function_bodies");
+    try failsWith("SELECT func_with_bad_set()", error.InvalidSettingValue, bad_value, null, null);
 }
 
 fn executeLists() !void {
@@ -1520,7 +1539,7 @@ fn ruleAndTriggerDiscovery() !void {
     try run("CREATE TABLE metadata_table_aaaaaaaaaaaaaaaa(id INT,v INT)");
     try run("CREATE RULE metadata_rule_bbbbbbbbbbbbbbbbb AS ON DELETE TO metadata_table_aaaaaaaaaaaaaaaa WHERE (OLD.id>0) DO INSTEAD NOTHING");
     try expect("SELECT length(pg_get_ruledef(oid))>128 FROM pg_rewrite WHERE rulename='metadata_rule_bbbbbbbbbbbbbbbbb'", "t");
-    try expect("SELECT definition=pg_get_ruledef(r.oid) FROM pg_rules q JOIN pg_rewrite r ON q.rulename=r.rulename", "t");
+    try expect("SELECT definition=pg_get_ruledef(r.oid) FROM pg_rules q JOIN pg_rewrite r ON q.rulename=r.rulename WHERE q.schemaname <> 'pg_catalog'", "t");
     var short_result: DB.Result = .{};
     var short_values: [8]u8 = undefined;
     short_result.bindValueMemory(&short_values);
@@ -1697,7 +1716,7 @@ fn longViewDefinitions() !void {
     // deparses it (pg_views.definition, catalog lane wave 6).
     try check(std.mem.startsWith(u8, held.row(0)[0].text.slice(), " SELECT id,\n    v\n   FROM long_source\n  WHERE ((id = 1) OR"));
     var count: DB.Result = .{};
-    try db.execute("SELECT count(*) FROM pg_views", &count);
+    try db.execute("SELECT count(*) FROM pg_views WHERE schemaname NOT IN ('pg_catalog', 'information_schema')", &count);
     try check(count.row(0)[0].integer == 1);
     try sameState(&.{
         "SELECT id,v FROM long_definition ORDER BY id",
@@ -1749,7 +1768,7 @@ fn viewReturnRuleDiscovery() !void {
     // PostgreSQL 18.7's deparsed _RETURN rules (catalog lane, wave 6).
     const returning = "CREATE RULE \"_RETURN\" AS\n    ON SELECT TO \"Rule Space\".\"The Returning View\" DO INSTEAD  SELECT \"a\"\"b\" AS \"Renamed Column\",\n    v\n   FROM rule_source\n  WHERE (v > 0);";
     try expect(probe, returning);
-    try expect("SELECT count(*) FROM pg_rules", "0");
+    try expect("SELECT count(*) FROM pg_rules WHERE schemaname <> 'pg_catalog'", "0");
     try expect("SELECT pg_get_ruledef('public.rule_source'::regclass)", "NULL");
     try expect("SELECT \"Renamed Column\",v FROM \"Rule Space\".\"The Returning View\"", "1|7");
     var result: DB.Result = .{};

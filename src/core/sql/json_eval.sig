@@ -18,9 +18,12 @@ const std = @import("std");
 const types = @import("types.sig");
 const ast = @import("ast.sig");
 const value = @import("value.sig");
+const messages = @import("messages.sig");
 const jsonb = @import("jsonb.sig");
 const json_build = @import("json_build.sig");
 const jsonpath = @import("jsonpath.sig");
+const formats = @import("functions_format.sig");
+const json_sets = @import("json_sets.sig");
 const Error = types.Error;
 const none = ast.none;
 
@@ -31,6 +34,7 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
     const J = Io.Documents;
     const JB = json_build.JsonBuild(config);
     const JP = jsonpath.Engine(config);
+    const Sets = json_sets.Rows(config, E);
     return struct {
         fn node(ctx: *const E.Context, id: u16) *const ast.Node {
             return &ctx.pool.nodes[id];
@@ -173,6 +177,41 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
                         } else return err;
                     },
                     else => return err,
+                }
+            }
+            return err;
+        }
+
+        /// setPath's diagnostics for a failed subscript assignment
+        /// (JB_PATH_FILL_GAPS | JB_PATH_CONSISTENT_POSITION): a negative
+        /// index before the array's start, or a step into a scalar.
+        fn describeAssign(ctx: *const E.Context, err: Error, source: []const u8, steps: []const []const u8) Error {
+            if (err != error.InvalidParameterValue) return err;
+            var at: usize = 0;
+            for (steps, 0..) |step, level| {
+                switch (@as(jsonb.Tag, @enumFromInt(source[at]))) {
+                    .object => {
+                        var members = jsonb.Members.init(source, at);
+                        at = while (members.next()) |member| {
+                            if (std.mem.eql(u8, member.key, step)) break member.value;
+                        } else return err;
+                    },
+                    .array => {
+                        const index = std.fmt.parseInt(i64, step, 10) catch return err;
+                        const count: i64 = @intCast(jsonb.countAt(source, at));
+                        if (index < 0 and -index > count) return reportFailure(ctx, error.InvalidParameterValue, "path element at position {d} is out of range: {d}", .{ level + 1, index });
+                        const wanted = if (index < 0) count + index else index;
+                        if (wanted >= count) return err;
+                        var members = jsonb.Members.init(source, at);
+                        var position: i64 = 0;
+                        at = while (members.next()) |member| : (position += 1) {
+                            if (position == wanted) break member.value;
+                        } else return err;
+                    },
+                    else => {
+                        if (ctx.session.report) |r| _ = r.begin(error.InvalidParameterValue).message("cannot replace existing key", .{}).detail("The path assumes key is a composite object, but it is a scalar value.", .{});
+                        return error.InvalidParameterValue;
+                    },
                 }
             }
             return err;
@@ -358,6 +397,8 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
 
         const Collect = struct {
             mode: enum { exists, match, array, first },
+            /// Strict exists: every item is evaluated (any error counts).
+            strict: bool = false,
             out: *J.Buffer,
             count: usize = 0,
             first_tag: jsonb.Tag = .null_value,
@@ -367,14 +408,20 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             const state: *Collect = @ptrCast(@alignCast(raw.?));
             state.count += 1;
             switch (state.mode) {
-                .exists => return true,
+                .exists => return !state.strict,
                 .match => {
                     if (state.count == 1) state.first_tag = JP.tagOf(item);
                     return state.count > 1;
                 },
-                .array, .first => {
+                .array => {
                     try state.out.append(item.bytes[item.at..][0..jsonb.sizeAt(item.bytes, item.at)]);
-                    return state.mode == .first;
+                    return false;
+                },
+                // jsonb_path_query_first evaluates the whole path (its
+                // errors raise) and keeps the first item.
+                .first => {
+                    if (state.count == 1) try state.out.append(item.bytes[item.at..][0..jsonb.sizeAt(item.bytes, item.at)]);
+                    return false;
                 },
             }
         }
@@ -407,6 +454,12 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
                 else => .first,
             } };
             if (state.mode == .array) header = try J.beginContainer(&out, false);
+            if (state.mode == .exists) {
+                // executeJsonPath: strict mode needs the complete list to
+                // check that no item fails; lax mode keeps no list.
+                state.strict = !path.lax;
+                context.discard_results = path.lax;
+            }
             const sink: JP.Sink = .{ .context = &state, .emit = collectEmit };
             // A silent error ends the evaluation: exists and match give
             // NULL, the array and first forms what was found before it.
@@ -473,6 +526,7 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             try JP.init(&evaluation, &path, args.cells[0].jsonb.slice(), vars, session.control, session);
             defer JP.done(&evaluation);
             evaluation.use_tz = timeZoneCall(ctx, n);
+            evaluation.quiet = ctx.planning;
             var state: RowState = .{ .context = context, .row = row, .session = session };
             const sink: JP.Sink = .{ .context = &state, .emit = rowItemEmit };
             _ = JP.run(&evaluation, &sink) catch |err| {
@@ -549,7 +603,7 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
                 if (count == steps.len) return error.StatementTooComplex;
                 cells[count] = try E.eval(ctx, item);
                 switch (cells[count]) {
-                    .null_value => return error.NullValueNotAllowed,
+                    .null_value => return reportFailure(ctx, error.NullValueNotAllowed, "jsonb subscript in assignment must not be null", .{}),
                     .integer => |index| {
                         const text = @import("std").fmt.bufPrint(&texts[count], "{d}", .{index}) catch return error.TextCapacity;
                         steps[count] = text;
@@ -564,7 +618,7 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             const replacement: []const u8 = if (assigned == .null_value) &null_value else assigned.jsonb.slice();
             var out: J.Buffer = .{};
             J.assignPath(source, steps[0..count], replacement, &out, ctx.session.control) catch |err| {
-                if (err != error.TextCapacity) return err;
+                if (err != error.TextCapacity) return describeAssign(ctx, err, source, steps[0..count]);
                 return assignOutOfLine(ctx, source, steps[0..count], replacement);
             };
             return jsonbCell(&out);
@@ -600,11 +654,18 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             vars: ?[]const u8,
             sink: RowSink,
             error_on_error: bool,
+            /// PASSING date / time values as datetime items.
+            typed_vars: []const JP.TypedVar = &.{},
             /// The row being built (JSON_TABLE only), one cell per column.
             cells: []V.Cell = &.{},
             ordinal: i64 = 0,
             rows: usize = 0,
             depth: usize = 0,
+            /// The column's own path failed to parse (never ON ERROR's).
+            path_failed: bool = false,
+            /// The path ran: errors now come from the coercion to the
+            /// column type (a domain's CHECK expression is not soft).
+            coercing: bool = false,
         };
 
         fn countEmit(raw: ?*anyopaque, _: JP.Item) Error!bool {
@@ -640,35 +701,41 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
         /// in turn (sibling rows are a UNION, the other siblings' columns
         /// NULL); a row whose nested levels produce nothing is emitted once
         /// with their columns NULL (the parent / child outer join).
+        /// The level's own columns come first, then each NESTED level's
+        /// (the binder's order; round 11 json).
         fn levelRow(state: *TableState, first: u16, base: usize, item: JP.Item, ordinal: i64) Error!void {
-            var column = base;
+            var own: usize = 0;
             var member = first;
+            while (member != none) : (member = node(state.ctx, member).next) {
+                if (node(state.ctx, member).func == .json_table_column) own += 1;
+            }
+            var column = base;
+            var nested_at = base + own;
+            member = first;
             var nested = false;
             while (member != none) : (member = node(state.ctx, member).next) {
                 const n = node(state.ctx, member);
                 if (n.func == .json_table_column) {
-                    state.cells[column] = try columnValue(state, n, item, ordinal, state.names[column].slice(), state.tys[column], state.typmods[column]);
+                    state.cells[column] = try columnValue(state, n, item, ordinal, state.names[column].slice(), .{ .ty = state.tys[column], .typmod = state.typmods[column], .domain = n.nominal });
                     column += 1;
                 } else if (n.func == .json_table_nested) {
                     const width = levelWidth(state.ctx, n.b);
-                    @memset(state.cells[column..][0..width], .null_value);
-                    column += width;
+                    @memset(state.cells[nested_at..][0..width], .null_value);
+                    nested_at += width;
                     nested = true;
                 }
             }
             if (!nested) return state.sink.row(state.sink.context, state.cells);
             var emitted = false;
-            column = base;
+            nested_at = base + own;
             member = first;
             while (member != none) : (member = node(state.ctx, member).next) {
                 const n = node(state.ctx, member);
-                if (n.func == .json_table_column) {
-                    column += 1;
-                } else if (n.func == .json_table_nested) {
+                if (n.func == .json_table_nested) {
                     const width = levelWidth(state.ctx, n.b);
-                    if (try nestedRows(state, n, item, column)) emitted = true;
-                    @memset(state.cells[column..][0..width], .null_value);
-                    column += width;
+                    if (try nestedRows(state, n, item, nested_at)) emitted = true;
+                    @memset(state.cells[nested_at..][0..width], .null_value);
+                    nested_at += width;
                 }
             }
             if (!emitted) try state.sink.row(state.sink.context, state.cells);
@@ -686,12 +753,13 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             if (path_cell == .null_value) return false;
             const control = ctx.session.control;
             var path: JP.P = undefined;
-            try path.parse(path_cell.text.slice(), control);
+            path.parse(path_cell.text.slice(), control) catch |err| return pathFailure(ctx.session, err, path_cell.text.slice());
             var evaluation: JP.Context = undefined;
             var counting: TableState = state.*;
             counting.rows = 0;
             {
                 try JP.initItem(&evaluation, &path, item, state.vars, control, ctx.session);
+                evaluation.typed_vars = state.typed_vars;
                 defer JP.done(&evaluation);
                 const counter: JP.Sink = .{ .context = &counting, .emit = countEmit };
                 _ = JP.run(&evaluation, &counter) catch |err| {
@@ -702,6 +770,7 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             if (counting.rows == 0) return false;
             var level: Level = .{ .state = state, .first = nested.b, .base = base };
             try JP.initItem(&evaluation, &path, item, state.vars, control, ctx.session);
+            evaluation.typed_vars = state.typed_vars;
             defer JP.done(&evaluation);
             const emitter: JP.Sink = .{ .context = &level, .emit = levelEmit };
             _ = try JP.run(&evaluation, &emitter);
@@ -741,12 +810,15 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             const vars_cell = try passingObject(ctx, table.b);
             const vars: ?[]const u8 = if (vars_cell == .jsonb) vars_cell.jsonb.slice() else null;
             var path: JP.P = undefined;
-            try path.parse(path_cell.text.slice(), control);
+            path.parse(path_cell.text.slice(), control) catch |err| return pathFailure(ctx.session, err, path_cell.text.slice());
             var cells: [config.columns]V.Cell = undefined;
             var state: TableState = .{ .ctx = ctx, .table = table, .names = names, .tys = tys, .typmods = typmods, .vars = vars, .sink = sink, .error_on_error = table.integer & 1 != 0, .cells = cells[0..names.len] };
+            var typed: TypedVars = .{};
+            state.typed_vars = try typed.fill(ctx, table.b);
             {
                 var counting: JP.Context = undefined;
                 try JP.init(&counting, &path, document.jsonb.slice(), vars, control, ctx.session);
+                counting.typed_vars = state.typed_vars;
                 defer JP.done(&counting);
                 const counter: JP.Sink = .{ .context = &state, .emit = countEmit };
                 _ = JP.run(&counting, &counter) catch |err| {
@@ -788,8 +860,16 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             if (jsonb_result) return result.finishJsonb(session);
             const cell: V.Cell = .{ .text = try result.finish(session) };
             if (n.ty == .json or n.ty == .text) return cell;
+            // RETURNING bytea: the UTF8 text's bytes.
+            if (n.ty == .bytea) return .{ .bytea = cell.text };
             // RETURNING varchar(n) / char(n): an over-long result is 22001.
-            return Io.applyTypmod(try Io.cast(cell, .text, n.ty, -1, session), n.ty, n.typmod);
+            const typed = Io.applyTypmod(try Io.cast(cell, .text, n.ty, -1, session), n.ty, n.typmod) catch |err| {
+                if (session.report) |report| if (!report.describes(err)) messages.describeTypmod(report, err, n.ty, n.typmod, 0);
+                return err;
+            };
+            // RETURNING a domain: its constraints (round 11 json).
+            if (n.nominal != 0) try value.checkDomain(session, n.nominal, &typed);
+            return typed;
         }
 
         /// An argument of a constructor, evaluated with the output so far
@@ -845,12 +925,24 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
                     var keys: [64][2]usize = undefined;
                     var key_count: usize = 0;
                     var first = true;
+                    var key_index: usize = 0;
                     var item = n.b;
                     while (item != none) {
                         const key_id = item;
                         const value_id = node(ctx, key_id).next;
                         const key = try heldEval(ctx, key_id, result, evaluating);
-                        if (key == .null_value) return error.NullValueNotAllowed;
+                        if (key == .null_value) {
+                            // json_build_object_worker / jsonb's (JSON_OBJECT).
+                            if (session.report) |r| {
+                                if (jsonb_result) {
+                                    _ = r.begin(error.InvalidParameterValue).message("argument {d}: key must not be null", .{key_index * 2 + 1});
+                                    return error.InvalidParameterValue;
+                                }
+                                _ = r.begin(error.NullValueNotAllowed).message("null value not allowed for object key", .{});
+                            }
+                            return error.NullValueNotAllowed;
+                        }
+                        key_index += 1;
                         const value_cell = try heldEval(ctx, value_id, result, evaluating);
                         item = node(ctx, value_id).next;
                         const key_ty = node(ctx, key_id).ty;
@@ -860,7 +952,16 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
                             const rendered = key_out.bytes[key_start..key_out.len];
                             for (keys[0..key_count]) |span| {
                                 if (session.control) |control| try control.checkpoint();
-                                if (types.same(key_out.bytes[span[0]..][0..span[1]], rendered)) return error.DuplicateJsonObjectKeyValue;
+                                if (types.same(key_out.bytes[span[0]..][0..span[1]], rendered)) {
+                                    // json_unique_check's message names the
+                                    // key (a json result; jsonb's does not).
+                                    if (session.report) |r| {
+                                        if (jsonb_result) {
+                                            _ = r.begin(error.DuplicateJsonObjectKeyValue).message("duplicate JSON object key value", .{});
+                                        } else _ = r.begin(error.DuplicateJsonObjectKeyValue).message("duplicate JSON object key value: {s}", .{rendered});
+                                    }
+                                    return error.DuplicateJsonObjectKeyValue;
+                                }
                             }
                             if (key_count == keys.len) return error.ProgramLimitExceeded;
                             keys[key_count] = .{ key_start, rendered.len };
@@ -891,6 +992,49 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             }
             return true;
         }
+
+        /// A path text that is no jsonpath: jsonpath_in's error.
+        fn pathFailure(session: *const value.Session, err: Error, text: []const u8) Error {
+            if (session.report) |report| if (report.describes(err)) return err;
+            _ = Io.parse(.jsonpath, -1, text, session) catch |reported| return reported;
+            return err;
+        }
+
+        /// The PASSING values of date / time types (JsonItemFromDatum:
+        /// datetime items of zone 0), at most `capacity` of them.
+        const TypedVars = struct {
+            const capacity = 8;
+            items: [capacity]JP.TypedVar = undefined,
+            names: [capacity][64]u8 = undefined,
+            len: usize = 0,
+
+            fn fill(self: *TypedVars, ctx: *const E.Context, first: u16) Error![]const JP.TypedVar {
+                var member = first;
+                while (member != none and self.len < capacity) : (member = node(ctx, member).next) {
+                    const n = node(ctx, member);
+                    if (n.func != .json_table_passing) continue;
+                    const kind: formats.DatetimeKind = switch (node(ctx, n.b).ty) {
+                        .date => .date,
+                        .time => .time,
+                        .timetz => .timetz,
+                        .timestamp => .timestamp,
+                        .timestamptz => .timestamptz,
+                        else => continue,
+                    };
+                    const cell = try E.eval(ctx, n.b);
+                    const dt: JP.Datetime = switch (cell) {
+                        .date => |days| .{ .kind = kind, .value = days },
+                        .time => |us| .{ .kind = kind, .value = us },
+                        .timetz => |zoned| .{ .kind = kind, .value = zoned.us, .tz = zoned.zone },
+                        .timestamp, .timestamptz => |us| .{ .kind = kind, .value = us },
+                        else => continue,
+                    };
+                    self.items[self.len] = .{ .name = try identifier(ctx, n.name, &self.names[self.len]), .dt = dt };
+                    self.len += 1;
+                }
+                return self.items[0..self.len];
+            }
+        };
 
         /// PASSING values (json_table_passing nodes from `first`) as a
         /// jsonb object (to_jsonb of each value), or NULL without any.
@@ -942,7 +1086,11 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             if (document == .null_value) {
                 // The path is still evaluated (its errors surface).
                 _ = try E.eval(ctx, column.a);
-                return .null_value;
+                if (n.nominal == 0) return .null_value;
+                // A NULL result still becomes a value of the RETURNING
+                // domain (its NOT NULL failing goes to ON ERROR).
+                var none_state: TableState = .{ .ctx = ctx, .table = n, .names = &.{}, .tys = &.{}, .typmods = &.{}, .vars = null, .sink = undefined, .error_on_error = false };
+                return domainValue(&none_state, column, .null_value, .{ .ty = n.ty, .typmod = n.typmod, .domain = n.nominal });
             }
             const vars_cell = try passingObject(ctx, n.b);
             const vars: ?[]const u8 = if (vars_cell == .jsonb) vars_cell.jsonb.slice() else null;
@@ -953,55 +1101,186 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             };
             var unused: u8 = 0;
             var state: TableState = .{ .ctx = ctx, .table = n, .names = &.{}, .tys = &.{}, .typmods = &.{}, .vars = vars, .sink = .{ .context = &unused, .row = Sinkless.row }, .error_on_error = false };
+            var typed: TypedVars = .{};
+            state.typed_vars = try typed.fill(ctx, n.b);
             var name_buffer: [64]u8 = undefined;
             const name = try identifier(ctx, column.name, &name_buffer);
-            return columnValue(&state, column, .{ .bytes = document.jsonb.slice(), .at = 0 }, 0, name, n.ty, n.typmod);
+            return columnValue(&state, column, .{ .bytes = document.jsonb.slice(), .at = 0 }, 0, name, .{ .ty = n.ty, .typmod = n.typmod, .domain = n.nominal });
         }
 
-        fn columnValue(state: *TableState, n: *const ast.Node, item: JP.Item, ordinal: i64, name: []const u8, ty: types.Type, typmod: i32) Error!V.Cell {
+        /// A column's (JSON_TABLE) or JSON_VALUE / JSON_QUERY / JSON_EXISTS
+        /// result type: the value type and typmod, and the domain (0: none).
+        const Target = struct { ty: types.Type, typmod: i32, domain: u32 = 0 };
+
+        /// The ON ERROR behavior in effect (ERROR when the table's ERROR ON
+        /// ERROR is, else FALSE for EXISTS and NULL otherwise).
+        fn onError(state: *const TableState, spec: *const ast.JsonTableColumn) ast.JsonTableColumn.Behavior {
+            if (spec.on_error != .unspecified) return spec.on_error;
+            return if (state.error_on_error) .error_value else if (spec.kind == .exists) .false_value else .null_value;
+        }
+
+        /// A column's value (ExecEvalJsonExprPath with
+        /// ExecEvalJsonCoercionFinish): the path's value coerced to the
+        /// target type, its domain included; a soft failure takes the ON
+        /// ERROR behavior, and an ON EMPTY / ON ERROR value that cannot be
+        /// coerced is 42804 "could not coerce ... expression (...) to the
+        /// RETURNING type" with the coercion's message as DETAIL (raised as
+        /// is when ON ERROR is ERROR).
+        fn columnValue(state: *TableState, n: *const ast.Node, item: JP.Item, ordinal: i64, name: []const u8, target: Target) Error!V.Cell {
             const spec = ast.JsonTableColumn.decode(n.integer);
             if (spec.kind == .ordinality) return .{ .integer = ordinal };
-            var on_error = spec.on_error;
-            if (on_error == .unspecified) on_error = if (state.error_on_error) .error_value else if (spec.kind == .exists) .false_value else .null_value;
-            const produced = columnResult(state, n, &spec, item, name, ty, typmod) catch |err| {
-                if (!catchable(err) or on_error == .error_value) return err;
-                return behavior(state, n.c, on_error, ty, typmod);
+            const on_error = onError(state, &spec);
+            state.path_failed = false;
+            state.coercing = false;
+            const produced = columnResult(state, n, &spec, item, name, target.ty, target.typmod) catch |err| {
+                // A RETURNING type's input syntax error (jsonpath's 42601)
+                // is a soft error like any input failure (round 11 json).
+                const input_syntax = err == error.Syntax and !state.path_failed;
+                if (!catchable(err) and !input_syntax) return err;
+                // Division by zero is soft only inside the path (a domain
+                // CHECK expression raises it hard, round 11 json).
+                if (state.coercing and err == error.DivisionByZero) return err;
+                if (on_error == .error_value) {
+                    // The target typmod's own message (char(n) lengths,
+                    // numeric precision).
+                    if (state.ctx.session.report) |report| if (!report.describes(err)) messages.describeTypmod(report, err, target.ty, target.typmod, 0);
+                    return err;
+                }
+                forget(state.ctx, err);
+                return coercedBehavior(state, n.c, on_error, true, false, target);
             };
-            if (produced) |cell| return cell;
-            // Empty: ON EMPTY (NULL by default); its ERROR is itself handled
-            // by ON ERROR unless that is ERROR (ExecEvalJsonExprPath).
+            if (produced) |cell| return domainValue(state, n, cell, target);
+            // Empty: ON EMPTY (NULL by default); ERROR ON EMPTY raises
+            // whatever ON ERROR says (PostgreSQL 18).
             const on_empty = if (spec.on_empty == .unspecified) ast.JsonTableColumn.Behavior.null_value else spec.on_empty;
-            // ERROR ON EMPTY raises whatever ON ERROR says (PostgreSQL 18).
-            if (on_empty == .error_value) return error.NoSqlJsonItem;
-            return behavior(state, n.b, on_empty, ty, typmod);
+            if (on_empty == .error_value) {
+                if (state.ctx.session.report) |report| {
+                    if (state.table.func == .json_query_function) {
+                        _ = report.begin(error.NoSqlJsonItem).message("no SQL/JSON item found for specified path", .{});
+                    } else _ = report.begin(error.NoSqlJsonItem).message("no SQL/JSON item found for specified path of column \"{s}\"", .{name});
+                }
+                return error.NoSqlJsonItem;
+            }
+            return coercedBehavior(state, n.b, on_empty, false, on_error == .error_value, target);
+        }
+
+        /// A produced value through the target domain's constraints.
+        fn domainValue(state: *TableState, n: *const ast.Node, cell: V.Cell, target: Target) Error!V.Cell {
+            value.checkDomain(state.ctx.session, target.domain, &cell) catch |err| {
+                const spec = ast.JsonTableColumn.decode(n.integer);
+                const on_error = onError(state, &spec);
+                if (messages.softInputState(err) == null or on_error == .error_value) return err;
+                forget(state.ctx, err);
+                return coercedBehavior(state, n.c, on_error, true, false, target);
+            };
+            return cell;
+        }
+
+        fn forget(ctx: *const E.Context, err: Error) void {
+            if (ctx.session.report) |report| if (report.describes(err)) report.reset();
+        }
+
+        /// An ON EMPTY / ON ERROR behavior's value coerced to the target
+        /// type and domain.
+        fn coercedBehavior(state: *TableState, default_id: u16, kind: ast.JsonTableColumn.Behavior, on_error: bool, raw: bool, target: Target) Error!V.Cell {
+            const produced = behavior(state, default_id, kind, target.ty, target.typmod) catch |err| return coercionFailure(state.ctx, err, kind, on_error, raw);
+            const cell = if (kind == .default_value) try defaultTypmod(state.ctx, produced, target) else produced;
+            value.checkDomain(state.ctx.session, target.domain, &cell) catch |err| return coercionFailure(state.ctx, err, kind, on_error, raw);
+            return cell;
+        }
+
+        /// A DEFAULT value coerced to the target typmod (transformJsonBehavior
+        /// coerces it even when the base type matches): an over-long or
+        /// overflowing value is the length coercion's own error, raised as
+        /// is (it is part of the DEFAULT expression, not the ON EMPTY / ON
+        /// ERROR coercion).
+        fn defaultTypmod(ctx: *const E.Context, cell: V.Cell, target: Target) Error!V.Cell {
+            if (target.typmod < 0 or cell == .null_value) return cell;
+            return Io.applyTypmod(cell, target.ty, target.typmod) catch |err| {
+                if (ctx.session.report) |report| if (!report.describes(err)) messages.describeTypmod(report, err, target.ty, target.typmod, if (cell == .bits) cell.bits.len else 0);
+                return err;
+            };
+        }
+
+        noinline fn coercionFailure(ctx: *const E.Context, err: Error, kind: ast.JsonTableColumn.Behavior, on_error: bool, raw: bool) Error {
+            if (raw or kind == .error_value or err == error.NoSqlJsonItem or messages.softInputState(err) == null) return err;
+            const report = ctx.session.report orelse return err;
+            var detail: [256]u8 = undefined;
+            const original = if (report.describes(err)) report.text(.message) else @errorName(err);
+            const length = @min(original.len, detail.len);
+            @memcpy(detail[0..length], original[0..length]);
+            report.reset();
+            const behavior_name = switch (kind) {
+                .null_value => "NULL",
+                .default_value => "DEFAULT",
+                .empty_array => "EMPTY ARRAY",
+                .empty_object => "EMPTY OBJECT",
+                .true_value => "TRUE",
+                .false_value => "FALSE",
+                .unknown => "UNKNOWN",
+                else => "ERROR",
+            };
+            _ = report.begin(error.TypeMismatch).message("could not coerce {s} expression ({s}) to the RETURNING type", .{ if (on_error) "ON ERROR" else "ON EMPTY", behavior_name }).detail("{s}", .{detail[0..length]});
+            return error.TypeMismatch;
         }
 
         fn behavior(state: *TableState, default_id: u16, kind: ast.JsonTableColumn.Behavior, ty: types.Type, typmod: i32) Error!V.Cell {
             return switch (kind) {
                 .unspecified, .null_value, .unknown => .null_value,
                 .error_value => error.NoSqlJsonItem,
-                .default_value => E.eval(state.ctx, default_id),
-                .empty_array => convertText("[]", ty, typmod, state.ctx.session),
-                .empty_object => convertText("{}", ty, typmod, state.ctx.session),
+                // A jsonb DEFAULT coerces at run time (json_populate_type).
+                .default_value => blk: {
+                    const cell = try E.eval(state.ctx, default_id);
+                    if (cell == .jsonb and ty != .jsonb and ty != .json) break :blk Sets.populateType(state.ctx, cell.jsonb.slice(), 0, ty, typmod);
+                    break :blk cell;
+                },
+                .empty_array => populated(state.ctx, "[]", ty, typmod),
+                .empty_object => populated(state.ctx, "{}", ty, typmod),
                 .true_value, .false_value => booleanValue(kind == .true_value, ty, typmod, state.ctx.session),
             };
         }
 
+        /// The json_populate_type rules (arrays and composite types).
+        fn populates(ty: types.Type, typmod: i32) bool {
+            return types.isArray(ty) or (ty == .record and typmod > 0);
+        }
+
+        /// An EMPTY ARRAY / EMPTY OBJECT value of the RETURNING type: its
+        /// JSON through json_populate_type (an array needs a JSON array),
+        /// else through the type's input.
+        fn populated(ctx: *const E.Context, text: []const u8, ty: types.Type, typmod: i32) Error!V.Cell {
+            if (!populates(ty, typmod)) return convertText(text, ty, typmod, ctx.session);
+            const document = try Io.parse(.jsonb, -1, text, ctx.session);
+            return Sets.populateType(ctx, document.jsonb.slice(), 0, ty, typmod);
+        }
+
         fn booleanValue(truth: bool, ty: types.Type, typmod: i32, session: *const value.Session) Error!V.Cell {
             if (ty == .boolean) return .{ .boolean = truth };
-            if (value.integral(ty)) return .{ .integer = @intFromBool(truth) };
+            // bool has a cast to int4 only; int2 / int8 read "true" /
+            // "false" by I/O conversion and fail (coerceJsonExprOutput).
+            if (ty == .int4) return .{ .integer = @intFromBool(truth) };
             return convertText(if (truth) "true" else "false", ty, typmod, session);
         }
 
         /// A JSON text or scalar text through the column type's input.
         fn convertText(text: []const u8, ty: types.Type, typmod: i32, session: *const value.Session) Error!V.Cell {
-            return Io.parse(ty, typmod, text, session);
+            return Io.parse(ty, typmod, text, session) catch |err| {
+                // The input function's own message ("invalid input syntax
+                // for type integer: ...", char(n) lengths).
+                if (session.report) |report| if (!report.describes(err)) {
+                    messages.describeTypmod(report, err, ty, typmod, text.len);
+                    if (!report.describes(err)) messages.describeInput(report, err, ty, text);
+                };
+                return err;
+            };
         }
 
-        const ItemCollect = struct { out: *J.Buffer, count: usize = 0 };
+        /// `dt`: the first item's datetime value (a datetime item).
+        const ItemCollect = struct { out: *J.Buffer, count: usize = 0, dt: JP.Datetime = .{} };
 
         fn itemEmit(raw: ?*anyopaque, item: JP.Item) Error!bool {
             const state: *ItemCollect = @ptrCast(@alignCast(raw.?));
+            if (state.count == 0) state.dt = item.dt;
             state.count += 1;
             try state.out.append(item.bytes[item.at..][0..jsonb.sizeAt(item.bytes, item.at)]);
             return false;
@@ -1024,9 +1303,13 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
                 path_text = out.slice();
             }
             var path: JP.P = undefined;
-            try path.parse(path_text, session.control);
+            path.parse(path_text, session.control) catch |err| {
+                state.path_failed = true;
+                return pathFailure(session, err, path_text);
+            };
             var context: JP.Context = undefined;
             try JP.initItem(&context, &path, item, state.vars, session.control, session);
+            context.typed_vars = state.typed_vars;
             defer JP.done(&context);
             if (spec.kind == .exists) {
                 var probe: J.Buffer = .{};
@@ -1046,23 +1329,56 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             var state_items: ItemCollect = .{ .out = &collected };
             const sink: JP.Sink = .{ .context = &state_items, .emit = itemEmit };
             _ = try JP.run(&context, &sink);
+            state.coercing = true;
             const count = state_items.count;
             if (count == 0) return null;
             try J.endContainer(&collected, header, count);
-            const formatted = spec.format_json or spec.wrapper != .unspecified or spec.quotes != .unspecified or ty == .json or ty == .jsonb;
+            // A composite type reads as JSON_QUERY does (transformJsonTableColumn).
+            // An array type too (isCompositeType in parse_jsontable.c).
+            const formatted = spec.format_json or spec.wrapper != .unspecified or spec.quotes != .unspecified or ty == .json or ty == .jsonb or (ty == .record and typmod > 0) or
+                (state.table.func != .json_query_function and types.isArray(ty));
             // The first item (after a narrow or a wide container header).
             var items = jsonb.Members.init(collected.written(), 0);
             const first = items.next().?.value;
+            // JSON_VALUE RETURNING json / jsonb: still one scalar item, and
+            // a JSON null is NULL (JsonPathValue).
+            if (formatted and state.table.func == .json_query_function and state.table.integer == 1) {
+                if (count > 1) return singleItemFailure(state, error.MoreThanOneSqlJsonItem, name, true);
+                switch (@as(jsonb.Tag, @enumFromInt(collected.written()[first]))) {
+                    .null_value => return .null_value,
+                    .array, .object => return singleItemFailure(state, error.SqlJsonScalarRequired, name, true),
+                    else => {},
+                }
+            }
             if (!formatted) {
                 // JSON_VALUE: one scalar item.
-                if (count > 1) return error.MoreThanOneSqlJsonItem;
+                if (count > 1) return singleItemFailure(state, error.MoreThanOneSqlJsonItem, name, true);
                 const bytes = collected.written();
                 switch (@as(jsonb.Tag, @enumFromInt(bytes[first]))) {
                     .null_value => return .null_value,
-                    .array, .object => return error.SqlJsonScalarRequired,
-                    .string => return try convertText(jsonb.stringAt(bytes, first), ty, typmod, session),
+                    .array, .object => return singleItemFailure(state, error.SqlJsonScalarRequired, name, true),
+                    // ExecGetJsonValueItemString: a datetime item's text is
+                    // its type's output (the session's DateStyle and zone).
+                    .string => if (state_items.dt.kind) |kind| {
+                        const dt = state_items.dt;
+                        const cell: V.Cell = switch (kind) {
+                            .date => .{ .date = @intCast(dt.value) },
+                            .time => .{ .time = dt.value },
+                            .timetz => .{ .timetz = .{ .us = dt.value, .zone = dt.tz } },
+                            .timestamp => .{ .timestamp = dt.value },
+                            .timestamptz => .{ .timestamptz = dt.value },
+                        };
+                        var shown: [Io.format_bytes]u8 = undefined;
+                        return try convertText(try Io.format(&cell, false, session, &shown), ty, typmod, session);
+                    } else return try convertText(jsonb.stringAt(bytes, first), ty, typmod, session),
                     // A boolean converts through its output text (boolout).
-                    .true_value, .false_value => return try convertText(if (bytes[first] == @intFromEnum(jsonb.Tag.true_value)) "t" else "f", ty, typmod, session),
+                    // A domain reads it through json_populate_type (its
+                    // JSON text: true / false).
+                    .true_value, .false_value => {
+                        const truth = bytes[first] == @intFromEnum(jsonb.Tag.true_value);
+                        if (n.nominal != 0) return try convertText(if (truth) "true" else "false", ty, typmod, session);
+                        return try convertText(if (truth) "t" else "f", ty, typmod, session);
+                    },
                     else => {
                         var text: V.Text = .{};
                         return try convertText(try renderOf(bytes, first, text_memory, &text), ty, typmod, session);
@@ -1077,14 +1393,34 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
                     else => false,
                 };
             };
-            if (!wrap and count > 1) return error.MoreThanOneSqlJsonItem;
+            if (!wrap and count > 1) return singleItemFailure(state, error.MoreThanOneSqlJsonItem, name, false);
             var canonical: J.Buffer = .{};
             const result = if (wrap) try canonicalOf(&collected, &canonical, session.control) else collected.written()[first..];
             // OMIT QUOTES: a string's text goes through the type's input.
             if (spec.quotes == .omit and result[0] == @intFromEnum(jsonb.Tag.string)) return try convertText(jsonb.stringAt(result, 0), ty, typmod, session);
             if (ty == .jsonb) return try jsonbResult(result, session);
+            if (populates(ty, typmod)) return try Sets.populateType(state.ctx, result, 0, ty, typmod);
             var text: V.Text = .{};
             return try convertText(try renderOf(result, 0, text_memory, &text), ty, typmod, session);
+        }
+
+        /// ExecEvalJsonExprPath's errors for a path that found more than
+        /// one item (or a non-scalar for JSON_VALUE).
+        noinline fn singleItemFailure(state: *const TableState, err: Error, name: []const u8, scalar: bool) Error {
+            const report = state.ctx.session.report orelse return err;
+            const column = state.table.func != .json_query_function;
+            if (scalar) {
+                if (column) {
+                    _ = report.begin(err).message("JSON path expression for column \"{s}\" must return single scalar item", .{name});
+                } else _ = report.begin(err).message("JSON path expression in JSON_VALUE must return single scalar item", .{});
+                return err;
+            }
+            if (column) {
+                _ = report.begin(err).message("JSON path expression for column \"{s}\" must return single item when no wrapper is requested", .{name})
+                    .hint("Use the WITH WRAPPER clause to wrap SQL/JSON items into an array.", .{});
+            } else _ = report.begin(err).message("JSON path expression in JSON_QUERY must return single item when no wrapper is requested", .{})
+                .hint("Use the WITH WRAPPER clause to wrap SQL/JSON items into an array.", .{});
+            return err;
         }
 
         fn existsEmit(raw: ?*anyopaque, _: JP.Item) Error!bool {

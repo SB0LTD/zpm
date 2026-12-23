@@ -112,8 +112,11 @@ pub fn Acl(comptime V: type) type {
     return struct {
         const Writer = V.Arrays.Writer;
 
+        /// allocacl: an ACL is one-dimensional even with no items (an
+        /// object every privilege was revoked from), so array_length(acl,
+        /// 1) is 0 there (psql's "(none)").
         fn shapeFor(count: u32) array.Shape {
-            var shape: array.Shape = .{ .element = .aclitem, .ndim = @intFromBool(count != 0) };
+            var shape: array.Shape = .{ .element = .aclitem, .ndim = 1 };
             shape.dims[0] = count;
             return shape;
         }

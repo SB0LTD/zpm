@@ -646,6 +646,13 @@ pub fn Math(comptime digits: usize) type {
                 if (whole) |p| return powerInteger(base, p, exponent_value.dscale, control, region);
             }
             if (base.isZero()) return make(0, 16);
+            // power_var: a negative base (the exponent is an integer here)
+            // works on abs(base); an odd exponent makes the result negative.
+            if (base.negative) {
+                const magnitude = N.absolute(base);
+                const result = try powerIn(&magnitude, exponent_value, control, region);
+                return if (oddIntegral(exponent_value)) N.negate(result) else result;
+            }
             // Non-integer exponent: exp(y ln|x|) with PostgreSQL's scales.
             if (!base.long and !exponent_value.long) {
                 if (fallback(powerInline(base, exponent_value, control))) |result| return result;

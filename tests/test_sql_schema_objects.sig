@@ -15,7 +15,7 @@ const sql = @import("sql");
 // pg_attribute lists system and index attributes and pg_constraint has
 // PostgreSQL 18's columns since the catalog lane (wave 6): the user-column
 // queries below filter attnum > 0, and catalog joins get 64 work rows.
-const DB = sql.Database(.{ .tables = 16, .columns = 8, .rows_per_table = 32, .work_rows = 64, .name_bytes = 32, .text_bytes = 128, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .sequences = 8, .expr_nodes = 1024 });
+const DB = sql.Database(.{ .tables = 16, .columns = 8, .rows_per_table = 32, .work_rows = 192, .name_bytes = 32, .text_bytes = 128, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .sequences = 8, .expr_nodes = 1024 });
 /// One secondary index per table holding at most six entries.
 const Small = sql.Database(.{ .tables = 4, .columns = 4, .rows_per_table = 16, .name_bytes = 32, .text_bytes = 64, .nulls_first_ascending = false, .integer_bits = 32, .table_indexes = 1, .index_entries = 6, .expansion_bytes = 160 });
 
@@ -202,7 +202,7 @@ fn reset() void {
 const index_probes = [_][]const u8{
     "SELECT schemaname, tablename, indexname, indexdef FROM pg_indexes WHERE schemaname = 'public' ORDER BY tablename, indexname",
     "SELECT relname, relkind FROM pg_class WHERE relnamespace = 2200 ORDER BY oid",
-    "SELECT c.relname, i.indisunique, i.indkey FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid ORDER BY c.relname",
+    "SELECT c.relname, i.indisunique, i.indkey FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relnamespace <> 11 AND c.relnamespace <> 99 ORDER BY c.relname",
     "SELECT id, g, v FROM t ORDER BY id",
 };
 
@@ -755,7 +755,20 @@ fn views() !void {
     try rejects("DROP VIEW v", error.DependentObjects, names, "labels;totals;v");
     try rejects("DROP TABLE a", error.DependentObjects, names, "labels;totals;v");
     try rejects("ALTER TABLE a DROP COLUMN v", error.DependentObjects, view_probes[0], "1|10;2|20;3|30;4|NULL;5|50");
-    try rejects("ALTER TABLE a RENAME COLUMN v TO w", error.UnsupportedStatement, view_probes[0], "1|10;2|20;3|30;4|NULL;5|50");
+    // RENAME COLUMN writes the views reading the column again with its
+    // new name (PostgreSQL's views name it by number; r6 views lane).
+    try run("ALTER TABLE a RENAME COLUMN v TO w");
+    try expect(view_probes[0], "1|10;2|20;3|30;4|NULL;5|50");
+    try expect(view_probes[2], "1|30|2;2|30|2;3|50|1");
+    try expect(view_probes[3], "labels| SELECT id,\n    ('row '::text || (id)::text) AS label\n   FROM v\n  WHERE (id < 4);;totals| SELECT g,\n    sum(w) AS total,\n    count(*) AS n\n   FROM a\n  GROUP BY g;;v| SELECT id,\n    w AS v\n   FROM a\n  WHERE ((w IS NOT NULL) OR (id = 4));");
+    try run("ALTER TABLE a RENAME COLUMN w TO v");
+    try expect(view_probes[3], "labels| SELECT id,\n    ('row '::text || (id)::text) AS label\n   FROM v\n  WHERE (id < 4);;totals| SELECT g,\n    sum(v) AS total,\n    count(*) AS n\n   FROM a\n  GROUP BY g;;v| SELECT id,\n    v\n   FROM a\n  WHERE ((v IS NOT NULL) OR (id = 4));");
+    // RENAME of the table: an unaliased reference follows its name.
+    try run("ALTER TABLE a RENAME TO a2");
+    try expect(view_probes[2], "1|30|2;2|30|2;3|50|1");
+    try expect("SELECT definition FROM pg_views WHERE viewname = 'v'", " SELECT id,\n    v\n   FROM a2\n  WHERE ((v IS NOT NULL) OR (id = 4));");
+    try run("ALTER TABLE a2 RENAME TO a");
+    try expect(view_probes[3], "labels| SELECT id,\n    ('row '::text || (id)::text) AS label\n   FROM v\n  WHERE (id < 4);;totals| SELECT g,\n    sum(v) AS total,\n    count(*) AS n\n   FROM a\n  GROUP BY g;;v| SELECT id,\n    v\n   FROM a\n  WHERE ((v IS NOT NULL) OR (id = 4));");
     // A grouped view is not automatically updatable (55000, B11 wave 4).
     try rejects("INSERT INTO totals VALUES (9, 9, 9)", error.ObjectNotInPrerequisiteState, view_probes[0], "1|10;2|20;3|30;4|NULL;5|50");
     try rejects("DELETE FROM totals", error.ObjectNotInPrerequisiteState, view_probes[0], "1|10;2|20;3|30;4|NULL;5|50");
@@ -784,6 +797,18 @@ fn views() !void {
     try expect(names, "");
     try check(db.tableCount() == 0);
     try sameState(&[_][]const u8{ view_probes[3], view_probes[4] });
+    // Views that read each other (CREATE OR REPLACE VIEW closed the loop,
+    // lock.sql): DROP ... CASCADE drops each once instead of recursing
+    // around the cycle until the stack overflowed.
+    try run("CREATE TABLE cy (a INT)");
+    try run("CREATE VIEW cy2 (a) AS SELECT a FROM cy");
+    try run("CREATE VIEW cy3 AS SELECT a FROM cy2");
+    try run("CREATE OR REPLACE VIEW cy2 AS SELECT a FROM cy3");
+    try run("DROP VIEW cy3 CASCADE");
+    try expect(names, "");
+    try run("DROP TABLE cy");
+    try check(db.tableCount() == 0);
+    try sameState(&[_][]const u8{names});
 }
 
 /// Config.expansion_bytes bounds the statement plus its view texts.
@@ -1162,8 +1187,19 @@ fn inheritance() !void {
     try same(try rows(parent_tx, inherit_probes[0]), "1|1|0;1|1|5");
     db.abort(parent_tx);
     // ADD COLUMN on a parent recurses into its children (B12 wave 7,
-    // contract-sql-ddl-compat); DROP COLUMN stays outside the subset.
-    try rejects("ALTER TABLE a DROP COLUMN v", error.UnsupportedStatement, inherit_probes[0], "1|1|5;1|1|10;2|1|21;3|2|30;9|1|7");
+    // contract-sql-ddl-compat). DROP COLUMN does too, as PostgreSQL's
+    // ATExecDropColumn: the child's v is inherited only, so it goes with
+    // the parent's; under ONLY the child keeps it as its own column.
+    const drop_tx = try db.begin();
+    try statement(drop_tx, "ALTER TABLE a DROP COLUMN v");
+    try same(try rows(drop_tx, "SELECT attname FROM pg_attribute WHERE attrelid = 'child'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum"), "id;g;extra");
+    try same(try rows(drop_tx, "SELECT id, g FROM a ORDER BY id"), "1|1;1|1;2|1;3|2;9|1");
+    db.abort(drop_tx);
+    const only_tx = try db.begin();
+    try statement(only_tx, "ALTER TABLE ONLY a DROP COLUMN v");
+    try same(try rows(only_tx, "SELECT attname, attislocal, attinhcount FROM pg_attribute WHERE attrelid = 'child'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum"), "id|f|1;g|f|1;v|t|0;extra|t|0");
+    db.abort(only_tx);
+    try expect(inherit_probes[0], "1|1|5;1|1|10;2|1|21;3|2|30;9|1|7");
     try rejects("CREATE TABLE bad (v TEXT) INHERITS (a)", error.TypeMismatch, "SELECT COUNT(*) FROM pg_class WHERE relname = 'bad'", "0");
     try rejects("CREATE TABLE bad (x INT) INHERITS (missing)", error.TableNotFound, "SELECT COUNT(*) FROM pg_class WHERE relname = 'bad'", "0");
     try rejects("DROP TABLE a", error.DependentObjects, inherit_probes[0], "1|1|5;1|1|10;2|1|21;3|2|30;9|1|7");
@@ -1336,7 +1372,7 @@ fn indexDefinitionCatalog() !void {
     replica = .{};
     try run("CREATE TABLE \"Case Table\" (\"Select\" INT PRIMARY KEY, qty INT, label TEXT)");
     try run("CREATE INDEX \"ix Weird\" ON \"Case Table\" (qty DESC NULLS LAST) INCLUDE (label) WHERE qty > 1");
-    const flags = "SELECT c.relname,i.indisprimary,i.indisvalid,i.indisclustered,i.indisreplident FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid ORDER BY c.relname";
+    const flags = "SELECT c.relname,i.indisprimary,i.indisvalid,i.indisclustered,i.indisreplident FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid WHERE c.relnamespace <> 99 ORDER BY c.relname";
     try expect(flags, "Case Table_pkey|t|t|f|f;ix Weird|f|t|f|f");
     const primary = "SELECT pg_catalog.pg_get_indexdef(oid), pg_catalog.pg_get_indexdef(oid,0,true), pg_get_indexdef(oid,1,true), pg_get_indexdef(oid,2,true) FROM pg_class WHERE relname='Case Table_pkey'";
     try expect(primary, "CREATE UNIQUE INDEX \"Case Table_pkey\" ON public.\"Case Table\" USING btree (\"Select\")|CREATE UNIQUE INDEX \"Case Table_pkey\" ON \"Case Table\" USING btree (\"Select\")|\"Select\"|");
@@ -1462,6 +1498,10 @@ fn statisticsDefinitions() !void {
     const ordinal = "SELECT stxnamespace::regnamespace::text, stxkeys, stxkind::text FROM pg_statistic_ext ORDER BY 1";
     try expect(ordinal, "handoff|3 4|{d,f,m};public|2 3|{d,m}");
     try sameState(&.{ discovery, ordinal });
+    // pg_get_statisticsobjdef (ruleutils.c): the kinds only when some are
+    // off; NULL for an OID that is no statistics object (rules.out).
+    try expect("SELECT pg_get_statisticsobjdef(oid) FROM pg_statistic_ext ORDER BY stxnamespace::regnamespace::text", "CREATE STATISTICS handoff.s ON \"B Col\", c FROM public.stats_tbl;CREATE STATISTICS public.s (ndistinct, mcv) ON a, \"B Col\" FROM public.stats_tbl");
+    try expect("SELECT pg_get_statisticsobjdef(0)", "NULL");
     try run("CREATE STATISTICS IF NOT EXISTS s ON a,c FROM stats_tbl");
     try rejects("CREATE STATISTICS s ON a,c FROM stats_tbl", error.DuplicateObject, discovery, original);
     try rejects("CREATE STATISTICS dup ON a,a FROM stats_tbl", error.DuplicateColumn, discovery, original);
@@ -1524,8 +1564,12 @@ fn publicationMembership() !void {
     try rejects("CREATE PUBLICATION dv FOR TABLE av", error.InvalidParameterValue, table_members, populated);
     try rejects("CREATE PUBLICATION invalid FOR TABLES IN SCHEMA pg_catalog", error.InvalidParameterValue, schema_members, "mixed|archive");
     try rejects("CREATE PUBLICATION missing FOR TABLES IN SCHEMA missing", error.UndefinedSchema, schema_members, "mixed|archive");
-    try rejects("CREATE PUBLICATION attributes FOR TABLE a(id)", error.UnsupportedStatement, table_members, populated);
+    // A column list (PostgreSQL 15, bc43e839) reaches the inheritance
+    // child too (OpenTableList copies it).
     const slot = try db.begin();
+    try statement(slot, "CREATE PUBLICATION attributes FOR TABLE a(id)");
+    try same(try rows(slot, "SELECT prrelid::regclass::text FROM pg_publication_rel r JOIN pg_publication p ON p.oid = r.prpubid WHERE pubname = 'attributes' ORDER BY 1"), "a;b");
+    try statement(slot, "DROP PUBLICATION attributes");
     try statement(slot, "DROP PUBLICATION mixed");
     db.abort(slot);
     try expect(table_members, populated);
@@ -1551,7 +1595,7 @@ fn partitionDefinitions() !void {
     try run("CREATE TABLE dd PARTITION OF d DEFAULT");
     try run("CREATE TABLE l(\"select\" TEXT) PARTITION BY LIST(\"select\")");
     try run("CREATE TABLE l1 PARTITION OF l FOR VALUES IN ('z''o','z\\z')");
-    const definitions = "SELECT relname, pg_catalog.pg_get_expr(relpartbound,oid), pg_catalog.pg_get_partkeydef(oid) FROM pg_class ORDER BY 1";
+    const definitions = "SELECT relname, pg_catalog.pg_get_expr(relpartbound,oid), pg_catalog.pg_get_partkeydef(oid) FROM pg_class WHERE relnamespace <> 11 AND relnamespace <> 99 ORDER BY 1";
     try expect(definitions, "d|NULL|RANGE (x);d1|FOR VALUES FROM ('2025-01-01') TO ('2025-02-01')|NULL;" ++
         "dd|DEFAULT|NULL;l|NULL|LIST (\"select\");l1|FOR VALUES IN ('z''o', 'z\\z')|NULL;" ++
         "r|NULL|RANGE (x);r1|FOR VALUES FROM (MINVALUE) TO ('-5')|NULL;r2|FOR VALUES FROM ('-5') TO (MAXVALUE)|NULL");

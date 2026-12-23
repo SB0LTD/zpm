@@ -285,6 +285,122 @@ fn fails(source: []const u8, wanted: anyerror, message: []const u8, detail: ?[]c
 
 /// PostgreSQL 18 json / jsonb / jsonpath regression behavior (json lane).
 fn regressionLane() !void {
+    // jsonb subscripts (jsonb_subscript_fetch / _assign diagnostics).
+    try fails("SELECT ('[1, \"2\", null]'::jsonb)[1:2]", error.TypeMismatch, "jsonb subscript does not support slices", null, null);
+    try fails("SELECT ('[1, \"2\", null]'::jsonb)[1.0]", error.TypeMismatch, "subscript type numeric is not supported", null, "jsonb subscript must be coercible to either integer or text.");
+    try db.execute("CREATE TABLE jsub (id int, j jsonb)", &result);
+    try db.execute("INSERT INTO jsub VALUES (1, '[0, 1]'), (2, '{\"a\": 1}')", &result);
+    try fails("UPDATE jsub SET j[NULL] = '1'", error.NullValueNotAllowed, "jsonb subscript in assignment must not be null", null, null);
+    try fails("UPDATE jsub SET j[-8] = '1' WHERE id = 1", error.InvalidParameterValue, "path element at position 1 is out of range: -8", null, null);
+    try fails("UPDATE jsub SET j['a']['b'] = '1' WHERE id = 2", error.InvalidParameterValue, "cannot replace existing key", "The path assumes key is a composite object, but it is a scalar value.", null);
+    try db.execute("DROP TABLE jsub", &result);
+    // populate_array: the shape of a JSON array value of an array field.
+    try fails("SELECT * FROM jsonb_to_record('{\"ia\": [[1], 2]}') AS x(ia int[])", error.InvalidTextRepresentation, "expected JSON array", null, "See the array element [1] of key \"ia\".");
+    try fails("SELECT * FROM json_to_record('{\"ia\": [[1, 2], 3]}') AS x(ia int[])", error.InvalidTextRepresentation, "expected JSON array", null, "See the array element [1] of key \"ia\".");
+    try fails("SELECT * FROM jsonb_to_record('{\"ia\": [[1], [2, 3]]}') AS x(ia int[])", error.InvalidTextRepresentation, "malformed JSON array", "Multidimensional arrays must have sub-arrays with matching dimensions.", null);
+    try fails("SELECT * FROM jsonb_to_record('{\"ia\": 5}') AS x(ia int[])", error.InvalidTextRepresentation, "expected JSON array", null, "See the value of key \"ia\".");
+    try row("SELECT ia::text AS value FROM jsonb_to_record('{\"ia\": [[], []]}') AS x(ia int[])", "{}", .text);
+    try row("SELECT ia::text AS value FROM json_to_record('{\"ia\": [[1, 2], [null, 4]]}') AS x(ia int[])", "{{1,2},{NULL,4}}", .text);
+    // json[b]_populate_record[set] in a select list: composite values.
+    try db.execute("CREATE TYPE jpair AS (x int, y text)", &result);
+    try row("SELECT jsonb_populate_record(null::jpair, '{\"x\": 0, \"y\": 1}')::text AS value", "(0,1)", .text);
+    try row("SELECT json_populate_record(row(5,'a')::jpair, '{\"x\": 2}')::text AS value", "(2,a)", .text);
+    try row("SELECT (jsonb_populate_record(null::jpair, '{\"x\": 7}')).x::text AS value", "7", .text);
+    try row("SELECT count(*)::text AS value FROM (SELECT jsonb_populate_recordset(null::jpair, '[{\"x\": 0}, {\"y\": \"q\"}]')) s", "2", .text);
+    try fails("SELECT jsonb_populate_record(null::record, '{\"x\": 0}')", error.UnsupportedStatement, "could not determine row type for result of jsonb_populate_record", null, "Provide a non-null record argument, or call the function in the FROM clause using a column definition list.");
+    // An anonymous record column: each row's own type (json.out).
+    try row("SELECT string_agg(i::text || ' ' || p::text, ';' ORDER BY i) AS value FROM (SELECT i, json_populate_recordset(r, '[{\"f1\":\"10000\",\"f2\":\"20000\",\"f3\":\"30000\"}]') AS p FROM (VALUES (1, row(0,0)), (2, row(0,0,0)), (3, row(0,0))) v(i, r)) q", "1 (10000,20000);2 (10000,20000,30000);3 (10000,20000)", .text);
+    try fails("SELECT jsonb_populate_record(r, '{\"x\": 0}') FROM (VALUES (row(1,2)), (NULL)) v(r)", error.UnsupportedStatement, "could not determine row type for result of jsonb_populate_record", null, "Provide a non-null record argument, or call the function in the FROM clause using a column definition list.");
+    try db.execute("DROP TYPE jpair", &result);
+    // Composite types with domain attributes: populate_record checks them.
+    try db.execute("CREATE DOMAIN jdom_nn AS int NOT NULL", &result);
+    try db.execute("CREATE DOMAIN jdom_a3 AS int[] CHECK(array_length(VALUE, 1) = 3)", &result);
+    try db.execute("CREATE TYPE jdrec AS (i jdom_nn, a jdom_a3, t text)", &result);
+    try row("SELECT i::text AS value FROM jsonb_populate_record(NULL::jdrec, '{\"i\": 12345}') q", "12345", .text);
+    try row("SELECT a::text AS value FROM json_populate_record(NULL::jdrec, '{\"i\": 1, \"a\": [1, \"2\", null]}') q", "{1,2,NULL}", .text);
+    try fails("SELECT i FROM json_populate_record(NULL::jdrec, '{\"x\": 43.2}') q", error.NotNullViolation, "domain jdom_nn does not allow null values", null, null);
+    try fails("SELECT i FROM jsonb_populate_record(NULL::jdrec, '{\"i\": null}') q", error.NotNullViolation, "domain jdom_nn does not allow null values", null, null);
+    try fails("SELECT a FROM jsonb_populate_record(NULL::jdrec, '{\"i\": 1, \"a\": [1, 2, 3, 4]}') q", error.CheckViolation, "value for domain jdom_a3 violates check constraint \"jdom_a3_check\"", null, null);
+    try rejects("DROP DOMAIN jdom_nn", error.DependentObjects);
+    // JSON_VALUE / JSON_QUERY RETURNING a domain.
+    try db.execute("CREATE DOMAIN jqnn AS int NOT NULL", &result);
+    try db.execute("CREATE DOMAIN jqc2 AS char(2) CHECK (VALUE NOT IN ('12'))", &result);
+    try fails("SELECT JSON_VALUE(jsonb 'null', '$' RETURNING jqnn)", error.TypeMismatch, "could not coerce ON ERROR expression (NULL) to the RETURNING type", "domain jqnn does not allow null values", null);
+    try fails("SELECT JSON_VALUE(jsonb 'null', '$' RETURNING jqnn ERROR ON ERROR)", error.NotNullViolation, "domain jqnn does not allow null values", null, null);
+    try row("SELECT JSON_VALUE(jsonb '1', '$.a' RETURNING jqnn DEFAULT 2 ON EMPTY ERROR ON ERROR)::text AS value", "2", .text);
+    try fails("SELECT JSON_VALUE(jsonb '1', '$.a' RETURNING jqnn DEFAULT NULL ON EMPTY ERROR ON ERROR)", error.NotNullViolation, "domain jqnn does not allow null values", null, null);
+    try fails("SELECT JSON_QUERY(jsonb '{\"a\": 1}', '$.b' RETURNING jqnn)", error.TypeMismatch, "could not coerce ON EMPTY expression (NULL) to the RETURNING type", "domain jqnn does not allow null values", null);
+    try row("SELECT JSON_QUERY(jsonb '{\"a\": 1}', '$.a' RETURNING jqnn)::text AS value", "1", .text);
+    try row("SELECT JSON_VALUE(NULL::jsonb, 'strict $.a' RETURNING jqnn DEFAULT 1 ON ERROR)::text AS value", "1", .text);
+    try fails("SELECT JSON_VALUE(jsonb '\"a\"', '$' RETURNING jqnn DEFAULT NULL ON ERROR)", error.TypeMismatch, "could not coerce ON ERROR expression (DEFAULT) to the RETURNING type", "domain jqnn does not allow null values", null);
+    try row("SELECT JSON_VALUE(jsonb '12', '$' RETURNING jqc2)::text AS value", null, .text);
+    try fails("SELECT JSON_VALUE(jsonb '123', '$' RETURNING jqc2 ERROR ON ERROR)", error.StringDataRightTruncation, "value too long for type character(2)", null, null);
+    // JSON_SERIALIZE RETURNING a domain (sqljson.sql; round 14 close).
+    try fails("SELECT JSON_SERIALIZE('123' RETURNING jqc2)", error.StringDataRightTruncation, "value too long for type character(2)", null, null);
+    try fails("SELECT JSON_SERIALIZE('12' RETURNING jqc2)", error.CheckViolation, "value for domain jqc2 violates check constraint \"jqc2_check\"", null, null);
+    try fails("SELECT JSON_VALUE(jsonb '[\"1\"]', '$[*]' RETURNING record)", error.UnsupportedStatement, "returning pseudo-types is not supported in SQL/JSON functions", null, null);
+    // JSON_TABLE domain-typed columns.
+    try db.execute("CREATE DOMAIN jqd0 AS int CHECK (VALUE <> 0)", &result);
+    try fails("SELECT a FROM JSON_TABLE(jsonb '{\"a\":1}', '$' COLUMNS (a jqd0 EXISTS PATH '$.b'))", error.TypeMismatch, "could not coerce ON ERROR expression (FALSE) to the RETURNING type", "value for domain jqd0 violates check constraint \"jqd0_check\"", null);
+    try fails("SELECT a FROM JSON_TABLE(jsonb '{\"a\":1}', '$' COLUMNS (a jqd0 EXISTS PATH '$.b' ERROR ON ERROR))", error.CheckViolation, "value for domain jqd0 violates check constraint \"jqd0_check\"", null, null);
+    try row("SELECT a::text AS value FROM JSON_TABLE(jsonb '{\"a\":1}', '$' COLUMNS (a jqd0 EXISTS PATH '$.b' TRUE ON ERROR))", "1", .text);
+    try row("SELECT a::text AS value FROM JSON_TABLE(jsonb '{\"a\":0}', '$' COLUMNS (a jqd0 PATH '$.a'))", null, .text);
+    try row("SELECT a::text AS value FROM JSON_TABLE(jsonb '{\"a\":0}', '$' COLUMNS (a jqnn PATH '$.a'))", "0", .text);
+    try fails("SELECT * FROM JSON_TABLE('{}', '$' COLUMNS (a int PATH '$.a' DEFAULT (0::jqd0 + 0) ON EMPTY))", error.TypeMismatch, "could not coerce ON EMPTY expression (DEFAULT) to the RETURNING type", "value for domain jqd0 violates check constraint \"jqd0_check\"", null);
+    // Behavior validity and JSON_TABLE name errors.
+    try fails("SELECT * FROM JSON_TABLE(jsonb '1', '$' COLUMNS (a int) NULL ON ERROR)", error.Syntax, "invalid ON ERROR behavior", "Only EMPTY [ ARRAY ] or ERROR is allowed in the top-level ON ERROR clause.", null);
+    try fails("SELECT * FROM JSON_TABLE(jsonb '1', '$' COLUMNS (a int true on empty))", error.Syntax, "invalid ON EMPTY behavior for column \"a\"", "Only ERROR, NULL, or DEFAULT expression is allowed in ON EMPTY for scalar columns.", null);
+    try fails("SELECT * FROM JSON_TABLE(jsonb '1', '$' COLUMNS (a int exists empty object on error))", error.Syntax, "invalid ON ERROR behavior for column \"a\"", "Only ERROR, TRUE, FALSE, or UNKNOWN is allowed in ON ERROR for EXISTS columns.", null);
+    try fails("SELECT JSON_QUERY(jsonb '1', '$' TRUE ON ERROR)", error.Syntax, "invalid ON ERROR behavior", "Only ERROR, NULL, EMPTY ARRAY, EMPTY OBJECT, or DEFAULT expression is allowed in ON ERROR for JSON_QUERY().", null);
+    try fails("SELECT JSON_EXISTS(jsonb '1', '$' DEFAULT 1 ON ERROR)", error.Syntax, "invalid ON ERROR behavior", "Only ERROR, TRUE, FALSE, or UNKNOWN is allowed in ON ERROR for JSON_EXISTS().", null);
+    try fails("SELECT * FROM JSON_TABLE(jsonb '\"1.23\"', '$.a' as js2 COLUMNS (js2 int path '$'))", error.DuplicateAlias, "duplicate JSON_TABLE column or path name: js2", null, null);
+    try fails("SELECT * FROM JSON_TABLE(jsonb '1', '$' COLUMNS (a int PATH '$.a' ERROR ON EMPTY)) jt", error.NoSqlJsonItem, "no SQL/JSON item found for specified path of column \"a\"", null, null);
+    try fails("SELECT * FROM JSON_TABLE(jsonb '\"a\"', '$' COLUMNS (a float4 EXISTS PATH '$.a'))", error.TypeMismatch, "could not coerce ON ERROR expression (FALSE) to the RETURNING type", "invalid input syntax for type real: \"false\"", null);
+    try fails("SELECT * FROM JSON_TABLE(jsonb '\"err\"', '$' COLUMNS (a int PATH '$' ERROR ON ERROR))", error.InvalidTextRepresentation, "invalid input syntax for type integer: \"err\"", null, null);
+    // JSON constructors: RETURNING bytea, encodings, FORMAT JSON values, keys.
+    try row("SELECT encode(JSON_OBJECT(RETURNING bytea), 'hex') AS value", "7b7d", .text);
+    try row("SELECT encode(JSON_ARRAY(RETURNING bytea FORMAT JSON ENCODING UTF8), 'hex') AS value", "5b5d", .text);
+    try row("SELECT encode(JSON_SERIALIZE('{ \"a\" : 1 } ' RETURNING bytea), 'hex') AS value", "7b20226122203a2031207d20", .text);
+    try fails("SELECT JSON_OBJECT(RETURNING bytea FORMAT JSON ENCODING UTF16)", error.UnsupportedStatement, "unsupported JSON encoding", null, "Only UTF8 JSON encoding is supported.");
+    try fails("SELECT JSON_ARRAY(RETURNING text FORMAT JSON ENCODING INVALID_ENCODING)", error.InvalidParameterValue, "unrecognized JSON encoding: invalid_encoding", null, null);
+    try fails("SELECT JSON_OBJECT('foo': NULL::int FORMAT JSON)", error.TypeMismatch, "cannot use non-string types with explicit FORMAT JSON clause", null, null);
+    try fails("SELECT JSON_OBJECT('foo': NULL::int FORMAT JSON ENCODING UTF8)", error.InvalidParameterValue, "JSON ENCODING clause is only allowed for bytea input type", null, null);
+    try row("SELECT JSON_OBJECT('foo': NULL::json FORMAT JSON)::text AS value", "{\"foo\" : null}", .text);
+    try fails("SELECT JSON_OBJECT(1: 1, '1': NULL WITH UNIQUE)", error.DuplicateJsonObjectKeyValue, "duplicate JSON object key value: \"1\"", null, null);
+    try fails("SELECT JSON_OBJECT(1: 1, '1': NULL WITH UNIQUE RETURNING jsonb)", error.DuplicateJsonObjectKeyValue, "duplicate JSON object key value", null, null);
+    try fails("SELECT JSON_OBJECTAGG(k: v WITH UNIQUE KEYS) FROM (VALUES (1, 1), (1, NULL), (2, 2)) foo(k, v)", error.DuplicateJsonObjectKeyValue, "duplicate JSON object key value: \"1\"", null, null);
+    try db.execute("DROP DOMAIN jqd0", &result);
+    try db.execute("DROP DOMAIN jqnn", &result);
+    try db.execute("DROP DOMAIN jqc2", &result);
+    // jsonb_populate_record_valid: field errors caught softly.
+    try db.execute("CREATE TYPE jvc2 AS (a char(2))", &result);
+    try db.execute("CREATE TYPE jvia AS (a int[])", &result);
+    try row("SELECT jsonb_populate_record_valid(NULL::jvc2, '{\"a\": \"aaa\"}')::text AS value", "false", .text);
+    try row("SELECT jsonb_populate_record_valid(NULL::jvc2, '{\"a\": \"aa\"}')::text AS value", "true", .text);
+    try row("SELECT jsonb_populate_record_valid(NULL::jvia, '{\"a\": 43.2}')::text AS value", "false", .text);
+    try row("SELECT jsonb_populate_record_valid(NULL::jvia, '{\"a\": [[1], [2, 3]]}')::text AS value", "false", .text);
+    try row("SELECT jsonb_populate_record_valid(NULL::jdrec, '{\"i\": null}')::text AS value", "false", .text);
+    try row("SELECT jsonb_populate_record_valid(NULL::jdrec, '{\"i\": 1}')::text AS value", "true", .text);
+    try db.execute("DROP TYPE jvc2", &result);
+    try db.execute("DROP TYPE jvia", &result);
+    // `AS (column definition list)` with no alias.
+    try row("SELECT x::text || coalesce(y::text, '-') AS value FROM json_populate_record(null::record, '{\"x\": 776}') AS (x int, y int)", "776-", .text);
+    try row("SELECT count(*)::text AS value FROM jsonb_populate_recordset(null::record, '[]') AS (x int, y int)", "0", .text);
+    try row("SELECT a || b AS value FROM jsonb_to_record('{\"a\": \"p\", \"b\": \"q\"}') AS (a text, b text)", "pq", .text);
+    // A domain over a composite type as populate_record's base.
+    try db.execute("CREATE TYPE jdpair AS (x int, y int)", &result);
+    try db.execute("CREATE DOMAIN jdordered AS jdpair CHECK((VALUE).x <= (VALUE).y)", &result);
+    try row("SELECT json_populate_record(null::jdordered, '{\"x\": 0, \"y\": 1}')::text AS value", "(0,1)", .text);
+    try row("SELECT jsonb_populate_record(row(1,2)::jdordered, '{\"x\": 0}')::text AS value", "(0,2)", .text);
+    try row("SELECT string_agg(r::text, ';') AS value FROM (SELECT json_populate_recordset(row(1,2)::jdordered, '[{\"x\": 0}, {\"y\": 3}]') AS r) s", "(0,2);(1,3)", .text);
+    try fails("SELECT json_populate_record(row(1,2)::jdordered, '{\"x\": 1, \"y\": 0}')", error.CheckViolation, "value for domain jdordered violates check constraint \"jdordered_check\"", null, null);
+    try db.execute("DROP DOMAIN jdordered", &result);
+    try db.execute("DROP TYPE jdpair", &result);
+    try db.execute("DROP TYPE jdrec", &result);
+    try db.execute("DROP DOMAIN jdom_nn", &result);
+    try db.execute("DROP DOMAIN jdom_a3", &result);
+    try fails("SELECT jsonb_object_agg(NULL, '{\"a\":1}')", error.NullValueNotAllowed, "field name must not be null", null, null);
+    try fails("SELECT json_object_agg(NULL, '{\"a\":1}')", error.NullValueNotAllowed, "null value not allowed for object key", null, null);
     // #> / #>> over any text[] expression; the operators' own functions.
     try row("SELECT ('{\"a\":{\"b\":[1,2]}}'::json #> ARRAY['a','b']) AS value", "[1,2]", .json);
     try row("SELECT ('{\"a\":{\"b\":[1,2]}}'::jsonb #>> ARRAY['a','b','1']) AS value", "2", .text);

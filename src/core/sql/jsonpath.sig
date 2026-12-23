@@ -33,6 +33,7 @@
 //! Recursion follows the parsed path and the
 //! document's nesting (both bounded) and polls the execution control at
 //! every step.
+const std = @import("std");
 const types = @import("types.sig");
 const numeric = @import("numeric.sig");
 const jsonb = @import("jsonb.sig");
@@ -132,6 +133,11 @@ fn special(c: u8) bool {
     };
 }
 
+fn hasBackslash(text: []const u8) bool {
+    for (text) |c| if (c == '\\') return true;
+    return false;
+}
+
 fn digit(c: u8) bool {
     return c >= '0' and c <= '9';
 }
@@ -156,8 +162,21 @@ fn keyword(text: []const u8, word: []const u8) bool {
 
 /// A jsonpath input error as PostgreSQL reports it: the message and the
 /// scanner's yytext (`text[start..end]`, or the end of input).
+/// jspIsMutable's SQL/JSON datatype status of an item.
+pub const DatetimeStatus = enum { non_datetime, unknown, zoned, non_zoned };
+
+/// A PASSING variable and the datetime status of its type.
+pub const MutableVar = struct { name: []const u8, status: DatetimeStatus };
+
+const MutableContext = struct {
+    vars: []const MutableVar,
+    current: DatetimeStatus = .non_datetime,
+    lax: bool,
+    mutable: bool = false,
+};
+
 pub const Failure = struct {
-    pub const Message = enum { syntax, trailing_junk, invalid_numeric, last_outside, current_at_root, flag, xquery_flag, empty, unterminated_string, unexpected_backslash, invalid_unicode, invalid_hex, unsupported_unicode, unexpected_comment_end };
+    pub const Message = enum { syntax, trailing_junk, invalid_numeric, last_outside, current_at_root, flag, xquery_flag, empty, unterminated_string, unexpected_backslash, invalid_unicode, invalid_hex, unsupported_unicode, unexpected_comment_end, surrogate_high, surrogate_low };
     message: Message = .syntax,
     start: usize = 0,
     end: usize = 0,
@@ -285,6 +304,86 @@ pub fn Path(comptime node_capacity: usize, comptime data_capacity: usize) type {
 
         pub fn bytes(self: *const Self, node: *const Node) []const u8 {
             return self.data[node.data..][0..node.len];
+        }
+
+        /// jspIsMutable: whether the path's result depends on the session
+        /// time zone (a datetime conversion, or a comparison of datetime
+        /// values whose zone status differs or is unknown). `vars`: the
+        /// PASSING variables' datetime status.
+        pub fn isMutable(self: *const Self, vars: []const MutableVar) bool {
+            var cxt: MutableContext = .{ .vars = vars, .lax = self.lax };
+            _ = self.mutableWalk(self.root, &cxt, 0);
+            return cxt.mutable;
+        }
+
+        fn mutableWalk(self: *const Self, start: u16, cxt: *MutableContext, depth: usize) DatetimeStatus {
+            var status: DatetimeStatus = .non_datetime;
+            if (depth > max_depth * 4) {
+                cxt.mutable = true;
+                return status;
+            }
+            var id = start;
+            while (id != none and id < self.len and !cxt.mutable) : (id = self.nodes[id].next) {
+                const n = &self.nodes[id];
+                switch (n.kind) {
+                    .root, .null_value, .true_value, .false_value, .number, .string => {},
+                    .current => status = cxt.current,
+                    .filter => {
+                        const previous = cxt.current;
+                        cxt.current = status;
+                        _ = self.mutableWalk(n.a, cxt, depth + 1);
+                        cxt.current = previous;
+                    },
+                    .variable => {
+                        status = .non_datetime;
+                        const name = self.bytes(n);
+                        for (cxt.vars) |variable| if (std.mem.eql(u8, variable.name, name)) {
+                            status = variable.status;
+                            break;
+                        };
+                    },
+                    .eq, .ne, .lt, .le, .gt, .ge => {
+                        const left = self.mutableWalk(n.a, cxt, depth + 1);
+                        const right = self.mutableWalk(n.b, cxt, depth + 1);
+                        if (left != .non_datetime and right != .non_datetime and (left == .unknown or right == .unknown or left != right)) cxt.mutable = true;
+                    },
+                    .not_op, .is_unknown, .exists, .plus, .minus, .like_regex => _ = self.mutableWalk(n.a, cxt, depth + 1),
+                    .and_op, .or_op, .add, .sub, .mul, .div, .mod, .starts_with => {
+                        _ = self.mutableWalk(n.a, cxt, depth + 1);
+                        _ = self.mutableWalk(n.b, cxt, depth + 1);
+                    },
+                    .index_array => {
+                        var subscript = n.a;
+                        while (subscript != none and subscript < self.len) : (subscript = self.nodes[subscript].sibling) {
+                            const range = &self.nodes[subscript];
+                            if (range.b != none) _ = self.mutableWalk(range.b, cxt, depth + 1);
+                            _ = self.mutableWalk(range.a, cxt, depth + 1);
+                        }
+                        if (!cxt.lax) status = .non_datetime;
+                    },
+                    .any_array => if (!cxt.lax) {
+                        status = .non_datetime;
+                    },
+                    .any => if (n.first > 0) {
+                        status = .non_datetime;
+                    },
+                    .method => switch (n.method) {
+                        .datetime => if (n.a != none and n.a < self.len) {
+                            const template = &self.nodes[n.a];
+                            status = if (template.kind != .string) .non_datetime else if (formats.templateHasZone(self.bytes(template))) .zoned else .non_zoned;
+                        } else {
+                            status = .unknown;
+                        },
+                        .time, .date, .timestamp, .time_tz, .timestamp_tz => {
+                            status = .non_zoned;
+                            cxt.mutable = true;
+                        },
+                        else => status = .non_datetime,
+                    },
+                    .key, .any_key, .subscript, .last => status = .non_datetime,
+                }
+            }
+            return status;
         }
 
         fn add(self: *Self, node: Node) Error!u16 {
@@ -423,6 +522,8 @@ pub fn Path(comptime node_capacity: usize, comptime data_capacity: usize) type {
                     } else return error.Syntax,
                     '"' => .string,
                     '0'...'9' => .number,
+                    // scan.l: a backslash starts a non-quoted string (xnq).
+                    '\\' => .ident,
                     else => if (special(c)) return error.Syntax else .ident,
                 };
                 switch (tok) {
@@ -456,7 +557,21 @@ pub fn Path(comptime node_capacity: usize, comptime data_capacity: usize) type {
                     },
                     .ident => {
                         self.at = start;
-                        while (self.at < self.text.len and !special(self.text[self.at])) self.at += 1;
+                        while (self.at < self.text.len) {
+                            const b = self.text[self.at];
+                            if (b == '\\') {
+                                if (self.at + 1 >= self.text.len) return self.failAtEnd(.unexpected_backslash);
+                                self.at += 2;
+                                // \u{XXXXXX}: the braces belong to the escape.
+                                if (self.text[self.at - 1] == 'u' and self.at < self.text.len and self.text[self.at] == '{') {
+                                    while (self.at < self.text.len and self.text[self.at] != '}') self.at += 1;
+                                    if (self.at < self.text.len) self.at += 1;
+                                }
+                                continue;
+                            }
+                            if (special(b)) break;
+                            self.at += 1;
+                        }
                     },
                     else => self.at = start + width,
                 }
@@ -476,6 +591,20 @@ pub fn Path(comptime node_capacity: usize, comptime data_capacity: usize) type {
                         self.at += 1;
                     }
                 }
+            }
+
+            /// A string escape's failure (jsonpath_scan.l): yytext is
+            /// text[from..to].
+            fn failEscape(self: *Parser, message: Failure.Message, from: usize, to: usize, err: Error) Error {
+                self.failure = .{ .message = message, .start = from, .end = to, .at_end = false };
+                self.failed = true;
+                return err;
+            }
+
+            fn hexCount(self: *const Parser, from: usize, close: usize, limit: usize) usize {
+                var count: usize = 0;
+                while (count < limit and from + count < close and hexValue(self.text[from + count]) != null) count += 1;
+                return count;
             }
 
             fn failAtEnd(self: *Parser, message: Failure.Message) Error {
@@ -540,13 +669,21 @@ pub fn Path(comptime node_capacity: usize, comptime data_capacity: usize) type {
                 const at = path.data_len;
                 var index = start + 1;
                 const close = end - 1;
+                // A run of \u escapes (parseUnicode): where it starts, where
+                // its last escape ended, and a pending high surrogate.
+                var run_start: usize = index;
+                var run_end: usize = 0;
+                var high: ?u21 = null;
                 while (index < close) {
                     const c = self.text[index];
+                    if (high != null and !(c == '\\' and index + 1 < close and self.text[index + 1] == 'u'))
+                        return self.failEscape(.surrogate_low, index, index, error.Syntax);
                     index += 1;
                     if (c != '\\') {
                         try path.storeByte(c);
                         continue;
                     }
+                    const escape_at = index - 1;
                     const e = self.text[index];
                     index += 1;
                     switch (e) {
@@ -557,41 +694,53 @@ pub fn Path(comptime node_capacity: usize, comptime data_capacity: usize) type {
                         't' => try path.storeByte('\t'),
                         'v' => try path.storeByte(0x0b),
                         'x' => {
-                            if (index + 2 > close) return error.Syntax;
-                            const high = hexValue(self.text[index]) orelse return error.Syntax;
-                            const low = hexValue(self.text[index + 1]) orelse return error.Syntax;
+                            // {hex_fail}: \x and at most one hex digit.
+                            const count = self.hexCount(index, close, 2);
+                            if (count < 2) return self.failEscape(.invalid_hex, escape_at, index + count, error.Syntax);
+                            const code: u21 = hexValue(self.text[index]).? * 16 + hexValue(self.text[index + 1]).?;
                             index += 2;
-                            try path.storeCode(high * 16 + low);
+                            if (code == 0) return self.failEscape(.unsupported_unicode, escape_at, index, error.UntranslatableCharacter);
+                            try path.storeCode(code);
                         },
                         'u' => {
+                            if (escape_at != run_end) run_start = escape_at;
                             var code: u21 = 0;
                             if (index < close and self.text[index] == '{') {
-                                index += 1;
-                                var count: usize = 0;
-                                while (index < close and self.text[index] != '}') : (index += 1) {
-                                    const value = hexValue(self.text[index]) orelse return error.Syntax;
-                                    count += 1;
-                                    if (count > 6) return error.Syntax;
-                                    code = code * 16 + value;
-                                }
-                                if (index >= close or count == 0) return error.Syntax;
-                                index += 1;
+                                // \u{h..h}: one to six hex digits.
+                                const count = self.hexCount(index + 1, close, 6);
+                                if (count == 0 or index + 1 + count >= close or self.text[index + 1 + count] != '}')
+                                    return self.failEscape(.invalid_unicode, run_start, index + 1 + count, error.Syntax);
+                                var wide: u32 = 0;
+                                for (self.text[index + 1 ..][0..count]) |h| wide = wide * 16 + hexValue(h).?;
+                                if (wide > 0x10ffff) return error.Syntax;
+                                code = @intCast(wide);
+                                index += count + 2;
                             } else {
+                                // {unicodefail}: fewer than four hex digits.
+                                const count = self.hexCount(index, close, 4);
+                                if (count < 4) return self.failEscape(.invalid_unicode, run_start, index + count, error.Syntax);
                                 code = try self.hex4(&index, close);
-                                if (code >= 0xd800 and code <= 0xdbff) {
-                                    if (index + 6 > close or self.text[index] != '\\' or self.text[index + 1] != 'u') return error.Syntax;
-                                    index += 2;
-                                    const low = try self.hex4(&index, close);
-                                    if (low < 0xdc00 or low > 0xdfff) return error.Syntax;
-                                    code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
-                                } else if (code >= 0xdc00 and code <= 0xdfff) return error.Syntax;
                             }
+                            run_end = index;
+                            // addUnicode's surrogate rules.
+                            if (code >= 0xd800 and code <= 0xdbff) {
+                                if (high != null) return self.failEscape(.surrogate_high, escape_at, index, error.Syntax);
+                                high = code;
+                                continue;
+                            }
+                            if (code >= 0xdc00 and code <= 0xdfff) {
+                                const first = high orelse return self.failEscape(.surrogate_low, escape_at, index, error.Syntax);
+                                code = 0x10000 + ((first - 0xd800) << 10) + (code - 0xdc00);
+                                high = null;
+                            }
+                            if (code == 0) return self.failEscape(.unsupported_unicode, escape_at, index, error.UntranslatableCharacter);
                             if (code > 0x10ffff) return error.Syntax;
                             try path.storeCode(code);
                         },
                         else => try path.storeByte(e),
                     }
                 }
+                if (high != null) return self.failEscape(.surrogate_low, close, close, error.Syntax);
                 return .{ .kind = .string, .data = @intCast(at), .len = @intCast(path.data_len - at) };
             }
 
@@ -999,6 +1148,13 @@ pub fn Path(comptime node_capacity: usize, comptime data_capacity: usize) type {
                             },
                             .ident => {
                                 const name = self.raw();
+                                if (hasBackslash(name)) {
+                                    // Escapes in a non-quoted key decode like a quoted one.
+                                    var node = try self.decodeString(self.current.start - 1, self.current.end + 1);
+                                    node.kind = .key;
+                                    try self.next();
+                                    return self.path.add(node);
+                                }
                                 try self.next();
                                 if (self.current.tok == .lparen) return self.methodCall(name);
                                 const data = try self.path.store(name);
@@ -1050,6 +1206,8 @@ pub fn Path(comptime node_capacity: usize, comptime data_capacity: usize) type {
                         }
                     },
                     .time, .time_tz, .timestamp, .timestamp_tz => if (self.current.tok != .rparen) {
+                        // opt_datetime_precision is an unsigned INT_P.
+                        if (self.current.tok == .minus or self.current.tok == .plus) return error.Syntax;
                         node.a = try self.signedInteger();
                     },
                     else => {},
@@ -1370,13 +1528,22 @@ pub fn Engine(comptime config: types.Config) type {
 
         pub const Tri = enum { false_value, true_value, unknown };
 
+        /// A PASSING variable of a date / time type and its value.
+        pub const TypedVar = struct { name: []const u8, dt: Datetime };
+
         pub const Context = struct {
             path: *const P,
             root: Item,
             current: Item,
             vars: ?[]const u8 = null,
+            /// PASSING date / time values: datetime items, not strings.
+            typed_vars: []const TypedVar = &.{},
             lax: bool = true,
             ignore_structural: bool = true,
+            /// executeJsonPath without a result list (lax exists): the
+            /// root's items are only counted (executeUnaryArithmExpr skips
+            /// non-numeric operands then).
+            discard_results: bool = false,
             array_size: i64 = -1,
             /// Computed values (literals, arithmetic, item methods) while a
             /// frame emits them; released by that frame.
@@ -1400,6 +1567,9 @@ pub fn Engine(comptime config: types.Config) type {
             /// The *_tz functions: datetime conversions may use the session
             /// time zone.
             use_tz: bool = false,
+            /// A planning-time probe (E.Context.planning): what it computes
+            /// may be thrown away, so it sends no WARNING.
+            quiet: bool = false,
             /// `scratch` and `kept` memory from the top of the statement
             /// value region (inline cell-sized buffers without one);
             /// given back by done().
@@ -1410,6 +1580,7 @@ pub fn Engine(comptime config: types.Config) type {
         pub fn canonical(text: []const u8, out: []u8, control: ?*types.ExecutionControl) Error![]const u8 {
             var path: P = undefined;
             try path.parse(text, control);
+            if (checkRegexes(&path) != null) return error.InvalidRegularExpression;
             var printed: P.Out = .{ .bytes = out };
             try path.print(&printed, config.numeric_digits);
             return out[0..printed.len];
@@ -1594,6 +1765,8 @@ pub fn Engine(comptime config: types.Config) type {
                 },
                 .current => return next(ctx, node, ctx.current, sink),
                 .variable => {
+                    const scratch_at = ctx.scratch.len;
+                    defer ctx.scratch.len = scratch_at;
                     const found = try variable(ctx, node);
                     const saved = .{ ctx.base_bytes, ctx.base_at, ctx.base_id };
                     ctx.base_bytes = ctx.vars.?;
@@ -1653,7 +1826,18 @@ pub fn Engine(comptime config: types.Config) type {
             const name = ctx.path.bytes(node);
             const object = ctx.vars orelse return fail(ctx, error.UndefinedObject, "could not find jsonpath variable \"{s}\"", .{name});
             var members = jsonb.Members.init(object, 0);
-            while (members.next()) |member| if (types.same(member.key, name)) return .{ .bytes = object, .at = member.value };
+            while (members.next()) |member| if (types.same(member.key, name)) {
+                // A date / time value passed in is a datetime item
+                // (JsonItemFromDatum, its zone 0), shown as XSD text.
+                for (ctx.typed_vars) |typed| if (types.same(typed.name, name)) {
+                    var buffer: [64]u8 = undefined;
+                    const shown = temporal.formatXsd(@intFromEnum(typed.dt.kind.?), typed.dt.value, typed.dt.tz, &buffer);
+                    var out = try stringItem(ctx, shown);
+                    out.dt = typed.dt;
+                    return out;
+                };
+                return .{ .bytes = object, .at = member.value };
+            };
             return fail(ctx, error.UndefinedObject, "could not find jsonpath variable \"{s}\"", .{name});
         }
 
@@ -1891,6 +2075,7 @@ pub fn Engine(comptime config: types.Config) type {
 
         fn unaryApply(unary: *Unary, operand: Item) Error!void {
             const ctx = unary.ctx;
+            if (tagOf(operand) != .number and ctx.discard_results and unary.node.next == none and unary.node == &ctx.path.nodes[ctx.path.root]) return;
             if (tagOf(operand) != .number) return fail(ctx, error.SqlJsonNumberNotFound, "operand of unary jsonpath operator {s} is not a numeric value", .{if (unary.node.kind == .plus) "+" else "-"});
             if (unary.node.kind == .plus) {
                 unary.found = try next(ctx, unary.node, operand, unary.sink) or unary.found;
@@ -2127,17 +2312,20 @@ pub fn Engine(comptime config: types.Config) type {
             const name = method_names[@intFromEnum(node.method)];
             const text = stringOf(item);
             var precision: i32 = -1;
+            var requested: i64 = -1;
             var parsed: formats.Datetime = undefined;
             if (node.method == .datetime and node.a != none) {
-                parsed = try formats.parseDatetime(text, ctx.path.bytes(&ctx.path.nodes[node.a]), ctx.control);
+                parsed = try formats.parseDatetimeReported(text, ctx.path.bytes(&ctx.path.nodes[node.a]), ctx.control, ctx.session.report);
             } else {
                 if (node.method != .datetime and node.method != .date and node.a != none) {
                     const value = N.parse(ctx.path.bytes(&ctx.path.nodes[node.a])) catch return error.InvalidArgumentForSqlJsonDatetimeFunction;
                     const whole = N.toInt(&value, -2147483648, 2147483647) catch
                         return fail(ctx, error.InvalidArgumentForSqlJsonDatetimeFunction, "time precision of jsonpath item method .{s}() is out of range for type integer", .{name});
                     if (whole < 0) return error.InvalidParameterValue;
-                    // Above 6 is reduced to 6 (PostgreSQL warns).
+                    // Above 6 is reduced to 6 (anytime_typmod_check warns
+                    // once the value is converted).
                     precision = @intCast(@min(whole, 6));
+                    requested = whole;
                 }
                 var found = false;
                 for (iso_formats) |format| {
@@ -2226,6 +2414,7 @@ pub fn Engine(comptime config: types.Config) type {
                 .timestamp => .timestamp,
                 else => .timestamptz,
             };
+            if (requested > 6) precisionWarning(ctx, result.kind.?, requested);
             if (precision >= 0) switch (result.kind.?) {
                 .time, .timetz => result.value = formats.roundTime(result.value, precision),
                 .timestamp, .timestamptz => result.value = temporal.roundTimestamp(result.value, precision),
@@ -2241,6 +2430,25 @@ pub fn Engine(comptime config: types.Config) type {
             var out = try stringItem(ctx, shown);
             out.dt = result;
             return next(ctx, node, out, sink);
+        }
+
+        /// anytime_typmod_check / anytimestamp_typmod_check's WARNING for a
+        /// precision above 6, sent through the engine as the value is
+        /// converted.
+        fn precisionWarning(ctx: *const Context, kind: formats.DatetimeKind, requested: i64) void {
+            if (ctx.quiet) return;
+            const hook = ctx.session.engine orelse return;
+            const head: []const u8 = switch (kind) {
+                .time, .timetz => "TIME",
+                .timestamp, .timestamptz => "TIMESTAMP",
+                .date => return,
+            };
+            const tail: []const u8 = if (kind == .timetz or kind == .timestamptz) " WITH TIME ZONE" else "";
+            var buffer: [96]u8 = undefined;
+            const message = std.fmt.bufPrint(&buffer, "{s}({d}){s} precision reduced to maximum allowed, 6", .{ head, requested, tail }) catch return;
+            var empty: [0]u8 = undefined;
+            // flags 1: a WARNING, 22023 (ERRCODE_INVALID_PARAMETER_VALUE).
+            _ = hook.call(hook.ptr, .notice, message, "22023", 0, 0, 1, &empty) catch {};
         }
 
         /// compareDatetime: date / timestamp / timestamptz compare with each
@@ -2293,7 +2501,12 @@ pub fn Engine(comptime config: types.Config) type {
         /// stay local unless the other side is a timestamptz.
         fn instant(ctx: *const Context, kind: formats.DatetimeKind, value: Datetime, other: formats.DatetimeKind) Error!i64 {
             const local: i64 = switch (kind) {
-                .date => (try temporal.dateToTimestamp(@intCast(value.value))),
+                // date2timestamp_opt_overflow: a date beyond the timestamp
+                // range compares as an infinity (round 11 json).
+                .date => temporal.dateToTimestamp(@intCast(value.value)) catch |err| switch (err) {
+                    error.DatetimeFieldOverflow, error.IntegerOverflow => return if (value.value > 0) temporal.timestamp_no_end else temporal.timestamp_no_begin,
+                    else => return err,
+                },
                 .timestamp => value.value,
                 else => return value.value,
             };
@@ -2520,19 +2733,44 @@ pub fn Engine(comptime config: types.Config) type {
         /// jspConvertRegexFlags maps them: i case-insensitive, q literal,
         /// otherwise `.` stops at newlines unless s, m anchors at them, and
         /// x is 0A000.
-        fn likeRegex(ctx: *Context, node: *const Node, item: Item) Error!Tri {
-            var flags: regex.Flags = .{ .icase = node.flags & 1 != 0 };
-            if (node.flags & 16 != 0) {
+        fn regexFlags(bits: u8) regex.Flags {
+            var flags: regex.Flags = .{ .icase = bits & 1 != 0 };
+            if (bits & 16 != 0) {
                 flags.quote = true;
                 flags.ere = true;
                 flags.bre = true;
             } else {
-                if (node.flags & 8 != 0) return error.UnsupportedStatement;
-                flags.nlstop = node.flags & 2 == 0;
-                flags.nlanch = node.flags & 4 != 0;
+                flags.nlstop = bits & 2 == 0;
+                flags.nlanch = bits & 4 != 0;
             }
+            return flags;
+        }
+
+        /// makeItemLikeRegex: jsonpath_in compiles every like_regex
+        /// pattern, so a malformed one is an input error (2201B); returns
+        /// the first malformed pattern's reason.
+        fn checkRegexes(path: *const P) ?regex.Reason {
+            for (path.nodes[0..path.len]) |*node| {
+                if (node.kind != .like_regex) continue;
+                var re: regex.Regex(config.regex_states) = .{};
+                re.compile(path.bytes(node), regexFlags(node.flags), config.expr_depth) catch |err| {
+                    if (err == error.InvalidRegularExpression) return re.reason;
+                };
+            }
+            return null;
+        }
+
+        /// The reason a parsed path's like_regex pattern is malformed.
+        pub noinline fn regexReason(text: []const u8) ?regex.Reason {
+            var path: P = undefined;
+            path.parse(text, null) catch return null;
+            return checkRegexes(&path);
+        }
+
+        fn likeRegex(ctx: *Context, node: *const Node, item: Item) Error!Tri {
+            if (node.flags & 16 == 0 and node.flags & 8 != 0) return error.UnsupportedStatement;
             var matcher: regex.Matcher(config.regex_states, config.text_bytes) = .{};
-            try matcher.compile(ctx.path.bytes(node), flags, config.expr_depth);
+            try matcher.compile(ctx.path.bytes(node), regexFlags(node.flags), config.expr_depth);
             const at = mark(ctx);
             defer release(ctx, at);
             const left = collect(ctx, node.a, item, true) catch |err| return if (suppressible(err)) .unknown else err;

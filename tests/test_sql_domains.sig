@@ -169,6 +169,10 @@ fn createDomain() !void {
     try rejects("CREATE DOMAIN bad9 AS INT CONSTRAINT c1 CHECK (VALUE > 0) CONSTRAINT c1 CHECK (VALUE > 1)", error.DuplicateObject);
     try rejects("CREATE DOMAIN bad10 AS INT COLLATE \"C\"", error.TypeMismatch);
     try rejects("CREATE DOMAIN bad11 AS INT CHECK (VALUE > 0) NO INHERIT", error.InvalidObjectDefinition);
+    // DefineDomain's own text reaches the client (domain.out), not a generic 42P17.
+    try check(db.messages.describes(error.InvalidObjectDefinition) and std.mem.eql(u8, db.messages.text(.message), "check constraints for domains cannot be marked NO INHERIT"));
+    try rejects("CREATE DOMAIN bad11 AS INT NOT NULL NO INHERIT", error.InvalidObjectDefinition);
+    try check(db.messages.describes(error.InvalidObjectDefinition) and std.mem.eql(u8, db.messages.text(.message), "not-null constraints for domains cannot be marked NO INHERIT"));
     try rejects("CREATE DOMAIN bad12 AS record", error.TypeMismatch);
     try rejects("CREATE DOMAIN bad13 AS INT UNIQUE", error.Syntax);
     try rejects("CREATE DOMAIN pos AS INT", error.DuplicateObject);
@@ -330,6 +334,33 @@ fn alterDomain() !void {
     });
 }
 
+/// A view's output column of a domain type is of the domain
+/// (domain.sql's domview): column_domain_usage lists it, ALTER DOMAIN
+/// validates no view (get_rels_with_domain) and the view reads through
+/// its cast's checks.
+fn viewColumns() !void {
+    reset();
+    try run("create table domtab (col1 integer)");
+    try run("create domain dom as integer");
+    try run("create view domview as select cast(col1 as dom) from domtab");
+    try run("insert into domtab (col1) values (null)");
+    try run("insert into domtab (col1) values (5)");
+    try expect("select * from domview order by col1", "5;NULL");
+    try run("alter domain dom set not null");
+    try rejects("select * from domview", error.NotNullViolation);
+    try run("alter domain dom drop not null");
+    try run("alter domain dom add constraint domchkgt6 check(value > 6)");
+    try rejects("select * from domview", error.CheckViolation);
+    try run("alter domain dom drop constraint domchkgt6 restrict");
+    try expect("select * from domview order by col1", "5;NULL");
+    try expect("SELECT domain_name, table_name, column_name FROM information_schema.column_domain_usage WHERE domain_name = 'dom'", "dom|domview|col1");
+    try expect("SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'domview'::regclass AND attnum = 1", "dom");
+    try sameState(&.{
+        "select * from domview order by col1",
+        "SELECT domain_name, table_name, column_name FROM information_schema.column_domain_usage WHERE domain_name = 'dom'",
+    });
+}
+
 // ---- enums ------------------------------------------------------------------
 
 fn enums() !void {
@@ -438,7 +469,18 @@ fn arrays() !void {
     try expect("SELECT '{1,2}'::posarr", "{1,2}");
     try rejects("SELECT '{0}'::posarr", error.CheckViolation);
     try rejects("SELECT '{1,2,3}'::posarr", error.CheckViolation);
-    try sameState(&.{"SELECT a, m FROM t"});
+    // An array of a domain over a composite type (domain.sql's dcomptable):
+    // a record[] column whose elements pass the domain's checks.
+    try run("CREATE TYPE cpair AS (cf1 INT, cf2 INT)");
+    try run("CREATE DOMAIN dcp AS cpair CHECK ((VALUE).cf1 > 0)");
+    try run("CREATE TABLE dct(f1 dcp[])");
+    try run("INSERT INTO dct VALUES (NULL)");
+    try run("UPDATE dct SET f1[1].cf2 = 5");
+    try expect("TABLE dct", "{\"(,5)\"}");
+    try rejects("UPDATE dct SET f1[1].cf1 = -1", error.CheckViolation);
+    try run("UPDATE dct SET f1[1].cf1 = 1");
+    try expect("TABLE dct", "{\"(1,5)\"}");
+    try sameState(&.{ "SELECT a, m FROM t", "TABLE dct" });
 }
 
 // ---- USAGE on column types ----------------------------------------------------
@@ -466,6 +508,46 @@ fn usage() !void {
     try run("SET ROLE w6d_u");
     try run("CREATE TABLE u1(a pd)");
     try run("CREATE TABLE u3(a pd[])");
+    try run("RESET ROLE");
+}
+
+/// The statement fails 42501 with PostgreSQL's message.
+fn denied(source: []const u8, wanted: []const u8) !void {
+    try rejects(source, error.InsufficientPrivilege);
+    const message = db.messages.text(.message);
+    if (!std.mem.eql(u8, message, wanted)) std.debug.print("{s}: \"{s}\" (wanted \"{s}\")\n", .{ source, message, wanted });
+    try check(std.mem.eql(u8, message, wanted));
+}
+
+// check_usage_on_types (privileges.sql, PostgreSQL 18.7): expressions a DDL
+// statement stores need USAGE on the types they name (round 15).
+fn storedUsage() !void {
+    reset();
+    try run("CREATE TYPE su_t AS (a int, b int)");
+    try run("CREATE DOMAIN su_d AS int");
+    try run("REVOKE USAGE ON TYPE su_t FROM PUBLIC");
+    try run("REVOKE USAGE ON TYPE su_d FROM PUBLIC");
+    try run("CREATE ROLE su_u");
+    try run("GRANT USAGE, CREATE ON SCHEMA public TO su_u");
+    try run("CREATE TABLE su_own (c int, d text)");
+    try run("ALTER TABLE su_own OWNER TO su_u");
+    try run("SET ROLE su_u");
+    try denied("CREATE DOMAIN su_d4 AS int CHECK (VALUE > ('(0,1)'::su_t).a)", "permission denied for type su_t");
+    try denied("CREATE FUNCTION su_f7(a int DEFAULT ('(0,1)'::su_t).a) RETURNS int LANGUAGE SQL AS $$ SELECT $1 $$", "permission denied for type su_t");
+    try denied("CREATE INDEX ON su_own ((c::su_d))", "permission denied for type public.su_d");
+    try denied("CREATE TABLE su_11 AS (SELECT 1::su_d AS a)", "permission denied for type su_d");
+    try denied("CREATE VIEW su_16 AS SELECT ('(0,1)'::su_t).a", "permission denied for type su_t");
+    try denied("CREATE TABLE su_12 (c int DEFAULT 0 CHECK (c > 0 AND '(0,1)'::su_t IS NOT NULL))", "permission denied for type su_t");
+    try denied("CREATE TABLE su_13 (c int DEFAULT ('(0,1)'::su_t).a)", "permission denied for type su_t");
+    try denied("ALTER TABLE su_own ALTER COLUMN c SET DEFAULT ('(0,1)'::su_t).a", "permission denied for type su_t");
+    // Casts in a query need no USAGE; a table's own types are its columns'.
+    try same(try query(&db, "SELECT ('(0,1)'::su_t).a"), "0");
+    try run("CREATE TABLE su_ok (c int DEFAULT 0 CHECK (c >= 0))");
+    try run("RESET ROLE");
+    try run("GRANT USAGE ON TYPE su_t TO su_u");
+    try run("SET ROLE su_u");
+    try run("CREATE TABLE su_13 (c int DEFAULT ('(0,1)'::su_t).a)");
+    try run("CREATE VIEW su_16 AS SELECT ('(0,1)'::su_t).a");
     try run("RESET ROLE");
 }
 
@@ -783,17 +865,71 @@ fn wireContracts() !void {
     try check(std.mem.eql(u8, try frame(cascaded, 'C'), "DROP DOMAIN\x00"));
 }
 
+// ---- domains over user base types (create_type.sql) ----------------------
+
+fn baseTypeDomains() !void {
+    reset();
+    // Base type DDL replays (round 16): the shell type (split 0, no array
+    // type yet), routines over cstring, the defined type and ALTER TYPE.
+    try run("CREATE TYPE myvarchar");
+    try run("CREATE FUNCTION myvarcharin(cstring, oid, integer) RETURNS myvarchar LANGUAGE internal IMMUTABLE STRICT AS 'varcharin'");
+    try run("CREATE FUNCTION myvarcharout(myvarchar) RETURNS cstring LANGUAGE internal IMMUTABLE STRICT AS 'varcharout'");
+    try run("CREATE FUNCTION myvarcharsend(myvarchar) RETURNS bytea LANGUAGE internal STABLE STRICT AS 'varcharsend'");
+    // A second shell in the same schema (its empty array name is no clash),
+    // made by a C-style function's unknown result type (compute_return_type).
+    try run("CREATE FUNCTION int42_in(cstring) RETURNS int42 LANGUAGE internal IMMUTABLE STRICT AS 'int4in'");
+    try sameState(&.{
+        "SELECT typname, typtype, typinput FROM pg_type WHERE typname IN ('myvarchar', 'int42', '_myvarchar', '_int42') ORDER BY 1",
+        "SELECT proname, pronargs, prorettype FROM pg_proc WHERE proname IN ('myvarcharin', 'myvarcharout', 'myvarcharsend', 'int42_in') ORDER BY 1",
+    });
+    // Shell types (create_type.out): typtype p, shell_in, no array type.
+    try expect("SELECT typname, typtype, typinput FROM pg_type WHERE typname IN ('myvarchar', 'int42', '_myvarchar', '_int42') ORDER BY 1",
+        "int42|p|shell_in;myvarchar|p|shell_in");
+    // A shell type: typenameType's 42704.
+    try rejects("CREATE DOMAIN shelldom AS myvarchar", error.UndefinedObject);
+    try check(std.mem.eql(u8, db.messages.text(.message), "type \"myvarchar\" is only a shell"));
+    try run("CREATE TYPE myvarchar (input = myvarcharin, output = myvarcharout, alignment = integer, storage = main)");
+    try run("CREATE DOMAIN myvarchardom AS myvarchar");
+    try run("ALTER TYPE myvarchar SET (storage = extended)");
+    try run("ALTER TYPE myvarchar SET (send = myvarcharsend)");
+    // The domain shows the base's output, send and storage (create_type.out).
+    try expect("SELECT typinput, typoutput, typreceive, typsend, typmodin, typmodout, typstorage FROM pg_type WHERE typname = 'myvarchardom'",
+        "domain_in|myvarcharout|domain_recv|myvarcharsend|-|-|x");
+    try expect("SELECT typtype, typbasetype = (SELECT oid FROM pg_type WHERE typname = 'myvarchar') FROM pg_type WHERE typname = 'myvarchardom'", "d|t");
+    try expect("SELECT typinput, typoutput, typreceive, typsend, typmodin, typmodout, typstorage FROM pg_type WHERE typname = '_myvarchardom'",
+        "array_in|array_out|array_recv|array_send|-|-|x");
+    try expect("SELECT typname, typtype FROM pg_type WHERE typname IN ('myvarchar', '_myvarchar') ORDER BY 1", "_myvarchar|b;myvarchar|b");
+    try sameState(&.{
+        "SELECT typname, typtype, typinput, typoutput, typsend, typstorage, typalign FROM pg_type WHERE typname IN ('myvarchar', '_myvarchar', 'myvarchardom', '_myvarchardom', 'int42') ORDER BY 1",
+    });
+    try rejects("DROP FUNCTION myvarcharsend(myvarchar)", error.DependentObjects);
+    const function_detail = db.messages.text(.detail);
+    try check(std.mem.startsWith(u8, function_detail, "type myvarchar depends on function myvarcharsend(myvarchar)\n"));
+    try check(std.mem.endsWith(u8, function_detail, "\ntype myvarchardom depends on function myvarcharsend(myvarchar)"));
+    try rejects("DROP TYPE myvarchar", error.DependentObjects);
+    try check(std.mem.indexOf(u8, db.messages.text(.detail), "\ntype myvarchardom depends on type myvarchar") != null);
+    try run("DROP TYPE myvarchar CASCADE");
+    try expect("SELECT count(*) FROM pg_type WHERE typname IN ('myvarchar', 'myvarchardom', '_myvarchardom')", "0");
+    try sameState(&.{
+        "SELECT typname FROM pg_type WHERE typname IN ('myvarchar', 'myvarchardom', 'int42') ORDER BY 1",
+        "SELECT proname FROM pg_proc WHERE proname LIKE 'myvarchar%' OR proname = 'int42_in' ORDER BY 1",
+    });
+}
+
 pub fn main(init: std.process.Init) !void {
     const sections = [_]struct { name: []const u8, run: *const fn () anyerror!void }{
         .{ .name = "create domain", .run = &createDomain },
         .{ .name = "domain columns", .run = &domainColumns },
         .{ .name = "alter domain", .run = &alterDomain },
+        .{ .name = "view columns", .run = &viewColumns },
         .{ .name = "enums", .run = &enums },
         .{ .name = "arrays", .run = &arrays },
         .{ .name = "usage", .run = &usage },
+        .{ .name = "stored usage", .run = &storedUsage },
         .{ .name = "collations", .run = &collations },
         .{ .name = "owned", .run = &owned },
         .{ .name = "alter type kinds", .run = &alterTypeKinds },
+        .{ .name = "base type domains", .run = &baseTypeDomains },
         .{ .name = "crafted records", .run = &craftedRecords },
         .{ .name = "wire", .run = &wireContracts },
     };

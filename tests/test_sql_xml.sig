@@ -297,6 +297,46 @@ fn replay(statements: []const []const u8, tables: []const []const u8, query: []c
 // ---- generated from native PostgreSQL 18.7 --------------------------------------
 
 /// xpath(), xpath_exists() and XMLEXISTS: node sets, scalars, namespace arrays and their errors.
+const Warnings = struct {
+    state: [8]u8 = undefined,
+    state_len: usize = 0,
+    message: [320]u8 = undefined,
+    message_len: usize = 0,
+    count: usize = 0,
+};
+var warnings: Warnings = .{};
+
+fn warningSink(context: ?*anyopaque, state: []const u8, message: []const u8) void {
+    const sink: *Warnings = @ptrCast(@alignCast(context.?));
+    sink.count += 1;
+    @memcpy(sink.state[0..state.len], state);
+    sink.state_len = state.len;
+    const length = @min(message.len, sink.message.len);
+    @memcpy(sink.message[0..length], message[0..length]);
+    sink.message_len = length;
+}
+
+fn noShow(_: ?*anyopaque, _: []const u8, _: []u8) ?usize {
+    return null;
+}
+
+fn noSet(_: ?*anyopaque, _: []const u8, _: []const u8, _: bool, _: bool) sql.Error!bool {
+    return false;
+}
+
+/// libxml2's XML_WAR_NS_URI_RELATIVE as xml_errorHandler words it
+/// (xml.out): xpath's document parse warns of a relative namespace URI.
+fn relativeNamespaceWarning() !void {
+    try fresh();
+    db.settings_provider = .{ .context = &warnings, .show = noShow, .set = noSet, .notice = warningSink, .warn = warningSink };
+    defer db.settings_provider = null;
+    try rows("SELECT xpath('/*', '<relativens xmlns=''relative''/>')", "{\"<relativens xmlns=\\\"relative\\\"/>\"}");
+    try check(warnings.count == 1 and std.mem.eql(u8, warnings.state[0..warnings.state_len], "01000"));
+    try check(std.mem.eql(u8, warnings.message[0..warnings.message_len], "line 1: xmlns: URI relative is not absolute\n<relativens xmlns='relative'/>\n                            ^"));
+    try rows("SELECT xpath('/*', '<a xmlns=\"http://x.y\" xmlns:p=\"urn:p\"/>') IS NOT NULL", "t");
+    try check(warnings.count == 1);
+}
+
 fn xpathFunctions() !void {
     try fresh();
     try rows("SELECT xpath('/a/b/text()', '<a><b>x</b><b>y</b></a>'), pg_typeof(xpath('/a', '<a/>'))", "{x,y}|xml[]");
@@ -923,8 +963,40 @@ fn hostile() !void {
     try check(control.used == used / 2);
 }
 
+/// A rejected statement's error and PostgreSQL message (and DETAIL).
+fn says(source: []const u8, wanted: anyerror, message: []const u8, detail: ?[]const u8) !void {
+    try rejects(source, wanted);
+    const report = db.errorReport(wanted);
+    const got = if (report) |r| r.text(.message) else "";
+    if (!std.mem.eql(u8, got, message)) std.debug.print("{s}: message \"{s}\", expected \"{s}\"\n", .{ source, got, message });
+    try check(std.mem.eql(u8, got, message));
+    if (detail) |want| {
+        const got_detail = if (report) |r| r.text(.detail) else "";
+        if (!std.mem.eql(u8, got_detail, want)) std.debug.print("{s}: detail \"{s}\", expected \"{s}\"\n", .{ source, got_detail, want });
+        try check(std.mem.eql(u8, got_detail, want));
+    }
+}
+
+/// PostgreSQL 18 xml.sql messages and value mapping (jsontext lane).
+fn regressionMessages() !void {
+    try fresh();
+    try says("SELECT xmlconcat(1, 2)", error.TypeMismatch, "argument of XMLCONCAT must be type xml, not type integer", null);
+    try says("SELECT xmlelement(name element, xmlattributes ('unnamed and wrong'))", error.Syntax, "unnamed XML attribute value must be a column reference", null);
+    try says("SELECT xmlelement(name duplicate, xmlattributes(1 as a, 2 as b, 3 as a))", error.Syntax, "XML attribute name \"a\" appears more than once", null);
+    try says("SELECT xmlelement(name foo, xmlattributes('infinity'::timestamp as bar))", error.DatetimeFieldOverflow, "timestamp out of range", "XML does not support infinite timestamp values.");
+    try rows("SELECT xmlelement(name foo, xmlattributes('2009-04-09 00:24:37'::timestamp as bar))::text", "<foo bar=\"2009-04-09T00:24:37\"/>");
+    try rows("SELECT xmlelement(name foo, xmlattributes('2009-04-09'::date as bar))::text", "<foo bar=\"2009-04-09\"/>");
+    try says("SELECT xpath('', '<!-- error -->')", error.InvalidArgumentForXquery, "empty XPath expression", null);
+    try says("SELECT * FROM XMLTABLE (ROW () PASSING null COLUMNS v1 timestamp) AS f (v1, v2)", error.InvalidColumnReference, "XMLTABLE function has 1 columns available but 2 columns specified", null);
+    try says("SELECT * FROM XMLTABLE(XMLNAMESPACES(DEFAULT 'http://x.y'), '/rows/row' PASSING '<rows xmlns=\"http://x.y\"><row><a>10</a></row></rows>' COLUMNS a int PATH 'a')", error.UnsupportedStatement, "DEFAULT namespace is not supported", null);
+    try says("SELECT * FROM xmltable('/root' passing '<root><element>a1a</element><element>b</element></root>' COLUMNS element text PATH 'element')", error.CardinalityViolation, "more than one value returned by column XPath expression", null);
+    try says("SELECT * FROM xmltable('/r' passing '<r><a/></r>' COLUMNS b int PATH 'b' NOT NULL)", error.NullValueNotAllowed, "null is not allowed in column \"b\"", null);
+}
+
 pub fn main(init: std.process.Init) !void {
+    try regressionMessages();
     try xpathFunctions();
+    try relativeNamespaceWarning();
     try xmlTable();
     try documents();
     try tableMapping();

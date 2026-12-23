@@ -1,0 +1,565 @@
+//! Query-lane semantics (regression round 2): GROUP BY errors and
+//! functional dependency on primary keys, aggregate / window placement
+//! errors, and RANGE frames with offsets over float, numeric and
+//! date/time keys (PostgreSQL's in_range); ORDER BY ... USING, ordered-set
+//! aggregate forms and errors, aggregate state functions, function-style
+//! casts, degenerate HAVING, data-modifying WITH placement.
+const std = @import("std");
+const sql = @import("sql");
+const DB = sql.Database(.{ .tables = 10, .columns = 8, .rows_per_table = 16, .text_bytes = 256, .expr_nodes = 1024, .work_rows = 64 });
+var db: DB = .{};
+var result: DB.Result = .{};
+var assertions: usize = 0;
+
+fn check(ok: bool) !void {
+    assertions += 1;
+    if (!ok) return error.QueryLaneContractFailed;
+}
+
+/// Rows formatted as `a|b|...`, one string per row.
+fn rows(source: []const u8, expected: []const []const u8) !void {
+    db.execute(source, &result) catch |err| {
+        std.debug.print("{s}: {s} {s}\n", .{ source, @errorName(err), if (db.messages.describes(err)) db.messages.text(.message) else "" });
+        return err;
+    };
+    if (result.row_count != expected.len) std.debug.print("{s}: {d} rows, want {d}\n", .{ source, result.row_count, expected.len });
+    try check(result.row_count == expected.len);
+    for (expected, 0..) |wanted, i| {
+        var line: [512]u8 = undefined;
+        var used: usize = 0;
+        for (result.row(i)[0..result.column_count], 0..) |*cell, column| {
+            if (column != 0) {
+                line[used] = '|';
+                used += 1;
+            }
+            var buffer: [DB.Io.format_bytes]u8 = undefined;
+            const text = if (cell.* == .null_value) "NULL" else try DB.Io.format(cell, false, &db.session, &buffer);
+            @memcpy(line[used..][0..text.len], text);
+            used += text.len;
+        }
+        if (!std.mem.eql(u8, line[0..used], wanted)) std.debug.print("{s}: row {d} got {s} want {s}\n", .{ source, i, line[0..used], wanted });
+        try check(std.mem.eql(u8, line[0..used], wanted));
+    }
+}
+
+/// The statement fails with `message` (and its position and hint when given).
+fn fails(source: []const u8, message: []const u8, at: ?[]const u8, hint: ?[]const u8) !void {
+    if (db.execute(source, &result)) |_| {
+        std.debug.print("accepted: {s}\n", .{source});
+        return error.InvalidSqlAccepted;
+    } else |err| {
+        const described = db.messages.describes(err);
+        const got = if (described) db.messages.text(.message) else @errorName(err);
+        if (!std.mem.eql(u8, got, message)) std.debug.print("{s}: got \"{s}\" want \"{s}\"\n", .{ source, got, message });
+        try check(std.mem.eql(u8, got, message));
+        if (at) |marker| {
+            const offset = std.mem.indexOf(u8, source, marker).?;
+            if (db.messages.position != offset + 1) std.debug.print("{s}: position {d} want {d}\n", .{ source, db.messages.position, offset + 1 });
+            try check(db.messages.position == offset + 1);
+        }
+        if (hint) |wanted| try check(std.mem.eql(u8, db.messages.text(.hint), wanted));
+    }
+    try check(db.usage().transactions == 0);
+}
+
+fn grouping() !void {
+    try db.execute("CREATE TABLE g(a INTEGER, b INTEGER, c TEXT)", &result);
+    try db.execute("INSERT INTO g VALUES (1, 1, 'x'), (2, 1, 'y'), (3, 2, 'z')", &result);
+    try fails("SELECT a, count(*) FROM g GROUP BY b", "column \"g.a\" must appear in the GROUP BY clause or be used in an aggregate function", "a, count", null);
+    try fails("SELECT g2.c FROM g AS g2 GROUP BY g2.b", "column \"g2.c\" must appear in the GROUP BY clause or be used in an aggregate function", "g2.c FROM", null);
+    try fails("SELECT b FROM g GROUP BY 3", "GROUP BY position 3 is not in select list", "3", null);
+    try fails("SELECT percentile_disc(a) WITHIN GROUP (ORDER BY b) FROM g GROUP BY b", "column \"g.a\" must appear in the GROUP BY clause or be used in an aggregate function", "a) WITHIN", null);
+    try check(std.mem.eql(u8, db.messages.text(.detail), "Direct arguments of an ordered-set aggregate must use only grouped columns."));
+    // Functional dependency: the primary key determines the other columns.
+    try db.execute("CREATE TABLE fd(id INTEGER PRIMARY KEY, name TEXT, v INTEGER)", &result);
+    try db.execute("CREATE TABLE fd_item(fd_id INTEGER, n INTEGER)", &result);
+    try db.execute("INSERT INTO fd VALUES (1, 'one', 10), (2, 'two', 20)", &result);
+    try db.execute("INSERT INTO fd_item VALUES (1, 5), (1, 6), (2, 7)", &result);
+    try rows("SELECT id, name, v, count(*) FROM fd GROUP BY id ORDER BY id", &.{ "1|one|10|1", "2|two|20|1" });
+    try rows("SELECT fd.id, fd.name, sum(i.n) FROM fd JOIN fd_item i ON i.fd_id = fd.id GROUP BY fd.id ORDER BY 1", &.{ "1|one|11", "2|two|7" });
+    try rows("SELECT name FROM fd GROUP BY id HAVING v > 15", &.{"two"});
+    try fails("SELECT fd.name, i.n FROM fd JOIN fd_item i ON i.fd_id = fd.id GROUP BY fd.id", "column \"i.n\" must appear in the GROUP BY clause or be used in an aggregate function", "i.n FROM", null);
+    try fails("SELECT id, name FROM fd GROUP BY name", "column \"fd.id\" must appear in the GROUP BY clause or be used in an aggregate function", "id, name", null);
+}
+
+fn placement() !void {
+    try fails("SELECT * FROM g WHERE row_number() OVER (ORDER BY a) < 10", "window functions are not allowed in WHERE", "row_number", null);
+    try fails("SELECT * FROM g JOIN fd ON row_number() OVER (ORDER BY a) < 10", "window functions are not allowed in JOIN conditions", "row_number", null);
+    try fails("SELECT count(*) FROM g GROUP BY rank() OVER (ORDER BY a)", "window functions are not allowed in GROUP BY", "rank", null);
+    try fails("SELECT rank() OVER (ORDER BY rank() OVER (ORDER BY a)) FROM g", "window functions are not allowed in window definitions", "rank() OVER (ORDER BY a)", null);
+    try fails("DELETE FROM g RETURNING rank() OVER (ORDER BY a)", "window functions are not allowed in RETURNING", "rank", null);
+    try fails("SELECT * FROM g WHERE sum(a) > 1", "aggregate functions are not allowed in WHERE", "sum", null);
+    try fails("SELECT * FROM g JOIN fd ON max(a) = 1", "aggregate functions are not allowed in JOIN conditions", "max", null);
+    try fails("SELECT sum(max(a)) FROM g", "aggregate function calls cannot be nested", "max", null);
+    try fails("SELECT sum(rank() OVER (ORDER BY a)) FROM g", "aggregate function calls cannot contain window function calls", "rank", null);
+    try fails("SELECT count(*) FILTER (WHERE sum(a) > 0) FROM g", "aggregate functions are not allowed in FILTER", "sum(a) >", null);
+    try fails("SELECT count() FROM g", "count(*) must be used to call a parameterless aggregate function", "count", null);
+    try fails("SELECT count() OVER () FROM g", "count(*) must be used to call a parameterless aggregate function", "count", null);
+    try fails("SELECT generate_series(1, 3) OVER () FROM g", "OVER specified, but generate_series is not a window function nor an aggregate function", "generate_series", null);
+    try fails("SELECT count(*) OVER w FROM g WINDOW w AS (ORDER BY a), w AS (ORDER BY b)", "window \"w\" is already defined", "(ORDER BY b)", null);
+    // OVER after a FROM-clause function is its alias (func_table).
+    try fails("SELECT * FROM rank() OVER (ORDER BY a)", "syntax error at or near \"ORDER\"", "ORDER", null);
+    try rows("SELECT over.x FROM generate_series(1, 2) over(x) ORDER BY 1", &.{ "1", "2" });
+    // CREATE VIEW over VALUES with a column list.
+    try db.execute("CREATE TEMP VIEW gv(a, b) AS VALUES (1, 10), (2, 20)", &result);
+    try rows("SELECT b, a FROM gv ORDER BY a", &.{ "10|1", "20|2" });
+    try db.execute("SELECT * FROM g", &result);
+    try check(result.row_count == 3);
+}
+
+fn ranges() !void {
+    try db.execute("CREATE TABLE r(id INTEGER, f FLOAT8, n NUMERIC, d DATE, ts TIMESTAMP, t TIME, iv INTERVAL)", &result);
+    try db.execute(
+        \\INSERT INTO r VALUES
+        \\ (1, 1.0, 1.5, '2020-01-01', '2020-01-01 00:00', '10:00', '1 day'),
+        \\ (2, 1.5, 2.0, '2020-01-03', '2020-01-01 12:00', '11:00', '2 days'),
+        \\ (3, 3.0, 4.5, '2020-02-01', '2020-01-03 00:00', '12:30', '5 days'),
+        \\ (4, 'NaN', 'NaN', 'infinity', 'infinity', '23:30', '1 month'),
+        \\ (5, NULL, NULL, NULL, NULL, NULL, NULL)
+    , &result);
+    try rows("SELECT id, sum(id) OVER (ORDER BY f RANGE BETWEEN 0.5 PRECEDING AND 1 FOLLOWING) FROM r ORDER BY id", &.{ "1|3", "2|3", "3|3", "4|4", "5|5" });
+    try rows("SELECT id, sum(id) OVER (ORDER BY f DESC RANGE BETWEEN 1 PRECEDING AND 0.5 FOLLOWING) FROM r ORDER BY id", &.{ "1|3", "2|3", "3|3", "4|4", "5|5" });
+    try rows("SELECT id, sum(id) OVER (ORDER BY f RANGE BETWEEN 'inf' PRECEDING AND CURRENT ROW) FROM r ORDER BY id", &.{ "1|1", "2|3", "3|6", "4|4", "5|5" });
+    try rows("SELECT id, sum(id) OVER (ORDER BY n RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM r ORDER BY id", &.{ "1|3", "2|3", "3|3", "4|4", "5|5" });
+    try rows("SELECT id, sum(id) OVER (ORDER BY n RANGE BETWEEN CURRENT ROW AND 'infinity' FOLLOWING) FROM r ORDER BY id", &.{ "1|6", "2|5", "3|3", "4|4", "5|5" });
+    try rows("SELECT id, sum(id) OVER (ORDER BY d RANGE BETWEEN '2 days' PRECEDING AND CURRENT ROW) FROM r ORDER BY id", &.{ "1|1", "2|3", "3|3", "4|4", "5|5" });
+    try rows("SELECT id, sum(id) OVER (ORDER BY d RANGE BETWEEN CURRENT ROW AND 'infinity' FOLLOWING) FROM r ORDER BY id", &.{ "1|10", "2|9", "3|7", "4|4", "5|5" });
+    try rows("SELECT id, sum(id) OVER (ORDER BY ts RANGE BETWEEN '12 hours' PRECEDING AND '12 hours' FOLLOWING) FROM r ORDER BY id", &.{ "1|3", "2|3", "3|3", "4|4", "5|5" });
+    try rows("SELECT id, sum(id) OVER (ORDER BY t RANGE BETWEEN '1 hour' PRECEDING AND '1 hour' FOLLOWING) FROM r ORDER BY id", &.{ "1|3", "2|3", "3|3", "4|4", "5|5" });
+    try rows("SELECT id, sum(id) OVER (ORDER BY t RANGE BETWEEN CURRENT ROW AND '10 hours' FOLLOWING) FROM r ORDER BY id", &.{ "1|6", "2|5", "3|3", "4|4", "5|5" });
+    try rows("SELECT id, sum(id) OVER (ORDER BY iv RANGE BETWEEN '1 day' PRECEDING AND '1 day' FOLLOWING) FROM r ORDER BY id", &.{ "1|3", "2|3", "3|3", "4|4", "5|5" });
+    try rows("SELECT id, sum(id) OVER (ORDER BY iv DESC RANGE BETWEEN '3 days' PRECEDING AND CURRENT ROW) FROM r ORDER BY id", &.{ "1|3", "2|5", "3|3", "4|4", "5|5" });
+    try fails("SELECT sum(id) OVER (ORDER BY n RANGE BETWEEN 1 PRECEDING AND 1.1::float8 FOLLOWING) FROM r", "RANGE with offset PRECEDING/FOLLOWING is not supported for column type numeric and offset type double precision", "1.1::", "Cast the offset value to an appropriate type.");
+    try fails("SELECT sum(id) OVER (ORDER BY d RANGE BETWEEN 1 PRECEDING AND 2 FOLLOWING) FROM r", "RANGE with offset PRECEDING/FOLLOWING is not supported for column type date and offset type integer", "1 PRECEDING", "Cast the offset value to an appropriate type.");
+    try fails("SELECT sum(id) OVER (ORDER BY id RANGE BETWEEN '1 year'::interval PRECEDING AND CURRENT ROW) FROM r", "RANGE with offset PRECEDING/FOLLOWING is not supported for column type integer and offset type interval", "'1 year'", "Cast the offset value to an appropriate type.");
+    try fails("SELECT sum(id) OVER (ORDER BY f, id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM r", "RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column", "(ORDER", null);
+    try fails("SELECT sum(id) OVER (ORDER BY 'a'::text RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM r", "RANGE with offset PRECEDING/FOLLOWING is not supported for column type text", "1 PRECEDING", null);
+    try fails("SELECT sum(id) OVER (PARTITION BY id GROUPS 1 PRECEDING) FROM r", "GROUPS mode requires an ORDER BY clause", "(PARTITION", null);
+    try fails("SELECT sum(id) OVER (ORDER BY f RANGE BETWEEN -1 PRECEDING AND CURRENT ROW) FROM r", "invalid preceding or following size in window function", null, null);
+    try fails("SELECT sum(id) OVER (ORDER BY f RANGE BETWEEN 'NaN' PRECEDING AND CURRENT ROW) FROM r", "invalid preceding or following size in window function", null, null);
+    try fails("SELECT sum(id) OVER (ORDER BY d RANGE BETWEEN '-1 day' PRECEDING AND CURRENT ROW) FROM r", "invalid preceding or following size in window function", null, null);
+    try fails("SELECT sum(id) OVER (ORDER BY id ROWS BETWEEN -1 PRECEDING AND CURRENT ROW) FROM r", "frame starting offset must not be negative", null, null);
+    try fails("SELECT sum(id) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND -1 FOLLOWING) FROM r", "frame ending offset must not be negative", null, null);
+    try fails("SELECT sum(id) OVER (ORDER BY id ROWS BETWEEN NULL PRECEDING AND CURRENT ROW) FROM r", "frame starting offset must not be null", null, null);
+    // UNBOUNDED is a frame keyword only before PRECEDING / FOLLOWING.
+    try fails("SELECT sum(x) OVER (ROWS BETWEEN unbounded.x PRECEDING AND CURRENT ROW) FROM (VALUES (1)) AS unbounded(x)", "argument of ROWS must not contain variables", "unbounded.x", null);
+    try rows("SELECT id, sum(id) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM r ORDER BY id", &.{ "1|1", "2|3", "3|6", "4|10", "5|15" });
+}
+
+fn fixedClock() ?i64 {
+    return 830000000000000;
+}
+
+fn withQueries() !void {
+    try db.execute("CREATE TABLE graph(f INTEGER, t INTEGER, label TEXT)", &result);
+    try db.execute("INSERT INTO graph VALUES (1, 2, 'a'), (2, 3, 'b'), (3, 1, 'c')", &result);
+    const head = "WITH RECURSIVE sg(f, t, label) AS (SELECT * FROM graph g UNION ALL SELECT g.* FROM graph g, sg WHERE g.f = sg.t) ";
+    try fails(head ++ "SEARCH DEPTH FIRST BY foo, t SET seq SELECT * FROM sg", "search column \"foo\" not in WITH query column list", "SEARCH", null);
+    try fails(head ++ "SEARCH DEPTH FIRST BY f, t SET label SELECT * FROM sg", "search sequence column name \"label\" already used in WITH query column list", "SEARCH", null);
+    try fails(head ++ "SEARCH DEPTH FIRST BY f, t, f SET seq SELECT * FROM sg", "search column \"f\" specified more than once", "SEARCH", null);
+    try fails(head ++ "CYCLE foo SET c USING p SELECT * FROM sg", "cycle column \"foo\" not in WITH query column list", "CYCLE", null);
+    try fails(head ++ "CYCLE f, t SET c TO true DEFAULT 55 USING p SELECT * FROM sg", "CYCLE types boolean and integer cannot be matched", "55", null);
+    try fails(head ++ "CYCLE f, t SET label USING p SELECT * FROM sg", "cycle mark column name \"label\" already used in WITH query column list", "CYCLE", null);
+    try fails(head ++ "CYCLE f, t SET c USING label SELECT * FROM sg", "cycle path column name \"label\" already used in WITH query column list", "CYCLE", null);
+    try fails(head ++ "CYCLE f, t SET foo USING foo SELECT * FROM sg", "cycle mark column name and cycle path column name are the same", "CYCLE", null);
+    try fails(head ++ "SEARCH DEPTH FIRST BY f SET foo CYCLE f SET foo USING p SELECT * FROM sg", "search sequence column name and cycle mark column name are the same", "SEARCH", null);
+    try fails("WITH RECURSIVE sg(f, t, label) AS (SELECT * FROM graph UNION ALL SELECT * FROM graph UNION ALL SELECT g.* FROM graph g, sg WHERE g.f = sg.t) SEARCH DEPTH FIRST BY f SET seq SELECT * FROM sg", "with a SEARCH or CYCLE clause, the left side of the UNION must be a SELECT", null, null);
+    try fails("WITH x(n, b) AS (SELECT 1) SELECT * FROM x", "WITH query \"x\" has 1 columns available but 2 columns specified", "x(n", null);
+    try fails("WITH x AS (SELECT 1), x AS (SELECT 2) SELECT * FROM x", "WITH query name \"x\" specified more than once", "x AS (SELECT 2", null);
+    try fails("WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM x ORDER BY 1) SELECT * FROM x", "ORDER BY in a recursive query is not implemented", "1) SELECT", null);
+    try fails("WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM x LIMIT 10 OFFSET 1) SELECT * FROM x", "OFFSET in a recursive query is not implemented", null, null);
+    try fails("WITH t AS (INSERT INTO graph VALUES (9, 9, 'z')) SELECT * FROM t", "WITH query \"t\" does not have a RETURNING clause", null, null);
+    try rows(head ++ "CYCLE f, t SET c USING p SELECT f, c FROM sg WHERE c ORDER BY f", &.{ "1|t", "2|t", "3|t" });
+    // The recursive term may read the cycle mark (with.sql: "redundant,
+    // but legal").
+    try rows("WITH RECURSIVE t AS (SELECT 0 AS x UNION ALL SELECT (x + 1) % 4 FROM t WHERE NOT is_cycle) CYCLE x SET is_cycle USING path SELECT * FROM t",
+        &.{ "0|f|{(0)}", "1|f|{(0),(1)}", "2|f|{(0),(1),(2)}", "3|f|{(0),(1),(2),(3)}", "0|t|{(0),(1),(2),(3),(0)}" });
+    // `*` over the query's own reference leaves its SEARCH / CYCLE
+    // columns out (with.sql "star expansion"; p_dontexpand).
+    try rows("with recursive a as (select 1 as b union all select * from a) cycle b set c using p select * from a", &.{ "1|f|{(1)}", "1|t|{(1),(1)}" });
+    try fails("with recursive x(col) as (select 1 union (with x as (select * from x) select * from x)) search depth first by col set seq select * from x",
+        "with a SEARCH or CYCLE clause, the recursive reference to WITH query \"x\" must be at the top level of its right-hand SELECT", null, null);
+    // A recursive term reading an endless nested recursive WITH query: the
+    // outer LIMIT bounds both (with.sql's sub-WITH corner case; PostgreSQL
+    // pulls each recursive union lazily).
+    try rows("WITH RECURSIVE q AS (SELECT f FROM graph UNION ALL (WITH RECURSIVE x AS (SELECT f FROM graph UNION ALL (SELECT * FROM q UNION ALL SELECT * FROM x)) SELECT * FROM x)) SELECT * FROM q LIMIT 12",
+        &.{ "1", "2", "3", "1", "2", "3", "1", "2", "3", "1", "2", "3" });
+}
+
+fn exponents() !void {
+    try rows("SELECT 10.0 ^ (-2), 2^3, 2^3^2, -2^2, 2*3^2, pg_typeof(2^3), pg_typeof(2.0^3)", &.{"0.010000000000000000|8|64|4|18|double precision|numeric"});
+    try check(std.mem.eql(u8, result.column_names[0].slice(), "?column?"));
+    try rows("SELECT n, trim_scale(abs(1 - 10.0^(-n))) FROM generate_series(-1, 1) n", &.{ "-1|9", "0|0", "1|0.9" });
+}
+
+fn orderingAndAggregates() !void {
+    // ORDER BY ... USING: < / > and the text pattern operators.
+    try rows("SELECT a FROM g ORDER BY a USING >", &.{ "3", "2", "1" });
+    try rows("SELECT string_agg(c, ',' ORDER BY c USING ~>~) FROM g", &.{"z,y,x"});
+    try rows("SELECT min(x), max(x) FROM (VALUES ('\\xaa'::bytea), ('\\xff'::bytea)) v(x)", &.{"\\xaa|\\xff"});
+    // percentile_disc / percentile_cont over an array of fractions.
+    try rows("SELECT percentile_disc(ARRAY[0, 0.5, 1]) WITHIN GROUP (ORDER BY a) FROM g", &.{"{1,2,3}"});
+    try rows("SELECT percentile_cont(ARRAY[0.25, NULL]::float8[]) WITHIN GROUP (ORDER BY a) FROM g", &.{"{1.5,NULL}"});
+    try rows("SELECT rank(3) WITHIN GROUP (ORDER BY x) FROM (VALUES (1), (5)) v(x)", &.{"2"});
+    try fails("SELECT sum() WITHIN GROUP (ORDER BY a) FROM g", "sum is not an ordered-set aggregate, so it cannot have WITHIN GROUP", "sum", null);
+    try fails("SELECT percentile_cont(a, a) FROM g", "WITHIN GROUP is required for ordered-set aggregate percentile_cont", "percentile_cont", null);
+    try fails("SELECT rank(3) WITHIN GROUP (ORDER BY c) FROM g", "WITHIN GROUP types text and integer cannot be matched", "3)", null);
+    try fails("SELECT rank(3) WITHIN GROUP (ORDER BY c, c) FROM g", "function rank(integer, text, text) does not exist", "rank", "To use the hypothetical-set aggregate rank, the number of hypothetical direct arguments (here 1) must match the number of ordering columns (here 2).");
+    // DISTINCT: ORDER BY keys must be arguments (implicit casts looked through).
+    try rows("SELECT string_agg(DISTINCT x, ',' ORDER BY x) FROM (VALUES ('b'::varchar), ('a'), ('b')) v(x)", &.{"a,b"});
+    try fails("SELECT string_agg(DISTINCT c, ',' ORDER BY a) FROM g", "in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list", "a) FROM", null);
+    try fails("SELECT GROUPING(c) FROM g GROUP BY a", "arguments to GROUPING must be grouping expressions of the associated query level", "c) FROM", null);
+    // erf / erfc and the float8 / bool aggregate state functions.
+    try rows("SELECT erf(0.5), erf(0), erfc(0)", &.{"0.5204998778130465|0|1"});
+    try rows("SELECT float8_accum('{0,0,0}'::float8[], 2), float8_combine('{1,2,0}'::float8[], '{1,4,0}'::float8[])", &.{"{1,2,0}|{2,6,2}"});
+    try rows("SELECT float8_regr_accum('{0,0,0,0,0,0}'::float8[], 1, 2)", &.{"{1,2,0,1,0,0}"});
+    try fails("SELECT float8_accum('{0,0}'::float8[], 2)", "float8_accum: expected 3-element float8 array", null, null);
+    try rows("SELECT booland_statefunc(true, false), boolor_statefunc(true, false), booland_statefunc(NULL, true) IS NULL", &.{"f|t|t"});
+    // Function-style casts to a type name.
+    try rows("SELECT int4(2.5), int8(4.5), text(1), float8(3::bigint), pg_catalog.int4('7')", &.{"3|5|1|3|7"});
+    try fails("SELECT nosuch(1)", "function nosuch(integer) does not exist", "nosuch", null);
+    // bit varying || bit varying.
+    try rows("SELECT B'101' || B'0011', pg_typeof(B'1' || B'1'), B'10101010' || B'1'", &.{"1010011|bit varying|101010101"});
+}
+
+fn outerAggregates() !void {
+    // Sub-selects of a grouped block read its grouped row; an aggregate
+    // whose arguments read only the enclosing block is that block's.
+    try rows("SELECT b, (SELECT b + 0) FROM g GROUP BY b ORDER BY b", &.{ "1|1", "2|2" });
+    try rows("SELECT b, (SELECT sum(g.a)) FROM g GROUP BY b ORDER BY b", &.{ "1|3", "2|3" });
+    try rows("SELECT (SELECT sum(g.a)) FROM g", &.{"6"});
+    try rows("SELECT b, EXISTS (SELECT 1 FROM fd HAVING max(g.a) > 2) FROM g GROUP BY b ORDER BY b", &.{ "1|f", "2|t" });
+    try rows("SELECT b, (SELECT count(*) + sum(g.a) FROM fd WHERE fd.id = g.b) FROM g GROUP BY b ORDER BY b", &.{ "1|4", "2|4" });
+    try rows("SELECT (SELECT max((SELECT f.v FROM fd f WHERE f.id = o.b)) FILTER (WHERE o.a < 3)) FROM g o", &.{"10"});
+    // A sublink argument counts with the enclosing columns it reads
+    // (check_agg_arguments_walker): max belongs to o's block, one row.
+    try rows("SELECT (SELECT max((SELECT f.v FROM fd f WHERE f.id = o.b))) FROM g o", &.{"20"});
+    try rows("SELECT (SELECT sum(DISTINCT (SELECT f.v FROM fd f WHERE f.id = o.b)) + count(*)) FROM g o", &.{"31"});
+    // A sublink reading only its own blocks leaves the aggregate local.
+    try rows("SELECT b, (SELECT count((SELECT f.v FROM fd f WHERE f.id = 2))) FROM g o ORDER BY b", &.{ "1|1", "1|1", "2|1" });
+    try fails("SELECT b, (SELECT a) FROM g GROUP BY b", "subquery uses ungrouped column \"g.a\" from outer query", "a) FROM", null);
+    try fails("SELECT (SELECT max(min(a)) FROM fd) FROM g", "aggregate function calls cannot be nested", "min", null);
+    try fails("SELECT * FROM g WHERE (SELECT sum(g.a)) > 1", "aggregate functions are not allowed in WHERE", "sum", null);
+}
+
+fn recursiveForms() !void {
+    // CREATE RECURSIVE VIEW is WITH RECURSIVE name (columns) AS (...).
+    try db.execute("CREATE RECURSIVE VIEW nums (n) AS VALUES (1) UNION ALL SELECT n + 1 FROM nums WHERE n < 3", &result);
+    try rows("SELECT * FROM nums", &.{ "1", "2", "3" });
+    try db.execute("CREATE OR REPLACE RECURSIVE VIEW nums (n) AS VALUES (1) UNION ALL SELECT n + 1 FROM nums WHERE n < 4", &result);
+    try rows("SELECT count(*), max(n) FROM nums", &.{"4|4"});
+    try db.execute("DROP VIEW nums", &result);
+    try fails("WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM x FOR UPDATE) SELECT * FROM x", "FOR UPDATE/SHARE in a recursive query is not implemented", null, null);
+    try fails("SELECT 1 UNION SELECT 2 FOR SHARE", "FOR SHARE is not allowed with UNION/INTERSECT/EXCEPT", null, null);
+    // The target list is typed before WHERE (transformSelectStmt), and an
+    // operator error points at the operator.
+    try fails("WITH RECURSIVE t(n) AS (SELECT '7' UNION ALL SELECT n+1 FROM t WHERE n < 10) SELECT n FROM t", "operator does not exist: text + integer", "+1", "No operator matches the given name and argument types. You might need to add explicit type casts.");
+    try fails("SELECT a * 'x'::text FROM g", "operator does not exist: integer * text", "* 'x'", null);
+    // WITH (data-modifying ... RETURNING) INSERT ... SELECT runs the WITH first.
+    try db.execute("CREATE TABLE wq(i INTEGER)", &result);
+    try db.execute("INSERT INTO wq VALUES (1), (2), (3)", &result);
+    try db.execute("WITH t1 AS (DELETE FROM wq RETURNING *) INSERT INTO wq SELECT i * 10 FROM t1", &result);
+    try rows("SELECT i FROM wq ORDER BY i", &.{ "10", "20", "30" });
+    try db.execute("WITH t AS (UPDATE wq SET i = i + 1 WHERE i = 10 RETURNING i) INSERT INTO fd_item SELECT 9, i FROM t", &result);
+    try rows("SELECT n FROM fd_item WHERE fd_id = 9", &.{"11"});
+    try db.execute("DROP TABLE wq", &result);
+    try fails("WITH RECURSIVE t AS (INSERT INTO graph SELECT * FROM t) VALUES (false)", "recursive query \"t\" must not contain data-modifying statements", "t AS", null);
+    // A recursive UNION removes duplicates by hashing (with.sql): varbit
+    // has no hash class; UNION ALL needs none.
+    try fails("WITH RECURSIVE t(n) AS (VALUES ('01'::varbit) UNION SELECT n || '10'::varbit FROM t WHERE n < '100'::varbit) SELECT n FROM t", "could not implement recursive UNION", null, null);
+    try check(std.mem.eql(u8, db.messages.text(.detail), "All column datatypes must be hashable."));
+    try rows("WITH RECURSIVE t(n) AS (VALUES ('01'::varbit) UNION ALL SELECT n || '1'::varbit FROM t WHERE length(n) < 4) SELECT n FROM t", &.{ "01", "011", "0111" });
+    // An inlined SQL function body names relations on the search path,
+    // the temporary schema first (rangefuncs' get_users, returning's foo_f).
+    try db.execute("CREATE TEMP TABLE tusers(id INTEGER, name TEXT)", &result);
+    try db.execute("INSERT INTO tusers VALUES (2, 'b'), (1, 'a')", &result);
+    try db.execute("CREATE FUNCTION get_tusers() RETURNS SETOF tusers AS $$ SELECT * FROM tusers ORDER BY id $$ LANGUAGE sql STABLE", &result);
+    try rows("SELECT * FROM get_tusers()", &.{ "1|a", "2|b" });
+    try rows("SELECT id FROM get_tusers() WITH ORDINALITY AS t(id, name, n) WHERE n = 2", &.{"2"});
+    try db.execute("UPDATE tusers SET name = f.name || '!' FROM get_tusers() f WHERE f.id = tusers.id AND f.id = 1", &result);
+    try rows("SELECT name FROM tusers ORDER BY id", &.{ "a!", "b" });
+    try db.execute("DROP FUNCTION get_tusers()", &result);
+    try db.execute("DROP TABLE tusers", &result);
+    // An empty target list ends at RETURNING; stars over a zero-column
+    // table leave RETURNING no column (returning.sql's zerocol).
+    try db.execute("CREATE TABLE zc()", &result);
+    try fails("INSERT INTO zc SELECT RETURNING old.*, new.*, *", "RETURNING must have at least one column", "old.*", null);
+    try db.execute("INSERT INTO zc SELECT", &result);
+    try rows("SELECT count(*) FROM zc", &.{"1"});
+    try fails("DELETE FROM zc RETURNING *", "RETURNING must have at least one column", null, null);
+    try db.execute("DROP TABLE zc", &result);
+    // MERGE as a WITH entry (merge.sql, with.sql): read without RETURNING,
+    // or reading its own name under RECURSIVE.
+    try db.execute("CREATE TABLE mt(a INTEGER)", &result);
+    try db.execute("INSERT INTO mt VALUES (1), (2), (3)", &result);
+    try fails("WITH foo AS (MERGE INTO mt USING (VALUES (1)) s(a) ON (true) WHEN MATCHED THEN DELETE) SELECT * FROM foo", "WITH query \"foo\" does not have a RETURNING clause", null, null);
+    try check(db.messages.position == "WITH foo AS (MERGE INTO mt USING (VALUES (1)) s(a) ON (true) WHEN MATCHED THEN DELETE) SELECT * FROM ".len + 1);
+    try fails("WITH RECURSIVE t(a) AS (MERGE INTO mt USING (VALUES (11)) v(a) ON mt.a = v.a WHEN NOT MATCHED THEN INSERT VALUES (v.a) RETURNING (SELECT a FROM t)) SELECT * FROM t", "recursive query \"t\" must not contain data-modifying statements", "t(a)", null);
+    try rows("SELECT count(*) FROM mt", &.{"3"});
+    try db.execute("DROP TABLE mt", &result);
+}
+
+fn havingAndIn() !void {
+    // HAVING without aggregates or GROUP BY: one group, FROM/WHERE unread.
+    try rows("SELECT 1 AS one FROM g WHERE 1 / (a - a) = 1 HAVING 1 < 2", &.{"1"});
+    try rows("SELECT 1 AS one FROM g WHERE 1 / (a - a) = 1 HAVING 1 > 2", &.{});
+    try fails("SELECT point '(1,1)' IN (box '(0,0),(1,1)', point '(1,1)')", "operator does not exist: point = box", "IN (", null);
+    // Precision above 6 is reduced to 6 (with a WARNING).
+    db.session.transaction_us = fixedClock();
+    try rows("SELECT localtimestamp(7) = localtimestamp(6), current_time(9) = current_time", &.{"t|t"});
+    db.session.transaction_us = null;
+    // Shared RANGE offset frames over interval keys, with LIMIT (this
+    // configuration sorts NULLs first ascending).
+    try rows("SELECT id, sum(id) OVER w, count(*) OVER w FROM r WINDOW w AS (ORDER BY iv RANGE BETWEEN '1 day' PRECEDING AND '1 day' FOLLOWING) ORDER BY id LIMIT 2", &.{ "1|3|2", "2|3|2" });
+    try rows("SELECT id, lag(id) OVER w, sum(id) OVER w FROM r WINDOW w AS (ORDER BY f RANGE BETWEEN 0.5 PRECEDING AND CURRENT ROW) ORDER BY id LIMIT 3", &.{ "1|5|1", "2|1|3", "3|2|3" });
+    // Data-modifying WITH only at the top level.
+    try fails("SELECT * FROM (WITH t AS (DELETE FROM graph RETURNING *) SELECT * FROM t) s", "WITH clause containing a data-modifying statement must be at the top level", "t AS", null);
+    try rows("SELECT count(*) FROM graph", &.{"3"});
+}
+
+fn unusedOutputs() !void {
+    // remove_unused_subquery_outputs: an unread, non-volatile output of a
+    // FROM sub-select is never computed, even a correlated sub-select or
+    // one that would return more than one row.
+    try rows("SELECT count(*) FROM (SELECT a, (SELECT b.a FROM g b) AS s FROM g) ss", &.{"3"});
+    try rows("SELECT count(*) FROM (WITH c AS (SELECT * FROM g) SELECT a, (SELECT c.a FROM c WHERE c.a >= g.a) AS s FROM g) ss", &.{"3"});
+    // Read outputs, DISTINCT and set operations still compute them.
+    try fails("SELECT s FROM (SELECT a, (SELECT b.a FROM g b) AS s FROM g) ss", "CardinalityViolation", null, null);
+    try fails("SELECT count(*) FROM (SELECT DISTINCT a, (SELECT b.a FROM g b) AS s FROM g) ss", "CardinalityViolation", null, null);
+    try fails("SELECT count(*) FROM (SELECT a FROM g UNION ALL SELECT (SELECT b.a FROM g b)) ss", "CardinalityViolation", null, null);
+    try rows("SELECT a, (SELECT max(b.a) FROM g b WHERE b.a < g.a) FROM g ORDER BY 1", &.{ "1|NULL", "2|1", "3|2" });
+}
+
+fn primaryKeyViews() !void {
+    // A view grouping by the primary key and reading other columns through
+    // it depends on the constraint (check_functional_grouping).
+    try db.execute("CREATE TABLE pk(id INTEGER PRIMARY KEY, v TEXT)", &result);
+    try db.execute("CREATE VIEW pkv AS SELECT id, v FROM pk GROUP BY id", &result);
+    try db.execute("CREATE VIEW pkw AS SELECT id, v FROM pk", &result);
+    try fails("ALTER TABLE pk DROP CONSTRAINT pk_pkey", "cannot drop constraint pk_pkey on table pk because other objects depend on it", null, "Use DROP ... CASCADE to drop the dependent objects too.");
+    try check(std.mem.eql(u8, db.messages.text(.detail), "view pkv depends on constraint pk_pkey on table pk"));
+    try db.execute("DROP VIEW pkv", &result);
+    try db.execute("ALTER TABLE pk DROP CONSTRAINT pk_pkey", &result);
+    try fails("CREATE VIEW pkv AS SELECT id, v FROM pk GROUP BY id", "column \"pk.v\" must appear in the GROUP BY clause or be used in an aggregate function", null, null);
+}
+
+fn correlatedFrames() !void {
+    // A frame offset may read the enclosing query (only this level's
+    // variables are refused); it is evaluated once per outer row.
+    try db.execute("CREATE TABLE fw(id INTEGER, v INTEGER)", &result);
+    try db.execute("INSERT INTO fw VALUES (1, 10), (2, 20), (3, 30), (4, 40)", &result);
+    try rows("SELECT o.id, (SELECT array_agg(s) FROM (SELECT sum(v) OVER (ORDER BY id ROWS BETWEEN o.id PRECEDING AND CURRENT ROW) AS s FROM fw) x) FROM fw o ORDER BY 1", &.{ "1|{10,30,50,70}", "2|{10,30,60,90}", "3|{10,30,60,100}", "4|{10,30,60,100}" });
+    try rows("SELECT o.id, (SELECT array_agg(s) FROM (SELECT sum(v) OVER (ORDER BY id RANGE BETWEEN CURRENT ROW AND o.id - 1 FOLLOWING) AS s FROM fw) x) FROM fw o ORDER BY 1", &.{ "1|{10,20,30,40}", "2|{30,50,70,40}", "3|{60,90,70,40}", "4|{100,90,70,40}" });
+    try rows("SELECT o.id, (SELECT sum(v) OVER (ORDER BY id ROWS BETWEEN o.id PRECEDING AND CURRENT ROW) FROM fw ORDER BY id DESC LIMIT 1) FROM fw o ORDER BY 1", &.{ "1|70", "2|90", "3|100", "4|100" });
+    try fails("SELECT sum(v) OVER (ORDER BY id ROWS BETWEEN id PRECEDING AND CURRENT ROW) FROM fw", "argument of ROWS must not contain variables", "id PRECEDING", null);
+    try fails("SELECT (SELECT sum(v) OVER (ORDER BY id ROWS BETWEEN o.id - 2 PRECEDING AND CURRENT ROW) FROM fw LIMIT 1) FROM fw o", "frame starting offset must not be negative", null, null);
+}
+
+fn usingOperators() !void {
+    // ORDER BY ... USING: the operator must exist for the key's type and
+    // be a btree `<` or `>` (addTargetToSortList).
+    try rows("SELECT a FROM g ORDER BY a USING >", &.{ "3", "2", "1" });
+    try rows("SELECT a FROM g ORDER BY ROW(a, c) USING *>", &.{ "3", "2", "1" });
+    try rows("SELECT a FROM g UNION SELECT 4 ORDER BY 1 USING >", &.{ "4", "3", "2", "1" });
+    const hint = "Ordering operators must be \"<\" or \">\" members of btree operator families.";
+    try fails("SELECT a FROM g ORDER BY a USING =", "operator = is not a valid ordering operator", null, hint);
+    try fails("SELECT a FROM g ORDER BY a USING >=", "operator >= is not a valid ordering operator", null, hint);
+    try fails("SELECT a FROM g UNION SELECT 4 ORDER BY 1 USING <>", "operator <> is not a valid ordering operator", null, hint);
+    try fails("SELECT a FROM g ORDER BY a USING *<", "operator does not exist: integer *< integer", null, null);
+    try fails("SELECT a FROM g ORDER BY a USING @@", "operator does not exist: integer @@ integer", null, null);
+}
+
+/// A function with OUT parameters whose body returns one row value
+/// (rangefuncs.sql, bug #5777): the validator accepts it and each call
+/// spreads the row's fields by position (convert_tuples_by_position).
+fn returnedRows() !void {
+    try db.execute("CREATE FUNCTION rowbar(OUT integer, OUT numeric) AS $$ SELECT (1, 2.1) $$ LANGUAGE sql", &result);
+    try rows("SELECT * FROM rowbar()", &.{"1|2.1"});
+    try db.execute("CREATE OR REPLACE FUNCTION rowbar(OUT integer, OUT numeric) AS $$ SELECT (1, 2) $$ LANGUAGE sql", &result);
+    try fails("SELECT * FROM rowbar()", "function return row and query-specified return row do not match", null, null);
+    try check(std.mem.eql(u8, db.messages.text(.detail), "Returned type integer at ordinal position 2, but query expects numeric."));
+    try db.execute("CREATE OR REPLACE FUNCTION rowbar(OUT integer, OUT numeric) AS $$ SELECT (1, 2.1, 3) $$ LANGUAGE sql", &result);
+    try fails("SELECT * FROM rowbar()", "function return row and query-specified return row do not match", null, null);
+    try check(std.mem.eql(u8, db.messages.text(.detail), "Returned row contains 3 attributes, but query expects 2."));
+    try db.execute("DROP FUNCTION rowbar()", &result);
+}
+
+/// GROUPING() of a grouped sub-select names the same query text as the
+/// grouping expression (groupingsets.sql, gstest5).
+fn groupingSublinks() !void {
+    try db.execute("CREATE TABLE gs5(id INTEGER PRIMARY KEY, v INTEGER)", &result);
+    try db.execute("INSERT INTO gs5 VALUES (1, 1), (2, 2)", &result);
+    try rows("SELECT grouping((SELECT t1.v FROM gs5 t2 WHERE id = t1.id)), (SELECT t1.v FROM gs5 t2 WHERE id = t1.id) AS s FROM gs5 t1 GROUP BY GROUPING SETS (v, s) ORDER BY 1, 2", &.{ "0|1", "0|2", "1|NULL", "1|NULL" });
+    try fails("SELECT grouping((SELECT t1.id FROM gs5 t2 WHERE id = t1.id)) FROM gs5 t1 GROUP BY v", "arguments to GROUPING must be grouping expressions of the associated query level", "(SELECT t1.id", null);
+    try db.execute("DROP TABLE gs5", &result);
+    // check_agg_arguments: an ordered-set aggregate belongs to its WITHIN
+    // GROUP keys' level; a direct argument of a lower level is 42803.
+    try fails("SELECT array(SELECT percentile_disc(a) WITHIN GROUP (ORDER BY x) FROM (VALUES (0.3), (0.7)) v(a) GROUP BY a) FROM generate_series(1, 5) g(x)", "outer-level aggregate cannot contain a lower-level variable in its direct arguments", "a) WITHIN", null);
+    // assign_hypothetical_collations: two explicit collations are 42P21.
+    try fails("SELECT rank('adam'::text COLLATE \"C\") WITHIN GROUP (ORDER BY x COLLATE \"POSIX\") FROM (VALUES ('fred'), ('jim')) v(x)", "collation mismatch between explicit collations \"C\" and \"POSIX\"", "COLLATE \"POSIX\"", null);
+    try rows("SELECT rank('adam'::text COLLATE \"C\") WITHIN GROUP (ORDER BY x COLLATE \"C\") FROM (VALUES ('fred'), ('jim')) v(x)", &.{"1"});
+    // xid = int4 / xid <> int4 (xideqint4, update.sql's xmax = 0).
+    try rows("SELECT '5'::xid = 5, '5'::xid <> 5, '5'::xid = 6::smallint", &.{"t|f|f"});
+}
+
+/// Round 14 (close lane): a set operation over a hash-only type (xid:
+/// union.sql's HashAggregate), and nextval's untyped literal read by
+/// regclassin while parsing (truncate.sql: the literal's position),
+/// ALTER INDEX column options and XMLTABLE's reserved option name.
+fn closeLane() !void {
+    try rows("SELECT '123'::xid UNION SELECT '123'::xid", &.{"123"});
+    try fails("SELECT nextval('close_no_seq')", "relation \"close_no_seq\" does not exist", "'close_no_seq'", null);
+    // ALTER INDEX ... ALTER COLUMN ... SET (btree_index.sql).
+    try db.execute("CREATE INDEX close_g_idx ON g (a)", &result);
+    try fails("ALTER INDEX close_g_idx ALTER COLUMN a SET (n_distinct=100)", "ALTER action ALTER COLUMN ... SET cannot be performed on relation \"close_g_idx\"", null, null);
+    try check(std.mem.eql(u8, db.messages.text(.detail), "This operation is not supported for indexes."));
+    try db.execute("DROP INDEX close_g_idx", &result);
+    // XMLTABLE's reserved column option name (xml.sql).
+    try fails("SELECT * FROM XMLTABLE (ROW () PASSING null COLUMNS v1 timestamp __pg__is_not_null 1) AS f (v1)", "option name \"__pg__is_not_null\" cannot be used in XMLTABLE", "__pg__is_not_null", null);
+}
+
+/// Round 15 (query lane): RETURNING OLD of a row an UPDATE moved to
+/// another partition names the partition it left and its ctid there
+/// (returning.sql foo_parted).
+fn queryLane15() !void {
+    try db.execute("DROP VIEW pkw", &result);
+    try db.execute("DROP TABLE fw", &result);
+    try db.execute("CREATE TABLE fp(a int, b text) PARTITION BY LIST (a)", &result);
+    try db.execute("CREATE TABLE fp1 PARTITION OF fp FOR VALUES IN (1)", &result);
+    try db.execute("CREATE TABLE fp2 PARTITION OF fp FOR VALUES IN (2)", &result);
+    try db.execute("INSERT INTO fp VALUES (1, 'x')", &result);
+    try rows("UPDATE fp SET a = 2 WHERE a = 1 RETURNING old.tableoid::regclass::text, old.ctid, old.a, new.tableoid::regclass::text, new.ctid, new.a", &.{"fp1|(0,1)|1|fp2|(0,1)|2"});
+    try db.execute("DROP TABLE fp", &result);
+}
+
+/// Round 16 (query lane): a `t.*` item of a VALUES row expands into t's
+/// columns (transformExpressionList; select.sql nocols).
+fn queryLane16() !void {
+    try db.execute("CREATE TABLE nc16()", &result);
+    try db.execute("INSERT INTO nc16 DEFAULT VALUES", &result);
+    try db.execute("SELECT * FROM nc16 n, LATERAL (VALUES (n.*)) v", &result);
+    try check(result.row_count == 1 and result.column_count == 0);
+    try db.execute("DROP TABLE nc16", &result);
+    try rows("SELECT v.* FROM g, LATERAL (VALUES (g.*)) v(x, y, z) ORDER BY 1", &.{ "1|1|x", "2|1|y", "3|2|z" });
+    try rows("SELECT v.column3 FROM g, LATERAL (VALUES (g.*, 0)) v WHERE v.column1 = 2", &.{"y"});
+    // A SETOF record function without OUT parameters in a select list:
+    // one anonymous record per body row (rangefuncs.sql array_to_set).
+    try db.execute("CREATE FUNCTION a2s16(anyarray) RETURNS SETOF record AS $$ SELECT i AS \"index\", $1[i] AS \"value\" FROM generate_subscripts($1, 1) i $$ LANGUAGE sql STRICT IMMUTABLE", &result);
+    try rows("SELECT a2s16(ARRAY['one', 'two'])", &.{ "(1,one)", "(2,two)" });
+    try rows("SELECT * FROM a2s16(ARRAY['one', 'two']) AS t(f1 int, f2 text)", &.{ "1|one", "2|two" });
+    // check_sql_fn_retval: a listed type the body's column cannot be
+    // coerced to (42P13).
+    try fails("SELECT * FROM a2s16(ARRAY['one', 'two']) AS t(f1 point, f2 text)", "return type mismatch in function declared to return record", null, null);
+    try check(std.mem.eql(u8, db.messages.text(.detail), "Final statement returns integer instead of point at column 1."));
+    try db.execute("DROP FUNCTION a2s16(anyarray)", &result);
+    // check_agg_arguments: an outer-level aggregate reading a WITH query
+    // of its own block through a sub-select (with.sql cte1; 0A000).
+    try fails("SELECT a, (WITH c16(x) AS (SELECT 1) SELECT count((SELECT g.a FROM c16))) FROM g", "outer-level aggregate cannot use a nested CTE", "count((", null);
+    try check(std.mem.eql(u8, db.messages.text(.detail), "CTE \"c16\" is below the aggregate's semantic level."));
+    // A WITH query of the sub-select itself is its own.
+    try rows("SELECT (SELECT count((WITH c16(x) AS (SELECT 1) SELECT x FROM c16)) FROM g) AS n", &.{"3"});
+    // ROWS FROM: each function its own column definition list
+    // (rangefuncs.sql getrngfunc7 / vw_rngfunc).
+    try db.execute("CREATE FUNCTION rf16(int) RETURNS SETOF record AS $$ SELECT $1, 'a'::text UNION ALL SELECT $1 + 1, 'b' $$ LANGUAGE sql", &result);
+    try rows("SELECT * FROM ROWS FROM(rf16(1) AS (x int, y text), generate_series(1, 3)) WITH ORDINALITY AS t(a, b, c, n)", &.{ "1|a|1|1", "2|b|2|2", "NULL|NULL|3|3" });
+    try rows("SELECT y, x FROM ROWS FROM(generate_series(1, 2), rf16(5) AS (x int, y text))", &.{ "a|5", "b|6" });
+    try fails("SELECT * FROM ROWS FROM(generate_series(1, 2), generate_series(1, 3)) AS t(x int, y int)", "ROWS FROM() with multiple functions cannot have a column definition list", "x int", "Put a separate column definition list for each function inside ROWS FROM().");
+    try fails("SELECT * FROM ROWS FROM(generate_series(1, 2) AS (x int), rf16(1) AS (x int, y text))", "a column definition list is only allowed for functions returning \"record\"", "x int)", null);
+    try db.execute("CREATE VIEW rfv16 AS SELECT * FROM ROWS FROM(rf16(1) AS (x int, y text), generate_series(1, 3)) WITH ORDINALITY AS t(a, b, c, n)", &result);
+    try rows("SELECT a, c, n FROM rfv16 WHERE n = 2", &.{"2|2|2"});
+    try rows("SELECT pg_get_viewdef('rfv16')", &.{" SELECT a,\n    b,\n    c,\n    n\n   FROM ROWS FROM(rf16(1) AS (x integer, y text), generate_series(1, 3)) WITH ORDINALITY t(a, b, c, n);"});
+    try db.execute("DROP VIEW rfv16", &result);
+    try db.execute("DROP FUNCTION rf16(int)", &result);
+    // ARRAY[]::composite[]: the cast types the empty array (rangefuncs.sql
+    // rngfunc2).
+    try db.execute("CREATE TYPE ct16 AS (a int, b text)", &result);
+    try rows("SELECT cardinality(ARRAY[]::ct16[])", &.{"0"});
+    try db.execute("SELECT * FROM unnest(ARRAY[]::ct16[]) u", &result);
+    try check(result.row_count == 0 and result.column_count == 2);
+    try db.execute("DROP TYPE ct16", &result);
+    // resolve_unique_index_expr: a misspelled inference column is a
+    // ColumnRef at the clause's `(`, seen with EXCLUDED (insert_conflict.sql).
+    try db.execute("CREATE TABLE ic16 (key int PRIMARY KEY, fruit text)", &result);
+    try fails("INSERT INTO ic16 VALUES (1, 'Apple') ON CONFLICT (keyy) DO UPDATE SET fruit = excluded.fruit", "column \"keyy\" does not exist", "(keyy)", "Perhaps you meant to reference the column \"ic16.key\" or the column \"excluded.key\".");
+    try db.execute("DROP TABLE ic16", &result);
+    // pg_relation_size(regclass, fork) (insert.sql large_tuple_test): the
+    // main fork is the relation; RamSQL keeps no fsm, vm or init fork.
+    try db.execute("CREATE TABLE rs16 (a int)", &result);
+    try db.execute("INSERT INTO rs16 VALUES (1)", &result);
+    try rows("SELECT pg_relation_size('rs16'::regclass, 'main') = pg_relation_size('rs16'), pg_relation_size('rs16', 'fsm'), pg_relation_size(0, 'heap') IS NULL", &.{"t|0|t"});
+    try fails("SELECT pg_relation_size('rs16'::regclass, 'heap')", "invalid fork name", null, "Valid fork names are \"main\", \"fsm\", \"vm\", and \"init\".");
+    try db.execute("DROP TABLE rs16", &result);
+}
+
+// MERGE ... RETURNING into a two-level partitioned table (merge.sql
+// "Sub-partitioning"): old, new and the target's columns of every row.
+// Its own database: the main one has no free table slots.
+const MergeDB = sql.Database(.{ .tables = 8, .columns = 8, .rows_per_table = 16, .text_bytes = 256, .expr_nodes = 1024, .work_rows = 64 });
+var merge_db: MergeDB = .{};
+var merge_result: MergeDB.Result = .{};
+fn mergeSubPartitions() !void {
+    const setup = [_][]const u8{
+        "CREATE TABLE pa_target (logts timestamp, tid integer, balance float, val text) PARTITION BY RANGE (logts)",
+        "CREATE TABLE part_m01 PARTITION OF pa_target FOR VALUES FROM ('2017-01-01') TO ('2017-02-01') PARTITION BY LIST (tid)",
+        "CREATE TABLE part_m01_odd PARTITION OF part_m01 FOR VALUES IN (1,3,5,7,9) WITH (autovacuum_enabled=off)",
+        "CREATE TABLE part_m01_even PARTITION OF part_m01 FOR VALUES IN (2,4,6,8) WITH (autovacuum_enabled=off)",
+        "CREATE TABLE part_m02 PARTITION OF pa_target FOR VALUES FROM ('2017-02-01') TO ('2017-03-01') PARTITION BY LIST (tid)",
+        "CREATE TABLE part_m02_odd PARTITION OF part_m02 FOR VALUES IN (1,3,5,7,9) WITH (autovacuum_enabled=off)",
+        "CREATE TABLE part_m02_even PARTITION OF part_m02 FOR VALUES IN (2,4,6,8) WITH (autovacuum_enabled=off)",
+        "CREATE TABLE pa_source (sid integer, delta float) WITH (autovacuum_enabled=off)",
+        "INSERT INTO pa_source SELECT id, id * 10  FROM generate_series(1,14) AS id",
+        "INSERT INTO pa_target SELECT '2017-01-31', id, id * 100, 'initial' FROM generate_series(1,9,3) AS id",
+        "INSERT INTO pa_target SELECT '2017-02-28', id, id * 100, 'initial' FROM generate_series(2,9,3) AS id",
+    };
+    for (setup) |text| try merge_db.execute(text, &merge_result);
+    const source = "MERGE INTO pa_target t USING (SELECT '2017-01-15' AS slogts, * FROM pa_source WHERE sid < 10) s ON t.tid = s.sid WHEN MATCHED THEN UPDATE SET balance = balance + delta, val = val || ' updated by merge' WHEN NOT MATCHED THEN INSERT VALUES (slogts::timestamp, sid, delta, 'inserted by merge') RETURNING merge_action(), old, new, t.*";
+    const expected = [_][]const u8{
+        "UPDATE|(\"2017-01-31 00:00:00\",1,100,initial)|(\"2017-01-31 00:00:00\",1,110,\"initial updated by merge\")|2017-01-31 00:00:00|1|110|initial updated by merge",
+    };
+    merge_db.execute(source, &merge_result) catch |err| {
+        std.debug.print("{s}: {s}\n", .{ source, @errorName(err) });
+        return err;
+    };
+    if (merge_result.row_count != 9) std.debug.print("merge returning: {d} rows\n", .{merge_result.row_count});
+    try check(merge_result.row_count == 9);
+    for (expected, 0..) |wanted, i| {
+        var line: [512]u8 = undefined;
+        var used: usize = 0;
+        for (merge_result.row(i)[0..merge_result.column_count], 0..) |*cell, column| {
+            if (column != 0) {
+                line[used] = '|';
+                used += 1;
+            }
+            var buffer: [MergeDB.Io.format_bytes]u8 = undefined;
+            const text = if (cell.* == .null_value) "NULL" else try MergeDB.Io.format(cell, false, &merge_db.session, &buffer);
+            @memcpy(line[used..][0..text.len], text);
+            used += text.len;
+        }
+        if (!std.mem.eql(u8, line[0..used], wanted)) std.debug.print("merge returning row {d} got {s} want {s}\n", .{ i, line[0..used], wanted });
+        try check(std.mem.eql(u8, line[0..used], wanted));
+    }
+}
+
+pub fn main() !void {
+    db.session.clock = &fixedClock;
+    try grouping();
+    try placement();
+    try ranges();
+    try withQueries();
+    try exponents();
+    try orderingAndAggregates();
+    try havingAndIn();
+    try outerAggregates();
+    try recursiveForms();
+    try unusedOutputs();
+    try primaryKeyViews();
+    try correlatedFrames();
+    try usingOperators();
+    try returnedRows();
+    try groupingSublinks();
+    try closeLane();
+    try queryLane15();
+    try queryLane16();
+    try mergeSubPartitions();
+    std.debug.print("{{\"suite\":\"query-lane\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
+}

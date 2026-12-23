@@ -11,7 +11,7 @@ var result: DB.Result = .{};
 var first: [n]?i64 = undefined;
 var second: [n]?i64 = undefined;
 var assertions: usize = 0;
-fn check(ok: bool) !void { assertions += 1; if (!ok) return error.IntegerTopKFailed; }
+fn check(ok: bool) !void { assertions += 1; if (!ok) { std.debug.print("integer top-k assertion {d}\n", .{assertions}); return error.IntegerTopKFailed; } }
 fn order(a: ?i64, b: ?i64, descending: bool, nulls_first: bool) i8 {
     if (a == null or b == null) {
         if (a == null and b == null) return 0;
@@ -44,7 +44,16 @@ fn runs() !void {
             const count=model(d1,d2,nf1,nf2,only,&expected);
             const text=try std.fmt.bufPrint(&source,"SELECT id FROM t WHERE id < {d} ORDER BY a {s} NULLS {s}, b {s} NULLS {s} LIMIT {d}",.{only,if(d1) "DESC" else "ASC",if(nf1) "FIRST" else "LAST",if(d2) "DESC" else "ASC",if(nf2) "FIRST" else "LAST",k});
             try db.execute(text,&result);try check(result.row_count==@min(k,count));
-            for (0..result.row_count) |i| try check(result.row(i)[0].integer==expected[i]);
+            // PostgreSQL's bounded sort (4d78b422) promises the ORDER BY
+            // keys in order, not which of equal-keyed rows fill a page:
+            // each row carries the model's keys at its place, is one of
+            // the candidates, and appears once.
+            var seen: [n]bool=@splat(false);
+            for (0..result.row_count) |i| {
+                const id: usize=@intCast(result.row(i)[0].integer);
+                try check(id<count and !seen[id]);seen[id]=true;
+                try check(first[id]==first[expected[i]] and second[id]==second[expected[i]]);
+            }
         };
     }
 }
@@ -65,7 +74,7 @@ pub fn main() !void {
         try db.execute(try std.fmt.bufPrint(&source,"INSERT INTO t VALUES ({d},{s},{s})",.{i,a,b}),&result);
     }
     try runs();
-    // Version IDs change on updates; the stable tie ordinal must not.
+    // Version IDs change on updates; the answer's keys must not.
     try db.execute("UPDATE t SET a = 1, b = 1 WHERE id = 0",&result);first[0]=1;second[0]=1;
     try db.execute("UPDATE t SET a = 1, b = 1 WHERE id = 1",&result);first[1]=1;second[1]=1;
     try runs();

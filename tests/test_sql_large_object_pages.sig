@@ -324,7 +324,15 @@ fn sqlPageRecovery() !void {
     if (primary.execute("SELECT lo_from_bytea(55001,'full'::bytea)", &result)) |_| return error.FullPageArenaAccepted else |err| try expect(err == error.RowCapacity);
     try primary.execute("SELECT COUNT(*) FROM pg_largeobject_metadata WHERE oid=55001", &result);
     try expect(result.row(0)[0].integer == 0);
+    // largeobject.out: lo_get inside an expression reads an object longer
+    // than a cell out of line (lo_from_bytea(0, lo_get(loid))).
+    try primary.bindValueMemory(&value_heap, &value_scratch, value_heap.len);
+    try queryBytes(&primary, "SELECT substring(lo_get(55000) from " ++ std.fmt.comptimePrint("{d}", .{size}) ++ " for 4)", "ABCD");
 }
+
+var value_heap: [4 * size]u8 align(16) = undefined;
+var value_scratch: [4 * size]u8 align(16) = undefined;
+
 
 const ImageBuffer = struct {
     bytes: [16384]u8 = undefined,
@@ -800,6 +808,55 @@ fn wideViewReplacementCapacity() !void {
     try expect(result.row_count == 1 and result.row(0)[0].integer == 1);
 }
 
+fn slotValue(slot: u16, sql: []const u8) !DB.Result {
+    var result: DB.Result = .{};
+    primary.statement(slot, sql, &result, .{}) catch |err| {
+        std.debug.print("{s}: {s}\n", .{ sql, @errorName(err) });
+        return err;
+    };
+    try expect(result.row_count == 1);
+    return result;
+}
+
+fn slotInteger(slot: u16, sql: []const u8, wanted: i64) !void {
+    const result = try slotValue(slot, sql);
+    if (result.row(0)[0] != .integer or result.row(0)[0].integer != wanted) std.debug.print("{s}: {any}\n", .{ sql, result.row(0)[0] });
+    try expect(result.row(0)[0] == .integer and result.row(0)[0].integer == wanted);
+}
+
+fn slotBytes(slot: u16, sql: []const u8, wanted: []const u8) !void {
+    const result = try slotValue(slot, sql);
+    try expect(result.row(0)[0] == .bytea and std.mem.eql(u8, result.row(0)[0].bytea.slice(), wanted));
+}
+
+/// lo_open, lowrite, loread, lo_lseek[64], lo_tell, lo_close and lo_put in
+/// general expressions (not only the single literal call the wire fast
+/// path reads), and PreventCommandIfReadOnly's function-named messages.
+fn descriptorExpressions() !void {
+    var result: DB.Result = .{};
+    try primary.execute("SELECT lo_from_bytea(55100,'abcdef'::bytea)", &result);
+    const slot = try primary.begin();
+    try slotInteger(slot, "SELECT (SELECT lo_open(55100, 393216))", 0);
+    try slotInteger(slot, "SELECT 1 * lowrite(0, 'XY'::bytea)", 2);
+    try slotInteger(slot, "SELECT 1 * lo_tell(0)", 2);
+    try slotInteger(slot, "SELECT 1 * lo_lseek(0, 1, 0)", 1);
+    try slotBytes(slot, "SELECT loread(0, 3) || ''::bytea", "Ycd");
+    try slotInteger(slot, "SELECT 1 * lo_lseek64(0, 0, 2)", 6);
+    try slotInteger(slot, "SELECT 1 * lo_tell64(0)", 6);
+    try slotInteger(slot, "SELECT 1 * lo_close(0)", 0);
+    _ = try slotValue(slot, "SELECT lo_put(55100, 8, 'zz'::bytea) IS NULL");
+    try slotBytes(slot, "SELECT lo_get(55100) || ''::bytea", "XYcdef\x00\x00zz");
+    primary.abort(slot);
+    const reader = try primary.begin();
+    _ = try primary.statement(reader, "SET TRANSACTION READ ONLY", &result, .{});
+    if (primary.statement(reader, "SELECT 1 * lowrite(0, 'x'::bytea)", &result, .{})) |_| return error.ReadOnlyWriteAccepted else |err| {
+        try expect(err == error.ReadOnlyTransaction);
+        const report = primary.errorReport(err) orelse return error.MissingReport;
+        try expect(std.mem.eql(u8, report.text(.message), "cannot execute lowrite() in a read-only transaction"));
+    }
+    primary.abort(reader);
+}
+
 pub fn main(init: std.process.Init) !void {
     try snapshotAndSparseRead();
     try atomicCapacityFailure();
@@ -814,6 +871,7 @@ pub fn main(init: std.process.Init) !void {
     try fileExecuteLists();
     try routineDefaultCheckpoint();
     try wideViewReplacementCapacity();
+    try descriptorExpressions();
     var line: [160]u8 = undefined;
     const report = try std.fmt.bufPrint(&line, "{{\"suite\":\"sql-large-object-pages\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
     try std.Io.File.stdout().writeStreamingAll(init.io, report);
