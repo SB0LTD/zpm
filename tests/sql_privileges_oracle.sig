@@ -1442,6 +1442,12 @@ pub const programs = [_]Program{
         .{ .source = "INSERT INTO t14(two) VALUES (2) ON CONFLICT (two) DO UPDATE SET three = EXCLUDED.one", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
         .{ .source = "INSERT INTO t14(two) VALUES (2) ON CONFLICT (two) DO UPDATE SET three = EXCLUDED.three", .head = "E:42501;Z:I", .rows = &.{} },
         .{ .source = "SELECT j.y FROM (t14 a JOIN t14 b(one, x, y, z) USING (one)) j", .head = "E:42501;Z:I", .rows = &.{} },
+        // Round 17: a join alias's column reads the operand column it
+        // stands for, not every column of the join.
+        .{ .source = "SELECT one FROM (t14 a JOIN t14 b(one, x, y, z) USING (one)) j", .head = "T:one/23/4/-1;C:SELECT 1;Z:I", .rows = &.{"1"} },
+        .{ .source = "SELECT j.one FROM (t14 a JOIN t14 b(one, x, y, z) USING (one)) j", .head = "T:one/23/4/-1;C:SELECT 1;Z:I", .rows = &.{"1"} },
+        .{ .source = "SELECT j.three FROM (t14 a JOIN t14 b(one, x, y, z) USING (one)) j", .head = "E:42501;Z:I", .rows = &.{} },
+        .{ .source = "SELECT (j.*) IS NULL FROM (t14 a JOIN t14 b USING (one)) j", .head = "E:42501;Z:I", .rows = &.{} },
         .{ .source = "SELECT x FROM t14 b(one, x)", .head = "T:x/23/4/-1;C:SELECT 1;Z:I", .rows = &.{"2"} },
         .{ .source = "RESET ROLE", .head = "C:RESET;Z:I", .rows = &.{} },
         .{ .source = "DROP TABLE t14", .head = "C:DROP TABLE;Z:I", .rows = &.{} },

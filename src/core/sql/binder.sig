@@ -1261,6 +1261,11 @@ pub fn Binder(comptime config: types.Config) type {
             /// columns and reads none of them; the statement's references
             /// record their own reads.
             star_exempt: u16 = none,
+            /// The block of a join alias (`(a JOIN b ...) AS j`): its `*`
+            /// reads none of the operands' columns; a reference to a
+            /// column of the alias reads the column it stands for
+            /// (noteJoinAliasRead, the join's joinaliasvars).
+            unread_star: u16 = none,
             /// Client messages (B11 wave 6): where a failing lookup
             /// describes its error; null drops descriptions.
             report: ?*messages.Report = null,
@@ -1322,6 +1327,34 @@ pub fn Binder(comptime config: types.Config) type {
         fn noteRead(context: *const Context, table: ?usize, column: usize) void {
             const reads = context.column_reads orelse return;
             reads.note(table orelse return, column);
+        }
+
+        /// Column `column` of a join alias (bound as plan `plan_index`, a
+        /// `*` over the join that read nothing) reads the operand columns
+        /// it stands for (markVarForSelectPriv over joinaliasvars): an
+        /// operand's column, a merged USING column's left (or right)
+        /// operand, both of a FULL join's.
+        fn noteJoinAliasRead(context: *const Context, plan_index: u16, column: usize) void {
+            if (context.column_reads == null) return;
+            const plans = context.plans orelse return;
+            if (plan_index >= plans.len) return;
+            const p = &plans.items[plan_index];
+            if (column >= p.count or column >= p.targets.len) return;
+            noteOperandReads(context, p, p.targets[column], 0);
+        }
+
+        fn noteOperandReads(context: *const Context, p: *const Plan, id: u16, depth: u8) void {
+            if (id == none or depth > 8) return;
+            const n = context.node(id);
+            switch (n.kind) {
+                .column => if (n.level == 0 and n.relation < p.source_count) noteRead(context, p.sources[n.relation].table, n.column),
+                .cast => noteOperandReads(context, p, n.a, depth + 1),
+                .coalesce => {
+                    var item = n.b;
+                    while (item != none) : (item = context.node(item).next) noteOperandReads(context, p, item, depth + 1);
+                },
+                else => {},
+            }
         }
 
         /// Resolves a pg_temp / pg_temp_N schema name (B11 wave 5): the
@@ -17220,6 +17253,7 @@ pub fn Binder(comptime config: types.Config) type {
                 // A secured family's hidden tableoid is no column of the table.
                 const hidden = rel.family_tableoid and column + 1 == plansOf(context).items[rel.plan].count;
                 if (!rel.privilege_exempt and !hidden) noteRead(context, rel.table orelse rel.read_table, column);
+                if (!rel.privilege_exempt and rel.join_query != none and rel.plan != none) noteJoinAliasRead(context, rel.plan, column);
                 // A column's collation is implicit (a COLLATE clause on the
                 // reference keeps its own).
                 if (!n.collate_clause) {
@@ -21089,6 +21123,12 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 return expandStarColumns(&exempt, scope, q, p, target);
             }
+            if (context.unread_star != none and q == &context.pool.queries[context.unread_star]) {
+                var unread = context.*;
+                unread.column_reads = null;
+                unread.unread_star = none;
+                return expandStarColumns(&unread, scope, q, p, target);
+            }
             return expandStarColumns(context, scope, q, p, target);
         }
 
@@ -23631,7 +23671,9 @@ pub fn Binder(comptime config: types.Config) type {
                     scope.rel_first = 0;
                     plans.sublink = .lateral;
                     scope.from_clause = true;
-                    const child = bindPlan(context, item.query, &scope, env, false);
+                    var lateral = context.*;
+                    if (item.join_alias) lateral.unread_star = item.query;
+                    const child = bindPlan(&lateral, item.query, &scope, env, false);
                     scope.from_clause = false;
                     plans.sublink = .none;
                     scope.rel_first = saved;
