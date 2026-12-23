@@ -1,7 +1,7 @@
 //! Large JSONB canonicalization is bounded by document capacity, not depth times capacity.
 const std = @import("std");
 const workers = @import("worker_thread");
-const jsonb = @import("jsonb");
+const jsonb = @import("sql_parts").jsonb;
 const J = jsonb.Jsonb(65535, 64, 38);
 var source: [131072]u8 = undefined;
 var a: J.Buffer = .{};
