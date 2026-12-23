@@ -1491,7 +1491,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
         const SubscriptLayout = struct { count: usize = 0, flags: [8]u3 = @splat(0), slice: bool = false };
 
         fn subscriptLayout(word: i64) SubscriptLayout {
-            var out: SubscriptLayout = .{ .count = @intCast((word >> 32) & 7) };
+            var out: SubscriptLayout = .{ .count = @min(@as(usize, @intCast((word >> 32) & 7)), 6) };
             for (0..out.count) |index| {
                 out.flags[index] = @truncate(@as(u64, @bitCast(word)) >> @intCast(index * 3));
                 if (out.flags[index] & subscript_slice != 0) out.slice = true;
