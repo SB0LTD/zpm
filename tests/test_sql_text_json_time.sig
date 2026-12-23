@@ -481,6 +481,19 @@ fn json() !void {
     try controlled("SELECT jsonb_path_query_first('\"2017-03-10 12:34:56.789 +05:20\"', '$.datetime(\"yyyy-mm-dd HH24:MI:SS.FF2 TZH:TZM\")')", "\"2017-03-10T12:34:56.79+05:20\"");
     try controlled("SELECT j['b']['c'] FROM js WHERE id = 1", "\"x\"");
     try controlled("SELECT querytree('(a | b) & !(c | d) & e'::tsquery)", "( 'a' | 'b' ) & 'e'");
+    // jsonpath's .time(n) / .timestamp_tz(n) above 6 (jsonb_jsonpath.out):
+    // anytime_typmod_check's WARNING (22023) as the value is converted.
+    db.settings_provider = .{ .context = &notices, .show = noShow, .set = noSet, .notice = noticeSink, .warn = noticeSink };
+    defer db.settings_provider = null;
+    const before = notices.count;
+    try rows("SELECT jsonb_path_query('\"12:34:56.789\"', '$.time(10)')", "\"12:34:56.789\"");
+    try check(notices.count == before + 1 and std.mem.eql(u8, notices.state[0..notices.state_len], "22023"));
+    try check(std.mem.eql(u8, notices.message[0..notices.message_len], "TIME(10) precision reduced to maximum allowed, 6"));
+    try rows("SELECT jsonb_path_query('\"2023-08-15 12:34:56.789012 +05:30\"', '$.timestamp_tz(8)')", "\"2023-08-15T12:34:56.789012+05:30\"");
+    try check(notices.count == before + 2);
+    try check(std.mem.eql(u8, notices.message[0..notices.message_len], "TIMESTAMP(8) WITH TIME ZONE precision reduced to maximum allowed, 6"));
+    try rows("SELECT jsonb_path_query('\"12:34:56.789\"', '$.time(6)')", "\"12:34:56.789\"");
+    try check(notices.count == before + 2);
 }
 
 fn replays() !void {

@@ -448,6 +448,13 @@ const native = [_]Step{
     .{ 0, "INSERT INTO st2 (f1, f3) VALUES ('bogus', -32769)", "E:22003:smallint out of range" },
     .{ 0, "INSERT INTO st2 (f1, f3) VALUES ('bogus', 32768)", "E:22003:smallint out of range" },
     .{ 0, "SELECT nextval('st2_f2_seq'), nextval('st2_f3_seq')", "T:nextval/20,nextval/20;2|2 C:SELECT 1" },
+    // The same with a BEFORE INSERT ROW trigger in the database (the
+    // row is built for triggers then): the literal still fails first.
+    .{ 0, "CREATE TABLE st2_t (a int)", "C:CREATE TABLE" },
+    .{ 0, "CREATE FUNCTION st2_tf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$", "C:CREATE FUNCTION" },
+    .{ 0, "CREATE TRIGGER st2_tr BEFORE INSERT ON st2_t FOR EACH ROW EXECUTE FUNCTION st2_tf()", "C:CREATE TRIGGER" },
+    .{ 0, "INSERT INTO st2 (f1, f3) VALUES ('bogus', -32769)", "E:22003:smallint out of range" },
+    .{ 0, "SELECT nextval('st2_f2_seq'), nextval('st2_f3_seq')", "T:nextval/20,nextval/20;3|3 C:SELECT 1" },
     .{ 0, "SET client_encoding TO 'MULE_INTERNAL'", "E:0A000:invalid value for parameter \"client_encoding\": \"MULE_INTERNAL\":D=Conversion between MULE_INTERNAL and UTF8 is not supported." },
 
     .{ 0, "SET client_encoding = mule_internal", "E:0A000:invalid value for parameter \"client_encoding\": \"mule_internal\":D=Conversion between MULE_INTERNAL and UTF8 is not supported." },

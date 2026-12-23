@@ -526,6 +526,7 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             try JP.init(&evaluation, &path, args.cells[0].jsonb.slice(), vars, session.control, session);
             defer JP.done(&evaluation);
             evaluation.use_tz = timeZoneCall(ctx, n);
+            evaluation.quiet = ctx.planning;
             var state: RowState = .{ .context = context, .row = row, .session = session };
             const sink: JP.Sink = .{ .context = &state, .emit = rowItemEmit };
             _ = JP.run(&evaluation, &sink) catch |err| {

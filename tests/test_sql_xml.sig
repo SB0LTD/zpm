@@ -297,6 +297,46 @@ fn replay(statements: []const []const u8, tables: []const []const u8, query: []c
 // ---- generated from native PostgreSQL 18.7 --------------------------------------
 
 /// xpath(), xpath_exists() and XMLEXISTS: node sets, scalars, namespace arrays and their errors.
+const Warnings = struct {
+    state: [8]u8 = undefined,
+    state_len: usize = 0,
+    message: [320]u8 = undefined,
+    message_len: usize = 0,
+    count: usize = 0,
+};
+var warnings: Warnings = .{};
+
+fn warningSink(context: ?*anyopaque, state: []const u8, message: []const u8) void {
+    const sink: *Warnings = @ptrCast(@alignCast(context.?));
+    sink.count += 1;
+    @memcpy(sink.state[0..state.len], state);
+    sink.state_len = state.len;
+    const length = @min(message.len, sink.message.len);
+    @memcpy(sink.message[0..length], message[0..length]);
+    sink.message_len = length;
+}
+
+fn noShow(_: ?*anyopaque, _: []const u8, _: []u8) ?usize {
+    return null;
+}
+
+fn noSet(_: ?*anyopaque, _: []const u8, _: []const u8, _: bool, _: bool) sql.Error!bool {
+    return false;
+}
+
+/// libxml2's XML_WAR_NS_URI_RELATIVE as xml_errorHandler words it
+/// (xml.out): xpath's document parse warns of a relative namespace URI.
+fn relativeNamespaceWarning() !void {
+    try fresh();
+    db.settings_provider = .{ .context = &warnings, .show = noShow, .set = noSet, .notice = warningSink, .warn = warningSink };
+    defer db.settings_provider = null;
+    try rows("SELECT xpath('/*', '<relativens xmlns=''relative''/>')", "{\"<relativens xmlns=\\\"relative\\\"/>\"}");
+    try check(warnings.count == 1 and std.mem.eql(u8, warnings.state[0..warnings.state_len], "01000"));
+    try check(std.mem.eql(u8, warnings.message[0..warnings.message_len], "line 1: xmlns: URI relative is not absolute\n<relativens xmlns='relative'/>\n                            ^"));
+    try rows("SELECT xpath('/*', '<a xmlns=\"http://x.y\" xmlns:p=\"urn:p\"/>') IS NOT NULL", "t");
+    try check(warnings.count == 1);
+}
+
 fn xpathFunctions() !void {
     try fresh();
     try rows("SELECT xpath('/a/b/text()', '<a><b>x</b><b>y</b></a>'), pg_typeof(xpath('/a', '<a/>'))", "{x,y}|xml[]");
@@ -956,6 +996,7 @@ fn regressionMessages() !void {
 pub fn main(init: std.process.Init) !void {
     try regressionMessages();
     try xpathFunctions();
+    try relativeNamespaceWarning();
     try xmlTable();
     try documents();
     try tableMapping();

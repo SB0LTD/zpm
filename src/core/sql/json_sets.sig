@@ -282,6 +282,13 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
                 // A ROW(...) base: its fields' types, named f1, f2, ...
                 oid = types.record_oid;
                 const base = try E.eval(ctx, call.b);
+                // A NULL anonymous record: get_record_type_from_query's
+                // error (the base names no row type).
+                if (base == .null_value) {
+                    if (ctx.session.report) |report| _ = report.begin(error.UnsupportedStatement).message("could not determine row type for result of {s}", .{nameOf(f)})
+                        .hint("Provide a non-null record argument, or call the function in the FROM clause using a column definition list.", .{});
+                    return error.UnsupportedStatement;
+                }
                 if (base == .record) {
                     var reader = V.Records.Reader.init(base.record.slice());
                     var field: V.Records.Field = .{};

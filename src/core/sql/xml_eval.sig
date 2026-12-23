@@ -117,7 +117,20 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
             var parsed: tree.Tree = .{ .source = text, .nodes = try s.take(tree.Node, nodeCapacity(text)), .text = try s.take(u8, text.len + 64), .control = ctx.session.control };
             try tree.parse(&parsed, .{});
             if (parsed.namespace_error) return documentFailure(ctx, text);
+            relativeNamespaceWarnings(ctx, text);
             return parsed;
+        }
+
+        /// The WARNINGs libxml2 raises while parsing the document under
+        /// PG_XML_STRICTNESS_ALL: namespace URIs that are not absolute.
+        fn relativeNamespaceWarnings(ctx: *const E.Context, text: []const u8) void {
+            if (ctx.planning or std.mem.indexOf(u8, text, "xmlns") == null) return;
+            const engine = ctx.session.engine orelse return;
+            var walk: xml.RelativeNamespaces = .{ .text = text };
+            var buffer: [512]u8 = undefined;
+            var empty: [0]u8 = undefined;
+            // flags 1: a WARNING (01000).
+            while (walk.next(&buffer)) |message| _ = engine.call(engine.ptr, .notice, message, "", 0, 0, 1, &empty) catch {};
         }
 
         /// Node storage for a document: what it can need, at most

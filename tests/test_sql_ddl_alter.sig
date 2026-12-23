@@ -1472,6 +1472,10 @@ fn tableddlMessages() !void {
     try rejectsSaying("CREATE SCHEMA nsa CREATE TABLE other.t (id INT)", error.InvalidSchemaDefinition, "CREATE specifies a schema (other) different from the one being created (nsa)", null, schemas, "0");
     try rejectsSaying("CREATE SCHEMA nsa CREATE TABLE t (id INT) CREATE INDEX ON other.t (id)", error.InvalidSchemaDefinition, "CREATE specifies a schema (other) different from the one being created (nsa)", null, schemas, "0");
     try rejectsSaying("CREATE SCHEMA IF NOT EXISTS nsa CREATE TABLE t (id INT)", error.UnsupportedStatement, "CREATE SCHEMA IF NOT EXISTS cannot include schema elements", null, schemas, "0");
+    // An element's error points into the CREATE SCHEMA statement
+    // (namespace.out: LINE 2 under the element's `c`).
+    try rejectsAt("CREATE SCHEMA nsb\n       CREATE VIEW nsv AS SELECT c FROM pg_class;", error.ColumnNotFound, 52);
+    try expect(schemas, "0");
     try run("CREATE ROLE nsr SUPERUSER");
     try run("SET ROLE nsr");
     try run("CREATE SCHEMA AUTHORIZATION CURRENT_ROLE CREATE TABLE nsr.t (id INT)");

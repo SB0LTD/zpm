@@ -4223,9 +4223,11 @@ pub fn Binder(comptime config: types.Config) type {
                         n.constant = false;
                         return;
                     }
-                    if (base.ty == .record and base.typmod <= 0 and base.kind == .row_constructor and f != .jsonb_populate_record_valid) {
+                    if (base.ty == .record and base.typmod <= 0 and (base.kind == .row_constructor or !nullRecordBase(context, n.b)) and f != .jsonb_populate_record_valid) {
                         // ROW(...): its own fields f1, f2, ... (a blessed
-                        // anonymous row type).
+                        // anonymous row type); any other anonymous record
+                        // value (a VALUES column) its row's own type, read
+                        // when the call runs (get_record_type_from_argument).
                         const second = context.node(n.b).next;
                         const second_ty = context.node(second).ty;
                         if (second_ty != .unknown and !value.castable(second_ty, document, .implicit)) return error.UndefinedFunction;
@@ -4257,6 +4259,21 @@ pub fn Binder(comptime config: types.Config) type {
                 },
             }
             n.constant = false;
+        }
+
+        /// A NULL record constant (`null::record`): no row to read the
+        /// type from (get_record_type_from_query fails while binding here).
+        fn nullRecordBase(context: *const Context, id: u16) bool {
+            var at = id;
+            while (at != none) {
+                const n = context.node(at);
+                switch (n.kind) {
+                    .null_literal => return true,
+                    .cast => at = n.a,
+                    else => return false,
+                }
+            }
+            return false;
         }
 
         /// tupledesc_match: a ROW(...) base of a call with a column

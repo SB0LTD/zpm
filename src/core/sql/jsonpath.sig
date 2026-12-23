@@ -1567,6 +1567,9 @@ pub fn Engine(comptime config: types.Config) type {
             /// The *_tz functions: datetime conversions may use the session
             /// time zone.
             use_tz: bool = false,
+            /// A planning-time probe (E.Context.planning): what it computes
+            /// may be thrown away, so it sends no WARNING.
+            quiet: bool = false,
             /// `scratch` and `kept` memory from the top of the statement
             /// value region (inline cell-sized buffers without one);
             /// given back by done().
@@ -2309,6 +2312,7 @@ pub fn Engine(comptime config: types.Config) type {
             const name = method_names[@intFromEnum(node.method)];
             const text = stringOf(item);
             var precision: i32 = -1;
+            var requested: i64 = -1;
             var parsed: formats.Datetime = undefined;
             if (node.method == .datetime and node.a != none) {
                 parsed = try formats.parseDatetimeReported(text, ctx.path.bytes(&ctx.path.nodes[node.a]), ctx.control, ctx.session.report);
@@ -2318,8 +2322,10 @@ pub fn Engine(comptime config: types.Config) type {
                     const whole = N.toInt(&value, -2147483648, 2147483647) catch
                         return fail(ctx, error.InvalidArgumentForSqlJsonDatetimeFunction, "time precision of jsonpath item method .{s}() is out of range for type integer", .{name});
                     if (whole < 0) return error.InvalidParameterValue;
-                    // Above 6 is reduced to 6 (PostgreSQL warns).
+                    // Above 6 is reduced to 6 (anytime_typmod_check warns
+                    // once the value is converted).
                     precision = @intCast(@min(whole, 6));
+                    requested = whole;
                 }
                 var found = false;
                 for (iso_formats) |format| {
@@ -2408,6 +2414,7 @@ pub fn Engine(comptime config: types.Config) type {
                 .timestamp => .timestamp,
                 else => .timestamptz,
             };
+            if (requested > 6) precisionWarning(ctx, result.kind.?, requested);
             if (precision >= 0) switch (result.kind.?) {
                 .time, .timetz => result.value = formats.roundTime(result.value, precision),
                 .timestamp, .timestamptz => result.value = temporal.roundTimestamp(result.value, precision),
@@ -2423,6 +2430,25 @@ pub fn Engine(comptime config: types.Config) type {
             var out = try stringItem(ctx, shown);
             out.dt = result;
             return next(ctx, node, out, sink);
+        }
+
+        /// anytime_typmod_check / anytimestamp_typmod_check's WARNING for a
+        /// precision above 6, sent through the engine as the value is
+        /// converted.
+        fn precisionWarning(ctx: *const Context, kind: formats.DatetimeKind, requested: i64) void {
+            if (ctx.quiet) return;
+            const hook = ctx.session.engine orelse return;
+            const head: []const u8 = switch (kind) {
+                .time, .timetz => "TIME",
+                .timestamp, .timestamptz => "TIMESTAMP",
+                .date => return,
+            };
+            const tail: []const u8 = if (kind == .timetz or kind == .timestamptz) " WITH TIME ZONE" else "";
+            var buffer: [96]u8 = undefined;
+            const message = std.fmt.bufPrint(&buffer, "{s}({d}){s} precision reduced to maximum allowed, 6", .{ head, requested, tail }) catch return;
+            var empty: [0]u8 = undefined;
+            // flags 1: a WARNING, 22023 (ERRCODE_INVALID_PARAMETER_VALUE).
+            _ = hook.call(hook.ptr, .notice, message, "22023", 0, 0, 1, &empty) catch {};
         }
 
         /// compareDatetime: date / timestamp / timestamptz compare with each

@@ -308,6 +308,9 @@ fn regressionLane() !void {
     try row("SELECT (jsonb_populate_record(null::jpair, '{\"x\": 7}')).x::text AS value", "7", .text);
     try row("SELECT count(*)::text AS value FROM (SELECT jsonb_populate_recordset(null::jpair, '[{\"x\": 0}, {\"y\": \"q\"}]')) s", "2", .text);
     try fails("SELECT jsonb_populate_record(null::record, '{\"x\": 0}')", error.UnsupportedStatement, "could not determine row type for result of jsonb_populate_record", null, "Provide a non-null record argument, or call the function in the FROM clause using a column definition list.");
+    // An anonymous record column: each row's own type (json.out).
+    try row("SELECT string_agg(i::text || ' ' || p::text, ';' ORDER BY i) AS value FROM (SELECT i, json_populate_recordset(r, '[{\"f1\":\"10000\",\"f2\":\"20000\",\"f3\":\"30000\"}]') AS p FROM (VALUES (1, row(0,0)), (2, row(0,0,0)), (3, row(0,0))) v(i, r)) q", "1 (10000,20000);2 (10000,20000,30000);3 (10000,20000)", .text);
+    try fails("SELECT jsonb_populate_record(r, '{\"x\": 0}') FROM (VALUES (row(1,2)), (NULL)) v(r)", error.UnsupportedStatement, "could not determine row type for result of jsonb_populate_record", null, "Provide a non-null record argument, or call the function in the FROM clause using a column definition list.");
     try db.execute("DROP TYPE jpair", &result);
     // Composite types with domain attributes: populate_record checks them.
     try db.execute("CREATE DOMAIN jdom_nn AS int NOT NULL", &result);
