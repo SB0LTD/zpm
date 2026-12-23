@@ -483,7 +483,7 @@ fn json() !void {
     try controlled("SELECT querytree('(a | b) & !(c | d) & e'::tsquery)", "( 'a' | 'b' ) & 'e'");
     // jsonpath's .time(n) / .timestamp_tz(n) above 6 (jsonb_jsonpath.out):
     // anytime_typmod_check's WARNING (22023) as the value is converted.
-    db.settings_provider = .{ .context = &notices, .show = noShow, .set = noSet, .notice = noticeSink };
+    db.settings_provider = .{ .context = &notices, .show = noShow, .set = noSet, .notice = noticeSink, .warn = noticeSink };
     defer db.settings_provider = null;
     const before = notices.count;
     try rows("SELECT jsonb_path_query('\"12:34:56.789\"', '$.time(10)')", "\"12:34:56.789\"");

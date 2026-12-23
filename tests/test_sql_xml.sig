@@ -328,7 +328,7 @@ fn noSet(_: ?*anyopaque, _: []const u8, _: []const u8, _: bool, _: bool) sql.Err
 /// (xml.out): xpath's document parse warns of a relative namespace URI.
 fn relativeNamespaceWarning() !void {
     try fresh();
-    db.settings_provider = .{ .context = &warnings, .show = noShow, .set = noSet, .notice = warningSink };
+    db.settings_provider = .{ .context = &warnings, .show = noShow, .set = noSet, .notice = warningSink, .warn = warningSink };
     defer db.settings_provider = null;
     try rows("SELECT xpath('/*', '<relativens xmlns=''relative''/>')", "{\"<relativens xmlns=\\\"relative\\\"/>\"}");
     try check(warnings.count == 1 and std.mem.eql(u8, warnings.state[0..warnings.state_len], "01000"));

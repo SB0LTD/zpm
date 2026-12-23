@@ -9679,7 +9679,7 @@ pub fn Database(comptime config: Config) type {
         /// its objects are created there; naming another schema is 42P15
         /// and any other element is 42601. GRANT runs as the privilege
         /// statements run (that lane's hook).
-        noinline fn schemaElements(self: *Self, slot: u16, schema: Name, text: []const u8, statement: []const u8, result: *Result) Error!void {
+        noinline fn schemaElements(self: *Self, slot: u16, schema: Name, text: []const u8, whole: []const u8, result: *Result) Error!void {
             var starts: [config.schema_elements]usize = undefined;
             var kinds: [config.schema_elements]u8 = undefined;
             var count: usize = 0;
@@ -9751,9 +9751,9 @@ pub fn Database(comptime config: Config) type {
                     // An element is bound as its own text: its error
                     // position names the CREATE SCHEMA statement's bytes.
                     const report = &self.messages;
-                    const base = @intFromPtr(statement.ptr);
+                    const base = @intFromPtr(whole.ptr);
                     const at = @intFromPtr(element.ptr);
-                    if (report.describes(err) and report.positions and report.position != 0 and at >= base and at + element.len <= base + statement.len)
+                    if (report.describes(err) and report.positions and report.position != 0 and at >= base and at + element.len <= base + whole.len)
                         report.position +|= @intCast(at - base);
                     return err;
                 };

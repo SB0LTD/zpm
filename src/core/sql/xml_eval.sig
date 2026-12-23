@@ -125,12 +125,12 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
         /// PG_XML_STRICTNESS_ALL: namespace URIs that are not absolute.
         fn relativeNamespaceWarnings(ctx: *const E.Context, text: []const u8) void {
             if (ctx.planning or std.mem.indexOf(u8, text, "xmlns") == null) return;
-            const hook = ctx.session.engine orelse return;
+            const engine = ctx.session.engine orelse return;
             var walk: xml.RelativeNamespaces = .{ .text = text };
             var buffer: [512]u8 = undefined;
             var empty: [0]u8 = undefined;
             // flags 1: a WARNING (01000).
-            while (walk.next(&buffer)) |message| _ = hook.call(hook.ptr, .notice, message, "", 0, 0, 1, &empty) catch {};
+            while (walk.next(&buffer)) |message| _ = engine.call(engine.ptr, .notice, message, "", 0, 0, 1, &empty) catch {};
         }
 
         /// Node storage for a document: what it can need, at most
