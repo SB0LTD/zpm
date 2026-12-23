@@ -1,4 +1,4 @@
-const std=@import("std");const fmt=@import("datetime_format");
+const std=@import("std");const fmt=@import("sql_parts").datetime_format;
 var assertions:usize=0;
 fn check(ok:bool) !void {assertions+=1;if(!ok) return error.DatetimeFormatContract;}
 pub fn main() !void {

@@ -121,7 +121,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-row-null-candidates", "tests/test_sql_row_null_candidates.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-between", "tests/test_sql_between.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-like-escape", "tests/test_sql_like_escape.sig", &.{importEntry("sql", "src/core/sql.sig")});
-    _ = try addContract(ctx, test_sql, "contract-sql-like-scalar-validation", "tests/test_sql_like_scalar_validation.sig", &.{importEntry("expr", "src/core/sql/expr.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-like-scalar-validation", "tests/test_sql_like_scalar_validation.sig", &.{importEntry("sql_parts", "src/core/sql_parts.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-expression-sources", "tests/test_sql_expression_sources.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-generated-restrictions", "tests/test_sql_generated_restrictions.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-nullif-types", "tests/test_sql_nullif_types.sig", &.{importEntry("sql", "src/core/sql.sig")});
@@ -132,7 +132,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-types-ext", "tests/test_sql_types_ext.sig", &.{importEntry("sql", "src/core/sql.sig"), importEntry("pg_types", "src/db/pg_types.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-xml", "tests/test_sql_xml.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-json-operators", "tests/test_sql_json_operators.sig", &.{importEntry("sql", "src/core/sql.sig")});
-    _ = try addContract(ctx, test_sql, "contract-sql-json-canonical", "tests/test_sql_json_canonical.sig", &.{importEntry("jsonb", "src/core/sql/jsonb.sig"), importEntry("worker_thread", "src/platform/worker_thread.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-json-canonical", "tests/test_sql_json_canonical.sig", &.{importEntry("sql_parts", "src/core/sql_parts.sig"), importEntry("worker_thread", "src/platform/worker_thread.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-query", "tests/test_sql_query.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-dml", "tests/test_sql_dml.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-dml-stream", "tests/test_sql_dml_stream.sig", &.{importEntry("sql", "src/core/sql.sig")});
@@ -173,7 +173,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-window-values", "tests/test_sql_window_values.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-conditional-ddl", "tests/test_sql_conditional_ddl.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-numeric-functions", "tests/test_sql_numeric_functions.sig", &.{ importEntry("sql", "src/core/sql.sig"), importEntry("pg_types", "src/db/pg_types.sig") });
-    _ = try addContract(ctx, test_sql, "contract-numeric-digit-count", "tests/test_numeric_digit_count.sig", &.{importEntry("numeric", "src/core/sql/numeric.sig")});
+    _ = try addContract(ctx, test_sql, "contract-numeric-digit-count", "tests/test_numeric_digit_count.sig", &.{importEntry("sql_parts", "src/core/sql_parts.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-functions-core", "tests/test_sql_functions_core.sig", &.{importEntry("sql", "src/core/sql.sig")});
     // B12 wave 7 functions lane: built-ins, JSON set-returning functions,
     // extensions, index kinds and full-text ranking.
@@ -184,7 +184,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-aggregate-demand", "tests/test_sql_aggregate_demand.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-math-composition", "tests/test_sql_math_composition.sig", &.{importEntry("sql", "src/core/sql.sig"),importEntry("math", "src/core/math.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-named-windows", "tests/test_sql_named_windows.sig", &.{importEntry("sql", "src/core/sql.sig")});
-    _ = try addContract(ctx, test_sql, "contract-datetime-format", "tests/test_datetime_format.sig", &.{importEntry("datetime_format", "src/core/sql/datetime_format.sig")});
+    _ = try addContract(ctx, test_sql, "contract-datetime-format", "tests/test_datetime_format.sig", &.{importEntry("sql_parts", "src/core/sql_parts.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-dimension-distinct", "tests/test_sql_dimension_distinct.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-projected-filter", "tests/test_sql_projected_filter.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-projected-cache", "tests/test_sql_projected_cache.sig", &.{importEntry("sql", "src/core/sql.sig")});

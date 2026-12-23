@@ -1,6 +1,6 @@
 //! Exact magnitude boundaries for all supported u512 widths.
 const std = @import("std");
-const numeric = @import("numeric");
+const numeric = @import("sql_parts").numeric;
 var assertions: usize = 0;
 fn check(ok: bool) !void {
     assertions += 1;
