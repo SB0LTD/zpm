@@ -4001,11 +4001,11 @@ pub fn Parser(comptime config: types.Config) type {
         }
 
         /// Catalog types without a keyword of their own, written bare
-        /// (xid, pg_snapshot, txid_snapshot, aclitem).
+        /// (xid, tid, pg_snapshot, txid_snapshot, aclitem).
         fn catalogPlainWord(source: []const u8, token: Token) bool {
             if (token.kind != .word or token.keyword != .none) return false;
             const raw = token.raw(source);
-            return types.keyword(raw, "xid") or types.keyword(raw, "pg_snapshot") or types.keyword(raw, "txid_snapshot") or types.keyword(raw, "aclitem") or
+            return types.keyword(raw, "xid") or types.keyword(raw, "tid") or types.keyword(raw, "pg_snapshot") or types.keyword(raw, "txid_snapshot") or types.keyword(raw, "aclitem") or
                 types.keyword(raw, "regoper") or types.keyword(raw, "regoperator") or types.keyword(raw, "regcollation") or
                 types.keyword(raw, "regconfig") or types.keyword(raw, "regdictionary");
         }

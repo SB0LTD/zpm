@@ -1789,6 +1789,17 @@ fn round16Partitions() !void {
     try sameState(&.{ nn, seq_persistence, "SELECT a, b FROM im ORDER BY a", "SELECT relname FROM pg_class WHERE relname LIKE 'p%' ORDER BY 1", "SELECT proname FROM pg_proc WHERE proname = 'retset'" });
 }
 
+/// Round 17 (ddl lane).
+fn round17Ddl() !void {
+    reset();
+    // alter_table.sql: a tid column (ADD COLUMN l tid).
+    try run("CREATE TABLE tidcol (a int)");
+    try run("ALTER TABLE tidcol ADD COLUMN l tid");
+    try run("INSERT INTO tidcol VALUES (1, '(1,1)')");
+    try expect("SELECT a, l, pg_typeof(l) FROM tidcol", "1|(1,1)|tid");
+    try sameState(&.{"SELECT a, l FROM tidcol"});
+}
+
 pub fn main() !void {
     try generatedAndRouting();
     try addComputedColumns();
@@ -1820,5 +1831,6 @@ pub fn main() !void {
     try partitionedKeysAdded();
     try addColumnSerialAndKeys();
     try round16Partitions();
+    try round17Ddl();
     std.debug.print("contract-sql-ddl-alter: {d} assertions, {d} records replayed\n", .{ assertions, records_applied });
 }
