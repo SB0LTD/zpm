@@ -58,7 +58,7 @@ fn render(target: *DB, result: *const DB.Result) ![]const u8 {
                 text_buffer[at] = '|';
                 at += 1;
             }
-            const cell = &result.rows[row].cells[column];
+            const cell = &result.row(row)[column];
             // regclass / regprocedure and other OID columns print as names.
             var nominal_buffer: [512]u8 = undefined;
             const nominal = if (cell.* == .null_value) null else try result.formatNominalTextIn(column, cell, session, &nominal_buffer);

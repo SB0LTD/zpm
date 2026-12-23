@@ -391,13 +391,13 @@ fn storeValues() !void {
     try connection.execute("CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT)", &out);
     try connection.execute("INSERT INTO docs VALUES (1, repeat('x', 5000))", &out);
     try connection.execute("SELECT length(body), body = repeat('x', 5000) FROM docs", &out);
-    try check(out.row_count == 1 and out.rows[0].cells[0].integer == 5000 and out.rows[0].cells[1].boolean);
+    try check(out.row_count == 1 and out.row(0)[0].integer == 5000 and out.row(0)[1].boolean);
     try connection.execute("UPDATE docs SET body = body || repeat('y', 3000) WHERE id = 1", &out);
     try connection.execute("SELECT length(body) FROM docs", &out);
-    try check(out.rows[0].cells[0].integer == 8000);
+    try check(out.row(0)[0].integer == 8000);
     const own = "SELECT length(query), state FROM pg_stat_activity";
     try connection.execute(own, &out);
-    try check(out.row_count == 1 and out.rows[0].cells[0].integer == own.len);
+    try check(out.row_count == 1 and out.row(0)[0].integer == own.len);
 
     // Without bound value memory the statement's own workspace value region
     // still carries the full text.
@@ -405,7 +405,7 @@ fn storeValues() !void {
     var other: Store.Connection = .{ .store = &plain, .id = 1 };
     var small: DB.Result = .{};
     try other.execute(own, &small);
-    try check(small.row_count == 1 and small.rows[0].cells[0].integer == own.len);
+    try check(small.row_count == 1 and small.row(0)[0].integer == own.len);
 }
 
 pub fn main(init: std.process.Init) !void {

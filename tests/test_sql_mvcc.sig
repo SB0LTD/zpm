@@ -35,7 +35,7 @@ fn rows(slot: u16, source: []const u8) !usize {
 fn value(slot: u16, source: []const u8) !i64 {
     const result = try run(slot, source);
     try check(result.row_count == 1);
-    return result.rows[0].cells[0].integer;
+    return result.row(0)[0].integer;
 }
 
 fn parks(slot: u16, source: []const u8) !void {

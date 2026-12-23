@@ -48,7 +48,7 @@ fn render(result: *const DB.Result) ![]const u8 {
                 text_buffer[at] = '|';
                 at += 1;
             }
-            const cell = &result.rows[row].cells[column];
+            const cell = &result.row(row)[column];
             const text = if (cell.* == .null_value) "NULL" else try DB.Io.format(cell, false, DB.Result.default_session, &cell_buffer);
             @memcpy(text_buffer[at..][0..text.len], text);
             at += text.len;
@@ -620,8 +620,9 @@ fn constraintCommands() !void {
     const version_at = (std.mem.indexOf(u8, valid, &[_]u8{ 3, 'n', 'v', 't', 7, 0 }) orelse return error.DefinitionVersionNotFound) + 4;
     @memcpy(crafted[0..used], valid);
     // Version 8 is the ddl-alter lane's column-extension format (wave 5)
-    // and 9 the domains lane's enum columns (wave 6).
-    crafted[version_at] = 10;
+    // and 9 the domains lane's enum columns (wave 6); 10 is the wide
+    // (16-bit column and count) format.
+    crafted[version_at] = 11;
     try check(replica.applyChangeRecord(crafted[0..used], &scratch) == error.UnsupportedLogVersion);
     const unique_at = (std.mem.indexOf(u8, valid, &[_]u8{ 2, 9, 'n', 'v', 't', '_', 'b', '_', 'k', 'e', 'y' }) orelse return error.ConstraintNotFound) + 11;
     @memcpy(crafted[0..used], valid);

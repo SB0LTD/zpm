@@ -52,7 +52,7 @@ fn render(result: *const DB.Result) ![]const u8 {
                 text_buffer[at] = '|';
                 at += 1;
             }
-            const cell = &result.rows[row].cells[column];
+            const cell = &result.row(row)[column];
             const text = if (cell.* == .null_value) "NULL" else try DB.Io.format(cell, false, session, &cell_buffer);
             @memcpy(text_buffer[at..][0..text.len], text);
             at += text.len;
@@ -86,7 +86,7 @@ fn typeOid(name: []const u8) !u32 {
     var result: DB.Result = .{};
     try db.execute(try std.fmt.bufPrint(&text, "SELECT oid FROM pg_type WHERE typname = '{s}'", .{name}), &result);
     try check(result.row_count == 1);
-    return @intCast(result.rows[0].cells[0].integer);
+    return @intCast(result.row(0)[0].integer);
 }
 
 /// A result column's type OID as the wire reports it (a composite

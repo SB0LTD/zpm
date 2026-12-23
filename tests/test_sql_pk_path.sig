@@ -138,7 +138,7 @@ pub fn main() !void {
             @memcpy(buffer[0..scan.len], scan);
             try context.prepare(&db, buffer[0..scan.len], snap());
             try context.run(&result);
-            try check(result.row_count == 1 and result.rows[0].cells[0].integer == 410);
+            try check(result.row_count == 1 and result.row(0)[0].integer == 410);
         }
         try check(context.prepare_count - prepared_before == 1);
         try check(context.plan_reuses - reused_before == 2);
@@ -148,7 +148,7 @@ pub fn main() !void {
         try context.prepare(&db, "SELECT COUNT(*) FROM t WHERE grp = 4", snap());
         try check(context.prepare_count - prepared_before == 3);
         try context.run(&result);
-        try check(result.rows[0].cells[0].integer == 410);
+        try check(result.row(0)[0].integer == 410);
         // Describe-only binding takes the workspace: nothing is retained.
         try context.describe(&db, scan, snap(), &result);
         try context.prepare(&db, scan, snap());

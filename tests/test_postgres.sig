@@ -539,7 +539,7 @@ fn returningOnce() !void {
     count.string("SELECT COUNT(*) FROM notes");
     const counted = try countingSend(s, db, count);
     try tags(counted, "TDCZ");
-    try check(s.result.rows[0].cells[0].integer == 1);
+    try check(s.result.row(0)[0].integer == 1);
 }
 fn normal() !void {
     const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
@@ -562,7 +562,7 @@ fn normal() !void {
     try tags(duplicate, "EZ");
     try state(duplicate, "23505");
     try tags(try query(s, db, "SELECT body FROM notes"), "TDCZ");
-    try check(equal(s.result.rows[0].cells[0].text.slice(), "hello"));
+    try check(equal(s.result.row(0)[0].text.slice(), "hello"));
     const missing = try query(s, db, "SELECT * FROM missing");
     try state(missing, "42P01");
     try tags(try query(s, db, "BEGIN"), "CZ");
@@ -609,7 +609,7 @@ fn extended() !void {
     // INTEGER is int4 on the PostgreSQL path whatever integer_bits says.
     try check(u32be(row.body[2..6]) == 4 and equal(row.body[6..10], "\x00\x00\x00\x2a"));
     try check(equal(row.body[10..], "\x00\x00\x00\x0a" ++ "a'b; -- $1" ++ "\x00\x00\x00\x01\x01"));
-    try check(equal(s.result.rows[0].cells[1].text.slice(), "a'b; -- $1"));
+    try check(equal(s.result.row(0)[1].text.slice(), "a'b; -- $1"));
     try sync(s, db);
     try tags(try close(s, db, 'S', "insert"), "3");
     try tags(try parse(s, db, "null", "INSERT INTO notes VALUES ($1,$2,$3)", &.{ 20, 25, 16 }), "1");
@@ -663,7 +663,7 @@ fn parameterLexicalRegions() !void {
         const bound=try portalText(s);
         try check(std.mem.indexOf(u8,bound,"/*")!=null or std.mem.indexOf(u8,bound,"--")!=null);
         try tags(try execute(s, db, "", 0), "DC");
-        try check(s.result.rows[0].cells[0].integer == (if(std.mem.indexOf(u8,source," + ")!=null) @as(i64,14) else @as(i64,7)));
+        try check(s.result.row(0)[0].integer == (if(std.mem.indexOf(u8,source," + ")!=null) @as(i64,14) else @as(i64,7)));
         try sync(s, db);
     }
     // Nested depth is bounded by input length, without a separate nesting grant.
@@ -682,15 +682,15 @@ fn parameterLexicalRegions() !void {
             try check(equal(bound[0..at],template[0..at]));
             try check(equal(bound[at..],"7::int"));
             try tags(try execute(s,db,"",0),"DC");
-            try check(s.result.rows[0].cells[0].integer==7);
+            try check(s.result.row(0)[0].integer==7);
             try sync(s,db);
         }
     }
     try tags(try parse(s,db,"","SELECT 'it''s $32', $1::int AS \"out$31\"",&.{23}),"1");
     try tags(try bind(s,db,"","",&.{"7"},0,0),"2");
     try tags(try execute(s,db,"",0),"DC");
-    try check(equal(s.result.rows[0].cells[0].text.slice(),"it's $32"));
-    try check(s.result.rows[0].cells[1].integer==7);
+    try check(equal(s.result.row(0)[0].text.slice(),"it's $32"));
+    try check(s.result.row(0)[1].integer==7);
     try sync(s,db);
     // Identifier dollars and quoted regions are not parameter references.
     try tags(try query(s,db,"CREATE TABLE lex (a$2 INT, v INT)"),"CZ");
@@ -698,7 +698,7 @@ fn parameterLexicalRegions() !void {
     try tags(try parse(s,db,"","SELECT a$2 FROM lex WHERE a$2=$1 /* v=$32 */",&.{23}),"1");
     try tags(try bind(s,db,"","",&.{"7"},0,0),"2");
     try tags(try execute(s,db,"",0),"DC");
-    try check(s.result.rows[0].cells[0].integer==7);
+    try check(s.result.row(0)[0].integer==7);
     try sync(s,db);
     // OID-0 inference must skip an entire nested comment, including FROM and values.
     try tags(try parse(s,db,"","/* FROM missing $32 */ UPDATE lex SET v=$1 WHERE a$2=$2",&.{}),"1");
@@ -707,7 +707,7 @@ fn parameterLexicalRegions() !void {
     try commandText(try execute(s,db,"",0),"UPDATE 1");
     try sync(s,db);
     try tags(try query(s,db,"SELECT v FROM lex"),"TDCZ");
-    try check(s.result.rows[0].cells[0].integer == -5);
+    try check(s.result.row(0)[0].integer == -5);
     // exec_parse_message drops the unnamed statement before parsing: after
     // a lexical failure there is none (native 18.7: 26000).
     try tags(try parse(s,db,"","SELECT $1::int",&.{23}),"1");
@@ -728,7 +728,7 @@ fn parameterConstantSelect() !void {
     try tags(try parse(s, db, "", "SELECT $1::json -> $2, $3::jsonb || $4::jsonb", &.{}), "1");
     try tags(try bind(s, db, "", "", &.{ "{\"x\":2.50}", "x", "{\"a\":1}", "{\"b\":2}" }, 0, 0), "2");
     try tags(try execute(s, db, "", 0), "DC");
-    try check(equal(s.result.rows[0].cells[0].text.slice(), "2.50"));
+    try check(equal(s.result.row(0)[0].text.slice(), "2.50"));
     try check(s.result.column_types[0]==.json and s.result.column_types[1]==.jsonb);
     try sync(s, db);
 }
@@ -751,7 +751,7 @@ fn inference() !void {
     try tags(try parse(s, db, "where", "SELECT * FROM t WHERE body = $1 AND id = $2", &.{}), "1");
     try tags(try bind(s, db, "", "where", &.{ "123", "7" }, 0, 0), "2");
     try tags(try execute(s, db, "", 0), "DC");
-    try check(equal(s.result.rows[0].cells[1].text.slice(), "123"));
+    try check(equal(s.result.row(0)[1].text.slice(), "123"));
     try sync(s, db);
     try tags(try parse(s, db, "update", "UPDATE t SET body = $1 WHERE id = $2", &.{}), "1");
     try tags(try bind(s, db, "", "update", &.{ "456", "7" }, 0, 0), "2");
@@ -762,7 +762,7 @@ fn inference() !void {
     try tags(try execute(s, db, "", 0), "C");
     try sync(s, db);
     try tags(try query(s, db, "SELECT body FROM t ORDER BY id"), "TDDCZ");
-    try check(equal(s.result.rows[0].cells[0].text.slice(), "456") and equal(s.result.rows[1].cells[0].text.slice(), "999"));
+    try check(equal(s.result.row(0)[0].text.slice(), "456") and equal(s.result.row(1)[0].text.slice(), "999"));
     _ = try query(s, db, "CREATE SCHEMA \"Archive Names\"");
     _ = try query(s, db, "CREATE TABLE \"Archive Names\".\"Records\" (id INTEGER PRIMARY KEY, \"short\"\"note\" TEXT)");
     try tags(try parse(s, db, "scoped", "INSERT INTO \"Archive Names\".\"Records\" VALUES ($1,$2)", &.{}), "1");
@@ -770,7 +770,7 @@ fn inference() !void {
     try tags(try execute(s, db, "", 0), "C");
     try sync(s, db);
     try tags(try query(s, db, "SELECT \"short\"\"note\" FROM \"Archive Names\".\"Records\""), "TDCZ");
-    try check(equal(s.result.rows[0].cells[0].text.slice(), "archived"));
+    try check(equal(s.result.row(0)[0].text.slice(), "archived"));
 }
 /// The unnamed portal's SQL after Bind: the statement with parameters spliced.
 fn portalText(s: *Session) ![]const u8 {
@@ -788,7 +788,7 @@ fn boundCommand(s: *Session, db: *DB, source: []const u8, oids: []const u32, val
 }
 fn columnValues(s: *Session, db: *DB, source: []const u8, wanted: [3]i64) !void {
     try tags(try query(s, db, source), "TDDDCZ");
-    for (wanted, 0..) |value, i| try check(s.result.rows[i].cells[0].integer == value);
+    for (wanted, 0..) |value, i| try check(s.result.row(i)[0].integer == value);
 }
 /// NET-01: a bound integer is spliced as a self-contained token sequence. A
 /// negative value after `-` must not open a `--` comment that drops the rest
@@ -831,28 +831,28 @@ fn negativeParameters() !void {
     try tags(try parse(s, db, "", "SELECT $1-$2", &.{ 23, 23 }), "1");
     try tags(try bind(s, db, "", "", &.{ "10", "-3" }, 0, 0), "2");
     try tags(try execute(s, db, "", 0), "DC");
-    try check(s.result.rows[0].cells[0].integer == 13);
+    try check(s.result.row(0)[0].integer == 13);
     try sync(s, db);
     try tags(try parse(s, db, "", "SELECT $1-$2", &.{ 20, 20 }), "1");
     try tags(try bind(s, db, "", "", &.{ "\x00\x00\x00\x00\x00\x00\x00\x0a", "\xff\xff\xff\xff\xff\xff\xff\xfd" }, 1, 0), "2");
     try tags(try execute(s, db, "", 0), "DC");
-    try check(s.result.rows[0].cells[0].integer == 13);
+    try check(s.result.row(0)[0].integer == 13);
     try sync(s, db);
     // A cast applies to the whole value: (-5)::text is '-5'.
     try tags(try parse(s, db, "", "SELECT $1::text", &.{23}), "1");
     try tags(try bind(s, db, "", "", &.{"-5"}, 0, 0), "2");
     try tags(try execute(s, db, "", 0), "DC");
-    try check(equal(s.result.rows[0].cells[0].text.slice(), "-5"));
+    try check(equal(s.result.row(0)[0].text.slice(), "-5"));
     try sync(s, db);
     // LIMIT/OFFSET accept only an integer token: non-negative values stay bare.
     try tags(try parse(s, db, "", "SELECT id FROM a ORDER BY id LIMIT $1 OFFSET $2", &.{ 23, 20 }), "1");
     try tags(try bind(s, db, "", "", &.{ "2", "1" }, 0, 0), "2");
     try tags(try execute(s, db, "", 0), "DDC");
-    try check(s.result.rows[0].cells[0].integer == 2 and s.result.rows[1].cells[0].integer == 3);
+    try check(s.result.row(0)[0].integer == 2 and s.result.row(1)[0].integer == 3);
     try sync(s, db);
     try tags(try bind(s, db, "", "", &.{ "\x00\x00\x00\x01", "\x00\x00\x00\x00\x00\x00\x00\x00" }, 1, 0), "2");
     try tags(try execute(s, db, "", 0), "DC");
-    try check(s.result.rows[0].cells[0].integer == 1);
+    try check(s.result.row(0)[0].integer == 1);
     try sync(s, db);
     // The spliced text: a negative is parenthesized, and a value is spaced
     // from any neighbor it would otherwise merge with into one token.
@@ -900,9 +900,9 @@ fn splicedParameterValues() !void {
         const values = [_]?[]const u8{value};
         try tags(try bind(s, db, "", "", &values, format, 0), "2");
         try tags(try execute(s, db, "", 0), "DC");
-        const cell = s.result.rows[0].cells[0];
+        const cell = s.result.row(0)[0];
         try check(cell == .integer and cell.integer == std.math.minInt(i64));
-        try check(equal(s.result.rows[0].cells[1].text.slice(), "-9223372036854775808"));
+        try check(equal(s.result.row(0)[1].text.slice(), "-9223372036854775808"));
         try check(equal(try portalText(s), "SELECT (-9223372036854775808), (-9223372036854775808)::text"));
         try sync(s, db);
     }
@@ -911,10 +911,10 @@ fn splicedParameterValues() !void {
     try tags(try bind(s, db, "", "", &.{ "-5", "-3" }, 0, 0), "2");
     try tags(try execute(s, db, "", 0), "DC");
     try check(equal(try portalText(s), "SELECT (-5)-(-3), -(-5), (-5) % 3, (-3)*-(-5)"));
-    try check(s.result.rows[0].cells[0].integer == -2);
-    try check(s.result.rows[0].cells[1].integer == 5);
-    try check(s.result.rows[0].cells[2].integer == -2);
-    try check(s.result.rows[0].cells[3].integer == -15);
+    try check(s.result.row(0)[0].integer == -2);
+    try check(s.result.row(0)[1].integer == 5);
+    try check(s.result.row(0)[2].integer == -2);
+    try check(s.result.row(0)[3].integer == -15);
     try sync(s, db);
     // R3: text carrying quote and comment metacharacters changes exactly one
     // row and round-trips byte for byte.
@@ -926,9 +926,9 @@ fn splicedParameterValues() !void {
         try commandText(try execute(s, db, "", 0), "UPDATE 1");
         try sync(s, db);
         try tags(try query(s, db, "SELECT t FROM a ORDER BY id"), "TDDDCZ");
-        try check(equal(s.result.rows[0].cells[0].text.slice(), "x"));
-        try check(equal(s.result.rows[1].cells[0].text.slice(), text));
-        try check(equal(s.result.rows[2].cells[0].text.slice(), "z"));
+        try check(equal(s.result.row(0)[0].text.slice(), "x"));
+        try check(equal(s.result.row(1)[0].text.slice(), text));
+        try check(equal(s.result.row(2)[0].text.slice(), "z"));
     }
     // R4: OID 0 inferred as int8 from `big = $1`, text then binary, `w-$1`.
     try tags(try parse(s, db, "", "UPDATE b SET big = $1, w = w-$1 WHERE id = $2", &.{}), "1");
@@ -942,20 +942,20 @@ fn splicedParameterValues() !void {
     try commandText(try execute(s, db, "", 0), "UPDATE 1");
     try sync(s, db);
     try tags(try query(s, db, "SELECT big, w FROM b ORDER BY id"), "TDDCZ");
-    try check(s.result.rows[0].cells[0].integer == 0 and s.result.rows[0].cells[1].integer == 0);
-    try check(s.result.rows[1].cells[0].integer == -5 and s.result.rows[1].cells[1].integer == 10);
+    try check(s.result.row(0)[0].integer == 0 and s.result.row(0)[1].integer == 0);
+    try check(s.result.row(1)[0].integer == -5 and s.result.row(1)[1].integer == 10);
     // R5: parenthesized negatives inside IN lists and BETWEEN.
     _ = try query(s, db, "UPDATE a SET v = -7 WHERE id = 3");
     try tags(try parse(s, db, "", "SELECT id FROM a WHERE v IN ($1, $2) AND v BETWEEN $3 AND $4", &.{ 23, 23, 23, 23 }), "1");
     try tags(try bind(s, db, "", "", &.{ "-7", "-8", "-10", "-5" }, 0, 0), "2");
     try tags(try execute(s, db, "", 0), "DC");
-    try check(s.result.rows[0].cells[0].integer == 3);
+    try check(s.result.row(0)[0].integer == 3);
     try sync(s, db);
     // R6: NULL after `-` stays a NULL operand.
     try tags(try parse(s, db, "", "SELECT 1-$1", &.{23}), "1");
     try tags(try bind(s, db, "", "", &.{null}, 0, 0), "2");
     try tags(try execute(s, db, "", 0), "DC");
-    try check(s.result.rows[0].cells[0] == .null_value);
+    try check(s.result.row(0)[0] == .null_value);
     try sync(s, db);
     // R7: parentheses push a near-limit template past the old 64 KiB
     // portal buffer; the session heap (U-03) holds it now.
@@ -1014,7 +1014,7 @@ fn negativeCounts() !void {
         const values = [_]?[]const u8{value};
         try tags(try bind(s, db, "", "", &values, format, 0), "2");
         try tags(try execute(s, db, "", 0), "DC");
-        try check(s.result.row_count == 1 and s.result.rows[0].cells[0].integer == 1);
+        try check(s.result.row_count == 1 and s.result.row(0)[0].integer == 1);
         try sync(s, db);
     }
 }
@@ -1054,7 +1054,7 @@ fn statementLifecycle() !void {
     for ([_][]const u8{ "a", "A", "a", "a" }, [_]i64{ 11, 22, 11, 11 }) |name, want| {
         try tags(try bind(s, db, "", name, &.{}, 0, 0), "2");
         try tags(try execute(s, db, "", 0), "DC");
-        try check(s.result.rows[0].cells[0].integer == want);
+        try check(s.result.row(0)[0].integer == want);
         try sync(s, db);
     }
     try tags(try close(s, db, 'S', "a"), "3");
@@ -1064,7 +1064,7 @@ fn statementLifecycle() !void {
     try tags(try parse(s, db, "a", "SELECT 44", &.{}), "1");
     try tags(try bind(s, db, "", "a", &.{}, 0, 0), "2");
     try tags(try execute(s, db, "", 0), "DC");
-    try check(s.result.rows[0].cells[0].integer == 44);
+    try check(s.result.row(0)[0].integer == 44);
     try sync(s, db);
 }
 fn malformed() !void {
@@ -1283,6 +1283,7 @@ fn routedStartupContracts() !void {
     const denied = try wrong.handle(&db, proof.slice(), &output);
     try check(denied.close and db.calls == 0);
     try state(output[0..denied.written], "28P01");
+    try check(equal(wrong.loginUser(), "wrong"));
 
     const trusted = &struct { var static_fixture: RoutedSession = undefined; }.static_fixture;
     trusted.* = .{};
@@ -1371,6 +1372,9 @@ fn channelBindingContracts() !void {
     const rejected = try session.handle(db, initial.slice(), &output);
     try check(rejected.close and session.authentication.?.state == .failed);
     try state(output[0..rejected.written], "28P01");
+    // The login a server logs for the failure: the StartupMessage user, and
+    // the database defaulting to it (no secrets are kept).
+    try check(equal(session.loginUser(), "user") and equal(session.loginDatabase(), "user"));
 }
 
 fn authenticationContracts() !void {
@@ -1707,7 +1711,7 @@ fn detachedPrimaryKeys() !void {
     try tags(store_output[0..(try storeSend(s, db, p)).written], "DC");
     db.read_context = null;
     db.running_statement = false;
-    try check(s.result.row_count == 1 and s.result.rows[0].cells[0].integer == 7);
+    try check(s.result.row_count == 1 and s.result.row(0)[0].integer == 7);
 
     try tags(store_output[0..(try storeSend(s, db, sync_packet)).written], "Z");
     const fused_bind = &struct { var static_fixture: Packet = undefined; }.static_fixture;
@@ -1868,7 +1872,7 @@ fn nativeCommandCompletions(extended_query: bool) !void {
     try completedStoreCommand(session, db, merge_source ++
         "WHEN MATCHED THEN DO NOTHING WHEN NOT MATCHED THEN DO NOTHING", "MERGE 0", extended_query);
     try tags(try storeQuery(session, db, "SELECT id,value FROM completion_dst ORDER BY id"), "TDDCZ");
-    try check(session.result.row_count == 2 and session.result.rows[0].cells[1].integer == 11 and session.result.rows[1].cells[1].integer == 33);
+    try check(session.result.row_count == 2 and session.result.row(0)[1].integer == 11 and session.result.row(1)[1].integer == 33);
 }
 
 /// SCRAM proof and committed catalog policy both precede readiness. The
@@ -1910,26 +1914,35 @@ fn roleAuthenticationContracts() !void {
         const bytes = store_output[0..reply.written];
         if (index != denied.len - 1) {
             try check(reply.close and session.authentication.?.state == .failed);
-            try state(bytes, "28P01");
-            try tags(bytes, "E");
+            if (index == 0) {
+                // No such role: the password exchange fails.
+                try state(bytes, "28P01");
+                try tags(bytes, "E");
+            } else {
+                // InitializeSessionUserId after AuthenticationOk: NOLOGIN
+                // (28000), then CONNECTION LIMIT 0 (53300).
+                try tags(bytes, "RRE");
+                try check(std.mem.indexOf(u8, bytes, if (index == 1) "C28000\x00" else "C53300\x00") != null);
+                try check(std.mem.indexOf(u8, bytes, if (index == 1) "role \"wire_reader\" is not permitted to log in" else "too many connections for role \"wire_reader\"") != null);
+            }
             continue;
         }
         try check(!reply.close and session.authentication.?.state == .complete);
         try tags(bytes, "RRSSSSSSSSSKZ");
         try check(!conn.detachedReadEligible());
         try tags(try storeQuery(session, conn, "SELECT current_user,session_user"), "TDCZ");
-        try check(equal(session.result.rows[0].cells[0].text.slice(), username));
-        try check(equal(session.result.rows[0].cells[1].text.slice(), username));
+        try check(equal(session.result.row(0)[0].text.slice(), username));
+        try check(equal(session.result.row(0)[1].text.slice(), username));
         try state(try storeQuery(session, conn, "SELECT id FROM auth_rows"), "42501");
         try state(try storeQuery(session, conn, "SET ROLE ramsql"), "42501");
         try admin.execute("GRANT SELECT ON auth_rows TO wire_reader", &result);
         try tags(try storeQuery(session, conn, "SELECT id FROM auth_rows"), "TDCZ");
-        try check(session.result.rows[0].cells[0].integer == 7);
+        try check(session.result.row(0)[0].integer == 7);
         try state(try storeQuery(session, conn, "INSERT INTO auth_rows VALUES (8)"), "42501");
         try admin.execute("REVOKE SELECT ON auth_rows FROM wire_reader", &result);
         try state(try storeQuery(session, conn, "SELECT id FROM auth_rows"), "42501");
         try tags(try storeQuery(session, conn, "SELECT current_user"), "TDCZ");
-        try check(equal(session.result.rows[0].cells[0].text.slice(), username));
+        try check(equal(session.result.row(0)[0].text.slice(), username));
     }
     // CONNECT on the database (privileges lane, wave 6): without it the
     // authenticated login ends with AuthenticationOk and FATAL 42501, as
@@ -2001,8 +2014,8 @@ fn multiRoleAuthenticationContracts() !void {
         try check(!reply.close and session.authentication.?.state == .complete);
         try tags(store_output[0..reply.written], "RRSSSSSSSSSKZ");
         try tags(try storeQuery(session, conn, "SELECT current_user,session_user"), "TDCZ");
-        try check(equal(session.result.rows[0].cells[0].text.slice(), verifier.identity()));
-        try check(equal(session.result.rows[0].cells[1].text.slice(), verifier.identity()));
+        try check(equal(session.result.row(0)[0].text.slice(), verifier.identity()));
+        try check(equal(session.result.row(0)[1].text.slice(), verifier.identity()));
         const read = try storeQuery(session, conn, "SELECT id FROM auth_rows");
         if (index == 0) try tags(read, "TDCZ") else try state(read, "42501");
     }
@@ -2027,6 +2040,13 @@ fn multiRoleAuthenticationContracts() !void {
         const reply = try storeSend(session, conn, final);
         const bytes = store_output[0..reply.written];
         try check(reply.close and session.authentication.?.state == .failed);
+        if (index == 2) {
+            // The right password for a NOLOGIN role: AuthenticationOk, then
+            // FATAL 28000 (PostgreSQL's InitializeSessionUserId).
+            try tags(bytes, "RRE");
+            try check(std.mem.indexOf(u8, bytes, "role \"WireOther\" is not permitted to log in") != null);
+            continue;
+        }
         try state(bytes, "28P01");
         try tags(bytes, "E");
         if (index == 0) {
@@ -2040,6 +2060,174 @@ fn multiRoleAuthenticationContracts() !void {
     if (invalid.configureRoleCredentials(&credentials, "short")) |_| return error.InvalidNonceAccepted else |err| try check(err == error.InvalidNonce);
     const closed = try invalid.handle(admin, "", &store_output);
     try check(closed.close and closed.written == 0);
+}
+
+/// Catalog-stored role passwords (configureCatalogPasswords): a role whose
+/// rolpassword is a SCRAM secret authenticates with it, other roles keep
+/// the configured credentials; VALID UNTIL, md5 secrets, NOLOGIN and
+/// CONNECTION LIMIT behave as PostgreSQL 18 with scram-sha-256.
+var catalog_now: ?i64 = null;
+fn catalogClock() ?i64 {
+    return catalog_now;
+}
+var catalog_sessions: usize = 0;
+fn catalogSessions(_: *const Store, _: u32) usize {
+    return catalog_sessions;
+}
+var catalog_entropy: u8 = 0;
+fn catalogEntropy(out: []u8) bool {
+    for (out) |*byte| {
+        catalog_entropy +%= 1;
+        byte.* = catalog_entropy;
+    }
+    return true;
+}
+
+/// The SCRAM client's final message for `password` and a server-first message.
+var client_final: [256]u8 = undefined;
+fn clientFinal(password: []const u8, server_first: []const u8) ![]const u8 {
+    const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
+    const Sha256 = std.crypto.hash.sha2.Sha256;
+    const b64 = std.base64.standard;
+    var parts = std.mem.splitScalar(u8, server_first, ',');
+    const nonce = (parts.next() orelse return error.BadChallenge)[2..];
+    const salt_text = (parts.next() orelse return error.BadChallenge)[2..];
+    const rounds = try std.fmt.parseInt(u32, (parts.next() orelse return error.BadChallenge)[2..], 10);
+    var salt: [64]u8 = undefined;
+    const salt_len = try b64.Decoder.calcSizeForSlice(salt_text);
+    try b64.Decoder.decode(salt[0..salt_len], salt_text);
+    var salted: [32]u8 = undefined;
+    try std.crypto.pwhash.pbkdf2(&salted, password, salt[0..salt_len], rounds, Hmac);
+    var client_key: [32]u8 = undefined;
+    Hmac.create(&client_key, "Client Key", &salted);
+    var stored_key: [32]u8 = undefined;
+    Sha256.hash(&client_key, &stored_key, .{});
+    var without_proof: [160]u8 = undefined;
+    const final_bare = try std.fmt.bufPrint(&without_proof, "c=biws,r={s}", .{nonce});
+    var message: [512]u8 = undefined;
+    const auth_message = try std.fmt.bufPrint(&message, "{s},{s},{s}", .{ scram_first[3..], server_first, final_bare });
+    var signature: [32]u8 = undefined;
+    Hmac.create(&signature, auth_message, &stored_key);
+    var proof: [32]u8 = undefined;
+    for (&proof, client_key, signature) |*out, a, b| out.* = a ^ b;
+    var encoded: [44]u8 = undefined;
+    return std.fmt.bufPrint(&client_final, "{s},p={s}", .{ final_bare, b64.Encoder.encode(&encoded, &proof) });
+}
+
+var catalog_setting: [64]u8 = undefined;
+var catalog_setting_len: usize = 0;
+
+/// One role login with the configured credentials (and the catalog when
+/// `catalog`): "ok" after a complete login, else the refusal bytes.
+fn catalogLogin(store: *Store, credentials: *const scram.Credentials, catalog: bool, user: []const u8, password: []const u8) ![]const u8 {
+    const conn = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    conn.* = .{ .store = store, .id = 2 };
+    defer conn.disconnect();
+    const session = &struct { var static_fixture: StoreSession = undefined; }.static_fixture;
+    session.* = .{};
+    try session.configureRoleCredentials(credentials, scram_nonce);
+    if (catalog) try session.configureCatalogPasswords();
+    try authStartup(session, conn, user);
+    const final = &struct { var static_fixture: Packet = undefined; }.static_fixture;
+    final.* = Packet.init('p');
+    final.append(try clientFinal(password, try authChallenge(session, conn)));
+    const reply = try storeSend(session, conn, final);
+    if (!reply.close) {
+        try check(session.authentication.?.state == .complete);
+        try tags(try storeQuery(session, conn, "SELECT session_user"), "TDCZ");
+        try check(equal(session.result.row(0)[0].text.slice(), user));
+        try tags(try storeQuery(session, conn, "SHOW search_path"), "TDCZ");
+        const value = session.result.row(0)[0].text.slice();
+        @memcpy(catalog_setting[0..value.len], value);
+        catalog_setting_len = value.len;
+        return "ok";
+    }
+    try check(session.authentication.?.state == .failed);
+    return store_output[0..reply.written];
+}
+
+fn catalogPasswordContracts() !void {
+    const other_verifier = "SCRAM-SHA-256$4096:MDEyMzQ1Njc4OWFiY2RlZg==$GMpbT//rWKObQbSawPqvfUW4OmH321xfwSWfNehMw/Y=:5IIYX4OfSJA40uDIkR6wxPZaiTGxtpp9DmOzzZ+mWvU=";
+    // The configured credentials know only wire_file, with the RFC 7677
+    // password "pencil".
+    const verifiers = [_]scram.Verifier{
+        try scram.Verifier.parse("wire_file", scram_verifier),
+        try scram.Verifier.parse("wire_other", other_verifier),
+    };
+    const credentials = try scram.Credentials.init(&verifiers, @splat(0x5a));
+    const store = &struct { var static_fixture: Store = undefined; }.static_fixture;
+    store.* = .{};
+    catalog_now = 820_540_800_000_000; // 2026-01-01 in PostgreSQL microseconds
+    store.wall_clock = &catalogClock;
+    store.entropy = &catalogEntropy;
+    const admin = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    admin.* = .{ .store = store, .id = 1 };
+    defer admin.disconnect();
+    var result: Raw.Result = .{};
+    try admin.execute("CREATE ROLE wire_sql LOGIN PASSWORD 'sql-pass'", &result);
+    try admin.execute("CREATE ROLE wire_file LOGIN", &result);
+    try admin.execute("ALTER ROLE wire_sql SET search_path = 'catalog_path'", &result);
+
+    // The SQL-set password; the credentials for a role without one.
+    try check(equal(try catalogLogin(store, &credentials, true, "wire_sql", "sql-pass"), "ok"));
+    try check(equal(catalog_setting[0..catalog_setting_len], "catalog_path"));
+    var bytes = try catalogLogin(store, &credentials, true, "wire_sql", "pencil");
+    try tags(bytes, "E");
+    try state(bytes, "28P01");
+    try check(equal(try catalogLogin(store, &credentials, true, "wire_file", "pencil"), "ok"));
+    // Without configureCatalogPasswords the catalog is not consulted.
+    bytes = try catalogLogin(store, &credentials, false, "wire_sql", "sql-pass");
+    try state(bytes, "28P01");
+    // A SQL-set password replaces the configured one.
+    try admin.execute("ALTER ROLE wire_file PASSWORD 'file-now-sql'", &result);
+    try check(equal(try catalogLogin(store, &credentials, true, "wire_file", "file-now-sql"), "ok"));
+    try state(try catalogLogin(store, &credentials, true, "wire_file", "pencil"), "28P01");
+    // VALID UNTIL: the future is accepted; the past, or no clock, fails like a wrong password.
+    try admin.execute("ALTER ROLE wire_sql VALID UNTIL '2100-01-01 00:00:00+00'", &result);
+    try check(equal(try catalogLogin(store, &credentials, true, "wire_sql", "sql-pass"), "ok"));
+    try admin.execute("ALTER ROLE wire_sql VALID UNTIL '2001-01-01 00:00:00+00'", &result);
+    bytes = try catalogLogin(store, &credentials, true, "wire_sql", "sql-pass");
+    try tags(bytes, "E");
+    try state(bytes, "28P01");
+    try admin.execute("ALTER ROLE wire_sql VALID UNTIL '2100-01-01 00:00:00+00'", &result);
+    store.wall_clock = null;
+    try state(try catalogLogin(store, &credentials, true, "wire_sql", "sql-pass"), "28P01");
+    store.wall_clock = &catalogClock;
+    try admin.execute("ALTER ROLE wire_sql VALID UNTIL 'infinity'", &result);
+    try check(equal(try catalogLogin(store, &credentials, true, "wire_sql", "sql-pass"), "ok"));
+    // CONNECTION LIMIT counts the role's other sessions (role_sessions);
+    // without a counter a positive limit cannot be enforced and refuses.
+    try admin.execute("ALTER ROLE wire_sql CONNECTION LIMIT 2", &result);
+    bytes = try catalogLogin(store, &credentials, true, "wire_sql", "sql-pass");
+    try tags(bytes, "RRE");
+    try check(std.mem.indexOf(u8, bytes, "too many connections for role \"wire_sql\"") != null);
+    store.role_sessions = &catalogSessions;
+    catalog_sessions = 1;
+    try check(equal(try catalogLogin(store, &credentials, true, "wire_sql", "sql-pass"), "ok"));
+    catalog_sessions = 2;
+    bytes = try catalogLogin(store, &credentials, true, "wire_sql", "sql-pass");
+    try tags(bytes, "RRE");
+    try check(std.mem.indexOf(u8, bytes, "C53300") != null);
+    // Superusers are exempt.
+    try admin.execute("ALTER ROLE wire_sql SUPERUSER", &result);
+    try check(equal(try catalogLogin(store, &credentials, true, "wire_sql", "sql-pass"), "ok"));
+    try admin.execute("ALTER ROLE wire_sql NOSUPERUSER CONNECTION LIMIT -1", &result);
+    // NOLOGIN after the right password: AuthenticationOk, then FATAL 28000.
+    try admin.execute("ALTER ROLE wire_sql NOLOGIN", &result);
+    bytes = try catalogLogin(store, &credentials, true, "wire_sql", "sql-pass");
+    try tags(bytes, "RRE");
+    try check(std.mem.indexOf(u8, bytes, "role \"wire_sql\" is not permitted to log in") != null);
+    try admin.execute("ALTER ROLE wire_sql LOGIN", &result);
+    // An md5 rolpassword cannot answer SCRAM (the scram-sha-256 method).
+    try admin.execute("SET password_encryption = 'md5'", &result);
+    try admin.execute("ALTER ROLE wire_sql PASSWORD 'sql-pass'", &result);
+    try admin.execute("RESET password_encryption", &result);
+    try state(try catalogLogin(store, &credentials, true, "wire_sql", "sql-pass"), "28P01");
+    // Dropped: the stand-in verifier, then failure.
+    try admin.execute("DROP ROLE wire_sql", &result);
+    try state(try catalogLogin(store, &credentials, true, "wire_sql", "sql-pass"), "28P01");
+    store.role_sessions = null;
+    store.wall_clock = null;
 }
 
 // READ COMMITTED wire behavior over the real store: BackendKeyData,
@@ -2087,7 +2275,7 @@ fn storeContracts() !void {
     _ = try storeQuery(sa, a, "CREATE TABLE w (id INTEGER PRIMARY KEY, v INTEGER)");
     _ = try storeQuery(sa, a, "INSERT INTO w VALUES (1, 0)");
     try commandTag(try storeQuery(sa, a, "SHOW statement_timeout"), "SHOW");
-    try check(equal(sa.result.rows[0].cells[0].text.slice(), "1500ms"));
+    try check(equal(sa.result.row(0)[0].text.slice(), "1500ms"));
     try commandTag(try storeQuery(sa, a, "SET lock_timeout TO '2s'"), "SET");
     try commandTag(try storeQuery(sa, a, "RESET lock_timeout"), "RESET");
     // ParameterStatus: every reported setting at startup, then each changed
@@ -2163,21 +2351,21 @@ fn storeContracts() !void {
     try commandTag(try storeQuery(sa, a, "RELEASE SAVEPOINT s"), "RELEASE");
     try commandTag(try storeQuery(sa, a, "COMMIT"), "COMMIT");
     _ = try storeQuery(sa, a, "SELECT v FROM w");
-    try check(sa.result.rows[0].cells[0].integer == 0);
+    try check(sa.result.row(0)[0].integer == 0);
     try check(store.database.usage().pending_versions != 0);
     const sync_packet = &struct { var static_fixture: Packet = undefined; }.static_fixture;
     sync_packet.* = Packet.init('S');
     try tags(store_output[0..(try storeSend(sb, b, sync_packet)).written], "Z");
     try check(b.transactionStatus() == 'I');
     _ = try storeQuery(sa, a, "SELECT v FROM w");
-    try check(sa.result.rows[0].cells[0].integer == 2);
+    try check(sa.result.row(0)[0].integer == 2);
     // Transaction modes are engine state now (tx-session lane).
     try commandTag(try storeQuery(sa, a, "BEGIN ISOLATION LEVEL SERIALIZABLE"), "BEGIN");
     _ = try storeQuery(sa, a, "SHOW transaction_isolation");
-    try check(equal(sa.result.rows[0].cells[0].text.slice(), "serializable"));
+    try check(equal(sa.result.row(0)[0].text.slice(), "serializable"));
     try commandTag(try storeQuery(sa, a, "ROLLBACK"), "ROLLBACK");
     _ = try storeQuery(sa, a, "SHOW transaction_isolation");
-    try check(equal(sa.result.rows[0].cells[0].text.slice(), "read committed") and equal(sa.result.column_names[0].slice(), "transaction_isolation"));
+    try check(equal(sa.result.row(0)[0].text.slice(), "read committed") and equal(sa.result.column_names[0].slice(), "transaction_isolation"));
     const usage = store.database.usage();
     try check(usage.row_locks == 0 and usage.pending_versions == 0);
 }
@@ -2200,14 +2388,14 @@ fn vacuumContracts() !void {
     try store.database.beginModes(reader, .{ .isolation = .repeatable_read });
     var held: DB.Result = .{};
     try store.database.statement(reader, "SELECT v FROM upkeep.fact WHERE id=1", &held, .{});
-    try check(held.row_count == 1 and held.rows[0].cells[0].integer == 10);
+    try check(held.row_count == 1 and held.row(0)[0].integer == 10);
     try commandTag(try storeQuery(session, connection, "UPDATE upkeep.fact SET v=20 WHERE id=1"), "UPDATE 1");
     const before = store.database.tables[0].version_used;
     try check(before == 2);
     try commandTag(try storeQuery(session, connection, "VACUUM upkeep.fact"), "VACUUM");
     try check(store.database.tables[0].version_used == before);
     try store.database.statement(reader, "SELECT v FROM upkeep.fact WHERE id=1", &held, .{});
-    try check(held.row_count == 1 and held.rows[0].cells[0].integer == 10);
+    try check(held.row_count == 1 and held.row(0)[0].integer == 10);
     store.database.abort(reader);
 
     var record: [1024]u8 = undefined;
@@ -2215,7 +2403,7 @@ fn vacuumContracts() !void {
     try store.database.executeChanges("VACUUM upkeep.fact", &held, &record, &used, null, null);
     try check(used == 0 and held.command == .vacuum and store.database.tables[0].version_used == 1);
     _ = try storeQuery(session, connection, "SELECT v FROM upkeep.fact WHERE id=1");
-    try check(session.result.row_count == 1 and session.result.rows[0].cells[0].integer == 20);
+    try check(session.result.row_count == 1 and session.result.row(0)[0].integer == 20);
     try commandTag(try storeQuery(session, connection, "BEGIN READ ONLY"), "BEGIN");
     try state(try storeQuery(session, connection, "VACUUM upkeep.fact"), "25001");
     try commandTag(try storeQuery(session, connection, "ROLLBACK"), "ROLLBACK");
@@ -2260,7 +2448,7 @@ fn oversizedFrames() !void {
         if(remaining==0) try state(output[0..reply.written],"54000") else try check(reply.written==0);
     }
     _=try query(&oversized_session,&oversized_db,"SELECT 1");
-    try check(oversized_session.result.row_count==1 and oversized_session.result.rows[0].cells[0].integer==1);
+    try check(oversized_session.result.row_count==1 and oversized_session.result.row(0)[0].integer==1);
     var rejected:[256]u8=undefined;
     const used=try pg.connectionLimitError(&rejected);
     try state(rejected[0..used],"53300");
@@ -2375,21 +2563,21 @@ fn postgresVersionProfiles() !void {
         try check(equal(db.parameterValue(6, &buffer), profile_version.text()));
         for ([_][]const u8{ "SHOW server_version", "SELECT current_setting('server_version')" }) |source| {
             _ = try storeQuery(session, db, source);
-            try check(equal(session.result.rows[0].cells[0].text.slice(), profile_version.text()));
+            try check(equal(session.result.row(0)[0].text.slice(), profile_version.text()));
         }
         _ = try storeQuery(session, db, "SHOW server_version_num");
-        try check(equal(session.result.rows[0].cells[0].text.slice(), profile_version.numberText()));
+        try check(equal(session.result.row(0)[0].text.slice(), profile_version.numberText()));
         _ = try storeQuery(session, db, "SELECT current_setting('server_version_num')");
-        try check(equal(session.result.rows[0].cells[0].text.slice(), profile_version.numberText()));
+        try check(equal(session.result.row(0)[0].text.slice(), profile_version.numberText()));
         _ = try storeQuery(session, db, "SELECT version()");
         const prefix = if (profile_version == .pg16) "PostgreSQL 16.0 on " else "PostgreSQL 18.7 on ";
-        try check(std.mem.startsWith(u8, session.result.rows[0].cells[0].text.slice(), prefix));
+        try check(std.mem.startsWith(u8, session.result.row(0)[0].text.slice(), prefix));
         context.session = db.detachedReadSession(&db.execution, null);
         try check(context.session.postgres_version_num == profile_version.number());
         db.read_context = context;
         try context.prepare(&store.database, "SELECT version()", .{ .csn = store.database.csn });
         try db.execute("SELECT version()", result);
-        try check(std.mem.startsWith(u8, result.rows[0].cells[0].text.slice(), prefix));
+        try check(std.mem.startsWith(u8, result.row(0)[0].text.slice(), prefix));
         db.read_context = null;
         db.disconnect();
     }
@@ -2410,7 +2598,7 @@ fn initializedProtocolPrefixes() !void {
         try tags(try bind(session,db,"","p",&.{value},0,format),"2");
         try check(!session.portalSlots()[0].complete and session.portalSlots()[0].row==0 and session.portalSlots()[0].affected==0);
         try tags(try execute(session,db,"",0),"DC");
-        try check(session.result.row_count==1 and session.result.rows[0].cells[0].integer==i);
+        try check(session.result.row_count==1 and session.result.row(0)[0].integer==i);
     }
     // Replacing a long unnamed statement with a short one cannot expose tails.
     try tags(try parse(session,db,"","SELECT 10                                 AS answer",&.{}),"1");
@@ -2419,7 +2607,7 @@ fn initializedProtocolPrefixes() !void {
     try tags(try parse(session,db,"","SELECT 2",&.{}),"1");
     try tags(try bind(session,db,"","",&.{},0,0),"2");
     try tags(try execute(session,db,"",0),"DC");
-    try check(session.result.rows[0].cells[0].integer==2);
+    try check(session.result.row(0)[0].integer==2);
     const length=session.portalSlots()[0].len;var saved:[128]u8=undefined;
     @memcpy(saved[0..length],session.portalSource(&session.portalSlots()[0]));
     const invalid = &struct { var static_fixture: Packet = undefined; }.static_fixture; invalid.* = Packet.init('B');invalid.string("");invalid.string("p");invalid.number16(1);invalid.number16(2);
@@ -2562,6 +2750,7 @@ pub fn main(init: std.process.Init) !void {
     try nativeCommandCompletions(false);
     try nativeCommandCompletions(true);
     try multiRoleAuthenticationContracts();
+    try catalogPasswordContracts();
     try storeContracts();
     try vacuumContracts();
     try returningOnce();

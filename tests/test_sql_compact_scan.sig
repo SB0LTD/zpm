@@ -16,7 +16,7 @@ fn check(ok:bool) !void {assertions+=1;if(!ok){std.debug.print("compact assertio
 fn bind(database:*DB,index:usize) !void {@memset(&buffers[index],0xa5);try database.bindMemory(&buffers[index],128,256,4096);}
 fn equal() !void {
     try check(result.row_count==wide.row_count and result.column_count==wide.column_count);
-    for(result.rows[0..result.row_count],wide.rows[0..wide.row_count]) |a,b| for(a.cells[0..result.column_count],b.cells[0..wide.column_count]) |x,y| {
+    for (0..result.row_count,0..wide.row_count) |a_index, b_index| for(result.row(a_index)[0..result.column_count],wide.row(b_index)[0..wide.column_count]) |x,y| {
         if(x==.null_value) try check(y==.null_value)
         else if(x==.integer) try check(y==.integer and x.integer==y.integer)
         else if(x==.text) try check(y==.text and std.mem.eql(u8,x.text.slice(),y.text.slice()))
@@ -41,7 +41,7 @@ fn model() !void {
             count+=1;if(item.v) |v| {nn+=1;sum+=v;}
         };
         if(count==0) continue;
-        const cells=&result.rows[expected_groups].cells;
+        const cells=result.row(expected_groups);
         if(key==17) try check(cells[0]==.null_value) else try check(cells[0].integer==key);
         try check(cells[1].integer==count and cells[3].integer==nn);
         if(nn==0) try check(cells[2]==.null_value) else try check(cells[2].integer==sum);
@@ -130,13 +130,13 @@ pub fn main() !void {
     try paired(&larger,"SELECT g,COUNT(*),SUM(v) FROM t WHERE id>=0 GROUP BY g ORDER BY g",true);
     try larger.execute("UPDATE t SET v=17",&result);
     try paired(&larger,"SELECT COUNT(*),SUM(v) FROM t" ++ all_keys_scan,true);
-    try check(result.rows[0].cells[1].integer==17*result.rows[0].cells[0].integer);
+    try check(result.row(0)[1].integer==17*result.row(0)[0].integer);
     try paired(&larger,"SELECT SUM(v),COUNT(*) FROM t" ++ all_keys_scan,true);
-    try check(result.rows[0].cells[0].integer==17*result.rows[0].cells[1].integer);
+    try check(result.row(0)[0].integer==17*result.row(0)[1].integer);
     try paired(&larger,"SELECT g,SUM(v),COUNT(*) FROM t WHERE id>=0 GROUP BY g ORDER BY g",true);
     try larger.execute("UPDATE t SET g=1",&result);
     try paired(&larger,"SELECT g,SUM(g),COUNT(*) FROM t GROUP BY g ORDER BY g",true);
-    try check(result.row_count==1 and result.rows[0].cells[1].integer==result.rows[0].cells[2].integer);
+    try check(result.row_count==1 and result.row(0)[1].integer==result.row(0)[2].integer);
     // Compact a directory whose last slot has never been published. The
     // projection must initialize that slot rather than copy uninitialized data.
     try copy.execute("DELETE FROM t WHERE id<32",&result);
@@ -182,7 +182,7 @@ pub fn main() !void {
         try replay.execute(try std.fmt.bufPrint(&text,"INSERT INTO t VALUES(1,{d},11),(2,{d},22),(3,{d},33)",.{keys[0],keys[1],keys[2]}),&result);
         try paired(&replay,"SELECT g,COUNT(*),SUM(v) FROM t GROUP BY g ORDER BY g",true);
         try check(result.row_count==3);
-        for(result.rows[0..3],0..) |row,i| try check(row.cells[0].integer==keys[i] and row.cells[1].integer==1 and row.cells[2].integer==11*@as(i64,@intCast(i+1)));
+        for (0..3,0..) |row_index, i| try check(result.row(row_index)[0].integer==keys[i] and result.row(row_index)[1].integer==1 and result.row(row_index)[2].integer==11*@as(i64,@intCast(i+1)));
     }
     var invalid:DB=.{};const t=&db.tables[0];
     const aliased:DB.StorageBacking=.{.rows=t.rows,.versions=t.versions,.row_index=t.row_index,.key_index=t.key_index,

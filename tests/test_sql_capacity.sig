@@ -41,7 +41,7 @@ fn Render(comptime DB: type) type {
                         text[at] = '|';
                         at += 1;
                     }
-                    const cell = &target.rows[row].cells[column];
+                    const cell = &target.row(row)[column];
                     const piece = if (cell.* == .null_value) "NULL" else try DB.Io.format(cell, false, DB.Result.default_session, &cell_buffer);
                     @memcpy(text[at..][0..piece.len], piece);
                     at += piece.len;
@@ -332,11 +332,16 @@ fn poolQuotas() !void {
     try QD.commit(t);
     try check(quota_db.sessionUsage().advisory_locks == 0);
     // Cursor rows (64, 16 kept): a 40-row cursor leaves room for others.
+    // (Sorted without order memory, these cursors keep their rows; a
+    // query a scan reads streams instead once its share is spent.)
     const ca = try quota_db.begin();
     const cb = try quota_db.begin();
-    try sessionRun(&quota_a, ca, "DECLARE c1 CURSOR FOR SELECT id FROM q WHERE id <= 40");
-    try sessionFails(&quota_a, ca, "DECLARE c2 CURSOR FOR SELECT id FROM q WHERE id <= 10", error.SessionCapacity);
-    try sessionRun(&quota_b, cb, "DECLARE d1 CURSOR FOR SELECT id FROM q WHERE id <= 16");
+    try sessionRun(&quota_a, ca, "DECLARE c1 CURSOR FOR SELECT id FROM q WHERE id <= 40 ORDER BY id");
+    try sessionFails(&quota_a, ca, "DECLARE c2 CURSOR FOR SELECT id FROM q WHERE id <= 10 ORDER BY id", error.SessionCapacity);
+    try sessionRun(&quota_a, ca, "DECLARE c3 CURSOR FOR SELECT id FROM q WHERE id <= 10");
+    try check(quota_db.sessionUsage().cursor_rows == 40);
+    try sessionRun(&quota_a, ca, "CLOSE c3");
+    try sessionRun(&quota_b, cb, "DECLARE d1 CURSOR FOR SELECT id FROM q WHERE id <= 16 ORDER BY id");
     try sessionRun(&quota_a, ca, "CLOSE c1");
     quota_db.abort(cb);
     // Cursor slots (8, 2 kept): one session opens 6.
@@ -388,6 +393,20 @@ fn cursorPool() !void {
     // A PL/pgSQL FOR loop over a query uses the same pool.
     try CD.autocommit("CREATE FUNCTION loop_sum() RETURNS int LANGUAGE plpgsql AS $$ DECLARE total int := 0; r record; BEGIN FOR r IN SELECT g FROM generate_series(1, 2000) AS s(g) LOOP total := total + r.g; END LOOP; RETURN total; END $$");
     try CD.autoexpect("SELECT loop_sum()", "2001000");
+    // The pool is a cell budget: a row of two columns takes two cells.
+    t = try cursor_db.begin();
+    try CD.expect(t, "DECLARE w CURSOR FOR SELECT g, -g FROM generate_series(1, 1400) AS s(g)", "");
+    try CD.expect(t, "DECLARE n CURSOR FOR SELECT g FROM generate_series(1, 150) AS s(g)", "");
+    try CD.fails(t, "DECLARE o CURSOR FOR SELECT g, g FROM generate_series(1, 30) AS s(g)", error.SessionCapacity);
+    try CD.expect(t, "FETCH LAST FROM w", "1400|-1400");
+    try CD.expect(t, "FETCH PRIOR FROM w", "1399|-1399");
+    // Closing the wide cursor moves the narrow one's rows down.
+    try CD.expect(t, "CLOSE w", "");
+    try CD.expect(t, "FETCH ABSOLUTE 150 FROM n", "150");
+    try CD.expect(t, "DECLARE o CURSOR FOR SELECT g, g FROM generate_series(1, 1400) AS s(g)", "");
+    try CD.expect(t, "FETCH FIRST FROM o", "1|1");
+    try CD.expect(t, "FETCH FIRST FROM n", "1");
+    cursor_db.abort(t);
 }
 
 pub fn main() !void {

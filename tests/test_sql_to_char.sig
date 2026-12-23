@@ -17,8 +17,8 @@ fn check(ok:bool) !void {assertions+=1;if(!ok) return error.ToCharContract;}
 fn text(query:[]const u8,expected:[]const u8) !void {
     db.execute(query,&result) catch |err| {std.debug.print("{s}: {s}\n",.{@errorName(err),query});return err;};
     try check(result.row_count==1 and result.column_count==1);
-    if(result.rows[0].cells[0]!=.text or !std.mem.eql(u8,result.rows[0].cells[0].text.slice(),expected)) {
-        if(result.rows[0].cells[0]==.text) std.debug.print("expected [{s}], got [{s}]: {s}\n",.{expected,result.rows[0].cells[0].text.slice(),query});
+    if(result.row(0)[0]!=.text or !std.mem.eql(u8,result.row(0)[0].text.slice(),expected)) {
+        if(result.row(0)[0]==.text) std.debug.print("expected [{s}], got [{s}]: {s}\n",.{expected,result.row(0)[0].text.slice(),query});
         return error.ToCharMismatch;
     }
     try check(true);
@@ -27,7 +27,7 @@ fn reject(query:[]const u8,expected:sql.Error) !void {
     const saved=result;
     if(db.execute(query,&result)) |_| return error.ExpectedError else |err| {if(err!=expected){std.debug.print("expected {s}, got {s}\n",.{@errorName(expected),@errorName(err)});return err;}}
     try check(result.row_count==saved.row_count and result.column_count==saved.column_count);
-    for(result.rows[0..result.row_count],saved.rows[0..saved.row_count]) |a,b| for(0..result.column_count) |i| try check(Db.compareCells(&a.cells[i],&b.cells[i])==0);
+    for (0..result.row_count,0..saved.row_count) |a_index, b_index| for(0..result.column_count) |i| try check(Db.compareCells(&result.row(a_index)[i],&saved.row(b_index)[i])==0);
 }
 
 fn groupedDateKeys() !void {
@@ -43,11 +43,11 @@ fn groupedDateKeys() !void {
     try db.execute("SELECT st.region,to_char(s.d,'YYYY-'||'MM'),COUNT(*),SUM(s.amount) FROM sales s JOIN stores st ON st.id=1 GROUP BY st.region,to_char(s.d,'YYYY-'||'MM') ORDER BY 1,2 NULLS LAST",&result);
     try check(result.row_count == cached.row_count and db.workspace.query.stream_stats.date_key_memo_hits == 0);
     for (0..result.row_count) |row| for (0..result.column_count) |column| {
-        try check(Db.compareCells(&result.rows[row].cells[column], &cached.rows[row].cells[column]) == 0);
+        try check(Db.compareCells(&result.row(row)[column], &cached.row(row)[column]) == 0);
     };
     try db.execute("SELECT to_char(d,'YYYY-MM-DD') AS day,COUNT(*) FROM sales GROUP BY to_char(d,'YYYY-MM-DD') ORDER BY 1 NULLS LAST",&result);
-    try check(result.row_count == 5 and result.rows[0].cells[1].integer == 4);
-    try check(std.mem.eql(u8,result.rows[0].cells[0].text.slice(),"2024-01-01"));
+    try check(result.row_count == 5 and result.row(0)[1].integer == 4);
+    try check(std.mem.eql(u8,result.row(0)[0].text.slice(),"2024-01-01"));
     try reject("SELECT to_char(d,'IYYY-IW'),COUNT(*) FROM sales GROUP BY to_char(d,'IYYY-IW')",error.UnsupportedStatement);
 }
 
@@ -55,8 +55,8 @@ fn executeDateJoin(statement: []const u8) !void {
     try date_fast.execute(statement, &fast_result);
     try date_slow.execute(statement, &slow_result);
     try check(fast_result.row_count == slow_result.row_count and fast_result.column_count == slow_result.column_count);
-    for (fast_result.rows[0..fast_result.row_count], slow_result.rows[0..slow_result.row_count]) |*a, *b| {
-        for (a.cells[0..fast_result.column_count], b.cells[0..slow_result.column_count]) |*left, *right| {
+    for (0..fast_result.row_count, 0..slow_result.row_count) |a_index, b_index| {
+        for (fast_result.row(a_index)[0..fast_result.column_count], slow_result.row(b_index)[0..slow_result.column_count]) |*left, *right| {
             try check(std.meta.activeTag(left.*) == std.meta.activeTag(right.*));
             switch (left.*) {
                 .null_value => {},
@@ -90,7 +90,7 @@ fn compactDateGroups() !void {
     const query = "SELECT r.name,to_char(f.day,'YYYY-MM'),COUNT(*),SUM(f.value),AVG(f.value)" ++ source ++
         "GROUP BY r.name,to_char(f.day,'YYYY-MM') ORDER BY 1 NULLS LAST,2 NULLS LAST";
     try executeDateJoin(query);
-    try check(fast_result.row_count == 3 and fast_result.rows[0].cells[2].integer == 3);
+    try check(fast_result.row_count == 3 and fast_result.row(0)[2].integer == 3);
     try check(date_fast.workspace.query.stream_stats.dimension_date_group_plans == 1);
     try check(date_fast.workspace.query.stream_stats.dimension_group_channels == 2);
     try check(date_fast.workspace.query.stream_stats.narrow_dimension_group_plans == 1);
@@ -101,7 +101,7 @@ fn compactDateGroups() !void {
     if (date_fast.execute(unsupported, &fast_result)) |_| return error.ExpectedError else |err| {
         try check(err == error.UnsupportedStatement);
     }
-    try check(fast_result.row_count == 3 and fast_result.rows[0].cells[2].integer == 3);
+    try check(fast_result.row_count == 3 and fast_result.row(0)[2].integer == 3);
     // Non-null join and date keys alone must not hide nullable SUM/AVG input.
     try executeDateJoin("UPDATE fact SET day='2024-03-01' WHERE id=5");
     try executeDateJoin(query);
@@ -115,7 +115,7 @@ fn compactDateGroups() !void {
     // A final-value-only check would select the wrong transition width.
     try executeDateJoin("INSERT INTO fact VALUES (8,1,'2024-01-01',9223372036854775807),(9,1,'2024-01-01',-9223372036854775808)");
     try executeDateJoin(query);
-    try check(fast_result.row_count == 3 and fast_result.rows[0].cells[2].integer == 5);
+    try check(fast_result.row_count == 3 and fast_result.row(0)[2].integer == 5);
     try check(date_fast.workspace.query.stream_stats.dimension_date_group_plans == 1);
     try check(date_fast.workspace.query.stream_stats.narrow_dimension_group_plans == 0);
     try check(date_fast.workspace.query.stream_stats.nonnull_dimension_group_plans == 1);
@@ -131,7 +131,7 @@ fn compactDateGroups() !void {
     try check(fast_result.row_count == 0 and date_fast.workspace.query.stream_stats.dimension_date_keys == 0);
     try executeDateJoin("INSERT INTO fact VALUES (7,1,'infinity',12)");
     try executeDateJoin(query);
-    try check(fast_result.row_count == 1 and fast_result.rows[0].cells[1] == .null_value);
+    try check(fast_result.row_count == 1 and fast_result.row(0)[1] == .null_value);
     try check(date_fast.workspace.query.stream_stats.dimension_date_group_plans == 0);
 }
 
@@ -152,7 +152,7 @@ pub fn main() !void {
     try text("SELECT to_char(TIMESTAMP '2024-01-01 13:00:00','HH HH12 HH24 AM PM A.M. p.m.')","01 01 13 PM PM P.M. p.m.");
     try text("SELECT to_char(DATE '2024-01-01','\"literal YYYY\" YYYY')","literal YYYY 2024");
     for([_] []const u8{"SELECT to_char(DATE '2024-01-01','')","SELECT to_char(NULL::timestamp,'YYYY')","SELECT to_char(DATE '2024-01-01',NULL)","SELECT to_char(TIMESTAMP 'infinity','YYYY')","SELECT to_char(TIMESTAMP '-infinity','YYYY')"}) |q| {
-        try db.execute(q,&result);try check(result.rows[0].cells[0]==.null_value);
+        try db.execute(q,&result);try check(result.row(0)[0]==.null_value);
     }
     try reject("SELECT to_char(1,'YYYY')",error.UndefinedFunction);
     try reject("SELECT to_char('2024-01-01','YYYY')",error.AmbiguousFunction);
@@ -165,8 +165,8 @@ pub fn main() !void {
     try db.execute("CREATE TABLE sales(id INTEGER PRIMARY KEY,d DATE,amount INTEGER)",&result);
     try db.execute("INSERT INTO sales VALUES(1,'2024-01-01',10),(2,'2024-01-31',20),(3,'2024-02-29',40),(4,NULL,50)",&result);
     try db.execute("SELECT to_char(d,'YYYY-MM'),COUNT(*),SUM(amount) FROM sales GROUP BY to_char(d,'YYYY-MM') ORDER BY 1 NULLS LAST",&result);
-    try check(result.row_count==3 and result.rows[0].cells[1].integer==2 and result.rows[0].cells[2].integer==30);
-    try check(result.rows[1].cells[2].integer==40 and result.rows[2].cells[0]==.null_value);
+    try check(result.row_count==3 and result.row(0)[1].integer==2 and result.row(0)[2].integer==30);
+    try check(result.row(1)[2].integer==40 and result.row(2)[0]==.null_value);
     try groupedDateKeys();
     try compactDateGroups();
     // Output is expanded per token; bounded value storage must fail atomically.

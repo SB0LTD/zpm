@@ -107,22 +107,21 @@ pub fn regression(kind: Regression, count: i64, sx: f64, sxx: f64, sy: f64, syy:
 }
 
 /// numeric_stddev_internal over exact sums of x and x*x.
-pub fn varianceNumeric(comptime digits: usize, kind: Variance, count: i64, sum: *const Numeric, square: *const Numeric, special: bool) Error!?Numeric {
+pub fn varianceNumeric(comptime digits: usize, kind: Variance, count: i64, sum: *const Numeric, square: *const Numeric, special: bool, region: numeric.Region) Error!?Numeric {
     const N = numeric.Ops(digits);
-    const M = numeric_math.Math(digits);
     const sample = kind == .var_samp or kind == .stddev_samp;
     if (count == 0 or (sample and count <= 1)) return null;
     if (special) return numeric.nan();
     const n = N.fromInt(count);
     // rscale = 2 * dscale(sumX) keeps both products exact.
-    const sum_squared = try N.mul(sum, sum);
-    const scaled_square = try N.mul(&n, square);
-    const numerator = try N.sub(&scaled_square, &sum_squared);
+    const sum_squared = try N.mulIn(sum, sum, region);
+    const scaled_square = try N.mulIn(&n, square, region);
+    const numerator = try N.subIn(&scaled_square, &sum_squared, region);
     if (numerator.isZero() or numerator.negative) return N.fromInt(0);
-    const denominator = if (sample) try N.mul(&n, &N.fromInt(count - 1)) else try N.mul(&n, &n);
-    const variance = try N.div(&numerator, &denominator);
+    const denominator = if (sample) try N.mulIn(&n, &N.fromInt(count - 1), region) else try N.mulIn(&n, &n, region);
+    const variance = try N.divIn(&numerator, &denominator, region);
     if (kind == .var_pop or kind == .var_samp) return variance;
-    return try M.sqrtAt(&variance, variance.dscale);
+    return try N.sqrtAtIn(&variance, variance.dscale, region);
 }
 
 /// interval_div(span, factor) for a finite span and factor > 0.

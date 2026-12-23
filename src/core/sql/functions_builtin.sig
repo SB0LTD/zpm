@@ -738,24 +738,27 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
 
         noinline fn encoding(ctx: *const E.Context, f: Fn, input: []const u8, name: []const u8) Error!V.Cell {
             const kind = encodingOf(name) orelse return describe(ctx, error.InvalidParameterValue, "unrecognized encoding: \"{s}\"", .{name});
-            var result: V.Text = .{};
-            var out: Out = .{ .bytes = &result.bytes };
             if (f == .encode) {
-                switch (kind) {
-                    .hex => try hexEncode(input, &out),
-                    .base64 => try base64Encode(input, &out),
-                    .escape => try escapeEncode(input, &out),
-                }
-                result.len = out.len;
-                return .{ .text = result };
+                // Text longer than a cell is out of line (Io.Growing).
+                var text: Io.Growing = undefined;
+                text.init(ctx.session);
+                (switch (kind) {
+                    .hex => hexEncode(input, &text.out),
+                    .base64 => base64Encode(input, &text.out),
+                    .escape => escapeEncode(input, &text.out),
+                }) catch |err| return text.failure(err);
+                return .{ .text = try text.finish(ctx.session) };
             }
+            var result: Io.Growing = undefined;
+            result.init(ctx.session);
+            const out = &result.out;
             var failure: DecodeFailure = .none;
             (switch (kind) {
-                .hex => hexDecode(input, &out, &failure),
-                .base64 => base64Decode(input, &out, &failure),
-                .escape => escapeDecode(input, &out, &failure),
+                .hex => hexDecode(input, out, &failure),
+                .base64 => base64Decode(input, out, &failure),
+                .escape => escapeDecode(input, out, &failure),
             }) catch |err| return switch (failure) {
-                .none => err,
+                .none => result.failure(err),
                 .hex_digit => |c| describe(ctx, err, "invalid hexadecimal digit: \"{s}\"", .{charAt(input, c)}),
                 .hex_odd => describe(ctx, err, "invalid hexadecimal data: odd number of digits", .{}),
                 .base64_symbol => |c| describe(ctx, err, "invalid symbol \"{s}\" found while decoding base64 sequence", .{charAt(input, c)}),
@@ -763,8 +766,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .base64_end => describeHint(ctx, err, "invalid base64 end sequence", .{}, "Input data is missing padding, is truncated, or is otherwise corrupted."),
                 .escape => describe(ctx, err, "invalid input syntax for type bytea", .{}),
             };
-            result.len = out.len;
-            return .{ .bytea = result };
+            return .{ .bytea = try result.finish(ctx.session) };
         }
 
         /// The whole (UTF-8) character starting with byte `c` in `text`.
@@ -888,11 +890,10 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
         noinline fn quoteNullable(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
             const argument = try E.eval(ctx, n.b);
             if (argument == .null_value) return E.textCell("NULL");
-            var result: V.Text = .{};
-            var out: Out = .{ .bytes = &result.bytes };
-            try strings.quoteSql(textOf(&argument), false, false, &out, ctx.session.control);
-            result.len = out.len;
-            return .{ .text = result };
+            var result: Io.Growing = undefined;
+            result.init(ctx.session);
+            strings.quoteSql(textOf(&argument), false, false, &result.out, ctx.session.control) catch |err| return result.failure(err);
+            return .{ .text = try result.finish(ctx.session) };
         }
 
         noinline fn arrayToJson(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
@@ -900,15 +901,22 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             const pretty_id = node(ctx, n.b).next;
             const pretty: V.Cell = if (pretty_id == none) .{ .boolean = false } else try E.eval(ctx, pretty_id);
             if (array == .null_value or pretty == .null_value) return .null_value;
-            var buffer: [JB.buffer_bytes]u8 = undefined;
-            var out: json_build.Out = .{ .bytes = &buffer };
-            try JB.append(&out, &array, node(ctx, n.b).ty, false, false, ctx.session);
-            if (!pretty.boolean) return JB.jsonOf(&out);
-            var result: V.Text = .{};
-            var pretty_out: Out = .{ .bytes = &result.bytes };
-            try prettyArray(out.slice(), &pretty_out);
-            result.len = pretty_out.len;
-            return .{ .text = result };
+            // A result longer than a cell is out of line (Io.Growing).
+            var result: Io.Growing = undefined;
+            result.init(ctx.session);
+            JB.append(&result.out, &array, node(ctx, n.b).ty, false, false, ctx.session) catch |err| return result.failure(err);
+            if (!pretty.boolean) return .{ .text = try result.finish(ctx.session) };
+            // The pretty form follows the compact one, then moves down.
+            const compact = result.out;
+            const rest = compact.bytes[compact.len..];
+            var pretty_out: Out = .{ .bytes = rest };
+            prettyArray(compact.slice(), &pretty_out) catch |err| {
+                result.out.full = pretty_out.full;
+                return result.failure(err);
+            };
+            for (compact.bytes[0..pretty_out.len], pretty_out.slice()) |*target, byte| target.* = byte;
+            result.out.len = pretty_out.len;
+            return .{ .text = try result.finish(ctx.session) };
         }
 
         noinline fn extractPath(ctx: *const E.Context, n: *const ast.Node, f: Fn) Error!V.Cell {
@@ -944,26 +952,53 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             const bytes = document.jsonb.slice();
             const at = J.pathSteps(bytes, steps[0..count]) orelse return .null_value;
             if (as_text) {
-                var text: V.Text = .{};
-                var out: J.Text = .{ .bytes = &text.bytes };
-                if (!try J.renderText(bytes, at, &out)) return .null_value;
-                text.len = out.len;
-                return .{ .text = text };
+                // Text longer than a cell renders out of line (Io.Growing).
+                var result: Io.Growing = undefined;
+                result.init(ctx.session);
+                var out: J.Text = .{ .bytes = result.out.bytes };
+                const present = J.renderText(bytes, at, &out) catch |err| {
+                    result.out.full = err == error.TextCapacity;
+                    return result.failure(err);
+                };
+                if (!present) {
+                    result.discard();
+                    return .null_value;
+                }
+                result.out.len = out.len;
+                return .{ .text = try result.finish(ctx.session) };
             }
+            // A sub-document longer than a cell is copied out of line.
+            const size = @import("jsonb.sig").sizeAt(bytes, at);
+            if (size > config.text_bytes) return .{ .jsonb = try Io.textIn(bytes[at..][0..size], ctx.session) };
             var text: V.Text = .{};
             text.len = J.copyValue(bytes, at, &text.bytes).len;
             return .{ .jsonb = text };
         }
 
-        /// format(): text_format over arguments the binder cast to text.
+        /// format(): text_format over arguments the binder cast to text. A
+        /// result longer than a cell is out of line (Io.Growing).
         noinline fn format(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
             const format_cell = try E.eval(ctx, n.b);
             if (format_cell == .null_value) return .null_value;
             const text = format_cell.text.slice();
             const values = try variadicOf(ctx, n, 1);
+            var result: Io.Growing = undefined;
+            result.init(ctx.session);
+            var evaluating = false;
+            formatInto(ctx, text, &values, &result, &evaluating) catch |err| {
+                // Out of room writing (not evaluating): a full region.
+                if (evaluating) {
+                    result.discard();
+                    return err;
+                }
+                return result.failure(err);
+            };
+            return .{ .text = try result.finish(ctx.session) };
+        }
+
+        fn formatInto(ctx: *const E.Context, text: []const u8, values: *const Variadic, result: *Io.Growing, evaluating: *bool) Error!void {
+            const out = &result.out;
             const nargs = values.count() + 1;
-            var result: V.Text = .{};
-            var out: Out = .{ .bytes = &result.bytes };
             const control = ctx.session.control;
             var arg: usize = 1;
             var at: usize = 0;
@@ -985,32 +1020,64 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 if (spec.widthpos >= 0) {
                     if (spec.widthpos > 0) arg = @intCast(spec.widthpos);
                     if (arg >= nargs) return describe(ctx, error.InvalidParameterValue, "too few arguments for format()", .{});
-                    const width_cell = try values.get(arg - 1);
+                    const width_cell = try argumentOf(values, arg - 1, result, evaluating);
                     arg += 1;
                     width = if (width_cell == .null_value) 0 else try parseWidth(width_cell.text.slice());
                 }
                 if (spec.argpos > 0) arg = @intCast(spec.argpos);
                 if (arg >= nargs) return describe(ctx, error.InvalidParameterValue, "too few arguments for format()", .{});
-                const cell = try values.get(arg - 1);
+                const cell = try argumentOf(values, arg - 1, result, evaluating);
                 arg += 1;
                 if (cell == .null_value) {
                     switch (spec.conversion) {
-                        's' => try appendPadded(&out, "", spec.minus, width),
-                        'L' => try appendPadded(&out, "NULL", spec.minus, width),
+                        's' => try appendPadded(out, "", spec.minus, width),
+                        'L' => try appendPadded(out, "NULL", spec.minus, width),
                         else => return describe(ctx, error.NullValueNotAllowed, "null values cannot be formatted as an SQL identifier", .{}),
                     }
                 } else if (spec.conversion == 's') {
-                    try appendPadded(&out, textOf(&cell), spec.minus, width);
+                    try appendPadded(out, textOf(&cell), spec.minus, width);
                 } else {
-                    var quoted: V.Text = .{};
-                    var quoted_out: Out = .{ .bytes = &quoted.bytes };
-                    try strings.quoteSql(textOf(&cell), spec.conversion == 'I', ctx.session.quote_all_identifiers and spec.conversion == 'I', &quoted_out, control);
-                    try appendPadded(&out, quoted_out.slice(), spec.minus, width);
+                    try quotePadded(out, textOf(&cell), spec.conversion == 'I', ctx.session.quote_all_identifiers and spec.conversion == 'I', spec.minus, width, control);
                 }
                 at += spec.len - 1;
             }
-            result.len = out.len;
-            return .{ .text = result };
+        }
+
+        /// An argument of format(), evaluated with the result so far held
+        /// (it may spill into the statement value region itself).
+        fn argumentOf(values: *const Variadic, index: usize, result: *Io.Growing, evaluating: *bool) Error!V.Cell {
+            result.hold();
+            evaluating.* = true;
+            const cell = try values.get(index);
+            evaluating.* = false;
+            try result.rejoin();
+            return cell;
+        }
+
+        /// %I / %L: the quoted text written in place, then padded to
+        /// `width_in` characters as appendPadded does.
+        fn quotePadded(out: *Out, text: []const u8, identifier: bool, quote_all: bool, minus: bool, width_in: i32, control: strings.Control) Error!void {
+            var width: i64 = width_in;
+            var left = minus;
+            if (width < 0) {
+                left = true;
+                if (width_in == std.math.minInt(i32)) return error.NumericValueOutOfRange;
+                width = -width;
+            }
+            const begin = out.len;
+            try strings.quoteSql(text, identifier, quote_all, out, control);
+            var length: i64 = 0;
+            for (out.bytes[begin..out.len]) |byte| {
+                if (byte & 0xc0 != 0x80) length += 1;
+            }
+            if (width <= length) return;
+            const pad: usize = @intCast(width - length);
+            if (pad > out.bytes.len - out.len) return out.overflow();
+            if (!left) {
+                std.mem.copyBackwards(u8, out.bytes[begin + pad .. out.len + pad], out.bytes[begin..out.len]);
+                @memset(out.bytes[begin..][0..pad], ' ');
+            } else @memset(out.bytes[out.len..][0..pad], ' ');
+            out.len += pad;
         }
 
         fn formatFailure(ctx: *const E.Context, failure: FormatFailure, rest: []const u8) Error {

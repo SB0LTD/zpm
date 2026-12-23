@@ -285,9 +285,13 @@ and yes_or_no columns are TEXT.
 
 Cells are a tagged union (`types.sig`) with inline storage bounded by
 `Config.text_bytes`: integers (int2/int4/int8/oid), booleans, text
-(text/name/json), float4, float8, NUMERIC (`numeric.sig`: coefficient below
-10^`Config.numeric_digits` (default 64, at most 76) and display scale at most
-120; more is `NumericCapacity`, 54000), DATE (i32 days), TIMESTAMP/TIMESTAMPTZ
+(text/name/json), float4, float8, NUMERIC (`numeric.sig`: a coefficient below
+10^`Config.numeric_digits` (default 64, at most 76) with display scale at most
+120 stays inline; longer values are kept out of line like long text, as
+base-10^9 limbs in the statement value region and the value heap
+(`numeric_wide.sig`), up to PostgreSQL's 131072 digits before the point and
+display scale 16383 (22003 beyond); without value memory, or when the region
+is full, they are `NumericCapacity`, 54000), DATE (i32 days), TIMESTAMP/TIMESTAMPTZ
 (i64 microseconds since 2000-01-01, TIMESTAMPTZ in UTC), INTERVAL (months,
 days, microseconds) and JSONB (canonical binary, `jsonb.sig`). Typmods are
 stored per column (`Column.typmod`, `Result.column_typmods`, PostgreSQL's
@@ -298,7 +302,7 @@ the implicit/assignment/explicit contexts and the operators:
 
 - NUMERIC: numeric_in forms (`_` separators, exponents, NaN, [+-]Infinity),
   half-away-from-zero rounding, PostgreSQL 15+ typmods (precision 1..1000,
-  scale -1000..1000, precision above `numeric_digits` is 54000 at DDL),
+  scale -1000..1000),
   `select_div_scale` for `/`, mod scale max(dscales), NaN sorting last and no
   negative zero; numeric-to-int casts round half away (22003 out of range,
   0A000 for NaN/Infinity).

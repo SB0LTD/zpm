@@ -17,6 +17,12 @@ const jsonpath_module = @import("jsonpath.sig");
 const text_search = @import("text_search.sig");
 
 pub const Config = struct {
+    /// Embedding product and version (for example "RamSQL 0.5.0"). When set,
+    /// version() reads "<product> (PostgreSQL 18.7 protocol) on ..." and the
+    /// server_version parameter "18.7 (<product>)": clients that parse the
+    /// leading release number (libpq, JDBC, pg_dump) keep working, as with
+    /// distribution builds of PostgreSQL. Empty keeps PostgreSQL's own text.
+    product: []const u8 = "",
     /// Count the steps of point reads (primary-key lookups, version visits,
     /// hash probes) in Storage.path_stats, for contracts that keep the
     /// point-read path proven. Off in production builds: no code at all.
@@ -35,6 +41,34 @@ pub const Config = struct {
     integral_external_versions: bool = false,
     /// Query cells are a separately bound caller-owned runtime budget.
     external_workspace: bool = false,
+    /// Schema memory is caller-owned (requires external_storage): the
+    /// catalog relations and each table's column definitions and
+    /// per-column state come from the region Database.bindSchemaMemory
+    /// binds (schemaBytes sizes it from a SchemaBudget), so memory follows
+    /// the schema actually defined instead of tables x columns. A table
+    /// takes its definition block at CREATE (and the ALTER copy) and returns
+    /// it when the slot is reclaimed; when the region is full the statement
+    /// fails with CatalogCapacity (53200) and changes nothing. Until bound
+    /// every CREATE is CatalogCapacity. `tables` and `columns` stay the
+    /// compiled maximums. Off: static arrays sized by tables x columns.
+    external_schema: bool = false,
+    /// Table storage follows the tables actually created (requires
+    /// external_storage): no slot is bound at startup. Database.bindBankMemory
+    /// binds one region (query references, then a word arena) and a
+    /// BankPolicy; CREATE TABLE, the ALTER copy (CREATE INDEX included),
+    /// replay and copies take a table's row slots, versions, row and key
+    /// indexes and one index run per index from it, and DROP / an aborted
+    /// CREATE or ALTER / replay drop return them. A table that fills its
+    /// storage moves to a larger block. When the arena cannot supply one
+    /// the statement fails with VersionCapacity (53200), past
+    /// BankPolicy.max_rows with RowCapacity (54000); either changes
+    /// nothing. `tables` then only
+    /// bounds the slot count (about 1 KB of inline state each).
+    external_banks: bool = false,
+    /// Fact-summary storage is caller-owned: `fact_summaries` is the most
+    /// dictionary/summary pairs, and Database.bindFactSummaryMemory binds the
+    /// runtime region (factSummaryBytes) that holds them. Off: static arrays.
+    external_fact_summaries: bool = false,
     /// Result rows are bound independently by each serialized caller/session.
     external_results: bool = false,
     /// Optional caller-backed committed integral scan projection. Old snapshots
@@ -64,6 +98,12 @@ pub const Config = struct {
     /// Optional exact committed GROUP BY synopses per supported column. This
     /// budgets metadata groups, not SQL results: overflow retains scan paths.
     summary_groups: usize = 0,
+    /// GROUP BY synopses a table keeps at most: one per key column, for its
+    /// first `rollup_columns` columns of a supported key type. Each holds
+    /// summary_groups groups of one summary per column of the table, in
+    /// runtime memory sized by the table's own definition (typed slots take
+    /// it with their rows; other slots from the storage backing).
+    rollup_columns: usize = 16,
     /// Exact summaries of committed fact tables that readers build on first
     /// use and keep until the table's commit sequence moves
     /// (docs/SQL_FACT_SUMMARIES.md): how many summaries, and how many key
@@ -84,7 +124,18 @@ pub const Config = struct {
     tables: usize = 4,
     columns: usize = 8,
     /// Bounded SELECT output width. Zero matches the stored table width.
+    /// At most 1664 (PostgreSQL's target-list limit). Select lists and
+    /// plan columns come from statement pools (statement_targets), so a
+    /// wide build costs little more than a narrow one for narrow
+    /// statements; Result column metadata (names, types, typmods) is still
+    /// [projection_columns] per result. Result rows: see result_width.
     projection_columns: usize = 0,
+    /// Cells per row that a query workspace sized in rows (work_rows,
+    /// queryWorkspaceBytes) counts; 0 counts rows of `columns` cells. Rows
+    /// take their own width in the workspace, so a narrower count gives the
+    /// same bytes to as many rows of up to that width and proportionally
+    /// fewer wider ones, instead of reserving the widest row for each.
+    workspace_row_cells: usize = 0,
     rows_per_table: usize = 128,
     name_bytes: usize = 32,
     text_bytes: usize = 128,
@@ -129,8 +180,12 @@ pub const Config = struct {
     share_holders: usize = 8,
     /// Sequence catalog capacity (cat_sequences; sequences arrive with FEAT-007).
     sequences: usize = 16,
-    /// NUMERIC coefficient capacity in decimal digits (1..76). Results that
-    /// need more significant digits raise NumericCapacity (54000).
+    /// NUMERIC inline coefficient capacity in decimal digits (1..76).
+    /// Values with more digits (or a display scale above 120) are kept out
+    /// of line like long text, up to PostgreSQL's limits (131072 digits
+    /// before the point, display scale 16383); without bound value memory,
+    /// or when the statement value region is full, they raise
+    /// NumericCapacity (54000).
     numeric_digits: usize = 64,
     /// JSONB nesting depth; deeper documents raise StatementTooComplex (54001).
     json_depth: usize = 64,
@@ -140,12 +195,59 @@ pub const Config = struct {
     /// WorkspaceCapacity (54000) before anything is published.
     work_rows: usize = 0,
     /// Rows one statement can return (Result.rows). 0 selects rows_per_table.
+    /// Counted at result_width cells per row: a result holds
+    /// result_rows x result_width cells, and a statement of N output
+    /// columns gets (result_rows x result_width) / N rows from them.
     result_rows: usize = 0,
+    /// Cells per row that result_rows, Result.rowBytes and Result.bindMemory
+    /// count (the sizing width of result memory). 0 selects
+    /// projection_columns. A narrower width keeps result memory small while
+    /// projection_columns allows wide select lists: wide results get fewer
+    /// rows per result (or per portal batch), never more memory.
+    result_width: usize = 0,
     /// FROM items (tables, derived tables, CTE references) per query block.
     relations: usize = 4,
     /// Query blocks per statement (subqueries, CTE bodies, set-operation
     /// branches); more raise StatementTooComplex (54001).
     subqueries: usize = 16,
+    /// Window definitions of one statement (each OVER and WINDOW entry),
+    /// and the PARTITION BY and ORDER BY keys they share. More raise
+    /// StatementTooComplex (54001). Independent of table width.
+    windows: usize = 32,
+    window_key_pool: usize = 256,
+    /// PARTITION BY keys, and ORDER BY keys, of one window.
+    window_keys: usize = 32,
+    /// Window functions of one query block, and the keys they share.
+    block_windows: usize = 8,
+    block_window_keys: usize = 64,
+    /// GROUP BY, ORDER BY, DISTINCT ON and WITH TIES keys of one query
+    /// block (also the items of one ROLLUP or CUBE). More raise
+    /// ColumnCapacity (54000), as the columns limit did. Independent of
+    /// table width; GROUPING SETS, ROLLUP and CUBE still cover at most 64
+    /// keys (the group_keys limit). Defaults are small so embedded
+    /// configs stay within their workspace budget; servers set their own.
+    list_keys: usize = 16,
+    /// Aggregate calls of one query block (equal calls count once). More
+    /// raise StatementTooComplex (54001). Independent of table width.
+    block_aggregates: usize = 16,
+    /// Entries of the column-name and SET lists one statement holds
+    /// together (Ast.Pool names and assignments: CREATE TABLE AS, view,
+    /// CTE, INSERT, COPY and ON CONFLICT column lists, constraint keys,
+    /// USING lists, index INCLUDE columns, UPDATE / ON CONFLICT / MERGE
+    /// SET items). Each list still holds at most `columns` entries. 0
+    /// selects 4 x columns + 64. More raise StatementTooComplex (54001).
+    statement_lists: usize = 0,
+    /// Select-list entries and output columns of every query block of one
+    /// statement together: the parsed targets of each block (Ast.Pool
+    /// targets) and each bound plan's output columns (Plans column pool,
+    /// a plan's hidden sort and window inputs taking twice as many). One
+    /// block still holds at most projection_columns of them. Memory
+    /// follows the statement's real width, not projection_columns for
+    /// every block. 0 selects 4 x projection_columns + 4 x subqueries;
+    /// statements that nest many full-width blocks (a stack of SELECT *
+    /// views over a wide table: depth x width) need more.
+    /// More raise StatementTooComplex (54001).
+    statement_targets: usize = 0,
     /// Common table expressions per statement (StatementTooComplex beyond).
     ctes: usize = 4,
     /// COPY FROM: longest data row (text/CSV line or binary tuple) a codec
@@ -161,6 +263,16 @@ pub const Config = struct {
     /// Secondary indexes per table (CREATE INDEX). More raise IndexCapacity
     /// (54000) and change nothing.
     table_indexes: usize = 4,
+    /// Key columns of one index or constraint (UNIQUE, PRIMARY KEY, FOREIGN
+    /// KEY, EXCLUDE) and INCLUDE columns of one index; PostgreSQL's
+    /// INDEX_MAX_KEYS is 32. 0 selects `columns`. Each table slot keeps
+    /// table_constraints + table_indexes of these lists, so a wide `columns`
+    /// limit need not widen them. More raise ColumnCapacity (54000).
+    key_columns: usize = 0,
+    /// Relations one view or materialized view depends on (the relations
+    /// and views it reads); 0 selects `tables`. Each table slot keeps the
+    /// list. More raise TableCapacity (54000).
+    view_dependencies: usize = 0,
     /// Entries one secondary index can hold: every row version of its table
     /// (pending and dead ones until reclaimed). 0 selects the version arena
     /// capacity (versions_per_table) with inline storage. External storage
@@ -217,10 +329,12 @@ pub const Config = struct {
     /// (inline in the Database; 0 selects result_rows).
     cursors: usize = 4,
     cursor_rows: usize = 64,
-    /// Cursor rows, their rowids and value bytes are a caller-bound runtime
-    /// budget (capacity lane, B12 wave 7, LIM-14): Database.bindCursorMemory
-    /// carves them (cursorBytes counts them), so a server sizes the shared
-    /// cursor pool from its startup options instead of cursor_rows. Until
+    /// Cursor cells, their rows' rowids and value bytes are a caller-bound
+    /// runtime budget (capacity lane, B12 wave 7, LIM-14): Database.
+    /// bindCursorMemory carves them (cursorBytes counts them), so a server
+    /// sizes the shared cursor pool from its startup options instead of
+    /// cursor_rows. The pool is a cell budget: a cursor's row takes its
+    /// own column count of cells, so narrow cursors hold many rows. Until
     /// bound every DECLARE is SessionCapacity (54000).
     external_cursors: bool = false,
     /// Placeholder (`prefix.name`) settings per session, and the bytes of
@@ -295,6 +409,11 @@ pub const Config = struct {
     /// Nested routine calls and trigger firings (functions calling
     /// functions, triggers fired by routines); deeper is 54001.
     routine_depth: usize = 16,
+    /// Bound CREATE / ALTER definitions alive at once: a DDL statement
+    /// whose evaluation (a DEFAULT, CREATE TABLE AS's query) runs a routine
+    /// that runs DDL holds one each (54001 deeper). Each holds a table
+    /// definition (about columns x 480 bytes), kept off the native stack.
+    ddl_depth: usize = 3,
     /// PL/pgSQL variables per routine frame (parameters, DECLAREd
     /// variables, FOUND, loop variables, TG_*); more are ColumnCapacity.
     routine_variables: usize = 24,
@@ -381,11 +500,53 @@ pub fn workRows(comptime config: Config) usize {
     return if (config.work_rows == 0) config.rows_per_table else config.work_rows;
 }
 
+/// Cells a work row counts (Config.workspace_row_cells).
+pub fn workRowCells(comptime config: Config) usize {
+    if (config.workspace_row_cells == 0 or config.workspace_row_cells >= config.columns) return config.columns;
+    return config.workspace_row_cells;
+}
+
+/// A stored column's number where catalogs keep one (keys, INCLUDE
+/// columns, partition keys, ALTER TABLE sources, sequence owners, trigger
+/// column lists): a byte up to 255 columns (its top values are sentinels),
+/// 16 bits beyond (change-log definition format 10).
+pub fn ColumnNumber(comptime config: Config) type {
+    return if (config.columns <= 255) u8 else u16;
+}
+
+/// A table slot where transactions keep one (write sets, waits, locks): a
+/// byte up to 256 tables, 16 bits beyond.
+pub fn TableSlot(comptime config: Config) type {
+    return if (config.tables <= 256) u8 else u16;
+}
+
 pub fn projectionColumns(comptime config: Config) usize {
     if (config.projection_columns == 0) return config.columns;
-    if (config.projection_columns < config.columns or config.projection_columns > 255)
-        @compileError("projection_columns must cover stored columns and fit the SQL column index");
+    if (config.projection_columns < config.columns or config.projection_columns > 1664)
+        @compileError("projection_columns must cover stored columns and stay within PostgreSQL's 1664 target columns");
     return config.projection_columns;
+}
+
+/// Pooled list entries of one statement (Config.statement_lists).
+pub fn statementLists(comptime config: Config) usize {
+    return if (config.statement_lists == 0) 4 * config.columns + 64 else config.statement_lists;
+}
+
+/// Select-list entries and plan output columns of one statement
+/// (Config.statement_targets).
+pub fn statementTargets(comptime config: Config) usize {
+    const targets = comptime if (config.statement_targets == 0) 4 * projectionColumns(config) + 4 * config.subqueries else config.statement_targets;
+    comptime {
+        if (targets < projectionColumns(config)) @compileError("statement_targets must hold one full select list (projection_columns)");
+    }
+    return targets;
+}
+
+/// Cells per row that result memory is sized at (Config.result_width).
+pub fn resultWidth(comptime config: Config) usize {
+    if (config.result_width == 0) return projectionColumns(config);
+    if (config.result_width > projectionColumns(config)) @compileError("result_width must not exceed projection_columns");
+    return config.result_width;
 }
 
 pub fn resultRows(comptime config: Config) usize {
@@ -489,8 +650,9 @@ pub const Error = error{
     InvalidSettingValue,
     /// SQLSTATE 22003: a NUMERIC, REAL/DOUBLE or SMALLINT value is out of range.
     NumericValueOutOfRange,
-    /// SQLSTATE 54000: a NUMERIC result needs more than Config.numeric_digits
-    /// significant digits or a larger display scale (capacity limit).
+    /// SQLSTATE 54000: a NUMERIC result past the inline coefficient
+    /// (Config.numeric_digits digits, display scale 120) has no out-of-line
+    /// value memory to live in (none bound, or the region is full).
     NumericCapacity,
     /// SQLSTATE 22023: invalid type modifier or function argument.
     InvalidParameterValue,
@@ -1143,7 +1305,7 @@ pub const NominalColumnType = struct {
     /// regclass / regtype / regnamespace: an OID value that prints as the
     /// object's name; vector: an int2vector / oidvector array (catalog
     /// lane, B11 wave 6).
-    representation: enum(u8) { scalar, flat_record, regclass, regtype, regnamespace, vector, regprocedure } = .scalar,
+    representation: enum(u8) { scalar, flat_record, regclass, regtype, regnamespace, vector, regprocedure, regrole } = .scalar,
 };
 
 /// The durable typmod constraints shared by table and composite definitions.
@@ -1153,7 +1315,7 @@ pub fn validTypeTypmod(comptime config: Config, data_type: DataType, typmod: i32
         .mysql_bigint_unsigned => typmod == -1 and config.numeric_digits >= 20,
         .numeric => typmod == -1 or blk: {
             const decoded = numeric.Ops(config.numeric_digits).decodeTypmod(typmod) orelse break :blk false;
-            break :blk decoded.precision >= 1 and decoded.precision <= config.numeric_digits and decoded.scale >= -1000 and decoded.scale <= 1000;
+            break :blk decoded.precision >= 1 and decoded.precision <= 1000 and decoded.scale >= -1000 and decoded.scale <= 1000;
         },
         .timestamp, .timestamptz, .time, .timetz => typmod >= -1 and typmod <= 6,
         // INTERVAL fields / precision (wave 5).
@@ -1284,7 +1446,7 @@ pub fn typeStorage(data_type: DataType) u8 {
 /// BIGINT UNSIGNED deliberately reuses the exact Numeric cell format.
 /// A zero-scale finite value in the u64 range is its canonical representation.
 pub fn mysqlUnsignedValue(value: *const numeric.Numeric) ?u64 {
-    if (value.special != .finite or value.negative or value.dscale != 0) return null;
+    if (value.special != .finite or value.negative or value.dscale != 0 or value.long) return null;
     const magnitude = value.coef();
     if (magnitude > 18446744073709551615) return null;
     return @intCast(magnitude);
@@ -1520,6 +1682,7 @@ pub fn regtypeName(oid: u32) ?[]const u8 {
         record_array_oid => return "record[]",
         4089 => return "regnamespace",
         2202 => return "regprocedure",
+        4096 => return "regrole",
         // Catalog-only types (B11 wave 6, catalog lane).
         22 => return "int2vector",
         27 => return "tid",
@@ -1533,6 +1696,7 @@ pub fn regtypeName(oid: u32) ?[]const u8 {
         2210 => return "regclass[]",
         4090 => return "regnamespace[]",
         2207 => return "regprocedure[]",
+        4097 => return "regrole[]",
         else => {},
     }
     const data_type = typeFromOid(oid) orelse return null;
@@ -1557,6 +1721,7 @@ pub fn regtypeInput(input: []const u8) error{ UndefinedObject, NumericValueOutOf
     if (keyword(input, "anyarray")) return catalog_anyarray_oid;
     if (keyword(input, "regnamespace")) return 4089;
     if (keyword(input, "regprocedure")) return 2202;
+    if (keyword(input, "regrole")) return 4096;
     const data_type = typeByName(input) orelse return error.UndefinedObject;
     return typeOid(data_type);
 }
@@ -1718,6 +1883,8 @@ pub fn Values(comptime config: Config) type {
         /// value heap, statement scratch or a result's value bytes hold them.
         pub fn outOfLine(value: *const Cell) ?[]const u8 {
             switch (value.*) {
+                // Long numerics keep their coefficient limbs out of line.
+                .numeric => |*number| if (number.long) return number.longBytes(),
                 inline else => |*payload| if (@TypeOf(payload.*) == Text) {
                     if (payload.indirect()) return payload.slice();
                 },
@@ -1729,6 +1896,7 @@ pub fn Values(comptime config: Config) type {
         pub fn relocated(value: *const Cell, bytes: []const u8) Cell {
             var out = value.*;
             switch (out) {
+                .numeric => |*number| number.* = number.relocated(bytes),
                 inline else => |*payload| if (@TypeOf(payload.*) == Text) {
                     payload.* = Text.fromValueBytes(bytes);
                 },
@@ -1736,10 +1904,11 @@ pub fn Values(comptime config: Config) type {
             return out;
         }
 
-        /// Kinds a table stores out of line (value tag 51 carries them).
+        /// Kinds a table stores out of line (value tag 51 carries them;
+        /// arrays and records keep their element-wise tags 21, 57 and 49).
         pub fn storableOutOfLine(value: *const Cell) bool {
             return switch (value.*) {
-                .text, .jsonb, .bpchar, .bytea, .xml => true,
+                .text, .jsonb, .bpchar, .bytea, .xml, .array, .record, .numeric => true,
                 else => false,
             };
         }
@@ -2154,9 +2323,11 @@ pub fn Values(comptime config: Config) type {
                 const element = elementData(column.data_type) orelse return error.TypeMismatch;
                 if (Arrays.elementType(value.array.slice()) != element) return error.TypeMismatch;
                 const member: Column = .{ .data_type = element, .typmod = column.typmod };
+                // An element longer than a cell lies inside the array's own
+                // bytes (an array out of line), so it is checked as stored.
                 var reader = Arrays.Reader.init(value.array.slice());
                 var cell: Cell = undefined;
-                while (reader.next(&cell)) try validate(&member, &cell);
+                while (reader.next(&cell)) try validateValue(&member, &cell);
                 return;
             }
             if (value.* == .record) {
@@ -2170,7 +2341,7 @@ pub fn Values(comptime config: Config) type {
                     // (records lane: what the change log carries; 0A000).
                     if (item.cell == .array and elementData(item.data_type) == .record) try flatElements(item.cell.array.slice());
                     const member: Column = .{ .data_type = item.data_type, .typmod = item.typmod };
-                    try validate(&member, &item.cell);
+                    try validateValue(&member, &item.cell);
                 }
                 return;
             }
@@ -2235,8 +2406,8 @@ pub const Limit = enum(u8) {
     /// Config.relations: FROM items of one query block.
     relations,
     /// Config.columns: columns of a table, and every list sized like
-    /// one (GROUP BY, ORDER BY, DISTINCT ON, PARTITION BY, USING,
-    /// column lists, aggregates and windows of one block).
+    /// one (column lists of CREATE TABLE, INSERT, COPY and UPDATE, USING,
+    /// index and constraint keys, CTE and view column names).
     columns,
     /// Config.projection_columns: output columns of one query block.
     projection_columns,
@@ -2248,7 +2419,8 @@ pub const Limit = enum(u8) {
     statement_parameters,
     /// Config.predicates: leaf predicates of one WHERE.
     predicates,
-    /// Config.columns x Config.subqueries: window definitions.
+    /// Config.windows: window definitions of a statement, and
+    /// Config.block_windows: window functions of one query block.
     windows,
     /// 64 GROUP BY keys (fixed).
     group_keys,
@@ -2274,6 +2446,20 @@ pub const Limit = enum(u8) {
     /// A list with no option of its own (Ast.Pool.limit_what names it,
     /// limit_max is its size).
     fixed,
+    /// Config.window_keys / window_key_pool / block_window_keys: keys of
+    /// one window, of a statement's windows, of one block's windows.
+    window_keys,
+    /// Config.list_keys: GROUP BY, ORDER BY, DISTINCT ON and WITH TIES
+    /// keys of one query block.
+    list_keys,
+    /// Config.block_aggregates: aggregate calls of one query block.
+    aggregates,
+    /// Config.statement_lists: column-name and SET list entries of one
+    /// statement together.
+    statement_lists,
+    /// Config.statement_targets: select-list entries and output columns
+    /// of every query block of one statement together.
+    statement_targets,
 };
 
 /// What a stage of the executor was holding when the query workspace

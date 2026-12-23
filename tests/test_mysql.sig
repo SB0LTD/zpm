@@ -6,6 +6,7 @@
 const std = @import("std");
 const sql = @import("sql");
 const mysql = @import("mysql");
+const scram = @import("scram");
 const db_store = @import("db_store");
 const Raw = sql.Database(.{ .tables = 2, .columns = 4, .rows_per_table = 4, .name_bytes = 63, .text_bytes = 64, .integer_bits = 32 });
 const Store = db_store.Store(Raw);
@@ -242,25 +243,25 @@ fn concurrentCommittedVisibility() !void {
     try check(first.transactionStatus() == 'T');
     _ = try command(a, first, "UPDATE views SET id = 2 WHERE id = 1");
     _ = try command(b, second, "SELECT id FROM views");
-    try check(b.result.row_count == 1 and b.result.rows[0].cells[0].integer == 1);
+    try check(b.result.row_count == 1 and b.result.row(0)[0].integer == 1);
     // READ COMMITTED: the same-row writer waits (blocked, nothing consumed
     // or written), then re-checks the committed row: id is now 2, UPDATE 0.
     const parked = try command(b, second, "UPDATE views SET id = 3 WHERE id = 1");
     try check(parked.blocked and parked.consumed == 0 and parked.written == 0 and second.blocked());
     _ = try command(a, first, "SELECT id FROM views");
-    try check(a.result.rows[0].cells[0].integer == 2);
+    try check(a.result.row(0)[0].integer == 2);
     _ = try command(a, first, "COMMIT");
     try check(output[4] == 0 and first.transactionStatus() == 'I');
     const resumed = try command(b, second, "UPDATE views SET id = 3 WHERE id = 1");
     try check(!resumed.blocked and output[4] == 0 and output[5] == 0 and second.transactionStatus() == 'I');
     _ = try command(a, first, "SELECT id FROM views");
-    try check(first.transactionStatus() == 'I' and a.result.rows[0].cells[0].integer == 2);
+    try check(first.transactionStatus() == 'I' and a.result.row(0)[0].integer == 2);
     _ = try command(a, first, "BEGIN");
     _ = try command(a, first, "UPDATE views SET id = 4 WHERE id = 2");
     _ = try command(a, first, "COMMIT");
     try check(output[4] == 0 and first.transactionStatus() == 'I');
     _ = try command(b, second, "SELECT id FROM views");
-    try check(b.result.rows[0].cells[0].integer == 4);
+    try check(b.result.row(0)[0].integer == 4);
 }
 
 fn connectReady(session: *Session, db: *DB) !void {
@@ -278,7 +279,7 @@ fn nativeIdentifierAndLimit() !void {
     try connect(session, db);
 
     _ = try command(session, db, "SELECT 1 AS `value`");
-    try check(session.result.row_count == 1 and session.result.rows[0].cells[0].integer == 1);
+    try check(session.result.row_count == 1 and session.result.row(0)[0].integer == 1);
     try same(session.result.column_names[0].slice(), "value");
     try check(session.result.column_types[0] == .integer);
     _ = try command(session, db, "CREATE TABLE `tdd_a`(`id` INT PRIMARY KEY,`v``x` INT)");
@@ -286,17 +287,17 @@ fn nativeIdentifierAndLimit() !void {
     _ = try command(session, db, "INSERT INTO `tdd_a`(`id`,`v``x`) VALUES(1,10),(2,20),(3,30),(4,40)");
     try check(output[4] == 0);
     _ = try command(session, db, "SELECT id FROM tdd_a ORDER BY id LIMIT 1,2");
-    try check(session.result.row_count == 2 and session.result.rows[0].cells[0].integer == 2 and session.result.rows[1].cells[0].integer == 3);
+    try check(session.result.row_count == 2 and session.result.row(0)[0].integer == 2 and session.result.row(1)[0].integer == 3);
     try check(session.result.column_types[0] == .integer32);
     _ = try command(session, db, "SELECT `a`.`v``x` AS `x``y` FROM `tdd_a` AS `a` ORDER BY `a`.`id` DESC LIMIT 1,1");
-    try check(session.result.row_count == 1 and session.result.rows[0].cells[0].integer == 30);
+    try check(session.result.row_count == 1 and session.result.row(0)[0].integer == 30);
     try same(session.result.column_names[0].slice(), "x`y");
     _ = try command(session, db, "SELECT id FROM tdd_a ORDER BY id LIMIT 0,0");
     try check(session.result.row_count == 0 and session.result.column_count == 1);
     _ = try command(session, db, "SELECT id FROM tdd_a ORDER BY id LIMIT 10,2");
     try check(session.result.row_count == 0 and session.result.column_count == 1);
     _ = try command(session, db, "SELECT id FROM tdd_a ORDER BY id LIMIT 2 OFFSET 1");
-    try check(session.result.row_count == 2 and session.result.rows[0].cells[0].integer == 2);
+    try check(session.result.row_count == 2 and session.result.row(0)[0].integer == 2);
     for ([_][]const u8{
         "SELECT 1 AS ``", "SELECT 1 AS `unclosed", "SELECT 1 AS `x\x00y`",
         "SELECT 1 LIMIT -1, 1", "SELECT 1 LIMIT 1, -1", "SELECT 1 LIMIT 1, 1 OFFSET 1",
@@ -314,8 +315,8 @@ fn nativeIdentifierAndLimit() !void {
     try check(output[4] == 0xff);
     try check(store.database.tableCount() == 1);
     _ = try command(session, db, "SELECT '`quoted literal`' AS \"double\"");
-    try check(session.result.row_count == 1 and session.result.rows[0].cells[0] == .text);
-    try same(session.result.rows[0].cells[0].text.slice(), "`quoted literal`");
+    try check(session.result.row_count == 1 and session.result.row(0)[0] == .text);
+    try same(session.result.row(0)[0].text.slice(), "`quoted literal`");
 }
 
 var syntax_recovered: Raw = .{};
@@ -333,7 +334,7 @@ fn nativeGrammarAndReplay() !void {
     try store.database.executeChanges("INSERT INTO `t``x` VALUES(1,10),(2,20)", &result, &record, &used, null, null);
     try syntax_recovered.applyChangeRecord(record[0..used], &syntax_replay);
     try syntax_recovered.execute("SELECT \"v`x\" FROM \"t`x\" ORDER BY id LIMIT 1 OFFSET 1", &result);
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == 20);
+    try check(result.row_count == 1 and result.row(0)[0].integer == 20);
 
     for ([_]sql.Dialect{ .postgres, .tds }) |dialect| {
         syntax_recovered.dialect = dialect;
@@ -370,7 +371,7 @@ fn nativeSignedIntegerLiterals() !void {
         try check(session.result.row_count == 1 and session.result.column_count == probe.values.len);
         for (probe.values, 0..) |expected, index| {
             try check(session.result.column_types[index] == .integer);
-            try check(session.result.rows[0].cells[index].integer == expected);
+            try check(session.result.row(0)[index].integer == expected);
         }
     }
     _ = try command(session, db, "CREATE TABLE signed_values(i INT PRIMARY KEY)");
@@ -385,17 +386,17 @@ fn nativeSignedIntegerLiterals() !void {
         const metadata = try reader.next();
         try check(metadata.len >= 13 and metadata[metadata.len - 6] == kind);
         try check(metadata[metadata.len - 5] & 32 == 0 and metadata[metadata.len - 3] == 0);
-        try check(session.result.rows[0].cells[index].integer == expected);
+        try check(session.result.row(0)[index].integer == expected);
     }
     const shared = try command(session, db, "SELECT SUBSTRING('abcdef',2,3), LAG(i,1) OVER (ORDER BY i) FROM signed_values");
     try check(shared.written > 0 and output[4] == 2);
-    try check(session.result.row_count == 1 and session.result.rows[0].cells[1] == .null_value);
-    try same(session.result.rows[0].cells[0].text.slice(), "bcd");
+    try check(session.result.row_count == 1 and session.result.row(0)[1] == .null_value);
+    try same(session.result.row(0)[0].text.slice(), "bcd");
     var result: Raw.Result = .{};
     store.database.dialect = .mysql;
     try store.database.execute("SELECT CAST(1 AS DECIMAL(5,2)), 9223372036854775808, 18446744073709551616, -9223372036854775809", &result);
     try check(result.row_count == 1 and result.column_count == 4);
-    for ([_]sql.DataType{ .numeric, .mysql_bigint_unsigned, .numeric, .numeric }, result.column_types[0..4], result.rows[0].cells[0..4]) |expected, kind, cell|
+    for ([_]sql.DataType{ .numeric, .mysql_bigint_unsigned, .numeric, .numeric }, result.column_types[0..4], result.row(0)[0..4]) |expected, kind, cell|
         try check(kind == expected and cell == .numeric);
     if (store.database.execute("SELECT -(-9223372036854775808)", &result)) |_| return error.UnexpectedIntegerOverflow else |err|
         try check(err == error.IntegerOverflow);
@@ -440,7 +441,7 @@ fn nativeIfnullAndDateAdd() !void {
     const typed = try reader.next();
     try check(typed.len >= 13 and typed[typed.len - 6] == 10 and typed[typed.len - 3] == 0);
     try check(session.result.row_count == 1 and session.result.column_count == 4);
-    const values = &session.result.rows[0].cells;
+    const values = session.result.row(0);
     try same(values[0].text.slice(), "2024-02-29");
     try same(values[1].text.slice(), "2023-02-28");
     try check(values[2] == .null_value and values[3] == .null_value);
@@ -458,8 +459,8 @@ fn nativeIfnullAndDateAdd() !void {
     try check(output[4] == 2 and session.result.row_count == 2);
     try same(session.result.column_names[0].slice(), "shifted");
     try same(values[0].text.slice(), "2024-02-29");
-    try check(values[1].integer == 1 and session.result.rows[1].cells[0] == .null_value);
-    try check(session.result.rows[1].cells[1].integer == 2);
+    try check(values[1].integer == 1 and session.result.row(1)[0] == .null_value);
+    try check(session.result.row(1)[1].integer == 2);
 
     for ([_][]const u8{
         "SELECT DATE_ADD('2025-01-01',INTERVAL 1 HOUR)",
@@ -494,13 +495,13 @@ fn nativeReplace() !void {
     _ = try command(session, db, "REPLACE replacements(id) VALUES(1)");
     try check(output[4] == 0 and output[5] == 2);
     _ = try command(session, db, "SELECT v,note FROM replacements WHERE id=1");
-    try check(session.result.row_count == 1 and session.result.rows[0].cells[0].integer == 9 and session.result.rows[0].cells[1] == .null_value);
+    try check(session.result.row_count == 1 and session.result.row(0)[0].integer == 9 and session.result.row(0)[1] == .null_value);
     _ = try command(session, db, "REPLACE INTO replacements VALUES (1,3,NULL),(1,4,NULL)");
     try check(output[4] == 0 and output[5] == 4);
     _ = try command(session, db, "REPLACE INTO replacements VALUES (1,5,NULL),(2,NULL,NULL)");
     try check(output[4] == 0xff);
     _ = try command(session, db, "SELECT id,v FROM replacements ORDER BY id");
-    try check(session.result.row_count == 1 and session.result.rows[0].cells[0].integer == 1 and session.result.rows[0].cells[1].integer == 4);
+    try check(session.result.row_count == 1 and session.result.row(0)[0].integer == 1 and session.result.row(0)[1].integer == 4);
     _ = try command(session, db, "BEGIN");
     try check(output[4] == 0 and db.transactionStatus() == 'T');
     _ = try command(session, db, "REPLACE INTO replacements VALUES (1,7,NULL)");
@@ -508,13 +509,13 @@ fn nativeReplace() !void {
     _ = try command(session, db, "ROLLBACK");
     try check(output[4] == 0 and db.transactionStatus() == 'I');
     _ = try command(session, db, "SELECT v FROM replacements WHERE id=1");
-    try check(session.result.row_count == 1 and session.result.rows[0].cells[0].integer == 4);
+    try check(session.result.row_count == 1 and session.result.row(0)[0].integer == 4);
     _ = try command(session, db, "CREATE TABLE unique_values(id INT PRIMARY KEY,v INT UNIQUE)");
     try check(output[4] == 0);
     _ = try command(session, db, "REPLACE INTO unique_values VALUES (1,2)");
     try check(output[4] == 0xff);
     _ = try command(session, db, "SELECT COUNT(*) FROM unique_values");
-    try check(session.result.rows[0].cells[0].integer == 0);
+    try check(session.result.row(0)[0].integer == 0);
 
     store = .{};
     store.database.dialect = .mysql;
@@ -532,7 +533,7 @@ fn nativeReplace() !void {
     }
     try check(result.affected_rows == 2);
     try syntax_recovered.execute("SELECT v FROM replay_replace WHERE id=1", &result);
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == 90);
+    try check(result.row_count == 1 and result.row(0)[0].integer == 90);
     // The PostgreSQL dialect has no REPLACE: a syntax error (42601), as native.
     if (syntax_recovered.execute("REPLACE INTO replay_replace VALUES(1,0)", &result)) |_| return error.UnexpectedDialectSyntax else |err|
         try check(err == error.Syntax);
@@ -557,16 +558,16 @@ fn nativeAutoIncrement() !void {
     _ = try command(a, first, "INSERT INTO autos VALUES(10,22)");
     try check(output[4] == 0 and output[5] == 1 and output[6] == 10);
     const last_id = try command(a, first, "SELECT LAST_INSERT_ID()");
-    try check(a.result.row_count == 1 and a.result.rows[0].cells[0].numeric.coef() == 1);
+    try check(a.result.row_count == 1 and a.result.row(0)[0].numeric.coef() == 1);
     var last_id_fields: Reader = .{ .source = output[0..last_id.written] };
     try same(try last_id_fields.next(), &.{1});
     try unsignedField(&last_id_fields);
     _ = try command(a, first, "INSERT INTO autos VALUES(NULL,33),(0,44)");
     try check(output[4] == 0 and output[5] == 2 and output[6] == 11);
     _ = try command(a, first, "SELECT id FROM autos ORDER BY v");
-    try check(a.result.row_count == 4 and a.result.rows[2].cells[0].integer == 11 and a.result.rows[3].cells[0].integer == 12);
+    try check(a.result.row_count == 4 and a.result.row(2)[0].integer == 11 and a.result.row(3)[0].integer == 12);
     _ = try command(b, second, "SELECT LAST_INSERT_ID()");
-    try check(b.result.row_count == 1 and b.result.rows[0].cells[0].numeric.coef() == 0);
+    try check(b.result.row_count == 1 and b.result.row(0)[0].numeric.coef() == 0);
 
     _ = try command(a, first, "UPDATE autos SET id=300 WHERE v=22");
     try check(output[4] == 0 and output[5] == 1 and output[6] == 0);
@@ -577,7 +578,7 @@ fn nativeAutoIncrement() !void {
     try check(output[4] == 0 and output[5] == 1 and output[6] == 0xfc and output[7] == 45 and output[8] == 1);
     _ = try command(a, first, "ROLLBACK");
     _ = try command(a, first, "SELECT LAST_INSERT_ID()");
-    try check(a.result.row_count == 1 and a.result.rows[0].cells[0].numeric.coef() == 301);
+    try check(a.result.row_count == 1 and a.result.row(0)[0].numeric.coef() == 301);
     _ = try command(a, first, "INSERT INTO autos(v) VALUES(66)");
     try check(output[4] == 0 and output[5] == 1 and output[6] == 0xfc and output[7] == 46 and output[8] == 1);
     _ = try command(a, first, "TRUNCATE TABLE autos");
@@ -595,7 +596,7 @@ fn nativeAutoIncrement() !void {
     try check(output[4] == 0 and output[5] == 2);
     _ = try command(a, first, "ROLLBACK");
     _ = try command(a, first, "SELECT v FROM autos WHERE id=1");
-    try check(a.result.row_count == 1 and a.result.rows[0].cells[0].integer == 99);
+    try check(a.result.row_count == 1 and a.result.row(0)[0].integer == 99);
     _ = try command(a, first, "REPLACE INTO autos(v) VALUES(101)");
     try check(output[4] == 0 and output[5] == 1 and output[6] == 2);
 
@@ -615,7 +616,7 @@ fn nativeAutoIncrement() !void {
         try syntax_recovered.applyChangeRecord(record[0..used], &syntax_replay);
     }
     try syntax_recovered.execute("SELECT id FROM autos WHERE v=24", &result);
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == 1);
+    try check(result.row_count == 1 and result.row(0)[0].integer == 1);
     syntax_recovered.dialect = .mysql;
     try syntax_recovered.execute("REPLACE INTO autos(v) VALUES(21)", &result);
     try check(result.mysql_insert_id == 78 and result.mysql_generated_id == 78);
@@ -660,9 +661,9 @@ fn unsignedSumAndCasts(session: *Session, db: *DB) !void {
     }
     _ = try command(session, db,
         "SELECT SUM(v) AS exact_total,COUNT(v) FROM unsigned_values GROUP BY id=0 ORDER BY COUNT(v)");
-    try check(session.result.row_count == 2 and session.result.rows[0].cells[0] == .null_value);
-    try check(session.result.rows[1].cells[0].numeric.coef() == 18446744073709551616 and
-        session.result.rows[1].cells[1].integer == 2);
+    try check(session.result.row_count == 2 and session.result.row(0)[0] == .null_value);
+    try check(session.result.row(1)[0].numeric.coef() == 18446744073709551616 and
+        session.result.row(1)[1].integer == 2);
 
     const casted = try command(session, db, "SELECT CAST(-1 AS UNSIGNED) AS u,CAST(18446744073709551615 AS SIGNED) AS s");
     var casts: Reader = .{ .source = output[0..casted.written] };
@@ -680,13 +681,13 @@ fn unsignedSumAndCasts(session: *Session, db: *DB) !void {
         "SELECT CAST(id AS SIGNED INTEGER),CAST(v AS UNSIGNED INTEGER) AS value FROM unsigned_values WHERE id=9223372036854775808");
     try same(session.result.column_names[0].slice(), "CAST(id AS SIGNED INTEGER)");
     try same(session.result.column_names[1].slice(), "value");
-    try check(session.result.row_count == 1 and session.result.rows[0].cells[0].integer == -9223372036854775808 and
-        session.result.rows[0].cells[1].numeric.coef() == 18446744073709551615);
+    try check(session.result.row_count == 1 and session.result.row(0)[0].integer == -9223372036854775808 and
+        session.result.row(0)[1].numeric.coef() == 18446744073709551615);
     _ = try command(session, db, "SELECT CAST(CAST(-1 AS UNSIGNED) AS SIGNED),CAST(NULL AS UNSIGNED)");
-    try check(session.result.row_count == 1 and session.result.rows[0].cells[0].integer == -1 and
-        session.result.column_types[1] == .mysql_bigint_unsigned and session.result.rows[0].cells[1] == .null_value);
+    try check(session.result.row_count == 1 and session.result.row(0)[0].integer == -1 and
+        session.result.column_types[1] == .mysql_bigint_unsigned and session.result.row(0)[1] == .null_value);
     _ = try command(session, db, "SELECT id FROM unsigned_values WHERE id=CAST(-1 AS UNSIGNED)");
-    try check(session.result.row_count == 1 and session.result.rows[0].cells[0].numeric.coef() == 18446744073709551615);
+    try check(session.result.row_count == 1 and session.result.row(0)[0].numeric.coef() == 18446744073709551615);
 }
 
 fn nativeBigintUnsigned() !void {
@@ -723,13 +724,13 @@ fn nativeBigintUnsigned() !void {
     _ = try command(session, db, "SELECT id FROM unsigned_values WHERE id=-1");
     try check(session.result.row_count == 0);
     _ = try command(session, db, "SELECT id FROM unsigned_values WHERE id IN (0,18446744073709551615) ORDER BY id");
-    try check(session.result.row_count == 2 and session.result.rows[0].cells[0].numeric.coef() == 0 and
-        session.result.rows[1].cells[0].numeric.coef() == 18446744073709551615);
+    try check(session.result.row_count == 2 and session.result.row(0)[0].numeric.coef() == 0 and
+        session.result.row(1)[0].numeric.coef() == 18446744073709551615);
     _ = try command(session, db, "SELECT id FROM unsigned_values WHERE id BETWEEN 1 AND 18446744073709551615 ORDER BY id");
-    try check(session.result.row_count == 2 and session.result.rows[0].cells[0].numeric.coef() == 9223372036854775808);
+    try check(session.result.row_count == 2 and session.result.row(0)[0].numeric.coef() == 9223372036854775808);
     _ = try command(session, db, "SELECT MIN(id),MAX(id),COUNT(*) FROM unsigned_values");
-    try check(session.result.row_count == 1 and session.result.rows[0].cells[0].numeric.coef() == 0 and
-        session.result.rows[0].cells[1].numeric.coef() == 18446744073709551615 and session.result.rows[0].cells[2].integer == 3);
+    try check(session.result.row_count == 1 and session.result.row(0)[0].numeric.coef() == 0 and
+        session.result.row(0)[1].numeric.coef() == 18446744073709551615 and session.result.row(0)[2].integer == 3);
     try unsignedSumAndCasts(session, db);
 
     for ([_][]const u8{
@@ -756,8 +757,8 @@ fn nativeBigintUnsigned() !void {
         try check(output[4] == 0xff);
     }
     _ = try command(session, db, "SELECT id,v FROM unsigned_values WHERE id<=1 ORDER BY id");
-    try check(session.result.row_count == 1 and session.result.rows[0].cells[0].numeric.coef() == 0 and
-        session.result.rows[0].cells[1] == .null_value);
+    try check(session.result.row_count == 1 and session.result.row(0)[0].numeric.coef() == 0 and
+        session.result.row(0)[1] == .null_value);
     _ = try command(session, db, "UPDATE unsigned_values SET v=9223372036854775808 WHERE id=0");
     try check(output[4] == 0 and output[5] == 1);
     _ = try command(session, db, "UPDATE unsigned_values SET v=CAST(-1 AS UNSIGNED) WHERE id=0");
@@ -783,22 +784,333 @@ fn nativeBigintUnsigned() !void {
     try syntax_recovered.execute("SELECT * FROM unsigned_values ORDER BY id", &result);
     try check(result.row_count == 2 and result.column_types[0] == .mysql_bigint_unsigned and
         result.column_types[1] == .mysql_bigint_unsigned);
-    try check(result.rows[0].cells[0].numeric.coef() == 0 and result.rows[0].cells[1].numeric.coef() == 18446744073709551615 and
-        result.rows[1].cells[0].numeric.coef() == 18446744073709551615 and result.rows[1].cells[1].numeric.coef() == 1);
+    try check(result.row(0)[0].numeric.coef() == 0 and result.row(0)[1].numeric.coef() == 18446744073709551615 and
+        result.row(1)[0].numeric.coef() == 18446744073709551615 and result.row(1)[1].numeric.coef() == 1);
     try syntax_recovered.execute("SELECT total FROM exact_total", &result);
     try check(result.column_types[0] == .numeric and result.column_typmods[0] == -1 and
-        result.row_count == 1 and result.rows[0].cells[0].numeric.coef() == 18446744073709551615);
+        result.row_count == 1 and result.row(0)[0].numeric.coef() == 18446744073709551615);
     syntax_recovered.dialect = .postgres;
     try syntax_recovered.execute("SELECT id FROM unsigned_values WHERE id=18446744073709551615", &result);
     try check(result.row_count == 1 and result.column_types[0] == .numeric and
-        result.rows[0].cells[0].numeric.coef() == 18446744073709551615);
+        result.row(0)[0].numeric.coef() == 18446744073709551615);
     try syntax_recovered.execute("SELECT CAST(-1 AS BIGINT)", &result);
-    try check(result.row_count == 1 and result.column_types[0] == .integer and result.rows[0].cells[0].integer == -1);
+    try check(result.row_count == 1 and result.column_types[0] == .integer and result.row(0)[0].integer == -1);
     if (syntax_recovered.execute("SELECT CAST(-1 AS UNSIGNED)", &result)) |_| return error.UnexpectedDialectSyntax else |err|
         try check(err == error.UndefinedObject);
 }
 
+/// HandshakeResponse41 for caching_sha2_password (or another plugin).
+fn shaResponse(buffer: []u8, user: []const u8, data: []const u8, plugin: []const u8, ssl: bool) []const u8 {
+    @memset(buffer[0..32], 0);
+    const flags: u32 = 0x200 | 0x8000 | 0x80000 | 8 | (if (ssl) @as(u32, 0x800) else 0);
+    for (0..4) |index| buffer[index] = @truncate(flags >> @intCast(index * 8));
+    buffer[8] = 45;
+    var position: usize = 32;
+    @memcpy(buffer[position..][0..user.len], user);
+    position += user.len;
+    buffer[position] = 0;
+    position += 1;
+    buffer[position] = @intCast(data.len);
+    position += 1;
+    @memcpy(buffer[position..][0..data.len], data);
+    position += data.len;
+    @memcpy(buffer[position..][0..7], "ramsql\x00");
+    position += 7;
+    @memcpy(buffer[position..][0..plugin.len], plugin);
+    position += plugin.len;
+    buffer[position] = 0;
+    return buffer[0 .. position + 1];
+}
+
+fn sslRequest(buffer: []u8) []const u8 {
+    @memset(buffer[0..32], 0);
+    const flags: u32 = 0x200 | 0x8000 | 0x80000 | 8 | 0x800;
+    for (0..4) |index| buffer[index] = @truncate(flags >> @intCast(index * 8));
+    buffer[8] = 45;
+    return buffer[0..32];
+}
+
+fn beginAuthenticated(session: *Session, db: *DB, login: mysql.Authentication, tls: bool, seed: u8) ![20]u8 {
+    store = .{};
+    db.* = .{ .store = &store, .id = 1 };
+    session.* = .{};
+    var nonce: [20]u8 = undefined;
+    for (&nonce, 0..) |*byte, index| byte.* = @intCast(0x21 + (index * 7 + seed) % 90);
+    try session.configureAuthentication(login, &nonce);
+    if (tls) try session.offerTls();
+    const n = try session.begin(&output);
+    const greeting = output[4..n];
+    // Nonce halves in the greeting, CLIENT_SSL when offered, the plugin name.
+    try same(greeting[18..26], nonce[0..8]);
+    try check((greeting[28] & 0x08 != 0) == tls);
+    try same(greeting[greeting.len - 22 ..], "caching_sha2_password\x00");
+    return nonce;
+}
+
+fn sha2Authentication() !void {
+    var salt: [16]u8 = undefined;
+    for (&salt, 0..) |*byte, index| byte.* = @intCast(index + 3);
+    const verifiers = [_]scram.Verifier{try scram.Verifier.fromPassword("app", "s3cret-pass", &salt, 4096)};
+    const credentials = try scram.Credentials.init(&verifiers, @splat(9));
+    var entries: [2]mysql.FastAuthEntry = undefined;
+    var cache = mysql.FastAuthCache.init(&entries);
+    const sha2: mysql.Authentication = .{ .source = scram.Source.fromCredentials(&credentials), .cache = &cache };
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    var scratch: [256]u8 = undefined;
+    var proof: [32]u8 = undefined;
+
+    // Cache miss over plain TCP: refused, the cleartext is never requested.
+    var nonce = try beginAuthenticated(session, db, sha2, true, 1);
+    mysql.clientScramble("s3cret-pass", &nonce, &proof);
+    var reply = try session.handle(db, packet(shaResponse(&scratch, "app", &proof, "caching_sha2_password", false), 1), &output);
+    try check(reply.close and output[3] == 2 and output[4] == 0xff and !session.authenticated);
+
+    // SSLRequest, then full authentication over TLS fills the cache.
+    const Case = struct { user: []const u8, password: []const u8, ok: bool };
+    for ([_]Case{
+        .{ .user = "app", .password = "wrong-pass", .ok = false },
+        .{ .user = "ghost", .password = "s3cret-pass", .ok = false },
+        .{ .user = "app", .password = "s3cret-pass", .ok = true },
+    }) |case| {
+        nonce = try beginAuthenticated(session, db, sha2, true, 2);
+        reply = try session.handle(db, packet(sslRequest(&scratch), 1), &output);
+        try check(reply.start_tls and reply.written == 0 and !reply.close and reply.consumed == 36);
+        mysql.clientScramble(case.password, &nonce, &proof);
+        reply = try session.handle(db, packet(shaResponse(&scratch, case.user, &proof, "caching_sha2_password", true), 2), &output);
+        // perform_full_authentication: every miss takes this one path.
+        try check(!reply.close and reply.written == 6 and output[3] == 3 and output[4] == 1 and output[5] == 4);
+        @memcpy(scratch[0..case.password.len], case.password);
+        scratch[case.password.len] = 0;
+        reply = try session.handle(db, packet(scratch[0 .. case.password.len + 1], 4), &output);
+        try check(reply.close == !case.ok and output[3] == 5 and session.authenticated == case.ok);
+        try check(output[4] == (if (case.ok) @as(u8, 0) else 0xff));
+        try check(cache.count() == @intFromBool(case.ok));
+    }
+    _ = try command(session, db, "SELECT 1");
+    try check(output[4] == 1);
+
+    // Fast authentication: the scramble alone, with or without TLS.
+    for ([_]bool{ true, false }) |tls| {
+        nonce = try beginAuthenticated(session, db, sha2, tls, 3);
+        mysql.clientScramble("s3cret-pass", &nonce, &proof);
+        reply = try session.handle(db, packet(shaResponse(&scratch, "app", &proof, "caching_sha2_password", false), 1), &output);
+        var reader: Reader = .{ .source = output[0..reply.written], .sequence = 2 };
+        try same(try reader.next(), &.{ 1, 3 });
+        try check((try reader.next())[0] == 0 and session.authenticated and !reply.close);
+    }
+    // A scramble for another nonce or password misses.
+    nonce = try beginAuthenticated(session, db, sha2, false, 4);
+    mysql.clientScramble("s3cret-pass", "another-nonce-twenty", &proof);
+    reply = try session.handle(db, packet(shaResponse(&scratch, "app", &proof, "caching_sha2_password", false), 1), &output);
+    try check(reply.close and output[4] == 0xff);
+    nonce = try beginAuthenticated(session, db, sha2, false, 4);
+    mysql.clientScramble("wrong-pass", &nonce, &proof);
+    reply = try session.handle(db, packet(shaResponse(&scratch, "app", &proof, "caching_sha2_password", false), 1), &output);
+    try check(reply.close and output[4] == 0xff);
+
+    // mysql_native_password is switched to caching_sha2_password.
+    nonce = try beginAuthenticated(session, db, sha2, false, 5);
+    reply = try session.handle(db, packet(shaResponse(&scratch, "app", "01234567890123456789", "mysql_native_password", false), 1), &output);
+    try check(!reply.close and output[3] == 2 and output[4] == 0xfe);
+    try same(output[5..][0..22], "caching_sha2_password\x00");
+    try same(output[27..][0..20], &nonce);
+    mysql.clientScramble("s3cret-pass", &nonce, &proof);
+    reply = try session.handle(db, packet(&proof, 3), &output);
+    try check(!reply.close and output[3] == 4 and output[4] == 1 and output[5] == 3 and session.authenticated);
+
+    // A changed credential generation invalidates the entry.
+    const Bumped = struct {
+        fn lookup(context: *const anyopaque, username: []const u8, out: *scram.Lookup) void {
+            const inner: *const scram.Credentials = @ptrCast(@alignCast(context));
+            scram.Source.fromCredentials(inner).lookup(username, out);
+            out.generation = 1;
+        }
+    };
+    const bumped: mysql.Authentication = .{ .source = .{ .context = &credentials, .lookupFn = &Bumped.lookup }, .cache = &cache };
+    nonce = try beginAuthenticated(session, db, bumped, false, 6);
+    mysql.clientScramble("s3cret-pass", &nonce, &proof);
+    reply = try session.handle(db, packet(shaResponse(&scratch, "app", &proof, "caching_sha2_password", false), 1), &output);
+    try check(reply.close and output[4] == 0xff and cache.count() == 0);
+
+    // forget() and clear() drop entries.
+    var lookup: scram.Lookup = .{};
+    scram.Source.fromCredentials(&credentials).lookup("app", &lookup);
+    cache.remember(&lookup, "s3cret-pass");
+    try check(cache.count() == 1);
+    cache.forget("app");
+    try check(cache.count() == 0);
+    cache.remember(&lookup, "s3cret-pass");
+    cache.clear();
+    try check(cache.count() == 0);
+
+    // Local trust is unchanged: CLIENT_SSL without TLS offered is refused.
+    store = .{};
+    db.* = .{ .store = &store, .id = 1 };
+    session.* = .{};
+    _ = try session.begin(&output);
+    reply = try session.handle(db, packet(sslRequest(&scratch), 1), &output);
+    try check(reply.close and !reply.start_tls and output[4] == 0xff);
+}
+
+/// One caching_sha2_password login against `store` (not reset): over TLS
+/// a cache miss sends the cleartext. Returns 0 for a login, else the MySQL
+/// error code; `fast` reports fast_auth_success.
+const CatalogOutcome = struct { code: u16 = 0, fast: bool = false };
+var catalog_entropy: u8 = 0;
+fn catalogEntropy(out: []u8) bool {
+    for (out) |*byte| {
+        catalog_entropy +%= 1;
+        byte.* = catalog_entropy;
+    }
+    return true;
+}
+var catalog_sessions: usize = 0;
+fn catalogSessions(_: *const Store, _: u32) usize {
+    return catalog_sessions;
+}
+
+fn errorCode(bytes: []const u8) u16 {
+    return @as(u16, bytes[1]) | (@as(u16, bytes[2]) << 8);
+}
+
+fn catalogLogin(login: mysql.Authentication, user: []const u8, password: []const u8, tls: bool) !CatalogOutcome {
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    db.* = .{ .store = &store, .id = 2 };
+    defer db.disconnect();
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    session.* = .{};
+    var nonce: [20]u8 = undefined;
+    for (&nonce, 0..) |*byte, index| byte.* = @intCast(0x21 + (index * 11 + catalog_entropy) % 90);
+    try session.configureAuthentication(login, &nonce);
+    if (tls) try session.offerTls();
+    _ = try session.begin(&output);
+    var scratch: [256]u8 = undefined;
+    var sequence: u8 = 1;
+    if (tls) {
+        const ssl = try session.handle(db, packet(sslRequest(&scratch), 1), &output);
+        try check(ssl.start_tls);
+        sequence = 2;
+    }
+    var proof: [32]u8 = undefined;
+    mysql.clientScramble(password, &nonce, &proof);
+    var reply = try session.handle(db, packet(shaResponse(&scratch, user, &proof, "caching_sha2_password", tls), sequence), &output);
+    var reader: Reader = .{ .source = output[0..reply.written], .sequence = sequence + 1 };
+    var body = try reader.next();
+    var outcome: CatalogOutcome = .{};
+    if (body[0] == 1 and body[1] == 3) {
+        outcome.fast = true;
+        body = try reader.next();
+    } else if (body[0] == 1 and body[1] == 4) {
+        try check(tls and !reply.close);
+        @memcpy(scratch[0..password.len], password);
+        scratch[password.len] = 0;
+        reply = try session.handle(db, packet(scratch[0 .. password.len + 1], sequence + 2), &output);
+        reader = .{ .source = output[0..reply.written], .sequence = sequence + 3 };
+        body = try reader.next();
+    }
+    if (body[0] == 0) {
+        try check(session.authenticated and !reply.close);
+        // ALTER ROLE ... SET applies to MySQL sessions too.
+        var result: Raw.Result = .{};
+        try db.execute("SELECT current_setting('search_path')", &result);
+        const value = result.row(0)[0].text.slice();
+        @memcpy(catalog_setting[0..value.len], value);
+        catalog_setting_len = value.len;
+        return outcome;
+    }
+    try check(body[0] == 0xff and reply.close and !session.authenticated);
+    outcome.code = errorCode(body);
+    return outcome;
+}
+var catalog_setting: [64]u8 = undefined;
+var catalog_setting_len: usize = 0;
+
+/// Catalog-stored role passwords: full and fast authentication, the
+/// configured credentials as fallback, and the fast-authentication cache
+/// invalidated by ALTER ROLE ... PASSWORD (the catalog's role generation).
+fn catalogAuthentication() !void {
+    var salt: [16]u8 = undefined;
+    for (&salt, 0..) |*byte, index| byte.* = @intCast(index + 5);
+    const verifiers = [_]scram.Verifier{try scram.Verifier.fromPassword("file_app", "file-pass", &salt, 4096)};
+    const credentials = try scram.Credentials.init(&verifiers, @splat(3));
+    var entries: [4]mysql.FastAuthEntry = undefined;
+    var cache = mysql.FastAuthCache.init(&entries);
+    const login: mysql.Authentication = .{ .source = scram.Source.fromCredentials(&credentials), .cache = &cache, .bind_role = true, .catalog = true };
+    store = .{};
+    store.entropy = &catalogEntropy;
+    const admin = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    admin.* = .{ .store = &store, .id = 1 };
+    defer admin.disconnect();
+    var result: Raw.Result = .{};
+    try admin.execute("CREATE ROLE sql_app LOGIN PASSWORD 'sql-pass'", &result);
+    try admin.execute("CREATE ROLE file_app LOGIN", &result);
+    try admin.execute("ALTER ROLE sql_app SET search_path = 'mysql_path'", &result);
+
+    // Full authentication (TLS), then fast authentication (plain TCP too).
+    var outcome = try catalogLogin(login, "sql_app", "sql-pass", true);
+    try check(outcome.code == 0 and !outcome.fast and cache.count() == 1);
+    try same(catalog_setting[0..catalog_setting_len], "mysql_path");
+    outcome = try catalogLogin(login, "sql_app", "sql-pass", false);
+    try check(outcome.code == 0 and outcome.fast);
+    try check((try catalogLogin(login, "sql_app", "file-pass", true)).code == 1045);
+    // A role without a catalog password uses the configured credentials.
+    outcome = try catalogLogin(login, "file_app", "file-pass", true);
+    try check(outcome.code == 0 and cache.count() == 2);
+    try check((try catalogLogin(login, "file_app", "file-pass", false)).fast);
+    // Without `catalog` the SQL-set password is unknown.
+    var plain = login;
+    plain.catalog = false;
+    try check((try catalogLogin(plain, "sql_app", "sql-pass", true)).code == 1045);
+
+    // ALTER ROLE ... PASSWORD: the old scramble misses (the entry is stale
+    // and dropped), a cache miss over plain TCP is refused, full
+    // authentication with the new password fills the cache again.
+    try admin.execute("ALTER ROLE sql_app PASSWORD 'sql-pass-2'", &result);
+    try check((try catalogLogin(login, "sql_app", "sql-pass", false)).code == 1045);
+    try check(cache.count() == 1);
+    try check((try catalogLogin(login, "sql_app", "sql-pass-2", false)).code == 1045);
+    try check((try catalogLogin(login, "sql_app", "sql-pass", true)).code == 1045);
+    outcome = try catalogLogin(login, "sql_app", "sql-pass-2", true);
+    try check(outcome.code == 0 and !outcome.fast);
+    try check((try catalogLogin(login, "sql_app", "sql-pass-2", false)).fast);
+    // Any role change (here another role created) makes entries stale too.
+    try admin.execute("CREATE ROLE other_role", &result);
+    try check((try catalogLogin(login, "sql_app", "sql-pass-2", false)).code == 1045);
+    try check((try catalogLogin(login, "sql_app", "sql-pass-2", true)).code == 0);
+
+    // VALID UNTIL in the past (or no clock): access denied, as a wrong password.
+    try admin.execute("ALTER ROLE sql_app VALID UNTIL '2001-01-01 00:00:00+00'", &result);
+    try check((try catalogLogin(login, "sql_app", "sql-pass-2", true)).code == 1045);
+    try admin.execute("ALTER ROLE sql_app VALID UNTIL 'infinity'", &result);
+    try check((try catalogLogin(login, "sql_app", "sql-pass-2", true)).code == 0);
+    // CONNECTION LIMIT: max_user_connections (1203).
+    store.role_sessions = &catalogSessions;
+    try admin.execute("ALTER ROLE sql_app CONNECTION LIMIT 1", &result);
+    catalog_sessions = 1;
+    try check((try catalogLogin(login, "sql_app", "sql-pass-2", true)).code == 1203);
+    catalog_sessions = 0;
+    try check((try catalogLogin(login, "sql_app", "sql-pass-2", true)).code == 0);
+    store.role_sessions = null;
+    try admin.execute("ALTER ROLE sql_app CONNECTION LIMIT -1", &result);
+    // NOLOGIN: a locked account (3118); its cache entry goes.
+    try admin.execute("ALTER ROLE sql_app NOLOGIN", &result);
+    try check((try catalogLogin(login, "sql_app", "sql-pass-2", true)).code == 3118);
+    try admin.execute("ALTER ROLE sql_app LOGIN", &result);
+    // md5: cleartext logins follow the SCRAM-only rule too.
+    try admin.execute("SET password_encryption = 'md5'", &result);
+    try admin.execute("ALTER ROLE sql_app PASSWORD 'sql-pass-2'", &result);
+    try admin.execute("RESET password_encryption", &result);
+    try check((try catalogLogin(login, "sql_app", "sql-pass-2", true)).code == 1045);
+    // Dropped.
+    try admin.execute("DROP ROLE sql_app", &result);
+    try check((try catalogLogin(login, "sql_app", "sql-pass-2", true)).code == 1045);
+    store = .{};
+}
+
 pub fn main(init: std.process.Init) !void {
+    try sha2Authentication();
+    try catalogAuthentication();
     try handshakeAndFragmentation();
     try typedResultsAndErrors();
     try nativeIdentifierAndLimit();

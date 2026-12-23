@@ -152,7 +152,7 @@ const Client = struct {
         var buffer: [128]u8 = undefined;
         const text = try std.fmt.bufPrint(&buffer, "SELECT count(*) FROM {s}", .{table});
         _ = try self.query(text);
-        return self.session.result.rows[0].cells[0].integer;
+        return self.session.result.row(0)[0].integer;
     }
 
     /// Sends one CopyData message whole and returns the reply.
@@ -217,7 +217,7 @@ fn forceQuotes(client: *Client, out: []u8) !void {
     const never_run = try client.query("COPY (SELECT nextval('copy_quote_seq') AS present) TO STDOUT (FORMAT CSV, FORCE_QUOTE (missing))");
     try check(equal(sqlstate(never_run) orelse "", "42703"));
     _ = try client.query("SELECT nextval('copy_quote_seq')");
-    try check(client.session.result.row_count == 1 and client.session.result.rows[0].cells[0].integer == 10);
+    try check(client.session.result.row_count == 1 and client.session.result.row(0)[0].integer == 10);
     _ = try client.query("DROP SEQUENCE copy_quote_seq");
 }
 
@@ -299,8 +299,8 @@ fn protocol() !void {
     try check(equal(tagOf(bytes).?, "COPY 3") and readyStatus(bytes).? == 'I');
     _ = try a.query("SELECT id, label, n, d FROM t ORDER BY id");
     const r = &a.session.result;
-    try check(r.row_count == 3 and equal(r.rows[2].cells[1].text.slice(), "three") and r.rows[1].cells[1] == .null_value);
-    try check(r.rows[0].cells[2].integer == 1 and r.rows[2].cells[2].integer == 3 and equal(r.rows[0].cells[3].text.slice(), "dflt"));
+    try check(r.row_count == 3 and equal(r.row(2)[1].text.slice(), "three") and r.row(1)[1] == .null_value);
+    try check(r.row(0)[2].integer == 1 and r.row(2)[2].integer == 3 and equal(r.row(0)[3].text.slice(), "dflt"));
     try quiet(store);
 
     // CSV with HEADER and quotes.
@@ -309,9 +309,9 @@ fn protocol() !void {
     bytes = try a.done();
     try check(equal(tagOf(bytes).?, "COPY 2"));
     _ = try a.query("SELECT label FROM t WHERE id = 10");
-    try check(equal(a.session.result.rows[0].cells[0].text.slice(), "x,\"y\""));
+    try check(equal(a.session.result.row(0)[0].text.slice(), "x,\"y\""));
     _ = try a.query("SELECT label FROM t WHERE id = 11");
-    try check(a.session.result.rows[0].cells[0] == .null_value);
+    try check(a.session.result.row(0)[0] == .null_value);
 
     // Binary: header, one tuple, trailer.
     _ = try a.handle(frame(&message, 'Q', "COPY t (id, label) FROM STDIN (FORMAT binary)\x00"));
@@ -327,7 +327,7 @@ fn protocol() !void {
     bytes = try a.done();
     try check(equal(tagOf(bytes).?, "COPY 1"));
     _ = try a.query("SELECT label FROM t WHERE id = 20");
-    try check(equal(a.session.result.rows[0].cells[0].text.slice(), "bin"));
+    try check(equal(a.session.result.row(0)[0].text.slice(), "bin"));
     // A wrong field count is 22P04; an int4 field of 2 bytes is 22P03.
     _ = try a.handle(frame(&message, 'Q', "COPY t (id, label) FROM STDIN (FORMAT binary)\x00"));
     bin[20] = 3;
@@ -429,7 +429,7 @@ fn protocol() !void {
     try check(equal(tagOf(bytes).?, "COPY 300"));
     try check(try a.count("narrow") == 300);
     _ = try a.query("SELECT body FROM narrow WHERE id = 299");
-    try check(a.session.result.rows[0].cells[0].text.len == 60 and a.session.result.rows[0].cells[0].text.bytes[59] == 'A');
+    try check(a.session.result.row(0)[0].text.len == 60 and a.session.result.row(0)[0].text.bytes[59] == 'A');
     _ = try a.query("DELETE FROM narrow");
     // A row longer than copy_line_bytes is 54000.
     _ = try a.handle(frame(&message, 'Q', "COPY narrow FROM STDIN\x00"));
@@ -438,6 +438,64 @@ fn protocol() !void {
     try check(equal(sqlstate(output[0..reply.written]).?, "54000"));
     _ = try a.done();
     try check(try a.count("narrow") == 0);
+    // With CopyLines the buffers grow for a longer row (sent in pieces
+    // and whole), and are returned when the COPY ends.
+    const Lines = struct {
+        var block: [3 * 65536]u8 = undefined;
+        var held: bool = false;
+        var grants: usize = 0;
+        var limit: usize = block.len;
+        fn acquire(_: *anyopaque, size: usize) ?[]u8 {
+            if (held or size > limit) return null;
+            held = true;
+            grants += 1;
+            return block[0..size];
+        }
+        fn release(_: *anyopaque, given: []u8) void {
+            if (!held or given.ptr != &block) @panic("released COPY memory never given");
+            held = false;
+        }
+    };
+    a.session.copy_lines = .{ .context = @ptrCast(&Lines.block), .acquire = Lines.acquire, .release = Lines.release };
+    used = 0;
+    for (0..3) |row| {
+        // Leading zeros make a row longer than copy_line_bytes whose
+        // fields still fit a cell.
+        @memset(big[used..][0 .. Raw.copy_line_bytes + 500], '0');
+        used += Raw.copy_line_bytes + 500;
+        used += (try std.fmt.bufPrint(big[used..], "{d}\tlong row\n", .{row + 1})).len;
+    }
+    _ = try a.handle(frame(&message, 'Q', "COPY narrow FROM STDIN\x00"));
+    put32(stream[1..5], @intCast(used + 4));
+    reply = try a.handle(&stream);
+    offset = 0;
+    while (offset < used) {
+        const piece = @min(used - offset, 3000);
+        reply = try a.handle(big[offset..][0..piece]);
+        try check(reply.consumed == piece and reply.written == 0);
+        offset += piece;
+    }
+    try check(Lines.held);
+    bytes = try a.done();
+    try check(equal(tagOf(bytes).?, "COPY 3"));
+    try check(!Lines.held and Lines.grants >= 1);
+    try check(try a.count("narrow") == 3);
+    _ = try a.query("DELETE FROM narrow");
+    _ = try a.handle(frame(&message, 'Q', "COPY narrow FROM STDIN\x00"));
+    reply = try a.data(big[0..used]);
+    try check(reply.written == 0 or sqlstate(output[0..reply.written]) == null);
+    bytes = try a.done();
+    try check(equal(tagOf(bytes).?, "COPY 3") and !Lines.held);
+    try check(try a.count("narrow") == 3);
+    // A grant the embedder refuses is 53200, nothing inserted.
+    Lines.limit = 1024;
+    _ = try a.handle(frame(&message, 'Q', "COPY narrow FROM STDIN\x00"));
+    reply = try a.data(big[0..used]);
+    try check(equal(sqlstate(output[0..reply.written]).?, "53200"));
+    _ = try a.done();
+    try check(try a.count("narrow") == 3 and !Lines.held);
+    a.session.copy_lines = null;
+    _ = try a.query("DELETE FROM narrow");
     // Write-set capacity (tx_writes 512): 53200 with nothing inserted.
     _ = try a.handle(frame(&message, 'Q', "COPY narrow FROM STDIN\x00"));
     used = 0;
@@ -509,7 +567,7 @@ fn protocol() !void {
             try check(reply.consumed == first.len - 13 and reply.written == 0);
             try check((try b.done()).len == 0);
             _ = try a.query("SELECT id FROM o WHERE id >= 4");
-            try check(a.session.result.row_count == 1 and a.session.result.rows[0].cells[0].integer == 5);
+            try check(a.session.result.row_count == 1 and a.session.result.row(0)[0].integer == 5);
         } else {
             try check(reply.consumed == first.len - 13 and reply.written == 0);
             bytes = try b.done();

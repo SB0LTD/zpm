@@ -33,7 +33,7 @@ fn count(connection: *Store.Connection, expected: usize) !void {
 fn label(connection: *Store.Connection, query: []const u8, expected: []const u8) !void {
     var result: DB.Result = .{};
     try connection.execute(query, &result);
-    try check(result.row_count == 1 and equal(result.rows[0].cells[1].text.slice(), expected));
+    try check(result.row_count == 1 and equal(result.row(0)[1].text.slice(), expected));
 }
 
 /// No transaction, lock or uncommitted version survives.
@@ -82,7 +82,7 @@ fn transactions() !void {
     if (a.execute("SELECT * FROM t", &out)) |_| return error.AbortIgnored else |err| try check(err == error.TransactionFailed);
     try a.commitTransaction();
     try b.execute("SELECT * FROM t", &out);
-    try check(equal(out.rows[0].cells[1].text.slice(), "commit"));
+    try check(equal(out.row(0)[1].text.slice(), "commit"));
     try a.setAutocommit(false);
     try a.execute("DELETE FROM t", &out);
     try check(a.transactionStatus() == 'T');
@@ -92,7 +92,7 @@ fn transactions() !void {
     try check(a.transactionStatus() == 'I' and a.tx == null);
     try quiescent(store);
     try b.execute("SELECT 1", &out);
-    try check(out.rows[0].cells[0].integer == 1);
+    try check(out.row(0)[0].integer == 1);
     if (b.execute("SET unknown = 1", &out)) |_| return error.UnknownSettingAccepted else |err| try check(err == error.UndefinedSetting);
     const invalid = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
     invalid.* = .{ .store = store, .id = 0, .failed = true };
@@ -109,12 +109,12 @@ fn transactions() !void {
     b.dialect = .mysql;
     try b.execute("INSERT INTO bools VALUES (1, 0)", &out);
     try b.execute("SELECT * FROM bools WHERE flag = FALSE", &out);
-    try check(out.row_count == 1 and !out.rows[0].cells[1].boolean);
+    try check(out.row_count == 1 and !out.row(0)[1].boolean);
     // Expression typing never coerces integers to booleans, in any dialect.
     if (b.execute("SELECT * FROM bools WHERE flag = 0", &out)) |_| return error.DialectLeaked else |err| try check(err == error.UndefinedFunction);
     try b.execute("UPDATE bools SET flag = 1 WHERE id = 1", &out);
     try b.execute("SELECT * FROM bools WHERE flag = TRUE", &out);
-    try check(out.row_count == 1 and out.rows[0].cells[1].boolean);
+    try check(out.row_count == 1 and out.row(0)[1].boolean);
     if (b.execute("UPDATE bools SET flag = 2", &out)) |_| return error.InvalidBooleanAccepted else |err| try check(err == error.TypeMismatch);
     b.dialect = .postgres;
 
@@ -263,11 +263,11 @@ fn durability() !void {
     try check(probe.calls == 3 and probe.records == 4 and store.database.csn == 3);
     try count(observer, 2);
     try probe.durable.execute("SELECT * FROM t WHERE id = 2", &out);
-    try check(equal(out.rows[0].cells[1].text.slice(), "a;\nb"));
+    try check(equal(out.row(0)[1].text.slice(), "a;\nb"));
     // The COMMIT record carries both completed statements' row ops.
     try check(try DB.changeRecordOps(probe.last_batch[0..probe.last_length]) == 2);
     try probe.durable.execute("SELECT * FROM t WHERE id = 1", &out);
-    try check(equal(out.rows[0].cells[1].text.slice(), "changed"));
+    try check(equal(out.row(0)[1].text.slice(), "changed"));
     try check(connection.tx == null);
 
     const calls = probe.calls;
@@ -368,10 +368,10 @@ fn interleavings() !void {
         try blocks(second, second_sql, &out);
         try check(second.transactionStatus() == 'T');
         try observer.execute("SELECT * FROM t", &out);
-        try check(out.row_count == 1 and equal(out.rows[0].cells[1].text.slice(), previous));
+        try check(out.row_count == 1 and equal(out.row(0)[1].text.slice(), previous));
         // The writer sees its own change; the waiter is still parked.
         try first.execute("SELECT * FROM t", &out);
-        try check(equal(out.rows[0].cells[1].text.slice(), first_value) and second.blocked());
+        try check(equal(out.row(0)[1].text.slice(), first_value) and second.blocked());
         const csn = store.database.csn;
         try first.commitTransaction();
         try check(store.database.csn == csn + 1 and second.wakeReady());
@@ -380,8 +380,8 @@ fn interleavings() !void {
         try second.commitTransaction();
         try check(first.transactionStatus() == 'I' and second.transactionStatus() == 'I');
         try observer.execute("SELECT * FROM t", &out);
-        try check(out.row_count == 1 and equal(out.rows[0].cells[1].text.slice(), winner));
-        try check(out.rows[0].cells[2].integer == @as(i64, @intCast(2 * (iteration + 1))));
+        try check(out.row_count == 1 and equal(out.row(0)[1].text.slice(), winner));
+        try check(out.row(0)[2].integer == @as(i64, @intCast(2 * (iteration + 1))));
         try check(store.database.csn == csn + 2);
     }
     try quiescent(store);
@@ -439,7 +439,7 @@ fn mutationBoundaryStore() !void {
     try connection.execute("INSERT INTO t VALUES (1, 'one')", &result);
     try connection.execute("UPDATE t SET value = 'two' WHERE id = 1", &result);
     try connection.execute("SELECT * FROM t WHERE id = 1", &result);
-    try check(result.row_count == 1 and equal(result.rows[0].cells[1].text.slice(), "two"));
+    try check(result.row_count == 1 and equal(result.row(0)[1].text.slice(), "two"));
     try check(sink.calls == 3 and store.database.csn == 3);
     if (connection.execute("INSERT INTO t VALUES (1, 'duplicate')", &result)) |_| return error.InvalidMutationPersisted else |err| try check(err == error.PrimaryKeyViolation);
     if (connection.execute("DELETE FROM t trailing", &result)) |_| return error.InvalidMutationPersisted else |err| try check(err == error.Syntax);
@@ -449,7 +449,7 @@ fn mutationBoundaryStore() !void {
     if (connection.execute("DELETE FROM t", &result)) |_| return error.CommitFailureIgnored else |err| try check(err == error.InjectedStorageFailure);
     try check(store.storage_failed and store.database.csn == 3 and result.affected_rows == 91);
     try connection.execute("SELECT * FROM t WHERE id = 1", &result);
-    try check(result.row_count == 1 and equal(result.rows[0].cells[1].text.slice(), "two"));
+    try check(result.row_count == 1 and equal(result.row(0)[1].text.slice(), "two"));
     try check(sink.calls == 4);
     store.storage_failed = false;
     sink.fail = false;
@@ -496,7 +496,7 @@ fn parking() !void {
     try b.execute("UPDATE t SET n = n + 1", &out);
     try check(out.affected_rows == 3 and out.command == .update);
     try observer.execute("SELECT n FROM t ORDER BY id", &out);
-    try check(out.row_count == 3 and out.rows[0].cells[0].integer == 1 and out.rows[1].cells[0].integer == 10 and out.rows[2].cells[0].integer == 1);
+    try check(out.row_count == 3 and out.row(0)[0].integer == 1 and out.row(1)[0].integer == 10 and out.row(2)[0].integer == 1);
     try quiescent(store);
 
     // Park-then-cancel inside a block: the statement had applied row 1. The
@@ -520,7 +520,7 @@ fn parking() !void {
     try a.commitTransaction();
     try b.rollbackTransaction();
     try observer.execute("SELECT n FROM t ORDER BY id", &out);
-    try check(out.row_count == 3 and out.rows[0].cells[0].integer == 1 and out.rows[1].cells[0].integer == 50);
+    try check(out.row_count == 3 and out.row(0)[0].integer == 1 and out.row(1)[0].integer == 50);
     try quiescent(store);
 
     // Park-then-cancel in autocommit: status I, nothing left behind.
@@ -533,7 +533,7 @@ fn parking() !void {
     try check(b.transactionStatus() == 'I' and b.tx == null);
     try a.commitTransaction();
     try observer.execute("SELECT n FROM t ORDER BY id", &out);
-    try check(out.rows[0].cells[0].integer == 1 and out.rows[2].cells[0].integer == 60);
+    try check(out.row(0)[0].integer == 1 and out.row(2)[0].integer == 60);
     try quiescent(store);
 
     // Disconnect while parked aborts the statement and releases its locks.
@@ -598,17 +598,17 @@ fn rowWaitQueue() !void {
     try a.commitTransaction();
     try check(b.wakeReady() and b.blocked());
     try c.execute("SELECT id FROM t WHERE id = 3 FOR UPDATE NOWAIT", &out);
-    try check(out.row_count == 1 and out.rows[0].cells[0].integer == 3);
+    try check(out.row_count == 1 and out.row(0)[0].integer == 3);
     if (c.execute("SELECT id FROM t WHERE id = 2 FOR UPDATE NOWAIT", &out)) |_| return error.RowQueueJumped else |err| try check(err == error.LockNotAvailable);
     try c.execute("SELECT id FROM t ORDER BY id FOR UPDATE SKIP LOCKED", &out);
-    try check(out.row_count == 1 and out.rows[0].cells[0].integer == 3);
+    try check(out.row_count == 1 and out.row(0)[0].integer == 3);
     // A plain reader is not queued; a writer waits behind B.
     try c.execute("SELECT id FROM t WHERE id = 2", &out);
     try check(out.row_count == 1);
     try blocks(d, "UPDATE t SET n = 5 WHERE id = 2", &out);
     // B runs again and keeps both rows; D now waits for B's transaction.
     try b.execute("SELECT id FROM t ORDER BY id LIMIT 2 FOR UPDATE", &out);
-    try check(out.row_count == 2 and out.rows[0].cells[0].integer == 1 and out.rows[1].cells[0].integer == 2);
+    try check(out.row_count == 2 and out.row(0)[0].integer == 1 and out.row(1)[0].integer == 2);
     if (c.execute("SELECT id FROM t WHERE id = 2 FOR UPDATE NOWAIT", &out)) |_| return error.RowLockLost else |err| try check(err == error.LockNotAvailable);
     try check(d.wakeReady());
     try blocks(d, "UPDATE t SET n = 5 WHERE id = 2", &out);
@@ -657,7 +657,7 @@ fn rowWaitQueue() !void {
     try b.execute("UPDATE t SET n = n + 10 WHERE id = 3", &out);
     try check(out.affected_rows == 1);
     try c.execute("SELECT n FROM t WHERE id = 3", &out);
-    try check(out.rows[0].cells[0].integer == 12);
+    try check(out.row(0)[0].integer == 12);
     try quiescent(store);
 
     // A canceled waiter leaves the queue: the row is free again.
@@ -691,7 +691,7 @@ fn timers() !void {
     try b.execute("SET lock_timeout = '200ms'", &out);
     try check(out.command == .set);
     try b.execute("SHOW lock_timeout", &out);
-    try check(out.row_count == 1 and equal(out.rows[0].cells[0].text.slice(), "200ms") and equal(out.column_names[0].slice(), "lock_timeout"));
+    try check(out.row_count == 1 and equal(out.row(0)[0].text.slice(), "200ms") and equal(out.column_names[0].slice(), "lock_timeout"));
     try a.beginTransaction();
     try a.execute("UPDATE t SET n = 1 WHERE id = 1", &out);
     store.now_ns = 1000 * ms;
@@ -704,12 +704,12 @@ fn timers() !void {
     if (b.execute("UPDATE t SET n = 2 WHERE id = 1", &out)) |_| return error.TimeoutIgnored else |err| try check(err == error.LockNotAvailable);
     try b.execute("RESET lock_timeout", &out);
     try b.execute("SHOW lock_timeout", &out);
-    try check(equal(out.rows[0].cells[0].text.slice(), "0"));
+    try check(equal(out.row(0)[0].text.slice(), "0"));
 
     // statement_timeout -> 57014.
     try b.execute("SET statement_timeout TO 1000", &out);
     try b.execute("SHOW statement_timeout", &out);
-    try check(equal(out.rows[0].cells[0].text.slice(), "1s"));
+    try check(equal(out.row(0)[0].text.slice(), "1s"));
     try blocks(b, "UPDATE t SET n = 3 WHERE id = 1", &out);
     store.now_ns += 1000 * ms;
     if (b.execute("UPDATE t SET n = 3 WHERE id = 1", &out)) |_| return error.TimeoutIgnored else |err| try check(err == error.QueryCanceled);
@@ -718,7 +718,7 @@ fn timers() !void {
     // NOWAIT and SKIP LOCKED.
     if (b.execute("SELECT id FROM t WHERE id = 1 FOR UPDATE NOWAIT", &out)) |_| return error.NowaitIgnored else |err| try check(err == error.LockNotAvailable);
     try b.execute("SELECT id FROM t ORDER BY id FOR UPDATE SKIP LOCKED", &out);
-    try check(out.row_count == 2 and out.rows[0].cells[0].integer == 2);
+    try check(out.row_count == 2 and out.row(0)[0].integer == 2);
     try a.commitTransaction();
     try quiescent(store);
 
@@ -744,7 +744,7 @@ fn timers() !void {
     try b.commitTransaction();
     try a.rollbackTransaction();
     try observer.execute("SELECT n FROM t ORDER BY id", &out);
-    try check(out.rows[0].cells[0].integer == 21 and out.rows[1].cells[0].integer == 20);
+    try check(out.row(0)[0].integer == 21 and out.row(1)[0].integer == 20);
     try quiescent(store);
 
     // FOR SHARE is shared; FOR UPDATE and writers wait for it.
@@ -765,50 +765,50 @@ fn timers() !void {
     try b.beginTransaction();
     try b.execute("SET LOCAL lock_timeout = '5s'", &out);
     try b.execute("SHOW lock_timeout", &out);
-    try check(equal(out.rows[0].cells[0].text.slice(), "5s"));
+    try check(equal(out.row(0)[0].text.slice(), "5s"));
     try b.commitTransaction();
     try b.execute("SHOW lock_timeout", &out);
-    try check(equal(out.rows[0].cells[0].text.slice(), "0"));
+    try check(equal(out.row(0)[0].text.slice(), "0"));
     try b.beginTransaction();
     try b.execute("SET lock_timeout = 300", &out);
     try b.rollbackTransaction();
     try b.execute("SHOW lock_timeout", &out);
-    try check(equal(out.rows[0].cells[0].text.slice(), "0"));
+    try check(equal(out.row(0)[0].text.slice(), "0"));
     try b.execute("SHOW transaction_isolation", &out);
-    try check(equal(out.rows[0].cells[0].text.slice(), "read committed"));
+    try check(equal(out.row(0)[0].text.slice(), "read committed"));
     // Isolation levels are engine transaction modes (tx-session lane).
     try b.execute("BEGIN ISOLATION LEVEL SERIALIZABLE", &out);
     try b.execute("SHOW transaction_isolation", &out);
-    try check(equal(out.rows[0].cells[0].text.slice(), "serializable"));
+    try check(equal(out.row(0)[0].text.slice(), "serializable"));
     try b.execute("ROLLBACK", &out);
     // Outside a block SET TRANSACTION only warns.
     try b.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", &out);
     try b.execute("SHOW transaction_isolation", &out);
-    try check(equal(out.rows[0].cells[0].text.slice(), "read committed"));
+    try check(equal(out.row(0)[0].text.slice(), "read committed"));
     try check(b.transactionStatus() == 'I');
     const startup = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
     startup.* = .{ .store = store, .id = 9 };
     try startup.startupParameter("options", "-c statement_timeout=1000 -c lock_timeout=2s -c check_function_bodies=off");
     try startup.execute("SHOW statement_timeout", &out);
-    try check(equal(out.rows[0].cells[0].text.slice(), "1s"));
+    try check(equal(out.row(0)[0].text.slice(), "1s"));
     try startup.execute("SET statement_timeout = 5", &out);
     try startup.execute("RESET ALL", &out);
     try startup.execute("SHOW lock_timeout", &out);
-    try check(equal(out.rows[0].cells[0].text.slice(), "2s"));
+    try check(equal(out.row(0)[0].text.slice(), "2s"));
     try startup.execute("SHOW check_function_bodies", &out);
-    try check(equal(out.rows[0].cells[0].text.slice(), "off"));
+    try check(equal(out.row(0)[0].text.slice(), "off"));
     try startup.execute("BEGIN", &out);
     try startup.execute("SET LOCAL check_function_bodies = on", &out);
     try startup.execute("SAVEPOINT settings", &out);
     try startup.execute("SET check_function_bodies = off", &out);
     try startup.execute("ROLLBACK TO settings", &out);
     try startup.execute("SHOW check_function_bodies", &out);
-    try check(equal(out.rows[0].cells[0].text.slice(), "on"));
+    try check(equal(out.row(0)[0].text.slice(), "on"));
     try startup.execute("COMMIT", &out);
     try startup.execute("SHOW check_function_bodies", &out);
-    try check(equal(out.rows[0].cells[0].text.slice(), "off"));
+    try check(equal(out.row(0)[0].text.slice(), "off"));
     try b.execute("SHOW check_function_bodies", &out);
-    try check(equal(out.rows[0].cells[0].text.slice(), "on"));
+    try check(equal(out.row(0)[0].text.slice(), "on"));
 }
 
 fn savepoints() !void {
@@ -864,7 +864,7 @@ fn savepoints() !void {
     try a.execute("INSERT INTO u VALUES (1)", &out);
     try a.execute("ROLLBACK TO ddl", &out);
     try a.execute("SHOW lock_timeout", &out);
-    try check(equal(out.rows[0].cells[0].text.slice(), "0"));
+    try check(equal(out.row(0)[0].text.slice(), "0"));
     if (a.execute("SELECT * FROM u", &out)) |_| return error.TableSurvived else |err| try check(err == error.TableNotFound);
     try check(a.transactionStatus() == 'E');
     try a.execute("ROLLBACK TO ddl", &out);
@@ -932,13 +932,13 @@ fn runningControl() !void {
         result.affected_rows = 97;
         store.max_query_work = 5;
         if (connection.execute(source, &result)) |_| return error.WorkLimitIgnored else |err| try check(err == error.QueryWorkLimit);
-        try check(result.row_count == 8 and result.affected_rows == 97 and result.rows[0].cells[1].integer == 10);
+        try check(result.row_count == 8 and result.affected_rows == 97 and result.row(0)[1].integer == 10);
         try check(!connection.running_statement and store.database.session.control == null);
         try quiescent(store);
         store.max_query_work = 0;
         try connection.execute("SELECT * FROM t ORDER BY id", &result);
         try check(result.row_count == 8);
-        for (0..8) |row| try check(result.rows[row].cells[1].integer == @as(i64, @intCast((row + 1) * 10)));
+        for (0..8) |row| try check(result.row(row)[1].integer == @as(i64, @intCast((row + 1) * 10)));
     }
     // A live clock expires during evaluation, without a lock wait. Changes
     // made before the interrupt are undone by the statement subtransaction.
@@ -979,7 +979,7 @@ fn runningControl() !void {
     try connection.execute("SET statement_timeout = 0", &result);
     store.interrupt_poll = null;
     try connection.execute("SELECT * FROM t ORDER BY id", &result);
-    for (0..8) |row| try check(result.rows[row].cells[1].integer == @as(i64, @intCast((row + 1) * 10)));
+    for (0..8) |row| try check(result.row(row)[1].integer == @as(i64, @intCast((row + 1) * 10)));
 
     // Cancellation during an explicit transaction keeps its failed-block rules.
     try connection.beginTransaction();
@@ -1059,7 +1059,7 @@ fn runningTransactionTimeout() !void {
     const witness = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
     witness.* = .{ .store = store, .id = 2 };
     try witness.execute("SELECT * FROM t ORDER BY id", &result);
-    for (0..8) |row| try check(result.rows[row].cells[1].integer == @as(i64, @intCast((row + 1) * 10)));
+    for (0..8) |row| try check(result.row(row)[1].integer == @as(i64, @intCast((row + 1) * 10)));
 }
 
 fn interleavedCommitOwner() !void {
@@ -1077,8 +1077,8 @@ fn interleavedCommitOwner() !void {
     try owner.commitTransaction();
 
     try owner.execute("SHOW search_path", &result);
-    try check(result.row_count == 1 and result.rows[0].cells[0] == .text);
-    try check(equal(result.rows[0].cells[0].text.slice(), "\"$user\", public"));
+    try check(result.row_count == 1 and result.row(0)[0] == .text);
+    try check(equal(result.row(0)[0].text.slice(), "\"$user\", public"));
     try peer.execute("NOTIFY owner_channel, 'actual owner'", &result);
     var message: Store.Connection.Notification = undefined;
     try check(owner.takeNotification(&message));
@@ -1096,24 +1096,24 @@ fn xmlInputSetting() !void {
     var out: DB.Result = .{};
     const fragment = "SELECT 'before<r/>after'::xml";
     try document.execute("SHOW xmloption", &out);
-    try check(equal(out.rows[0].cells[0].text.slice(), "content"));
+    try check(equal(out.row(0)[0].text.slice(), "content"));
     try document.execute("BEGIN", &out);
     try document.execute("SET LOCAL XML OPTION DOCUMENT", &out);
     try document.execute("SELECT current_setting('xmloption')", &out);
-    try check(equal(out.rows[0].cells[0].text.slice(), "document"));
+    try check(equal(out.row(0)[0].text.slice(), "document"));
     try document.execute("SELECT XMLPARSE(CONTENT 'before<r/>after')", &out);
-    try check(equal(out.rows[0].cells[0].xml.slice(), "before<r/>after"));
+    try check(equal(out.row(0)[0].xml.slice(), "before<r/>after"));
     if (document.execute(fragment, &out)) |_| return error.FragmentAcceptedAsDocument else |err| try check(err == error.InvalidXmlDocument);
     try document.execute("ROLLBACK", &out);
     try document.execute(fragment, &out);
-    try check(equal(out.rows[0].cells[0].xml.slice(), "before<r/>after"));
+    try check(equal(out.row(0)[0].xml.slice(), "before<r/>after"));
     try document.startupParameter("options", "-c xmloption=document");
     try document.execute("SET xmloption = content", &out);
     try document.execute("RESET xmloption", &out);
     try document.execute("SHOW xmloption", &out);
-    try check(equal(out.rows[0].cells[0].text.slice(), "document"));
+    try check(equal(out.row(0)[0].text.slice(), "document"));
     try content.execute(fragment, &out);
-    try check(equal(out.rows[0].cells[0].xml.slice(), "before<r/>after"));
+    try check(equal(out.row(0)[0].xml.slice(), "before<r/>after"));
     try document.execute("CREATE TABLE markup (payload XML)", &out);
     _ = try document.copyBegin("COPY markup FROM STDIN");
     const fields = [_]?[]const u8{"<a/><b/>"};
@@ -1140,16 +1140,16 @@ fn clientNotices() !void {
     try connection.execute("ROLLBACK", &out);
     try check(connection.takeNotice() == null);
     try connection.execute("SHOW client_min_messages", &out);
-    try check(equal(out.rows[0].cells[0].text.slice(), "error"));
+    try check(equal(out.row(0)[0].text.slice(), "error"));
     try connection.execute("RESET client_min_messages", &out);
     try connection.execute("SET LOCAL check_function_bodies = off", &out);
     try check(connection.takeNotice() != null);
     try connection.execute("SHOW check_function_bodies", &out);
-    try check(equal(out.rows[0].cells[0].text.slice(), "on"));
+    try check(equal(out.row(0)[0].text.slice(), "on"));
     try connection.execute("SET LOCAL application_name = 'not-persisted'", &out);
     try check(connection.takeNotice() != null);
     try connection.execute("SHOW application_name", &out);
-    try check(equal(out.rows[0].cells[0].text.slice(), ""));
+    try check(equal(out.row(0)[0].text.slice(), ""));
 }
 
 fn relationRestrictions() !void {
@@ -1165,29 +1165,29 @@ fn relationRestrictions() !void {
     try limited.execute("INSERT INTO restriction_base VALUES (31)", &out);
     try limited.execute("CREATE VIEW restricted_v AS SELECT id FROM restriction_base", &out);
     try limited.execute("SHOW restrict_nonsystem_relation_kind", &out);
-    try check(equal(out.rows[0].cells[0].text.slice(), ""));
+    try check(equal(out.row(0)[0].text.slice(), ""));
     try limited.execute("BEGIN", &out);
     try limited.execute("SET LOCAL restrict_nonsystem_relation_kind = 'VIEW, foreign-table'", &out);
     try limited.describe("SELECT id FROM restriction_base", &out);
     if (limited.describe(scan, &out)) |_| return error.UnsafeViewDescribe else |err| try check(err == error.RestrictedNonSystemView);
     if (limited.execute(scan, &out)) |_| return error.UnsafeViewRead else |err| try check(err == error.RestrictedNonSystemView);
     try other.execute(scan, &out);
-    try check(out.row_count == 1 and out.rows[0].cells[0].integer == 31);
+    try check(out.row_count == 1 and out.row(0)[0].integer == 31);
     try limited.execute("ROLLBACK", &out);
     try limited.execute(scan, &out);
-    try check(out.row_count == 1 and out.rows[0].cells[0].integer == 31);
+    try check(out.row_count == 1 and out.row(0)[0].integer == 31);
     try limited.execute("SET restrict_nonsystem_relation_kind TO view, 'foreign-table'", &out);
     try limited.execute("SHOW restrict_nonsystem_relation_kind", &out);
-    try check(equal(out.rows[0].cells[0].text.slice(), "view, foreign-table"));
+    try check(equal(out.row(0)[0].text.slice(), "view, foreign-table"));
     if (limited.execute("SET restrict_nonsystem_relation_kind = 'view, bogus'", &out)) |_| return error.UnknownRelationKindAccepted else |err| try check(err == error.InvalidSettingValue);
     if (limited.execute("INSERT INTO restricted_v VALUES (32)", &out)) |_| return error.UnsafeViewWrite else |err| try check(err == error.RestrictedNonSystemView);
     // Writes through an automatically updatable view are restricted too.
     if (limited.execute("UPDATE restricted_v SET id = 33", &out)) |_| return error.UnsafeViewWrite else |err| try check(err == error.RestrictedNonSystemView);
     if (limited.execute("DELETE FROM restricted_v", &out)) |_| return error.UnsafeViewWrite else |err| try check(err == error.RestrictedNonSystemView);
     try other.execute("SELECT count(*) FROM restriction_base", &out);
-    try check(out.rows[0].cells[0].integer == 1);
+    try check(out.row(0)[0].integer == 1);
     try limited.execute("SELECT count(*) FROM pg_catalog.pg_views WHERE viewname = 'restricted_v'", &out);
-    try check(out.row_count == 1 and out.rows[0].cells[0].integer == 1);
+    try check(out.row_count == 1 and out.row(0)[0].integer == 1);
     try limited.execute("DROP VIEW restricted_v", &out);
 }
 

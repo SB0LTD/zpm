@@ -18,7 +18,10 @@
 //!   appends rebuild nothing (StreamStats.fact_summary_builds);
 //! - a snapshot older than the last commit declines the summaries and reads
 //!   its own snapshot, a transaction reads its own uncommitted rows, and a
-//!   rolled-back transaction leaves the summaries current.
+//!   rolled-back transaction leaves the summaries current;
+//! - caller-owned storage (Config.external_fact_summaries): the fixture binds
+//!   a runtime region and charges each slot once, the first time it is built;
+//!   a refused charge only costs the summary, never an answer.
 const std = @import("std");
 const sql = @import("sql");
 
@@ -29,7 +32,7 @@ const config: sql.Config = .{
     .compact_integral_scans = true, .block_presence_filters = true, .factorized_aggregates = true,
     .typed_grouped_aggregates = true, .dimension_group_ids = true, .dimension_distinct_groups = true,
     .summary_groups = 64, .nulls_first_ascending = false, .relations = 8, .expr_nodes = 4096,
-    .fact_summaries = 32, .fact_summary_bytes = 8 << 20, .fact_dictionary_bytes = 1 << 20, .fact_summary_rows = 1024,
+    .fact_summaries = 32, .external_fact_summaries = true, .fact_summary_bytes = 8 << 20, .fact_dictionary_bytes = 1 << 20, .fact_summary_rows = 1024,
 };
 const Db = sql.Database(config);
 const n: usize = 60_003;
@@ -42,6 +45,15 @@ var result_memory: [8 << 20]u8 align(64) = undefined;
 var workspace: [96 << 20]u8 align(64) = undefined;
 var storage: [256 << 20]u8 align(64) = undefined;
 var assertions: usize = 0;
+var fact_memory: [Db.factSummaryBytes(32)]u8 align(64) = @splat(0);
+/// Admission: refuse every slot while `refuse` is set, count the charges.
+var refuse = false;
+var admitted: u64 = 0;
+fn admit(total: u64) bool {
+    if (refuse) return false;
+    admitted = total;
+    return true;
+}
 var expected: [4096][8]Db.Cell = undefined;
 /// Summaries and dictionaries readers built since the last reset.
 var builds: usize = 0;
@@ -192,7 +204,7 @@ fn compare() !usize {
         try check(db.workspace.query.stream_stats.fact_summary_plans == 0);
         const rows = result.row_count;
         try check(rows <= expected.len);
-        for (expected[0..rows], result.rows[0..rows]) |*want, row| @memcpy(want[0..case.width], row.cells[0..case.width]);
+        for (expected[0..rows], 0..rows) |*want, row_index| @memcpy(want[0..case.width], result.row(row_index)[0..case.width]);
         var used = false;
         for (0..2) |_| {
             try exec(comptime fill(case, "s.id <> -1"));
@@ -201,8 +213,8 @@ fn compare() !usize {
             if (db.workspace.query.stream_stats.fact_summary_plans != 0) used = true;
             if (result.row_count != rows) std.debug.print("fact summaries case {d}: {d} rows, expected {d}\n", .{ index, result.row_count, rows });
             try check(result.row_count == rows);
-            for (expected[0..rows], result.rows[0..rows], 0..) |*want, *row, at| {
-                for (want[0..case.width], row.cells[0..case.width], 0..) |*a, *b, column| {
+            for (expected[0..rows], 0..rows, 0..) |*want, row_index, at| {
+                for (want[0..case.width], result.row(row_index)[0..case.width], 0..) |*a, *b, column| {
                     if (Db.compareCells(a, b) != 0) std.debug.print("fact summaries case {d}: row {d} column {d} differs\n", .{ index, at, column });
                     try check(Db.compareCells(a, b) == 0);
                 }
@@ -222,14 +234,14 @@ var store_rows: [3][256][3]Db.Cell = undefined;
 /// Keeps the result's rows in buffer `kept`.
 fn storeRows(kept: usize) !usize {
     try check(result.row_count <= store_rows[kept].len);
-    for (store_rows[kept][0..result.row_count], result.rows[0..result.row_count]) |*row, *cells| @memcpy(row, cells.cells[0..3]);
+    for (store_rows[kept][0..result.row_count], 0..result.row_count) |*row, cells_index| @memcpy(row, result.row(cells_index)[0..3]);
     return result.row_count;
 }
 
 fn sameStoreRows(kept: usize, count: usize) !void {
     try check(result.row_count == count);
-    for (store_rows[kept][0..count], result.rows[0..count]) |*row, *cells| {
-        for (row, cells.cells[0..3]) |*value, *cell| try check(Db.compareCells(value, cell) == 0);
+    for (store_rows[kept][0..count], 0..count) |*row, cells_index| {
+        for (row, result.row(cells_index)[0..3]) |*value, *cell| try check(Db.compareCells(value, cell) == 0);
     }
 }
 
@@ -303,8 +315,8 @@ fn mixedWrites() !void {
     try check(db.workspace.query.stream_stats.fact_summary_plans != 0 and builds == 0);
     try check(result.row_count == before);
     var changed = false;
-    for (store_rows[0][0..before], result.rows[0..before]) |*row, *cells| {
-        if (Db.compareCells(&row[2], &cells.cells[2]) != 0) changed = true;
+    for (store_rows[0][0..before], 0..before) |*row, cells_index| {
+        if (Db.compareCells(&row[2], &result.row(cells_index)[2]) != 0) changed = true;
     }
     try check(changed);
     _ = try compare();
@@ -361,12 +373,12 @@ fn droppedRows() !void {
     const total = "SELECT COUNT(*), SUM(s.amount_cents) FROM sales s WHERE ";
     try exec(total ++ "s.id + 0 <> -1");
     try check(result.row_count == 1);
-    const want = result.rows[0].cells[0..2].*;
+    const want = result.row(0)[0..2].*;
     try exec(total ++ "s.id <> -1");
     try check(result.row_count == 1);
-    if (Db.compareCells(&want[0], &result.rows[0].cells[0]) != 0)
-        std.debug.print("fact summaries: total {d} rows, expected {d}\n", .{ result.rows[0].cells[0].integer, want[0].integer });
-    for (&want, result.rows[0].cells[0..2]) |*a, *b| try check(Db.compareCells(a, b) == 0);
+    if (Db.compareCells(&want[0], &result.row(0)[0]) != 0)
+        std.debug.print("fact summaries: total {d} rows, expected {d}\n", .{ result.row(0)[0].integer, want[0].integer });
+    for (&want, result.row(0)[0..2]) |*a, *b| try check(Db.compareCells(a, b) == 0);
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -382,6 +394,7 @@ pub fn main(init: std.process.Init) !void {
     try db.bindMemoryFor(&storage, budgets, refs);
     try db.bindWorkspaceMemory(&workspace, work_rows);
     try result.bindMemory(&result_memory, 8192);
+    try check(db.bindFactSummaryMemory(&fact_memory, &admit) == 32);
 
     try exec("CREATE TABLE sales(id BIGINT PRIMARY KEY,product_id INT NOT NULL,store_id INT NOT NULL,customer_id INT NOT NULL,day_key INT NOT NULL,quantity INT NOT NULL,discount_pct INT NOT NULL,amount_cents BIGINT NOT NULL)");
     try exec("CREATE TABLE regions(id INT PRIMARY KEY,name TEXT NOT NULL)");
@@ -419,6 +432,15 @@ pub fn main(init: std.process.Init) !void {
     try exec("UPDATE sales SET quantity = quantity + 1, amount_cents = amount_cents + 17 WHERE id % 501 = 3");
     _ = try compare();
     try mixedWrites();
+    // A dimension rewrite that keeps every key and class value maps every
+    // key as before: the dictionaries over it follow the dimension's commit
+    // sequence, every shape stays summarised and exact, nothing rebuilds.
+    _ = try compare();
+    builds = 0;
+    try exec("UPDATE customers SET signup_year = signup_year WHERE id % 7 = 0");
+    const kept = try compare();
+    if (builds != 0) std.debug.print("fact summaries: {d} builds after a dimension rewrite\n", .{builds});
+    try check(kept >= cases.len - 1 and builds == 0);
     // Dimension changes move keys between classes and groups.
     try exec("UPDATE customers SET tier = 'Gold' WHERE id % 5 = 0");
     try exec("UPDATE stores SET region_id = region_id % 5 + 1 WHERE id % 3 = 0");
@@ -440,5 +462,13 @@ pub fn main(init: std.process.Init) !void {
     // Deletes drop presence entries and extremes they hit; counts and sums
     // took the deletes and need no rebuild.
     try check(refilled >= 10 and builds < refilled);
+    // Every built slot was charged once, and the charge matches the slots.
+    try check(admitted > 0 and admitted == Db.factSummaryChargedBytes());
+    // With admission refused, the queries that still need a summary keep
+    // their ordinary scans and stay exact.
+    refuse = true;
+    try exec("UPDATE products SET launch_year = launch_year + 1 WHERE id % 2 = 0");
+    _ = try compare();
+    refuse = false;
     std.debug.print("{{\"suite\":\"sql-fact-summaries\",\"pass\":true,\"assertions\":{d},\"summarised\":{d}}}\n", .{ assertions, first });
 }

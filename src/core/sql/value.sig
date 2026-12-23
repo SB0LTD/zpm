@@ -8,7 +8,9 @@
 //! the transaction: the TimeZone (output and local-time input of
 //! TIMESTAMPTZ), a zone-name resolver, transaction/statement start times and
 //! the wall clock. Without a clock, now() and friends fail with 0A000.
+const std = @import("std");
 const types = @import("types.sig");
+const strings = @import("functions_string.sig");
 const numeric = @import("numeric.sig");
 const float_text = @import("float_text.sig");
 const temporal = @import("temporal.sig");
@@ -23,6 +25,7 @@ const bit_string = @import("bit_string.sig");
 const money = @import("money.sig");
 const catalog_ids = @import("catalog_ids.sig");
 const array_text = @import("array_text.sig");
+const array_module = @import("array.sig");
 const range_text = @import("range_text.sig");
 const network = @import("network.sig");
 const geometric = @import("geometric.sig");
@@ -124,6 +127,9 @@ pub const Session = struct {
     /// Domain coercion (domains lane, B11 wave 6; set by the Database for
     /// each statement); null rejects version-2 domains (0A000).
     domains: ?*const DomainHook = null,
+    /// Field layouts of composite and table row types for a context
+    /// without catalog hooks (a detached read): row_to_json, record output.
+    composites: ?*const CompositeHook = null,
     /// B11 wave 7 (functions lane). The operating system's cryptographic
     /// random source (gen_random_uuid, uuidv7, gen_random_bytes, gen_salt,
     /// and the first seed of random()): fills every byte and returns true,
@@ -241,6 +247,9 @@ pub const SequenceHook = struct {
     /// regprocedurein / to_regprocedure and regprocedureout (B11 wave 6).
     procedure_lookup: ?*const fn (ptr: *anyopaque, text: []const u8, strict: bool) Error!?u32 = null,
     procedure_name: ?*const fn (ptr: *anyopaque, oid: u32, out: []u8) Error!?usize = null,
+    /// regrolein / to_regrole and regroleout (RamSQL 0.5.0 roles).
+    role_lookup: ?*const fn (ptr: *anyopaque, text: []const u8, strict: bool) Error!?u32 = null,
+    role_name: ?*const fn (ptr: *anyopaque, oid: u32, out: []u8) Error!?usize = null,
     routine_lookup: ?*const fn (ptr: *anyopaque, name: []const u8, strict: bool) Error!?u32 = null,
     routine_name: ?*const fn (ptr: *anyopaque, oid: u32, out: []u8) Error!?usize = null,
     /// SQL/XML table mapping (B11 wave 5 xml lane): runs `query` nested in
@@ -264,6 +273,9 @@ pub const SequenceHook = struct {
     /// has_*_privilege / pg_has_role (privileges lane): null is SQL NULL
     /// (an OID naming nothing).
     privilege: ?*const fn (ptr: *anyopaque, request: *const PrivilegeRequest) Error!?bool = null,
+    /// A role's OID by name (aclexplode reads aclitem text), null when
+    /// there is no such role.
+    role_oid: ?*const fn (ptr: *anyopaque, name: []const u8) ?u32 = null,
     /// pg_get_sequence_data (PostgreSQL 18, sequence_data.sig): the state
     /// of sequence `oid`, null when it reads as NULLs (no such visible
     /// sequence, no SELECT on it, another session's temporary sequence).
@@ -276,10 +288,16 @@ pub const SequenceState = struct { last_value: i64, is_called: bool };
 
 /// The fields of composite type `oid` through the session's catalog hook.
 pub fn compositeLayout(session: *const Session, oid: u32) ?[]const u8 {
-    const hook = session.sequences orelse return null;
-    const layout = hook.composite_layout orelse return null;
-    return layout(hook.ptr, oid);
+    if (session.sequences) |hook| if (hook.composite_layout) |layout| return layout(hook.ptr, oid);
+    const composites = session.composites orelse return null;
+    return composites.layout(composites.ptr, oid);
 }
+
+/// Read-only composite layouts (Session.composites).
+pub const CompositeHook = struct {
+    ptr: *anyopaque,
+    layout: *const fn (ptr: *anyopaque, oid: u32) ?[]const u8,
+};
 
 /// The receiver of an xml_query (B11 wave 5 xml lane).
 pub const XmlQuerySink = struct {
@@ -375,7 +393,9 @@ pub const CatalogText = enum { description, shared_description, role_name, funct
 /// Access privilege inquiry (privileges lane, B11 wave 5).
 pub const PrivilegeInquiry = enum(u8) { table, column, any_column, schema, sequence, type_usage, role,
     // B11 wave 6.
-    database, function, language, foreign_data_wrapper, server, tablespace, parameter, large_object };
+    database, function, language, foreign_data_wrapper, server, tablespace, parameter, large_object,
+    // row_security_active (no privilege text).
+    row_security };
 
 /// A name or OID argument of a privilege inquiry (none: the current user).
 pub const PrivilegeSubject = union(enum) { none, oid: i64, name: []const u8 };
@@ -907,9 +927,23 @@ pub fn Io(comptime config: types.Config) type {
         /// One non-record field's output text, quoted as record_out does,
         /// after buffer[0..used]; its own frame holds the field text.
         noinline fn appendFieldText(cell: *const V.Cell, session: *const Session, buffer: []u8, used: usize) Error!usize {
+            var at = used;
+            // Text of any length (out of line too) quotes as it is.
+            if (cell.* == .text) {
+                try record_module.appendQuoted(buffer, &at, cell.text.slice());
+                return at;
+            }
+            // A long value formats into the free end of the output and is
+            // quoted below it.
+            if (V.outOfLine(cell) != null) {
+                const text = try format(cell, false, session, buffer[used..]);
+                const tail = buffer[buffer.len - text.len ..];
+                std.mem.copyBackwards(u8, tail, text);
+                try record_module.appendQuoted(buffer[0 .. buffer.len - text.len], &at, tail);
+                return at;
+            }
             var field_text: [format_bytes]u8 = undefined;
             const text = try format(cell, false, session, &field_text);
-            var at = used;
             try record_module.appendQuoted(buffer, &at, text);
             return at;
         }
@@ -1006,8 +1040,8 @@ pub fn Io(comptime config: types.Config) type {
                     return .{ .record = V.Records.retyped(bytes, @intCast(typmod)) };
                 }
                 if (!characterType(to)) return error.CannotCoerce;
-                var buffer: [format_bytes]u8 = undefined;
-                return cast(try textCell(try format(&cell, false, session, &buffer)), .text, to, typmod, session);
+                // Text longer than a cell renders out of line (toText).
+                return cast(try toText(&cell, false, session), .text, to, typmod, session);
             }
             return switch (cell) {
                 .text => |*value| parse(.record, typmod, value.slice(), session),
@@ -1139,7 +1173,18 @@ pub fn Io(comptime config: types.Config) type {
                 }
             }
             var text: V.Text = .{};
-            try appendCell(&text, cell, verbose, session);
+            appendCell(&text, cell, verbose, session) catch |err| {
+                // Any value whose text is longer than a cell holds inline
+                // (a jsonb document, a long array or numeric) renders into
+                // the statement value region and is kept out of line.
+                if (comptime config.text_bytes >= @sizeOf(usize)) if (err == error.TextCapacity) if (session.value_bytes) |arena| {
+                    const rendered = try format(cell, verbose, session, arena.available());
+                    if (rendered.len > outOfLineLimit(session)) return error.ProgramLimitExceeded;
+                    if (rendered.len > config.text_bytes) arena.used += rendered.len;
+                    return .{ .text = V.Text.fromValueBytes(rendered) };
+                };
+                return err;
+            };
             return .{ .text = text };
         }
 
@@ -1225,6 +1270,187 @@ pub fn Io(comptime config: types.Config) type {
             return V.Text.fromValueBytes(try region.copy(bytes));
         }
 
+        /// Working memory taken from the top of the statement value region
+        /// (value-heap lane): the region's end moves down by the claimed
+        /// bytes until release(), so values spilled meanwhile (which grow
+        /// from the bottom) never meet it, and values spilled below it
+        /// outlive it. Claims nest and are released in reverse order.
+        /// Without a region (or a nearly full one) the claim is empty and
+        /// the caller keeps its inline buffers.
+        pub const TopClaim = struct {
+            region: ?*types.ValueBytes = null,
+            full: usize = 0,
+
+            /// Claims a `share`-th of the region's free bytes.
+            pub fn take(self: *TopClaim, session: *const Session, share: usize) []u8 {
+                self.region = null;
+                if (comptime config.text_bytes < @sizeOf(usize)) return &.{};
+                const region = spillRegion(session) orelse return &.{};
+                const free = region.bytes.len - region.used;
+                const count = (free / share) & ~@as(usize, 15);
+                if (count <= 2 * config.text_bytes) return &.{};
+                self.region = region;
+                self.full = region.bytes.len;
+                const keep = region.bytes.len - count;
+                const claimed = region.bytes[keep..];
+                region.bytes = region.bytes[0..keep];
+                return claimed;
+            }
+
+            pub fn release(self: *const TopClaim) void {
+                const region = self.region orelse return;
+                region.bytes = region.bytes.ptr[0..self.full];
+            }
+        };
+
+        /// The output of a function whose text result may outgrow a cell
+        /// (value-heap lane). With a statement value region it is written
+        /// straight into the region's free space; a result that fits a cell
+        /// is copied inline at the end and its region bytes are given back,
+        /// a longer one stays there out of line. Without a region it is the
+        /// inline cell (TextCapacity beyond, as before).
+        ///
+        /// A builder that evaluates an argument while it writes (concat,
+        /// format, json_build_object) brackets the evaluation with hold() and
+        /// rejoin(): an argument may itself spill into the region, and the
+        /// bytes written so far move above it rather than under it.
+        ///
+        /// Initialise in place (`var g: Growing = undefined; g.init(...)`):
+        /// the inline output points into the value itself.
+        pub const Growing = struct {
+            out: strings.Out,
+            region: ?*types.ValueBytes,
+            start: usize,
+            text: V.Text,
+
+            pub fn init(self: *Growing, session: *const Session) void {
+                self.region = null;
+                self.start = 0;
+                self.text = .{};
+                if (comptime config.text_bytes >= @sizeOf(usize)) if (spillRegion(session)) |region| {
+                    // A nearly full region keeps the inline behaviour.
+                    if (region.available().len > config.text_bytes) {
+                        self.region = region;
+                        self.start = region.used;
+                        self.out = .{ .bytes = region.available() };
+                        return;
+                    }
+                };
+                self.out = .{ .bytes = &self.text.bytes };
+            }
+
+            /// Claims the bytes written so far before an argument is evaluated.
+            pub fn hold(self: *Growing) void {
+                if (self.region) |region| region.used = self.start + self.out.len;
+            }
+
+            /// After the evaluation: whatever it spilled into the region sits
+            /// at the claimed end, so the written bytes move above it.
+            pub fn rejoin(self: *Growing) Error!void {
+                const region = self.region orelse return;
+                const end = self.start + self.out.len;
+                if (region.used <= end) return;
+                const to = region.used;
+                if (self.out.len > region.bytes.len - to) return error.WorkspaceCapacity;
+                @memcpy(region.bytes[to..][0..self.out.len], region.bytes[self.start..end]);
+                self.start = to;
+                self.out.bytes = region.bytes[to..];
+            }
+
+            /// Gives the region bytes back (a NULL or failed result).
+            pub fn discard(self: *const Growing) void {
+                if (self.region) |region| region.used = self.start;
+            }
+
+            /// A failed build: a write that found no room in the region is
+            /// a full region (WorkspaceCapacity); inline it is a full cell
+            /// (TextCapacity). Other errors pass through.
+            pub fn failure(self: *const Growing, err: Error) Error {
+                self.discard();
+                if (self.region != null and self.out.full and err == error.TextCapacity) return error.WorkspaceCapacity;
+                return err;
+            }
+
+            /// Appends a value's text output (appendCell).
+            pub fn appendCell(self: *Growing, cell: *const V.Cell, verbose: bool, session: *const Session) Error!void {
+                switch (cell.*) {
+                    .null_value => {},
+                    .text => |*value| try self.out.append(value.slice()),
+                    else => self.out.len += (format(cell, verbose, session, self.out.bytes[self.out.len..]) catch |err|
+                        return if (err == error.TextCapacity) self.out.overflow() else err).len,
+                }
+            }
+
+            /// The bytes written so far.
+            pub fn slice(self: *const Growing) []const u8 {
+                return self.out.slice();
+            }
+
+            /// The result's Text: inline when it fits a cell, else out of
+            /// line in the region.
+            pub fn finish(self: *Growing, session: *const Session) Error!V.Text {
+                const region = self.region orelse {
+                    self.text.len = self.out.len;
+                    return self.text;
+                };
+                const bytes = self.out.slice();
+                if (bytes.len <= config.text_bytes) {
+                    region.used = self.start;
+                    return V.Text.fromValueBytes(bytes);
+                }
+                if (bytes.len > outOfLineLimit(session)) {
+                    region.used = self.start;
+                    return error.ProgramLimitExceeded;
+                }
+                region.used = self.start + bytes.len;
+                return V.Text.fromValueBytes(bytes);
+            }
+
+            /// A jsonb result of the JSON text written: parsed after the text,
+            /// then moved down over it.
+            pub fn finishJsonb(self: *Growing, session: *const Session) Error!V.Cell {
+                const region = self.region orelse return jsonbCellControlled(self.out.slice(), session.control);
+                const len = self.out.len;
+                region.used = self.start + len;
+                const cell = jsonbCellIn(region.bytes[self.start..][0..len], session) catch |err| {
+                    region.used = self.start;
+                    return err;
+                };
+                const bytes = V.outOfLine(&cell) orelse {
+                    region.used = self.start;
+                    return cell;
+                };
+                // The document follows the text (to > from): copy forwards.
+                const to = region.bytes[self.start..][0..bytes.len];
+                for (to, bytes) |*target, byte| target.* = byte;
+                region.used = self.start + bytes.len;
+                return .{ .jsonb = V.Text.fromValueBytes(to) };
+            }
+        };
+
+        /// An array writer whose result may outgrow a cell (value-heap
+        /// lane): with a statement value region it writes there and
+        /// finishArray keeps a result longer than a cell out of line;
+        /// without one it is the inline writer (TextCapacity beyond).
+        pub fn arrayWriter(out: *V.Text, layout: *const array_module.Shape, session: *const Session) Error!V.Arrays.Writer {
+            return V.Arrays.Writer.beginIn(out, layout, spillRegion(session));
+        }
+
+        /// Completes an arrayWriter's result into its output Text.
+        pub fn finishArray(writer: *V.Arrays.Writer, session: *const Session) Error!void {
+            return writer.finish(outOfLineLimit(session));
+        }
+
+        /// A record builder whose result may outgrow a cell (value-heap
+        /// lane), as arrayWriter.
+        pub fn recordBuilder(out: *V.Text, type_oid: u32, session: *const Session) Error!V.Records.Builder {
+            return V.Records.Builder.beginIn(out, type_oid, spillRegion(session));
+        }
+
+        pub fn finishRecord(builder: *V.Records.Builder, session: *const Session) Error!void {
+            return builder.finish(outOfLineLimit(session));
+        }
+
         /// bytea_in with the statement value region (value-heap lane).
         fn byteaIn(input: []const u8, session: *const Session) Error!V.Cell {
             var bytes: V.Text = .{};
@@ -1301,7 +1527,7 @@ pub fn Io(comptime config: types.Config) type {
                     break :blk .{ .text = try textIn(input, session) };
                 },
                 .name => try textCell(clipName(input)),
-                .numeric => .{ .numeric = try N.parse(input) },
+                .numeric => .{ .numeric = try N.parseIn(input, spillRegion(session)) },
                 .mysql_bigint_unsigned => try checkedUnsigned(try N.parse(input)),
                 .float4 => .{ .float4 = try float_text.parse(f32, input) },
                 .float8 => .{ .float8 = try float_text.parse(f64, input) },
@@ -1352,8 +1578,20 @@ pub fn Io(comptime config: types.Config) type {
                 },
                 // jsonpath_in: the canonical text of the parsed path (B11).
                 .jsonpath => blk: {
+                    const Paths = jsonpath.Engine(config);
                     var buffer: [config.text_bytes]u8 = undefined;
-                    break :blk try textCell(try jsonpath.Engine(config).canonical(input, &buffer, session.control));
+                    if (Paths.canonical(input, &buffer, session.control)) |printed| break :blk try textCell(printed) else |err| {
+                        if (err != error.TextCapacity) return err;
+                    }
+                    // A canonical text longer than a cell is printed into
+                    // the statement value region and kept there.
+                    if (comptime config.text_bytes < @sizeOf(usize)) return error.TextCapacity;
+                    const region = spillRegion(session) orelse return error.TextCapacity;
+                    const printed = Paths.canonical(input, region.available(), session.control) catch |err|
+                        return if (err == error.TextCapacity) error.WorkspaceCapacity else err;
+                    if (printed.len > outOfLineLimit(session)) return error.ProgramLimitExceeded;
+                    region.used += printed.len;
+                    break :blk .{ .text = V.Text.fromValueBytes(printed) };
                 },
                 .regtype => .{ .regtype = types.regtypeInput(input) catch |err| blk: {
                     // A user type name through the catalog hook (composite lane).
@@ -1390,7 +1628,7 @@ pub fn Io(comptime config: types.Config) type {
                 // array_in applies the typmod to every element itself.
                 _ => return ArrayText.parse(types.elementType(ty) orelse return error.UndefinedFunction, typmod, input, session),
             };
-            return applyTypmod(cell, ty, typmod);
+            return applyTypmodIn(cell, ty, typmod, spillRegion(session));
         }
 
         /// The session zone's offset (seconds west) on the transaction date,
@@ -1446,7 +1684,7 @@ pub fn Io(comptime config: types.Config) type {
                 return characterCell(input, ty, typmod, .explicit);
             }
             // interval_in reads a bare number in the typmod's last field.
-            return applyTypmodExplicit(try parse(ty, if (ty == .interval) typmod else -1, input, session), ty, typmod);
+            return applyTypmodExplicitIn(try parse(ty, if (ty == .interval) typmod else -1, input, session), ty, typmod, spillRegion(session));
         }
 
         /// A CHAR(n)/VARCHAR(n) value of `bytes` coerced to `typmod`.
@@ -1466,6 +1704,11 @@ pub fn Io(comptime config: types.Config) type {
 
         /// Length coercion of the explicit-cast kind (truncation, padding).
         pub fn applyTypmodExplicit(cell: V.Cell, ty: Type, typmod: i32) Error!V.Cell {
+            return applyTypmodExplicitIn(cell, ty, typmod, null);
+        }
+
+        /// applyTypmodExplicit with long numerics in `region`.
+        pub fn applyTypmodExplicitIn(cell: V.Cell, ty: Type, typmod: i32, region: numeric.Region) Error!V.Cell {
             if (typmod < 0 or cell == .null_value or types.enumType(ty)) return cell;
             if (cell == .array) return ArrayText.applyTypmod(cell.array.slice(), types.elementType(ty) orelse return cell, typmod, true);
             return switch (ty) {
@@ -1481,16 +1724,22 @@ pub fn Io(comptime config: types.Config) type {
                     .bits => |*value| .{ .bits = try value.resized(try bit_string.coercedLength(value.len, typmod, ty == .bit, .explicit)) },
                     else => cell,
                 },
-                else => applyTypmod(cell, ty, typmod),
+                else => applyTypmodIn(cell, ty, typmod, region),
             };
         }
 
         /// Length coercion: NUMERIC(p,s) and TIMESTAMP[TZ](p).
         pub fn applyTypmod(cell: V.Cell, ty: Type, typmod: i32) Error!V.Cell {
+            return applyTypmodIn(cell, ty, typmod, null);
+        }
+
+        /// applyTypmod with long numerics in `region` (the statement value
+        /// region: Io.spillRegion).
+        pub fn applyTypmodIn(cell: V.Cell, ty: Type, typmod: i32, region: numeric.Region) Error!V.Cell {
             if (typmod < 0 or cell == .null_value or types.enumType(ty)) return cell;
             if (cell == .array) return ArrayText.applyTypmod(cell.array.slice(), types.elementType(ty) orelse return cell, typmod, false);
             return switch (ty) {
-                .numeric => .{ .numeric = try N.applyTypmod(&cell.numeric, typmod) },
+                .numeric => .{ .numeric = try N.applyTypmodIn(&cell.numeric, typmod, region) },
                 .timestamp => .{ .timestamp = temporal.roundTimestamp(cell.timestamp, typmod) },
                 .timestamptz => .{ .timestamptz = temporal.roundTimestamp(cell.timestamptz, typmod) },
                 // INTERVAL fields / precision (AdjustIntervalForTypmod).
@@ -1556,8 +1805,8 @@ pub fn Io(comptime config: types.Config) type {
                 .ninf => return -float_text.inf(T),
                 .finite => {},
             }
-            var buffer: [numeric.format_bytes]u8 = undefined;
-            return float_text.parse(T, N.format(value, &buffer));
+            var buffer: [N.float_text_bytes]u8 = undefined;
+            return float_text.parse(T, N.floatText(value, &buffer));
         }
 
         fn checkedInteger(value: i64, ty: Type) Error!i64 {
@@ -1648,7 +1897,7 @@ pub fn Io(comptime config: types.Config) type {
                     if (typmod <= 0) return cell;
                     return ArrayText.cast(cell.array.slice(), .record, .record, typmod, session);
                 }
-                if (from == to) return applyTypmodExplicit(cell, to, typmod);
+                if (from == to) return applyTypmodExplicitIn(cell, to, typmod, spillRegion(session));
                 return ArrayText.cast(cell.array.slice(), types.elementType(from) orelse return error.CannotCoerce, types.elementType(to).?, typmod, session);
             }
             // Records and enums (user types) share one call, so cast's frame
@@ -1758,9 +2007,10 @@ pub fn Io(comptime config: types.Config) type {
                         const bytes = cell.text.slice();
                         break :blk try textCell(if (to == .name) clipName(bytes) else bytes);
                     }
-                    var buffer: [format_bytes]u8 = undefined;
-                    const bytes = try format(&cell, true, session, &buffer);
-                    break :blk try textCell(if (to == .name) clipName(bytes) else bytes);
+                    // toText keeps a text longer than a cell holds inline
+                    // (a jsonb document, a long array) out of line.
+                    const text = try toText(&cell, true, session);
+                    break :blk if (to == .name) try textCell(clipName(text.text.slice())) else text;
                 },
                 .json => switch (cell) {
                     .text => |*value| blk: {
@@ -1769,8 +2019,7 @@ pub fn Io(comptime config: types.Config) type {
                     },
                     .jsonb => blk: {
                         if (V.outOfLine(&cell) != null) break :blk V.Cell{ .text = try renderIn(&cell, true, session) };
-                        var buffer: [format_bytes]u8 = undefined;
-                        break :blk try textCell(try format(&cell, true, session, &buffer));
+                        break :blk try toText(&cell, true, session);
                     },
                     else => return error.CannotCoerce,
                 },
@@ -1962,7 +2211,7 @@ pub fn Io(comptime config: types.Config) type {
                     else => return error.CannotCoerce,
                 },
             };
-            return applyTypmodExplicit(out, to, typmod);
+            return applyTypmodExplicitIn(out, to, typmod, spillRegion(session));
         }
 
         // ---- operators --------------------------------------------------
@@ -1988,12 +2237,13 @@ pub fn Io(comptime config: types.Config) type {
                 },
                 .numeric => |*a| {
                     const b = &right.numeric;
+                    const region = spillRegion(session);
                     return .{ .numeric = switch (op) {
-                        .add => try N.add(a, b),
-                        .sub => try N.sub(a, b),
-                        .mul => try N.mul(a, b),
-                        .div => try N.div(a, b),
-                        .mod => try N.mod(a, b),
+                        .add => try N.addIn(a, b, region),
+                        .sub => try N.subIn(a, b, region),
+                        .mul => try N.mulIn(a, b, region),
+                        .div => try N.divIn(a, b, region),
+                        .mod => try N.modIn(a, b, region),
                         else => unreachable,
                     } };
                 },
@@ -2096,6 +2346,7 @@ pub fn Io(comptime config: types.Config) type {
             const sum = if (op == .add) try N.add(&position, bytes) else try N.sub(&position, bytes);
             if (sum.special != .finite) return error.UnsupportedStatement;
             const rounded = try N.round(&sum, 0);
+            if (rounded.long) return error.NumericValueOutOfRange;
             const raw = rounded.coef();
             if ((rounded.negative and raw != 0) or raw > 0xffffffffffffffff) return error.NumericValueOutOfRange;
             return .{ .pg_lsn = @intCast(raw) };

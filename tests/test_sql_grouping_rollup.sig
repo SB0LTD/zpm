@@ -13,7 +13,7 @@ fn fixture(q:[]const u8,expected:[]const u8) !void {
     while(rows.next()) |line| {
         try check(row<result.row_count);var cells=std.mem.splitScalar(u8,line,0x1f);var col:usize=0;
         while(cells.next()) |value| {
-            try check(col<result.column_count);const actual=result.rows[row].cells[col];var buffer:[64]u8=undefined;
+            try check(col<result.column_count);const actual=result.row(row)[col];var buffer:[64]u8=undefined;
             const got:[]const u8=switch(actual){.null_value=>"<NULL>",.integer=>|v|try std.fmt.bufPrint(&buffer,"{d}",.{v}),.text=>|v|v.slice(),else=>return error.UnexpectedCell};
             if(!std.mem.eql(u8,got,value)){std.debug.print("expected [{s}], got [{s}] row {d} column {d}: {s}\n",.{value,got,row,col,q});return error.RollupOracleMismatch;}
             try check(true);col+=1;
@@ -28,7 +28,7 @@ fn reject(q:[]const u8,wanted:sql.Error) !void {
         if(err!=wanted){std.debug.print("expected {s}, got {s}: {s}\n",.{@errorName(wanted),@errorName(err),q});return err;}
     }
     try check(result.row_count==saved.row_count and result.column_count==saved.column_count);
-    for(result.rows[0..result.row_count],saved.rows[0..saved.row_count]) |a,b| for(0..result.column_count) |i| try check(Db.compareCells(&a.cells[i],&b.cells[i])==0);
+    for (0..result.row_count,0..saved.row_count) |a_index, b_index| for(0..result.column_count) |i| try check(Db.compareCells(&result.row(a_index)[i],&saved.row(b_index)[i])==0);
 }
 const Cancel=struct {remaining:usize,fn poll(raw:?*anyopaque) sql.Error!void {
     const self:*Cancel=@ptrCast(@alignCast(raw.?));if(self.remaining==0) return error.QueryCanceled;self.remaining-=1;
@@ -41,16 +41,16 @@ fn foldedRollup() !void {
     const rollup = select ++ "ROLLUP(d.label,m.band)" ++ order;
     const sets = select ++ "GROUPING SETS ((d.label,m.band),(d.label),())" ++ order;
     try run(rollup);
-    try check(result.row_count == 1 and result.rows[0].cells[3].integer == 0);
-    try check(result.rows[0].cells[5] == .null_value and result.rows[0].cells[6] == .null_value);
+    try check(result.row_count == 1 and result.row(0)[3].integer == 0);
+    try check(result.row(0)[5] == .null_value and result.row(0)[6] == .null_value);
     try run("INSERT INTO measures VALUES (1,1,9,9223372036854775807),(2,2,9,9223372036854775807),(3,2,10,-7),(4,1,10,NULL),(5,3,3,NULL),(6,4,3,8)");
     try run(rollup);
     try check(db.workspace.query.stream_stats.rollup_folded_leaves == 3);
     const folded = result;
     try run(sets);
     try check(result.row_count == folded.row_count and result.column_count == folded.column_count);
-    for (result.rows[0..result.row_count], folded.rows[0..folded.row_count]) |*actual, *expected| {
-        for (actual.cells[0..result.column_count], expected.cells[0..result.column_count]) |*a, *b| {
+    for (0..result.row_count, 0..folded.row_count) |actual_index, expected_index| {
+        for (result.row(actual_index)[0..result.column_count], folded.row(expected_index)[0..result.column_count]) |*a, *b| {
             try check(Db.compareCells(a, b) == 0);
         }
     }
@@ -82,18 +82,18 @@ pub fn main() !void {
     try run("SELECT k,v,COUNT(*),SUM(v),GROUPING(k,v) FROM fact GROUP BY ROLLUP(k,v) ORDER BY k NULLS LAST,v NULLS LAST,GROUPING(k,v)");
     try check(result.row_count==9);
     var total_count:i64=0;
-    for(result.rows[0..result.row_count]) |row| {
-        total_count+=row.cells[2].integer;
-        if(row.cells[4].integer==3) try check(row.cells[2].integer==6 and row.cells[3].integer==62);
+    for (0..result.row_count) |row_index| {
+        total_count+=result.row(row_index)[2].integer;
+        if(result.row(row_index)[4].integer==3) try check(result.row(row_index)[2].integer==6 and result.row(row_index)[3].integer==62);
     }
     try check(total_count==18);
     try run("SELECT k,v,GROUPING(k,v),COUNT(*) FROM fact WHERE id<0 GROUP BY ROLLUP(k,v)");
-    try check(result.row_count==1 and result.rows[0].cells[0]==.null_value and result.rows[0].cells[2].integer==3 and result.rows[0].cells[3].integer==0);
-    try run("SELECT COUNT(*),SUM(v) FROM fact GROUP BY ()");try check(result.row_count==1 and result.rows[0].cells[0].integer==6);
+    try check(result.row_count==1 and result.row(0)[0]==.null_value and result.row(0)[2].integer==3 and result.row(0)[3].integer==0);
+    try run("SELECT COUNT(*),SUM(v) FROM fact GROUP BY ()");try check(result.row_count==1 and result.row(0)[0].integer==6);
     try run("SELECT k,GROUPING(k) FROM fact GROUP BY k ORDER BY k NULLS LAST");
-    try check(result.row_count==3);for(result.rows[0..result.row_count]) |row| try check(row.cells[1].integer==0);
+    try check(result.row_count==3);for (0..result.row_count) |row_index| try check(result.row(row_index)[1].integer==0);
     try run("SELECT k,GROUPING(k),SUM(v),RANK() OVER (ORDER BY SUM(v) DESC) FROM fact GROUP BY ROLLUP(k) ORDER BY GROUPING(k),k NULLS LAST");
-    try check(result.row_count==4 and result.rows[3].cells[1].integer==1 and result.rows[3].cells[3].integer==1);
+    try check(result.row_count==4 and result.row(3)[1].integer==1 and result.row(3)[3].integer==1);
     try reject("SELECT GROUPING(v),COUNT(*) FROM fact GROUP BY ROLLUP(k)",error.GroupingError);
     try reject("SELECT id FROM fact WHERE GROUPING(k)=0",error.GroupingError);
     try reject("SELECT COUNT(*) FROM fact GROUP BY ROLLUP()",error.Syntax);
@@ -104,15 +104,15 @@ pub fn main() !void {
     // A volatile argument is evaluated once per input, shared across levels.
     try run("CREATE SEQUENCE s START 1");
     try run("SELECT GROUPING(k),SUM(nextval('s')) FROM fact GROUP BY ROLLUP(k) ORDER BY GROUPING(k)");
-    try check(result.rows[result.row_count-1].cells[1].numeric.coef()==21);
-    try run("SELECT currval('s')");try check(result.rows[0].cells[0].integer==6);
+    try check(result.row(result.row_count-1)[1].numeric.coef()==21);
+    try run("SELECT currval('s')");try check(result.row(0)[0].integer==6);
     const total="SELECT SUM(v) FROM fact GROUP BY ()";
     const tx=try db.begin();try db.statement(tx,"UPDATE fact SET v=100 WHERE id=1",&result,.{});
-    try db.statement(tx,total,&result,.{});try check(result.rows[0].cells[0].integer==152);db.abort(tx);
-    try run(total);try check(result.rows[0].cells[0].integer==62);
+    try db.statement(tx,total,&result,.{});try check(result.row(0)[0].integer==152);db.abort(tx);
+    try run(total);try check(result.row(0)[0].integer==62);
     const pin=try db.begin();const snapshot:Db.Snapshot=.{.csn=db.csn};db.txs[pin].pin=snapshot;
-    try run("UPDATE fact SET v=11 WHERE id=1");try reader.execute(&db,total,snapshot,&result);try check(result.rows[0].cells[0].integer==62);db.abort(pin);
-    try run(total);try check(result.rows[0].cells[0].integer==63);try run("UPDATE fact SET v=10 WHERE id=1");
+    try run("UPDATE fact SET v=11 WHERE id=1");try reader.execute(&db,total,snapshot,&result);try check(result.row(0)[0].integer==62);db.abort(pin);
+    try run(total);try check(result.row(0)[0].integer==63);try run("UPDATE fact SET v=10 WHERE id=1");
     @memset(&db.workspace.query.cells,.{.integer=0x55555555});
     const q="SELECT k,v,GROUPING(k,v),COUNT(*),SUM(v) FROM fact GROUP BY ROLLUP(k,v) ORDER BY k NULLS LAST,v NULLS LAST,GROUPING(k,v)";
     var control:sql.ExecutionControl=.{};db.session.control=&control;try run(q);const used=control.used;try check(used>0);
@@ -123,6 +123,6 @@ pub fn main() !void {
     try small.execute("CREATE TABLE t(id INTEGER PRIMARY KEY,k INTEGER)",&small_result);
     try small.execute("INSERT INTO t VALUES(1,1),(2,2),(3,3)",&small_result);try small.execute("SELECT 123",&small_result);
     if(small.execute("SELECT k,COUNT(*) FROM t GROUP BY ROLLUP(k)",&small_result)) |_| return error.ExpectedCapacity else |err| try check(err==error.WorkspaceCapacity);
-    try check(small_result.row_count==1 and small_result.rows[0].cells[0].integer==123);
+    try check(small_result.row_count==1 and small_result.row(0)[0].integer==123);
     std.debug.print("PASS SQL rollup: {d} assertions\n",.{assertions});
 }

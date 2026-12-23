@@ -47,6 +47,83 @@ fn testFailClosedRecovery() !void {
     try check(!frames.finished and frames.count == 1 and file.len == original.len);
 }
 
+/// A power cut can persist a WAL's new length before the appended bytes: the
+/// final frame then reads as zeros from some point to the end of the file.
+/// fail_closed recovers when those zeros cover bytes that must be nonzero
+/// (the frame was never written, so never synced or acknowledged), and still
+/// refuses any other damage.
+fn testZeroTailRecovery() !void {
+    var original: Mock = .{};
+    try log.append(&original, 1, "acknowledged first");
+    const first = original.len;
+    var long: [2000]u8 = undefined;
+    for (&long, 0..) |*byte, index| byte.* = @intCast(1 + index % 251);
+    try log.append(&original, 2, &long);
+    const trailer = original.len - log.trailer_size;
+    var scratch: [4096]u8 = undefined;
+    // Zero bytes past the end (length persisted, nothing written).
+    for (1..2 * log.overhead + 600) |extra| {
+        var file = original;
+        file.len += extra;
+        var replay: Replay = .{};
+        const recovered = try log.recoverKindPolicy(&file, &scratch, &replay, Replay.apply, 1, .fail_closed);
+        try check(recovered.sequence == 2 and replay.count == 2 and !recovered.corrupt_tail and file.len == original.len);
+    }
+    // The final frame torn at every offset: zero from `cut` to the end.
+    var torn: usize = 0;
+    for (first..original.len) |cut| {
+        var file = original;
+        @memset(file.bytes[cut..original.len], 0);
+        const changed = !std.mem.eql(u8, file.bytes[0..original.len], original.bytes[0..original.len]);
+        // Real tears: where the previous synced append ended, or a sector.
+        const real = cut == first or (cut % 512 == 0 and cut <= trailer + 8);
+        const before = file;
+        var replay: Replay = .{};
+        if (log.recoverKindPolicy(&file, &scratch, &replay, Replay.apply, 1, .fail_closed)) |recovered| {
+            try check(!recovered.corrupt_tail);
+            if (changed) {
+                try check(recovered.sequence == 1 and replay.count == 1 and file.len == first);
+                torn += 1;
+            } else {
+                try check(recovered.sequence == 2 and replay.count == 2 and file.len == original.len);
+            }
+        } else |_| {
+            // Refusing is fail-closed; never at a real tear, never repairing.
+            try check(changed and !real);
+            try check(file.len == before.len and std.mem.eql(u8, &file.bytes, &before.bytes));
+        }
+    }
+    try check(torn >= 5);
+    // Nonzero bytes after the zeros: not an unwritten tail, fail closed.
+    for ([_]usize{ first, first + 20, first + 100, trailer }) |cut| {
+        var file = original;
+        @memset(file.bytes[cut..original.len], 0);
+        file.bytes[original.len - 1] = 0x5a;
+        const before = file;
+        var replay: Replay = .{};
+        if (log.recoverKindPolicy(&file, &scratch, &replay, Replay.apply, 1, .fail_closed)) |_| return error.GarbledTailDiscarded else |_| {}
+        try check(file.len == before.len and std.mem.eql(u8, &file.bytes, &before.bytes));
+    }
+    // A zeroed frame followed by a valid one is mid-log damage.
+    {
+        var file = original;
+        try log.append(&file, 3, "acknowledged after");
+        @memset(file.bytes[first..original.len], 0);
+        const before = file;
+        var replay: Replay = .{};
+        if (log.recoverKindPolicy(&file, &scratch, &replay, Replay.apply, 1, .fail_closed)) |_| return error.MidLogZerosDiscarded else |_| {}
+        try check(file.len == before.len and std.mem.eql(u8, &file.bytes, &before.bytes));
+    }
+    // Payload damage with the trailer intact stays fail-closed.
+    {
+        var file = original;
+        file.bytes[first + log.header_size + 3] ^= 0x10;
+        file.len += 64;
+        var replay: Replay = .{};
+        if (log.recoverKindPolicy(&file, &scratch, &replay, Replay.apply, 1, .fail_closed)) |_| return error.AcknowledgedCorruptionDiscarded else |err| try check(err == error.CorruptLogRecord);
+    }
+}
+
 const Mock = struct {
     bytes: [8192]u8 = @splat(0),
     len: usize = 0,
@@ -202,6 +279,62 @@ fn testClone() !void {
     if (log.cloneFrames(&source, &cloned, &scratch, 2, all, {}, rewriteIdentity)) return error.InvalidFrameAccepted else |err|
         try check(err == error.InjectedSyncFailure and cloned.poisoned and cloned.stable == 0);
 }
+
+/// Copying the tail of a live WAL into a new one, renumbered after an
+/// anchor, in steps while the source grows.
+fn testCopyFrames() !void {
+    var source: Mock = .{};
+    const change = @as(u32, 1) << 3;
+    try log.appendKind(&source, 7, "anchor", 5);
+    try log.appendKind(&source, 8, "first", 3);
+    const cut = source.len;
+    try log.appendKind(&source, 9, "second", 3);
+    try log.appendKind(&source, 10, "third", 3);
+    var scratch: [64]u8 = undefined;
+    var copy: Mock = .{};
+    try log.appendKind(&copy, 9, "new anchor", 5);
+    var cursor: log.CopyCursor = .{ .offset = cut, .sequence = 8 };
+    try check(try log.copyFrames(&source, &copy, &scratch, &cursor, 9, 1, change) == 1);
+    try check(cursor.sequence == 9 and copy.sync_calls == 1);
+    // The source grows; frames up to the appended sequence follow.
+    try log.appendKind(&source, 11, "fourth", 3);
+    try check(try log.copyFrames(&source, &copy, &scratch, &cursor, 11, 1, change) == 2);
+    try check(try log.copyFrames(&source, &copy, &scratch, &cursor, 11, 1, change) == 0);
+    try check(cursor.offset == source.len and copy.sync_calls == 1);
+    const marker: log.Frame = .{ .offset = 0, .sequence = 9, .kind = 5, .payload_len = 10 };
+    var seen: CopiedSuffix = .{};
+    const recovered = try log.recoverAfterFrame(&copy, &scratch, marker, &seen, CopiedSuffix.verify, CopiedSuffix.apply, null, change);
+    try check(recovered.sequence == 12 and seen.count == 3 and std.mem.eql(u8, seen.last[0..seen.last_len], "fourth"));
+    // A damaged or out-of-order source frame is refused, nothing written.
+    var damaged = source;
+    damaged.bytes[damaged.len - 20] ^= 1;
+    var target: Mock = .{};
+    cursor = .{ .offset = cut, .sequence = 8 };
+    if (log.copyFrames(&damaged, &target, &scratch, &cursor, 11, 1, change)) |_| return error.DamagedFrameCopied else |err|
+        try check(err == error.CorruptLogRecord and cursor.sequence == 10);
+    cursor = .{ .offset = cut, .sequence = 7 };
+    target = .{};
+    if (log.copyFrames(&source, &target, &scratch, &cursor, 11, 1, change)) |_| return error.GapCopied else |err|
+        try check(err == error.InvalidSequence and target.len == 0);
+    cursor = .{ .offset = cut, .sequence = 8 };
+    target = .{ .fail_after = 10 };
+    if (log.copyFrames(&source, &target, &scratch, &cursor, 11, 1, change)) |_| return error.FailedWriteAccepted else |err|
+        try check(err == error.InjectedDiskFull and target.poisoned and cursor.sequence == 8);
+}
+
+const CopiedSuffix = struct {
+    count: usize = 0,
+    last: [16]u8 = undefined,
+    last_len: usize = 0,
+    fn verify(_: *CopiedSuffix, _: log.Frame, payload: []const u8) !void {
+        try check(std.mem.eql(u8, payload, "new anchor"));
+    }
+    fn apply(self: *CopiedSuffix, _: log.Frame, payload: []const u8) !void {
+        self.count += 1;
+        @memcpy(self.last[0..payload.len], payload);
+        self.last_len = payload.len;
+    }
+};
 
 fn testPositionedFrames() !void {
     var original: Mock = .{};
@@ -486,6 +619,7 @@ fn referenceChecksum(bytes: []const u8) u32 {
 }
 
 pub fn main(init: std.process.Init) !void {
+    try testCopyFrames();
     try check(log.checksum("123456789") == 0xcbf43926);
     // Slicing-by-8 (PERF-19) keeps the format's CRC-32 values bit for bit,
     // at every length and alignment.
@@ -518,6 +652,7 @@ pub fn main(init: std.process.Init) !void {
     try testAppendBatch();
     try testCheckpointSuffix();
     try testFailClosedRecovery();
+    try testZeroTailRecovery();
     // Exact staging boundary and streaming fallback retain identical framing,
     // CRCs, replay payloads and stable-storage acknowledgement.
     var staged_payload: [4096]u8 = @splat('a');

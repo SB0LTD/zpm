@@ -45,7 +45,7 @@ fn oldRoleRecord() !void {
     try source.applyChangeRecord(record, &scratch);
     try restored.applyChangeRecord(record, &scratch);
     try source.execute("SELECT rolname FROM pg_roles WHERE rolname = 'old_role'", &result);
-    try check(result.row_count == 1 and equal(result.rows[0].cells[0].text.slice(), "old_role"));
+    try check(result.row_count == 1 and equal(result.row(0)[0].text.slice(), "old_role"));
 }
 
 fn durable(command: []const u8) !void {
@@ -57,12 +57,12 @@ fn durable(command: []const u8) !void {
 
 fn catalogIdentity(db: *DB) ![2]i64 {
     try db.execute("SELECT oid, typarray, typbasetype, typnotnull FROM pg_type WHERE typname = 'positive' AND typtype = 'd'", &result);
-    try check(result.row_count == 1 and result.rows[0].cells[2].integer == 23 and !result.rows[0].cells[3].boolean);
-    const domain = result.rows[0].cells[0].integer;
-    const array = result.rows[0].cells[1].integer;
+    try check(result.row_count == 1 and result.row(0)[2].integer == 23 and !result.row(0)[3].boolean);
+    const domain = result.row(0)[0].integer;
+    const array = result.row(0)[1].integer;
     try check(domain >= sql.change_records.first_oid and array > domain);
     try db.execute("SELECT oid, typelem FROM pg_type WHERE typname = '_positive' AND typcategory = 'A'", &result);
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == array and result.rows[0].cells[1].integer == domain);
+    try check(result.row_count == 1 and result.row(0)[0].integer == array and result.row(0)[1].integer == domain);
     return .{ domain, array };
 }
 
@@ -80,7 +80,7 @@ fn sqlContracts() !void {
         try check(result.column_count == 1 and result.column_types[0] == .integer32 and result.column_typmods[0] == -1);
         try check(equal(result.column_names[0].slice(), "positive"));
         try db.execute("SELECT CAST('812' AS checked.positive), NULL::checked.positive", &result);
-        try check(result.row_count == 1 and result.rows[0].cells[0].integer == 812 and result.rows[0].cells[1] == .null_value);
+        try check(result.row_count == 1 and result.row(0)[0].integer == 812 and result.row(0)[1] == .null_value);
         try expectError(db, "SELECT (-1)::checked.positive", error.CheckViolation);
         try expectError(db, "SELECT '2147483648'::checked.positive", error.IntegerOverflow);
         try expectError(db, "SELECT 'invalid'::checked.positive", error.InvalidTextRepresentation);
@@ -92,7 +92,7 @@ fn sqlContracts() !void {
         // (checked against native PostgreSQL 18.7; S071 type resolution,
         // B11 wave 5).
         try db.execute("SELECT 1::checked.positive + 2", &result);
-        try check(result.row_count == 1 and result.column_types[0] == .integer32 and result.rows[0].cells[0].integer == 3);
+        try check(result.row_count == 1 and result.column_types[0] == .integer32 and result.row(0)[0].integer == 3);
         try expectError(db, "SELECT '1'::checked._positive", error.UnsupportedStatement);
         try expectError(db, "CREATE DOMAIN checked.positive AS INT", error.DuplicateObject);
         try expectError(db, "CREATE TABLE checked.positive (i INT)", error.DuplicateObject);
@@ -114,18 +114,18 @@ fn sqlContracts() !void {
     try restored.applyChangeRecord(record[0..used], &scratch);
     for ([_]*DB{ &source, &restored }) |db| {
         try db.execute("SELECT (-2)::short_only", &result);
-        try check(result.column_types[0] == .smallint and result.rows[0].cells[0].integer == -2);
+        try check(result.column_types[0] == .smallint and result.row(0)[0].integer == -2);
         try expectError(db, "SELECT NULL::short_only", error.NotNullViolation);
         try expectError(db, "SELECT (-3)::short_only", error.CheckViolation);
     }
     try durable("CREATE DOMAIN huge AS BIGINT CHECK (VALUE >= -9223372036854775808)");
     try restored.execute("SELECT 9223372036854775807::huge", &result);
-    try check(result.column_types[0] == .integer and result.rows[0].cells[0].integer == 9223372036854775807);
+    try check(result.column_types[0] == .integer and result.row(0)[0].integer == 9223372036854775807);
 
     const slot = try source.begin();
     try source.statement(slot, "CREATE DOMAIN transient AS INT", &result, .{});
     try source.statement(slot, "SELECT 2::transient", &result, .{});
-    try check(result.rows[0].cells[0].integer == 2);
+    try check(result.row(0)[0].integer == 2);
     try expectError(&source, "SELECT 2::transient", error.UndefinedObject);
     source.abort(slot);
     try expectError(&source, "SELECT 2::transient", error.UndefinedObject);

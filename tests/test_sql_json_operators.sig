@@ -12,7 +12,7 @@ fn row(source: []const u8, wanted: ?[]const u8, ty: Kind) !void {
     try check(result.row_count==1 and result.column_count==1);
     try check(std.mem.eql(u8,result.column_names[0].slice(),"value"));
     try check(switch(ty){ .json=>result.column_types[0]==.json, .jsonb=>result.column_types[0]==.jsonb, .text=>result.column_types[0]==.text });
-    const cell=&result.rows[0].cells[0];
+    const cell=&result.row(0)[0];
     if(wanted) |expected| {
         try check(cell.*!=.null_value);
         var buffer:[DB.Io.format_bytes]u8=undefined;

@@ -218,6 +218,30 @@ pub fn ArrayText(comptime config: types.Config, comptime Io: type) type {
 
         /// Element text with escapes removed into `out`; null for an
         /// unquoted NULL.
+        /// itemText, with an item longer than a cell unescaped into the
+        /// statement value region (claimed; value-heap lane).
+        fn itemTextIn(input: []const u8, item: Item, out: *V.Text, region: ?*types.ValueBytes) Error!?[]const u8 {
+            const raw = input[item.start..item.end];
+            const values = region orelse return itemText(input, item, out);
+            if (raw.len <= config.text_bytes) return itemText(input, item, out);
+            if (!item.escaped) return raw;
+            const free = values.available();
+            var len: usize = 0;
+            var index: usize = 0;
+            while (index < raw.len) : (index += 1) {
+                var c = raw[index];
+                if (c == '\\') {
+                    index += 1;
+                    c = raw[index];
+                }
+                if (len == free.len) return error.WorkspaceCapacity;
+                free[len] = c;
+                len += 1;
+            }
+            values.used += len;
+            return free[0..len];
+        }
+
         fn itemText(input: []const u8, item: Item, out: *V.Text) Error!?[]const u8 {
             const raw = input[item.start..item.end];
             if (!item.quoted and !item.escaped and raw.len == 4 and types.keyword(raw, "null")) return null;
@@ -367,8 +391,11 @@ pub fn ArrayText(comptime config: types.Config, comptime Io: type) type {
                     layout.lbounds[dim] = lbounds[dim];
                 }
             }
+            // An array longer than a cell is out of line (value-heap lane):
+            // its elements may be too, and parsing one may spill (held).
             var result: V.Text = .{};
-            var writer = try A.Writer.begin(&result, &layout);
+            var writer = try Io.arrayWriter(&result, &layout, session);
+            errdefer writer.discard();
             var scanner: Scanner = .{ .input = input, .at = at };
             var text: V.Text = .{};
             while (true) {
@@ -376,14 +403,40 @@ pub fn ArrayText(comptime config: types.Config, comptime Io: type) type {
                 switch (token) {
                     .item => |item| {
                         try session.checkpoint();
-                        const cell: V.Cell = if (try itemText(input, item, &text)) |bytes| try Io.parse(element, typmod, bytes, session) else .null_value;
+                        writer.hold();
+                        const cell: V.Cell = if (try itemTextIn(input, item, &text, writer.region)) |bytes| try Io.parse(element, typmod, bytes, session) else .null_value;
+                        try writer.rejoin();
                         try writer.append(&cell);
                     },
                     .end => break,
                     else => {},
                 }
             }
+            try Io.finishArray(&writer, session);
             return .{ .array = result };
+        }
+
+        /// applyTypmod of an array longer than a cell (value-heap lane): the
+        /// array itself when the typmod leaves every element as it is (no
+        /// region to rebuild it in here), else TextCapacity.
+        fn keptTypmod(bytes: []const u8, element: Type, typmod: i32, explicit: bool) Error!V.Cell {
+            var reader = A.Reader.init(bytes);
+            var cell: V.Cell = undefined;
+            while (reader.next(&cell)) {
+                const coerced = if (explicit) try Io.applyTypmodExplicit(cell, element, typmod) else try Io.applyTypmod(cell, element, typmod);
+                if (@as(V.CellTag, coerced) != @as(V.CellTag, cell)) return error.TextCapacity;
+                if (cell != .null_value and V.compare(&coerced, &cell) != 0) return error.TextCapacity;
+                if (V.outOfLine(&cell) == null and V.outOfLine(&coerced) == null and !types.same(cellBytes(&coerced), cellBytes(&cell))) return error.TextCapacity;
+            }
+            return .{ .array = V.Text.fromValueBytes(bytes) };
+        }
+
+        fn cellBytes(cell: *const V.Cell) []const u8 {
+            return switch (cell.*) {
+                .text => |*value| value.slice(),
+                .bpchar => |*value| value.slice(),
+                else => "",
+            };
         }
 
         /// array_coerce: every element cast from `from` to `to` (typmod applies
@@ -392,20 +445,25 @@ pub fn ArrayText(comptime config: types.Config, comptime Io: type) type {
             var layout = A.shape(bytes);
             layout.element = types.dataTypeOf(to);
             var result: V.Text = .{};
-            var writer = try A.Writer.begin(&result, &layout);
+            var writer = try Io.arrayWriter(&result, &layout, session);
+            errdefer writer.discard();
             var reader = A.Reader.init(bytes);
             var cell: V.Cell = undefined;
             while (reader.next(&cell)) {
                 try session.checkpoint();
+                writer.hold();
                 const converted = try Io.cast(cell, from, to, typmod, session);
+                try writer.rejoin();
                 try writer.append(&converted);
             }
+            try Io.finishArray(&writer, session);
             return .{ .array = result };
         }
 
         /// The element typmod coercion of an array value (`explicit`: the
         /// truncating explicit-cast kind).
         pub fn applyTypmod(bytes: []const u8, element: Type, typmod: i32, explicit: bool) Error!V.Cell {
+            if (bytes.len > config.text_bytes) return keptTypmod(bytes, element, typmod, explicit);
             var layout = A.shape(bytes);
             var result: V.Text = .{};
             var writer = try A.Writer.begin(&result, &layout);

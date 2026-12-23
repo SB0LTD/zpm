@@ -14,7 +14,7 @@ fn check(ok:bool) !void {assertions+=1;if(!ok){std.debug.print("wide dense asser
 const query="SELECT g,COUNT(*),SUM(v) FROM t GROUP BY g ORDER BY g NULLS FIRST";
 fn equal() !void {
     try check(result.row_count==saved.row_count and result.column_count==saved.column_count);
-    for(0..saved.row_count) |r| for(0..saved.column_count) |c| try check(DB.compareCells(&result.rows[r].cells[c],&saved.rows[r].cells[c])==0);
+    for(0..saved.row_count) |r| for(0..saved.column_count) |c| try check(DB.compareCells(&result.row(r)[c],&saved.row(r)[c])==0);
 }
 fn model(swapped:bool) !void {
     @memset(&counts,0);@memset(&nonnull,0);@memset(&sums,0);
@@ -26,7 +26,7 @@ fn model(swapped:bool) !void {
     for(0..domain+1) |i| {
         const bucket=if(i==0) domain else i-1;if(counts[bucket]==0) continue;
         try check(row<result.row_count);
-        const cells=&result.rows[row].cells;
+        const cells=result.row(row);
         if(bucket==domain) try check(cells[0]==.null_value) else try check(cells[0].integer==@as(i64,@intCast(bucket))+base);
         try check(cells[if(swapped) 2 else 1].integer==counts[bucket]);
         const sum=&cells[if(swapped) 1 else 2];
@@ -114,8 +114,8 @@ pub fn main() !void {
         try db.execute("DROP TABLE t",&result);try db.execute("CREATE TABLE t(id INT PRIMARY KEY,g BIGINT,v BIGINT)",&result);
         try db.execute(try std.fmt.bufPrint(&text,"INSERT INTO t VALUES(1,{s},9223372036854775807),(2,{s},9223372036854775807)",.{key,key}),&result);
         try db.execute(query,&result);try check(db.workspace.query.stream_stats.wide_dense_plans==1);
-        try check(result.row_count==1 and result.rows[0].cells[1].integer==2);
-        try check(result.rows[0].cells[2].numeric.coef()==@as(i128,9223372036854775807)*2);
+        try check(result.row_count==1 and result.row(0)[1].integer==2);
+        try check(result.row(0)[2].numeric.coef()==@as(i128,9223372036854775807)*2);
         try check(db.workspace.query.stream_stats.narrow_dense_plans==0);
         try db.execute("DELETE FROM t",&result);try db.execute(query,&result);try check(result.row_count==0);
     }

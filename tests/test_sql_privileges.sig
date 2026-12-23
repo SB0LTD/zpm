@@ -326,7 +326,7 @@ fn render(target: anytype, source: []const u8) ![]const u8 {
                 text_buffer[at] = '|';
                 at += 1;
             }
-            const cell = &result.rows[index].cells[column];
+            const cell = &result.row(index)[column];
             const text = if (cell.* == .null_value) "NULL" else try T.Io.format(cell, false, T.Result.default_session, &cell_buffer);
             @memcpy(text_buffer[at..][0..text.len], text);
             at += text.len;
@@ -550,7 +550,7 @@ fn capacity() !void {
     if (small.execute("GRANT UPDATE ON t TO a", &result)) |_| return error.CapacityAccepted else |err| try check(err == error.TableCapacity);
     try small.execute("SELECT relacl::text FROM pg_class WHERE relname = 't'", &result);
     var cell_buffer: [Small.Io.format_bytes]u8 = undefined;
-    try check(std.mem.eql(u8, try Small.Io.format(&result.rows[0].cells[0], false, Small.Result.default_session, &cell_buffer), "{ramsql=arwdDxtm/ramsql,a=r/ramsql,=a/ramsql}"));
+    try check(std.mem.eql(u8, try Small.Io.format(&result.row(0)[0], false, Small.Result.default_session, &cell_buffer), "{ramsql=arwdDxtm/ramsql,a=r/ramsql,=a/ramsql}"));
     try check(small.usage().pending_versions == 0 and small.usage().transactions == 0);
 }
 

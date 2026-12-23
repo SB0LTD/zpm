@@ -52,12 +52,16 @@
 //! Roles are SQL-level: the bootstrap superuser (OID 10, `ramsql`) is the
 //! role every wire session runs as (RAMSQL authenticates one SCRAM user and
 //! maps it to this role). CREATE ROLE makes roles that own nothing at first,
-//! carry privileges and policies and can be entered with SET ROLE; they have
-//! no passwords and can never authenticate on the wire.
+//! carry privileges and policies and can be entered with SET ROLE. A role
+//! may hold a password (a SCRAM-SHA-256 secret or a legacy md5 hash) and a
+//! VALID UNTIL time in its text; the embedder authenticates against them
+//! through the database's roleLogin API.
 const types = @import("types.sig");
 const storage = @import("storage.sig");
 const lexer = @import("lexer.sig");
 const role_defaults = @import("role_defaults.sig");
+const role_password = @import("role_password.sig");
+const std = @import("std");
 const collation_module = @import("collation.sig");
 const Error = types.Error;
 
@@ -607,16 +611,27 @@ pub const RoleKind = enum { role, user, group };
 pub const RoleBoolean = role_defaults.Boolean;
 pub const role_boolean_mask = role_defaults.mask;
 
+/// ALTER ROLE ... SET / RESET (pg_db_role_setting): the parameter name
+/// is folded (quoted parts keep their case) into `RoleSpec.setting`; a SET
+/// value is the raw SQL text of its value list, flattened by the database.
 pub const RoleDefaults = union(enum) {
     reset_all,
-    reset: RoleBoolean,
-    from_current: RoleBoolean,
-    set: struct { setting: RoleBoolean, spelling: Span = .{}, quoted: ?lexer.Quoted = null },
+    reset,
+    from_current,
+    set: Span,
 };
+
+pub const PasswordChange = enum { unchanged, null_value, value };
+
+pub const setting_name_bytes = 128;
 
 pub const RoleSpec = struct {
     kind: RoleKind = .role,
     name: Ident = .{},
+    /// ALTER ROLE CURRENT_USER / SESSION_USER / CURRENT_ROLE (name unset).
+    special: ?GranteeKind = null,
+    /// ALTER ROLE ALL SET / RESET (pg_db_role_setting.setrole 0).
+    all: bool = false,
     set: u32 = 0,
     clear: u32 = 0,
     connlimit_set: bool = false,
@@ -626,7 +641,27 @@ pub const RoleSpec = struct {
     /// CREATE ROLE ... IN ROLE a, b: the new role becomes a member of each.
     in_roles: [list_capacity]Ident = @splat(.{}),
     in_count: usize = 0,
+    /// CREATE ROLE ... ROLE a, b (members) and ADMIN a, b (members with
+    /// ADMIN OPTION).
+    members: [list_capacity]Ident = @splat(.{}),
+    member_count: usize = 0,
+    admins: [list_capacity]Ident = @splat(.{}),
+    admin_count: usize = 0,
+    /// [ENCRYPTED] PASSWORD 'text' | PASSWORD NULL.
+    password: PasswordChange = .unchanged,
+    password_text: ?lexer.Quoted = null,
+    /// VALID UNTIL 'timestamp'.
+    valid_until: ?lexer.Quoted = null,
     defaults: ?RoleDefaults = null,
+    /// ALTER ROLE ... IN DATABASE name SET / RESET.
+    database: ?Ident = null,
+    /// The folded parameter name of `defaults` (not for RESET ALL).
+    setting: [setting_name_bytes]u8 = undefined,
+    setting_len: usize = 0,
+
+    pub fn settingName(self: *const RoleSpec) []const u8 {
+        return self.setting[0..self.setting_len];
+    }
 };
 
 pub const GranteeKind = enum(u8) { name, public, current_user, session_user, current_role };
@@ -1614,26 +1649,41 @@ const Parser = struct {
 
     fn roleSpec(self: *Parser, kind: RoleKind, create: bool) Error!RoleSpec {
         var out: RoleSpec = .{ .kind = kind };
-        if (!create and (self.word("all") or self.word("current_user") or self.word("session_user") or self.word("current_role"))) return error.UnsupportedStatement;
-        out.name = try self.roleName();
+        if (!create and self.current.kind == .word) {
+            const raw = self.current.raw(self.source);
+            const special: ?GranteeKind = if (types.keyword(raw, "current_user")) .current_user else if (types.keyword(raw, "session_user")) .session_user else if (types.keyword(raw, "current_role")) .current_role else null;
+            if (special) |which| {
+                try self.advance();
+                out.special = which;
+            } else if (types.keyword(raw, "all")) {
+                try self.advance();
+                out.all = true;
+            }
+        }
+        if (out.special == null and !out.all) out.name = try self.roleName();
         if (kind == .user and create) out.set |= role_login;
         if (!create) {
-            if (try self.take("rename")) {
+            if (!out.all and out.special == null and try self.take("rename")) {
                 try self.expect("to");
                 out.rename = true;
                 out.new_name = try self.roleName();
                 try self.finish();
                 return out;
             }
+            if (try self.take("in")) {
+                try self.expect("database");
+                out.database = try self.ident();
+                if (!self.word("set") and !self.word("reset")) return error.Syntax;
+            }
             if (try self.take("set")) {
-                out.defaults = try self.roleDefaults(false);
+                out.defaults = try self.roleDefaults(&out, false);
                 return out;
             }
             if (try self.take("reset")) {
-                out.defaults = try self.roleDefaults(true);
+                out.defaults = try self.roleDefaults(&out, true);
                 return out;
             }
-            if (self.word("in")) return error.UnsupportedStatement;
+            if (out.all) return error.Syntax;
         }
         _ = try self.take("with");
         var seen: u32 = 0;
@@ -1687,49 +1737,111 @@ const Parser = struct {
                 }
                 continue;
             }
-            // Passwords (RAMSQL authenticates only its SCRAM user), expiry,
-            // SYSID and member lists are outside the subset.
-            if (self.word("password") or self.word("encrypted") or self.word("unencrypted") or self.word("valid") or
-                self.word("sysid") or self.word("role") or self.word("admin") or self.word("user")) return error.UnsupportedStatement;
+            // CREATE ROLE ... ROLE / USER a, b and ADMIN a, b.
+            if (create and (self.word("role") or self.word("user") or self.word("admin"))) {
+                const admin = self.word("admin");
+                if ((admin and out.admin_count != 0) or (!admin and out.member_count != 0)) return error.Syntax;
+                try self.advance();
+                while (true) {
+                    if (admin) {
+                        if (out.admin_count == list_capacity) return error.ProgramLimitExceeded;
+                        out.admins[out.admin_count] = try self.roleName();
+                        out.admin_count += 1;
+                    } else {
+                        if (out.member_count == list_capacity) return error.ProgramLimitExceeded;
+                        out.members[out.member_count] = try self.roleName();
+                        out.member_count += 1;
+                    }
+                    if (!try self.takeSymbol(.comma)) break;
+                }
+                continue;
+            }
+            // UNENCRYPTED PASSWORD is no longer supported (0A000).
+            if (self.word("unencrypted")) return error.UnsupportedStatement;
+            const encrypted = try self.take("encrypted");
+            if (try self.take("password")) {
+                if (out.password != .unchanged) return error.Syntax;
+                if (!encrypted and try self.take("null")) {
+                    out.password = .null_value;
+                    continue;
+                }
+                if (self.current.kind != .string) return error.Syntax;
+                out.password = .value;
+                out.password_text = self.current.quoted();
+                try self.advance();
+                continue;
+            }
+            if (encrypted) return error.Syntax;
+            if (try self.take("valid")) {
+                try self.expect("until");
+                if (out.valid_until != null or self.current.kind != .string) return error.Syntax;
+                out.valid_until = self.current.quoted();
+                try self.advance();
+                continue;
+            }
+            // SYSID is outside the subset.
+            if (self.word("sysid")) return error.UnsupportedStatement;
             return error.Syntax;
         }
         try self.finish();
         return out;
     }
 
-    fn roleDefaults(self: *Parser, reset: bool) Error!RoleDefaults {
+    /// The parameter of ALTER ROLE ... SET / RESET (var_name: ColId
+    /// ['.' ColId], folded unless quoted) into `out.setting`.
+    fn settingName(self: *Parser, out: *RoleSpec) Error!void {
+        out.setting_len = 0;
+        while (true) {
+            const token = self.current;
+            if (token.kind != .word and token.kind != .quoted_word) return error.Syntax;
+            const raw = token.raw(self.source);
+            const length = if (token.kind == .quoted_word) token.len else raw.len;
+            if (out.setting_len + length + 1 > out.setting.len) return error.NameCapacity;
+            if (token.kind == .quoted_word) {
+                lexer.decodeQuotedWith(self.source, .{ .start = token.start, .end = token.end, .len = token.len }, '"', out.setting[out.setting_len..][0..token.len]);
+            } else {
+                for (raw, 0..) |byte, index| out.setting[out.setting_len + index] = types.lower(byte);
+            }
+            out.setting_len += length;
+            try self.advance();
+            if (!try self.takeSymbol(.dot)) break;
+            out.setting[out.setting_len] = '.';
+            out.setting_len += 1;
+        }
+    }
+
+    fn roleDefaults(self: *Parser, out: *RoleSpec, reset: bool) Error!RoleDefaults {
         if (reset and try self.take("all")) {
             try self.finish();
             return .reset_all;
         }
-        const token = self.current;
-        if (token.kind != .word and token.kind != .quoted_word) return error.Syntax;
-        const name = token.raw(self.source);
-        const setting = inline for (@typeInfo(RoleBoolean).@"enum".field_names) |field| {
-            const matches = if (token.kind == .quoted_word) types.same(name, field) else types.keyword(name, field);
-            if (matches) break @field(RoleBoolean, field);
-        } else return error.UnsupportedStatement;
-        try self.advance();
+        try self.settingName(out);
         if (reset) {
             try self.finish();
-            return .{ .reset = setting };
+            return .reset;
         }
         if (try self.take("from")) {
             try self.expect("current");
             try self.finish();
-            return .{ .from_current = setting };
+            return .from_current;
         }
         if (!try self.take("to") and !try self.takeSymbol(.eq)) return error.Syntax;
         if (try self.take("default")) {
             try self.finish();
-            return .{ .reset = setting };
+            return .reset;
         }
-        const value = self.current;
-        if (value.kind != .word and value.kind != .string and value.kind != .integer) return error.Syntax;
-        const spelling: Span = .{ .start = value.start, .len = value.end - value.start };
-        try self.advance();
+        const begin = self.current.start - self.current.prefix;
+        var end = begin;
+        while (true) {
+            if (self.symbol(.minus)) try self.advance();
+            const token = self.current;
+            if (token.kind != .word and token.kind != .quoted_word and token.kind != .string and token.kind != .integer and token.kind != .decimal) return error.Syntax;
+            end = token.end + token.suffix;
+            try self.advance();
+            if (!try self.takeSymbol(.comma)) break;
+        }
         try self.finish();
-        return .{ .set = .{ .setting = setting, .spelling = spelling, .quoted = if (value.kind == .string) value.quoted() else null } };
+        return .{ .set = .{ .start = begin, .len = end - begin } };
     }
 
     const PolicyForm = enum { create, alter, drop };
@@ -2318,6 +2430,42 @@ fn publishList(source: []const u8, quoted: lexer.Quoted) Error!u32 {
     return flags;
 }
 
+/// rolvaliduntil 'infinity' (DT_NOEND).
+pub const valid_until_infinity: i64 = std.math.maxInt(i64);
+
+/// A role row's text: rolpassword (a SCRAM secret or an md5 hash; empty
+/// is NULL) in [0, split), then nothing or an 8-byte rolvaliduntil.
+pub fn roleTextValid(o: anytype) bool {
+    const password = o.text[0..o.split];
+    const tail = o.text_len - o.split;
+    if (tail != 0 and tail != 8) return false;
+    return password.len == 0 or role_password.kindOf(password) != .plaintext;
+}
+
+/// The stored password of a role row (null: none).
+pub fn rolePassword(o: anytype) ?[]const u8 {
+    return if (o.split == 0) null else o.text[0..o.split];
+}
+
+/// The VALID UNTIL of a role row (null: none).
+pub fn roleValidUntil(o: anytype) ?i64 {
+    if (o.text_len - o.split != 8) return null;
+    return std.mem.readInt(i64, o.text[o.split..][0..8], .little);
+}
+
+/// pg_db_role_setting entries: `name=value` items, each ended by a zero
+/// byte, the name non-empty without `=`.
+pub fn settingEntriesValid(text: []const u8) bool {
+    if (text.len == 0) return true;
+    if (text[text.len - 1] != 0) return false;
+    var entries = std.mem.splitScalar(u8, text[0 .. text.len - 1], 0);
+    while (entries.next()) |entry| {
+        const eq = std.mem.indexOfScalar(u8, entry, '=') orelse return false;
+        if (eq == 0) return false;
+    }
+    return true;
+}
+
 /// Whether a role name is reserved: `public`, `none` and the pg_ prefix
 /// (42939).
 pub fn reservedRoleName(name: []const u8) bool {
@@ -2495,6 +2643,13 @@ pub fn Objects(comptime config: types.Config) type {
         };
 
         items: [capacity]Object = @splat(.{}),
+        /// Bumped by every committed version of a role, membership or role
+        /// settings row (login caches compare it; see Database.roleAuthGeneration).
+        auth_generation: u64 = 0,
+
+        fn authKind(kind: Kind) bool {
+            return kind == .role or kind == .role_settings or kind == .member;
+        }
 
         fn created(o: *const Object, snap: storage.Snapshot) bool {
             if (o.xmin_csn != 0) return o.xmin_csn <= snap.csn;
@@ -2527,7 +2682,8 @@ pub fn Objects(comptime config: types.Config) type {
                 // Parents by their OID, grantee rows by (owner, grantee,
                 // namespace, objtype in the oid).
                 .default_acl => a.target == b.target and a.grantee == b.grantee and a.sub == b.sub and a.oid == b.oid,
-                .relation, .schema_acl_state, .schema_owner, .role_settings, .large_object => a.target == b.target,
+                .relation, .schema_acl_state, .schema_owner, .large_object => a.target == b.target,
+                .role_settings => a.target == b.target and a.grantee == b.grantee,
                 .comment => a.grantee == b.grantee and a.target == b.target and a.sub == b.sub,
                 _ => false,
             };
@@ -2661,6 +2817,7 @@ pub fn Objects(comptime config: types.Config) type {
             o.xmax = .{};
             o.xmax_cid = 0;
             o.xmax_csn = 0;
+            if (csn != 0 and authKind(o.kind)) self.auth_generation +%= 1;
         }
 
         pub fn mark(self: *Self, index: usize, xmax: storage.TxRef, cid: u32) void {
@@ -2683,10 +2840,12 @@ pub fn Objects(comptime config: types.Config) type {
 
         pub fn stampInsert(self: *Self, index: usize, csn: u64) void {
             self.items[index].xmin_csn = csn;
+            if (authKind(self.items[index].kind)) self.auth_generation +%= 1;
         }
 
         pub fn stampDelete(self: *Self, index: usize, csn: u64) void {
             self.items[index].xmax_csn = csn;
+            if (authKind(self.items[index].kind)) self.auth_generation +%= 1;
         }
 
         /// Uncommitted versions (leak checks).
@@ -3095,7 +3254,9 @@ pub fn Objects(comptime config: types.Config) type {
                 .builtin_routine_acl => o.oid == 0 and restrictedRoutine(o.target),
                 .large_object_default_acl, .routine_default_acl => o.target != 0 and (o.kind == .routine_default_acl or o.sub == 0) and
                     ((o.oid != 0) == (o.target == o.grantee)),
-                .relation, .schema_acl_state, .schema_owner, .role_settings, .large_object => o.oid == 0 and o.target != 0 and o.grantee == 0 and o.sub == 0,
+                .relation, .schema_acl_state, .schema_owner, .large_object => o.oid == 0 and o.target != 0 and o.grantee == 0 and o.sub == 0,
+                // setrole (0: ALTER ROLE ALL) and setdatabase (0: every database).
+                .role_settings => o.oid == 0 and o.sub == 0,
                 .comment => o.oid == 0 and o.target != 0 and o.sub >= 0 and switch (o.grantee) {
                     class_relation => true,
                     class_namespace, class_authid, class_fdw, class_server, class_publication, class_policy, class_large_object, class_collation => o.sub == 0,
@@ -3138,7 +3299,9 @@ pub fn Objects(comptime config: types.Config) type {
             const using_ok = if (o.flags & policy_using != 0) o.split != 0 else o.split == 0;
             const check_ok = if (o.flags & policy_check != 0) o.split != o.text_len else o.split == o.text_len;
             const valid = switch (o.kind) {
-                .role => has_name and o.owner == 0 and o.flags & ~role_attributes == 0 and o.role_count == 0 and o.text_len == 0,
+                // rolpassword in text[0..split] (empty: NULL), then an
+                // optional 8-byte rolvaliduntil.
+                .role => has_name and o.owner == 0 and o.flags & ~role_attributes == 0 and o.role_count == 0 and roleTextValid(&o),
                 // A known built-in extension and its version ordinal.
                 .extension => has_name and o.owner != 0 and o.role_count == 0 and o.text_len == 0 and o.split == 0 and o.grant_flags == 0 and
                     @import("extensions.sig").known(o.name.slice(), o.flags),
@@ -3188,8 +3351,11 @@ pub fn Objects(comptime config: types.Config) type {
                     ((o.sub == 0 and o.oid == 0 and o.grant_flags == 0 and (o.flags == priv_schema_usage or (o.flags == 0 and o.grantee == o.owner))) or
                     grantRowValid(&o, schema_privileges)),
                 .schema_acl_state, .schema_owner => !has_name and o.owner != 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0,
-                .role_settings => !has_name and o.owner == 0 and o.flags != 0 and o.flags & ~role_boolean_mask == 0 and
-                    o.grant_flags & ~o.flags == 0 and o.role_count == 0 and o.text_len == 0,
+                // Legacy rows keep boolean defaults in flags; later rows
+                // `name=value` entries (pg_db_role_setting.setconfig).
+                .role_settings => !has_name and o.owner == 0 and o.flags & ~role_boolean_mask == 0 and
+                    o.grant_flags & ~o.flags == 0 and o.role_count == 0 and o.split == 0 and
+                    (o.flags != 0 or o.text_len != 0) and settingEntriesValid(o.textSlice()),
                 .relation => !has_name and o.flags & ~(rls_enabled | rls_forced) == 0 and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0 and o.owner != 0,
                 .policy => has_name and o.flags & ~@as(u32, 0x7ff) == 0 and (o.flags & 0xff) <= 4 and o.grant_flags == 0 and o.role_count != 0 and o.owner == 0 and using_ok and check_ok,
                 .comment => !has_name and o.owner == 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.text_len != 0 and o.split == 0,
@@ -3417,6 +3583,7 @@ pub fn Objects(comptime config: types.Config) type {
         /// has no snapshots, as for tables).
         pub fn applyDrop(self: *Self, key: *const Object) void {
             for (&self.items) |*o| if (o.used and o.xmin_csn != 0 and o.xmax.epoch == 0 and sameKey(o, key)) {
+                if (authKind(o.kind)) self.auth_generation +%= 1;
                 o.* = .{};
                 return;
             };
@@ -3740,7 +3907,7 @@ pub fn Objects(comptime config: types.Config) type {
                         }
                     },
                     .schema_owner => if (ctx.objectPrivateSchemaOwner(target) == null) return error.ChangeRecordConflict,
-                    .role_settings => if (!self.roleExists(target)) return error.ChangeRecordConflict,
+                    .role_settings => if (target != 0 and !self.roleExists(target)) return error.ChangeRecordConflict,
                     // A table's owner and RLS flags, or a standalone
                     // sequence's owner (privileges lane, wave 6).
                     .relation => {

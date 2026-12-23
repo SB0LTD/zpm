@@ -39,7 +39,7 @@ const Cache = DB.ReadResultCache;
 var cache: Cache = undefined;
 var cache_entries: [16]Cache.Entry = undefined;
 var cache_keys: [16 * 512]u8 = undefined;
-var cache_rows: [16 * 16]DB.Row = undefined;
+var cache_rows: [16 * 16 * DB.Result.default_width]DB.Cell = undefined;
 const one_cache_layout = Cache.layout(1, 512, 16) catch unreachable;
 var cache_memory: [one_cache_layout.bytes + 1]u8 align(16) = undefined;
 const grouped = "SELECT cat AS category, COUNT(DISTINCT amount) AS samples, SUM(amount) AS total FROM points GROUP BY cat ORDER BY cat";
@@ -59,27 +59,27 @@ fn queries(index:usize) !void {
     for(0..50) |trial| {
         const id=(index*17+trial)%128;
         try context.execute(db,try std.fmt.bufPrint(&text,"SELECT amount FROM points WHERE id={d}",.{id}),snapshot,result);
-        if(result.row_count!=1 or result.rows[0].cells[0].integer!=@as(i64,@intCast(id))*7-23) return error.ParallelReadContract;
+        if(result.row_count!=1 or result.row(0)[0].integer!=@as(i64,@intCast(id))*7-23) return error.ParallelReadContract;
         const category=(index+trial)%8;
         var total:i64=0;for(0..16) |row| total+=@as(i64,@intCast(category+row*8))*7-23;
         try context.execute(db,try std.fmt.bufPrint(&text,"SELECT COUNT(DISTINCT amount),SUM(amount) FROM points WHERE cat={d}",.{category}),snapshot,result);
-        if(result.row_count!=1 or result.rows[0].cells[0].integer!=16 or result.rows[0].cells[1].integer!=total) return error.ParallelReadContract;
+        if(result.row_count!=1 or result.row(0)[0].integer!=16 or result.row(0)[1].integer!=total) return error.ParallelReadContract;
         try context.execute(db,try std.fmt.bufPrint(&text,"SELECT p.cat,COUNT(*),SUM(p.amount*q.unit) FROM points p JOIN products q ON q.id=p.cat WHERE p.cat={d} GROUP BY p.cat",.{category}),snapshot,result);
-        if(result.row_count!=1 or result.rows[0].cells[1].integer!=16 or result.rows[0].cells[2].integer!=total*@as(i64,@intCast(10+category))) return error.ParallelReadContract;
+        if(result.row_count!=1 or result.row(0)[1].integer!=16 or result.row(0)[2].integer!=total*@as(i64,@intCast(10+category))) return error.ParallelReadContract;
         try context.execute(db,try std.fmt.bufPrint(&text,"SELECT id FROM points WHERE cat={d} ORDER BY amount DESC,id LIMIT 3",.{category}),snapshot,result);
         if(result.row_count!=3) return error.ParallelReadContract;
-        for(0..3) |row| if(result.rows[row].cells[0].integer!=category+(15-row)*8) return error.ParallelReadContract;
+        for(0..3) |row| if(result.row(row)[0].integer!=category+(15-row)*8) return error.ParallelReadContract;
         try context.execute(db,try std.fmt.bufPrint(&text,"SELECT id,amount FROM points WHERE cat={d} AND amount>0",.{category}),snapshot,result);
         var expected_rows:usize=0;
         for(0..128) |candidate| {
             const amount=@as(i64,@intCast(candidate))*7-23;
             if(candidate%8!=category or amount<=0) continue;
-            if(result.rows[expected_rows].cells[0].integer!=candidate or result.rows[expected_rows].cells[1].integer!=amount) return error.ParallelReadContract;
+            if(result.row(expected_rows)[0].integer!=candidate or result.row(expected_rows)[1].integer!=amount) return error.ParallelReadContract;
             expected_rows+=1;
         }
         if(result.row_count!=expected_rows or context.workspace.query.read_stats.projected_filter_scans!=1) return error.ParallelReadContract;
         try context.execute(db,"SELECT COUNT(*) FROM points p WHERE p.id IN(SELECT q.id FROM products q)",snapshot,result);
-        if(result.row_count!=1 or result.rows[0].cells[0].integer!=8) return error.ParallelReadContract;
+        if(result.row_count!=1 or result.row(0)[0].integer!=8) return error.ParallelReadContract;
         _=completed.fetchAdd(6,.monotonic);
     }
 }
@@ -107,9 +107,9 @@ fn cacheReader(raw: ?*anyopaque) void {
             failed.store(true, .release);
             return;
         }
-        for (result.rows[0..result.row_count], 0..) |*row, category| {
-            if (row.cells[0] != .integer or row.cells[0].integer != category or row.cells[1] != .integer or
-                row.cells[1].integer != (if (category == 0) @as(i64, 17) else 16) or row.cells[2] != .integer) {
+        for (0..result.row_count, 0..) |row_index, category| {
+            if (result.row(row_index)[0] != .integer or result.row(row_index)[0].integer != category or result.row(row_index)[1] != .integer or
+                result.row(row_index)[1].integer != (if (category == 0) @as(i64, 17) else 16) or result.row(row_index)[2] != .integer) {
                 failed.store(true, .release);
                 return;
             }
@@ -152,7 +152,7 @@ fn resultCacheContracts() !void {
     try cachedRead(context, result, &query_bytes);
     try check(!context.last_result_reused and result.row_count == 8 and result.column_count == 3);
     @memset(&query_bytes, ' ');
-    const first_sum = result.rows[0].cells[2].integer;
+    const first_sum = result.row(0)[2].integer;
     var connection: Store.Connection = .{ .store = &store, .id = 72, .read_context = context };
     store.zone_provider = .{ .lookup = &systemZone };
     defer store.zone_provider = null;
@@ -169,7 +169,7 @@ fn resultCacheContracts() !void {
     context.session.zone = connection.settings.zone;
     try context.prepare(db, grouped, .{ .csn = db.csn });
     try connection.execute(grouped, result);
-    try check(context.last_result_reused and result.rows[0].cells[2].integer == first_sum);
+    try check(context.last_result_reused and result.row(0)[2].integer == first_sum);
     try check(result.column_types[2] == .integer and result.column_typmods[2] == -1 and std.mem.eql(u8, result.column_names[0].slice(), "category"));
     // A detached statement refused for a capacity is described in its read
     // context (a read cannot write the database's report), and the store
@@ -199,10 +199,10 @@ fn resultCacheContracts() !void {
         try check(refusing.errorReport(error.WorkspaceCapacity) == null and result.row_count == 8);
     }
     try cachedRead(&contexts[1], &results[1], grouped);
-    try check(contexts[1].last_result_reused and results[1].rows[0].cells[2].integer == first_sum);
-    results[1].rows[0].cells[2] = .{ .integer = -1 };
+    try check(contexts[1].last_result_reused and results[1].row(0)[2].integer == first_sum);
+    results[1].rowMut(0)[2] = .{ .integer = -1 };
     try cachedRead(context, result, grouped);
-    try check(context.last_result_reused and result.rows[0].cells[2].integer == first_sum);
+    try check(context.last_result_reused and result.row(0)[2].integer == first_sum);
     context.session.database = "another_database";
     try cachedRead(context, result, grouped);
     try check(!context.last_result_reused);
@@ -215,7 +215,7 @@ fn resultCacheContracts() !void {
     var cancel: DB.ExecutionControl = .{ .poll = canceled };
     context.session.control = &cancel;
     try rejected(error.QueryCanceled, context.runCached(result, &cache));
-    try check(!context.last_result_reused and result.rows[0].cells[2].integer == first_sum);
+    try check(!context.last_result_reused and result.row(0)[2].integer == first_sum);
     var limited: DB.ExecutionControl = .{ .max_work = 1 };
     context.session.control = &limited;
     try rejected(error.QueryWorkLimit, context.runCached(result, &cache));
@@ -242,24 +242,24 @@ fn resultCacheContracts() !void {
     const clock_query = "SELECT COUNT(*), statement_timestamp() FROM points";
     context.session.statement_us = 1000;
     try cachedRead(context, result, clock_query);
-    try check(!context.last_result_reused and result.rows[0].cells[1].timestamptz == 1000);
+    try check(!context.last_result_reused and result.row(0)[1].timestamptz == 1000);
     context.session.statement_us = 2000;
     try cachedRead(context, result, clock_query);
-    try check(!context.last_result_reused and result.rows[0].cells[1].timestamptz == 2000);
+    try check(!context.last_result_reused and result.row(0)[1].timestamptz == 2000);
 
     const threshold = "WITH totals AS (SELECT cat, SUM(amount) AS total FROM points GROUP BY cat) " ++
         "SELECT COUNT(*), MAX(total) FROM totals WHERE total > (SELECT AVG(total) FROM totals)";
     try cachedRead(context, result, threshold);
     try check(!context.last_result_reused and result.row_count == 1);
-    const count_above = result.rows[0].cells[0].integer;
+    const count_above = result.row(0)[0].integer;
     try cachedRead(&contexts[1], &results[1], threshold);
-    try check(contexts[1].last_result_reused and results[1].rows[0].cells[0].integer == count_above);
+    try check(contexts[1].last_result_reused and results[1].row(0)[0].integer == count_above);
     const nested_clock = "SELECT COUNT(*), (SELECT statement_timestamp()) FROM points";
     context.session.statement_us = 3000;
     try cachedRead(context, result, nested_clock);
     context.session.statement_us = 4000;
     try cachedRead(context, result, nested_clock);
-    try check(!context.last_result_reused and result.rows[0].cells[1].timestamptz == 4000);
+    try check(!context.last_result_reused and result.row(0)[1].timestamptz == 4000);
 
     try db.execute("UPDATE points SET amount=0 WHERE id=0", &main_result);
     try cachedRead(context, result, threshold);
@@ -267,7 +267,7 @@ fn resultCacheContracts() !void {
     try cachedRead(context, result, threshold);
     try check(context.last_result_reused);
     try cachedRead(context, result, grouped);
-    try check(!context.last_result_reused and result.rows[0].cells[2].integer == first_sum + 23);
+    try check(!context.last_result_reused and result.row(0)[2].integer == first_sum + 23);
     try cachedRead(context, result, grouped);
     try check(context.last_result_reused);
     try db.execute("CREATE ROLE cache_reader", &main_result);
@@ -293,9 +293,9 @@ fn resultCacheContracts() !void {
     try check(!context.last_result_reused);
     const calendar = "SELECT to_char(report_day,'YYYY-MM'), COUNT(*) FROM points WHERE report_day BETWEEN DATE '2025-04-01' AND DATE '2025-04-30' GROUP BY 1 ORDER BY 1";
     try cachedRead(context, result, calendar);
-    try check(!context.last_result_reused and result.row_count == 1 and result.rows[0].cells[1].integer == 129);
+    try check(!context.last_result_reused and result.row_count == 1 and result.row(0)[1].integer == 129);
     try cachedRead(context, result, calendar);
-    try check(context.last_result_reused and std.mem.eql(u8, result.rows[0].cells[0].text.slice(), "2025-04"));
+    try check(context.last_result_reused and std.mem.eql(u8, result.row(0)[0].text.slice(), "2025-04"));
     const window = "WITH amounts AS (SELECT cat, SUM(amount) AS total FROM points GROUP BY cat) SELECT cat, RANK() OVER (ORDER BY total DESC), ROUND(AVG(total) OVER (),2) FROM amounts ORDER BY cat";
     try cachedRead(context, result, window);
     try check(!context.last_result_reused and result.row_count == 8);
@@ -338,13 +338,13 @@ fn resultCacheContracts() !void {
     try cache.bindMemory(db, &cache_memory, selected.entries, 512, 16);
     const by_store = "SELECT COUNT(*), SUM(amount) FROM points WHERE cat=0";
     try cachedRead(context, result, by_store);
-    try check(!context.last_result_reused and result.rows[0].cells[0].integer == 17);
+    try check(!context.last_result_reused and result.row(0)[0].integer == 17);
     try cachedRead(context, result, by_store);
     try check(context.last_result_reused);
     try cachedRead(context, result, "SELECT COUNT(*), SUM(amount) FROM points WHERE cat=1");
-    try check(!context.last_result_reused and result.rows[0].cells[0].integer == 16);
+    try check(!context.last_result_reused and result.row(0)[0].integer == 16);
     try cachedRead(context, result, by_store);
-    try check(!context.last_result_reused and result.rows[0].cells[0].integer == 17);
+    try check(!context.last_result_reused and result.row(0)[0].integer == 17);
     const stats = cache.stats();
     try check(stats.hits == 1 and stats.misses == 3 and stats.publications == 3 and stats.contention == 0);
 
@@ -353,34 +353,34 @@ fn resultCacheContracts() !void {
     const prefix = "SELECT COUNT(*) + 10 FROM points WHERE id <> ";
     try cachedRead(context, result, prefix ++ "-12");
     try check(!context.last_result_reused);
-    const full_count = result.rows[0].cells[0].integer;
+    const full_count = result.row(0)[0].integer;
     try cachedRead(context, result, prefix ++ "-1234");
-    try check(context.last_result_reused and result.rows[0].cells[0].integer == full_count);
+    try check(context.last_result_reused and result.row(0)[0].integer == full_count);
     const before_cached_bind = context.prepare_count;
-    try context.prepareCached(db, prefix ++ "-9", .{ .csn = db.csn }, &cache, result.rows.len);
+    try context.prepareCached(db, prefix ++ "-9", .{ .csn = db.csn }, &cache, result.boundRows());
     try context.describeResult(result);
     try check(context.prepare_count == before_cached_bind and result.column_count == 1 and result.row_count == 0);
     try context.runCached(result, &cache);
     try check(context.last_result_reused and context.prepare_count == before_cached_bind);
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == full_count);
-    try context.prepareCached(db, prefix ++ "-2147483648", .{ .csn = db.csn }, &cache, result.rows.len);
+    try check(result.row_count == 1 and result.row(0)[0].integer == full_count);
+    try context.prepareCached(db, prefix ++ "-2147483648", .{ .csn = db.csn }, &cache, result.boundRows());
     try check(context.prepare_count == before_cached_bind + 1);
     try cachedRead(context, result, "SELECT COUNT(*) + 12 FROM points WHERE id <> -1234");
-    try check(!context.last_result_reused and result.rows[0].cells[0].integer == full_count + 2);
+    try check(!context.last_result_reused and result.row(0)[0].integer == full_count + 2);
     try cachedRead(context, result, prefix ++ "1");
-    try check(!context.last_result_reused and result.rows[0].cells[0].integer == full_count - 1);
+    try check(!context.last_result_reused and result.row(0)[0].integer == full_count - 1);
     try cachedRead(context, result, prefix ++ "-12");
-    try check(result.rows[0].cells[0].integer == full_count);
+    try check(result.row(0)[0].integer == full_count);
     try db.execute("INSERT INTO points(id,cat,amount) VALUES(-12,0,0)", &main_result);
     const before_new_snapshot = context.prepare_count;
-    try context.prepareCached(db, prefix ++ "-12", .{ .csn = db.csn }, &cache, result.rows.len);
+    try context.prepareCached(db, prefix ++ "-12", .{ .csn = db.csn }, &cache, result.boundRows());
     try check(context.prepare_count == before_new_snapshot + 1);
     try context.runCached(result, &cache);
-    try check(!context.last_result_reused and result.rows[0].cells[0].integer == full_count);
+    try check(!context.last_result_reused and result.row(0)[0].integer == full_count);
     try cachedRead(context, result, prefix ++ "-1234");
-    try check(!context.last_result_reused and result.rows[0].cells[0].integer == full_count + 1);
+    try check(!context.last_result_reused and result.row(0)[0].integer == full_count + 1);
     try cachedRead(context, result, prefix ++ "-12345");
-    try check(context.last_result_reused and result.rows[0].cells[0].integer == full_count + 1);
+    try check(context.last_result_reused and result.row(0)[0].integer == full_count + 1);
     try db.execute("DELETE FROM points WHERE id=-12", &main_result);
 
     const joined = "SELECT COUNT(*), SUM(sub.total) FROM (SELECT d.cat, s.cat AS id, SUM(s.amount) AS total " ++
@@ -401,7 +401,7 @@ fn resultCacheContracts() !void {
     try check(context.last_result_reused);
     const before_nested_bind = context.prepare_count;
     try context.prepareCached(db, varying_threshold ++ "-33" ++ second ++ "-456" ++ threshold_tail,
-        .{ .csn = db.csn }, &cache, result.rows.len);
+        .{ .csn = db.csn }, &cache, result.boundRows());
     try context.runCached(result, &cache);
     try check(context.last_result_reused and context.prepare_count == before_nested_bind);
 
@@ -422,7 +422,7 @@ fn storageOwnershipContracts() !void {
     const initial: DB.Snapshot = .{ .csn = 0 };
     // The hull straddles storage, but the private spans miss it individually.
     try context.execute(target, source, initial, result);
-    try check(result.rows[0].cells[0].integer == 1);
+    try check(result.row(0)[0].integer == 1);
 
     var custom: [cfg.tables]DB.StorageBacking = undefined;
     for (&custom, &target.tables) |*bound, *table| {
@@ -440,13 +440,13 @@ fn storageOwnershipContracts() !void {
     try rejected(error.InvalidParameterValue, context.execute(target, source, initial, result));
     try result.bindMemory(std.mem.sliceAsBytes(memory.refs[0..]), 1);
     try context.execute(target, source, initial, result);
-    try check(result.rows[0].cells[0].integer == 1);
+    try check(result.row(0)[0].integer == 1);
 
     try target.bindStorage(custom, &memory.refs);
     try rejected(error.InvalidParameterValue, context.execute(target, source, initial, result));
     try target.bindMemory(&memory.storage, 512, 1024, 8192);
     try context.execute(target, source, initial, result);
-    try check(result.rows[0].cells[0].integer == 1);
+    try check(result.row(0)[0].integer == 1);
 
     try target.copyFromInto(db);
     const copied: DB.Snapshot = .{ .csn = target.csn };
@@ -456,7 +456,7 @@ fn storageOwnershipContracts() !void {
     try rejected(error.InvalidParameterValue, context.execute(target, source, copied, result));
     try result.bindMemory(&memory.result, 1);
     try context.execute(target, "SELECT COUNT(*) FROM points", copied, result);
-    try check(result.rows[0].cells[0].integer == 128);
+    try check(result.row(0)[0].integer == 128);
 }
 
 pub fn main(init:std.process.Init) !void {
@@ -505,9 +505,9 @@ pub fn main(init:std.process.Init) !void {
     try rejected(error.InvalidParameterValue,context.execute(db,"SELECT 1",snapshot,result));
     try result.bindMemory(&output[0],32);
     try context.execute(db,"SELECT COUNT(*) FROM points",snapshot,result);
-    try check(result.rows[0].cells[0].integer==128);
+    try check(result.row(0)[0].integer==128);
     try context.execute(db,"SELECT COUNT(*) FROM pg_class",snapshot,result);
-    try check(result.rows[0].cells[0].integer==4);
+    try check(result.row(0)[0].integer==4);
     for ([_][]const u8{
         "SELECT to_regclass('points')",
         "SELECT 'points'::regclass",
@@ -526,11 +526,11 @@ pub fn main(init:std.process.Init) !void {
         try rejected(error.UnsupportedStatement, context.prepare(db, statement, snapshot));
     }
     try context.execute(db, "SELECT 'integer'::regtype::text", snapshot, result);
-    try check(std.mem.eql(u8, result.rows[0].cells[0].text.slice(), "integer"));
+    try check(std.mem.eql(u8, result.row(0)[0].text.slice(), "integer"));
     try context.execute(db,"SELECT COUNT(*) FROM points",snapshot,result);
     var connection:Store.Connection=.{.store=&store,.id=7,.read_context=context};
     try connection.execute("SELECT COUNT(*) FROM points",result);
-    try check(result.rows[0].cells[0].integer==128 and connection.valueSession()==&context.session);
+    try check(result.row(0)[0].integer==128 and connection.valueSession()==&context.session);
     const shared_nodes=db.workspace.nodes.len;
     try connection.describe("SELECT id AS identity, amount FROM points",result);
     try check(result.row_count==0 and result.column_count==2 and std.mem.eql(u8,result.column_names[0].slice(),"identity"));
@@ -546,7 +546,7 @@ pub fn main(init:std.process.Init) !void {
     try connection.describe("SELECT 1 AS reusable",result);
     try check(result.row_count==0 and result.column_count==1);
     try connection.execute("SELECT 1 AS reusable",result);
-    try check(result.row_count==1 and result.rows[0].cells[0].integer==1);
+    try check(result.row_count==1 and result.row(0)[0].integer==1);
 
     try connection.describe("WITH p AS(SELECT id,amount FROM points) SELECT id,amount FROM p",result);
     try check(result.row_count==0 and result.column_count==2);
@@ -585,22 +585,22 @@ pub fn main(init:std.process.Init) !void {
     const slot=try db.begin();
     try db.statement(slot,"INSERT INTO points VALUES(200,0,42)",&main_result,.{});
     try context.execute(db,"SELECT COUNT(*) FROM points",.{.csn=db.csn},result);
-    try check(result.rows[0].cells[0].integer==128);
+    try check(result.row(0)[0].integer==128);
     try context.execute(db,"SELECT COUNT(*) FROM points",.{.csn=db.csn,.slot=slot,.epoch=db.txs[slot].epoch,.cid=db.txs[slot].cid+1},result);
-    try check(result.rows[0].cells[0].integer==129);
+    try check(result.row(0)[0].integer==129);
     db.abort(slot);
     try db.execute("CREATE SEQUENCE read_sequence",&main_result);
     if(context.execute(db,"SELECT nextval('read_sequence')",.{.csn=db.csn},result)) |_| return error.SequenceMutationAccepted else |_| {}
     try db.execute("SELECT nextval('read_sequence')",&main_result);
-    try check(main_result.rows[0].cells[0].integer==1);
+    try check(main_result.row(0)[0].integer==1);
     const before_insert=db.csn;
     try context.execute(db,"SELECT SUM(amount*2) FROM points",.{.csn=before_insert},result);
-    try check(result.rows[0].cells[0].integer==107904 and context.workspace.query.stream_stats.gathered_rows==128);
+    try check(result.row(0)[0].integer==107904 and context.workspace.query.stream_stats.gathered_rows==128);
     try db.execute("INSERT INTO points VALUES(200,0,42)",&main_result);
     try context.execute(db,"SELECT SUM(amount*2) FROM points",.{.csn=before_insert},result);
-    try check(result.rows[0].cells[0].integer==107904 and context.workspace.query.stream_stats.gathered_rows==0);
+    try check(result.row(0)[0].integer==107904 and context.workspace.query.stream_stats.gathered_rows==0);
     try context.execute(db,"SELECT SUM(amount*2) FROM points",.{.csn=db.csn},result);
-    try check(result.rows[0].cells[0].integer==107988 and context.workspace.query.stream_stats.gathered_rows==129);
+    try check(result.row(0)[0].integer==107988 and context.workspace.query.stream_stats.gathered_rows==129);
     try resultCacheContracts();
     const message=try std.fmt.bufPrint(&text,"PASS isolated SQL read contexts: {d} assertions, {d} real queries, native_threads={s}; server integration not claimed\n",
         .{assertions,completed.load(.acquire),if(workers.available) "8" else "0"});

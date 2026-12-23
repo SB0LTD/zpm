@@ -1,8 +1,9 @@
 //! Composite (row) values (Layer 0, B11 wave 5 composite lane), after
 //! PostgreSQL's rowtypes.c.
 //!
-//! A record value lives inline in one cell (Config.text_bytes; a larger
-//! value is TextCapacity, 54000):
+//! A record value lives inline in one cell (Config.text_bytes), or (value-heap
+//! lane) out of line in the statement value region and the value heap when
+//! it is longer (Builder.beginIn; without value memory TextCapacity, 54000):
 //!   [0..4] type OID u32 (the composite type, or 2249 `record` for an
 //!   anonymous record), [4] field count u8, then per field: DataType ordinal
 //!   u8, typmod i32, flag u8 (0 NULL, 1 present) and, when present, the value
@@ -173,19 +174,84 @@ pub fn Records(comptime V: type) type {
         }
 
         /// Appends the fields of one record into `out`.
+        ///
+        /// begin() writes into the cell (TextCapacity beyond it); beginIn()
+        /// with a statement value region (value-heap lane) writes into the
+        /// region's free space and finish() keeps a record longer than a
+        /// cell there out of line (inline otherwise), as Arrays.Writer.
+        /// hold() and rejoin() bracket a field evaluated mid-build.
         pub const Builder = struct {
             out: *Text,
+            buf: A.Out,
             count: usize = 0,
+            region: ?*types.ValueBytes = null,
+            start: usize = 0,
 
             pub fn begin(out: *Text, type_oid: u32) Error!Builder {
                 if (capacity < header_bytes) return error.TextCapacity;
                 out.len = header_bytes;
                 writeU32(out.bytes[0..4], type_oid);
                 out.bytes[4] = 0;
-                return .{ .out = out };
+                return .{ .out = out, .buf = A.Out.of(out) };
+            }
+
+            /// begin() that may outgrow a cell into `region`. Call finish().
+            pub fn beginIn(out: *Text, type_oid: u32, region: ?*types.ValueBytes) Error!Builder {
+                if (comptime capacity >= @sizeOf(usize)) if (region) |values| if (values.available().len > capacity) {
+                    const free = values.available();
+                    writeU32(free[0..4], type_oid);
+                    free[4] = 0;
+                    out.len = 0;
+                    return .{ .out = out, .buf = .{ .bytes = free, .len = header_bytes, .wide = true }, .region = values, .start = values.used };
+                };
+                return begin(out, type_oid);
+            }
+
+            /// Claims the bytes written so far before a field is evaluated.
+            pub fn hold(self: *Builder) void {
+                if (self.region) |values| values.used = self.start + self.buf.len;
+            }
+
+            /// After the evaluation: the written bytes move above whatever
+            /// it spilled into the region.
+            pub fn rejoin(self: *Builder) Error!void {
+                const values = self.region orelse return;
+                const end = self.start + self.buf.len;
+                if (values.used <= end) return;
+                const to = values.used;
+                if (self.buf.len > values.bytes.len - to) return error.WorkspaceCapacity;
+                @memcpy(values.bytes[to..][0..self.buf.len], values.bytes[self.start..end]);
+                self.start = to;
+                self.buf.bytes = values.bytes[to..];
+            }
+
+            /// Gives the region bytes back (a failed build).
+            pub fn discard(self: *const Builder) void {
+                if (self.region) |values| values.used = self.start;
+            }
+
+            /// The record into `out`: inline when it fits a cell, else out
+            /// of line in the region (ProgramLimitExceeded past `limit`).
+            pub fn finish(self: *Builder, limit: usize) Error!void {
+                const values = self.region orelse {
+                    self.out.len = self.buf.len;
+                    return;
+                };
+                const result = self.buf.bytes[0..self.buf.len];
+                values.used = self.start;
+                if (result.len > capacity) {
+                    if (result.len > limit) return error.ProgramLimitExceeded;
+                    values.used = self.start + result.len;
+                }
+                self.out.* = Text.fromValueBytes(result);
             }
 
             pub fn append(self: *Builder, data_type: DataType, typmod: i32, cell: *const Cell) Error!void {
+                try self.appendField(data_type, typmod, cell);
+                if (self.region == null) self.out.len = self.buf.len;
+            }
+
+            fn appendField(self: *Builder, data_type: DataType, typmod: i32, cell: *const Cell) Error!void {
                 if (self.count == max_fields) return error.ColumnCapacity;
                 // A record field nests (records lane): bounded depth.
                 if (data_type == .record and cell.* == .record and try nesting(cell.record.slice()) >= V.record_depth) return error.StatementTooComplex;
@@ -193,18 +259,18 @@ pub fn Records(comptime V: type) type {
                 head[0] = @intFromEnum(data_type);
                 writeU32(head[1..5], @bitCast(typmod));
                 head[5] = @intFromBool(cell.* != .null_value);
-                try A.putBytes(self.out, &head);
+                try A.putBytesOut(&self.buf, &head);
                 if (cell.* != .null_value) {
                     if (@as(V.CellTag, cell.*) != V.cellTag(data_type)) return error.TypeMismatch;
                     if (cell.* == .array or cell.* == .record) {
                         const bytes = if (cell.* == .array) cell.array.slice() else cell.record.slice();
                         if (bytes.len > 0xffff) return error.TextCapacity;
-                        try A.putBytes(self.out, &.{ @truncate(bytes.len), @truncate(bytes.len >> 8) });
-                        try A.putBytes(self.out, bytes);
-                    } else try A.encodeElement(self.out, data_type, cell);
+                        try A.putBytesOut(&self.buf, &.{ @truncate(bytes.len), @truncate(bytes.len >> 8) });
+                        try A.putBytesOut(&self.buf, bytes);
+                    } else try A.encodeElementOut(&self.buf, data_type, cell);
                 }
                 self.count += 1;
-                self.out.bytes[4] = @intCast(self.count);
+                self.buf.bytes[4] = @intCast(self.count);
             }
         };
 
@@ -214,8 +280,11 @@ pub fn Records(comptime V: type) type {
         /// output holds every level (at most record_depth).
         pub const NestedBuilder = struct {
             out: *Text,
+            buf: A.Out,
             levels: [V.record_depth]Level = undefined,
             top: usize = 0,
+            region: ?*types.ValueBytes = null,
+            start: usize = 0,
 
             const Level = struct { count_at: usize, count: usize, start: usize };
 
@@ -224,10 +293,67 @@ pub fn Records(comptime V: type) type {
                 out.len = header_bytes;
                 writeU32(out.bytes[0..4], type_oid);
                 out.bytes[4] = 0;
-                var self: NestedBuilder = .{ .out = out };
+                var self: NestedBuilder = .{ .out = out, .buf = A.Out.of(out) };
                 self.levels[0] = .{ .count_at = 4, .count = 0, .start = 0 };
                 self.top = 1;
                 return self;
+            }
+
+            /// begin() that may outgrow a cell into `region` (value-heap
+            /// lane), as Builder.beginIn. Call finish().
+            pub fn beginIn(out: *Text, type_oid: u32, region: ?*types.ValueBytes) Error!NestedBuilder {
+                if (comptime capacity >= @sizeOf(usize)) if (region) |values| if (values.available().len > capacity) {
+                    const free = values.available();
+                    writeU32(free[0..4], type_oid);
+                    free[4] = 0;
+                    out.len = 0;
+                    var self: NestedBuilder = .{ .out = out, .buf = .{ .bytes = free, .len = header_bytes, .wide = true }, .region = values, .start = values.used };
+                    self.levels[0] = .{ .count_at = 4, .count = 0, .start = 0 };
+                    self.top = 1;
+                    return self;
+                };
+                return begin(out, type_oid);
+            }
+
+            /// Claims the bytes written so far before a field is decoded.
+            pub fn hold(self: *NestedBuilder) void {
+                if (self.region) |values| values.used = self.start + self.buf.len;
+            }
+
+            /// The written bytes move above whatever the decoding spilled.
+            pub fn rejoin(self: *NestedBuilder) Error!void {
+                const values = self.region orelse return;
+                const end = self.start + self.buf.len;
+                if (values.used <= end) return;
+                const to = values.used;
+                if (self.buf.len > values.bytes.len - to) return error.WorkspaceCapacity;
+                @memcpy(values.bytes[to..][0..self.buf.len], values.bytes[self.start..end]);
+                self.start = to;
+                self.buf.bytes = values.bytes[to..];
+            }
+
+            pub fn discard(self: *const NestedBuilder) void {
+                if (self.region) |values| values.used = self.start;
+            }
+
+            /// The record into `out`: inline when it fits a cell, else out
+            /// of line in the region (ProgramLimitExceeded past `limit`).
+            pub fn finish(self: *NestedBuilder, limit: usize) Error!void {
+                const values = self.region orelse {
+                    self.out.len = self.buf.len;
+                    return;
+                };
+                const result = self.buf.bytes[0..self.buf.len];
+                values.used = self.start;
+                if (result.len > capacity) {
+                    if (result.len > limit) return error.ProgramLimitExceeded;
+                    values.used = self.start + result.len;
+                }
+                self.out.* = Text.fromValueBytes(result);
+            }
+
+            fn sync(self: *NestedBuilder) void {
+                if (self.region == null) self.out.len = self.buf.len;
             }
 
             fn head(self: *NestedBuilder, data_type: DataType, typmod: i32, present: bool) Error!void {
@@ -237,14 +363,15 @@ pub fn Records(comptime V: type) type {
                 bytes[0] = @intFromEnum(data_type);
                 writeU32(bytes[1..5], @bitCast(typmod));
                 bytes[5] = @intFromBool(present);
-                try A.putBytes(self.out, &bytes);
+                try A.putBytesOut(&self.buf, &bytes);
                 level.count += 1;
-                self.out.bytes[level.count_at] = @intCast(level.count);
+                self.buf.bytes[level.count_at] = @intCast(level.count);
             }
 
             /// A field that is not an open record: NULL, a scalar, an array
             /// or a complete record value.
             pub fn append(self: *NestedBuilder, data_type: DataType, typmod: i32, cell: *const Cell) Error!void {
+                defer self.sync();
                 if (cell.* != .null_value and @as(V.CellTag, cell.*) != V.cellTag(data_type)) return error.TypeMismatch;
                 if (cell.* == .record and try nesting(cell.record.slice()) + self.top > V.record_depth) return error.StatementTooComplex;
                 try self.head(data_type, typmod, cell.* != .null_value);
@@ -252,22 +379,23 @@ pub fn Records(comptime V: type) type {
                 if (cell.* == .array or cell.* == .record) {
                     const bytes = if (cell.* == .array) cell.array.slice() else cell.record.slice();
                     if (bytes.len > 0xffff) return error.TextCapacity;
-                    try A.putBytes(self.out, &.{ @truncate(bytes.len), @truncate(bytes.len >> 8) });
-                    try A.putBytes(self.out, bytes);
-                } else try A.encodeElement(self.out, data_type, cell);
+                    try A.putBytesOut(&self.buf, &.{ @truncate(bytes.len), @truncate(bytes.len >> 8) });
+                    try A.putBytesOut(&self.buf, bytes);
+                } else try A.encodeElementOut(&self.buf, data_type, cell);
             }
 
             /// Starts a record field of composite `typmod` holding a record
             /// of `type_oid`.
             pub fn open(self: *NestedBuilder, typmod: i32, type_oid: u32) Error!void {
+                defer self.sync();
                 if (self.top == V.record_depth) return error.StatementTooComplex;
                 try self.head(.record, typmod, true);
-                try A.putBytes(self.out, &.{ 0, 0 });
-                const start = self.out.len;
+                try A.putBytesOut(&self.buf, &.{ 0, 0 });
+                const start = self.buf.len;
                 var header: [header_bytes]u8 = undefined;
                 writeU32(header[0..4], type_oid);
                 header[4] = 0;
-                try A.putBytes(self.out, &header);
+                try A.putBytesOut(&self.buf, &header);
                 self.levels[self.top] = .{ .count_at = start + 4, .count = 0, .start = start };
                 self.top += 1;
             }
@@ -276,10 +404,10 @@ pub fn Records(comptime V: type) type {
             pub fn close(self: *NestedBuilder) Error!void {
                 if (self.top < 2) return error.TypeMismatch;
                 const level = self.levels[self.top - 1];
-                const len = self.out.len - level.start;
+                const len = self.buf.len - level.start;
                 if (len > 0xffff) return error.TextCapacity;
-                self.out.bytes[level.start - 2] = @truncate(len);
-                self.out.bytes[level.start - 1] = @truncate(len >> 8);
+                self.buf.bytes[level.start - 2] = @truncate(len);
+                self.buf.bytes[level.start - 1] = @truncate(len >> 8);
                 self.top -= 1;
             }
         };
@@ -504,7 +632,7 @@ pub fn Records(comptime V: type) type {
                     @memcpy(out[2..][0..size], value.address[0..size]);
                     at = 2 + size;
                 },
-                .numeric => |*value| return numericImage(value, out),
+                .numeric => |*value| return if (value.long) null else numericImage(value, out),
                 else => return null,
             }
             return out[0..at];

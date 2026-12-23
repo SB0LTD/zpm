@@ -11,8 +11,8 @@ var assertions:usize=0;
 fn check(ok:bool) !void {assertions+=1;if(!ok) {std.debug.print("presence assertion {d}\n",.{assertions});return error.BlockPresenceContract;}}
 fn equal() !void {
     try check(fr.row_count==sr.row_count and fr.column_count==sr.column_count);
-    for(fr.rows[0..fr.row_count],sr.rows[0..sr.row_count]) |a,b| for(0..fr.column_count) |column| {
-        const x=a.cells[column];const y=b.cells[column];try check(std.meta.activeTag(x)==std.meta.activeTag(y));
+    for (0..fr.row_count,0..sr.row_count) |a_index, b_index| for(0..fr.column_count) |column| {
+        const x=fr.row(a_index)[column];const y=sr.row(b_index)[column];try check(std.meta.activeTag(x)==std.meta.activeTag(y));
         switch(x) {.null_value=>{},.integer=>|v|try check(v==y.integer),.numeric=>|v|try check(std.meta.eql(v,y.numeric)),.text=>|v|try check(std.mem.eql(u8,v.slice(),y.text.slice())),else=>return error.UnexpectedValue}
     };
 }
@@ -28,7 +28,7 @@ fn model(key:i64) !void {
         const g:usize=@intCast(item.g);counts[g]+=1;if(item.v) |v| {nonnull[g]+=1;sums[g]+=v;}
     }
     var row:usize=0;for(0..3) |g| {
-        if(counts[g]==0) continue;const cells=fr.rows[row].cells;row+=1;
+        if(counts[g]==0) continue;const cells=fr.row(row);row+=1;
         try check(cells[0].integer==g and cells[1].integer==counts[g] and cells[2].integer==nonnull[g]);
         if(nonnull[g]==0) try check(cells[3]==.null_value) else try check(cells[3]==.integer and cells[3].integer==sums[g]);
     }try check(fr.row_count==row);
@@ -50,7 +50,7 @@ fn failFlush(_: ?*anyopaque,_:[]const u8) anyerror!void {return error.InjectedFl
 fn reject(source:[]const u8,wanted:sql.Error) !void {
     const before=fr;if(fast.execute(source,&fr)) |_| return error.ExpectedFailure else |err| try check(err==wanted);
     try check(fr.row_count==before.row_count and fr.column_count==before.column_count);
-    for(fr.rows[0..fr.row_count],before.rows[0..before.row_count]) |a,b| for(0..fr.column_count) |c| try check(Fast.compareCells(&a.cells[c],&b.cells[c])==0);
+    for (0..fr.row_count,0..before.row_count) |a_index, b_index| for(0..fr.column_count) |c| try check(Fast.compareCells(&fr.row(a_index)[c],&before.row(b_index)[c])==0);
 }
 pub fn main() !void {
     @memset(std.mem.asBytes(&memory),0xa5);try fast.bindMemory(&memory[0],1100,2200,8192);try slow.bindMemory(&memory[1],1100,2200,8192);
@@ -90,10 +90,10 @@ pub fn main() !void {
     try twin.bindMemory(&memory[2],1300,2600,8192);try twin.copyFromInto(&fast);
     try fast.executeChanges("UPDATE facts SET k=7 WHERE id=12",&fr,&record,&used,null,null);try slow.execute("UPDATE facts SET k=7 WHERE id=12",&sr);items[12].k=7;
     var replay:Fast.ReplayScratch=.{};try twin.applyChangeRecord(record[0..used],&replay);try execute(q);try model(7);try twin.execute(q,&tr);
-    try check(fr.row_count==tr.row_count and fr.column_count==tr.column_count);for(fr.rows[0..fr.row_count],tr.rows[0..tr.row_count]) |a,b| for(0..fr.column_count) |c| try check(Fast.compareCells(&a.cells[c],&b.cells[c])==0);
+    try check(fr.row_count==tr.row_count and fr.column_count==tr.column_count);for (0..fr.row_count,0..tr.row_count) |a_index, b_index| for(0..fr.column_count) |c| try check(Fast.compareCells(&fr.row(a_index)[c],&tr.row(b_index)[c])==0);
     for([_]i64{-8,0,7,8,263}) |key| {
         const source=try std.fmt.bufPrint(&text,query,.{key});try execute(source);try model(key);try twin.execute(source,&tr);
-        try check(fr.row_count==tr.row_count and fr.column_count==tr.column_count);for(fr.rows[0..fr.row_count],tr.rows[0..tr.row_count]) |a,b| for(0..fr.column_count) |c| try check(Fast.compareCells(&a.cells[c],&b.cells[c])==0);
+        try check(fr.row_count==tr.row_count and fr.column_count==tr.column_count);for (0..fr.row_count,0..tr.row_count) |a_index, b_index| for(0..fr.column_count) |c| try check(Fast.compareCells(&fr.row(a_index)[c],&tr.row(b_index)[c])==0);
     }
     // Binding/reader validation includes metadata, not only value arrays.
     const raw:[*]u32=@ptrCast(fast.tables[0].scan_presence.ptr);reader.workspace.query.refs=raw[0..fast.tables[0].scan_presence.len*2];

@@ -21,8 +21,8 @@ const none = ast.none;
 
 pub fn RegexEval(comptime config: types.Config, comptime E: type) type {
     const V = types.Values(config);
-    const A = V.Arrays;
     const M = regex.Matcher(config.regex_states, config.text_bytes);
+    const Io = @import("value.sig").Io(config);
     return struct {
         /// One produced row of a set-returning function; false stops.
         pub const Sink = struct {
@@ -53,11 +53,25 @@ pub fn RegexEval(comptime config: types.Config, comptime E: type) type {
             }
         }
 
+        /// An array element of `bytes`: inline, else borrowing them (the
+        /// array writer copies them).
+        fn elementText(bytes: []const u8) Error!V.Cell {
+            if (bytes.len <= config.text_bytes) return textCell(bytes);
+            if (comptime config.text_bytes < @sizeOf(usize)) return error.TextCapacity;
+            return .{ .text = V.Text.fromValueBytes(bytes) };
+        }
+
         fn textCell(bytes: []const u8) Error!V.Cell {
             if (bytes.len > config.text_bytes) return error.TextCapacity;
             var text: V.Text = .{ .len = bytes.len };
             @memcpy(text.bytes[0..bytes.len], bytes);
             return .{ .text = text };
+        }
+
+        /// A text result: out of line in the statement value region when
+        /// longer than a cell (value-heap lane).
+        fn textValue(ctx: *const E.Context, bytes: []const u8) Error!V.Cell {
+            return .{ .text = try Io.textIn(bytes, ctx.session) };
         }
 
         fn textOf(cell: *const V.Cell) []const u8 {
@@ -129,16 +143,18 @@ pub fn RegexEval(comptime config: types.Config, comptime E: type) type {
 
         /// build_regexp_match_result: the groups (or the whole match when
         /// there are none) as text[]; unmatched groups are NULL.
-        fn matchArray(m: *const M, subject: []const u8) Error!V.Cell {
+        /// An array longer than a cell is out of line (Io.arrayWriter).
+        fn matchArray(ctx: *const E.Context, m: *const M, subject: []const u8) Error!V.Cell {
             const groups = m.groups();
             const count: usize = if (groups == 0) 1 else groups;
             var result: V.Text = .{};
-            var writer = try A.Writer.begin(&result, &.{ .element = .text, .ndim = 1, .dims = .{ @intCast(count), 0, 0, 0, 0, 0 } });
+            var writer = try Io.arrayWriter(&result, &.{ .element = .text, .ndim = 1, .dims = .{ @intCast(count), 0, 0, 0, 0, 0 } }, ctx.session);
             for (0..count) |index| {
                 const capture = m.caps[if (groups == 0) 0 else index + 1];
-                const cell: V.Cell = if (capture.start < 0) .null_value else try textCell(subject[@intCast(capture.start)..@intCast(capture.end)]);
+                const cell: V.Cell = if (capture.start < 0) .null_value else try elementText(subject[@intCast(capture.start)..@intCast(capture.end)]);
                 try writer.append(&cell);
             }
+            try Io.finishArray(&writer, ctx.session);
             return .{ .array = result };
         }
 
@@ -163,7 +179,7 @@ pub fn RegexEval(comptime config: types.Config, comptime E: type) type {
                     const parsed = try options(if (args.count == 3) &args.cells[2] else null, true, args.ascii);
                     try compile(&m, pattern, parsed.flags);
                     if (!try m.match(subject, 0, true, control)) return .null_value;
-                    return matchArray(&m, subject);
+                    return matchArray(ctx, &m, subject);
                 },
                 .substring_regex, .substring_similar => {
                     var converted: [3 * config.text_bytes + 23]u8 = undefined;
@@ -172,7 +188,7 @@ pub fn RegexEval(comptime config: types.Config, comptime E: type) type {
                     if (!try m.match(subject, 0, m.groups() > 0, control)) return .null_value;
                     const capture = m.caps[if (m.groups() > 0) 1 else 0];
                     if (capture.start < 0) return .null_value;
-                    return textCell(subject[@intCast(capture.start)..@intCast(capture.end)]);
+                    return textValue(ctx, subject[@intCast(capture.start)..@intCast(capture.end)]);
                 },
                 .regexp_replace => return replace(ctx, &m, &args),
                 .regexp_split_to_array => {
@@ -183,16 +199,17 @@ pub fn RegexEval(comptime config: types.Config, comptime E: type) type {
                     var pieces: usize = 1;
                     while (try scan.next()) pieces += 1;
                     var result: V.Text = .{};
-                    var writer = try A.Writer.begin(&result, &.{ .element = .text, .ndim = 1, .dims = .{ @intCast(pieces), 0, 0, 0, 0, 0 } });
+                    var writer = try Io.arrayWriter(&result, &.{ .element = .text, .ndim = 1, .dims = .{ @intCast(pieces), 0, 0, 0, 0, 0 } }, ctx.session);
                     scan = .{ .m = &m, .subject = subject, .control = control, .groups = false, .global = true, .split = true, .start = 0 };
                     var from: usize = 0;
                     while (try scan.next()) {
-                        const cell = try textCell(subject[from..@intCast(m.caps[0].start)]);
+                        const cell = try elementText(subject[from..@intCast(m.caps[0].start)]);
                         try writer.append(&cell);
                         from = @intCast(m.caps[0].end);
                     }
-                    const last = try textCell(subject[from..]);
+                    const last = try elementText(subject[from..]);
                     try writer.append(&last);
+                    try Io.finishArray(&writer, ctx.session);
                     return .{ .array = result };
                 },
                 .regexp_count, .regexp_instr, .regexp_substr => return positional(ctx, &m, n.func, &args),
@@ -262,7 +279,7 @@ pub fn RegexEval(comptime config: types.Config, comptime E: type) type {
             const capture = m.caps[if (use_groups) @intCast(subexpr) else 0];
             if (capture.start < 0) return if (func == .regexp_instr) V.Cell{ .integer = 0 } else .null_value;
             if (func == .regexp_instr) return .{ .integer = position(subject, if (end_option == 1) capture.end else capture.start) };
-            return textCell(subject[@intCast(capture.start)..@intCast(capture.end)]);
+            return textValue(ctx, subject[@intCast(capture.start)..@intCast(capture.end)]);
         }
 
         /// check_replace_text_has_escape: 2 with \1-\9, 1 with another
@@ -281,16 +298,7 @@ pub fn RegexEval(comptime config: types.Config, comptime E: type) type {
             return status;
         }
 
-        const Out = struct {
-            bytes: [config.text_bytes]u8 = undefined,
-            len: usize = 0,
-
-            fn put(self: *Out, data: []const u8) Error!void {
-                if (data.len > self.bytes.len - self.len) return error.TextCapacity;
-                @memcpy(self.bytes[self.len..][0..data.len], data);
-                self.len += data.len;
-            }
-        };
+        const Out = @import("functions_string.sig").Out;
 
         /// appendStringInfoRegexpSubstr: \1-\9, \& and \\ in `replacement`.
         fn substitute(out: *Out, replacement: []const u8, m: *const M, subject: []const u8) Error!void {
@@ -298,11 +306,11 @@ pub fn RegexEval(comptime config: types.Config, comptime E: type) type {
             while (at < replacement.len) {
                 const chunk = at;
                 while (at < replacement.len and replacement[at] != '\\') at += 1;
-                try out.put(replacement[chunk..at]);
+                try out.append(replacement[chunk..at]);
                 if (at >= replacement.len) break;
                 at += 1;
                 if (at >= replacement.len) {
-                    try out.put("\\");
+                    try out.append("\\");
                     break;
                 }
                 const byte = replacement[at];
@@ -315,14 +323,14 @@ pub fn RegexEval(comptime config: types.Config, comptime E: type) type {
                     capture = m.caps[0];
                     at += 1;
                 } else if (byte == '\\') {
-                    try out.put("\\");
+                    try out.append("\\");
                     at += 1;
                     continue;
                 } else {
-                    try out.put("\\");
+                    try out.append("\\");
                     continue;
                 }
-                if (capture.start >= 0) try out.put(subject[@intCast(capture.start)..@intCast(capture.end)]);
+                if (capture.start >= 0) try out.append(subject[@intCast(capture.start)..@intCast(capture.end)]);
             }
         }
 
@@ -355,7 +363,14 @@ pub fn RegexEval(comptime config: types.Config, comptime E: type) type {
             if (args.count <= 4) occurrence = if (parsed.global) 0 else 1;
             try compile(m, pattern, parsed.flags);
             const status = escapeStatus(replacement);
-            var out: Out = .{};
+            // A result longer than a cell is out of line (Io.Growing).
+            var result: Io.Growing = undefined;
+            result.init(ctx.session);
+            replaceInto(ctx, m, subject, replacement, status, start, occurrence, &result.out) catch |err| return result.failure(err);
+            return .{ .text = try result.finish(ctx.session) };
+        }
+
+        fn replaceInto(ctx: *const E.Context, m: *M, subject: []const u8, replacement: []const u8, status: u2, start: i64, occurrence: i64, out: *Out) Error!void {
             var search = byteOffset(subject, start - 1);
             var copied: usize = 0;
             var matches: i64 = 0;
@@ -369,15 +384,14 @@ pub fn RegexEval(comptime config: types.Config, comptime E: type) type {
                     if (so == eo) search = if (eo < subject.len) eo + regex.decode(subject, eo).len else subject.len + 1;
                     continue;
                 }
-                try out.put(subject[copied..so]);
-                if (status > 0) try substitute(&out, replacement, m, subject) else try out.put(replacement);
+                try out.append(subject[copied..so]);
+                if (status > 0) try substitute(out, replacement, m, subject) else try out.append(replacement);
                 copied = eo;
                 if (occurrence > 0) break;
                 search = copied;
                 if (so == eo) search = if (eo < subject.len) eo + regex.decode(subject, eo).len else subject.len + 1;
             }
-            try out.put(subject[copied..]);
-            return textCell(out.bytes[0..out.len]);
+            try out.append(subject[copied..]);
         }
 
         /// The rows of regexp_matches (text[] each) and regexp_split_to_table
@@ -397,12 +411,12 @@ pub fn RegexEval(comptime config: types.Config, comptime E: type) type {
             var from: usize = 0;
             while (try scan.next()) {
                 if (control) |active| try active.checkpoint();
-                const cell = if (split) try textCell(subject[from..@intCast(m.caps[0].start)]) else try matchArray(&m, subject);
+                const cell = if (split) try textValue(ctx, subject[from..@intCast(m.caps[0].start)]) else try matchArray(ctx, &m, subject);
                 from = @intCast(m.caps[0].end);
                 if (!try sink.row(sink.context, &cell)) return;
             }
             if (split) {
-                const last = try textCell(subject[from..]);
+                const last = try textValue(ctx, subject[from..]);
                 _ = try sink.row(sink.context, &last);
             }
         }

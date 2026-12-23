@@ -1,7 +1,37 @@
 //! One caller-owned OS page reservation. No heap allocator, object allocation,
 //! free list or hidden growth: callers define and validate their typed layout.
+//! Native SB0 maps a kernel memory object (memobj_create + memobj_map; Galaxy
+//! serves them from the process heap the BHB names). A kernel without memory
+//! objects leaves only an optional static page arena in .bss
+//! (sb0/page_arena.sig), sized by the root's `sb0_page_arena_bytes` (default
+//! 0: none, since .bss counts against the SB0X image size cap).
 const std = @import("std");
 const builtin = @import("builtin");
+const root = @import("root");
+const is_sb0 = builtin.os.tag == .sb0;
+const Sb0Pages = if (is_sb0) struct {
+    const sys = @import("sb0_sys");
+    const arenas = @import("sb0/page_arena.sig");
+    pub const arena_bytes: usize = if (@hasDecl(root, "sb0_page_arena_bytes")) root.sb0_page_arena_bytes else 0;
+    // Zero-initialized: SB0X places it in .bss (an `undefined` array would be
+    // file-backed and grow the image by its full size).
+    var storage: [arena_bytes]u8 align(arenas.page_bytes) = @splat(0);
+    var arena: arenas.PageArena(256) = .{ .base = &storage, .pages = arena_bytes / arenas.page_bytes };
+
+    fn reserve(bytes: usize) Error!Region {
+        const rounded = std.mem.alignForward(usize, bytes, arenas.page_bytes);
+        if (sys.mapAnonymous(rounded)) |ptr| return .{ .bytes = ptr[0..bytes] };
+        const run = arena.reserve(bytes) orelse return error.MemoryReservationFailed;
+        return .{ .bytes = run };
+    }
+    fn release(bytes: []u8) Error!void {
+        if (arena.owns(bytes.ptr)) {
+            if (!arena.release(bytes.ptr)) return error.MemoryReleaseFailed;
+            return;
+        }
+        if (!sys.unmap(bytes.ptr, std.mem.alignForward(usize, bytes.len, arenas.page_bytes))) return error.MemoryReleaseFailed;
+    }
+} else struct {};
 const Win = struct {
     extern "kernel32" fn VirtualAlloc(?*anyopaque, usize, u32, u32) callconv(.winapi) ?*anyopaque;
     extern "kernel32" fn VirtualFree(?*anyopaque, usize, u32) callconv(.winapi) c_int;
@@ -30,6 +60,8 @@ pub const Region = struct {
             if(std.os.linux.errno(std.os.linux.munmap(self.bytes.ptr, self.bytes.len))!=.SUCCESS) return error.MemoryReleaseFailed;
         } else if (builtin.os.tag == .macos) {
             if(Darwin.munmap(self.bytes.ptr, self.bytes.len)!=0) return error.MemoryReleaseFailed;
+        } else if (is_sb0) {
+            try Sb0Pages.release(self.bytes);
         } else return error.UnsupportedPlatform;
         self.bytes = &.{};
     }
@@ -56,12 +88,14 @@ pub const Region = struct {
         } else if (builtin.os.tag == .macos) {
             // MADV_FREE (5): reclaimable without a write fault on reuse.
             if (Darwin.madvise(@ptrCast(ptr), end - start, 5) != 0) return error.MemoryReleaseFailed;
+        } else if (is_sb0) {
+            // No discard operation: a refused hint keeps the pages as they are.
         } else return error.UnsupportedPlatform;
     }
 };
 
 /// Reads the native page size; this standard-library query does not allocate.
-pub fn pageSize() usize { return std.heap.pageSize(); }
+pub fn pageSize() usize { return if (is_sb0) 4096 else std.heap.pageSize(); }
 
 /// Transparent huge pages for large, fully committed regions (Linux).
 /// A process may turn them off before it reserves (the application's
@@ -121,6 +155,8 @@ pub fn reserveFor(bytes: usize, hint: Hint) Error!Region {
         const ptr = Darwin.mmap(null, bytes, 3, 0x1002, -1, 0) orelse return error.MemoryReservationFailed;
         if (@intFromPtr(ptr) == ~@as(usize, 0)) return error.MemoryReservationFailed;
         return .{ .bytes = @as([*]u8, @ptrCast(ptr))[0..bytes] };
+    } else if (is_sb0) {
+        return Sb0Pages.reserve(bytes);
     } else return error.UnsupportedPlatform;
 }
 

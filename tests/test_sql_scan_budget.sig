@@ -93,7 +93,7 @@ fn relayout() !void {
     try check(dense_replay.tables[0].live and dense_replay.tables[0].scan_high == 0);
     for ([_]*DB{ &dense, &dense_replay }) |database| {
         try execute(database, "SELECT SUM(extra),SUM(v) FROM t WHERE id>=1", &left);
-        try check(left.rows[0].cells[0].integer == 6 and left.rows[0].cells[1].integer == 37);
+        try check(left.row(0)[0].integer == 6 and left.row(0)[1].integer == 37);
     }
 }
 
@@ -101,8 +101,8 @@ fn same(source: []const u8) !void {
     try execute(&lean, source, &left);
     try execute(&backed, source, &right);
     try check(left.row_count == right.row_count and left.column_count == right.column_count);
-    for (left.rows[0..left.row_count], right.rows[0..right.row_count]) |a, b| {
-        for (a.cells[0..left.column_count], b.cells[0..right.column_count]) |x, y| {
+    for (0..left.row_count, 0..right.row_count) |a_index, b_index| {
+        for (left.row(a_index)[0..left.column_count], right.row(b_index)[0..right.column_count]) |x, y| {
             try check(std.meta.activeTag(x) == std.meta.activeTag(y));
             try check(switch (x) {
                 .null_value => true,
@@ -191,21 +191,21 @@ pub fn main() !void {
     const reader = try lean.begin();
     try lean.statement(reader, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", &left, .{});
     try lean.statement(reader, "SELECT COUNT(*),SUM(v) FROM facts", &left, .{});
-    const before = left.rows[0].cells[1].integer;
+    const before = left.row(0)[1].integer;
     try change("UPDATE facts SET v=-100 WHERE id=1");
     try lean.statement(reader, "SELECT COUNT(*),SUM(v) FROM facts", &left, .{});
-    try check(left.rows[0].cells[1].integer == before and lean.workspace.query.stream_stats.summary_plans == 0);
+    try check(left.row(0)[1].integer == before and lean.workspace.query.stream_stats.summary_plans == 0);
     lean.abort(reader);
     try same("SELECT COUNT(*),SUM(v) FROM facts");
-    try check(left.rows[0].cells[1].integer == before - 101);
+    try check(left.row(0)[1].integer == before - 101);
 
     const uncommitted = try lean.begin();
     try lean.statement(uncommitted, "UPDATE facts SET v=777 WHERE id=2", &left, .{});
     try lean.statement(uncommitted, "SELECT v FROM facts WHERE id=2", &left, .{});
-    try check(left.rows[0].cells[0].integer == 777);
+    try check(left.row(0)[0].integer == 777);
     lean.abort(uncommitted);
     try same("SELECT v FROM facts WHERE id=2");
-    try check(left.rows[0].cells[0].integer == 2);
+    try check(left.row(0)[0].integer == 2);
     for (0..4) |index| try change(try std.fmt.bufPrint(&buffer, "DELETE FROM facts WHERE id={d}", .{index}));
     // Fewer than 1/8 of the slots free: the insert reuses a freed slot in
     // O(1) (B12 wave 7, PERF-12) and scans stay exact.

@@ -146,6 +146,7 @@ milliseconds, run only when the heap is full. Sweeping is O(blocks).
 | Tag | Layout |
 |---|---|
 | 51 | out-of-line value: inner tag u8 (3 text/varchar/json, 11 jsonb, 12 bpchar, 14 bytea, 27 xml), length u32 (> the writer's `text_bytes`), bytes |
+| 51 | long numeric: inner tag 6, dscale u16, negative u8, length u32, then base-10^9 u32 limbs (little-endian, least significant first, no high zero limb); a value that fits the inline coefficient is InvalidChangeRecord |
 
 - A value of at most `text_bytes` bytes encodes exactly as before (tags 3,
   11, 12, 14, 27), so every existing record and checkpoint image stays byte
@@ -164,6 +165,14 @@ milliseconds, run only when the heap is full. Sweeping is O(blocks).
   carry tag 51 too. The caller's checkpoint and WAL record buffers must hold
   one value plus its row: `max_value` must not exceed them
   (TransactionLogCapacity otherwise, with no state change).
+- Arrays and records longer than a cell are stored out of line too, but are
+  logged with their own element-wise tags (21 arrays, 57 and 49 records;
+  long elements and fields as tag 51), never as tag 51. Replay (and the
+  write path's decoder check) rebuilds such a value in the replaying
+  database's statement scratch (`bindValueMemory`), one row at a time, then
+  moves it into the heap like a tag-51 value; without scratch room it is
+  ChangeRecordConflict. The write path checks the rebuild in the record
+  buffer's free space and skips the check when that has no room.
 - Ops 127-129 and value tags 52-55 stay reserved for this lane (section 11).
 
 ## 6. Narrow rows and the column count (LIM-04, PERF-09, PERF-10)
@@ -340,9 +349,13 @@ Open:
 - Producers not yet spilling: `format`, `concat()`, `concat_ws`, regex
   functions, `to_char`, `json_build_object` and the other JSON builders,
   `jsonb_set`, jsonb `||` and `-` on large documents (64 KiB inline
-  buffers), `array_agg` and array input, xml, record and range values,
-  `bpchar` and `xml` input of long values, varchar(n) truncation to a long
-  length.
+  buffers), xml and range values, `bpchar` and `xml` input of long values,
+  varchar(n) truncation to a long length. (Arrays and records spill:
+  `Arrays.Writer.beginIn` / `Records.Builder.beginIn` through
+  `Io.arrayWriter` / `Io.recordBuilder`; producers still inline-only include
+  catalog arrays, binary `array_recv` parameters, PL/pgSQL FOREACH slices,
+  `show_trgm`, `tsvector_to_array`, and the typmod coercion of a long array
+  whose elements change.)
 - Detached reads (`ReadContext`) return stored large values, but build
   computed ones only when the caller's session sets `max_value_bytes` (and
   then in the context's own fixed value region).

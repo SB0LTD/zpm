@@ -23,7 +23,7 @@ fn same(source:[]const u8,expected:usize) !void {
     try check(result.row_count==expected and other.row_count==expected);
     try check(a.used==b.used);
     for(0..expected) |i| for(0..result.column_count) |column| {
-        const x=result.rows[i].cells[column];const y=other.rows[i].cells[column];
+        const x=result.row(i)[column];const y=other.row(i)[column];
         try check(std.meta.activeTag(x)==std.meta.activeTag(y));
         if(x==.integer) try check(x.integer==y.integer);
         if(x==.text) try check(std.mem.eql(u8,x.text.slice(),y.text.slice()));
@@ -56,35 +56,35 @@ pub fn main() !void {
     try same("SELECT id FROM data WHERE g=3 ORDER BY id DESC LIMIT 3",3);
     try db.execute("SET synchronize_seqscans TO on", &result);
     try db.execute("SELECT id FROM data WHERE n=602 LIMIT 1", &result);
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == 602);
+    try check(result.row_count == 1 and result.row(0)[0].integer == 602);
     try db.execute("SELECT id FROM data WHERE g=3", &result);
     try check(result.row_count == 64 and db.workspace.query.read_stats.projected_filter_scans == 1);
     for (0..64) |index| {
         const expected: i64 = @intCast((515 + index * 16) % n);
-        try check(result.rows[index].cells[0].integer == expected);
+        try check(result.row(index)[0].integer == expected);
     }
     try db.execute("SELECT id FROM ONLY data WHERE g=3 OFFSET 0", &result);
-    try check(result.row_count == 64 and result.rows[0].cells[0].integer == 515 and result.rows[63].cells[0].integer == 499);
+    try check(result.row_count == 64 and result.row(0)[0].integer == 515 and result.row(63)[0].integer == 499);
     try db.execute("SELECT id FROM data ORDER BY id LIMIT 1", &result);
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == 0);
+    try check(result.row_count == 1 and result.row(0)[0].integer == 0);
     try db.execute("SELECT id FROM data LIMIT 1", &result);
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == 512);
+    try check(result.row_count == 1 and result.row(0)[0].integer == 512);
     try db.execute("SET synchronize_seqscans TO off", &result);
     try same("SELECT id FROM data WHERE g=3", 64);
     const top = "SELECT id,g,label FROM data ORDER BY g DESC LIMIT 7";
     try same(top,7);
     try check(db.workspace.query.read_stats.projected_topk_scans==1);
-    try check(result.rows[0].cells[0].integer==15 and result.rows[1].cells[0].integer==31);
+    try check(result.row(0)[0].integer==15 and result.row(1)[0].integer==31);
     try same("SELECT id,g FROM data ORDER BY g ASC LIMIT 5",5);
-    try check(db.workspace.query.read_stats.projected_topk_scans==1 and result.rows[0].cells[0].integer==0);
+    try check(db.workspace.query.read_stats.projected_topk_scans==1 and result.row(0)[0].integer==0);
     try same("SELECT id FROM data ORDER BY g ASC,n DESC LIMIT 5",5);
     try check(db.workspace.query.read_stats.projected_topk_scans==1);
     try both("DELETE FROM data WHERE id=15");
     try same(top,7);
-    try check(db.workspace.query.read_stats.projected_topk_scans==1 and result.rows[0].cells[0].integer==31);
+    try check(db.workspace.query.read_stats.projected_topk_scans==1 and result.row(0)[0].integer==31);
     try both("UPDATE data SET g=100 WHERE id=10");
     try same(top,7);
-    try check(db.workspace.query.read_stats.projected_topk_scans==1 and result.rows[0].cells[0].integer==10);
+    try check(db.workspace.query.read_stats.projected_topk_scans==1 and result.row(0)[0].integer==10);
     try both("DELETE FROM data WHERE id=515");
     try same("SELECT id FROM data WHERE g=3 AND n>511",31);
     try both("UPDATE data SET g=3 WHERE id=516");
@@ -98,10 +98,10 @@ pub fn main() !void {
     try check(result.row_count==32 and db.workspace.query.read_stats.projected_filter_scans==0);
     try db.statement(owner,"UPDATE data SET g=110 WHERE id=11",&result,.{});
     try db.statement(owner,top,&result,.{});
-    try check(db.workspace.query.read_stats.projected_topk_scans==0 and result.rows[0].cells[0].integer==11);
+    try check(db.workspace.query.read_stats.projected_topk_scans==0 and result.row(0)[0].integer==11);
     db.abort(owner);
     try same(top,7);
-    try check(db.workspace.query.read_stats.projected_topk_scans==1 and result.rows[0].cells[0].integer==10);
+    try check(db.workspace.query.read_stats.projected_topk_scans==1 and result.row(0)[0].integer==10);
     // An old snapshot uses the original versions, never the current projection.
     const ContextDB=DB;
     var context:ContextDB.ReadContext=.{};
@@ -110,26 +110,26 @@ pub fn main() !void {
     try context.execute(&db,"SELECT id FROM data WHERE g=3 AND n>511",.{.csn=before},&result);
     try check(result.row_count==32 and context.workspace.query.read_stats.projected_filter_scans==0);
     try context.execute(&db,top,.{.csn=before},&result);
-    try check(context.workspace.query.read_stats.projected_topk_scans==0 and result.rows[0].cells[0].integer==10);
+    try check(context.workspace.query.read_stats.projected_topk_scans==0 and result.row(0)[0].integer==10);
     const old_top_csn=db.csn;
     const old_reader=try db.begin();
     try db.beginModes(old_reader,.{.isolation=.repeatable_read});
     try db.statement(old_reader,top,&result,.{});
     try both("UPDATE data SET g=200 WHERE id=11");
     try same(top,7);
-    try check(db.workspace.query.read_stats.projected_topk_scans==1 and result.rows[0].cells[0].integer==11);
+    try check(db.workspace.query.read_stats.projected_topk_scans==1 and result.row(0)[0].integer==11);
     try context.execute(&db,top,.{.csn=old_top_csn},&result);
-    try check(context.workspace.query.read_stats.projected_topk_scans==0 and result.rows[0].cells[0].integer==10);
+    try check(context.workspace.query.read_stats.projected_topk_scans==0 and result.row(0)[0].integer==10);
     db.abort(old_reader);
     try db.execute("SELECT 777",&result);
     var control:sql.ExecutionControl=.{.max_work=100};db.session.control=&control;
     if(db.execute("SELECT id FROM data WHERE g=3 AND n>511",&result)) |_| return error.LimitIgnored else |err| try check(err==error.QueryWorkLimit);
-    try check(result.row_count==1 and result.rows[0].cells[0].integer==777);
+    try check(result.row_count==1 and result.row(0)[0].integer==777);
     control=.{.poll=canceled};
     if(db.execute("SELECT id FROM data WHERE g=3 AND n>511",&result)) |_| return error.CancelIgnored else |err| try check(err==error.QueryCanceled);
     control=.{.max_work=100};
     if(db.execute(top,&result)) |_| return error.LimitIgnored else |err| try check(err==error.QueryWorkLimit);
-    try check(result.row_count==1 and result.rows[0].cells[0].integer==777);
+    try check(result.row_count==1 and result.row(0)[0].integer==777);
     control=.{.poll=canceled};
     if(db.execute(top,&result)) |_| return error.CancelIgnored else |err| try check(err==error.QueryCanceled);
     db.session.control=null;
@@ -140,6 +140,6 @@ pub fn main() !void {
     try check(db.workspace.query.read_stats.projected_filter_scans==0);
     try both("INSERT INTO data VALUES(4,2,10,'d'),(5,4,10,'e')");
     try same("SELECT id,g FROM data ORDER BY g ASC NULLS FIRST LIMIT 1",1);
-    try check(db.workspace.query.read_stats.projected_topk_scans==0 and result.rows[0].cells[0].integer==1);
+    try check(db.workspace.query.read_stats.projected_topk_scans==0 and result.row(0)[0].integer==1);
     std.debug.print("PASS projected filter and top-N: {d} assertions, independent scalar executor and row models\n",.{assertions});
 }

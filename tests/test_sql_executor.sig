@@ -52,8 +52,8 @@ fn run(source: []const u8) !void {
 fn sequence() !u64 {
     var code: u64 = 0xcbf29ce484222325;
     var buffer: [DB.Io.format_bytes]u8 = undefined;
-    for (r.rows[0..r.row_count]) |*row| {
-        for (row.cells[0..r.column_count]) |*cell| {
+    for (0..r.row_count) |row_index| {
+        for (r.row(row_index)[0..r.column_count]) |*cell| {
             const text = if (cell.* == .null_value) "\x00N" else try DB.Io.format(cell, false, &db.session, &buffer);
             for (text) |byte| code = (code ^ byte) *% 0x100000001b3;
             code = (code ^ 0x1f) *% 0x100000001b3;
@@ -64,12 +64,12 @@ fn sequence() !u64 {
 }
 
 fn integer(row: usize, column: usize) i64 {
-    const cell = r.rows[row].cells[column];
+    const cell = r.row(row)[column];
     return switch (cell) {
         .integer => |v| v,
         .numeric => |n| blk: {
             var buffer: [DB.Io.format_bytes]u8 = undefined;
-            const text = DB.Io.format(&r.rows[row].cells[column], false, &db.session, &buffer) catch break :blk -999;
+            const text = DB.Io.format(&r.row(row)[column], false, &db.session, &buffer) catch break :blk -999;
             break :blk std.fmt.parseInt(i64, text, 10) catch {
                 _ = n;
                 break :blk -999;
@@ -161,7 +161,7 @@ const cases = [_]Case{
 
 fn counted(source: []const u8, wanted: i64, in_lists: usize) !void {
     try run(source);
-    const got = r.rows[0].cells[0].integer;
+    const got = r.row(0)[0].integer;
     if (got != wanted or stats().hashed_in_lists != in_lists) std.debug.print("{s}: {d} rows, {d} hashed lists\n", .{ source, got, stats().hashed_in_lists });
     try check(got == wanted and stats().hashed_in_lists == in_lists);
 }
@@ -188,13 +188,13 @@ fn errors() !void {
     // The same shapes without a failing row: a conjunct that could fail
     // keeps the nested loop (no hash, sort or memo).
     try run("SELECT count(*) FROM a JOIN b ON a.k = b.k AND 10 / (b.g + 1) > 0");
-    try check(r.rows[0].cells[0].integer == 4589 and oracleClean());
+    try check(r.row(0)[0].integer == 4589 and oracleClean());
     try run("SELECT count(*) FROM a, b WHERE a.k = b.k AND 10 / (b.g + 1) > 0");
-    try check(r.rows[0].cells[0].integer == 4589 and oracleClean());
+    try check(r.row(0)[0].integer == 4589 and oracleClean());
     // A correlated subquery is keyed whatever its conjuncts: its keyed run
     // decides no error (the written form does when the keyed run fails).
     try run("SELECT count(*) FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.k = a.k AND 10 / (b.g + 1) > 0)");
-    try check(r.rows[0].cells[0].integer == 546 and tookPath(.keyed));
+    try check(r.row(0)[0].integer == 546 and tookPath(.keyed));
     try run("SELECT count(*) FROM a LEFT JOIN b ON a.k = b.k AND 10 / (b.g + 1) > 0");
     try check(oracleClean());
     // A NULL key list makes NOT IN unknown; NULL probes stay NULL.
@@ -268,13 +268,13 @@ fn sortedFallback() !void {
         try check(small.workspace.query.stream_stats.sorted_joins == 1 and small.workspace.query.stream_stats.hash_joins == 0);
         var first: [64][2]i64 = undefined;
         const count = small_result.row_count;
-        for (small_result.rows[0..count], 0..) |*row, i| {
-            first[i] = .{ row.cells[0].integer, if (row.cells[1] == .null_value) -1 else row.cells[1].integer };
+        for (0..count, 0..) |row_index, i| {
+            first[i] = .{ small_result.row(row_index)[0].integer, if (small_result.row(row_index)[1] == .null_value) -1 else small_result.row(row_index)[1].integer };
         }
         try smallRun(form[1]);
         try check(small.workspace.query.stream_stats.sorted_joins == 0 and small_result.row_count == count);
-        for (small_result.rows[0..count], 0..) |*row, i| {
-            try check(first[i][0] == row.cells[0].integer and first[i][1] == (if (row.cells[1] == .null_value) -1 else row.cells[1].integer));
+        for (0..count, 0..) |row_index, i| {
+            try check(first[i][0] == small_result.row(row_index)[0].integer and first[i][1] == (if (small_result.row(row_index)[1] == .null_value) -1 else small_result.row(row_index)[1].integer));
         }
     }
     try check(small_result.row_count == 9);
@@ -286,16 +286,16 @@ fn dmlLists() !void {
     try run("UPDATE a SET g = g + 100 WHERE id IN (1, 2, 3, 2, NULL, 9999, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20)");
     try check(r.affected_rows == 20 and db.dml_index_walks == 1);
     try run("SELECT count(*) FROM a WHERE g >= 100");
-    try check(r.rows[0].cells[0].integer == 20);
+    try check(r.row(0)[0].integer == 20);
     try run("UPDATE a SET g = g - 100 WHERE id IN (SELECT generate_series(1, 20))");
     try check(r.affected_rows == 20);
     try run("UPDATE d SET g = g + 100 WHERE k IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 1, 2)");
     const touched = r.affected_rows;
     try check(db.dml_index_walks == 1);
     try run("SELECT count(*) FROM d WHERE g >= 100");
-    try check(r.rows[0].cells[0].integer == @as(i64, @intCast(touched)));
+    try check(r.row(0)[0].integer == @as(i64, @intCast(touched)));
     try run("SELECT count(*) FROM d WHERE k + 0 IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20)");
-    try check(r.rows[0].cells[0].integer == @as(i64, @intCast(touched)));
+    try check(r.row(0)[0].integer == @as(i64, @intCast(touched)));
     try run("UPDATE d SET g = g - 100 WHERE g >= 100");
 }
 
@@ -304,9 +304,9 @@ fn dmlLists() !void {
 fn manyPredicates() !void {
     phase = "manyPredicates";
     try run("SELECT count(*) FROM a WHERE k <> 1 AND k <> 2 AND k <> 3 AND k <> 4 AND k <> 5 AND k <> 6 AND k <> 7 AND k <> 8 AND k <> 9 AND g <> 1 AND (t IS NULL OR t <> 'v3') AND id BETWEEN 2 AND 590");
-    try check(r.rows[0].cells[0].integer == 428);
+    try check(r.row(0)[0].integer == 428);
     try run("SELECT count(*) FROM a JOIN b ON a.k = b.k AND a.g <> 1 AND a.g <> 2 AND b.g <> 3 AND b.g <> 4 AND a.id > 3 AND b.id > 3 AND a.id < 590 AND b.id < 890 AND a.t IS NOT NULL AND b.t IS NOT NULL");
-    try check(r.rows[0].cells[0].integer == 2219 and stats().hash_joins == 1);
+    try check(r.row(0)[0].integer == 2219 and stats().hash_joins == 1);
     try run("UPDATE a SET g = g WHERE k <> 1 AND k <> 2 AND k <> 3 AND k <> 4 AND k <> 5 AND k <> 6 AND k <> 7 AND k <> 8 AND k <> 9 AND g <> 1 AND (t IS NULL OR t <> 'v3') AND id BETWEEN 2 AND 590");
     try check(r.affected_rows == 428);
 }

@@ -15,6 +15,7 @@
 //! Output goes to a caller-owned bounded buffer (TextCapacity, 54000,
 //! beyond it). Nothing recurses on the data except arrays, whose nesting
 //! is at most array.max_dims (6) levels.
+const std = @import("std");
 const types = @import("types.sig");
 const ast = @import("ast.sig");
 const value_module = @import("value.sig");
@@ -41,27 +42,9 @@ pub fn category(ty: Type) Category {
     };
 }
 
-/// A bounded output buffer.
-pub const Out = struct {
-    bytes: []u8,
-    len: usize = 0,
-
-    pub fn append(self: *Out, value: []const u8) Error!void {
-        if (value.len > self.bytes.len - self.len) return error.TextCapacity;
-        @memcpy(self.bytes[self.len..][0..value.len], value);
-        self.len += value.len;
-    }
-
-    pub fn byte(self: *Out, value: u8) Error!void {
-        if (self.len == self.bytes.len) return error.TextCapacity;
-        self.bytes[self.len] = value;
-        self.len += 1;
-    }
-
-    pub fn slice(self: *const Out) []const u8 {
-        return self.bytes[0..self.len];
-    }
-};
+/// A bounded output buffer (the string functions' one, so a builder can
+/// write into a value that may outgrow a cell: value.Growing).
+pub const Out = @import("functions_string.sig").Out;
 
 /// escape_json: a JSON string literal of `value`.
 pub fn escaped(out: *Out, value: []const u8) Error!void {
@@ -159,12 +142,25 @@ pub fn JsonBuild(comptime config: types.Config) type {
                 .json => try out.append(cell.text.slice()),
                 .jsonb => {
                     var text: J.Text = .{ .bytes = out.bytes[out.len..] };
-                    J.render(cell.jsonb.slice(), 0, &text) catch return error.TextCapacity;
+                    J.render(cell.jsonb.slice(), 0, &text) catch return out.overflow();
                     out.len += text.len;
                 },
                 .array => try appendArray(out, cell.array.slice(), types.elementType(ty) orelse .text, jsonb, session),
                 .composite => try appendRecord(out, cell, false, jsonb, session),
                 .other => {
+                    // Text (of any length: out of line too) escapes as is.
+                    if (cell.* == .text) return escaped(out, cell.text.slice());
+                    if (V.outOfLine(cell) != null) {
+                        // A long value (bytea's hex) formats into the free
+                        // end of the output and escapes below it.
+                        const whole = out.bytes;
+                        const text = Io.format(cell, false, session, whole[out.len..]) catch return out.overflow();
+                        const tail = whole[whole.len - text.len ..];
+                        std.mem.copyBackwards(u8, tail, text);
+                        out.bytes = whole[0 .. whole.len - text.len];
+                        defer out.bytes = whole;
+                        return escaped(out, tail);
+                    }
                     var buffer: [Io.format_bytes]u8 = undefined;
                     try escaped(out, try Io.format(cell, false, session, &buffer));
                 },
@@ -235,17 +231,17 @@ pub fn JsonBuild(comptime config: types.Config) type {
             for (0..layout.ndim) |_| try out.byte(']');
         }
 
-        /// The jsonb cell of the JSON text in `out`.
+        /// The jsonb cell of the JSON text in `out` (a caller buffer, not
+        /// the statement value region): a document longer than a cell is
+        /// out of line in the region (value-heap lane).
         pub fn jsonbOf(out: *const Out, session: *const Session) Error!V.Cell {
-            return Io.jsonbCellControlled(out.slice(), session.control);
+            return Io.jsonbCellIn(out.slice(), session);
         }
 
-        /// A json (text) cell of `out`.
-        pub fn jsonOf(out: *const Out) Error!V.Cell {
-            if (out.len > config.text_bytes) return error.TextCapacity;
-            var text: V.Text = .{ .len = out.len };
-            @memcpy(text.bytes[0..out.len], out.slice());
-            return .{ .text = text };
+        /// A json (text) cell of `out`: out of line in the statement value
+        /// region when longer than a cell (value-heap lane).
+        pub fn jsonOf(out: *const Out, session: *const Session) Error!V.Cell {
+            return .{ .text = try Io.textIn(out.slice(), session) };
         }
 
         /// Largest JSON text a builder may need before conversion.

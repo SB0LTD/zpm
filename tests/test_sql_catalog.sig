@@ -36,7 +36,7 @@ fn render(result: *const DB.Result) ![]const u8 {
                 text_buffer[at] = '|';
                 at += 1;
             }
-            const cell = &result.rows[row].cells[column];
+            const cell = &result.row(row)[column];
             const text = if (cell.* == .null_value) "NULL" else try DB.Io.format(cell, false, DB.Result.default_session, &cell_buffer);
             @memcpy(text_buffer[at..][0..text.len], text);
             at += text.len;
@@ -101,7 +101,7 @@ const public_classes = "SELECT relname, relkind FROM pg_class WHERE relnamespace
 fn types() !void {
     try expect("SELECT oid, typname FROM pg_catalog.pg_type WHERE typname = 'int4'", "23|int4");
     // record and _record are pseudo-types since B11 wave 5 (composite lane).
-    try expect("SELECT COUNT(*), MIN(typnamespace), MAX(typnamespace) FROM pg_type", "142|11|11");
+    try expect("SELECT COUNT(*), MIN(typnamespace), MAX(typnamespace) FROM pg_type", "144|11|11");
     try expect("SELECT oid, typname, typlen, typarray, typelem FROM pg_type WHERE oid IN (1033,1034) ORDER BY oid", "1033|aclitem|16|1034|0;1034|_aclitem|-1|0|1033");
     try expect("SELECT oid, typname, typlen, typarray, typelem FROM pg_type WHERE oid IN (18,1002) ORDER BY oid", "18|char|1|1002|0;1002|_char|-1|0|18");
     try expect("SELECT typname, typlen, typcategory, typarray, typinput FROM pg_type WHERE oid IN (4072, 4073) ORDER BY oid", "jsonpath|-1|U|4073|jsonpath_in;_jsonpath|-1|A|0|array_in");
@@ -390,10 +390,10 @@ fn lifecycle() !void {
     var result: DB.Result = .{};
     try db.statement(owner, "DROP TABLE b", &result, .{});
     try db.statement(owner, "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public'", &result, .{});
-    try check(result.rows[0].cells[0].integer == 1);
+    try check(result.row(0)[0].integer == 1);
     const other = try db.begin();
     try db.statement(other, "SELECT COUNT(*) FROM pg_class WHERE relname = 'b'", &result, .{});
-    try check(result.rows[0].cells[0].integer == 1);
+    try check(result.row(0)[0].integer == 1);
     db.abort(other);
     db.abort(owner);
     try expect(public_tables, "a;b");

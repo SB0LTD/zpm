@@ -7,7 +7,10 @@
 //!   query_array / query_first and the @? / @@ operators.
 //!
 //! `JsonEval(config, E)` is instantiated by expr.sig's `Eval` (`E`). Every
-//! result is a fresh cell (Config.text_bytes; TextCapacity beyond). Text
+//! result is a fresh cell (Config.text_bytes), out of line in the statement
+//! value region when longer and value memory is bound (TextCapacity
+//! otherwise); path results build in memory claimed from the region's top
+//! (Io.TopClaim). Text
 //! array paths hold one element per JSONB nesting level that a setPath
 //! can reach; a two-dimensional path is 2202E, a NULL element 22004 where
 //! it is reached and a non-integer one over an array 22P02.
@@ -56,6 +59,69 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             return .{ .jsonb = text };
         }
 
+        /// Encoded jsonb bytes as a cell: inline when they fit, else out of
+        /// line in the statement value region (value-heap lane).
+        fn jsonbResult(bytes: []const u8, session: *const value.Session) Error!V.Cell {
+            if (bytes.len <= config.text_bytes) {
+                var text: V.Text = .{ .len = bytes.len };
+                @memcpy(text.bytes[0..bytes.len], bytes);
+                return .{ .jsonb = text };
+            }
+            return .{ .jsonb = try Io.textIn(bytes, session) };
+        }
+
+        /// A builder over claimed region memory, or the inline buffer.
+        fn claimedBuffer(claim: *Io.TopClaim, session: *const value.Session, share: usize) J.Buffer {
+            return .{ .wide = claim.take(session, share) };
+        }
+
+        /// The canonical form of the value built in `raw` (objects sorted):
+        /// in place over claimed memory, else into `inline_out`.
+        fn canonicalOf(raw: *J.Buffer, inline_out: *J.Buffer, control: ?*types.ExecutionControl) Error![]const u8 {
+            if (raw.wide.len != 0) {
+                const len = J.canonicalWide(raw.wide, raw.len, control) catch |err|
+                    return if (err == error.TextCapacity) error.WorkspaceCapacity else err;
+                return raw.wide[0..len];
+            }
+            try J.canonicalize(raw.bytes[0..raw.len], inline_out, control);
+            return inline_out.bytes[0..inline_out.len];
+        }
+
+        /// The text output of the jsonb value at `at`, rendered into `memory`
+        /// (claimed region bytes) or `inline_text`.
+        fn renderOf(bytes: []const u8, at: usize, memory: []u8, inline_text: *V.Text) Error![]const u8 {
+            var rendered: J.Text = .{ .bytes = if (memory.len != 0) memory else &inline_text.bytes };
+            try J.render(bytes, at, &rendered);
+            return rendered.bytes[0..rendered.len];
+        }
+
+        /// jsonb_set / jsonb_insert / #- whose document outgrows a cell:
+        /// built again in the statement value region and kept there
+        /// (value-heap lane).
+        noinline fn setPathOutOfLine(ctx: *const E.Context, target: []const u8, steps: []const ?[]const u8, path_len: usize, op: J.PathOp, new_value: []const u8) Error!V.Cell {
+            if (comptime config.text_bytes < @sizeOf(usize)) return error.TextCapacity;
+            const region = Io.spillRegion(ctx.session) orelse return error.TextCapacity;
+            const available = region.available();
+            const len = J.setPathWide(target, steps, path_len, op, new_value, available, ctx.session.control) catch |err|
+                return if (err == error.TextCapacity) error.WorkspaceCapacity else err;
+            if (len > Io.outOfLineLimit(ctx.session)) return error.ProgramLimitExceeded;
+            if (len > config.text_bytes) region.used += len;
+            return .{ .jsonb = V.Text.fromValueBytes(available[0..len]) };
+        }
+
+        /// A subscript assignment whose document outgrows a cell: built
+        /// again in the statement value region and kept there.
+        noinline fn assignOutOfLine(ctx: *const E.Context, source: []const u8, steps: []const []const u8, replacement: []const u8) Error!V.Cell {
+            if (comptime config.text_bytes < @sizeOf(usize)) return error.TextCapacity;
+            const region = Io.spillRegion(ctx.session) orelse return error.TextCapacity;
+            const available = region.available();
+            const len = J.assignPathWide(source, steps, replacement, available, ctx.session.control) catch |err|
+                return if (err == error.TextCapacity) error.WorkspaceCapacity else err;
+            if (len > Io.outOfLineLimit(ctx.session)) return error.ProgramLimitExceeded;
+            if (len > config.text_bytes) region.used += len;
+            return .{ .jsonb = V.Text.fromValueBytes(available[0..len]) };
+        }
+
         fn scalarRoot(bytes: []const u8) bool {
             return bytes[0] != @intFromEnum(jsonb.Tag.array) and bytes[0] != @intFromEnum(jsonb.Tag.object);
         }
@@ -93,8 +159,12 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
                         .jsonb_insert => if (flag) .insert_after else .insert_before,
                         else => .delete,
                     };
+                    const new_value = if (deleting) "" else args.cells[2].jsonb.slice();
                     var out: J.Buffer = .{};
-                    try J.setPath(target, path[0..@min(path_len, path.len)], path_len, op, if (deleting) "" else args.cells[2].jsonb.slice(), &out, control);
+                    J.setPath(target, path[0..@min(path_len, path.len)], path_len, op, new_value, &out, control) catch |err| {
+                        if (err != error.TextCapacity) return err;
+                        return setPathOutOfLine(ctx, target, path[0..@min(path_len, path.len)], path_len, op, new_value);
+                    };
                     return jsonbCell(&out);
                 },
                 .jsonb_set_lax => {
@@ -127,13 +197,19 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
                     if (op == .delete and jsonb.countAt(target, 0) == 0) return args.cells[0];
                     if (path_len == 0) return args.cells[0];
                     var out: J.Buffer = .{};
-                    try J.setPath(target, path[0..@min(path_len, path.len)], path_len, op, new_value, &out, control);
+                    J.setPath(target, path[0..@min(path_len, path.len)], path_len, op, new_value, &out, control) catch |err| {
+                        if (err != error.TextCapacity) return err;
+                        return setPathOutOfLine(ctx, target, path[0..@min(path_len, path.len)], path_len, op, new_value);
+                    };
                     return jsonbCell(&out);
                 },
                 .jsonb_minus_op => {
                     if (args.any_null) return .null_value;
                     const target = args.cells[0].jsonb.slice();
-                    var out: J.Buffer = .{};
+                    // A long document stays long (value-heap lane).
+                    var claim: Io.TopClaim = .{};
+                    defer claim.release();
+                    var out = claimedBuffer(&claim, ctx.session, 2);
                     switch (args.cells[1]) {
                         .integer => |index| try J.deleteIndex(target, index, &out, control),
                         .text => |*key| {
@@ -148,7 +224,7 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
                             try J.deleteKeys(target, keys[0..@min(count, keys.len)], &out, control);
                         },
                     }
-                    return jsonbCell(&out);
+                    return jsonbResult(out.written(), ctx.session);
                 },
                 .jsonb_exists_any, .jsonb_exists_all, .jsonb_exists_any_op, .jsonb_exists_all_op => {
                     if (args.any_null) return .null_value;
@@ -167,33 +243,39 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
                 },
                 .jsonb_strip_nulls => {
                     if (args.any_null) return .null_value;
-                    var out: J.Buffer = .{};
+                    var claim: Io.TopClaim = .{};
+                    defer claim.release();
+                    var out = claimedBuffer(&claim, ctx.session, 2);
                     try J.stripNulls(args.cells[0].jsonb.slice(), 0, args.count > 1 and args.cells[1].boolean, &out, control);
-                    return jsonbCell(&out);
+                    return jsonbResult(out.written(), ctx.session);
                 },
                 .jsonb_pretty => {
                     if (args.any_null) return .null_value;
+                    var claim: Io.TopClaim = .{};
+                    defer claim.release();
+                    const memory = claim.take(ctx.session, 2);
                     var text: V.Text = .{};
-                    var out: J.Text = .{ .bytes = &text.bytes };
+                    var out: J.Text = .{ .bytes = if (memory.len != 0) memory else &text.bytes };
                     try J.pretty(args.cells[0].jsonb.slice(), 0, &out, 0, false, control);
-                    text.len = out.len;
-                    return .{ .text = text };
+                    return .{ .text = try Io.textIn(out.bytes[0..out.len], ctx.session) };
                 },
                 .row_to_json => {
                     if (args.cells[0] == .null_value) return .null_value;
-                    var buffer: [JB.buffer_bytes]u8 = undefined;
-                    var out: json_build.Out = .{ .bytes = &buffer };
+                    // A result longer than a cell is out of line (Io.Growing).
+                    var result: Io.Growing = undefined;
+                    result.init(ctx.session);
                     const pretty = args.count > 1 and args.cells[1] == .boolean and args.cells[1].boolean;
-                    try JB.appendRecord(&out, &args.cells[0], pretty, false, ctx.session);
-                    return JB.jsonOf(&out);
+                    JB.appendRecord(&result.out, &args.cells[0], pretty, false, ctx.session) catch |err| return result.failure(err);
+                    return .{ .text = try result.finish(ctx.session) };
                 },
                 .to_json, .to_jsonb => {
                     if (args.any_null) return .null_value;
-                    var buffer: [JB.buffer_bytes]u8 = undefined;
-                    var out: json_build.Out = .{ .bytes = &buffer };
+                    var result: Io.Growing = undefined;
+                    result.init(ctx.session);
                     const jsonb_result = n.func == .to_jsonb;
-                    try JB.append(&out, &args.cells[0], node(ctx, n.b).ty, false, jsonb_result, ctx.session);
-                    return if (jsonb_result) JB.jsonbOf(&out, ctx.session) else JB.jsonOf(&out);
+                    JB.append(&result.out, &args.cells[0], node(ctx, n.b).ty, false, jsonb_result, ctx.session) catch |err| return result.failure(err);
+                    if (jsonb_result) return result.finishJsonb(ctx.session);
+                    return .{ .text = try result.finish(ctx.session) };
                 },
                 .jsonb_path_exists, .jsonb_path_match, .jsonb_path_query_array, .jsonb_path_query_first, .jsonb_path_exists_op, .jsonb_path_match_op => {
                     if (args.any_null) return .null_value;
@@ -242,8 +324,12 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             try path.parse(text, session.control);
             var context: JP.Context = undefined;
             try JP.init(&context, &path, document, vars, session.control, session);
+            defer JP.done(&context);
             context.use_tz = use_tz;
-            var out: J.Buffer = .{};
+            // Found items may outgrow a cell (value-heap lane).
+            var claim: Io.TopClaim = .{};
+            defer claim.release();
+            var out = claimedBuffer(&claim, session, 2);
             var header: usize = 0;
             var state: Collect = .{ .out = &out, .mode = switch (func) {
                 .jsonb_path_exists, .jsonb_path_exists_op => .exists,
@@ -278,12 +364,11 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
                 .array => {
                     try J.endContainer(&out, header, state.count);
                     var canonical: J.Buffer = .{};
-                    try J.canonicalize(out.bytes[0..out.len], &canonical, session.control);
-                    return jsonbCell(&canonical);
+                    return jsonbResult(try canonicalOf(&out, &canonical, session.control), session);
                 },
                 .first => {
                     if (state.count == 0) return .null_value;
-                    return jsonbCell(&out);
+                    return jsonbResult(out.written(), session);
                 },
             }
         }
@@ -291,14 +376,13 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
         const RowState = struct {
             context: *anyopaque,
             row: *const fn (*anyopaque, *const V.Cell) Error!bool,
+            session: *const value.Session,
             stopped: bool = false,
         };
 
         fn rowItemEmit(raw: ?*anyopaque, item: JP.Item) Error!bool {
             const state: *RowState = @ptrCast(@alignCast(raw.?));
-            var out: J.Buffer = .{};
-            try out.append(item.bytes[item.at..][0..jsonb.sizeAt(item.bytes, item.at)]);
-            const cell = try jsonbCell(&out);
+            const cell = try jsonbResult(item.bytes[item.at..][0..jsonb.sizeAt(item.bytes, item.at)], state.session);
             if (!try state.row(state.context, &cell)) state.stopped = true;
             return state.stopped;
         }
@@ -317,8 +401,9 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             try path.parse(args.cells[1].text.slice(), session.control);
             var evaluation: JP.Context = undefined;
             try JP.init(&evaluation, &path, args.cells[0].jsonb.slice(), vars, session.control, session);
+            defer JP.done(&evaluation);
             evaluation.use_tz = timeZoneCall(ctx, n);
-            var state: RowState = .{ .context = context, .row = row };
+            var state: RowState = .{ .context = context, .row = row, .session = session };
             const sink: JP.Sink = .{ .context = &state, .emit = rowItemEmit };
             _ = JP.run(&evaluation, &sink) catch |err| {
                 if (silent and jsonpath.suppressible(err)) return;
@@ -374,9 +459,7 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
                     else => return .null_value,
                 }
             }
-            var out: J.Buffer = .{};
-            try out.append(bytes[at..][0..jsonb.sizeAt(bytes, at)]);
-            return jsonbCell(&out);
+            return jsonbResult(bytes[at..][0..jsonb.sizeAt(bytes, at)], ctx.session);
         }
 
         /// UPDATE SET j[...] = v over jsonb (jsonb_subscript_assign): a NULL
@@ -410,7 +493,10 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             const null_value = [_]u8{@intFromEnum(jsonb.Tag.null_value)};
             const replacement: []const u8 = if (assigned == .null_value) &null_value else assigned.jsonb.slice();
             var out: J.Buffer = .{};
-            try J.assignPath(source, steps[0..count], replacement, &out, ctx.session.control);
+            J.assignPath(source, steps[0..count], replacement, &out, ctx.session.control) catch |err| {
+                if (err != error.TextCapacity) return err;
+                return assignOutOfLine(ctx, source, steps[0..count], replacement);
+            };
             return jsonbCell(&out);
         }
 
@@ -534,15 +620,19 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             var evaluation: JP.Context = undefined;
             var counting: TableState = state.*;
             counting.rows = 0;
-            try JP.initItem(&evaluation, &path, item, state.vars, control, ctx.session);
-            const counter: JP.Sink = .{ .context = &counting, .emit = countEmit };
-            _ = JP.run(&evaluation, &counter) catch |err| {
-                if (!state.error_on_error and jsonpath.suppressible(err)) return false;
-                return err;
-            };
+            {
+                try JP.initItem(&evaluation, &path, item, state.vars, control, ctx.session);
+                defer JP.done(&evaluation);
+                const counter: JP.Sink = .{ .context = &counting, .emit = countEmit };
+                _ = JP.run(&evaluation, &counter) catch |err| {
+                    if (!state.error_on_error and jsonpath.suppressible(err)) return false;
+                    return err;
+                };
+            }
             if (counting.rows == 0) return false;
             var level: Level = .{ .state = state, .first = nested.b, .base = base };
             try JP.initItem(&evaluation, &path, item, state.vars, control, ctx.session);
+            defer JP.done(&evaluation);
             const emitter: JP.Sink = .{ .context = &level, .emit = levelEmit };
             _ = try JP.run(&evaluation, &emitter);
             return level.ordinal != 0;
@@ -587,6 +677,7 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             {
                 var counting: JP.Context = undefined;
                 try JP.init(&counting, &path, document.jsonb.slice(), vars, control, ctx.session);
+                defer JP.done(&counting);
                 const counter: JP.Sink = .{ .context = &state, .emit = countEmit };
                 _ = JP.run(&counting, &counter) catch |err| {
                     if (!state.error_on_error and jsonpath.suppressible(err)) return;
@@ -596,6 +687,7 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             if (state.rows == 0) return;
             var rows: JP.Context = undefined;
             try JP.init(&rows, &path, document.jsonb.slice(), vars, control, ctx.session);
+            defer JP.done(&rows);
             var level: Level = .{ .state = &state, .first = table.b, .base = 0 };
             const emitter: JP.Sink = .{ .context = &level, .emit = levelEmit };
             _ = try JP.run(&rows, &emitter);
@@ -606,30 +698,65 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
         /// JSON_SERIALIZE (the JSON text). A NULL key is 22004, a repeated
         /// key with WITH UNIQUE KEYS 22030.
         pub fn constructor(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            const jsonb_result = n.ty == .jsonb;
+            const session = ctx.session;
+            // A result longer than a cell is out of line (Io.Growing).
+            var result: Io.Growing = undefined;
+            result.init(session);
+            var evaluating = false;
+            const built = constructorInto(ctx, n, &result, &evaluating) catch |err| {
+                if (evaluating) {
+                    result.discard();
+                    return err;
+                }
+                return result.failure(err);
+            };
+            if (!built) {
+                result.discard();
+                return .null_value;
+            }
+            if (jsonb_result) return result.finishJsonb(session);
+            const cell: V.Cell = .{ .text = try result.finish(session) };
+            if (n.ty == .json or n.ty == .text) return cell;
+            // RETURNING varchar(n) / char(n): an over-long result is 22001.
+            return Io.applyTypmod(try Io.cast(cell, .text, n.ty, -1, session), n.ty, n.typmod);
+        }
+
+        /// An argument of a constructor, evaluated with the output so far
+        /// held (it may spill into the statement value region itself).
+        fn heldEval(ctx: *const E.Context, id: u16, result: *Io.Growing, evaluating: *bool) Error!V.Cell {
+            result.hold();
+            evaluating.* = true;
+            const cell = try E.eval(ctx, id);
+            evaluating.* = false;
+            try result.rejoin();
+            return cell;
+        }
+
+        /// The constructor's JSON text into `result`; false: a NULL result.
+        fn constructorInto(ctx: *const E.Context, n: *const ast.Node, result: *Io.Growing, evaluating: *bool) Error!bool {
             const form = n.integer & 3;
             const absent = n.integer & 4 != 0;
             const unique = n.integer & 8 != 0;
             const jsonb_result = n.ty == .jsonb;
             const session = ctx.session;
-            var buffer: [JB.buffer_bytes]u8 = undefined;
-            var out: json_build.Out = .{ .bytes = &buffer };
+            const out = &result.out;
             switch (form) {
                 2, 3 => {
-                    const argument = try E.eval(ctx, n.b);
-                    if (argument == .null_value) return .null_value;
+                    const argument = try heldEval(ctx, n.b, result, evaluating);
+                    if (argument == .null_value) return false;
                     const ty = node(ctx, n.b).ty;
                     if (form == 3) {
                         if (argument == .jsonb) {
-                            var text: V.Text = .{};
-                            var rendered: J.Text = .{ .bytes = &text.bytes };
-                            try J.render(argument.jsonb.slice(), 0, &rendered);
-                            try out.append(text.bytes[0..rendered.len]);
+                            var rendered: J.Text = .{ .bytes = out.bytes[out.len..] };
+                            J.render(argument.jsonb.slice(), 0, &rendered) catch |err| return if (err == error.TextCapacity) out.overflow() else err;
+                            out.len += rendered.len;
                         } else {
                             const bytes = if (argument == .bpchar) argument.bpchar.slice() else argument.text.slice();
                             if (ty != .json) try J.validateJsonControlled(bytes, session.control);
                             try out.append(bytes);
                         }
-                    } else try JB.append(&out, &argument, ty, false, jsonb_result, session);
+                    } else try JB.append(out, &argument, ty, false, jsonb_result, session);
                 },
                 0 => {
                     try out.byte('{');
@@ -643,9 +770,9 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
                     while (item != none) {
                         const key_id = item;
                         const value_id = node(ctx, key_id).next;
-                        const key = try E.eval(ctx, key_id);
+                        const key = try heldEval(ctx, key_id, result, evaluating);
                         if (key == .null_value) return error.NullValueNotAllowed;
-                        const value_cell = try E.eval(ctx, value_id);
+                        const value_cell = try heldEval(ctx, value_id, result, evaluating);
                         item = node(ctx, value_id).next;
                         const key_ty = node(ctx, key_id).ty;
                         if (unique) {
@@ -663,9 +790,9 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
                         if (absent and value_cell == .null_value) continue;
                         if (!first) try out.append(", ");
                         first = false;
-                        try JB.append(&out, &key, key_ty, true, jsonb_result, session);
+                        try JB.append(out, &key, key_ty, true, jsonb_result, session);
                         try out.append(" : ");
-                        try JB.append(&out, &value_cell, node(ctx, value_id).ty, false, jsonb_result, session);
+                        try JB.append(out, &value_cell, node(ctx, value_id).ty, false, jsonb_result, session);
                     }
                     try out.byte('}');
                 },
@@ -674,29 +801,43 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
                     var first = true;
                     var item = n.b;
                     while (item != none) : (item = node(ctx, item).next) {
-                        const value_cell = try E.eval(ctx, item);
+                        const value_cell = try heldEval(ctx, item, result, evaluating);
                         if (absent and value_cell == .null_value) continue;
                         if (!first) try out.append(", ");
                         first = false;
-                        try JB.append(&out, &value_cell, node(ctx, item).ty, false, jsonb_result, session);
+                        try JB.append(out, &value_cell, node(ctx, item).ty, false, jsonb_result, session);
                     }
                     try out.byte(']');
                 },
             }
-            if (jsonb_result) return JB.jsonbOf(&out, session);
-            const cell = try JB.jsonOf(&out);
-            if (n.ty == .json or n.ty == .text) return cell;
-            // RETURNING varchar(n) / char(n): an over-long result is 22001.
-            return Io.applyTypmod(try Io.cast(cell, .text, n.ty, -1, session), n.ty, n.typmod);
+            return true;
         }
 
         /// PASSING values (json_table_passing nodes from `first`) as a
         /// jsonb object (to_jsonb of each value), or NULL without any.
         fn passingObject(ctx: *const E.Context, first: u16) Error!V.Cell {
+            // Long values make a long object (Io.Growing, value-heap lane).
+            var result: Io.Growing = undefined;
+            result.init(ctx.session);
+            var evaluating = false;
+            const built = passingInto(ctx, first, &result, &evaluating) catch |err| {
+                if (evaluating) {
+                    result.discard();
+                    return err;
+                }
+                return result.failure(err);
+            };
+            if (!built) {
+                result.discard();
+                return .null_value;
+            }
+            return result.finishJsonb(ctx.session);
+        }
+
+        fn passingInto(ctx: *const E.Context, first: u16, result: *Io.Growing, evaluating: *bool) Error!bool {
             var member = first;
             var any_passing = false;
-            var buffer: [JB.buffer_bytes]u8 = undefined;
-            var out: json_build.Out = .{ .bytes = &buffer };
+            const out = &result.out;
             try out.byte('{');
             while (member != none) : (member = node(ctx, member).next) {
                 const n = node(ctx, member);
@@ -704,14 +845,13 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
                 if (any_passing) try out.append(", ");
                 any_passing = true;
                 var name_buffer: [64]u8 = undefined;
-                try json_build.escaped(&out, try identifier(ctx, n.name, &name_buffer));
+                try json_build.escaped(out, try identifier(ctx, n.name, &name_buffer));
                 try out.append(": ");
-                const passed = try E.eval(ctx, n.b);
-                try JB.append(&out, &passed, node(ctx, n.b).ty, false, true, ctx.session);
+                const passed = try heldEval(ctx, n.b, result, evaluating);
+                try JB.append(out, &passed, node(ctx, n.b).ty, false, true, ctx.session);
             }
             try out.byte('}');
-            if (!any_passing) return .null_value;
-            return JB.jsonbOf(&out, ctx.session);
+            return any_passing;
         }
 
         /// JSON_EXISTS / JSON_VALUE / JSON_QUERY (ExecEvalJsonExprPath):
@@ -808,6 +948,7 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             try path.parse(path_text, session.control);
             var context: JP.Context = undefined;
             try JP.initItem(&context, &path, item, state.vars, session.control, session);
+            defer JP.done(&context);
             if (spec.kind == .exists) {
                 var probe: J.Buffer = .{};
                 var found: ItemCollect = .{ .out = &probe };
@@ -815,7 +956,13 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
                 _ = try JP.run(&context, &sink);
                 return try booleanValue(found.count != 0, ty, typmod, session);
             }
-            var collected: J.Buffer = .{};
+            // Found items and their text may outgrow a cell (value-heap lane).
+            var claim: Io.TopClaim = .{};
+            defer claim.release();
+            var collected = claimedBuffer(&claim, session, 3);
+            var text_claim: Io.TopClaim = .{};
+            defer text_claim.release();
+            const text_memory = text_claim.take(session, 2);
             const header = try J.beginContainer(&collected, false);
             var state_items: ItemCollect = .{ .out = &collected };
             const sink: JP.Sink = .{ .context = &state_items, .emit = itemEmit };
@@ -824,11 +971,13 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             if (count == 0) return null;
             try J.endContainer(&collected, header, count);
             const formatted = spec.format_json or spec.wrapper != .unspecified or spec.quotes != .unspecified or ty == .json or ty == .jsonb;
-            const first = 5;
+            // The first item (after a narrow or a wide container header).
+            var items = jsonb.Members.init(collected.written(), 0);
+            const first = items.next().?.value;
             if (!formatted) {
                 // JSON_VALUE: one scalar item.
                 if (count > 1) return error.MoreThanOneSqlJsonItem;
-                const bytes = collected.bytes[0..collected.len];
+                const bytes = collected.written();
                 switch (@as(jsonb.Tag, @enumFromInt(bytes[first]))) {
                     .null_value => return .null_value,
                     .array, .object => return error.SqlJsonScalarRequired,
@@ -837,9 +986,7 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
                     .true_value, .false_value => return try convertText(if (bytes[first] == @intFromEnum(jsonb.Tag.true_value)) "t" else "f", ty, typmod, session),
                     else => {
                         var text: V.Text = .{};
-                        var rendered: J.Text = .{ .bytes = &text.bytes };
-                        try J.render(bytes, first, &rendered);
-                        return try convertText(text.bytes[0..rendered.len], ty, typmod, session);
+                        return try convertText(try renderOf(bytes, first, text_memory, &text), ty, typmod, session);
                     },
                 }
             }
@@ -853,19 +1000,12 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             };
             if (!wrap and count > 1) return error.MoreThanOneSqlJsonItem;
             var canonical: J.Buffer = .{};
-            if (wrap) {
-                try J.canonicalize(collected.bytes[0..collected.len], &canonical, session.control);
-            } else {
-                try canonical.append(collected.bytes[first..collected.len]);
-            }
-            const result = canonical.bytes[0..canonical.len];
+            const result = if (wrap) try canonicalOf(&collected, &canonical, session.control) else collected.written()[first..];
             // OMIT QUOTES: a string's text goes through the type's input.
             if (spec.quotes == .omit and result[0] == @intFromEnum(jsonb.Tag.string)) return try convertText(jsonb.stringAt(result, 0), ty, typmod, session);
-            if (ty == .jsonb) return try jsonbCell(&canonical);
+            if (ty == .jsonb) return try jsonbResult(result, session);
             var text: V.Text = .{};
-            var rendered: J.Text = .{ .bytes = &text.bytes };
-            try J.render(result, 0, &rendered);
-            return try convertText(text.bytes[0..rendered.len], ty, typmod, session);
+            return try convertText(try renderOf(result, 0, text_memory, &text), ty, typmod, session);
         }
 
         fn existsEmit(raw: ?*anyopaque, _: JP.Item) Error!bool {

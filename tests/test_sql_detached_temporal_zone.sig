@@ -37,7 +37,7 @@ fn expectSerialized(source: []const u8, expected: DB.Cell) !void {
     try db.execute(source, &serial_result);
     try std.testing.expect(resolved > before);
     try std.testing.expectEqual(@as(usize, 1), serial_result.row_count);
-    try std.testing.expect(DB.compareCells(&serial_result.rows[0].cells[0], &expected) == 0);
+    try std.testing.expect(DB.compareCells(&serial_result.row(0)[0], &expected) == 0);
 }
 
 fn expectDetached(source: []const u8) !void {
@@ -45,7 +45,7 @@ fn expectDetached(source: []const u8) !void {
     try context.run(&read_result);
     try db.execute(source, &serial_result);
     try std.testing.expectEqual(@as(usize, 1), read_result.row_count);
-    try std.testing.expect(DB.compareCells(&read_result.rows[0].cells[0], &serial_result.rows[0].cells[0]) == 0);
+    try std.testing.expect(DB.compareCells(&read_result.row(0)[0], &serial_result.row(0)[0]) == 0);
 }
 
 pub fn main() !void {

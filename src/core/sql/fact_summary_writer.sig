@@ -34,8 +34,8 @@ pub fn Writer(comptime F: type, comptime S: type, comptime V: type, comptime ide
         /// Plane cells each entry rewrote for the commit `spent_csn`. A
         /// commit whose deltas cost an entry more than rebuilding it would
         /// (about rows x planes) drops the entry instead.
-        var spent: [F.summaries.len]usize = @splat(0);
-        var spent_csn: [F.summaries.len]u64 = @splat(0);
+        var spent: [F.summary_count]usize = @splat(0);
+        var spent_csn: [F.summary_count]u64 = @splat(0);
         const Stale = error{Stale};
 
         /// Called by every summary builder: a table with no summary needs
@@ -47,7 +47,7 @@ pub fn Writer(comptime F: type, comptime S: type, comptime V: type, comptime ide
         fn observe(table: *const S.Table, change: S.FactChange) void {
             const fact = identity(table);
             const rows_after = change.prior_rows + @intFromBool(change.added != null) - @intFromBool(change.removed != null);
-            for (F.summaries, &F.summary_state, &F.summary_ready, &spent, &spent_csn) |*entry, *state, *ready, *work, *work_csn| {
+            for (F.summaries, F.summary_state, F.summary_ready, spent[0..F.summaries.len], spent_csn[0..F.summaries.len]) |*entry, *state, *ready, *work, *work_csn| {
                 if (!@atomicLoad(bool, ready, .acquire) or entry.fact != fact) continue;
                 // A busy entry stays at its old sequence: unreachable.
                 if (!F.lock(state)) continue;
@@ -65,7 +65,7 @@ pub fn Writer(comptime F: type, comptime S: type, comptime V: type, comptime ide
             // Dictionaries of the values the fact holds follow its sequence
             // while every added value already has an ordinal. A value that
             // no row holds any more keeps an ordinal with empty cells.
-            for (F.dictionaries, &F.dictionary_state, &F.dictionary_ready) |*entry, *state, *ready| {
+            for (F.dictionaries, F.dictionary_state, F.dictionary_ready) |*entry, *state, *ready| {
                 if (!@atomicLoad(bool, ready, .acquire) or entry.fact != fact or entry.dimension != 0 or !entry.classes) continue;
                 if (!F.lock(state)) continue;
                 const current = ready.* and entry.fact == fact and entry.dimension == 0 and entry.classes and change.valid and
@@ -74,6 +74,36 @@ pub fn Writer(comptime F: type, comptime S: type, comptime V: type, comptime ide
                 if (current and holds) entry.dimension_csn = change.csn else ready.* = false;
                 F.abandon(state);
             }
+            // A dimension row rewritten with its key and class values left
+            // alone maps every key exactly as before: the dictionaries over
+            // that dimension follow its sequence, and the summaries using
+            // them stay current. Any other change of a dimension row leaves
+            // them at the old sequence, which no reader matches once the
+            // dimension's summary has moved; the next reader rebuilds them.
+            const old = change.removed orelse return;
+            const new = change.added orelse return;
+            const key = table.primary_column orelse return;
+            if (!change.valid or !sameValue(&old[key], &new[key])) return;
+            for (F.dictionaries, F.dictionary_state, F.dictionary_ready) |*entry, *state, *ready| {
+                if (!@atomicLoad(bool, ready, .acquire) or entry.dimension != fact) continue;
+                if (!F.lock(state)) continue;
+                if (ready.* and entry.dimension == fact and entry.dimension_csn == change.prior_csn and sameClasses(table, entry, old, new))
+                    entry.dimension_csn = change.csn;
+                F.abandon(state);
+            }
+        }
+
+        /// Whether a dimension row change keeps every class value of a
+        /// dictionary (the roll-up group each class digit names).
+        fn sameClasses(table: *const S.Table, entry: *const Dictionary, old: []const V.Cell, new: []const V.Cell) bool {
+            if (!entry.classes) return true;
+            for (entry.class_columns[0..entry.class_count]) |column| {
+                if (column >= old.len or column >= new.len or column >= table.column_count) return false;
+                // A roll-up tells its groups apart by V.compare: the same
+                // group, so the same class digit.
+                if (!table.rollups[column].valid or V.compare(&old[column], &new[column]) != 0) return false;
+            }
+            return true;
         }
 
         /// Pins dictionary `index` if it is still the build `generation`.

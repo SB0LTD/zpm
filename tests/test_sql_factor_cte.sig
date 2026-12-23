@@ -10,8 +10,8 @@ var constrained:Fast.ReadContext=.{};var short_refs:[256]u32=undefined;
 fn check(ok:bool) !void {assertions+=1;if(!ok) {std.debug.print("nested assertion {d}\n",.{assertions});return error.NestedFactorContract;}}
 fn same() !void {
     try check(fr.row_count==sr.row_count and fr.column_count==sr.column_count);
-    for(fr.rows[0..fr.row_count],sr.rows[0..sr.row_count]) |a,b| for(0..fr.column_count) |column| {
-        const x=a.cells[column];const y=b.cells[column];try check(std.meta.activeTag(x)==std.meta.activeTag(y));
+    for (0..fr.row_count,0..sr.row_count) |a_index, b_index| for(0..fr.column_count) |column| {
+        const x=fr.row(a_index)[column];const y=sr.row(b_index)[column];try check(std.meta.activeTag(x)==std.meta.activeTag(y));
         switch(x) {
             .null_value=>{},.integer=>|v| try check(v==y.integer),.text=>|v| try check(std.mem.eql(u8,v.slice(),y.text.slice())),
             .numeric=>|v| try check(v.coef()==y.numeric.coef() and v.dscale==y.numeric.dscale and v.negative==y.numeric.negative and v.special==y.numeric.special),
@@ -27,7 +27,7 @@ fn reject(source:[]const u8,wanted:sql.Error) !void {
     const before=fr;
     if(fast.execute(source,&fr)) |_| return error.ExpectedFailure else |err| try check(err==wanted);
     try check(fr.row_count==before.row_count and fr.column_count==before.column_count);
-    for(fr.rows[0..fr.row_count],before.rows[0..before.row_count]) |a,b| for(0..fr.column_count) |column| try check(Fast.compareCells(&a.cells[column],&b.cells[column])==0);
+    for (0..fr.row_count,0..before.row_count) |a_index, b_index| for(0..fr.column_count) |column| try check(Fast.compareCells(&fr.row(a_index)[column],&before.row(b_index)[column])==0);
 }
 const producer="WITH totals AS (SELECT k,COUNT(*) AS n,SUM(v) AS total FROM facts GROUP BY k) ";
 const query=producer++"SELECT d.label,COUNT(*),SUM(t.n),SUM(t.total),MIN(t.total),MAX(t.total) FROM totals t JOIN dimensions d ON d.id=t.k WHERE t.total>={d} GROUP BY d.label ORDER BY d.label";
@@ -39,7 +39,7 @@ fn model(threshold:i64) !void {
         var customers:i64=0;var count:i64=0;var total:i64=0;var low:i64=std.math.maxInt(i64);var high:i64=std.math.minInt(i64);
         for(0..17) |k| if(k%3==g and totals[k]>=threshold) {customers+=1;count+=counts[k];total+=totals[k];low=@min(low,totals[k]);high=@max(high,totals[k]);};
         if(customers==0) continue;
-        const cells=fr.rows[row].cells;row+=1;try check(cells[1].integer==customers);
+        const cells=fr.row(row);row+=1;try check(cells[1].integer==customers);
         for([_]i64{count,total,low,high},2..) |v,c| {
             const x=cells[c];try check(x==.numeric and x.numeric.dscale==0 and x.numeric.negative==(v<0) and x.numeric.coef()==@as(u64,@intCast(if(v<0) -v else v)));
         }
@@ -86,14 +86,14 @@ pub fn main() !void {
     try fast.executeChanges("UPDATE facts SET v=500 WHERE id=9",&fr,&record,&used,null,null);try slow.execute("UPDATE facts SET v=500 WHERE id=9",&sr);
     var replay:Fast.ReplayScratch=.{};try twin.applyChangeRecord(record[0..used],&replay);try execute(q);try twin.execute(q,&tr);
     try check(fr.row_count==tr.row_count and fr.column_count==tr.column_count);
-    for(fr.rows[0..fr.row_count],tr.rows[0..tr.row_count]) |a,b| for(0..fr.column_count) |c| try check(Fast.compareCells(&a.cells[c],&b.cells[c])==0);
+    for (0..fr.row_count,0..tr.row_count) |a_index, b_index| for(0..fr.column_count) |c| try check(Fast.compareCells(&fr.row(a_index)[c],&tr.row(b_index)[c])==0);
     @memset(&fast.workspace.query.cells,.{.integer=0x55555555});try execute(q);try check(fast.workspace.query.stream_stats.nested_factor_plans==1);
     constrained.workspace.query.refs=&short_refs;try constrained.execute(&fast,q,.{.csn=fast.csn},&fr);try slow.execute(q,&sr);try same();try check(constrained.workspace.query.stream_stats.nested_factor_plans==0);
     var limited:sql.ExecutionControl=.{.max_work=100};fast.session.control=&limited;try reject(q,error.QueryWorkLimit);fast.session.control=null;
     try execute("SELECT 9");const before=fr;var control:sql.ExecutionControl=.{.poll=Cancel.poll,.poll_interval=1};
     fast.workspace.query.stream_stats=.{};fast.session.control=&control;
     try reject(producer++"SELECT d.label,SUM(t.total) FROM totals t JOIN dimensions d ON d.id=t.k GROUP BY d.label",error.QueryCanceled);fast.session.control=null;
-    try check(fr.row_count==before.row_count and fr.rows[0].cells[0].integer==9);
+    try check(fr.row_count==before.row_count and fr.row(0)[0].integer==9);
     // A nullable SUM cannot silently become a zero total in the fused path.
     try execute("UPDATE facts SET v=NULL WHERE k=1");try execute(try std.fmt.bufPrint(&text,query,.{-100}));try check(fast.workspace.query.stream_stats.nested_factor_plans==0);
     try execute("UPDATE facts SET v=0");try execute("UPDATE facts SET v=-9223372036854775808 WHERE id=1 OR id=20");

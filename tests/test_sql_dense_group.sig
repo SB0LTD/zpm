@@ -22,7 +22,7 @@ fn verify(database:*DB,dense:bool,descending:bool,nulls_first:bool,filtered:bool
     for(1..used)|i|{var at=i;while(at>0 and before(groups[at].key,groups[at-1].key,descending,nulls_first)) : (at-=1){const tmp=groups[at];groups[at]=groups[at-1];groups[at-1]=tmp;}}
     try check(result.row_count==used);
     for(groups[0..used],0..)|group,i|{
-        const cells=&result.rows[i].cells;
+        const cells=result.row(i);
         if(group.key)|key|try check(cells[0].integer==key) else try check(cells[0]==.null_value);
         try check(cells[1].integer==group.count and cells[2].integer==group.nonnull);
         if(group.nonnull==0)try check(cells[3]==.null_value) else {
@@ -58,7 +58,7 @@ pub fn main() !void {
     try check(db.workspace.query.stream_stats.dense_plans==1);
     try db.execute("SELECT g+0,MIN(v),MAX(v),AVG(v) FROM t GROUP BY g+0 ORDER BY g+0",&result);
     try check(db.workspace.query.stream_stats.dense_plans==0 and result.row_count==expected.row_count);
-    for(0..result.row_count)|r|for(0..4)|c|try check(DB.compareCells(&expected.rows[r].cells[c],&result.rows[r].cells[c])==0);
+    for(0..result.row_count)|r|for(0..4)|c|try check(DB.compareCells(&expected.row(r)[c],&result.row(r)[c])==0);
     const writer=try db.begin();try db.statement(writer,"UPDATE t SET g = 2147483647 WHERE id = 0",&result,.{});
     try read(&db,false,false,true,false,null);
     const old=items[0];items[0].key=2147483647;try read(&db,false,false,true,false,writer);

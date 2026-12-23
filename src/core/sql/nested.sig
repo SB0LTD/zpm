@@ -59,6 +59,7 @@ pub const Stream = struct {
 };
 
 fn listed(comptime skip: []const []const u8, comptime name: []const u8) bool {
+    @setEvalBranchQuota(100_000);
     for (skip) |entry| {
         if (entry.len == name.len) {
             var same = true;
@@ -74,21 +75,52 @@ fn listed(comptime skip: []const []const u8, comptime name: []const u8) bool {
 /// statement scalars (its cells, refs and value bytes stay in place).
 pub fn workspace(stream: *Stream, ws: anytype) void {
     const pool = &ws.nodes;
-    stream.fieldsExcept(pool, &.{ "windows", "nodes", "queries", "ctes", "cte_at" });
+    stream.fieldsExcept(pool, &.{ "windows", "nodes", "queries", "ctes", "cte_at", "window_partition", "window_partition_origin", "window_order", "window_order_origin", "targets", "names", "name_tags", "assignments", "column_defs", "actions", "index_elements", "returning_targets", "node_lists", "quote_names" });
     stream.prefix(&pool.windows, pool.window_len);
+    stream.prefix(&pool.window_partition, pool.window_partition_len);
+    stream.prefix(&pool.window_partition_origin, pool.window_partition_len);
+    stream.prefix(&pool.window_order, pool.window_order_len);
+    stream.prefix(&pool.window_order_origin, pool.window_order_len);
     stream.prefix(&pool.nodes, pool.len);
     stream.prefix(&pool.queries, pool.query_len);
+    // The pooled lists (select lists, column-name and SET lists ...): what
+    // is used of them. Blocks point into `targets` by address, and the
+    // restore puts the list back where it was.
+    stream.prefix(&pool.targets, pool.target_len);
+    stream.prefix(&pool.names, pool.name_len);
+    stream.prefix(&pool.name_tags, pool.name_len);
+    stream.prefix(&pool.assignments, pool.assignment_len);
+    stream.prefix(&pool.column_defs, pool.column_def_len);
+    stream.prefix(&pool.actions, pool.action_len);
+    stream.prefix(&pool.index_elements, pool.index_element_len);
+    stream.prefix(&pool.returning_targets, pool.returning_target_len);
+    stream.prefix(&pool.node_lists, pool.node_list_len);
+    stream.prefix(&pool.quote_names, pool.quote_name_len);
     // The statement's WITH list and the list lengths its blocks were
     // created at (planner lane): what is used of them, like the rest.
     stream.prefix(&pool.ctes, pool.cte_len);
     stream.prefix(&pool.cte_at, @max(pool.query_len, pool.query_seen));
     const plans = &ws.plans;
-    stream.fieldsExcept(plans, &.{ "items", "ctes", "dml", "constant_cells", "constant_deps" });
+    stream.fieldsExcept(plans, &.{ "items", "ctes", "dml", "constant_cells", "constant_deps", "column_names", "column_tys", "column_typmods", "column_collations", "column_set_calls", "width_targets", "width_planned", "width_prunable", "width_required", "width_constant_known", "width_window_late", "width_window_origins", "width_order" });
     stream.prefix(&plans.items, plans.len);
     stream.prefix(&plans.ctes, plans.cte_len);
     stream.prefix(&plans.dml, plans.dml_len);
     stream.prefix(&plans.constant_cells, plans.constant_len);
     stream.prefix(&plans.constant_deps, plans.constant_len);
+    // The plans' column runs (plans point into them by address).
+    stream.prefix(&plans.column_names, plans.column_len);
+    stream.prefix(&plans.column_tys, plans.column_len);
+    stream.prefix(&plans.column_typmods, plans.column_len);
+    stream.prefix(&plans.column_collations, plans.column_len);
+    stream.prefix(&plans.column_set_calls, plans.column_len);
+    stream.prefix(&plans.width_targets, plans.width_len);
+    stream.prefix(&plans.width_planned, plans.width_len);
+    stream.prefix(&plans.width_prunable, plans.width_len);
+    stream.prefix(&plans.width_required, plans.width_len);
+    stream.prefix(&plans.width_constant_known, plans.width_len);
+    stream.prefix(&plans.width_window_late, plans.width_len);
+    stream.prefix(&plans.width_window_origins, plans.width_len);
+    stream.prefix(&plans.width_order, plans.width_len);
     // The per-plan caches of the plans the statement has, not of every
     // plan a statement may have: the cost of suspending a statement does
     // not grow with Config.subqueries.

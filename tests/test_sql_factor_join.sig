@@ -18,8 +18,8 @@ var small:Small=.{};var small_result:Small.Result=.{};var small_memory:[131072]u
 fn check(ok:bool) !void {assertions+=1;if(!ok) {std.debug.print("factor assertion {d}\n",.{assertions});return error.FactorJoinContract;}}
 fn same() !void {
     try check(fr.row_count==sr.row_count and fr.column_count==sr.column_count);
-    for(fr.rows[0..fr.row_count],sr.rows[0..sr.row_count]) |a,b| for(0..fr.column_count) |column| {
-        const x=a.cells[column];const y=b.cells[column];try check(std.meta.activeTag(x)==std.meta.activeTag(y));
+    for (0..fr.row_count,0..sr.row_count) |a_index, b_index| for(0..fr.column_count) |column| {
+        const x=fr.row(a_index)[column];const y=sr.row(b_index)[column];try check(std.meta.activeTag(x)==std.meta.activeTag(y));
         switch(x) {
             .null_value=>{},.integer=>|v| try check(v==y.integer),.text=>|v| try check(std.mem.eql(u8,v.slice(),y.text.slice())),
             .numeric=>|v| try check(v.coef()==y.numeric.coef() and v.dscale==y.numeric.dscale and v.negative==y.numeric.negative and v.special==y.numeric.special),
@@ -34,16 +34,16 @@ fn execute(source:[]const u8) !void {
 }
 fn sameTwin() !void {
     try check(fr.row_count==tr.row_count and fr.column_count==tr.column_count);
-    for(fr.rows[0..fr.row_count],tr.rows[0..tr.row_count]) |a,b| for(0..fr.column_count) |column| {
-        try check(std.meta.activeTag(a.cells[column])==std.meta.activeTag(b.cells[column]));
-        try check(Fast.compareCells(&a.cells[column],&b.cells[column])==0);
+    for (0..fr.row_count,0..tr.row_count) |a_index, b_index| for(0..fr.column_count) |column| {
+        try check(std.meta.activeTag(fr.row(a_index)[column])==std.meta.activeTag(tr.row(b_index)[column]));
+        try check(Fast.compareCells(&fr.row(a_index)[column],&tr.row(b_index)[column])==0);
     };
 }
 fn reject(source:[]const u8,wanted:sql.Error) !void {
     const before=fr;
     if(fast.execute(source,&fr)) |_| return error.ExpectedFailure else |err| try check(err==wanted);
     try check(fr.row_count==before.row_count and fr.column_count==before.column_count);
-    for(fr.rows[0..fr.row_count],before.rows[0..before.row_count]) |a,b| for(0..fr.column_count) |column| try check(Fast.compareCells(&a.cells[column],&b.cells[column])==0);
+    for (0..fr.row_count,0..before.row_count) |a_index, b_index| for(0..fr.column_count) |column| try check(Fast.compareCells(&fr.row(a_index)[column],&before.row(b_index)[column])==0);
 }
 fn init() !void {
     @memset(std.mem.asBytes(&memory),0xa5);
@@ -78,7 +78,7 @@ fn model(store:usize) !void {
     var row_index:usize=0;
     for(0..3) |group| {
         if(rows[group]==0) continue;
-        const cells=&fr.rows[row_index].cells;row_index+=1;
+        const cells=fr.row(row_index);row_index+=1;
         if(group==2) try check(cells[0]==.null_value) else try check(std.mem.eql(u8,cells[0].text.slice(),if(group==0) "a" else "b"));
         try check(cells[1].integer==rows[group] and cells[2].integer==nonnull[group]);
         if(nonnull[group]==0) try check(cells[3]==.null_value) else try check(cells[3].integer==quantity[group]);
@@ -98,7 +98,7 @@ fn smallPrecision() !void {
     try small.execute("INSERT INTO f VALUES(0,1,200000000),(1,1,200000000)",&small_result);
     try small.execute("INSERT INTO d VALUES(1,'x')",&small_result);try small.execute("SELECT 9",&small_result);
     if(small.execute("SELECT d.label,SUM(f.v) FROM f JOIN d ON d.id=f.k GROUP BY d.label",&small_result)) |_| return error.ExpectedNumericCapacity else |err| try check(err==error.NumericCapacity);
-    try check(small_result.row_count==1 and small_result.rows[0].cells[0].integer==9 and small.workspace.query.stream_stats.factor_plans==0);
+    try check(small_result.row_count==1 and small_result.row(0)[0].integer==9 and small.workspace.query.stream_stats.factor_plans==0);
 }
 const Cancel=struct {
     calls:usize=0,
@@ -114,8 +114,8 @@ fn partialDemand() !void {
     const before=fr;
     try execute("SELECT label,n FROM (SELECT c.label AS label,COUNT(*) AS n,SUM(f.quantity) AS unused FROM facts f JOIN products p ON p.id=f.product JOIN categories c ON c.id=p.category WHERE f.store=0 AND f.day BETWEEN DATE '2025-03-01' AND DATE '2025-08-31' GROUP BY c.label) q ORDER BY label");
     try check(fr.row_count==before.row_count and fr.column_count==2);
-    for(fr.rows[0..fr.row_count],before.rows[0..before.row_count]) |a,b| {
-        try check(Fast.compareCells(&a.cells[0],&b.cells[0])==0 and a.cells[1].integer==b.cells[1].integer);
+    for (0..fr.row_count,0..before.row_count) |a_index, b_index| {
+        try check(Fast.compareCells(&fr.row(a_index)[0],&before.row(b_index)[0])==0 and fr.row(a_index)[1].integer==before.row(b_index)[1].integer);
     }
     // Partial channels require the proven generic stream fallback, not factor state.
     try check(fast.workspace.query.stream_stats.factor_plans==0 and fast.workspace.query.stream_stats.nested_factor_plans==0);
@@ -143,7 +143,7 @@ pub fn main() !void {
     try execute("SELECT c.label,COUNT(*) FROM facts f JOIN products p ON p.id=f.product JOIN categories c ON c.id=p.category WHERE f.id=12 AND f.day>=DATE '2025-01-01' AND f.store=2 GROUP BY c.label");
     // A primary key fixed by WHERE reads that one row and joins from it
     // (planner lane, binder sourceKey) instead of refining a fact scan.
-    try check(fr.row_count==1 and fr.rows[0].cells[1].integer==1 and (fast.workspace.query.stream_stats.factor_sparse_predicates>=2 or fast.workspace.query.read_stats.key_probes==1));
+    try check(fr.row_count==1 and fr.row(0)[1].integer==1 and (fast.workspace.query.stream_stats.factor_sparse_predicates>=2 or fast.workspace.query.read_stats.key_probes==1));
     try execute("SELECT c.label,COUNT(*) FROM facts f JOIN products p ON p.id=f.product JOIN categories c ON c.id=p.category WHERE f.id=38 AND f.store>=0 GROUP BY c.label");
     try check(fr.row_count==0 and ((fast.workspace.query.stream_stats.factor_plans==1 and fast.workspace.query.stream_stats.factor_sparse_predicates>=1) or fast.workspace.query.read_stats.key_probes==1));
     // A fact-dependent extra ON cannot be evaluated once per join key.
@@ -195,7 +195,7 @@ pub fn main() !void {
     try execute("INSERT INTO facts VALUES(100,7,0,DATE '2025-06-15',5,-9223372036854775808)");
     try execute("UPDATE facts SET product=12,store=0,day=DATE '2025-07-15',quantity=1,amount=-9223372036854775808 WHERE id=101");
     try execute(q0);try check(fast.workspace.query.stream_stats.factor_plans==1);
-    var wider=false;for(fr.rows[0..fr.row_count]) |row| if(row.cells[4]==.numeric and row.cells[4].numeric.negative and row.cells[4].numeric.coef()>9223372036854775808) {wider=true;};try check(wider);
+    var wider=false;for (0..fr.row_count) |row_index| if(fr.row(row_index)[4]==.numeric and fr.row(row_index)[4].numeric.negative and fr.row(row_index)[4].numeric.coef()>9223372036854775808) {wider=true;};try check(wider);
     constrained.workspace.query.refs=&short_refs;
     try constrained.execute(&fast,q0,.{.csn=fast.csn},&fr);try slow.execute(q0,&sr);try same();
     try check(constrained.workspace.query.stream_stats.factor_plans==0);
@@ -206,7 +206,7 @@ pub fn main() !void {
     // All-null measures still produce groups, COUNT(*) and NULL SUM/AVG.
     try execute("UPDATE facts SET quantity=NULL,amount=NULL");try execute(q0);
     try check(fr.row_count>0 and fast.workspace.query.stream_stats.factor_plans==1);
-    for(fr.rows[0..fr.row_count]) |row| try check(row.cells[1].integer>0 and row.cells[2].integer==0 and row.cells[3]==.null_value and row.cells[4]==.null_value and row.cells[5]==.null_value);
+    for (0..fr.row_count) |row_index| try check(fr.row(row_index)[1].integer>0 and fr.row(row_index)[2].integer==0 and fr.row(row_index)[3]==.null_value and fr.row(row_index)[4]==.null_value and fr.row(row_index)[5]==.null_value);
     // An aborted extreme widens metadata: decline dense state, never SQL rows.
     const wide=try fast.begin();try fast.statement(wide,"UPDATE facts SET product=2000000000 WHERE id=4",&fr,.{});fast.abort(wide);
     try execute(q0);try check(fast.workspace.query.stream_stats.factor_plans==0);
@@ -216,7 +216,7 @@ pub fn main() !void {
     try execute("CREATE TABLE products(id INT,category INT)");try execute("CREATE TABLE categories(id INT PRIMARY KEY,label TEXT)");
     try execute("INSERT INTO facts VALUES(0,1,2),(1,1,3)");try execute("INSERT INTO products VALUES(1,0),(1,1)");try execute("INSERT INTO categories VALUES(0,'x'),(1,'x')");
     try execute("SELECT c.label,COUNT(*),SUM(f.amount) FROM facts f JOIN products p ON p.id=f.product JOIN categories c ON c.id=p.category GROUP BY c.label");
-    try check(fast.workspace.query.stream_stats.factor_plans==0 and fr.row_count==1 and fr.rows[0].cells[1].integer==4 and fr.rows[0].cells[2].numeric.coef()==10);
+    try check(fast.workspace.query.stream_stats.factor_plans==0 and fr.row_count==1 and fr.row(0)[1].integer==4 and fr.row(0)[2].numeric.coef()==10);
     try smallPrecision();
     std.debug.print("PASS SQL factor join: {d} assertions, actual executor, scalar model, canonical equivalence, visibility and failure atomicity\n",.{assertions});
 }

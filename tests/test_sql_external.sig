@@ -43,20 +43,20 @@ pub fn main() !void {
         try db.execute(source, &result);
     }
     try db.execute("SELECT COUNT(*) FROM large", &result);
-    try check(result.rows[0].cells[0].integer == count);
+    try check(result.row(0)[0].integer == count);
     try db.execute("SELECT value FROM large WHERE id = 99999", &result);
-    try check(result.rows[0].cells[0].integer == 1);
+    try check(result.row(0)[0].integer == 1);
     try db.execute("UPDATE large SET value = 17 WHERE id = 65536", &result);
     try db.execute("SELECT value FROM large WHERE id = 65536", &result);
-    try check(result.rows[0].cells[0].integer == 17);
+    try check(result.row(0)[0].integer == 17);
     try db.execute("SELECT id FROM large ORDER BY value LIMIT 10", &result);
-    try check(result.row_count == 10 and result.rows[0].cells[0].integer == 99999);
+    try check(result.row_count == 10 and result.row(0)[0].integer == 99999);
     try db.execute("SELECT id FROM large ORDER BY value LIMIT 17", &result);
-    try check(result.row_count == 17 and result.rows[16].cells[0].integer == 65536);
+    try check(result.row_count == 17 and result.row(16)[0].integer == 65536);
     try check(@sizeOf(DB) < 2000000);
     const before = result;
     if (db.execute("INSERT INTO large VALUES (100000, 0, 'full')", &result)) |_| return error.FullStorageAccepted else |err| try check(err == error.RowCapacity);
-    try check(result.row_count == before.row_count and result.rows[0].cells[0].integer == before.rows[0].cells[0].integer);
+    try check(result.row_count == before.row_count and result.row(0)[0].integer == before.row(0)[0].integer);
     if (db.bindStorage(.{backing()}, &refs)) |_| return error.LiveRebindAccepted else |err| try check(err == error.InvalidParameterValue);
     var small: DB = .{};
     try small.bindStorage(.{.{ .rows = &small_rows, .versions = &small_versions,
@@ -70,13 +70,13 @@ pub fn main() !void {
     try small.execute("INSERT INTO copied VALUES (1, 10, 'one'), (2, 20, 'two')", &result);
     try db.copyFromInto(&small);
     try db.execute("SELECT value FROM copied WHERE id = 2", &result);
-    try check(result.rows[0].cells[0].integer == 20 and db.workspace.query.refs.len == refs.len);
+    try check(result.row(0)[0].integer == 20 and db.workspace.query.refs.len == refs.len);
     var record: [8192]u8 = undefined;
     var used: usize = 0;
     try small.executeChanges("INSERT INTO copied VALUES (3, 30, 'x'), (4, 40, 'x'), (5, 50, 'x'), (6, 60, 'x'), (7, 70, 'x'), (8, 80, 'x'), (9, 90, 'x'), (10, 100, 'x'), (11, 110, 'x'), (12, 120, 'x'), (13, 130, 'x'), (14, 140, 'x')", &result, &record, &used, null, null);
     var replay: DB.ReplayScratch = .{};
     try db.applyChangeRecord(record[0..used], &replay);
     try db.execute("SELECT COUNT(*) FROM copied", &result);
-    try check(result.rows[0].cells[0].integer == 14);
+    try check(result.row(0)[0].integer == 14);
     std.debug.print("external-storage: {d} rows, {d} assertions, database metadata {d} bytes\n", .{ count, assertions, @sizeOf(DB) });
 }

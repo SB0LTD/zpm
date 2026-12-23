@@ -18,7 +18,7 @@ fn single(source: []const u8, value: ?bool) !void {
     try std.testing.expectEqual(@as(usize, 1), result.row_count);
     try std.testing.expectEqual(@as(usize, 1), result.column_count);
     try std.testing.expect(result.column_types[0] == .boolean);
-    const cell = result.rows[0].cells[0];
+    const cell = result.row(0)[0];
     if (value) |expected| {
         try std.testing.expect(cell == .boolean);
         try std.testing.expectEqual(expected, cell.boolean);
@@ -61,7 +61,7 @@ pub fn main() !void {
     try run("RESET ROLE");
 
     try run("SELECT oid FROM pg_class WHERE relname='v_seq'");
-    const oid = result.rows[0].cells[0].integer;
+    const oid = result.row(0)[0].integer;
     var source: [128]u8 = undefined;
     const lookup = try std.fmt.bufPrint(&source, "SELECT pg_table_is_visible({d}::oid)", .{oid});
     try run("DROP SEQUENCE v_seq");

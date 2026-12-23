@@ -3,6 +3,111 @@ const std = @import("std");
 const types = @import("types.sig");
 const array = @import("array.sig");
 
+/// aclitem letters in ACL_ALL_RIGHTS_STR order (AclMode bit i is letter
+/// i) and convert_aclright_to_string's names for them (aclexplode).
+pub const letters = "arwdDxtXUCTcsAm";
+pub const letter_names = [_][]const u8{ "INSERT", "SELECT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER", "EXECUTE", "USAGE", "CREATE", "TEMPORARY", "CONNECT", "SET", "ALTER SYSTEM", "MAINTAIN" };
+
+/// One aclitem's text `grantee=privileges/grantor` split into its parts
+/// (role names still in their quoted output form; grantee empty: PUBLIC).
+pub const Item = struct { grantee: []const u8, privileges: []const u8, grantor: []const u8 };
+
+pub fn splitItem(text: []const u8) ?Item {
+    var quoted = false;
+    var equals: ?usize = null;
+    var slash: ?usize = null;
+    for (text, 0..) |c, at| {
+        if (c == '"') quoted = !quoted;
+        if (quoted) continue;
+        if (c == '=' and equals == null) equals = at;
+        if (c == '/' and equals != null) slash = at;
+    }
+    const eq = equals orelse return null;
+    const sl = slash orelse return null;
+    return .{ .grantee = text[0..eq], .privileges = text[eq + 1 .. sl], .grantor = text[sl + 1 ..] };
+}
+
+/// A role name as aclitemout wrote it (putid): quotes removed, `""`
+/// read as one quote. Null when longer than `out`.
+pub fn roleName(raw: []const u8, out: []u8) ?[]const u8 {
+    if (raw.len < 2 or raw[0] != '"' or raw[raw.len - 1] != '"') {
+        if (raw.len > out.len) return null;
+        @memcpy(out[0..raw.len], raw);
+        return out[0..raw.len];
+    }
+    var used: usize = 0;
+    var at: usize = 1;
+    while (at + 1 < raw.len) : (at += 1) {
+        if (used == out.len) return null;
+        out[used] = raw[at];
+        used += 1;
+        if (raw[at] == '"' and at + 2 < raw.len and raw[at + 1] == '"') at += 1;
+    }
+    return out[0..used];
+}
+
+/// makeaclitem's privilege list (convert_any_priv_string over
+/// any_priv_map): comma-separated, case-insensitive, blanks trimmed.
+/// Null for an unknown name (`bad` gets it).
+pub fn privilegeMask(text: []const u8, bad: *[]const u8) ?u32 {
+    const names = [_][]const u8{ "SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER", "EXECUTE", "USAGE", "CREATE", "TEMP", "TEMPORARY", "CONNECT", "SET", "ALTER SYSTEM", "MAINTAIN" };
+    const bits = [_]u5{ 1, 0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 10, 11, 12, 13, 14 };
+    var mask: u32 = 0;
+    var rest = text;
+    while (true) {
+        const comma = std.mem.indexOfScalar(u8, rest, ',');
+        const chunk = std.mem.trim(u8, rest[0 .. comma orelse rest.len], " \t\n\r\x0b\x0c");
+        const found = for (names, bits) |name, bit| {
+            if (std.ascii.eqlIgnoreCase(chunk, name)) break bit;
+        } else {
+            bad.* = chunk;
+            return null;
+        };
+        mask |= @as(u32, 1) << found;
+        rest = rest[(comma orelse break) + 1 ..];
+    }
+    return mask;
+}
+
+/// Writes `grantee=privileges/grantor` with aclitemout's quoting.
+pub fn itemText(out: []u8, grantee: []const u8, privileges: []const u8, grantor: []const u8) types.Error![]const u8 {
+    var output: Output = .{ .buffer = out };
+    try output.item(grantee, privileges, grantor);
+    return out[0..output.len];
+}
+
+const Output = struct {
+    buffer: []u8,
+    len: usize = 0,
+
+    fn bytes(out: *Output, value: []const u8) types.Error!void {
+        if (value.len > out.buffer.len - out.len) return error.TextCapacity;
+        @memcpy(out.buffer[out.len..][0..value.len], value);
+        out.len += value.len;
+    }
+
+    fn item(out: *Output, grantee: []const u8, privileges: []const u8, grantor: []const u8) types.Error!void {
+        try out.identifier(grantee);
+        try out.bytes("=");
+        try out.bytes(privileges);
+        try out.bytes("/");
+        try out.identifier(grantor);
+    }
+
+    fn identifier(out: *Output, name: []const u8) types.Error!void {
+        for (name) |c| {
+            if (std.ascii.isAlphanumeric(c) or c == '_') continue;
+            try out.bytes("\"");
+            for (name) |part| {
+                if (part == '"') try out.bytes("\"");
+                try out.bytes(&.{part});
+            }
+            return out.bytes("\"");
+        }
+        try out.bytes(name);
+    }
+};
+
 pub fn Acl(comptime V: type) type {
     return struct {
         const Writer = V.Arrays.Writer;
@@ -95,37 +200,5 @@ pub fn Acl(comptime V: type) type {
             _ = try begin(&out, 0);
             return .{ .array = out };
         }
-
-        const Output = struct {
-            buffer: []u8,
-            len: usize = 0,
-
-            fn bytes(out: *Output, value: []const u8) types.Error!void {
-                if (value.len > out.buffer.len - out.len) return error.TextCapacity;
-                @memcpy(out.buffer[out.len..][0..value.len], value);
-                out.len += value.len;
-            }
-
-            fn item(out: *Output, grantee: []const u8, privileges: []const u8, grantor: []const u8) types.Error!void {
-                try out.identifier(grantee);
-                try out.bytes("=");
-                try out.bytes(privileges);
-                try out.bytes("/");
-                try out.identifier(grantor);
-            }
-
-            fn identifier(out: *Output, name: []const u8) types.Error!void {
-                for (name) |c| {
-                    if (std.ascii.isAlphanumeric(c) or c == '_') continue;
-                    try out.bytes("\"");
-                    for (name) |part| {
-                        if (part == '"') try out.bytes("\"");
-                        try out.bytes(&.{part});
-                    }
-                    return out.bytes("\"");
-                }
-                try out.bytes(name);
-            }
-        };
     };
 }

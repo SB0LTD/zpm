@@ -6,19 +6,19 @@ fn check(ok:bool) !void {assertions+=1;if(!ok)return error.RowMembershipContract
 fn truth(source:[]const u8,wanted:?bool) !void {
     db.execute(source,&r) catch |err| {std.debug.print("{s}: {s}\n",.{source,@errorName(err)});return err;};
     try check(r.row_count==1 and r.column_count==1 and r.column_types[0]==.boolean);
-    const cell=r.rows[0].cells[0];if(wanted)|b|try check(cell==.boolean and cell.boolean==b) else try check(cell==.null_value);
+    const cell=r.row(0)[0];if(wanted)|b|try check(cell==.boolean and cell.boolean==b) else try check(cell==.null_value);
 }
-fn scalar(source:[]const u8,wanted:i64) !void {try db.execute(source,&r);try check(r.row_count==1 and r.rows[0].cells[0]==.integer and r.rows[0].cells[0].integer==wanted);}
+fn scalar(source:[]const u8,wanted:i64) !void {try db.execute(source,&r);try check(r.row_count==1 and r.row(0)[0]==.integer and r.row(0)[0].integer==wanted);}
 fn booleans(source:[]const u8,wanted:[]const ?bool) !void {
     try db.execute(source,&r);try check(r.column_count==1 and r.row_count==wanted.len and r.column_types[0]==.boolean);
-    for(wanted,0..)|value,index|{const cell=r.rows[index].cells[0];if(value)|b|try check(cell==.boolean and cell.boolean==b) else try check(cell==.null_value);}
+    for(wanted,0..)|value,index|{const cell=r.row(index)[0];if(value)|b|try check(cell==.boolean and cell.boolean==b) else try check(cell==.null_value);}
 }
 fn mutate(source:[]const u8,wanted:usize) !void {try db.execute(source,&r);try check(r.affected_rows==wanted);}
 fn rejects(source:[]const u8,wanted:anyerror) !void {
     const before=r;
     if(db.execute(source,&r)) |_| return error.InvalidMembershipAccepted else |err| {if(err!=wanted)std.debug.print("{s}: {s}\n",.{source,@errorName(err)});try check(err==wanted);}
     try check(r.row_count==before.row_count and r.column_count==before.column_count);
-    for(0..r.row_count)|row|for(0..r.column_count)|column|try check(std.meta.eql(r.rows[row].cells[column],before.rows[row].cells[column]));
+    for(0..r.row_count)|row|for(0..r.column_count)|column|try check(std.meta.eql(r.row(row)[column],before.row(row)[column]));
 }
 fn equal(left:[2]?i64,right:[2]?i64) ?bool {
     var unknown=false;for(left,right)|a,b|{if(a==null or b==null)unknown=true else if(a.?!=b.?)return false;}return if(unknown)null else true;
@@ -45,7 +45,7 @@ fn longList() !void {
     var wide:Wide=.{};var output:Wide.Result=.{};var source:[1024]u8=undefined;
     const prefix="SELECT (1,2) IN (";@memcpy(source[0..prefix.len],prefix);var used=prefix.len;
     for(0..64)|index| {const part=if(index==63)"(1,2))" else "(0,0),";@memcpy(source[used..][0..part.len],part);used+=part.len;}
-    try wide.execute(source[0..used],&output);try check(output.row_count==1 and output.rows[0].cells[0].boolean);
+    try wide.execute(source[0..used],&output);try check(output.row_count==1 and output.row(0)[0].boolean);
 }
 pub fn main(init:std.process.Init) !void {
     try matrix();
@@ -101,7 +101,7 @@ pub fn main(init:std.process.Init) !void {
     try replayed.applyChangeRecord(bytes[0..used],&scratch);
     try replayed.execute("INSERT INTO g(id,a,b) VALUES(1,1,2),(2,NULL,2)",&r);
     try replayed.execute("SELECT member,absent FROM g ORDER BY id",&r);
-    try check(r.row_count==2 and r.rows[0].cells[0].boolean and r.rows[1].cells[0]==.null_value and r.rows[0].cells[1].boolean and r.rows[1].cells[1].boolean);
+    try check(r.row_count==2 and r.row(0)[0].boolean and r.row(1)[0]==.null_value and r.row(0)[1].boolean and r.row(1)[1].boolean);
     try scalar("SELECT 17",17);
     var control:sql.ExecutionControl=.{.max_work=1};db.session.control=&control;
     try rejects("SELECT (a,b) IN ((1,2),(2,1)) FROM mt",error.QueryWorkLimit);
@@ -110,7 +110,7 @@ pub fn main(init:std.process.Init) !void {
     const Tiny=sql.Database(.{.tables=1,.columns=2,.rows_per_table=2,.expr_nodes=16,.text_bytes=16});var tiny:Tiny=.{};var output:Tiny.Result=.{};
     try tiny.execute("SELECT 17",&output);
     if(tiny.execute("SELECT (1,2) IN ((1,2),(2,1))",&output)) |_| return error.AstBudgetIgnored else |err|try check(err==error.StatementTooComplex);
-    try check(output.row_count==1 and output.rows[0].cells[0].integer==17);
+    try check(output.row_count==1 and output.row(0)[0].integer==17);
     try longList();
     var buffer:[192]u8=undefined;const report=try std.fmt.bufPrint(&buffer,"{{\"suite\":\"sql-row-membership\",\"pass\":true,\"assertions\":{d},\"matrix_queries\":2916,\"matrix_fnv64\":\"{x}\"}}\n",.{assertions,digest});
     try std.Io.File.stdout().writeStreamingAll(init.io,report);

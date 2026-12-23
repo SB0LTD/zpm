@@ -9,7 +9,7 @@ fn rows(source:[]const u8,oids:[]const u32,wanted:[]const []const ?[]const u8) !
  try check(result.row_count==wanted.len and result.column_count==oids.len);
  for(oids,0..) |oid,i| try check(sql.typeOid(result.column_types[i])==oid);
  for(wanted,0..) |row,i| for(row,0..) |text,j| {
-  const cell=&result.rows[i].cells[j];
+  const cell=&result.row(i)[j];
   if(text) |expected| {var buffer:[DB.Io.format_bytes]u8=undefined;const actual=try DB.Io.format(cell,false,&db.session,&buffer);if(!std.mem.eql(u8,expected,actual))std.debug.print("{s}: got {s}, expected {s}\n",.{source,actual,expected});try check(std.mem.eql(u8,expected,actual));}
   else try check(cell.*==.null_value);
  };
@@ -18,7 +18,7 @@ fn rejects(source:[]const u8,wanted:anyerror) !void {
  const before=result;
  if(db.execute(source,&result)) |_| {std.debug.print("accepted {s}\n",.{source});return error.InvalidPlanAccepted;} else |err| {if(err!=wanted)std.debug.print("{s}: got {s}, expected {s}\n",.{source,@errorName(err),@errorName(wanted)});try check(err==wanted);}
  try check(result.row_count==before.row_count and result.column_count==before.column_count);
- for(0..result.row_count) |i| for(0..result.column_count) |j| try check(std.meta.eql(result.rows[i].cells[j],before.rows[i].cells[j]));
+ for(0..result.row_count) |i| for(0..result.column_count) |j| try check(std.meta.eql(result.row(i)[j],before.row(i)[j]));
 }
 const Pulse=struct {
  calls:usize=0,stop:usize,

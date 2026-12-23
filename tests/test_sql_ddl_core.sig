@@ -43,7 +43,7 @@ fn render(result: *const DB.Result) ![]const u8 {
                 text_buffer[at] = '|';
                 at += 1;
             }
-            const cell = &result.rows[row].cells[column];
+            const cell = &result.row(row)[column];
             const text = if (cell.* == .null_value) "NULL" else try DB.Io.format(cell, false, DB.Result.default_session, &cell_buffer);
             @memcpy(text_buffer[at..][0..text.len], text);
             at += text.len;
@@ -958,7 +958,7 @@ fn int(target: *DB, source: []const u8) !i64 {
         std.debug.print("{s}: {s}\n", .{ source, @errorName(err) });
         return err;
     };
-    return result.rows[0].cells[0].integer;
+    return result.row(0)[0].integer;
 }
 
 fn serialColumns() !void {
@@ -1028,13 +1028,13 @@ fn sessionValue(session: *DB.SequenceSession, source: []const u8) !i64 {
     db.sequence_session = session;
     defer db.sequence_session = null;
     const result = try replicate(source);
-    return result.rows[0].cells[0].integer;
+    return result.row(0)[0].integer;
 }
 
 /// The primary's value from a replicated statement.
 fn primaryValue(source: []const u8) !i64 {
     const result = try replicate(source);
-    return result.rows[0].cells[0].integer;
+    return result.row(0)[0].integer;
 }
 
 fn sequenceCache() !void {

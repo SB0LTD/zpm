@@ -1,5 +1,5 @@
 //! Exhaustive valid scalars and short-byte/reference validation. No timings.
-const std=@import("std");const expr=@import("expr");
+const std=@import("std");const expr=@import("sql_parts").expr;
 var assertions:usize=0;
 fn check(ok:bool) !void {assertions+=1;if(!ok)return error.ScalarEscapeValidation;}
 fn verify(bytes:[]const u8) !void {

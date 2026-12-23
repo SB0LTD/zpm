@@ -6,6 +6,7 @@
 const std = @import("std");
 const sql = @import("sql");
 const tds = @import("tds");
+const scram = @import("scram");
 const db_store = @import("db_store");
 const Raw = sql.Database(.{ .tables = 2, .columns = 4, .rows_per_table = 4, .text_bytes = 64, .integer_bits = 32 });
 const Store = db_store.Store(Raw);
@@ -80,6 +81,60 @@ fn login(buffer: []u8, password_chars: usize, database: []const u8) []const u8 {
     number(buffer[44..46], 94 + database.len * 2);
     number(buffer[46..48], password_chars);
     return buffer[0..length];
+}
+
+/// LOGIN7 for "ramsql" with a requested packet size and, when given, a
+/// FeatureExt block (fExtension, ibExtension -> DWORD offset -> features).
+fn loginWithFeatures(buffer: []u8, packet_size: u32, features: []const u8) []const u8 {
+    var length = login(buffer, 0, "ramsql").len;
+    number(buffer[8..12], packet_size);
+    if (features.len != 0) {
+        buffer[27] |= 0x10;
+        number(buffer[56..58], length);
+        number(buffer[58..60], 4);
+        number(buffer[length..][0..4], length + 4);
+        @memcpy(buffer[length + 4 ..][0..features.len], features);
+        length += 4 + features.len;
+        number(buffer[0..4], length);
+    }
+    return buffer[0..length];
+}
+
+fn loginWith(session: *Session, db: *DB, packet_size: u32, features: []const u8) ![]const u8 {
+    session.* = .{};
+    try check(try session.begin(&output) == 0);
+    _ = try session.handle(db, packet(0x12, 1, 0, &prelogin), &output);
+    var buffer: [256]u8 = undefined;
+    return flatten(try session.handle(db, packet(0x10, 1, 1, loginWithFeatures(&buffer, packet_size, features)), &output));
+}
+
+/// Microsoft's drivers set fExtension for UTF-8 and other features and may
+/// ask for any packet size: features are acknowledged as off, FEDAUTH is a
+/// refused federated login, and sizes are clamped and reported (ENVCHANGE 4).
+fn loginExtensionsAndPacketSize() !void {
+    store = .{};
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    db.* = .{ .store = &store, .id = 1 };
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    const utf8 = [_]u8{ 0x0a, 1, 0, 0, 0, 1, 0x01, 0, 0, 0, 0, 0xff }; // UTF8_SUPPORT, SESSIONRECOVERY (empty)
+    const accepted = try loginWith(session, db, 0, &utf8);
+    try check(accepted[0] == 0xad and session.packet_size == 4096);
+    try check(accepted[accepted.len - 15] == 0xae and accepted[accepted.len - 14] == 0xff and accepted[accepted.len - 13] == 0xfd);
+    // ENVCHANGE 4: new "4096", old "0".
+    const envchange = [_]u8{ 0xe3, 13, 0, 4, 4, '4', 0, '0', 0, '9', 0, '6', 0, 1, '0', 0 };
+    try check(std.mem.indexOf(u8, accepted, &envchange) != null);
+    try check(session.state == .ready);
+    _ = try loginWith(session, db, 100, &.{});
+    try check(session.packet_size == 512 and session.state == .ready);
+    const large = try loginWith(session, db, 100000, &.{});
+    try check(session.packet_size == 32767 and large[large.len - 13] == 0xfd and large[large.len - 15] != 0xae);
+    const fedauth = [_]u8{ 0x02, 2, 0, 0, 0, 0x02, 0x00, 0xff };
+    const refused = try loginWith(session, db, 4096, &fedauth);
+    try check(refused[0] == 0xaa and session.state != .ready);
+    // A FeatureExt block that runs past the packet, or has no terminator, is malformed.
+    for ([_][]const u8{ &.{ 0x0a, 9, 0, 0, 0, 1 }, &.{ 0x0a, 1, 0, 0, 0, 1 }, &.{0x0a} }) |bad| {
+        if (loginWith(session, db, 4096, bad)) |_| try check(false) else |err| try check(err == error.MalformedPacket);
+    }
 }
 
 fn connect(session: *Session, db: *DB) !void {
@@ -277,7 +332,7 @@ fn dateResults() !void {
     const legacy = try execute(old, old_db, "SELECT DATE '2000-01-01' AS epoch");
     try check(legacy[0] == 0x81 and legacy[9] == 0xe7);
     try check(old.result.column_types[0] == .text);
-    try same(old.result.rows[0].cells[0].text.slice(), "2000-01-01");
+    try same(old.result.row(0)[0].text.slice(), "2000-01-01");
 }
 
 fn nativeIdentifiersAndTop() !void {
@@ -292,7 +347,7 @@ fn nativeIdentifiersAndTop() !void {
     try readColumn(&literal, 0, 0x38, null, "value");
     try check(try literal.numeric(1) == 0xd1 and try literal.numeric(4) == 1 and try literal.numeric(1) == 0xfd);
     try same(session.result.column_names[0].slice(), "value");
-    try check(session.result.rows[0].cells[0].integer == 1);
+    try check(session.result.row(0)[0].integer == 1);
     try check((try execute(session, db, "CREATE TABLE [a]]b] ([x]]y] INT PRIMARY KEY, priority INT)"))[0] == 0xfd);
     try check((try execute(session, db, "INSERT INTO [a]]b] VALUES (3,7),(1,7),(4,NULL),(2,7)"))[0] == 0xfd);
     var top: Reader = .{ .source = try execute(session, db, "SELECT TOP(2) [a]]b].[x]]y] AS [x]]z] FROM [a]]b] ORDER BY [x]]y]") };
@@ -300,7 +355,7 @@ fn nativeIdentifiersAndTop() !void {
     try readColumn(&top, 0, 0x38, null, "x]z");
     try check(try top.numeric(1) == 0xd1 and try top.numeric(4) == 1);
     try check(try top.numeric(1) == 0xd1 and try top.numeric(4) == 2 and try top.numeric(1) == 0xfd);
-    try check(session.result.row_count == 2 and session.result.rows[0].cells[0].integer == 1 and session.result.rows[1].cells[0].integer == 2);
+    try check(session.result.row_count == 2 and session.result.row(0)[0].integer == 1 and session.result.row(1)[0].integer == 2);
     try same(session.result.column_names[0].slice(), "x]z");
     var empty: Reader = .{ .source = try execute(session, db, "SELECT TOP 0 [x]]y] FROM [a]]b]") };
     try check(try empty.numeric(1) == 0x81 and try empty.numeric(2) == 1);
@@ -308,12 +363,12 @@ fn nativeIdentifiersAndTop() !void {
     try check(try empty.numeric(1) == 0xfd);
     try check(session.result.row_count == 0);
     try check((try execute(session, db, "SELECT TOP 1 [x]]y] FROM [a]]b] ORDER BY priority ASC"))[0] == 0x81);
-    try check(session.result.row_count == 1 and session.result.rows[0].cells[0].integer == 4);
+    try check(session.result.row_count == 1 and session.result.row(0)[0].integer == 4);
     try check((try execute(session, db, "SELECT TOP (2) WITH TIES priority FROM [a]]b] ORDER BY priority DESC"))[0] == 0x81);
     try check(session.result.row_count == 3);
-    for (session.result.rows[0..3]) |*row| try check(row.cells[0].integer == 7);
+    for (0..3) |row_index| try check(session.result.row(row_index)[0].integer == 7);
     try check((try execute(session, db, "SELECT TOP 1 2 UNION ALL SELECT TOP 1 1 ORDER BY 1"))[0] == 0x81);
-    try check(session.result.row_count == 2 and session.result.rows[0].cells[0].integer == 1 and session.result.rows[1].cells[0].integer == 2);
+    try check(session.result.row_count == 2 and session.result.row(0)[0].integer == 1 and session.result.row(1)[0].integer == 2);
     const negative = try execute(session, db, "SELECT TOP (-1) 1");
     try check(negative[0] == 0xaa);
     var reader: Reader = .{ .source = negative, .pos = 3 };
@@ -330,7 +385,7 @@ fn nativeIdentifiersAndTop() !void {
     var result: Raw.Result = .{};
     if (other.execute("SELECT 1 AS [value]", &result)) |_| return error.TdsContractFailed else |err| try check(err == error.Syntax);
     try other.execute("SELECT (ARRAY[1,2])[1]", &result);
-    try check(result.rows[0].cells[0].integer == 1);
+    try check(result.row(0)[0].integer == 1);
 }
 
 fn nativeDateAddAndIsNull() !void {
@@ -347,7 +402,7 @@ fn nativeDateAddAndIsNull() !void {
     try check(try metadata.numeric(1) == 0xd1 and try metadata.numeric(4) == 2);
     try check(try metadata.numeric(1) == 3 and try metadata.numeric(3) == 739252 and try metadata.numeric(1) == 0xfd);
     try check(session.result.column_types[0] == .integer32 and session.result.column_types[1] == .date);
-    try check(session.result.rows[0].cells[0].integer == 2 and session.result.rows[0].cells[1].date == 9133);
+    try check(session.result.row(0)[0].integer == 2 and session.result.row(0)[1].date == 9133);
     var aliases: Reader = .{ .source = try execute(session, db, "SELECT ISNULL(NULL,NULL) AS [value],DATEADD(day,0,CAST(NULL AS DATE)) AS [day]") };
     try check(try aliases.numeric(1) == 0x81 and try aliases.numeric(2) == 2);
     try readColumn(&aliases, 1, 0x26, 4, "value");
@@ -367,7 +422,7 @@ fn nativeDateAddAndIsNull() !void {
         var statement: [128]u8 = undefined;
         const query = try std.fmt.bufPrint(&statement, "SELECT {s}", .{expression});
         try check((try execute(session, db, query))[0] == 0x81);
-        try check(session.result.rows[0].cells[0].boolean);
+        try check(session.result.row(0)[0].boolean);
     }
     const date_overflow = try execute(session, db, "SELECT DATEADD(day,-1,DATE '0001-01-01')");
     try check(date_overflow[0] == 0xaa);
@@ -444,17 +499,17 @@ fn nativeApply() !void {
 
     const outer = "SELECT a.id,x.v FROM apply_left a OUTER APPLY(SELECT a.id+1 AS v WHERE a.id=1)x ORDER BY a.id";
     _ = try execute(session, db, outer);
-    try check(session.result.row_count == 2 and session.result.rows[0].cells[1].integer == 2);
-    try check(session.result.rows[1].cells[0].integer == 3 and session.result.rows[1].cells[1] == .null_value);
+    try check(session.result.row_count == 2 and session.result.row(0)[1].integer == 2);
+    try check(session.result.row(1)[0].integer == 3 and session.result.row(1)[1] == .null_value);
     _ = try execute(session, db, "SELECT a.id,x.v FROM apply_left a CROSS APPLY(SELECT a.id+1 AS v WHERE a.id=1)x");
-    try check(session.result.row_count == 1 and session.result.rows[0].cells[0].integer == 1);
+    try check(session.result.row_count == 1 and session.result.row(0)[0].integer == 1);
 
     _ = try execute(session, db,
         "SELECT a.id,x.k FROM apply_left a CROSS APPLY(SELECT b.id AS k FROM apply_right b WHERE b.id<=a.id) AS x ORDER BY a.id,x.k");
     try check(session.result.row_count == 3);
     try check(session.result.non_null_columns.isSet(0) and session.result.non_null_columns.isSet(1));
-    for ([_][2]i64{ .{ 1, 1 }, .{ 3, 1 }, .{ 3, 2 } }, session.result.rows[0..3]) |wanted, row| {
-        try check(row.cells[0].integer == wanted[0] and row.cells[1].integer == wanted[1]);
+    for ([_][2]i64{ .{ 1, 1 }, .{ 3, 1 }, .{ 3, 2 } }, 0..3) |wanted, row_index| {
+        try check(session.result.row(row_index)[0].integer == wanted[0] and session.result.row(row_index)[1].integer == wanted[1]);
     }
     for ([_][]const u8{
         "SELECT a.id FROM apply_left a CROSS APPLY(SELECT a.id AS v)",
@@ -466,7 +521,7 @@ fn nativeApply() !void {
     var result: Raw.Result = .{};
     if (store.database.execute(statement, &result)) |_| return error.UnexpectedDialectSyntax else |err| try check(err == error.Syntax);
     try store.database.execute("SELECT a.id,x.v FROM apply_left a CROSS JOIN LATERAL(SELECT a.id+1 AS v)x", &result);
-    try check(result.row_count == 2 and result.rows[0].cells[1].integer == 2 and result.rows[1].cells[1].integer == 4);
+    try check(result.row_count == 2 and result.row(0)[1].integer == 2 and result.row(1)[1].integer == 4);
 }
 
 fn nativeIntegerDeclarations() !void {
@@ -494,9 +549,9 @@ fn nativeIntegerDeclarations() !void {
     _ = try execute(session, db,
         "declare @lo INT=-2147483648; DECLARE @hi INTEGER=2147483647; DECLARE @_maybe INT=NULL; SELECT @LO lo,@hi hi,@_maybe n,'@lo; @hi' s /* @unused */");
     try check(session.result.column_count == 4 and session.result.row_count == 1);
-    try check(session.result.rows[0].cells[0].integer == -2147483648 and session.result.rows[0].cells[1].integer == 2147483647);
-    try check(session.result.rows[0].cells[2] == .null_value);
-    try same(session.result.rows[0].cells[3].text.slice(), "@lo; @hi");
+    try check(session.result.row(0)[0].integer == -2147483648 and session.result.row(0)[1].integer == 2147483647);
+    try check(session.result.row(0)[2] == .null_value);
+    try same(session.result.row(0)[3].text.slice(), "@lo; @hi");
     try check((try execute(session, db, "SELECT @lo"))[0] == 0xaa);
     for ([_]struct { source: []const u8, code: u32 }{
         .{ .source = "DECLARE @x INT=2147483648; SELECT @x", .code = 8115 },
@@ -512,7 +567,7 @@ fn nativeIntegerDeclarations() !void {
     }
     try check(store.database.tableCount() == 0);
     _ = try execute(session, db, "DECLARE @x INT=2; SELECT @x+3 AS total");
-    try check(session.result.row_count == 1 and session.result.rows[0].cells[0].integer == 5);
+    try check(session.result.row_count == 1 and session.result.row(0)[0].integer == 5);
 }
 
 fn nativeOutput() !void {
@@ -563,8 +618,8 @@ fn nativeOutput() !void {
         "UPDATE image_data SET id=1 OUTPUT deleted.id WHERE id=2",
     }) |statement| try check((try execute(session, db, statement))[0] == 0xaa);
     try check((try execute(session, db, "SELECT id,v FROM image_data ORDER BY id"))[0] == 0x81);
-    try check(session.result.row_count == 2 and session.result.rows[0].cells[1].integer == 20 and
-        session.result.rows[1].cells[0].integer == 2 and session.result.rows[1].cells[1] == .null_value);
+    try check(session.result.row_count == 2 and session.result.row(0)[1].integer == 20 and
+        session.result.row(1)[0].integer == 2 and session.result.row(1)[1] == .null_value);
 
     var deleted: Reader = .{ .source = try execute(session, db,
         "DELETE FROM image_data OUTPUT DELETED.* WHERE id=2") };
@@ -581,7 +636,7 @@ fn nativeOutput() !void {
         return error.TdsContractFailed;
     } else |err| try check(err == error.Syntax);
     try postgres.execute("UPDATE image_data SET v=21 RETURNING id,v", &result);
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == 1 and result.rows[0].cells[1].integer == 21);
+    try check(result.row_count == 1 and result.row(0)[0].integer == 1 and result.row(0)[1].integer == 21);
     try postgres.execute("CREATE FUNCTION image_passthrough() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NEW; END$$", &result);
     try postgres.execute("CREATE TRIGGER image_update BEFORE UPDATE ON image_data FOR EACH ROW EXECUTE FUNCTION image_passthrough()", &result);
     try check((try execute(session, db, "UPDATE image_data SET v=222 OUTPUT inserted.id WHERE id=1"))[0] == 0xaa);
@@ -589,9 +644,9 @@ fn nativeOutput() !void {
     try postgres.execute("INSERT INTO image_child VALUES(10,1)", &result);
     try check((try execute(session, db, "DELETE FROM image_data OUTPUT deleted.id WHERE id=1"))[0] == 0xaa);
     try postgres.execute("SELECT v FROM image_data WHERE id=1", &result);
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == 21);
+    try check(result.row_count == 1 and result.row(0)[0].integer == 21);
     try postgres.execute("SELECT parent FROM image_child WHERE id=10", &result);
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == 1);
+    try check(result.row_count == 1 and result.row(0)[0].integer == 1);
 }
 
 fn transactionManagerAndPreflight() !void {
@@ -648,14 +703,14 @@ fn concurrentCommittedVisibility() !void {
     try check(first.transactionStatus() == 'T');
     _ = try execute(a, first, "UPDATE views SET id = 2 WHERE id = 1");
     _ = try execute(b, second, "SELECT id FROM views");
-    try check(b.result.row_count == 1 and b.result.rows[0].cells[0].integer == 1);
+    try check(b.result.row_count == 1 and b.result.row(0)[0].integer == 1);
     // READ COMMITTED: the same-row writer waits (blocked, nothing consumed
     // or written), then re-checks the committed row: id is now 2, 0 rows.
     var parked_buffer: [2048]u8 = undefined;
     const parked = try session_handle_batch(b, second, &parked_buffer, "UPDATE views SET id = 3 WHERE id = 1");
     try check(parked.blocked and parked.consumed == 0 and parked.written == 0 and second.blocked());
     _ = try execute(a, first, "SELECT id FROM views");
-    try check(a.result.rows[0].cells[0].integer == 2);
+    try check(a.result.row(0)[0].integer == 2);
     const committed = try execute(a, first, "COMMIT");
     try check(committed[0] != 0xaa and first.transactionStatus() == 'I');
     const resumed = try execute(b, second, "UPDATE views SET id = 3 WHERE id = 1");
@@ -665,13 +720,13 @@ fn concurrentCommittedVisibility() !void {
     try check(usage.transactions == 0 and usage.row_locks == 0 and usage.table_locks == 0);
     try check(usage.pending_versions == 0);
     _ = try execute(a, first, "SELECT id FROM views");
-    try check(first.transactionStatus() == 'I' and a.result.rows[0].cells[0].integer == 2);
+    try check(first.transactionStatus() == 'I' and a.result.row(0)[0].integer == 2);
     _ = try execute(a, first, "BEGIN");
     _ = try execute(a, first, "UPDATE views SET id = 4 WHERE id = 2");
     _ = try execute(a, first, "COMMIT");
     try check(first.transactionStatus() == 'I');
     _ = try execute(b, second, "SELECT id FROM views");
-    try check(b.result.rows[0].cells[0].integer == 4);
+    try check(b.result.row(0)[0].integer == 4);
 }
 
 const RpcBuilder = struct {
@@ -767,9 +822,9 @@ fn rpcParameters() !void {
     try check(inserted_body[0] == 0xff and inserted_body[1] == 0x11 and inserted_body[5] == 1);
     try check(inserted_body[13] == 0x79 and inserted_body[18] == 0xfe and inserted_body[19] == 0);
     _ = try execute(session, db, "SELECT * FROM binds");
-    try check(session.result.row_count == 1 and session.result.rows[0].cells[0].integer == -9223372036854775808);
-    try same(session.result.rows[0].cells[1].text.slice(), injection);
-    try check(session.result.rows[0].cells[2].boolean and session.result.rows[0].cells[3] == .null_value);
+    try check(session.result.row_count == 1 and session.result.row(0)[0].integer == -9223372036854775808);
+    try same(session.result.row(0)[1].text.slice(), injection);
+    try check(session.result.row(0)[2].boolean and session.result.row(0)[3] == .null_value);
     // Named parameters may arrive out of declaration order; repeated references
     // bind identically and @P2 inside a quoted SQL literal remains literal text.
     builder = .{ .target = &buffer };
@@ -780,7 +835,7 @@ fn rpcParameters() !void {
     const quoted = try session.handle(db, packet(3, 1, 3, buffer[0..builder.pos]), &output);
     try check((try flatten(quoted))[0] == 0xff);
     _ = try execute(session, db, "SELECT * FROM binds WHERE id = 7");
-    try same(session.result.rows[0].cells[1].text.slice(), "@P2");
+    try same(session.result.row(0)[1].text.slice(), "@P2");
     builder = .{ .target = &buffer };
     try builder.begin("SELECT * FROM binds WHERE id = @P1", "@P1 BIGINT");
     try builder.integer("@p1", -9223372036854775808);
@@ -852,14 +907,14 @@ fn rpcNegativeIntegers() !void {
     }
     _ = try execute(session, db, "SELECT bal FROM accounts ORDER BY id");
     try check(session.result.row_count == 3);
-    for (0..3) |row| try check(session.result.rows[row].cells[0].integer == 105);
+    for (0..3) |row| try check(session.result.row(row)[0].integer == 105);
     // A negative second operand: 10-(-3), not the comment 10--3.
     var builder: RpcBuilder = .{ .target = &buffer };
     try builder.begin("SELECT @a-@b", "@a INT,@b INT");
     try builder.sized("@a", 10, 4);
     try builder.sized("@b", -3, 4);
     const difference = try flatten(try session.handle(db, packet(3, 1, 3, buffer[0..builder.pos]), &output));
-    try check(difference[0] == 0x81 and session.result.rows[0].cells[0].integer == 13);
+    try check(difference[0] == 0x81 and session.result.row(0)[0].integer == 13);
     // A value is spaced from a neighbor it would otherwise merge with.
     builder = .{ .target = &buffer };
     try builder.begin("SELECT 'a'@s,@n.5", "@s NVARCHAR(MAX),@n INT");
@@ -885,9 +940,9 @@ fn rpcNegativeIntegers() !void {
     try check(selected[0] == 0x81);
     const mixed = "SELECT (-9223372036854775808), -(-5), (-5)-(-3), (-3)*-(-5)";
     try same(session.rpc_expanded[0..mixed.len], mixed);
-    const row = session.result.rows[0];
-    try check(row.cells[0].integer == std.math.minInt(i64));
-    try check(row.cells[1].integer == 5 and row.cells[2].integer == -2 and row.cells[3].integer == -15);
+    const row = session.result.row(0);
+    try check(row[0].integer == std.math.minInt(i64));
+    try check(row[1].integer == 5 and row[2].integer == -2 and row[3].integer == -15);
     // NULL (INTN with length 0) after `-`.
     builder = .{ .target = &buffer };
     try builder.begin("SELECT 1-@n", "@n INT");
@@ -896,7 +951,7 @@ fn rpcNegativeIntegers() !void {
     builder.numeric(4, 1);
     builder.numeric(0, 1);
     const nulled = try flatten(try session.handle(db, packet(3, 1, 7, buffer[0..builder.pos]), &output));
-    try check(nulled[0] == 0x81 and session.result.rows[0].cells[0] == .null_value);
+    try check(nulled[0] == 0x81 and session.result.row(0)[0] == .null_value);
     try same(session.rpc_expanded[0.."SELECT 1-NULL".len], "SELECT 1-NULL");
     // Text carrying comment and quote metacharacters stays one literal.
     builder = .{ .target = &buffer };
@@ -953,8 +1008,214 @@ fn malformedAndFuzz() !void {
     }
 }
 
+/// LOGIN7 with a SQL login: user (offset 40) and obfuscated password (44).
+fn passwordLogin(buffer: []u8, user: []const u8, password: []const u8) []const u8 {
+    const length = 94 + user.len * 2 + password.len * 2;
+    @memset(buffer[0..length], 0);
+    number(buffer[0..4], length);
+    number(buffer[4..8], 0x74000004);
+    number(buffer[8..12], 4096);
+    inline for (.{ 36, 40, 44, 48, 52, 60, 64, 68, 82, 86 }) |offset| number(buffer[offset..][0..2], 94);
+    number(buffer[40..42], 94);
+    number(buffer[42..44], user.len);
+    for (user, 0..) |byte, index| buffer[94 + index * 2] = byte;
+    const start = 94 + user.len * 2;
+    number(buffer[44..46], start);
+    number(buffer[46..48], password.len);
+    for (password, 0..) |byte, index| {
+        // Obfuscate: swap nibbles, then XOR 0xA5 (MS-TDS 2.2.6.4).
+        for ([_]u8{ byte, 0 }, 0..) |unit, half| {
+            const swapped = (unit << 4) | (unit >> 4);
+            buffer[start + index * 2 + half] = swapped ^ 0xa5;
+        }
+    }
+    return buffer[0..length];
+}
+
+fn preloginWith(encryption: u8) [18]u8 {
+    var bytes = prelogin;
+    bytes[17] = encryption;
+    return bytes;
+}
+
+fn passwordAuthentication() !void {
+    // Deobfuscation inverts the client's nibble swap and XOR.
+    var obfuscated: [4]u8 = undefined;
+    for ("aZ\x00\xff", 0..) |byte, index| obfuscated[index] = ((byte << 4) | (byte >> 4)) ^ 0xa5;
+    var plain: [4]u8 = undefined;
+    tds.deobfuscate(&obfuscated, &plain);
+    try same(&plain, "aZ\x00\xff");
+
+    var salt: [16]u8 = undefined;
+    for (&salt, 0..) |*byte, index| byte.* = @intCast(index + 1);
+    const verifiers = [_]scram.Verifier{ try scram.Verifier.fromPassword("app", "s3cret-pass", &salt, 4096) };
+    const credentials = try scram.Credentials.init(&verifiers, @splat(7));
+    const auth: tds.Authentication = .{ .source = scram.Source.fromCredentials(&credentials) };
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    var buffer: [512]u8 = undefined;
+    for ([_]struct { user: []const u8, password: []const u8, ok: bool }{
+        .{ .user = "app", .password = "s3cret-pass", .ok = true },
+        .{ .user = "app", .password = "wrong-pass", .ok = false },
+        .{ .user = "ghost", .password = "s3cret-pass", .ok = false },
+        .{ .user = "app", .password = "", .ok = false },
+    }) |case| {
+        store = .{};
+        db.* = .{ .store = &store, .id = 1 };
+        session.* = .{};
+        try session.configureAuthentication(auth);
+        try session.offerEncryption();
+        try check(session.awaitingPrelogin());
+        const pre = try session.handle(db, packet(0x12, 1, 0, &preloginWith(1)), &output);
+        const body = try flatten(pre);
+        try check(pre.start_tls and !pre.close and body[22] == 1 and session.encrypted);
+        const reply = try session.handle(db, packet(0x10, 1, 1, passwordLogin(&buffer, case.user, case.password)), &output);
+        const answer = try flatten(reply);
+        try check(reply.close == !case.ok and !reply.start_tls);
+        if (case.ok) try check(answer[0] == 0xad) else try check(answer[0] == 0xaa and answer[3] == 0x18 and answer[4] == 0x48);
+    }
+    // ENCRYPT_OFF still encrypts the whole session (server ENCRYPT_REQ).
+    session.* = .{};
+    try session.configureAuthentication(auth);
+    try session.offerEncryption();
+    const off = try session.handle(db, packet(0x12, 1, 0, &preloginWith(0)), &output);
+    try check(off.start_tls and (try flatten(off))[22] == 3);
+    // A client that cannot encrypt is refused before it sends a password.
+    session.* = .{};
+    try session.configureAuthentication(auth);
+    try session.offerEncryption();
+    const refused = try session.handle(db, packet(0x12, 1, 0, &preloginWith(2)), &output);
+    try check(refused.close and !refused.start_tls and (try flatten(refused))[22] == 3);
+    // Without TLS the password login itself is refused.
+    store = .{};
+    db.* = .{ .store = &store, .id = 1 };
+    session.* = .{};
+    try session.configureAuthentication(auth);
+    _ = try session.handle(db, packet(0x12, 1, 0, &prelogin), &output);
+    const cleartext = try session.handle(db, packet(0x10, 1, 1, passwordLogin(&buffer, "app", "s3cret-pass")), &output);
+    try check(cleartext.close and (try flatten(cleartext))[0] == 0xaa);
+    // TDS 8 strict: TLS came first; PRELOGIN negotiates nothing further.
+    store = .{};
+    db.* = .{ .store = &store, .id = 1 };
+    session.* = .{};
+    try session.configureAuthentication(auth);
+    try session.offerEncryption();
+    try session.enterStrict();
+    try check(!session.awaitingPrelogin());
+    const strict = try session.handle(db, packet(0x12, 1, 0, &prelogin), &output);
+    try check(!strict.start_tls and !strict.close and (try flatten(strict))[22] == 2);
+    const strict_login = try session.handle(db, packet(0x10, 1, 1, passwordLogin(&buffer, "app", "s3cret-pass")), &output);
+    try check(!strict_login.close and (try flatten(strict_login))[0] == 0xad);
+    // Local trust is unchanged: a password is refused.
+    store = .{};
+    db.* = .{ .store = &store, .id = 1 };
+    session.* = .{};
+    _ = try session.handle(db, packet(0x12, 1, 0, &prelogin), &output);
+    const trust = try session.handle(db, packet(0x10, 1, 1, passwordLogin(&buffer, "app", "s3cret-pass")), &output);
+    try check(trust.close);
+}
+
+var catalog_entropy: u8 = 0;
+fn catalogEntropy(out: []u8) bool {
+    for (out) |*byte| {
+        catalog_entropy +%= 1;
+        byte.* = catalog_entropy;
+    }
+    return true;
+}
+var catalog_sessions: usize = 0;
+fn catalogSessions(_: *const Store, _: u32) usize {
+    return catalog_sessions;
+}
+var catalog_setting: [64]u8 = undefined;
+var catalog_setting_len: usize = 0;
+
+/// One encrypted LOGIN7 against `store` (not reset): 0 for a login, else
+/// the ERROR token's number.
+fn catalogLogin(auth: tds.Authentication, user: []const u8, password: []const u8) !u32 {
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    db.* = .{ .store = &store, .id = 2 };
+    defer db.disconnect();
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    session.* = .{};
+    try session.configureAuthentication(auth);
+    try session.offerEncryption();
+    const pre = try session.handle(db, packet(0x12, 1, 0, &preloginWith(1)), &output);
+    try check(pre.start_tls);
+    var buffer: [512]u8 = undefined;
+    const reply = try session.handle(db, packet(0x10, 1, 1, passwordLogin(&buffer, user, password)), &output);
+    const answer = try flatten(reply);
+    if (answer[0] == 0xad) {
+        try check(!reply.close);
+        // ALTER ROLE ... SET applies to TDS sessions too.
+        var result: Raw.Result = .{};
+        try db.execute("SELECT current_setting('search_path')", &result);
+        const value = result.row(0)[0].text.slice();
+        @memcpy(catalog_setting[0..value.len], value);
+        catalog_setting_len = value.len;
+        return 0;
+    }
+    try check(answer[0] == 0xaa and reply.close);
+    return @intCast(@as(u32, answer[3]) | (@as(u32, answer[4]) << 8) | (@as(u32, answer[5]) << 16) | (@as(u32, answer[6]) << 24));
+}
+
+/// Catalog-stored role passwords for SQL logins: the SQL-set password, the
+/// configured credentials as fallback, VALID UNTIL, NOLOGIN (a disabled
+/// login, 18470), CONNECTION LIMIT and md5 secrets.
+fn catalogLogins() !void {
+    var salt: [16]u8 = undefined;
+    for (&salt, 0..) |*byte, index| byte.* = @intCast(index + 9);
+    const verifiers = [_]scram.Verifier{try scram.Verifier.fromPassword("file_app", "file-pass", &salt, 4096)};
+    const credentials = try scram.Credentials.init(&verifiers, @splat(4));
+    const auth: tds.Authentication = .{ .source = scram.Source.fromCredentials(&credentials), .bind_role = true, .catalog = true };
+    store = .{};
+    store.entropy = &catalogEntropy;
+    const admin = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    admin.* = .{ .store = &store, .id = 1 };
+    defer admin.disconnect();
+    var result: Raw.Result = .{};
+    try admin.execute("CREATE ROLE sql_app LOGIN PASSWORD 'sql-pass'", &result);
+    try admin.execute("CREATE ROLE file_app LOGIN", &result);
+    try admin.execute("ALTER ROLE sql_app SET search_path = 'tds_path'", &result);
+
+    try check(try catalogLogin(auth, "sql_app", "sql-pass") == 0);
+    try same(catalog_setting[0..catalog_setting_len], "tds_path");
+    try check(try catalogLogin(auth, "sql_app", "file-pass") == 18456);
+    try check(try catalogLogin(auth, "file_app", "file-pass") == 0);
+    var plain = auth;
+    plain.catalog = false;
+    try check(try catalogLogin(plain, "sql_app", "sql-pass") == 18456);
+    try admin.execute("ALTER ROLE sql_app PASSWORD 'sql-pass-2'", &result);
+    try check(try catalogLogin(auth, "sql_app", "sql-pass") == 18456);
+    try check(try catalogLogin(auth, "sql_app", "sql-pass-2") == 0);
+    try admin.execute("ALTER ROLE sql_app VALID UNTIL '2001-01-01 00:00:00+00'", &result);
+    try check(try catalogLogin(auth, "sql_app", "sql-pass-2") == 18456);
+    try admin.execute("ALTER ROLE sql_app VALID UNTIL 'infinity'", &result);
+    try check(try catalogLogin(auth, "sql_app", "sql-pass-2") == 0);
+    store.role_sessions = &catalogSessions;
+    try admin.execute("ALTER ROLE sql_app CONNECTION LIMIT 1", &result);
+    catalog_sessions = 1;
+    try check(try catalogLogin(auth, "sql_app", "sql-pass-2") == 18456);
+    catalog_sessions = 0;
+    try check(try catalogLogin(auth, "sql_app", "sql-pass-2") == 0);
+    store.role_sessions = null;
+    try admin.execute("ALTER ROLE sql_app CONNECTION LIMIT -1 NOLOGIN", &result);
+    try check(try catalogLogin(auth, "sql_app", "sql-pass-2") == 18470);
+    try admin.execute("ALTER ROLE sql_app LOGIN", &result);
+    try admin.execute("SET password_encryption = 'md5'", &result);
+    try admin.execute("ALTER ROLE sql_app PASSWORD 'sql-pass-2'", &result);
+    try admin.execute("RESET password_encryption", &result);
+    try check(try catalogLogin(auth, "sql_app", "sql-pass-2") == 18456);
+    try admin.execute("DROP ROLE sql_app", &result);
+    try check(try catalogLogin(auth, "sql_app", "sql-pass-2") == 18456);
+    store = .{};
+}
+
 pub fn main(init: std.process.Init) !void {
+    try passwordAuthentication();
+    try catalogLogins();
     try loginAndFragmentation();
+    try loginExtensionsAndPacketSize();
     try typedRowsAndErrors();
     try dateResults();
     try nativeIdentifiersAndTop();

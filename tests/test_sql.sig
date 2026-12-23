@@ -40,8 +40,8 @@ fn equalResult(left: *const DB.Result, right: *const DB.Result) bool {
     }
     for (0..left.row_count) |row| {
         for (0..left.column_count) |column| {
-            const a = left.rows[row].cells[column];
-            const b = right.rows[row].cells[column];
+            const a = left.row(row)[column];
+            const b = right.row(row)[column];
             switch (a) {
                 .null_value => switch (b) {
                     .null_value => {},
@@ -108,15 +108,15 @@ fn crud() !void {
     try execute(&db, &result, "SELECT name, id FROM people WHERE active = TRUE AND id >= 1 ORDER BY id ASC LIMIT 1;");
     try check(result.column_count == 2 and result.row_count == 1);
     try same(result.column_names[0].slice(), "name");
-    try same(result.rows[0].cells[0].text.slice(), "Alice");
-    try check(result.rows[0].cells[1].integer == 1);
+    try same(result.row(0)[0].text.slice(), "Alice");
+    try check(result.row(0)[1].integer == 1);
     try execute(&db, &result, "UPDATE people SET name = 'Bobby', note = NULL WHERE id = 2");
     try check(result.affected_rows == 1);
     try execute(&db, &result, "SELECT * FROM people ORDER BY id DESC");
     try check(result.column_count == 4 and result.row_count == 3);
-    try check(result.rows[0].cells[0].integer == 3);
-    try same(result.rows[1].cells[1].text.slice(), "Bobby");
-    try check(isNull(result.rows[1].cells[3]));
+    try check(result.row(0)[0].integer == 3);
+    try same(result.row(1)[1].text.slice(), "Bobby");
+    try check(isNull(result.row(1)[3]));
     try execute(&db, &result, "DELETE FROM people WHERE id <> 2 AND active = FALSE");
     try check(result.affected_rows == 1);
     try execute(&db, &result, "DELETE FROM people WHERE id != 99");
@@ -134,17 +134,17 @@ fn nullAndPredicates() !void {
     try execute(&db, &result, "INSERT INTO items VALUES (2, 10, false, 'beta')");
     try execute(&db, &result, "INSERT INTO items VALUES (3, -5, NULL, 'gamma')");
     try execute(&db, &result, "SELECT id FROM items WHERE value IS NULL");
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == 1);
+    try check(result.row_count == 1 and result.row(0)[0].integer == 1);
     try execute(&db, &result, "SELECT id FROM items WHERE value IS NOT NULL AND value <= 10 AND value > -6 ORDER BY id");
-    try check(result.row_count == 2 and result.rows[0].cells[0].integer == 2 and result.rows[1].cells[0].integer == 3);
+    try check(result.row_count == 2 and result.row(0)[0].integer == 2 and result.row(1)[0].integer == 3);
     try execute(&db, &result, "SELECT id FROM items WHERE value = NULL");
     try check(result.row_count == 0);
     try execute(&db, &result, "SELECT id FROM items WHERE value != NULL");
     try check(result.row_count == 0);
     try execute(&db, &result, "SELECT id FROM items WHERE label >= 'beta' AND label < 'z' ORDER BY id DESC");
-    try check(result.row_count == 2 and result.rows[0].cells[0].integer == 3);
+    try check(result.row_count == 2 and result.row(0)[0].integer == 3);
     try execute(&db, &result, "SELECT id FROM items WHERE flag IS NULL");
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == 3);
+    try check(result.row_count == 1 and result.row(0)[0].integer == 3);
     try execute(&db, &result, "SELECT id FROM items LIMIT 0");
     try check(result.row_count == 0);
     cases += 1;
@@ -262,7 +262,7 @@ fn capacityAndReuse() !void {
     try execute(&db, &result, "DELETE FROM items WHERE id = 2");
     try execute(&db, &result, "INSERT INTO items VALUES (5, 'five')");
     try execute(&db, &result, "SELECT id FROM items ORDER BY id");
-    try check(result.row_count == 4 and result.rows[3].cells[0].integer == 5);
+    try check(result.row_count == 4 and result.row(3)[0].integer == 5);
     for (0..16) |_| {
         try execute(&db, &result, "DELETE FROM items");
         try check(result.affected_rows == 4 or result.affected_rows == 1);
@@ -270,7 +270,7 @@ fn capacityAndReuse() !void {
     }
     try execute(&db, &result, "SELECT * FROM items");
     try check(result.row_count == 1);
-    try same(result.rows[0].cells[1].text.slice(), "reused");
+    try same(result.row(0)[1].text.slice(), "reused");
     cases += 1;
 }
 
@@ -284,19 +284,19 @@ fn lexerAndOwnership() !void {
     try execute(&db, &result, "INSERT INTO people VALUES (2, 'O''Brien; still one value', false)");
     try execute(&db, &result, "INSERT INTO people VALUES (3, '', NULL)");
     try execute(&db, &result, "SELECT name FROM PEOPLE WHERE id = 1");
-    try same(result.rows[0].cells[0].text.slice(), "owned");
+    try same(result.row(0)[0].text.slice(), "owned");
     const owned = result;
     var other: DB.Result = .{};
     try execute(&db, &other, "UPDATE people SET name = 'changed' WHERE id = 1");
     try check(equalResult(&owned, &result));
     try execute(&db, &other, "DROP TABLE people");
-    try same(result.rows[0].cells[0].text.slice(), "owned");
+    try same(result.row(0)[0].text.slice(), "owned");
     try execute(&db, &other, "CREATE TABLE people (id INT, name TEXT)");
     try execute(&db, &other, "INSERT INTO people VALUES (1, 'O''Brien; still one value')");
     try execute(&db, &other, "INSERT INTO people VALUES (2, '')");
     try execute(&db, &other, "SELECT name FROM people ORDER BY id");
-    try same(other.rows[0].cells[0].text.slice(), "O'Brien; still one value");
-    try same(other.rows[1].cells[0].text.slice(), "");
+    try same(other.row(0)[0].text.slice(), "O'Brien; still one value");
+    try same(other.row(1)[0].text.slice(), "");
     cases += 1;
 }
 
@@ -309,9 +309,9 @@ fn integerBounds() !void {
     try execute(&db, &result, "INSERT INTO numbers VALUES (0)");
     try execute(&db, &result, "SELECT value FROM numbers ORDER BY value");
     try check(result.row_count == 3);
-    try check(result.rows[0].cells[0].integer == std.math.minInt(i64));
-    try check(result.rows[1].cells[0].integer == 0);
-    try check(result.rows[2].cells[0].integer == std.math.maxInt(i64));
+    try check(result.row(0)[0].integer == std.math.minInt(i64));
+    try check(result.row(1)[0].integer == 0);
+    try check(result.row(2)[0].integer == std.math.maxInt(i64));
     const before = result;
     try rejects(&db, &result, "INSERT INTO numbers VALUES (9223372036854775808)", error.IntegerOverflow);
     try rejects(&db, &result, "INSERT INTO numbers VALUES (-9223372036854775809)", error.IntegerOverflow);
@@ -331,27 +331,27 @@ fn parserAndSortEdges() !void {
     try execute(&db, &result, "INSERT INTO edges VALUES (4, 2)");
     try execute(&db, &result, "-- before statement\nSELECT id FROM edges -- before ordering\nORDER BY rank ASC; -- trailing comment");
     try check(result.row_count == 4);
-    try check(result.rows[0].cells[0].integer == 2 and result.rows[1].cells[0].integer == 4);
-    try check(result.rows[2].cells[0].integer == 1 and result.rows[3].cells[0].integer == 3);
+    try check(result.row(0)[0].integer == 2 and result.row(1)[0].integer == 4);
+    try check(result.row(2)[0].integer == 1 and result.row(3)[0].integer == 3);
     // The largest bigint count; past it is 22003, as PostgreSQL's
     // "bigint out of range" (B12 wave 7: 2^64 - 1 aliased LIMIT ALL).
     try rejects(&db, &result, "SELECT id FROM edges LIMIT 18446744073709551615", error.IntegerOverflow);
     try execute(&db, &result, "SELECT id FROM edges ORDER BY rank DESC LIMIT 9223372036854775807");
     try check(result.row_count == 4);
-    try check(result.rows[0].cells[0].integer == 1 and result.rows[1].cells[0].integer == 3);
-    try check(result.rows[2].cells[0].integer == 4 and result.rows[3].cells[0].integer == 2);
+    try check(result.row(0)[0].integer == 1 and result.row(1)[0].integer == 3);
+    try check(result.row(2)[0].integer == 4 and result.row(3)[0].integer == 2);
     try rejects(&db, &result, "SELECT id FROM edges LIMIT 18446744073709551616", error.IntegerOverflow);
     try execute(&db, &result, "SELECT id FROM edges WHERE id = 1 OR id = 2 ORDER BY id");
-    try check(result.row_count == 2 and result.rows[0].cells[0].integer == 1 and result.rows[1].cells[0].integer == 2);
+    try check(result.row_count == 2 and result.row(0)[0].integer == 1 and result.row(1)[0].integer == 2);
     // Aggregates are supported since step 3.4 (design §5.5).
     try execute(&db, &result, "SELECT COUNT(*) FROM edges");
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == 4);
+    try check(result.row_count == 1 and result.row(0)[0].integer == 4);
     // PostgreSQL: multiple primary keys are 42P16, not a syntax error.
     try rejects(&db, &result, "CREATE TABLE two_keys (a INT PRIMARY KEY, b INT PRIMARY KEY)", error.InvalidTableDefinition);
     try execute(&db, &result, "CREATE TABLE abcdefghijklmnopqrstuvwxyzabcdef (value TEXT)");
     try execute(&db, &result, "INSERT INTO abcdefghijklmnopqrstuvwxyzabcdef VALUES ('1234567890123456789012345678901234567890123456789012345678901234')");
     try execute(&db, &result, "SELECT value FROM abcdefghijklmnopqrstuvwxyzabcdef");
-    try same(result.rows[0].cells[0].text.slice(), "1234567890123456789012345678901234567890123456789012345678901234");
+    try same(result.row(0)[0].text.slice(), "1234567890123456789012345678901234567890123456789012345678901234");
     cases += 1;
 }
 
@@ -445,13 +445,13 @@ fn snapshots() !void {
     }
     try execute(&target, &result, "UPDATE t SET value = 'private' WHERE id = 1");
     try execute(&source, &result, "SELECT value FROM t WHERE id = 1");
-    try same(result.rows[0].cells[0].text.slice(), "first");
+    try same(result.row(0)[0].text.slice(), "first");
     try rejects(&target, &result, "INSERT INTO t VALUES (1, 'duplicate')", error.PrimaryKeyViolation);
     try execute(&source, &result, "DELETE FROM t WHERE id = 2");
     target.copyFrom(&source);
     try execute(&target, &result, "INSERT INTO t VALUES (2, 'reused')");
     try execute(&target, &result, "SELECT value FROM t WHERE id = 2");
-    try same(result.rows[0].cells[0].text.slice(), "reused");
+    try same(result.row(0)[0].text.slice(), "reused");
     try execute(&source, &result, "DROP TABLE t");
     try execute(&source, &result, "DROP TABLE unindexed");
     target.copyFrom(&source);
@@ -465,7 +465,7 @@ fn snapshots() !void {
     result.clear(7);
     copied.copyFrom(&result);
     try check(copied.row_count == 0 and copied.column_count == 0 and copied.affected_rows == 7);
-    for (std.mem.asBytes(&copied.rows)) |byte| try check(byte == 0xaa);
+    for (std.mem.sliceAsBytes(copied.cells[0..])) |byte| try check(byte == 0xaa);
     cases += 1;
 }
 
@@ -487,7 +487,7 @@ fn nullOrdering() !void {
     for (queries, expected) |query, ids| {
         try db.execute(query, &result);
         try check(result.row_count == ids.len);
-        for (ids, 0..) |id, row| try check(result.rows[row].cells[0].integer == id);
+        for (ids, 0..) |id, row| try check(result.row(row)[0].integer == id);
     }
     const before = result;
     if (db.execute("SELECT id FROM t ORDER BY rank NULLS invalid", &result)) |_| return error.InvalidNullOrder else |err| try check(err == error.Syntax);
@@ -504,8 +504,8 @@ fn postgresIntegers() !void {
     try db.execute("INSERT INTO t VALUES (2147483647, 9223372036854775807)", &result);
     try db.execute("SELECT * FROM t ORDER BY id", &result);
     try check(result.column_types[0] == .integer32 and result.column_types[1] == .integer);
-    try check(result.rows[0].cells[0].integer == -2147483648 and result.rows[1].cells[0].integer == 2147483647);
-    try check(result.rows[0].cells[1].integer == std.math.minInt(i64) and result.rows[1].cells[1].integer == std.math.maxInt(i64));
+    try check(result.row(0)[0].integer == -2147483648 and result.row(1)[0].integer == 2147483647);
+    try check(result.row(0)[1].integer == std.math.minInt(i64) and result.row(1)[1].integer == std.math.maxInt(i64));
     const before = result;
     const invalid = [_][]const u8{ "INSERT INTO t VALUES (2147483648, 0)", "INSERT INTO t VALUES (-2147483649, 0)", "UPDATE t SET id = 2147483648", "UPDATE t SET id = -2147483649" };
     for (invalid) |query| {
@@ -604,7 +604,7 @@ fn commitBoundary() !void {
     }
     try db.executeWithCommit("SELECT * FROM t WHERE id = 4", &result, &probe, BoundaryProbe.commit);
     try check(probe.calls == calls and result.row_count == 1);
-    try same(result.rows[0].cells[1].text.slice(), "reused");
+    try same(result.row(0)[1].text.slice(), "reused");
     cases += 1;
 }
 

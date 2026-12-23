@@ -62,7 +62,7 @@ fn renderResult(comptime T: type, result: *const T.Result) ![]const u8 {
                 text_buffer[at] = '|';
                 at += 1;
             }
-            const cell = &result.rows[row].cells[column];
+            const cell = &result.row(row)[column];
             const text = if (cell.* == .null_value) "NULL" else try T.Io.format(cell, false, T.Result.default_session, &cell_buffer);
             @memcpy(text_buffer[at..][0..text.len], text);
             at += text.len;
@@ -830,15 +830,17 @@ fn roles() !void {
     // primary key constraint), 16384..16389.
     try check(try roleOid("r_plain") == 16390 and try roleOid("r_user") == 16391 and try roleOid("r_admin") == 16392);
     try sameState();
-    // 42710, 42939, 42601 (conflicting options), 0A000 (passwords).
+    // 42710, 42939, 42601 (conflicting options), 0A000 (UNENCRYPTED
+    // PASSWORD, SYSID; passwords: test_sql_roles_auth.sig).
     const count = "SELECT COUNT(*) FROM pg_roles WHERE rolname NOT LIKE 'pg\\_%'";
     try rejects("CREATE ROLE r_plain", error.DuplicateObject, count, "4");
     try rejects("CREATE ROLE ramsql", error.DuplicateObject, count, "4");
     try rejects("CREATE ROLE public", error.ReservedName, count, "4");
     try rejects("CREATE ROLE pg_reader", error.ReservedName, count, "4");
     try rejects("CREATE ROLE r_bad SUPERUSER NOSUPERUSER", error.Syntax, count, "4");
-    try rejects("CREATE ROLE r_bad PASSWORD 'secret'", error.UnsupportedStatement, count, "4");
-    try rejects("CREATE ROLE r_bad VALID UNTIL 'infinity'", error.UnsupportedStatement, count, "4");
+    try rejects("CREATE ROLE r_bad UNENCRYPTED PASSWORD 'secret'", error.UnsupportedStatement, count, "4");
+    try rejects("CREATE ROLE r_bad SYSID 5", error.UnsupportedStatement, count, "4");
+    try rejects("CREATE ROLE r_bad VALID UNTIL 'never'", error.InvalidDatetimeFormat, count, "4");
     try rejects("CREATE ROLE r_bad IN ROLE nosuch", error.UndefinedObject, count, "4");
     try rejects("CREATE ROLE r_bad CONNECTION LIMIT -2", error.InvalidParameterValue, count, "4");
     // ALTER ROLE: attributes and rename.
@@ -1145,6 +1147,23 @@ fn rowSecurity() !void {
     try check(deleted.affected_rows == 1);
     try as("ramsql");
     try expect("SELECT * FROM tdd_a ORDER BY id", "1|1|10;2|1|21;4|2|NULL;6|6|61;7|7|701");
+    try sameState();
+    // Policies on the session's identity store the keywords, not calls:
+    // `current_user()` does not exist (it failed with 42883 under SET ROLE).
+    try run("CREATE TABLE tdd_own (id INTEGER PRIMARY KEY, owner TEXT)");
+    try run("INSERT INTO tdd_own VALUES (1, 'alice'), (2, 'bob'), (3, 'ramsql')");
+    try run("GRANT SELECT ON tdd_own TO alice, bob");
+    try run("ALTER TABLE tdd_own ENABLE ROW LEVEL SECURITY");
+    try run("CREATE POLICY own_rows ON tdd_own FOR SELECT USING (owner = current_user OR owner = CURRENT_ROLE)");
+    try run("CREATE POLICY session_rows ON tdd_own FOR SELECT TO bob USING (owner = session_user)");
+    try expect("SELECT policyname, qual FROM pg_policies WHERE tablename = 'tdd_own' ORDER BY policyname",
+        "own_rows|((owner = (CURRENT_USER)::text) OR (owner = (CURRENT_ROLE)::text));session_rows|(owner = (SESSION_USER)::text)");
+    try as("alice");
+    try expect("SELECT id FROM tdd_own ORDER BY id", "1");
+    try as("bob");
+    try expect("SELECT id FROM tdd_own ORDER BY id", "2;3");
+    try as("ramsql");
+    try run("DROP TABLE tdd_own");
     try sameState();
     // Rejected statements change nothing.
     try as("alice");
@@ -1776,14 +1795,14 @@ fn largeObjectAclValues() !void {
     const projection = "SELECT lomacl,lomacl::text FROM pg_largeobject_metadata ORDER BY lomacl::text";
     try db.execute(projection, &original);
     try check(original.row_count == 1 and original.column_count == 2);
-    try same(original.rows[0].cells[1].text.slice(), expected);
+    try same(original.row(0)[1].text.slice(), expected);
     try copy.copyFromChecked(&original);
 
     try run("REVOKE SELECT ON LARGE OBJECT 56001 FROM " ++ second);
     try db.execute(projection, &original);
-    try same(copy.rows[0].cells[1].text.slice(), expected);
+    try same(copy.row(0)[1].text.slice(), expected);
     var buffer: [512]u8 = undefined;
-    try same(try DB.Io.format(&copy.rows[0].cells[0], false, DB.Result.default_session, &buffer), expected);
+    try same(try DB.Io.format(&copy.row(0)[0], false, DB.Result.default_session, &buffer), expected);
 
     try run("CREATE TABLE lo_acl_value(value text)");
     try fails("INSERT INTO lo_acl_value SELECT lomacl::text FROM pg_largeobject_metadata", error.TextCapacity);

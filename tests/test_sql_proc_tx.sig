@@ -291,7 +291,7 @@ fn render(target: *const DB.Result, buffer: []u8) ![]const u8 {
                 buffer[at] = '|';
                 at += 1;
             }
-            const cell = &target.rows[row].cells[column];
+            const cell = &target.row(row)[column];
             const text = if (cell.* == .null_value) "NULL" else try DB.Io.format(cell, false, DB.Result.default_session, &cell_buffer);
             @memcpy(buffer[at..][0..text.len], text);
             at += text.len;

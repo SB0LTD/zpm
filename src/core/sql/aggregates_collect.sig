@@ -60,11 +60,13 @@ pub fn Collect(comptime config: types.Config) type {
                 var layout: array_module.Shape = .{ .element = element, .ndim = 1 };
                 if (rows.handles.len > 0x7ffffff) return error.ProgramLimitExceeded;
                 layout.dims[0] = @intCast(rows.handles.len);
-                var writer = try A.Writer.begin(&text, &layout);
+                // A result longer than a cell is out of line (Io.arrayWriter).
+                var writer = try Io.arrayWriter(&text, &layout, session);
                 for (0..rows.handles.len) |index| {
                     try poll(session);
                     try writer.append(rows.at(index, 0));
                 }
+                try Io.finishArray(&writer, session);
                 return .{ .array = text };
             }
             const first = rows.at(0, 0);
@@ -87,13 +89,14 @@ pub fn Collect(comptime config: types.Config) type {
                 if (shape.ndim != inner.ndim) return error.ArraySubscriptError;
                 for (0..inner.ndim) |dim| if (shape.dims[dim] != inner.dims[dim] or shape.lbounds[dim] != inner.lbounds[dim]) return error.ArraySubscriptError;
             }
-            var writer = try A.Writer.begin(&text, &layout);
+            var writer = try Io.arrayWriter(&text, &layout, session);
             var element: V.Cell = undefined;
             for (0..rows.handles.len) |index| {
                 try poll(session);
                 var reader = A.Reader.init(rows.at(index, 0).array.slice());
                 while (reader.next(&element)) try writer.append(&element);
             }
+            try Io.finishArray(&writer, session);
             return .{ .array = text };
         }
 
@@ -176,7 +179,7 @@ pub fn Collect(comptime config: types.Config) type {
         /// A JSON aggregate's result: inline, else out of line in the
         /// statement value region (value-heap lane).
         fn jsonResult(out: *const json_build.Out, jsonb: bool, session: *const Session) Error!V.Cell {
-            if (Io.spillRegion(session) == null) return if (jsonb) JB.jsonbOf(out, session) else JB.jsonOf(out);
+            if (Io.spillRegion(session) == null) return if (jsonb) JB.jsonbOf(out, session) else JB.jsonOf(out, session);
             if (jsonb) return Io.jsonbCellIn(out.slice(), session);
             return .{ .text = try Io.textIn(out.slice(), session) };
         }
@@ -212,8 +215,15 @@ pub fn Collect(comptime config: types.Config) type {
         /// `unique` (the *_unique variants) a repeated key is 22030.
         pub fn objectAgg(rows: Rows, key_ty: Type, value_ty: Type, jsonb: bool, unique: bool, session: *const Session) Error!V.Cell {
             if (rows.handles.len == 0) return .null_value;
-            var buffer: [JB.buffer_bytes]u8 = undefined;
-            var out: json_build.Out = .{ .bytes = &buffer };
+            // A result longer than a cell is out of line (Io.Growing).
+            var result: Io.Growing = undefined;
+            result.init(session);
+            objectAggInto(&result.out, rows, key_ty, value_ty, jsonb, unique, session) catch |err| return result.failure(err);
+            if (jsonb) return result.finishJsonb(session);
+            return .{ .text = try result.finish(session) };
+        }
+
+        fn objectAggInto(out: *json_build.Out, rows: Rows, key_ty: Type, value_ty: Type, jsonb: bool, unique: bool, session: *const Session) Error!void {
             try out.append(if (jsonb) "{" else "{ ");
             for (0..rows.handles.len) |index| {
                 try poll(session);
@@ -232,12 +242,11 @@ pub fn Collect(comptime config: types.Config) type {
                         if (types.same(rendered.slice(), other.slice())) return error.DuplicateJsonObjectKeyValue;
                     }
                 }
-                try JB.append(&out, key, key_ty, true, jsonb, session);
+                try JB.append(out, key, key_ty, true, jsonb, session);
                 try out.append(if (jsonb) ": " else " : ");
-                try JB.append(&out, rows.at(index, 1), value_ty, false, jsonb, session);
+                try JB.append(out, rows.at(index, 1), value_ty, false, jsonb, session);
             }
             try out.append(if (jsonb) "}" else " }");
-            return if (jsonb) JB.jsonbOf(&out, session) else JB.jsonOf(&out);
         }
 
         /// The fraction of percentile_cont/percentile_disc: NULL gives a

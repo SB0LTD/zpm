@@ -56,7 +56,7 @@ fn shown(source: []const u8, expected: []const u8) !void {
                 out[at] = '|';
                 at += 1;
             }
-            const cell = &result.rows[index].cells[column];
+            const cell = &result.row(index)[column];
             var buffer: [Io.format_bytes]u8 = undefined;
             const text = if (cell.* == .null_value) "NULL" else try Io.format(cell, false, &db.session, &buffer);
             @memcpy(out[at..][0..text.len], text);
@@ -158,8 +158,8 @@ fn sameResult(a: *const DB.Result, b: *const DB.Result, a_db: *DB, b_db: *DB) !b
             !std.mem.eql(u8, a.column_names[column].slice(), b.column_names[column].slice())) return false;
     }
     for (0..a.row_count) |index| for (0..a.column_count) |column| {
-        const x = &a.rows[index].cells[column];
-        const y = &b.rows[index].cells[column];
+        const x = &a.row(index)[column];
+        const y = &b.row(index)[column];
         if (std.meta.activeTag(x.*) != std.meta.activeTag(y.*) or DB.compareCells(x, y) != 0) return false;
         if (x.* == .null_value) continue;
         var p: [Io.format_bytes]u8 = undefined;
@@ -320,9 +320,9 @@ fn catalogIds() !void {
     try exec("SELECT '1/16B6C50'::pg_lsn, '18446744073709551615'::xid8");
     const lsn = [_]u8{ 0, 0, 0, 1, 0x01, 0x6b, 0x6c, 0x50 };
     const xid = [_]u8{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
-    try sendText(&result.rows[0].cells[0], "1/16B6C50");
-    try sendBinary(&result.rows[0].cells[0], .pg_lsn, &lsn);
-    try sendBinary(&result.rows[0].cells[1], .xid8, &xid);
+    try sendText(&result.row(0)[0], "1/16B6C50");
+    try sendBinary(&result.row(0)[0], .pg_lsn, &lsn);
+    try sendBinary(&result.row(0)[1], .xid8, &xid);
     try receive(&lsn, .pg_lsn, "1/16B6C50");
     try receive(&xid, .xid8, "18446744073709551615");
     try literal(&lsn, 3220, 1, "'1/16B6C50'::pg_lsn");
@@ -506,9 +506,9 @@ fn arrays() !void {
     const int_array = result.column_types[0];
     const text_array = result.column_types[1];
     try check(Wire.oid(int_array) == 1007 and Wire.length(int_array) == -1 and Wire.oid(text_array) == 1009);
-    try sendText(&result.rows[0].cells[0], "{1,NULL,3}");
-    try sendBinary(&result.rows[0].cells[0], int_array, &ints);
-    try sendBinary(&result.rows[0].cells[1], text_array, &texts);
+    try sendText(&result.row(0)[0], "{1,NULL,3}");
+    try sendBinary(&result.row(0)[0], int_array, &ints);
+    try sendBinary(&result.row(0)[1], text_array, &texts);
     try receive(&ints, int_array, "{1,NULL,3}");
     try receive(&texts, text_array, "{ab,c}");
     try receive(&.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 23 }, int_array, "{}");
@@ -617,10 +617,10 @@ fn ranges() !void {
     const finite = [_]u8{ 0x02, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 3 };
     const int4range = result.column_types[0];
     try check(Wire.oid(int4range) == 3904 and Wire.length(int4range) == -1);
-    try sendText(&result.rows[0].cells[0], "[1,3)");
-    try sendBinary(&result.rows[0].cells[0], int4range, &finite);
-    try sendBinary(&result.rows[0].cells[1], int4range, &.{0x01});
-    try sendBinary(&result.rows[0].cells[2], result.column_types[2], &.{ 0x0c, 0, 0, 0, 12, 0, 2, 0, 0, 0, 0, 0, 1, 0, 2, 0x13, 0x88 });
+    try sendText(&result.row(0)[0], "[1,3)");
+    try sendBinary(&result.row(0)[0], int4range, &finite);
+    try sendBinary(&result.row(0)[1], int4range, &.{0x01});
+    try sendBinary(&result.row(0)[2], result.column_types[2], &.{ 0x0c, 0, 0, 0, 12, 0, 2, 0, 0, 0, 0, 0, 1, 0, 2, 0x13, 0x88 });
     try receive(&finite, int4range, "[1,3)");
     try receive(&.{0x01}, int4range, "empty");
     try literal(&finite, 3904, 1, "'[1,3)'::int4range");
@@ -713,10 +713,10 @@ fn network() !void {
     const mac_bytes = [_]u8{ 8, 0, 0x2b, 1, 2, 3 };
     const v6_bytes = [_]u8{ 3, 128, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
     try check(Wire.oid(.inet) == 869 and Wire.oid(.cidr) == 650 and Wire.oid(.macaddr) == 829 and Wire.length(.macaddr) == 6 and Wire.length(.inet) == -1);
-    try sendBinary(&result.rows[0].cells[0], .inet, &inet_bytes);
-    try sendBinary(&result.rows[0].cells[1], .cidr, &cidr_bytes);
-    try sendBinary(&result.rows[0].cells[2], .macaddr, &mac_bytes);
-    try sendBinary(&result.rows[0].cells[3], .inet, &v6_bytes);
+    try sendBinary(&result.row(0)[0], .inet, &inet_bytes);
+    try sendBinary(&result.row(0)[1], .cidr, &cidr_bytes);
+    try sendBinary(&result.row(0)[2], .macaddr, &mac_bytes);
+    try sendBinary(&result.row(0)[3], .inet, &v6_bytes);
     try receive(&inet_bytes, .inet, "192.0.2.1/24");
     try receive(&cidr_bytes, .cidr, "10.0.0.0/8");
     try receive(&mac_bytes, .macaddr, "08:00:2b:01:02:03");
@@ -797,8 +797,8 @@ fn geometric() !void {
     const point_bytes = [_]u8{ 0x3f, 0xf0, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0 };
     const box_bytes = [_]u8{ 0x40, 0x08, 0, 0, 0, 0, 0, 0, 0x40, 0x10, 0, 0, 0, 0, 0, 0, 0x3f, 0xf0, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0 };
     try check(Wire.oid(.point) == 600 and Wire.length(.point) == 16 and Wire.oid(.box) == 603 and Wire.length(.box) == 32);
-    try sendBinary(&result.rows[0].cells[0], .point, &point_bytes);
-    try sendBinary(&result.rows[0].cells[1], .box, &box_bytes);
+    try sendBinary(&result.row(0)[0], .point, &point_bytes);
+    try sendBinary(&result.row(0)[1], .box, &box_bytes);
     try receive(&point_bytes, .point, "(1,2)");
     try receive(&box_bytes, .box, "(3,4),(1,2)");
     try literal(&point_bytes, 600, 1, "'(1,2)'::point");
@@ -877,8 +877,8 @@ fn xmlType() !void {
     // Wire: the output text both ways.
     try exec("SELECT '<?xml version=\"1.0\"?><r/>'::xml");
     try check(Wire.oid(.xml) == 142 and Wire.length(.xml) == -1);
-    try sendText(&result.rows[0].cells[0], "<r/>");
-    try sendBinary(&result.rows[0].cells[0], .xml, "<r/>");
+    try sendText(&result.row(0)[0], "<r/>");
+    try sendBinary(&result.row(0)[0], .xml, "<r/>");
     try receive("<r/>", .xml, "<r/>");
     try literal("<r/>", 142, 0, "'<r/>'::xml");
 

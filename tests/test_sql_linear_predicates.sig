@@ -13,8 +13,8 @@ var assertions:usize=0;var text:[1024]u8=undefined;var rng=std.Random.DefaultPrn
 fn check(ok:bool) !void {assertions+=1;if(!ok) {std.debug.print("linear assertion {d}\n",.{assertions});return error.LinearPredicateContract;}}
 fn equal() !void {
     try check(fr.row_count==sr.row_count and fr.column_count==sr.column_count);
-    for(fr.rows[0..fr.row_count],sr.rows[0..sr.row_count]) |a,b| for(0..fr.column_count) |column| {
-        const x=a.cells[column];const y=b.cells[column];try check(std.meta.activeTag(x)==std.meta.activeTag(y));
+    for (0..fr.row_count,0..sr.row_count) |a_index, b_index| for(0..fr.column_count) |column| {
+        const x=fr.row(a_index)[column];const y=sr.row(b_index)[column];try check(std.meta.activeTag(x)==std.meta.activeTag(y));
         switch(x) {.null_value=>{},.integer=>|v|try check(v==y.integer),.numeric=>|v|try check(std.meta.eql(v,y.numeric)),else=>return error.UnexpectedValue}
     };
 }

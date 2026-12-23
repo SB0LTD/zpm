@@ -7,22 +7,22 @@ fn check(ok:bool) !void {assertions+=1;if(!ok){std.debug.print("row assertion {d
 fn truth(source:[]const u8,wanted:?bool) !void {
     db.execute(source,&r) catch |err| {std.debug.print("{s}: {s}\n",.{source,@errorName(err)});return err;};
     try check(r.row_count==1 and r.column_count==1 and r.column_types[0]==.boolean);
-    const cell=r.rows[0].cells[0];
+    const cell=r.row(0)[0];
     if(wanted)|b|try check(cell==.boolean and cell.boolean==b) else try check(cell==.null_value);
 }
 fn scalar(source:[]const u8,wanted:i64) !void {
-    try db.execute(source,&r);try check(r.row_count==1 and r.rows[0].cells[0]==.integer and r.rows[0].cells[0].integer==wanted);
+    try db.execute(source,&r);try check(r.row_count==1 and r.row(0)[0]==.integer and r.row(0)[0].integer==wanted);
 }
 fn booleans(source:[]const u8,wanted:[]const ?bool) !void {
     try db.execute(source,&r);try check(r.column_count==1 and r.row_count==wanted.len and r.column_types[0]==.boolean);
-    for(wanted,0..) |value,index| {const cell=r.rows[index].cells[0];if(value)|b|try check(cell==.boolean and cell.boolean==b) else try check(cell==.null_value);}
+    for(wanted,0..) |value,index| {const cell=r.row(index)[0];if(value)|b|try check(cell==.boolean and cell.boolean==b) else try check(cell==.null_value);}
 }
 fn mutate(source:[]const u8,wanted:usize) !void {try db.execute(source,&r);try check(r.affected_rows==wanted);}
 fn rejects(source:[]const u8,wanted:anyerror) !void {
     const before=r;
     if(db.execute(source,&r)) |_| return error.InvalidRowAccepted else |err| {if(err!=wanted)std.debug.print("{s}: {s}\n",.{source,@errorName(err)});try check(err==wanted);}
     try check(r.row_count==before.row_count and r.column_count==before.column_count);
-    for(0..r.row_count)|row|for(0..r.column_count)|column|try check(std.meta.eql(r.rows[row].cells[column],before.rows[row].cells[column]));
+    for(0..r.row_count)|row|for(0..r.column_count)|column|try check(std.meta.eql(r.row(row)[column],before.row(row)[column]));
 }
 fn unsupported(source:[]const u8) !void {try rejects(source,error.UnsupportedStatement);}
 fn hashByte(byte:u8) void {matrix_hash=(matrix_hash^byte)*%1099511628211;}
@@ -54,9 +54,9 @@ fn astBudget() !void {
     var tiny:Tiny=.{};var output:Tiny.Result=.{};
     try tiny.execute("SELECT 17",&output);
     if(tiny.execute("SELECT ROW(1,2)=ROW(1,2)",&output)) |_| return error.AstBudgetIgnored else |err|try check(err==error.StatementTooComplex);
-    try check(output.row_count==1 and output.rows[0].cells[0].integer==17);
+    try check(output.row_count==1 and output.row(0)[0].integer==17);
     try tiny.execute("SELECT ROW(1)=ROW(1)",&output);
-    try check(output.rows[0].cells[0].boolean);
+    try check(output.row(0)[0].boolean);
 }
 pub fn main(init:std.process.Init) !void {
     try matrix();
@@ -115,9 +115,9 @@ pub fn main(init:std.process.Init) !void {
     // A row constructor is a record value since B11 wave 5 (composite lane:
     // record_out text); nested records remain an explicit unsupported scope.
     try db.execute("SELECT ROW(1,2)",&r);
-    try check(r.row_count==1 and r.rows[0].cells[0]==.record);
+    try check(r.row_count==1 and r.row(0)[0]==.record);
     try r.textify(DB.Result.default_session);
-    try check(std.mem.eql(u8,r.rows[0].cells[0].text.slice(),"(1,2)"));
+    try check(std.mem.eql(u8,r.row(0)[0].text.slice(),"(1,2)"));
     try truth("SELECT ROW(ROW(1,2),3)=ROW(ROW(1,2),3)",true);
     // Source-based schema metadata must round-trip without a record value type.
     var primary:DB=.{};var replayed:DB=.{};var scratch:DB.ReplayScratch=.{};
@@ -126,7 +126,7 @@ pub fn main(init:std.process.Init) !void {
     try replayed.applyChangeRecord(bytes[0..used],&scratch);
     try replayed.execute("INSERT INTO g(id,a,b) VALUES(1,1,2),(2,NULL,2)",&r);
     try replayed.execute("SELECT same,all_null FROM g ORDER BY id",&r);
-    try check(r.row_count==2 and r.rows[0].cells[0].boolean and !r.rows[1].cells[0].boolean and r.rows[0].cells[1].boolean and r.rows[1].cells[1].boolean);
+    try check(r.row_count==2 and r.row(0)[0].boolean and !r.row(1)[0].boolean and r.row(0)[1].boolean and r.row(1)[1].boolean);
     try scalar("SELECT 17",17);
     var control:sql.ExecutionControl=.{.max_work=1};db.session.control=&control;
     try rejects("SELECT ROW(a,b)=ROW(1,2) FROM rt",error.QueryWorkLimit);

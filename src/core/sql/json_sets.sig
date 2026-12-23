@@ -134,27 +134,42 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
             return E.textCell(bytes);
         }
 
-        fn jsonbCell(bytes: []const u8, at: usize) Error!V.Cell {
+        /// A text value: out of line in the statement value region when
+        /// longer than a cell (value-heap lane).
+        fn textValue(ctx: *const E.Context, bytes: []const u8) Error!V.Cell {
+            return .{ .text = try Io.textIn(bytes, ctx.session) };
+        }
+
+        /// A jsonb sub-value; one longer than a cell is copied out of line.
+        fn jsonbCell(ctx: *const E.Context, bytes: []const u8, at: usize) Error!V.Cell {
             var text: V.Text = .{};
             const size = jsonb.sizeAt(bytes, at);
-            if (size > config.text_bytes) return error.TextCapacity;
+            if (size > config.text_bytes) return .{ .jsonb = try Io.textIn(bytes[at..][0..size], ctx.session) };
             text.len = J.copyValue(bytes, at, &text.bytes).len;
             return .{ .jsonb = text };
         }
 
         /// A jsonb sub-value as text (_text forms): strings unquoted, JSON
-        /// null as SQL NULL.
-        fn jsonbText(bytes: []const u8, at: usize) Error!V.Cell {
-            var text: V.Text = .{};
-            var out: J.Text = .{ .bytes = &text.bytes };
-            if (!try J.renderText(bytes, at, &out)) return .null_value;
-            text.len = out.len;
-            return .{ .text = text };
+        /// null as SQL NULL. Text longer than a cell renders out of line.
+        fn jsonbText(ctx: *const E.Context, bytes: []const u8, at: usize) Error!V.Cell {
+            var result: Io.Growing = undefined;
+            result.init(ctx.session);
+            var out: J.Text = .{ .bytes = result.out.bytes };
+            const present = J.renderText(bytes, at, &out) catch |err| {
+                result.out.full = err == error.TextCapacity;
+                return result.failure(err);
+            };
+            if (!present) {
+                result.discard();
+                return .null_value;
+            }
+            result.out.len = out.len;
+            return .{ .text = try result.finish(ctx.session) };
         }
 
         /// A raw JSON-text value: as json, or as text (_text forms).
         fn rawCell(text: []const u8, item: J.RawIterator.Item, as_text: bool, ctx: *const E.Context) Error!V.Cell {
-            if (!as_text) return textCell(text[item.start..item.end]);
+            if (!as_text) return textValue(ctx, text[item.start..item.end]);
             var out: J.Buffer = .{};
             if (!try J.rawText(text, item.start, item.end, &out, ctx.session.control)) return .null_value;
             return textCell(out.bytes[0..out.len]);
@@ -231,12 +246,12 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
                     try checkpoint(ctx);
                     switch (shape(f)) {
                         .value => {
-                            cells[0] = if (as_text) try jsonbText(bytes, member.value) else try jsonbCell(bytes, member.value);
+                            cells[0] = if (as_text) try jsonbText(ctx, bytes, member.value) else try jsonbCell(ctx, bytes, member.value);
                             if (!try emit(context, cells[0..1])) return;
                         },
                         .key_value => {
                             cells[0] = try textCell(member.key);
-                            cells[1] = if (as_text) try jsonbText(bytes, member.value) else try jsonbCell(bytes, member.value);
+                            cells[1] = if (as_text) try jsonbText(ctx, bytes, member.value) else try jsonbCell(ctx, bytes, member.value);
                             if (!try emit(context, cells[0..2])) return;
                         },
                         else => {
@@ -288,9 +303,9 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
             const text = input.text.slice();
             var cells: [1]V.Cell = undefined;
             const Field = struct {
-                fn cell(field: []const u8, nulls: *const V.Cell) Error!V.Cell {
+                fn cell(c: *const E.Context, field: []const u8, nulls: *const V.Cell) Error!V.Cell {
                     if (nulls.* != .null_value and types.same(field, nulls.text.slice())) return .null_value;
-                    return textCell(field);
+                    return textValue(c, field);
                 }
             };
             if (delimiter == .null_value) {
@@ -298,7 +313,7 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
                 while (at < text.len) {
                     try checkpoint(ctx);
                     const width = @min(strings.widthAt(text, at), text.len - at);
-                    cells[0] = try Field.cell(text[at..][0..width], &null_string);
+                    cells[0] = try Field.cell(ctx, text[at..][0..width], &null_string);
                     if (!try emit(context, &cells)) return;
                     at += width;
                 }
@@ -307,7 +322,7 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
             const separator = delimiter.text.slice();
             if (text.len == 0) return;
             if (separator.len == 0) {
-                cells[0] = try Field.cell(text, &null_string);
+                cells[0] = try Field.cell(ctx, text, &null_string);
                 _ = try emit(context, &cells);
                 return;
             }
@@ -316,7 +331,7 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
                 try checkpoint(ctx);
                 const found = std.mem.indexOfPos(u8, text, start, separator);
                 const end = found orelse text.len;
-                cells[0] = try Field.cell(text[start..end], &null_string);
+                cells[0] = try Field.cell(ctx, text[start..end], &null_string);
                 if (!try emit(context, &cells)) return;
                 if (found == null) return;
                 start = end + separator.len;
@@ -445,7 +460,7 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
 
         /// A column value from text through the type's input function.
         fn fromText(ctx: *const E.Context, bytes: []const u8, ty: ast.Type, typmod: i32) Error!V.Cell {
-            const cell = try textCell(bytes);
+            const cell = try textValue(ctx, bytes);
             if (ty == .text and typmod < 0) return cell;
             return Io.applyTypmod(try E.cast(cell, .text, ty, -1, ctx.session), ty, typmod);
         }
@@ -459,7 +474,7 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
         fn convertBinary(ctx: *const E.Context, bytes: []const u8, at: usize, ty: ast.Type, typmod: i32, key: []const u8) Error!V.Cell {
             const tag: jsonb.Tag = @enumFromInt(bytes[at]);
             if (tag == .null_value) return .null_value;
-            if (ty == .jsonb) return jsonbCell(bytes, at);
+            if (ty == .jsonb) return jsonbCell(ctx, bytes, at);
             var text: V.Text = .{};
             var out: J.Text = .{ .bytes = &text.bytes };
             if (types.isArray(ty) and tag != .string) {
@@ -480,7 +495,7 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
         fn convertRaw(ctx: *const E.Context, text: []const u8, start: usize, end: usize, ty: ast.Type, typmod: i32, key: []const u8) Error!V.Cell {
             const first = text[start];
             if (first == 'n') return .null_value;
-            if (ty == .json) return textCell(text[start..end]);
+            if (ty == .json) return textValue(ctx, text[start..end]);
             if (ty == .jsonb) {
                 var buffer: J.Buffer = .{};
                 try J.rawToJsonb(text, start, end, &buffer, ctx.session.control);

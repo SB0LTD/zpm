@@ -57,7 +57,7 @@ fn render(result: *const DB.Result, session: *const DB.SessionValues) ![]const u
                 text_buffer[at] = '|';
                 at += 1;
             }
-            const cell = &result.rows[row].cells[column];
+            const cell = &result.row(row)[column];
             const text = if (cell.* == .null_value) "NULL" else try DB.Io.format(cell, false, session, &cell_buffer);
             @memcpy(text_buffer[at..][0..text.len], text);
             at += text.len;

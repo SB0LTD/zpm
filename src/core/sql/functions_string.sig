@@ -24,15 +24,27 @@ fn tick(control: Control) Error!void {
 pub const Out = struct {
     bytes: []u8,
     len: usize = 0,
+    /// A write found no room (its TextCapacity is this buffer's).
+    full: bool = false,
 
     pub fn append(self: *Out, data: []const u8) Error!void {
-        if (data.len > self.bytes.len - self.len) return error.TextCapacity;
+        if (data.len > self.bytes.len - self.len) return self.overflow();
         @memcpy(self.bytes[self.len..][0..data.len], data);
         self.len += data.len;
     }
 
+    /// append() under the SQL/XML publishing name.
+    pub fn add(self: *Out, data: []const u8) Error!void {
+        return self.append(data);
+    }
+
+    pub fn overflow(self: *Out) Error {
+        self.full = true;
+        return error.TextCapacity;
+    }
+
     pub fn byte(self: *Out, value: u8) Error!void {
-        if (self.len == self.bytes.len) return error.TextCapacity;
+        if (self.len == self.bytes.len) return self.overflow();
         self.bytes[self.len] = value;
         self.len += 1;
     }
@@ -304,7 +316,7 @@ pub fn repeat(text: []const u8, count: i32, out: *Out, control: Control) Error!v
 
 /// reverse: characters in reverse order.
 pub fn reverse(text: []const u8, out: *Out, control: Control) Error!void {
-    if (text.len > out.bytes.len - out.len) return error.TextCapacity;
+    if (text.len > out.bytes.len - out.len) return out.overflow();
     var at: usize = 0;
     const base = out.len;
     while (at < text.len) {

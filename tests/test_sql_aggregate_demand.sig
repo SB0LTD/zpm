@@ -16,7 +16,7 @@ fn stateOf(err:anyerror) []const u8 {return switch(err){
 fn sameRow(wanted:[]const ?[]const u8,index:usize) !bool {
  var buffer:[DB.Io.format_bytes]u8=undefined;
  for(wanted,0..) |value,column| {
-  const cell=&result.rows[index].cells[column];
+  const cell=&result.row(index)[column];
   if(value) |text| {if(cell.*==.null_value or !same(text,try DB.Io.format(cell,false,&db.session,&buffer))) return false;}
   else if(cell.*!=.null_value) return false;
  }

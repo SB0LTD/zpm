@@ -41,7 +41,7 @@ fn value(source:[]const u8,oid:u32,wanted:?[]const u8) void {
 }
 fn cellIs(source:[]const u8,row_index:usize,column:usize,wanted:?[]const u8) void {
     assertions+=1;
-    const cell=&r.rows[row_index].cells[column];
+    const cell=&r.row(row_index)[column];
     if(wanted) |text| {
         if(cell.*==.null_value) return fail(source,"NULL, expected {s}",.{text});
         var buffer:[DB.Io.format_bytes]u8=undefined;
@@ -71,7 +71,7 @@ fn rejects(source:[]const u8,wanted:anyerror) void {
     assertions+=1;
     if(db.execute(source,&r)) |_| {
         var buffer:[DB.Io.format_bytes]u8=undefined;
-        const shown=if(r.row_count!=0 and r.column_count!=0) formatted(&r.rows[0].cells[0],&buffer) catch "" else "";
+        const shown=if(r.row_count!=0 and r.column_count!=0) formatted(&r.row(0)[0],&buffer) catch "" else "";
         return fail(source,"accepted ('{s}'), expected {s}",.{shown,@errorName(wanted)});
     } else |err| if(err!=wanted) return fail(source,"{s}, expected {s}",.{@errorName(err),@errorName(wanted)});
     assertions+=1;
@@ -382,7 +382,7 @@ fn numerics() void {
         check(tangent_query, shape);
         if (shape) {
             check(tangent_query, sql.typeOid(r.column_types[0]) == 701 and r.column_typmods[0] == -1);
-            const cell = r.rows[0].cells[0];
+            const cell = r.row(0)[0];
             if (cell == .float8) {
                 const expected: u64 = @bitCast(@as(f64, 1.5574077246549023));
                 const actual: u64 = @bitCast(cell.float8);

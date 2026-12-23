@@ -94,7 +94,9 @@ pub fn plan(machine: Machine, policy: Policy) Error!Plan {
 /// Slots and Ledger must have stable, disjoint addresses until grants drain.
 pub const Slot = struct { bytes:u64=0, generation:u64=1, live:bool=false, retired:bool=false };
 pub const Token = struct { owner:usize, index:usize, generation:u64 };
-pub const Stats = struct { limit:u64, used:u64, free:u64, active:usize, pressure:bool };
+/// `refused`: acquisitions the ledger turned down since it was bound
+/// (budget or token capacity), for monitoring (53200 summaries).
+pub const Stats = struct { limit:u64, used:u64, free:u64, active:usize, pressure:bool, refused:u64=0 };
 pub const Ledger = struct {
     guard:std.atomic.Value(u32)=.init(0),
     initialized:bool=false,
@@ -103,6 +105,7 @@ pub const Ledger = struct {
     used:u64=0,
     active:usize=0,
     cursor:usize=0,
+    refused:u64=0,
 
     fn lock(self:*Ledger) void {
         while(self.guard.cmpxchgWeak(0,1,.acquire,.monotonic)!=null) {
@@ -126,7 +129,7 @@ pub const Ledger = struct {
         self.lock();defer self.unlock();
         if(!self.initialized) return error.InvalidStorage;
         if(bytes==0) return error.InvalidRequest;
-        if(self.used>self.limit or bytes>self.limit-self.used) return error.BudgetExceeded;
+        if(self.used>self.limit or bytes>self.limit-self.used) { self.refused+%=1; return error.BudgetExceeded; }
         for(0..self.slots.len) |offset| {
             const index=(self.cursor+offset)%self.slots.len;
             const slot=&self.slots[index];
@@ -135,6 +138,7 @@ pub const Ledger = struct {
             self.cursor=if(index+1==self.slots.len) 0 else index+1;
             return .{.owner=@intFromPtr(self),.index=index,.generation=slot.generation};
         }
+        self.refused+%=1;
         return error.TokenCapacity;
     }
     pub fn release(self:*Ledger,token:Token) Error!void {
@@ -156,6 +160,6 @@ pub const Ledger = struct {
     pub fn stats(self:*Ledger) Stats {
         self.lock();defer self.unlock();
         return .{.limit=self.limit,.used=self.used,.free=self.limit -| self.used,
-            .active=self.active,.pressure=self.used>self.limit};
+            .active=self.active,.pressure=self.used>self.limit,.refused=self.refused};
     }
 };
