@@ -2480,7 +2480,31 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     }
                     if (qualifier != null) break;
                 }
-                if (qualifier != null and !matched) return error.UnsupportedStatement;
+                if (qualifier != null and !matched) {
+                    // A rule action's sub-select reads the rule's OLD / NEW
+                    // (an entry of the rule level): `NEW.*` is its columns.
+                    const parent = scope.parent orelse return error.UnsupportedStatement;
+                    if (scope.sealed) return error.UnsupportedStatement;
+                    for (parent.rtes[0..parent.count], 0..) |*rte, at| {
+                        if ((rte.kind != .old and rte.kind != .new) or !rte.rel_visible or !types.same(rte.refname.slice(), qualifier.?.slice())) continue;
+                        matched = true;
+                        for (0..rte.width) |column| {
+                            if (self.expanded_len == max_expanded) return error.StatementTooComplex;
+                            var scratch: Name = .{};
+                            const info = try self.columnOf(parent, @intCast(at), column, &scratch);
+                            self.expanded[self.expanded_len] = .{};
+                            const length = @min(info.name.len, config.name_bytes);
+                            @memcpy(self.expanded[self.expanded_len].name.bytes[0..length], info.name[0..length]);
+                            self.expanded[self.expanded_len].name.len = length;
+                            const id = try self.pool.add(.{ .kind = .column, .relation = @intCast(at), .level = 1, .column = @intCast(column), .integer = @intCast(self.expanded_len) });
+                            self.expanded_len += 1;
+                            try setType(self.node(id), info.oid, info.typmod);
+                            try self.pool.pushTarget(block, .{ .expr = id });
+                        }
+                        break;
+                    }
+                    if (!matched) return error.UnsupportedStatement;
+                }
             }
         }
 
@@ -4451,13 +4475,16 @@ pub fn Ruleutils(comptime config: types.Config) type {
         /// print as get_values_def does.
         pub fn ruleInsert(env: *const Env, pool: *Ast.Pool, source: []const u8, insert: *const Ast.Insert, owner: Owner, flags: Flags, out: *Out) Error!void {
             var self: Self = .{ .env = env, .pool = pool, .source = source };
-            if (insert.source != .values or insert.rows == none or insert.overriding != .none or insert.indirection != none or insert.with != none) return error.UnsupportedStatement;
+            const selected = insert.source == .query;
+            if (!(insert.source == .values and insert.rows != none) and !(selected and insert.query != none)) return error.UnsupportedStatement;
+            if (insert.overriding != .none or insert.indirection != none or insert.with != none) return error.UnsupportedStatement;
             if (insert.returning.output or insert.returning.old_alias != null or insert.returning.new_alias != null) return error.UnsupportedStatement;
             var target: Relation = .{};
             const schema = if (insert.schema) |qualifier| self.ident(qualifier) else Name{};
             if (!env.relation(env.ptr, if (insert.schema != null) schema.slice() else null, self.ident(insert.table).slice(), &target)) return error.UnsupportedStatement;
             var scope: Scope = .{};
             try ruleScope(&scope, owner);
+            if (selected) return self.ruleInsertSelect(insert, &target, &scope, flags, out);
             var row = insert.rows;
             var rows: usize = 0;
             while (row != none) : (row = self.node(row).next) {
@@ -4564,6 +4591,74 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 }
                 try out.byte(')');
             }
+            if (insert.conflict) |*conflict| try self.printConflict(&printer, &tail, conflict);
+            try self.printReturning(&printer, &tail);
+        }
+
+        /// A rule action `INSERT INTO t [(columns)] SELECT ...`
+        /// (get_insert_query_def with a SELECT entry): the sub-select sees
+        /// the rule's OLD / NEW (transformRuleStmt adds them to its range
+        /// table) and prints with get_query_def; the target columns are
+        /// the listed ones, else the first ones of the table.
+        fn ruleInsertSelect(self: *Self, insert: *const Ast.Insert, target: *const Relation, scope: *Scope, flags: Flags, out: *Out) Error!void {
+            const env = self.env;
+            try self.query(insert.query, scope, false);
+            const block = self.outputBlock(insert.query);
+            const count = block.count;
+            if (count == 0 or count > config.columns or count > target.width) return error.UnsupportedStatement;
+            var columns: [config.columns]usize = undefined;
+            if (insert.explicit_columns) {
+                if (insert.columns.len != count) return error.UnsupportedStatement;
+                const rte: Rte = .{ .relation = target.*, .width = target.width };
+                for (self.pool.namesOf(insert.columns), 0..) |name, index| {
+                    const wanted = self.ident(name);
+                    var scratch: Name = .{};
+                    var found: ?usize = null;
+                    for (0..target.width) |position| {
+                        if (types.same(self.rteColumn(&rte, position, &scratch).name, wanted.slice())) found = position;
+                    }
+                    columns[index] = found orelse return error.UnsupportedStatement;
+                }
+            } else {
+                for (0..count) |index| columns[index] = index;
+            }
+            var tail: RuleTail = .{};
+            if (insert.conflict != null or insert.returning.targets.len != 0) {
+                for (scope.rtes[0..scope.count]) |*rte| rte.rel_visible = false;
+                var entry: Rte = .{ .relation = target.*, .width = target.width };
+                entry.refname = if (insert.alias) |alias| self.ident(alias) else relationName(target.*);
+                try addRte(scope, entry);
+                tail.target = @intCast(scope.count - 1);
+                self.rule_rows = true;
+            }
+            if (insert.conflict) |*conflict| try self.ruleConflict(scope, &tail, conflict);
+            try self.ruleReturning(scope, &tail, insert.returning);
+            var printer: Printer = .{ .rules = self, .out = out, .flags = flags, .scope = scope, .varprefix = true };
+            if (flags.indent) {
+                printer.indent += indent_std;
+                try out.byte(' ');
+            }
+            try out.add("INSERT INTO ");
+            if (!target.visible) {
+                try printer.quote(target.schema);
+                try out.byte('.');
+            }
+            try printer.quote(target.name);
+            if (insert.alias) |alias| {
+                try out.add(" AS ");
+                try printer.quote(self.ident(alias).slice());
+            }
+            try out.add(" (");
+            for (columns[0..count], 0..) |column, index| {
+                if (index != 0) try out.add(", ");
+                try printer.quote(env.column(env.ptr, target, column).name);
+            }
+            try out.add(") ");
+            // The sub-select's OLD / NEW: the rule's entries, still named.
+            for (scope.rtes[0..scope.count]) |*rte| {
+                if (rte.kind == .old or rte.kind == .new) rte.rel_visible = true;
+            }
+            try self.printQuery(&printer, insert.query, scope, false, null, true, printer.indent);
             if (insert.conflict) |*conflict| try self.printConflict(&printer, &tail, conflict);
             try self.printReturning(&printer, &tail);
         }

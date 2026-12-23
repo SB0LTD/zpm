@@ -341,6 +341,8 @@ fn alterColumnType() !void {
     try run("CREATE VIEW wv AS SELECT a FROM w WHERE b > 0");
     try rejects("ALTER TABLE w ALTER COLUMN a TYPE BIGINT", error.UnsupportedStatement, "SELECT * FROM wv", "1");
     try rejects("ALTER TABLE w ALTER COLUMN b TYPE BIGINT", error.UnsupportedStatement, "SELECT * FROM wv", "1");
+    // PostgreSQL 18.7's text (create_view's tt14v, rangefuncs' usersview).
+    try rejectsSaying("ALTER TABLE w ALTER COLUMN a TYPE BIGINT", error.UnsupportedStatement, "cannot alter type of a column used by a view or rule", "rule _RETURN on view wv depends on column \"a\"", "SELECT * FROM wv", "1");
     try run("ALTER TABLE w ALTER COLUMN c TYPE TEXT USING c || 'c'");
     try expect("SELECT a, c FROM w", "1|3c");
     try sameState(&.{ "SELECT a, b, c, pg_typeof(c) FROM w", "SELECT * FROM wv" });
