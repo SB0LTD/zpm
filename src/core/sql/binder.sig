@@ -561,6 +561,19 @@ pub fn Binder(comptime config: types.Config) type {
             root.* = plan_id;
         }
 
+        /// checkNameSpaceConflicts for UPDATE ... FROM / DELETE ... USING:
+        /// the target's name may not name a FROM / USING item too, unless
+        /// both are unaliased relations that differ (42712).
+        fn targetNameConflict(context: *const Context, block: u16, scope: *const Scope) Error!void {
+            const q = &context.pool.queries[block];
+            const target = &scope.rels[0];
+            for (scope.rels[1..scope.rel_count], q.items[0..q.item_count]) |*rel, *item| {
+                if (rel.name.len == 0 or !types.same(rel.name.slice(), target.name.slice())) continue;
+                if (!target.aliased and item.alias == null and rel.table != null and target.table != null and context.family_target == null and rel.table.? != target.table.?) continue;
+                return fail(context, error.DuplicateAlias).message("table name \"{s}\" specified more than once", .{rel.name.slice()}).raise();
+            }
+        }
+
         /// The WITH list of WITH ... UPDATE / DELETE (B12 wave 7): its
         /// entries, visible to FROM / USING items and subqueries. A
         /// data-modifying entry there is 0A000 (not yet run on this path).
@@ -20495,15 +20508,52 @@ pub fn Binder(comptime config: types.Config) type {
             return @intCast(found);
         }
 
+        /// GROUP BY n: the n-th entry of the select list with its stars
+        /// expanded (findTargetlistEntrySQL92 over the expanded list).
+        fn groupPosition(context: *const Context, scope: *const Scope, q: *const Ast.Select, n: *const ast.Node) Error!u16 {
+            const wanted = n.integer;
+            var position: i64 = 0;
+            for (q.targets[0..q.count]) |*target| {
+                if (wanted < 1) break;
+                if (recordStar(context, target.expr)) return error.UnsupportedStatement;
+                if (!target.star) {
+                    position += 1;
+                    if (position == wanted) return cloneTree(context, target.expr);
+                    continue;
+                }
+                // `*` (no USING merge) or `rel.*`: each item's columns.
+                var only: ?usize = null;
+                if (target.expr != none) {
+                    const qualifier = toName(context, context.node(target.expr).qualifier);
+                    for (scope.rels[0..scope.rel_count], 0..) |*rel, index| if (types.same(rel.name.slice(), qualifier.slice())) {
+                        only = index;
+                        break;
+                    };
+                    if (only == null) return error.UnsupportedStatement;
+                } else if (scope.using_count != 0) return error.UnsupportedStatement;
+                for (scope.rels[0..scope.rel_count], 0..) |*rel, index| {
+                    if (only) |item| if (item != index) continue;
+                    for (0..relationWidth(context, rel)) |column| {
+                        const column_name = relationColumnName(context, rel, column);
+                        if (column_name.len != 0 and column_name[0] == 0) continue;
+                        if (rel.cte != no_cte) {
+                            const def = &plansOf(context).ctes[rel.cte];
+                            if (def.extras_pending and column >= def.user_columns) continue;
+                        }
+                        position += 1;
+                        if (position == wanted) return columnNode(context, scope, index, column);
+                    }
+                }
+            }
+            return failAt(context, error.InvalidColumnReference, n.text.start).message("GROUP BY position {d} is not in select list", .{n.integer}).raise();
+        }
+
         fn groupKey(context: *const Context, scope: *const Scope, q: *const Ast.Select, id: u16) Error!u16 {
             const n = context.node(id);
             try integerConstant(context, n, "GROUP BY");
             var key = id;
             if (n.kind == .int_literal) {
-                if (n.integer < 1 or n.integer > q.count) return failAt(context, error.InvalidColumnReference, n.text.start).message("GROUP BY position {d} is not in select list", .{n.integer}).raise();
-                const target = &q.targets[@intCast(n.integer - 1)];
-                for (q.targets[0..@intCast(n.integer)]) |*t| if (t.star) return error.UnsupportedStatement;
-                key = try cloneTree(context, target.expr);
+                key = try groupPosition(context, scope, q, n);
             } else if (n.kind == .column and n.qualifier.len == 0 and !n.star) {
                 const wanted = toName(context, n.name);
                 if (!inputHas(context, scope, wanted.slice())) {
@@ -25811,7 +25861,10 @@ pub fn Binder(comptime config: types.Config) type {
                     const out = &bound.update;
                     var with_env: CteEnv = .{};
                     scope.ctes = try bindDmlWith(context, update.with, &with_env);
-                    if (update.from != none) try bindSources(context, update.from, &scope, &out.from, &out.offsets);
+                    if (update.from != none) {
+                        try bindSources(context, update.from, &scope, &out.from, &out.offsets);
+                        try targetNameConflict(context, update.from, &scope);
+                    }
                     const items = context.pool.assignmentsOf(update.assignments);
                     var folded: std.StaticBitSet(config.columns) = .empty;
                     for (items, 0..) |*item, position| {
@@ -25878,7 +25931,10 @@ pub fn Binder(comptime config: types.Config) type {
                     const out = &bound.delete;
                     var with_env: CteEnv = .{};
                     scope.ctes = try bindDmlWith(context, delete.with, &with_env);
-                    if (delete.using != none) try bindSources(context, delete.using, &scope, &out.using, &out.offsets);
+                    if (delete.using != none) {
+                        try bindSources(context, delete.using, &scope, &out.using, &out.offsets);
+                        try targetNameConflict(context, delete.using, &scope);
+                    }
                     out.where = try withSecurity(context, &scope, try bindWhere(context, &scope, delete.where), delete.security);
                     out.current_of = delete.current_of;
                     if (delete.returning.output and out.using != none) return error.UnsupportedStatement;
@@ -31474,12 +31530,15 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 if (result.count == config.columns) return over(context, .columns, error.ColumnCapacity);
                 // FigureColname sees merge_action() before it becomes the
-                // action row's column.
-                result.names[result.count] = if (target.alias) |alias| toName(context, alias) else targetName(context, target.expr);
+                // action row's column; a sub-select is named after its
+                // column once bound.
+                const named_late = target.alias == null and holdsSubquery(context, target.expr);
+                if (!named_late) result.names[result.count] = if (target.alias) |alias| toName(context, alias) else targetName(context, target.expr);
                 mergeActionCalls(context, target.expr, @intCast(images + 2));
                 var merge_context = context.*;
                 merge_context.merge_action_scope = &scope;
                 try valueExpr(&merge_context, &scope, target.expr);
+                if (named_late) result.names[result.count] = targetName(context, target.expr);
                 result.targets[result.count] = target.expr;
                 result.types[result.count] = types.dataTypeOf(context.node(target.expr).ty);
                 result.typmods[result.count] = outputTypmod(context, target.expr);
@@ -31491,6 +31550,18 @@ pub fn Binder(comptime config: types.Config) type {
         /// column 0 of the action row, already bound (typeExprKind keeps a
         /// nameless typed column). Subqueries keep their own calls (they
         /// are not the RETURNING list).
+        /// Whether expression `id` (unbound) holds a sub-select.
+        fn holdsSubquery(context: *const Context, id: u16) bool {
+            if (id == none) return false;
+            const n = context.node(id);
+            if (n.kind == .scalar_subquery or n.kind == .exists_subquery or n.kind == .in_subquery) return true;
+            if (holdsSubquery(context, n.a) or holdsSubquery(context, n.c)) return true;
+            if (!listOwner(n.kind)) return holdsSubquery(context, n.b);
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) if (holdsSubquery(context, item)) return true;
+            return false;
+        }
+
         fn mergeActionCalls(context: *const Context, id: u16, relation: u8) void {
             if (id == none) return;
             const n = context.node(id);
