@@ -775,6 +775,12 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
                         while (fields.next()) |field| {
                             const array = field.oid == types.record_array_oid;
                             if (!array and types.typeFromOid(field.oid) != null) continue;
+                            // A user base type field (round 17): its base type
+                            // first (images hold no base types yet).
+                            if (types.baseFieldData(field.typmod) != null) {
+                                if (!emittedOid(db, emitted, .base_type, field.oid)) return false;
+                                continue;
+                            }
                             const oid: u32 = if (array) @intCast(@max(field.typmod, 0)) else field.oid;
                             // A field of a table's row type follows that table.
                             if (row_types.relationOfRowType(oid)) |relation| {
