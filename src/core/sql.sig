@@ -46140,11 +46140,15 @@ pub fn Database(comptime config: Config) type {
             const given: [*]const V.Cell = @ptrCast(@alignCast(args_ptr));
             if (index >= config.routines) return error.UndefinedFunction;
             var poly_local: RC.Routine = undefined;
+            const pending = self.poly_pending;
             const routine = self.hookRoutine(index, &poly_local);
             // A select-list call of a routine with several OUT parameters
             // takes each row as one record (round 15, plpgsql lane).
             if (defaulted & value_module.routine_record_rows != 0) {
                 const inputs = defaulted & ~value_module.routine_record_rows;
+                // The nested call resolves a polymorphic signature again
+                // (hookRoutine consumed the call's argument types).
+                self.poly_pending = pending;
                 if (routine.out_count <= 1) return routineHookRows(ptr, index, args_ptr, count, inputs, sink, emit);
                 const AsRecord = struct {
                     host: *Self,
