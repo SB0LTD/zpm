@@ -1850,11 +1850,19 @@ pub fn Ruleutils(comptime config: types.Config) type {
             var level = n.level;
             while (level > 0) : (level -= 1) level_scope = level_scope.parent orelse return error.UnsupportedStatement;
             if (n.star) return self.entryField(level_scope, n.relation, name, scratch);
-            const rte = &level_scope.rtes[n.relation];
+            // A join's column reads its input's (get_variable's walk).
+            var at: u8 = n.relation;
+            var column: usize = n.column;
+            while (level_scope.rtes[at].kind == .join) {
+                const source = (try self.joinSource(level_scope, at, column)) orelse return error.UnsupportedStatement;
+                at = source.rte;
+                column = source.column;
+            }
+            const rte = &level_scope.rtes[at];
             if (rte.kind != .query and rte.kind != .cte) return error.UnsupportedStatement;
             const block = self.outputBlock(rte.query);
             if (isValuesBlock(block)) return error.UnsupportedStatement;
-            const output = self.outputColumnExpr(block, n.column);
+            const output = self.outputColumnExpr(block, column);
             if (output == none) return error.UnsupportedStatement;
             const inner = self.node(output);
             if (inner.kind != .column or !inner.star or inner.level != 0) return error.UnsupportedStatement;
