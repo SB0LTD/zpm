@@ -1394,6 +1394,11 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 .coalesce => "coalesce",
                 .nullif => "nullif",
                 .exists_subquery => "exists",
+                // A_Indirection: the last field name.
+                .field_select => if (n.name.len != 0 and !n.star) blk: {
+                    scratch.* = self.ident(n.name);
+                    break :blk scratch.slice();
+                } else "?column?",
                 .aggregate => blk: {
                     scratch.* = self.ident(n.name);
                     break :blk scratch.slice();
@@ -1735,6 +1740,15 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     try setType(n, R.BOOL, -1);
                 },
                 .in_subquery => try self.quantifiedSublink(scope, id),
+                .field_select => {
+                    // `(record).field` (FieldSelect) over a whole row.
+                    if (n.star or n.boolean or n.name.len == 0) return error.UnsupportedStatement;
+                    try self.expr(scope, n.a);
+                    const wanted = self.ident(n.name);
+                    var scratch: Name = .{};
+                    const field = try self.recordField(scope, n.a, wanted.slice(), &scratch);
+                    try setType(n, field.oid, field.typmod);
+                },
                 else => return error.UnsupportedStatement,
             }
             if (n.collate_clause) _ = try self.collationRef(n);
@@ -1823,6 +1837,40 @@ pub fn Ruleutils(comptime config: types.Config) type {
             if (signature.args[1] != right) return error.UnsupportedStatement;
             try self.coerce(&n.a, signature.args[0], -1);
             try setType(n, R.BOOL, -1);
+        }
+
+        /// Field `name` of the record expression `id`: a whole-row Var's
+        /// entry column, or, through a subquery or CTE column whose output
+        /// is a whole-row Var, that entry's column (the record's tuple
+        /// descriptor, get_expr_result_tupdesc).
+        fn recordField(self: *Self, scope: *const Scope, id: u16, name: []const u8, scratch: *Name) Error!Column {
+            const n = self.node(id);
+            if (n.kind != .column) return error.UnsupportedStatement;
+            var level_scope = scope;
+            var level = n.level;
+            while (level > 0) : (level -= 1) level_scope = level_scope.parent orelse return error.UnsupportedStatement;
+            if (n.star) return self.entryField(level_scope, n.relation, name, scratch);
+            const rte = &level_scope.rtes[n.relation];
+            if (rte.kind != .query and rte.kind != .cte) return error.UnsupportedStatement;
+            const block = self.outputBlock(rte.query);
+            if (isValuesBlock(block)) return error.UnsupportedStatement;
+            const output = self.outputColumnExpr(block, n.column);
+            if (output == none) return error.UnsupportedStatement;
+            const inner = self.node(output);
+            if (inner.kind != .column or !inner.star or inner.level != 0) return error.UnsupportedStatement;
+            var inner_scope: Scope = .{};
+            try self.blockScope(block, null, true, &inner_scope);
+            if (inner.relation >= inner_scope.count) return error.UnsupportedStatement;
+            return self.entryField(&inner_scope, inner.relation, name, scratch);
+        }
+
+        fn entryField(self: *const Self, scope: *const Scope, at: u8, name: []const u8, scratch: *Name) Error!Column {
+            const width = try self.rteWidth(&scope.rtes[at]);
+            for (0..width) |column| {
+                const info = try self.columnOf(scope, at, column, scratch);
+                if (types.same(info.name, name)) return info;
+            }
+            return error.UnsupportedStatement;
         }
 
         /// IN (list): one item is `a = item`; several become
@@ -2804,6 +2852,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     .column, .param, .null_literal, .bool_literal, .int_literal, .text_literal, .decimal_literal => return true,
                     .function => return n.func != .array_any,
                     .at_zone => return true,
+                    .field_select => return true,
                     .coalesce, .nullif, .case_expr => return true,
                     .scalar_subquery => {},
                     .cast => {
@@ -3025,6 +3074,18 @@ pub fn Ruleutils(comptime config: types.Config) type {
                         }
                     },
                     .scalar_subquery, .exists_subquery, .in_subquery => try self.sublink(id),
+                    .field_select => {
+                        // The argument is parenthesized unless it is a
+                        // subscript or another FieldSelect.
+                        const arg = self.node(n.a);
+                        const parens = !(arg.kind == .field_select or (arg.kind == .function and arg.func == .array_subscript));
+                        if (parens) try self.out.byte('(');
+                        try self.expr(n.a, true);
+                        if (parens) try self.out.byte(')');
+                        try self.out.byte('.');
+                        const field = self.rules.ident(n.name);
+                        try self.quote(field.slice());
+                    },
                     // SetToDefault (an INSERT VALUES item).
                     .default_value => try self.add("DEFAULT"),
                     else => return error.UnsupportedStatement,
