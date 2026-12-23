@@ -4877,9 +4877,13 @@ pub fn Objects(comptime config: types.Config) type {
                     if (o.kind == .range_type) decodeRangeInfo(o.text[o.split..o.text_len]) != null else o.text_len - o.split == multirange_info_bytes,
                 // Round 4 (ddl lane): a shell or base type; the array name,
                 // then (once defined) the BaseInfo payload and DEFAULT text.
+                // A shell keeps its reserved array name with split 0 (it has
+                // no array type yet: createUserTypeIn's payload .none).
                 .base_type => has_name and o.owner != 0 and o.flags & ~base_type_defined == 0 and o.grant_flags == 0 and o.role_count == 0 and
-                    o.split != 0 and o.split <= config.name_bytes and o.text[0] == '_' and !types.same(o.name.slice(), o.arrayName()) and
-                    if (o.flags & base_type_defined != 0) decodeBaseInfo(o.text[o.split..o.text_len]) != null else o.text_len == o.split,
+                    o.text_len != 0 and o.text[0] == '_' and if (o.flags & base_type_defined != 0)
+                    o.split != 0 and o.split <= config.name_bytes and !types.same(o.name.slice(), o.arrayName()) and decodeBaseInfo(o.text[o.split..o.text_len]) != null
+                else
+                    o.split == 0 and o.text_len <= config.name_bytes and !types.same(o.name.slice(), o.textSlice()),
                 // Collations (wave 6): the payload a CREATE COLLATION stores.
                 .collation => has_name and o.owner != 0 and o.grant_flags == 0 and o.role_count == 0 and o.split == 0 and
                     collation_module.validPayload(o.flags, o.textSlice()),
@@ -4951,6 +4955,9 @@ pub fn Objects(comptime config: types.Config) type {
                 if (try cursor.int(u8) != 1) return error.UnsupportedLogVersion;
                 o.composite_field_count = try cursor.int(u16);
                 try validateCompositeFields(o.text[o.split..o.text_len], o.composite_field_count);
+            } else if (o.kind == .base_type) {
+                const array_name = if (o.split == 0) o.textSlice() else o.arrayName();
+                for (array_name) |byte| if (byte == 0) return error.InvalidChangeRecord;
             } else if (o.kind == .statistics) {
                 for (o.textSlice()[1..], o.textSlice()[0..o.text_len - 1]) |next, prior| {
                     if (next <= prior) return error.InvalidChangeRecord;
@@ -5221,7 +5228,7 @@ pub fn Objects(comptime config: types.Config) type {
 
             pub fn userTypeNameTaken(self: *const Overlay, namespace: u32, name: []const u8) bool {
                 for (&self.items) |*v| if (v.live and userType(v.kind) and v.target == namespace) {
-                    if (types.same(v.name.slice(), name) or types.same(v.array_name.slice(), name)) return true;
+                    if (types.same(v.name.slice(), name) or (v.array_name.len != 0 and types.same(v.array_name.slice(), name))) return true;
                 };
                 return false;
             }
@@ -5263,6 +5270,12 @@ pub fn Objects(comptime config: types.Config) type {
                 return oid > first_oid and !self.liveOid(.domain, oid) and self.liveOid(.domain, oid - 1);
             }
 
+            /// A live base type or shell type, or a defined base type's
+            /// array type (round 16: routines over base types replay).
+            pub fn baseTypeLive(self: *const Overlay, oid: u32) bool {
+                return self.liveOid(.base_type, oid) or (oid > first_oid and self.liveOid(.base_type, oid - 1));
+            }
+
             /// A live enum type (domains lane: enum table columns).
             pub fn enumLive(self: *const Overlay, oid: u32) bool {
                 return self.liveOid(.enum_type, oid);
@@ -5283,8 +5296,9 @@ pub fn Objects(comptime config: types.Config) type {
                 if (width != 0) {
                     if (o.oid < first_oid or o.oid > 0xffffffff - width or ctx.objectOidTaken(o.oid, width)) return error.ChangeRecordConflict;
                 }
-                if (userType(o.kind) and (self.userTypeNameTaken(o.target, o.name.slice()) or self.userTypeNameTaken(o.target, o.arrayName()) or
-                    ctx.objectRelationNameTaken(o.target, o.name.slice()) or ctx.objectRelationNameTaken(o.target, o.arrayName()))) return error.ChangeRecordConflict;
+                // A shell type has no array type yet (empty array name).
+                if (userType(o.kind) and (self.userTypeNameTaken(o.target, o.name.slice()) or ctx.objectRelationNameTaken(o.target, o.name.slice()) or
+                    (o.arrayName().len != 0 and (self.userTypeNameTaken(o.target, o.arrayName()) or ctx.objectRelationNameTaken(o.target, o.arrayName()))))) return error.ChangeRecordConflict;
                 if (o.kind == .composite_type and ctx.objectSequenceNameTaken(o.target, o.name.slice())) return error.ChangeRecordConflict;
                 // Composite fields name live composite or row types (records lane).
                 if (o.kind == .composite_type) {

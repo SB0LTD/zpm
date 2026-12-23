@@ -1232,6 +1232,10 @@ pub fn Binder(comptime config: types.Config) type {
             /// Variables of the running routine (parameters, PL/pgSQL
             /// variables, NEW/OLD): names that no column binds read them.
             variables: ?*const RoutineVariables = null,
+            /// contain_mutable_functions_after_planning (partition keys,
+            /// round 16): a call of an inlinable SQL function counts by its
+            /// inlined body (immutableExpression).
+            inline_mutability: bool = false,
             /// UPDATE / DELETE through an inheritance parent or partitioned
             /// table (ddl-dml, wave 4): the member table this binding
             /// targets instead of the named one, which keeps naming it.
@@ -5961,6 +5965,47 @@ pub fn Binder(comptime config: types.Config) type {
             return routine.live and routine.stamp.visible(context.snapshot) and routine.volatility == 'i';
         }
 
+        /// inline_function then contain_mutable_functions: a SQL function
+        /// (not SECURITY DEFINER, STRICT or set-returning) whose body is a
+        /// single `SELECT expression` counts as immutable when that
+        /// expression is, its parameters standing for the arguments.
+        fn inlinedImmutable(context: *const Context, n: *const ast.Node) bool {
+            if (n.func != .routine) return false;
+            const routines = context.routines orelse return false;
+            if (n.integer < 0 or n.integer >= routines.routines.len) return false;
+            const routine = &routines.routines[@intCast(n.integer)];
+            if (!routine.live or !routine.stamp.visible(context.snapshot)) return false;
+            if (routine.language != 0 or routine.sql_form != 0 or routine.retset or routine.security_definer or routine.strict or routine.out_count != 0) return false;
+            const body = routine.body.slice();
+            var start: usize = 0;
+            while (start < body.len and std.ascii.isWhitespace(body[start])) start += 1;
+            if (body.len - start < 7 or !std.ascii.eqlIgnoreCase(body[start..][0..6], "select") or !std.ascii.isWhitespace(body[start + 6])) return false;
+            start += 6;
+            var end = body.len;
+            while (end > start and (std.ascii.isWhitespace(body[end - 1]) or body[end - 1] == ';')) end -= 1;
+            if (end <= start) return false;
+            const low = context.pool.len;
+            const id = P.parseExpressionAt(body, start, end, context.pool) catch return false;
+            var variables: RoutineVariables = .{};
+            for (0..routine.arg_count) |input| {
+                if (variables.count == variables.items.len) return false;
+                const typed = routineValueType(context, routine.arg_oids[input], routine.arg_typmods[input]) orelse return false;
+                variables.items[variables.count] = .{ .name = routine.arg_names[input], .ty = typed.ty, .typmod = typed.typmod, .domain = typed.domain };
+                variables.count += 1;
+            }
+            variables.parameters = variables.count;
+            variables.routine_name = routine.name;
+            // The body's own nodes see the parameters (RoutineVariables).
+            variables.node_low = low;
+            variables.node_high = context.pool.len;
+            var inner = context.*;
+            inner.source = body;
+            inner.variables = &variables;
+            const empty: Scope = .{};
+            typeExpr(&inner, &empty, id) catch return false;
+            return immutableExpression(&inner, id, false);
+        }
+
         fn framePlanRepeatable(context:*const Context,id:u16,seen:*[config.subqueries]bool) bool {
             if(id==none) return true;
             const plans=plansOf(context);if(id>=plans.len) return false;
@@ -9432,9 +9477,13 @@ pub fn Binder(comptime config: types.Config) type {
                     // its path (jspIsMutable) and its operands.
                     .json_query_function => if (jsonPathMutable(context, n)) return false,
                     .json_table_passing, .json_table_column => {},
+                    // A routine parameter is a Param, no function call
+                    // (an inlined SQL body's arguments; round 16).
+                    .routine_param => {},
                     // A user routine counts when declared IMMUTABLE
                     // (contain_mutable_functions reads provolatile).
-                    else => if (!ast.immutableFunction(n.func) and !immutableRoutine(context, n)) return false,
+                    else => if (!ast.immutableFunction(n.func) and !immutableRoutine(context, n) and
+                        !(context.inline_mutability and inlinedImmutable(context, n))) return false,
                 },
                 .text_literal => if (n.ty == .regproc) return false,
                 .cast => {
@@ -13469,15 +13518,6 @@ pub fn Binder(comptime config: types.Config) type {
             return index;
         }
 
-        /// An identity or serial column (a sequence the table owns).
-        fn ownsSequence(entry: *const S.Table) bool {
-            for (entry.columns[0..entry.column_count]) |*column| {
-                if (column.default_kind == .identity_always or column.default_kind == .identity_by_default) return true;
-                if (column.default_kind == .default and std.mem.indexOf(u8, column.expression.slice(), "nextval(") != null) return true;
-            }
-            return false;
-        }
-
         /// A DML target: a table (or a partitioned table for INSERT);
         /// materialized views are 42809, views 0A000.
         fn writableTable(context: *const Context, index: usize, routed: bool) Error!usize {
@@ -13583,6 +13623,7 @@ pub fn Binder(comptime config: types.Config) type {
                 try generatedSubqueries(&sub, id);
                 const scope = tableScope(&sub, table);
                 try typeExpr(&sub, &scope, id);
+                sub.inline_mutability = true;
                 if (!immutableExpression(&sub, id, false)) return fail(context, error.InvalidObjectDefinition)
                     .message("functions in partition key expression must be marked IMMUTABLE", .{}).raise();
                 sources[count] = part;
@@ -25030,7 +25071,29 @@ pub fn Binder(comptime config: types.Config) type {
                     if (create.inherits != null) try bindInherits(context, create, out);
                     try bindNotNullElements(context, create, out);
                     try noInheritOnPartitioned(context, create, table_name.slice());
+                    // LIKE into a partitioned table: a copied NO INHERIT
+                    // NOT NULL (transformTableLikeClause, 0A000) or CHECK
+                    // (AddRelationNewConstraints, 42P16) is refused.
+                    if (create.like != null and create.partition_by != .none) {
+                        for (out.columns[0..out.count]) |*column| if (column.not_null and column.not_null_no_inherit)
+                            return fail(context, error.UnsupportedStatement).message("not-null constraints on partitioned tables cannot be NO INHERIT", .{}).raise();
+                        for (out.constraints[0..out.constraint_count]) |*constraint| if (constraint.kind == .check and constraint.no_inherit)
+                            return fail(context, error.InvalidTableDefinition).message("cannot add NO INHERIT constraint to partitioned table \"{s}\"", .{table_name.slice()}).raise();
+                    }
                     try bindTableConstraints(context, create.constraints[0..create.constraint_count], &createDraft(out), false);
+                    // AddRelationNotNullConstraints: a PRIMARY KEY's NOT NULL
+                    // is a local constraint under the child's own name,
+                    // merged with the inherited one (conislocal, coninhcount).
+                    if (create.inherits != null) for (create.constraints[0..create.constraint_count]) |*definition| {
+                        if (definition.kind != .primary) continue;
+                        for (context.pool.namesOf(definition.columns)) |ident| {
+                            const at = definitionColumn(out.columns[0..out.count], toName(context, ident).slice()) orelse continue;
+                            const column = &out.columns[at];
+                            if (!column.not_null_state.inherited_only) continue;
+                            column.not_null_state.inherited_only = false;
+                            column.not_null_name = .{};
+                        }
+                    };
                     // A new table's NOT NULL constraints are valid (LIKE and
                     // inheritance copy NOT VALID ones as valid).
                     for (out.columns[0..out.count]) |*column| column.not_null_state.invalid = false;
@@ -26831,8 +26894,8 @@ pub fn Binder(comptime config: types.Config) type {
             if (kind == 'v') return bindAlterView(context, alter, index, bound);
             for (context.pool.actionsOf(alter.actions)) |*action| switch (action.*) {
                 // AlterTableNamespace moves the table's owned sequences
-                // too: a table that owns one stays outside the subset.
-                .set_schema => |ident| if (kind != 'r' or ownsSequence(&context.tables[index]) or context.tables[index].parent != 0 or hasChildren(context, context.tables[index].oid)) {
+                // too (Database.moveOwnedSequences, round 16).
+                .set_schema => |ident| if (kind != 'r' or context.tables[index].parent != 0 or hasChildren(context, context.tables[index].oid)) {
                     // The table's own schema: nothing moves (a no-op).
                     const same = if (specifiedNamespace(context, ident)) |target| target == context.tables[index].namespace else |_| false;
                     if (kind != 'r' or !same) return error.UnsupportedStatement;
@@ -26850,6 +26913,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (partitionKeyUses(context, keyed, column))
                     return fail(context, error.InvalidTableDefinition).message("cannot drop column \"{s}\" because it is part of the partition key of relation \"{s}\"", .{ name.slice(), keyed.name.slice() }).raise();
             };
+            if (kind == 'p' and alter.only and context.family_target == null) try onlyPrimaryChildren(context, alter, index);
             if (kind != 'r' and !(kind == 'p' and type_only)) return error.WrongObjectType;
             const entry = &context.tables[index];
             if (entry.relkind != 'r' and !(entry.relkind == 'p' and type_only)) return error.WrongObjectType;
@@ -27371,6 +27435,19 @@ pub fn Binder(comptime config: types.Config) type {
                             for (context.pool.namesOf(definition.columns)) |ident| {
                                 const position = alterColumn(out, toName(context, ident).slice()) orelse continue;
                                 try setNotNull(context, false, &context.tables[found.slot], out, position, null, false, false, .set);
+                            }
+                            // PRIMARY KEY USING INDEX: the root index's key
+                            // columns (round 16, constraints cnn_uq).
+                            if (definition.usingIndex(context.pool)) |ident| {
+                                const root = &context.tables[found.slot];
+                                const index_name = toName(context, ident);
+                                for (root.indexes[0..root.index_count]) |*root_index| if (types.same(root_index.name.slice(), index_name.slice())) {
+                                    for (root_index.keyColumns()) |column| {
+                                        const position = alterColumn(out, root.columns[column].name.slice()) orelse continue;
+                                        try setNotNull(context, false, root, out, position, null, false, false, .set);
+                                    }
+                                    break;
+                                };
                             }
                         }
                         // A partitioned table's key: each partition attaches
@@ -28848,7 +28925,14 @@ pub fn Binder(comptime config: types.Config) type {
             try attachIndexes(context, parent, out);
             out.extras.parent = parent.oid;
             out.extras.partition.setBound(&bound);
-            for (out.columns[0..out.count]) |*column| column.inherited = true;
+            for (out.columns[0..out.count]) |*column| {
+                column.inherited = true;
+                // MergeConstraintsIntoExisting: the partition's NOT NULL
+                // matching the parent's is no longer local.
+                if (column.not_null) if (findColumnIndex(parent, column.name.slice())) |at| {
+                    if (parent.columns[at].not_null and !parent.columns[at].not_null_no_inherit) column.not_null_state.inherited_only = true;
+                };
+            }
             // MergeConstraintsIntoExisting: a partition's merged CHECK is
             // no longer local (conislocal false).
             for (out.constraints[0..out.constraint_count]) |*own| {
@@ -29090,6 +29174,42 @@ pub fn Binder(comptime config: types.Config) type {
             column.not_null_name = if (given) |name| childNotNullName(out.name, column.name, name) else .{};
         }
 
+        /// ATPrepAddPrimaryKey for ALTER TABLE ONLY ... ADD PRIMARY KEY: a
+        /// key column the table has no NOT NULL for must have a compatible
+        /// one in every child (verifyNotNullPKCompatible, 55000).
+        fn onlyPrimaryChildren(context: *const Context, alter: anytype, index: usize) Error!void {
+            const table = &context.tables[index];
+            for (context.pool.actionsOf(alter.actions)) |*action| {
+                if (action.* != .add_constraint) continue;
+                const definition = &alter.constraints[action.add_constraint];
+                if (definition.kind != .primary or definition.usingIndex(context.pool) != null) continue;
+                for (context.pool.namesOf(definition.columns)) |ident| {
+                    const name = toName(context, ident);
+                    if (findColumnIndex(table, name.slice())) |at| if (table.columns[at].not_null) {
+                        try notNullPrimaryCompatible(context, table, &table.columns[at]);
+                        continue;
+                    };
+                    var slots: [K.relation_rows]usize = undefined;
+                    const count = visibleTables(context, &slots);
+                    for (slots[0..count]) |slot| {
+                        const child = &context.tables[slot];
+                        if (!S.inheritsFrom(child, table.oid)) continue;
+                        const at = findColumnIndex(child, name.slice()) orelse continue;
+                        if (child.columns[at].not_null) try notNullPrimaryCompatible(context, child, &child.columns[at]);
+                    }
+                }
+            }
+        }
+
+        fn notNullPrimaryCompatible(context: *const Context, table: *const S.Table, column: *const V.Column) Error!void {
+            if (column.not_null_no_inherit) return fail(context, error.ObjectNotInPrerequisiteState).message("cannot create primary key on column \"{s}\"", .{column.name.slice()})
+                .detail("The constraint \"{s}\" on column \"{s}\" of table \"{s}\", marked {s}, is incompatible with a primary key.", .{ notNullName(table.name, column).slice(), column.name.slice(), table.name.slice(), "NO INHERIT" })
+                .hint("You might need to make the existing constraint inheritable using {s}.", .{"ALTER TABLE ... ALTER CONSTRAINT ... INHERIT"}).raise();
+            if (column.not_null_state.invalid) return fail(context, error.ObjectNotInPrerequisiteState).message("cannot create primary key on column \"{s}\"", .{column.name.slice()})
+                .detail("The constraint \"{s}\" on column \"{s}\" of table \"{s}\", marked {s}, is incompatible with a primary key.", .{ notNullName(table.name, column).slice(), column.name.slice(), table.name.slice(), "NOT VALID" })
+                .hint("You might need to validate it using {s}.", .{"ALTER TABLE ... VALIDATE CONSTRAINT"}).raise();
+        }
+
         /// ConstraintNameIsUsed over a table being altered: its constraints,
         /// its primary key and its columns' NOT NULL constraints.
         fn alterConstraintNameUsed(out: *const AlterTable, name: []const u8) bool {
@@ -29309,7 +29429,12 @@ pub fn Binder(comptime config: types.Config) type {
             alterOfInto(context, index, .alter_table, out);
             out.extras.parent = 0;
             out.extras.partition.clearBound();
-            for (out.columns[0..out.count]) |*column| column.inherited = false;
+            // RemoveInheritance: inherited columns and NOT NULL
+            // constraints become local.
+            for (out.columns[0..out.count]) |*column| {
+                column.inherited = false;
+                column.not_null_state.inherited_only = false;
+            }
             // Detaching removes the identity property the partitioned
             // table gave (ATExecDetachPartition; round 13, ddl lane).
             for (out.columns[0..out.count]) |*column| switch (column.default_kind) {
@@ -30787,7 +30912,7 @@ pub fn Binder(comptime config: types.Config) type {
                                 if (context.node(item).kind == .default_value) {
                                     bound.values[column] = item;
                                 } else {
-                                    if (!try explicitValue(context, &entry.columns[column], .none)) {
+                                    if (!try explicitValue(context, &entry.columns[column], when.overriding)) {
                                         bound.values[column] = none;
                                     } else {
                                         try typeExpr(context, when_scope, item);
@@ -31290,7 +31415,9 @@ pub fn Binder(comptime config: types.Config) type {
             // that folds to a constant.
             const empty: Scope = .{};
             typeExpr(context, &empty, id) catch {};
-            if (!immutableExpression(context, id, false)) return fail(context, error.InvalidObjectDefinition)
+            var after_planning = context.*;
+            after_planning.inline_mutability = true;
+            if (!immutableExpression(&after_planning, id, false)) return fail(context, error.InvalidObjectDefinition)
                 .message("functions in partition key expression must be marked IMMUTABLE", .{}).raise();
             return fail(context, error.InvalidObjectDefinition).message("cannot use constant expression as partition key", .{}).raise();
         }
@@ -31317,7 +31444,7 @@ pub fn Binder(comptime config: types.Config) type {
             // A built-in aggregate parses as a call (bound later).
             if (n.kind == .function and n.name.len != 0 and P.builtinAggregateName(toName(context, n.name).slice()))
                 return fail(context, error.GroupingError).message("aggregate functions are not allowed in partition key expressions", .{}).raise();
-            if (n.kind == .function and n.name.len != 0 and setReturningName(toName(context, n.name).slice()))
+            if (n.kind == .function and n.name.len != 0 and (setReturningName(toName(context, n.name).slice()) or userSetReturning(context, toName(context, n.name).slice())))
                 return fail(context, error.UnsupportedStatement).message("set-returning functions are not allowed in partition key expressions", .{}).raise();
             var reads = try partitionExpressionWalk(context, n.a, start);
             reads = (try partitionExpressionWalk(context, n.c, start)) or reads;
@@ -31326,6 +31453,19 @@ pub fn Binder(comptime config: types.Config) type {
                 while (item != none) : (item = context.node(item).next) reads = (try partitionExpressionWalk(context, item, start)) or reads;
             } else reads = (try partitionExpressionWalk(context, n.b, start)) or reads;
             return reads;
+        }
+
+        /// A visible user function of that name returning SETOF (every
+        /// candidate of the name does: a call of it is set-returning).
+        fn userSetReturning(context: *const Context, name: []const u8) bool {
+            const routines = context.routines orelse return false;
+            var found = false;
+            for (&routines.routines) |*routine| {
+                if (!routine.live or !routine.stamp.visible(context.snapshot) or !types.same(routine.name.slice(), name)) continue;
+                if (!routine.retset) return false;
+                found = true;
+            }
+            return found;
         }
 
         fn setReturningName(name: []const u8) bool {

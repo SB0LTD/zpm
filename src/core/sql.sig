@@ -15724,6 +15724,22 @@ pub fn Database(comptime config: Config) type {
                     },
                     .table => {
                         const table = &self.tables[at];
+                        // A partition key column's dependency is the table's
+                        // (StorePartitionKey's internal dependency).
+                        const keyed = for (table.columns[0..table.column_count], 0..) |*column, position| {
+                            if (columnTypeOid(column) == oid and partitionKeyColumn(table, position)) break true;
+                        } else false;
+                        if (keyed) {
+                            switch (mode) {
+                                .cascade => self.noteCascade("{f}", .{self.relationLabel(table)}),
+                                .restrict => {
+                                    if (lines.* != 0) self.messages.append(.detail, "\n");
+                                    self.messages.appendPrint(.detail, "{f} depends on type {s}", .{ self.relationLabel(table), type_name });
+                                },
+                            }
+                            lines.* += 1;
+                            continue;
+                        }
                         var position = table.column_count;
                         while (position > 0) {
                             position -= 1;
@@ -15894,6 +15910,34 @@ pub fn Database(comptime config: Config) type {
             return count;
         }
 
+        /// Whether column `position` of a partitioned table is a partition
+        /// key column or is read by a key expression.
+        fn partitionKeyColumn(table: *const S.Table, position: usize) bool {
+            if (table.relkind != 'p') return false;
+            for (table.partition.keyColumns()) |key| if (key == position) return true;
+            const name = table.columns[position].name.slice();
+            const text = table.partition.expressions.slice();
+            var at: usize = 0;
+            while (indexOfIgnoreCaseFrom(text, at, name)) |found| : (at = found + 1) {
+                const before = found == 0 or !(std.ascii.isAlphanumeric(text[found - 1]) or text[found - 1] == '_');
+                const end = found + name.len;
+                const after = end >= text.len or !(std.ascii.isAlphanumeric(text[end]) or text[end] == '_' or text[end] == '(');
+                if (before and after) return true;
+            }
+            return false;
+        }
+
+        /// The first case-insensitive occurrence of `needle` in `text` at or
+        /// after `start`.
+        fn indexOfIgnoreCaseFrom(text: []const u8, start: usize, needle: []const u8) ?usize {
+            if (needle.len == 0 or needle.len > text.len) return null;
+            var at = start;
+            while (at + needle.len <= text.len) : (at += 1) {
+                if (std.ascii.eqlIgnoreCase(text[at..][0..needle.len], needle)) return at;
+            }
+            return null;
+        }
+
         /// Whether the table has a row visible to the latest snapshot.
         fn tableHasRows(self: *const Self, table: *const S.Table, snap: Snapshot) bool {
             var latest = snap;
@@ -15983,12 +16027,17 @@ pub fn Database(comptime config: Config) type {
                 var text: [3 * 2 * (config.name_bytes + 1) + 64]u8 = undefined;
                 var len: usize = 0;
                 var writer: CO.Appender = .{ .out = &text, .len = &len };
-                try writer.add("ALTER TABLE ");
+                // A partition key column is internal to its partitioned
+                // table (StorePartitionKey): the table goes.
+                const whole = partitionKeyColumn(table, found.column);
+                try writer.add(if (whole) "DROP TABLE " else "ALTER TABLE ");
                 try writer.quoted(self.namespaceName(table.namespace));
                 try writer.add(".");
                 try writer.quoted(table.name.slice());
-                try writer.add(" DROP COLUMN ");
-                try writer.quoted(table.columns[found.column].name.slice());
+                if (!whole) {
+                    try writer.add(" DROP COLUMN ");
+                    try writer.quoted(table.columns[found.column].name.slice());
+                }
                 try writer.add(" CASCADE");
                 const statement_snap = self.routineSnapshot(slot, true);
                 var parsed = try P.parse(text[0..len], self.workspace.pool(), .standard);
@@ -26962,8 +27011,61 @@ pub fn Database(comptime config: Config) type {
         /// new name; a relation or composite type of that name in the
         /// sequence's schema is 42P07.
         fn alterSequenceNamed(self: *Self, slot: u16, index: usize, options: sequence_module.Options, ownership: ?sequence_module.Ownership, rename: ?Name, snap: Snapshot) Error!void {
+            return self.alterSequenceIn(slot, index, options, ownership, rename, null, snap);
+        }
+
+        /// AlterTableNamespace / AlterSeqNamespaces: the sequences a table
+        /// owns move to its new schema with it (round 16, ddl lane; logged
+        /// as op 167 after each sequence's op 14).
+        fn moveOwnedSequences(self: *Self, slot: u16, table_oid: u32, namespace: u32, snap: Snapshot) Error!void {
+            for (0..self.seqs.len) |index| {
+                const seq = &self.seqs[index];
+                if (!seq.live or seq.owner != table_oid or seq.dead_csn != 0 or seq.namespace == namespace) continue;
+                if (seq.pending_create and seq.creator != slot) continue;
+                if (seq.pending_drop and seq.creator == slot) continue;
+                try self.alterSequenceIn(slot, index, .{}, null, null, namespace, snap);
+            }
+        }
+
+        /// SET SCHEMA: a column default nextval('old_schema.seq'::regclass)
+        /// of a sequence the table owns names the sequence's new schema
+        /// (PostgreSQL's default holds the sequence OID; here its text).
+        fn requalifySerialDefaults(self: *Self, table: *S.Table, old_namespace: u32) Error!void {
+            for (&self.seqs) |*seq| {
+                if (!seq.live or seq.owner != table.oid or seq.dead_csn != 0 or seq.namespace != table.namespace) continue;
+                if (seq.owner_column >= table.column_count) continue;
+                const column = &table.columns[seq.owner_column];
+                if (column.default_kind != .default) continue;
+                const old_text = try B.serialDefault(self.serialQualifier(old_namespace), seq.name);
+                if (!std.mem.eql(u8, column.expression.slice(), old_text.slice())) continue;
+                column.expression = try B.serialDefault(self.serialQualifier(table.namespace), seq.name);
+            }
+        }
+
+        /// The schema a serial default spells (none for public).
+        fn serialQualifier(self: *const Self, namespace: u32) ?[]const u8 {
+            if (namespace == catalog_module.public_namespace or self.temporaryNamespace(namespace)) return null;
+            return self.namespaceName(namespace);
+        }
+
+        /// alterSequenceNamed, optionally into another schema (`namespace`):
+        /// a relation or composite type of its name there is 42P07.
+        fn alterSequenceIn(self: *Self, slot: u16, index: usize, options: sequence_module.Options, ownership: ?sequence_module.Ownership, rename: ?Name, namespace: ?u32, snap: Snapshot) Error!void {
             const tx = &self.txs[slot];
             const seq = &self.seqs[index];
+            if (namespace) |to_namespace| {
+                if (self.catalog.creatorIn(to_namespace, seq.name.slice(), snap)) |other| {
+                    var waits: L.Set = .{};
+                    waits.add(other);
+                    tx.fresh = tx.write_len == tx.subs[tx.sub_len - 1].write_start;
+                    return self.park(slot, waits);
+                }
+                var latest = snap;
+                latest.csn = self.csn;
+                latest.cid +%= 1;
+                if (self.catalog.findIn(to_namespace, seq.name.slice(), latest) != null or self.catalog_objects.byName(.composite_type, to_namespace, seq.name.slice(), latest) != null)
+                    return self.raiseWith(error.TableExists).message("relation \"{s}\" already exists in schema \"{s}\"", .{ seq.name.slice(), self.namespaceName(to_namespace) }).raise();
+            }
             if (seq.pending_drop and seq.creator != slot) {
                 var waits: L.Set = .{};
                 waits.add(seq.creator);
@@ -27034,6 +27136,7 @@ pub fn Database(comptime config: Config) type {
             copy.* = seq.*;
             copy.spec = altered.spec;
             if (rename) |name| copy.name = name;
+            if (namespace) |to_namespace| copy.namespace = to_namespace;
             if (ownership) |dependency| {
                 copy.owner = dependency.table;
                 copy.owner_column = @intCast(dependency.column);
@@ -30118,7 +30221,11 @@ pub fn Database(comptime config: Config) type {
                     const seq = &self.seqs[found.slot];
                     switch (view) {
                         .pg_class => try classRow(sink, seq.oid, seq.name.slice(), seq.namespace, 'S', 3,
-                            .{ .owner = self.sequenceOwner(found.slot, snapshot), .acl = if (include_class_acl) try self.aclCell(.sequence_acl, seq.oid, self.sequenceOwner(found.slot, snapshot), snapshot, sink.valueBytes()) else .null_value, .temporary = self.temporaryNamespace(seq.namespace) }),
+                            .{ .owner = self.sequenceOwner(found.slot, snapshot), .acl = if (include_class_acl) try self.aclCell(.sequence_acl, seq.oid, self.sequenceOwner(found.slot, snapshot), snapshot, sink.valueBytes()) else .null_value, .temporary = self.temporaryNamespace(seq.namespace),
+                                // An identity or serial sequence follows its
+                                // table's persistence (CREATE UNLOGGED TABLE,
+                                // ALTER TABLE SET [UN]LOGGED; round 16).
+                                .unlogged = seq.owner != 0 and self.unloggedTable(seq.owner) }),
                         .pg_sequence => try sink.add(&.{ intCell(seq.oid), intCell(seq.spec.type_oid), intCell(seq.spec.start), intCell(seq.spec.increment), intCell(seq.spec.max), intCell(seq.spec.min), intCell(seq.spec.cache), boolCell(seq.spec.cycle) }),
                         else => {},
                     }
@@ -31067,7 +31174,16 @@ pub fn Database(comptime config: Config) type {
         /// coninhcount of a NOT NULL constraint: parents with the column
         /// NOT NULL (inheritably).
         fn inheritedNotNullCount(self: *const Self, table: *const S.Table, name: []const u8, snapshot: Snapshot) u16 {
-            if (table.partition.bound != .none) return @intFromBool(table.parent != 0);
+            // A partition's comes from its one parent, while that
+            // column is NOT NULL there (ONLY DROP NOT NULL leaves it local).
+            if (table.partition.bound != .none) {
+                const slot = self.visibleTableSlot(table.parent, snapshot) orelse return 0;
+                const parent = &self.tables[slot];
+                for (parent.columns[0..parent.column_count]) |*column| {
+                    if (types.same(column.name.slice(), name)) return @intFromBool(column.not_null);
+                }
+                return 0;
+            }
             var parents: [1 + S.more_parent_capacity]u32 = undefined;
             var count: u16 = 0;
             for (S.parentsOf(table, &parents)) |oid| {
@@ -34074,6 +34190,8 @@ pub fn Database(comptime config: Config) type {
             if (alter.partition_parent) |parent| try self.lockTable(slot, parent, if (alter.attach) .share_update_exclusive else .access_exclusive);
             try self.lockTable(slot, alter.table, .access_exclusive);
             if (alter.partition_default) |default| try self.lockTable(slot, default, .access_exclusive);
+            // AlterTableNamespace: owned sequences go along (AlterSeqNamespaces).
+            if (alter.namespace) |to_namespace| if (to_namespace != source.namespace) try self.moveOwnedSequences(slot, source.oid, to_namespace, snap);
             // Views using a dropped or retyped column, and foreign keys of
             // other tables referencing a dropped column (ddl-alter, wave 5).
             try self.alterTriggerColumns(slot, alter, snap);
@@ -34150,6 +34268,7 @@ pub fn Database(comptime config: Config) type {
             try S.prepareTypedRows(copy, alter.columns[0..alter.count], alter.extras.query.len);
             S.reset(copy, source.oid, alter.name, alter.columns[0..alter.count]);
             copy.namespace = alter.namespace orelse source.namespace;
+            if (copy.namespace != source.namespace) try self.requalifySerialDefaults(copy, source.namespace);
             S.setConstraints(copy, alter.constraints[0..alter.constraint_count]);
             // Foreign keys reference tables of the same persistence (42P16, F531).
             try self.checkReferencePersistence(copy.constraints[0..copy.constraint_count], copy.oid, self.temporaryNamespace(copy.namespace));
@@ -38994,6 +39113,7 @@ pub fn Database(comptime config: Config) type {
                         const ownership_changed = seq.owner != previous.owner or seq.owner_column != previous.owner_column;
                         try C.encodeAlterSequence(writer, seq, ownership_changed);
                         if (!std.mem.eql(u8, seq.name.slice(), previous.name.slice())) try C.encodeRenameSequence(writer, seq.oid, seq.name.slice());
+                        if (seq.namespace != previous.namespace) try C.encodeSequenceSchema(writer, seq.oid, seq.namespace);
                     },
                     .create_schema => try C.encodeCreateSchema(writer, &self.schemas[entry.table]),
                     .drop_schema => try C.encodeDropSchema(writer, self.schemas[entry.table].oid),
@@ -45822,6 +45942,13 @@ pub fn Database(comptime config: Config) type {
                 return self.raiseWith(error.WrongObjectType).message("{s} is an aggregate function", .{self.procedureTextSpaced(routine, &text)}).hint("Use DROP AGGREGATE to drop aggregate functions.", .{}).raise();
             }
             if (!self.ownsRoutine(routine, snap)) return self.routineOwnerDenied(routine);
+            // A partitioned table whose key calls it (the key expression's
+            // 'n' dependency; round 16): RESTRICT only.
+            if (!drop.cascade) if (self.partitionKeyCaller(routine, snap)) |table| {
+                var text: [2 * type_text_bytes]u8 = undefined;
+                return self.raiseWith(error.DependentObjects).message("cannot drop function {s} because other objects depend on it", .{self.procedureText(routine, &text)})
+                    .detail("table {s} depends on function {s}", .{ table, self.procedureText(routine, &text) }).hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
+            };
             try self.dropRoutineOperators(slot, routine, drop.cascade, snap);
             try self.routineBaseTypes(routine, drop.cascade, snap);
             for (self.objects.triggers[0..self.objects.triggers_end], 0..) |*trigger, position| {
@@ -45859,6 +45986,28 @@ pub fn Database(comptime config: Config) type {
                 try self.dropObjectGone(slot, .routine, position, snap);
             }
             try self.dropObjectGone(slot, .routine, index, snap);
+        }
+
+        /// The name of a visible partitioned table whose partition key
+        /// expressions call `routine` by name, or null.
+        fn partitionKeyCaller(self: *const Self, routine: *const RC.Routine, snap: Snapshot) ?[]const u8 {
+            const name = routine.name.slice();
+            var visible: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(snap, &visible);
+            for (visible[0..count]) |relation| {
+                if (relation.kind == 'S') continue;
+                const table = &self.tables[relation.slot];
+                if (table.relkind != 'p') continue;
+                const text = table.partition.expressions.slice();
+                var at: usize = 0;
+                while (indexOfIgnoreCaseFrom(text, at, name)) |found| : (at = found + 1) {
+                    const before_ok = found == 0 or !(std.ascii.isAlphanumeric(text[found - 1]) or text[found - 1] == '_' or text[found - 1] == '.' or text[found - 1] == '"');
+                    var after = found + name.len;
+                    while (after < text.len and text[after] == ' ') after += 1;
+                    if (before_ok and after < text.len and text[after] == '(') return table.name.slice();
+                }
+            }
+            return null;
         }
 
         /// A routine argument value and its type (an untyped literal stays
@@ -47746,7 +47895,8 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// table_rewrite before ALTER TABLE rewrites a table's rows
-        /// (reason AT_REWRITE_COLUMN_REWRITE = 4), when some table_rewrite
+        /// (reason AT_REWRITE_DEFAULT_VAL = 2, AT_REWRITE_COLUMN_REWRITE =
+        /// 4), when some table_rewrite
         /// trigger exists.
         noinline fn tableRewriteEvent(self: *Self, slot: u16, alter: *const B.AlterTable, source: *const S.Table, snap: Snapshot) Error!void {
             if (self.dialect != .postgres) return;
@@ -47758,7 +47908,16 @@ pub fn Database(comptime config: Config) type {
             for (alter.rewrites[0..alter.count], 0..) |id, column| {
                 if (id == ast.none) continue;
                 const origin = alter.sources[column];
-                if (alter.rewrite_spans[column].len != 0 or origin == S.added_column or origin >= source.column_count) {
+                // A virtual generated column stores nothing: adding one or
+                // changing its type rewrites no row (ATExecAddColumn,
+                // ATPrepAlterColumnType). An added stored one fills every
+                // row: AT_REWRITE_DEFAULT_VAL (2).
+                if (alter.columns[column].virtual) continue;
+                if (origin == S.added_column) {
+                    reason |= 2;
+                    continue;
+                }
+                if (alter.rewrite_spans[column].len != 0 or origin >= source.column_count) {
                     reason |= 4;
                     continue;
                 }
@@ -54438,8 +54597,10 @@ pub fn Database(comptime config: Config) type {
                     partition.key_types[position] = types.dataTypeOf(key_types[ordinal]);
                     ordinal += 1;
                 }
-                if (!S.Keys.compile(self.workspace.pool(), sources[0..count], roots[0..count], &partition.program) and !strictness.replay)
-                    return self.raiseWith(error.UnsupportedStatement).message("partition key expression is not supported", .{}).raise();
+                // A key the routing program cannot evaluate (a function
+                // call, a row value) still defines the table: routing a row
+                // through it is 0A000 (S.partitionKeyValues), as on replay.
+                _ = S.Keys.compile(self.workspace.pool(), sources[0..count], roots[0..count], &partition.program);
                 changed = true;
             }
             return changed;

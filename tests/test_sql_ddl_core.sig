@@ -742,8 +742,13 @@ fn latePrimaryRecordFence() !void {
     try statement(second, late);
     try statementFails(second, "INSERT INTO mixed VALUES (2)", error.UnsupportedStatement);
     db.abort(second);
-    try rejects("ALTER TABLE mixed ADD PRIMARY KEY (id), ADD COLUMN another INT", error.UnsupportedStatement,
-        "SELECT id FROM mixed", "1");
+    // PostgreSQL 18.7 accepts a late key with another action (round 15
+    // late-primary-key work); undone here so the record below is the
+    // key alone.
+    const both = try db.begin();
+    try statement(both, "ALTER TABLE mixed ADD PRIMARY KEY (id), ADD COLUMN another INT");
+    db.abort(both);
+    try expect("SELECT id FROM mixed", "1");
 
     var late_bytes: [4096]u8 = undefined;
     const late_record = try recordOf(late, &late_bytes);
@@ -799,7 +804,14 @@ fn alterErrors() !void {
     // A failing later action leaves nothing of the earlier ones.
     try rejects("ALTER TABLE a ADD COLUMN x INT, DROP COLUMN nope", error.ColumnNotFound, probe, "id;v");
     try rejects("ALTER TABLE a ADD COLUMN x INT DEFAULT nextval('s')", error.UnsupportedStatement, probe, "id;v");
-    try rejects("ALTER TABLE a ADD COLUMN x INT PRIMARY KEY", error.UnsupportedStatement, probe, "id;v");
+    // `a` has a key already: index_check_primary_key (42P16) runs before
+    // the new column's NOT NULL check.
+    try rejects("ALTER TABLE a ADD COLUMN x INT PRIMARY KEY", error.InvalidTableDefinition, probe, "id;v");
+    // Without one, the rows' NULLs in the new key column are 23502.
+    try run("CREATE TABLE anull (v INT)");
+    try run("INSERT INTO anull VALUES (1)");
+    try rejects("ALTER TABLE anull ADD COLUMN x INT PRIMARY KEY", error.NotNullViolation,
+        "SELECT column_name FROM information_schema.columns WHERE table_name = 'anull' ORDER BY ordinal_position", "v");
     // ALTER COLUMN TYPE without an assignment cast (42804, ddl-alter).
     try rejects("ALTER TABLE a ALTER COLUMN v TYPE DATE", error.TypeMismatch, probe, "id;v");
     try rejects("ALTER TABLE a ADD COLUMN x INT DEFAULT 'text'", error.InvalidTextRepresentation, probe, "id;v");
