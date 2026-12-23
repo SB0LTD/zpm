@@ -688,9 +688,9 @@ pub fn Rows(comptime config: types.Config) type {
                         .column_domain_usage => try self.columnDomainUsage(),
                         .column_options, .foreign_data_wrapper_options, .foreign_server_options,
                         .foreign_table_options, .foreign_tables, .user_mapping_options, .user_mappings, .transforms,
-                        .check_constraint_routine_usage, .routine_column_usage, .routine_routine_usage,
-                        .routine_sequence_usage, .routine_table_usage, .view_routine_usage,
+                        .check_constraint_routine_usage, .view_routine_usage,
                         => {},
+                        .routine_column_usage, .routine_routine_usage, .routine_sequence_usage, .routine_table_usage => try self.routineUsage(view),
                         else => return error.UnsupportedStatement,
                     }
                 }
@@ -2515,6 +2515,67 @@ pub fn Rows(comptime config: types.Config) type {
                             try self.add(&.{ try self.catalogName(), try self.text(schema), try self.text(trigger.name.slice()),
                                 try self.catalogName(), try self.text(schema), try self.text(table.name.slice()),
                                 try self.text(table.columns[column].name.slice()) });
+                        }
+                    }
+                }
+
+                // ---- routine usage ------------------------------------------
+
+                /// routine_table_usage / routine_column_usage /
+                /// routine_sequence_usage / routine_routine_usage: each
+                /// function's or procedure's pg_depend rows on relations,
+                /// their columns, sequences and other routines
+                /// (Database.routineDepends: its parameter defaults and
+                /// SQL-standard body), for the referenced object's owner's
+                /// members.
+                fn routineUsage(self: *Self, view: View) Error!void {
+                    const Depends = @typeInfo(Db).pointer.child.RoutineDepends;
+                    const routines = &self.db.objects.routines;
+                    for (routines[0..self.db.objects.routines_end]) |*routine| {
+                        if (!routine.live or !routine.stamp.visible(self.snap)) continue;
+                        if (routine.kind != 'f' and routine.kind != 'p') continue;
+                        if (!@typeInfo(Db).pointer.child.routineHasDepends(routine)) continue;
+                        var depends: Depends = undefined;
+                        self.db.routineDepends(routine, self.pool, self.snap, &depends);
+                        const schema = self.namespaceName(routine.namespace);
+                        const head = [_]Cell{ try self.catalogName(), try self.text(schema), try self.specificName(routine.name.slice(), routine.oid),
+                            try self.catalogName(), try self.text(schema), try self.text(routine.name.slice()) };
+                        switch (view) {
+                            .routine_table_usage, .routine_column_usage => for (depends.relations[0..depends.relation_count], depends.columns[0..depends.relation_count]) |oid, columns| {
+                                const table = self.visibleTable(oid) orelse continue;
+                                switch (table.relkind) {
+                                    'r', 'p', 'v', 'f' => {},
+                                    else => continue,
+                                }
+                                if (!self.hasRole(self.tableOwner(table))) continue;
+                                const table_schema = self.namespaceName(table.namespace);
+                                if (view == .routine_table_usage) {
+                                    try self.add(&.{ head[0], head[1], head[2], head[3], head[4], head[5], try self.catalogName(), try self.text(table_schema), try self.text(table.name.slice()) });
+                                    continue;
+                                }
+                                for (table.columns[0..table.column_count], 0..) |*column, index| {
+                                    if (index >= 256 or columns & (@as(u256, 1) << @intCast(index)) == 0) continue;
+                                    try self.add(&.{ head[0], head[1], head[2], head[3], head[4], head[5], try self.catalogName(), try self.text(table_schema), try self.text(table.name.slice()), try self.text(column.name.slice()) });
+                                }
+                            },
+                            .routine_sequence_usage => for (depends.sequences[0..depends.sequence_count]) |oid| {
+                                for (self.relations) |found| {
+                                    if (found.kind != 'S') continue;
+                                    const seq = &self.db.seqs[found.slot];
+                                    if (seq.oid != oid or !self.hasRole(self.sequenceOwner(seq))) continue;
+                                    try self.add(&.{ head[0], head[1], head[2], head[3], head[4], head[5], try self.catalogName(), try self.text(self.namespaceName(seq.namespace)), try self.text(seq.name.slice()) });
+                                    break;
+                                }
+                            },
+                            .routine_routine_usage => for (depends.routines[0..depends.routine_count]) |oid| {
+                                for (routines[0..self.db.objects.routines_end]) |*used| {
+                                    if (!used.live or used.oid != oid or !used.stamp.visible(self.snap)) continue;
+                                    if ((used.kind != 'f' and used.kind != 'p') or !self.hasRole(used.owner)) break;
+                                    try self.add(&.{ head[0], head[1], head[2], try self.catalogName(), try self.text(self.namespaceName(used.namespace)), try self.specificName(used.name.slice(), used.oid) });
+                                    break;
+                                }
+                            },
+                            else => unreachable,
                         }
                     }
                 }
