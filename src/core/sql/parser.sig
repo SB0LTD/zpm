@@ -1680,7 +1680,11 @@ pub fn Parser(comptime config: types.Config) type {
                     if (try self.takeSymbol(.dot)) name = try self.identifier();
                     element.opclass = name;
                     if (self.isSymbol(.lparen)) {
-                        if (out.method != 0) return error.UnsupportedStatement;
+                        // tsvector_ops and gist_trgm_ops take siglen (the
+                        // binder validates it, round 16); other classes'
+                        // options are 0A000.
+                        if (out.method != 0 and !name.quoted and !std.ascii.eqlIgnoreCase(name.span.slice(self.source), "tsvector_ops") and
+                            !std.ascii.eqlIgnoreCase(name.span.slice(self.source), "gist_trgm_ops")) return error.UnsupportedStatement;
                         try self.advance();
                         var depth: usize = 1;
                         while (true) {

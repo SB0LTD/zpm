@@ -1760,6 +1760,26 @@ pub fn TextSearch(comptime cell_bytes: usize, comptime depth_limit: usize) type 
             if (vector.count > before) position.* += 1;
         }
 
+        /// parsetext (ts_parse.c) of one more text into `vector`, its
+        /// positions going on from `position.*` (tsvector_update_trigger's
+        /// columns, round 16).
+        pub fn addText(text: []const u8, vector: *Vector, control: ?*types.ExecutionControl, config: Config, position: *usize) Error!void {
+            try parseTextAt(text, vector, control, config, position);
+        }
+
+        /// addText over a configuration of the user's own.
+        pub fn addTextUser(text: []const u8, user: *text_search_dict.UserConfig, vector: *Vector, control: ?*types.ExecutionControl, position: *usize) Error!void {
+            const Sink = struct {
+                vector: *Vector,
+                pub fn word(self: *@This(), w: text_search_dict.Word) Error!void {
+                    const entry = try self.vector.add(w.text);
+                    try self.vector.addPosition(entry, @intCast(@min(w.position, max_position)));
+                }
+            };
+            var sink: Sink = .{ .vector = vector };
+            try text_search_dict.parseWords(text, &user.mapping, &user.registry, position, control, &sink);
+        }
+
         /// make_tsvector of the words gathered by addElement.
         pub fn finishVector(vector: *Vector, out: *Out) Error!void {
             try writeVector(vector, out, max_positions_per_lexeme - 1);

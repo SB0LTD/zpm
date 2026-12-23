@@ -74,6 +74,32 @@ pub const event_trigger_oid: u32 = 3838;
 /// suppress_redundant_updates_trigger (trigfuncs.c): a built-in trigger
 /// function triggers may name (round 14).
 pub const suppress_redundant_updates_oid: u32 = 1291;
+/// tsvector_update_trigger / tsvector_update_trigger_column
+/// (tsvector_op.c): built-in trigger functions (round 16).
+pub const tsvector_update_trigger_oid: u32 = 3752;
+pub const tsvector_update_trigger_column_oid: u32 = 3753;
+
+/// A built-in trigger function the engine runs itself.
+pub fn builtinTrigger(oid: u32) bool {
+    return oid == suppress_redundant_updates_oid or oid == tsvector_update_trigger_oid or oid == tsvector_update_trigger_column_oid;
+}
+
+/// The built-in trigger function of `name` (pg_catalog), or null.
+pub fn builtinTriggerByName(name: []const u8) ?u32 {
+    if (types.same(name, "suppress_redundant_updates_trigger")) return suppress_redundant_updates_oid;
+    if (types.same(name, "tsvector_update_trigger")) return tsvector_update_trigger_oid;
+    if (types.same(name, "tsvector_update_trigger_column")) return tsvector_update_trigger_column_oid;
+    return null;
+}
+
+/// A built-in trigger function's name.
+pub fn builtinTriggerName(oid: u32) []const u8 {
+    return switch (oid) {
+        tsvector_update_trigger_oid => "tsvector_update_trigger",
+        tsvector_update_trigger_column_oid => "tsvector_update_trigger_column",
+        else => "suppress_redundant_updates_trigger",
+    };
+}
 /// pg_proc.prorettype of a routine with several OUT parameters.
 pub const record_oid: u32 = 2249;
 /// The extended creation op (B11 wave 4, routines-sig lane: ops 80-84).
@@ -1867,7 +1893,7 @@ pub fn Catalog(comptime config: types.Config) type {
                         if (item.constraint_relid != 0 and !context.tableLive(item.constraint_relid)) return error.ChangeRecordConflict;
                     }
                     // suppress_redundant_updates_trigger is built in (round 14).
-                    if (item.function_oid != suppress_redundant_updates_oid) {
+                    if (!builtinTrigger(item.function_oid)) {
                         const function = overlayFind(overlay, .routine, item.function_oid) orelse return error.ChangeRecordConflict;
                         if (function.return_oid != trigger_oid or function.arg_count != 0) return error.ChangeRecordConflict;
                     }
@@ -1948,7 +1974,7 @@ pub fn Catalog(comptime config: types.Config) type {
                     .cast => if (object.function_oid != 0) {
                         _ = overlayFind(overlay, .routine, object.function_oid) orelse return error.ChangeRecordConflict;
                     },
-                    .trigger => if (object.function_oid != suppress_redundant_updates_oid) {
+                    .trigger => if (!builtinTrigger(object.function_oid)) {
                         const function = overlayFind(overlay, .routine, object.function_oid) orelse return error.ChangeRecordConflict;
                         if (function.return_oid != trigger_oid or function.arg_count != 0 or function.kind != 'f') return error.ChangeRecordConflict;
                     },
