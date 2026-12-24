@@ -4571,8 +4571,8 @@ pub fn Parser(comptime config: types.Config) type {
             if (out.initially_deferred) out.deferrable = true;
         }
 
-        fn foreignAction(self: *Self, out: *Ast.ConstraintDef, on_delete: bool) Error!Ast.ForeignAction {
-            const at = self.tokenStart();
+        /// `at`: the clause's ON, where key_update points its error.
+        fn foreignAction(self: *Self, out: *Ast.ConstraintDef, on_delete: bool, at: usize) Error!Ast.ForeignAction {
             if (try self.takeWord("NO")) {
                 if (!try self.takeRaw("action")) return error.Syntax;
                 return .no_action;
@@ -4623,10 +4623,11 @@ pub fn Parser(comptime config: types.Config) type {
                 if (try self.takeRaw("full")) out.match_full = true else if (!try self.takeRaw("simple")) return error.UnsupportedStatement;
             }
             while (self.isWord("ON")) {
+                const at = self.tokenStart();
                 try self.advance();
-                if (try self.takeWord("DELETE")) out.on_delete = try self.foreignAction(out, true) else {
+                if (try self.takeWord("DELETE")) out.on_delete = try self.foreignAction(out, true, at) else {
                     try self.expectWord("UPDATE");
-                    out.on_update = try self.foreignAction(out, false);
+                    out.on_update = try self.foreignAction(out, false, at);
                 }
             }
             try self.deferrability(out);

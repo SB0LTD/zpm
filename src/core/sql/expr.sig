@@ -3365,7 +3365,18 @@ pub fn Eval(comptime config: types.Config) type {
                 },
                 .aggregate => unreachable,
                 .values_row, .default_value => return error.Syntax,
-                .row_constructor => return evalRecord(ctx, n),
+                .row_constructor => {
+                    // A trigger's whole NEW / OLD row that this event has
+                    // not (PL/pgSQL's null record variable) is NULL, not a
+                    // row of NULLs.
+                    if (n.star and n.b != none) {
+                        const first = node(ctx, n.b);
+                        if (first.kind == .function and first.func == .routine_param and first.relation != 0) if (routineFrame(ctx)) |frame| {
+                            if ((if (first.relation == 1) frame.new else frame.old) == null) return .null_value;
+                        };
+                    }
+                    return evalRecord(ctx, n);
+                },
                 .field_select => {
                     const base = try eval(ctx, n.a);
                     if (base == .null_value) return .null_value;

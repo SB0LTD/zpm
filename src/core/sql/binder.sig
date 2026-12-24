@@ -1026,6 +1026,10 @@ pub fn Binder(comptime config: types.Config) type {
         /// filled with the once-evaluated DEFAULT `fills[i]` (text: its
         /// expression) or NULL. Existing rows are re-checked for the flagged
         /// NOT NULL columns and constraints.
+        /// AlterTable.rewrites of an added generated column: computed over
+        /// the new row once its other columns have their values.
+        pub const new_row_rewrite: u16 = none - 1;
+
         pub const AlterTable = struct {
             sets_defaults: bool = false,
             table: usize,
@@ -8241,6 +8245,8 @@ pub fn Binder(comptime config: types.Config) type {
                 const bound_typmod = rangeBoundTypmod(context, range_type, typmod);
                 first = try convert(context, first, subtype, bound_typmod, .implicit);
                 second = try convert(context, second, subtype, bound_typmod, .implicit);
+                first = try rangeBoundDomain(context, first, typmod);
+                second = try rangeBoundDomain(context, second, typmod);
                 if (third != none) third = try convert(context, third, .text, -1, .implicit);
                 if (third != none and !value.stringType(context.node(third).ty)) return error.UndefinedFunction;
                 context.node(first).next = second;
@@ -8262,6 +8268,21 @@ pub fn Binder(comptime config: types.Config) type {
             };
             if (n.func == .range_lower or n.func == .range_upper) n.typmod = rangeBoundTypmod(context, ty, outputTypmod(context, n.b));
             n.constant = isConstant(context, n.b);
+        }
+
+        /// A constructor bound of a user range type over a domain takes the
+        /// domain's checks (its argument type is the subtype itself).
+        fn rangeBoundDomain(context: *const Context, bound: u16, range_oid: i32) Error!u16 {
+            if (range_oid <= 0) return bound;
+            const user_types = compositeCatalog(context) orelse return bound;
+            const range_index = user_types.byOid(.range_type, @intCast(range_oid), context.snapshot) orelse return bound;
+            const domain = user_types.byOid(.domain, user_types.items[range_index].rangeInfo().subtype_oid, context.snapshot) orelse return bound;
+            if (context.node(bound).nominal == user_types.items[domain].oid) return bound;
+            const ty = context.node(bound).ty;
+            const id = try context.pool.add(.{ .kind = .cast, .a = bound, .ty = ty, .constant = false });
+            const cast = context.node(id);
+            try setDomainCast(context, cast, domain);
+            return id;
         }
 
         /// The typmod of a user range type's bounds (round 15, types lane):
@@ -28091,8 +28112,7 @@ pub fn Binder(comptime config: types.Config) type {
                         // sequence (ATExecAddColumn, getIdentitySequence).
                         .identity_always, .identity_by_default => if (context.dialect != .postgres or
                             !(identityFamilyAdd(context, entry) or (entry.parent == 0 and !hasChildren(context, entry.oid) and context.family_target == null))) return error.UnsupportedStatement,
-                        .generated => if (context.dialect != .postgres or
-                            entry.parent != 0 or hasChildren(context, entry.oid) or context.family_target != null) return error.UnsupportedStatement,
+                        .generated => if (context.dialect != .postgres) return error.UnsupportedStatement,
                         .mysql_auto_increment => return error.UnsupportedStatement,
                         else => {},
                     }
@@ -28152,21 +28172,14 @@ pub fn Binder(comptime config: types.Config) type {
                             // The expression over the old row computes the
                             // new column for every row (virtual ones keep
                             // their values in the row too).
-                            _ = bindExpressionText(context, &column, index, -1) catch |err| {
-                                // A column this statement adds is not in the
-                                // old row (outside the subset).
-                                if (err == error.ColumnNotFound) for (out.sources[0..out.count]) |origin| {
-                                    if (origin == S.added_column) return error.UnsupportedStatement;
-                                };
-                                return err;
-                            };
-                            var sub = context.*;
-                            sub.source = text;
-                            const parsed = try P.parseExpression(sub.source, context.pool);
-                            const scope = tableScope(&sub, index);
-                            try typeExpr(&sub, &scope, parsed);
-                            out.rewrites[out.count] = try assignment(&sub, parsed, &column);
-                            out.rewrite_spans[out.count] = definition.expression;
+                            // One reading columns this statement adds or
+                            // retypes binds over the new definition only
+                            // (the engine, before any row).
+                            const reshaped = for (out.sources[0..out.count], out.rewrites[0..out.count]) |origin, rewrite| {
+                                if (origin == S.added_column or rewrite != none) break true;
+                            } else false;
+                            if (!reshaped) _ = try bindExpressionText(context, &column, index, -1);
+                            out.rewrites[out.count] = new_row_rewrite;
                         },
                         else => {},
                     }
@@ -28182,7 +28195,7 @@ pub fn Binder(comptime config: types.Config) type {
                             // A volatile default takes a value per row: the
                             // table is rewritten (AT_REWRITE_DEFAULT_VAL),
                             // as an added stored generated column is.
-                            if (context.dialect != .postgres or entry.parent != 0 or hasChildren(context, entry.oid) or context.family_target != null) return error.UnsupportedStatement;
+                            if (context.dialect != .postgres) return error.UnsupportedStatement;
                             var sub = context.*;
                             sub.source = text;
                             const parsed = try P.parseExpression(sub.source, context.pool);
@@ -30520,6 +30533,11 @@ pub fn Binder(comptime config: types.Config) type {
                 var present = false;
                 for (attached.constraints[0..attached.constraint_count]) |*own| present = present or S.sameForeignKey(root.columns[0..root.column_count], constraint, attached.columns[0..attached.column_count], own);
                 if (present) continue;
+                // The clone's trigger work opens the referenced table while
+                // the recursion holds it as this partition (the regression
+                // suite's own note on this case).
+                if (constraint.ref_oid == entry.oid)
+                    return fail(context, error.ObjectInUse).message("cannot ALTER TABLE \"{s}\" because it is being used by active queries in this session", .{entry.name.slice()}).raise();
                 try attachForeignKey(context, root, constraint, entry, out);
             }
         }
