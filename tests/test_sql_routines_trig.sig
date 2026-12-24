@@ -976,6 +976,24 @@ fn roundFourteen() !void {
     try run("DROP FUNCTION r14_keep()");
 }
 
+/// Data-modifying WITH entries of an INSERT ... VALUES (round 18,
+/// triggers.sql wCTEs): they run, and their AFTER STATEMENT triggers fire
+/// after the statement's own, once per table and event, the transition
+/// table holding every row of the table (PostgreSQL 18.7 triggers.out).
+fn roundEighteen() !void {
+    reset();
+    try run("CREATE TABLE w1(a int)");
+    try run("CREATE TABLE w2(a text)");
+    try run("CREATE TABLE wlog(n serial, what text)");
+    try run("CREATE FUNCTION wdump() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN INSERT INTO wlog(what) SELECT TG_NAME || '=' || string_agg(a::text, ',' ORDER BY a::text) FROM new_table; RETURN NULL; END$$");
+    try run("CREATE TRIGGER w1t AFTER INSERT ON w1 REFERENCING NEW TABLE AS new_table FOR EACH STATEMENT EXECUTE FUNCTION wdump()");
+    try run("CREATE TRIGGER w2t AFTER INSERT ON w2 REFERENCING NEW TABLE AS new_table FOR EACH STATEMENT EXECUTE FUNCTION wdump()");
+    try completes("WITH c AS (INSERT INTO w1 VALUES (42)) INSERT INTO w2 VALUES ('hello')", .insert, 1);
+    try completes("WITH c AS (INSERT INTO w1 VALUES (43)) INSERT INTO w1 VALUES (44)", .insert, 1);
+    try expect("SELECT what FROM wlog ORDER BY n", "w2t=hello;w1t=42;w1t=43,44");
+    try expect("SELECT string_agg(a::text, ',' ORDER BY a) FROM w1", "42,43,44");
+}
+
 pub fn main() !void {
     try schemaStatements();
     try dynamicStatements();
@@ -992,5 +1010,6 @@ pub fn main() !void {
     try roundTwoLeftovers();
     try roundTwelve();
     try roundFourteen();
+    try roundEighteen();
     std.debug.print("routines-trig: {d} assertions, {d} records replayed\n", .{ assertions, records_applied });
 }

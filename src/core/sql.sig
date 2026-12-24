@@ -7196,6 +7196,7 @@ pub fn Database(comptime config: Config) type {
                     // fireASTriggers: AFTER UPDATE before AFTER INSERT.
                     const after_events: []const u8 = if (upsert) &.{ routine_catalog.tg_update, routine_catalog.tg_insert } else events;
                     try self.statementTriggers(insert.table, 0, after_events, snap);
+                    try self.modifyingCteStatements(insert.table, after_events, snap);
                     try self.cascadedStatements(snap, null);
                     if (actions) _ = try self.insertRuleActions(source, insert, snap, null);
                     break :blk affected;
@@ -7226,6 +7227,7 @@ pub fn Database(comptime config: Config) type {
                     try self.statementTriggersOf(update.table, routine_catalog.tg_before, &.{routine_catalog.tg_update}, &update.values, original);
                     const affected = try self.updateRows(slot, source, update, original);
                     try self.afterEvents(slot, update.table, &update.values, &.{routine_catalog.tg_update}, original);
+                    try self.modifyingCteStatements(update.table, &.{routine_catalog.tg_update}, original);
                     break :blk affected;
                 },
                 .delete => |*delete| blk: {
@@ -7249,6 +7251,7 @@ pub fn Database(comptime config: Config) type {
                     try self.statementTriggers(delete.table, routine_catalog.tg_before, &.{routine_catalog.tg_delete}, original);
                     const affected = try self.deleteRows(slot, source, delete, original);
                     try self.afterEvents(slot, delete.table, null, &.{routine_catalog.tg_delete}, original);
+                    try self.modifyingCteStatements(delete.table, &.{routine_catalog.tg_delete}, original);
                     break :blk affected;
                 },
                 .truncate => |*truncate| blk: {
@@ -7377,6 +7380,7 @@ pub fn Database(comptime config: Config) type {
                     const affected = try self.mergeRows(slot, source, merge, snap);
                     try self.afterTriggers(slot, self.statement_start, null, snap);
                     try self.statementTriggers(merge.table, 0, after_events[0..event_count], snap);
+                    try self.modifyingCteStatements(merge.table, after_events[0..event_count], snap);
                     try self.cascadedStatements(snap, null);
                     if (returned.on) try self.mergeReturnedRows(merge, &returned, result.cells.len);
                     break :blk affected;
@@ -8851,6 +8855,36 @@ pub fn Database(comptime config: Config) type {
 
         fn modifyingCtes(self: *Self, slot: u16, source: []const u8, snap: Snapshot) Error!void {
             return self.modifyingCtesFiring(slot, source, snap, false);
+        }
+
+        /// The AFTER STATEMENT triggers of an INSERT / UPDATE / DELETE /
+        /// MERGE statement's data-modifying WITH entries: ExecPostprocessPlan
+        /// finishes them after the statement, so their AS events queue
+        /// behind its own (triggers.sql's wCTE transition tables). One per
+        /// table and event: the statement's own (`main_events` on
+        /// `main_table`) or an earlier entry's covers it, its transition
+        /// table holding every row (AfterTriggerSaveEvent's
+        /// cancel_prior_stmt_triggers).
+        fn modifyingCteStatements(self: *Self, main_table: usize, main_events: []const u8, snap: Snapshot) Error!void {
+            const plans = &self.workspace.plans;
+            for (0..plans.dml_len) |k| {
+                const table, const event = cteEvent(&plans.dml[k]);
+                if (table == main_table and std.mem.indexOfScalar(u8, main_events, event) != null) continue;
+                const fired = for (plans.dml[0..k]) |*earlier| {
+                    const earlier_table, const earlier_event = cteEvent(earlier);
+                    if (earlier_table == table and earlier_event == event) break true;
+                } else false;
+                if (fired) continue;
+                try self.statementTriggers(table, 0, &.{event}, snap);
+            }
+        }
+
+        fn cteEvent(dml: *const B.DmlBound) struct { usize, u8 } {
+            return switch (dml.*) {
+                .insert => |*insert| .{ insert.table, routine_catalog.tg_insert },
+                .update => |*update| .{ update.table, routine_catalog.tg_update },
+                .delete => |*delete| .{ delete.table, routine_catalog.tg_delete },
+            };
         }
 
         /// The data-modifying WITH entries of a query (SELECT): each fires
