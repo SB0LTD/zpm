@@ -675,6 +675,31 @@ fn temporaryIndexAttach() !void {
     try expect("SELECT count(*) FROM pg_class WHERE relname = 't_b_idx2'", "1");
 }
 
+/// CHECK constraints through inheritance (inherit.sql): INHERIT refuses
+/// an ENFORCED parent over a NOT ENFORCED child; a diamond child keeps a
+/// dropped CHECK another member still gives as its own; a PRIMARY KEY's
+/// NOT NULL meeting a NO INHERIT one hints at ALTER CONSTRAINT.
+fn inheritedChecks() !void {
+    reset();
+    try run("CREATE TABLE p1 (f1 int CONSTRAINT p1_a_check CHECK (f1 > 0) ENFORCED)");
+    try run("CREATE TABLE p1_c1 (f1 int CONSTRAINT p1_a_check CHECK (f1 > 0) NOT ENFORCED)");
+    try rejectsSaying("ALTER TABLE p1_c1 INHERIT p1", error.InvalidObjectDefinition, "constraint \"p1_a_check\" conflicts with NOT ENFORCED constraint on child table \"p1_c1\"", null, "SELECT count(*) FROM pg_inherits", "0");
+    reset();
+    try run("CREATE TABLE p1 (f1 int CONSTRAINT f1_pos CHECK (f1 > 0))");
+    try run("CREATE TABLE p1_c1 () INHERITS (p1)");
+    try run("CREATE TABLE p1_c2 (CONSTRAINT f1_pos CHECK (f1 > 0)) INHERITS (p1)");
+    try run("CREATE TABLE p1_c1c2 () INHERITS (p1_c1, p1_c2, p1)");
+    try run("ALTER TABLE p1 DROP CONSTRAINT f1_pos");
+    try rejectsSaying("ALTER TABLE p1_c1c2 DROP CONSTRAINT f1_pos", error.InvalidTableDefinition, "cannot drop inherited constraint \"f1_pos\" of relation \"p1_c1c2\"", null,
+        "SELECT conrelid::regclass::text FROM pg_constraint WHERE conname = 'f1_pos' ORDER BY 1", "p1_c1c2;p1_c2");
+    reset();
+    try run("CREATE TABLE inh_nn_lvl1 (a int)");
+    try run("CREATE TABLE inh_nn_lvl2 () INHERITS (inh_nn_lvl1)");
+    try run("CREATE TABLE inh_nn_lvl3 (CONSTRAINT foo NOT NULL a NO INHERIT) INHERITS (inh_nn_lvl2)");
+    try rejectsSaying("ALTER TABLE inh_nn_lvl1 ADD PRIMARY KEY (a)", error.ObjectNotInPrerequisiteState, "cannot change NO INHERIT status of NOT NULL constraint \"foo\" on relation \"inh_nn_lvl3\"",
+        "You might need to make the existing constraint inheritable using ALTER TABLE ... ALTER CONSTRAINT ... INHERIT.", "SELECT count(*) FROM pg_constraint WHERE contype = 'p'", "0");
+}
+
 // ---- several actions with identity / PRIMARY KEY in a family (round 7) -------
 
 fn multiActionKeys() !void {
@@ -1871,6 +1896,7 @@ pub fn main() !void {
     try addComputedColumns();
     try addPartitionedIdentity();
     try temporaryIndexAttach();
+    try inheritedChecks();
     try deleteSetColumns();
     try foreignKeyForms();
     try rowTypeInUse();

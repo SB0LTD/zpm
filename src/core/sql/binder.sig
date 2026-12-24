@@ -28052,7 +28052,7 @@ pub fn Binder(comptime config: types.Config) type {
                         if (definition.kind == .primary) {
                             for (context.pool.namesOf(definition.columns)) |ident| {
                                 const position = alterColumn(out, toName(context, ident).slice()) orelse continue;
-                                try setNotNull(context, false, &context.tables[found.slot], out, position, null, false, false, .set);
+                                try setNotNull(context, false, &context.tables[found.slot], out, position, null, false, false, .key);
                             }
                             // PRIMARY KEY USING INDEX: the root index's key
                             // columns (round 16, constraints cnn_uq).
@@ -28062,7 +28062,7 @@ pub fn Binder(comptime config: types.Config) type {
                                 for (root.indexes[0..root.index_count]) |*root_index| if (types.same(root_index.name.slice(), index_name.slice())) {
                                     for (root_index.keyColumns()) |column| {
                                         const position = alterColumn(out, root.columns[column].name.slice()) orelse continue;
-                                        try setNotNull(context, false, root, out, position, null, false, false, .set);
+                                        try setNotNull(context, false, root, out, position, null, false, false, .key);
                                     }
                                     break;
                                 };
@@ -29671,6 +29671,13 @@ pub fn Binder(comptime config: types.Config) type {
                             return fail(context, error.TypeMismatch).message("child table \"{s}\" has different definition for check constraint \"{s}\"", .{ entry.name.slice(), constraint.name.slice() }).raise();
                         if (own.no_inherit)
                             return fail(context, error.InvalidObjectDefinition).message("constraint \"{s}\" conflicts with non-inherited constraint on child table \"{s}\"", .{ constraint.name.slice(), entry.name.slice() }).raise();
+                        // MergeConstraintsIntoExisting: a valid parent over
+                        // an enforced NOT VALID child, then an ENFORCED
+                        // parent over a NOT ENFORCED child.
+                        if (!constraint.not_valid and !constraint.not_enforced and !own.not_enforced and own.not_valid)
+                            return fail(context, error.InvalidObjectDefinition).message("constraint \"{s}\" conflicts with NOT VALID constraint on child table \"{s}\"", .{ own.name.slice(), entry.name.slice() }).raise();
+                        if (!constraint.not_enforced and own.not_enforced)
+                            return fail(context, error.InvalidObjectDefinition).message("constraint \"{s}\" conflicts with NOT ENFORCED constraint on child table \"{s}\"", .{ own.name.slice(), entry.name.slice() }).raise();
                         found = true;
                     }
                     if (!found) return fail(context, error.TypeMismatch).message("child table is missing constraint \"{s}\"", .{constraint.name.slice()}).raise();
@@ -29727,7 +29734,9 @@ pub fn Binder(comptime config: types.Config) type {
 
         // ---- NOT NULL constraints through inheritance (PostgreSQL 18) ----
 
-        const NotNullCommand = enum { set, add, inherit };
+        /// `key`: a PRIMARY KEY's NOT NULL reaching a child (as `set`, but
+        /// through AdjustNotNullInheritance, whose conflict hints).
+        const NotNullCommand = enum { set, add, inherit, key };
 
         /// SET NOT NULL, ADD [CONSTRAINT n] NOT NULL and ALTER CONSTRAINT
         /// INHERIT on column `position` (ATExecSetNotNull,
@@ -29742,13 +29751,13 @@ pub fn Binder(comptime config: types.Config) type {
             if (column.not_null) {
                 const name = notNullName(out.name, column);
                 const conflict = if (recursing) column.not_null_no_inherit else switch (form) {
-                    .set => column.not_null_no_inherit and !only,
+                    .set, .key => column.not_null_no_inherit and !only,
                     .add => column.not_null_no_inherit != no_inherit,
                     .inherit => false,
                 };
                 if (conflict) {
                     const builder = fail(context, error.ObjectNotInPrerequisiteState).message("cannot change NO INHERIT status of NOT NULL constraint \"{s}\" on relation \"{s}\"", .{ name.slice(), out.name.slice() });
-                    if (form == .add) return builder.hint("You might need to make the existing constraint inheritable using {s}.", .{"ALTER TABLE ... ALTER CONSTRAINT ... INHERIT"}).raise();
+                    if (form == .add or form == .key) return builder.hint("You might need to make the existing constraint inheritable using {s}.", .{"ALTER TABLE ... ALTER CONSTRAINT ... INHERIT"}).raise();
                     return builder.raise();
                 }
                 // AdjustNotNullInheritance: a valid constraint asked for
@@ -29762,7 +29771,7 @@ pub fn Binder(comptime config: types.Config) type {
                 // ATExecSetNotNull: a local NOT VALID constraint is validated
                 // (ATExecValidateConstraint), as are the descendants' ones
                 // the recursion reaches.
-                if (form == .set and column.not_null_state.invalid and (recursing or !column.not_null_state.inherited_only)) validateNotNull(out, position);
+                if ((form == .set or form == .key) and column.not_null_state.invalid and (recursing or !column.not_null_state.inherited_only)) validateNotNull(out, position);
                 if (!recursing) column.not_null_state.inherited_only = false;
                 return;
             }
@@ -29993,11 +30002,28 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         fn outsideParentHasCheck(context: *const Context, entry: *const S.Table, root_oid: u32, name: []const u8) bool {
+            return parentKeepsCheck(context, entry, root_oid, name, 0);
+        }
+
+        /// A parent other than the root still gives CHECK `name` after the
+        /// root drops it: one outside the dropping family, or a member
+        /// whose copy is its own (conislocal) or that keeps it the same way
+        /// (dropconstraint_internal's coninhcount through every path).
+        fn parentKeepsCheck(context: *const Context, entry: *const S.Table, root_oid: u32, name: []const u8, depth: usize) bool {
+            if (depth > 32) return false;
             var oids: [1 + S.more_parent_capacity]u32 = undefined;
             for (S.parentsOf(entry, &oids)) |oid| {
+                if (oid == root_oid) continue;
                 const slot = visibleOid(context, oid) orelse continue;
-                if (oid == root_oid or ancestorOf(context, &context.tables[slot], root_oid, 0)) continue;
-                if (parentsHaveCheck(context, &.{oid}, name)) return true;
+                const parent = &context.tables[slot];
+                if (!ancestorOf(context, parent, root_oid, 0)) {
+                    if (parentsHaveCheck(context, &.{oid}, name)) return true;
+                    continue;
+                }
+                for (parent.constraints[0..parent.constraint_count]) |*constraint| {
+                    if (constraint.kind != .check or constraint.no_inherit or !types.same(constraint.name.slice(), name)) continue;
+                    if (!constraint.inherited or parentKeepsCheck(context, parent, root_oid, name, depth + 1)) return true;
+                }
             }
             return false;
         }
