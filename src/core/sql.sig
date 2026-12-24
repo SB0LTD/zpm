@@ -4500,6 +4500,10 @@ pub fn Database(comptime config: Config) type {
         messages: messages.Report = .{},
         message_storage: [config.message_bytes]u8 = undefined,
         notice_record: messages.Report = .{},
+        /// The PL/pgSQL expressions whose nonstandard string literals the
+        /// running client statement warned about (expressionStringWarnings).
+        warned_expressions: [8]u64 = @splat(0),
+        warned_count: u8 = 0,
         notice_storage: [config.message_bytes]u8 = undefined,
         /// A value's text output while a message describes it.
         message_scratch: [Io.format_bytes]u8 = undefined,
@@ -8743,6 +8747,8 @@ pub fn Database(comptime config: Config) type {
             };
             if (self.workspace.plans.dml_len != 0) return error.UnsupportedStatement;
             const top = try ep.planStatement(root);
+            ep.verbose_node = top;
+            ep.verbose_plan = root;
             var sink: ExplainSink = .{ .lines = lines };
             try ep.render(top, options.costs, .{ .ptr = &sink, .line = ExplainSink.line });
         }
@@ -45869,6 +45875,7 @@ pub fn Database(comptime config: Config) type {
             const pool = self.workspace.pool();
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
+            if (self.session.nonstandard_strings) self.expressionStringWarnings(source, start, end);
             const id = self.routineParse(source, start, end, pool) catch |err| {
                 // `expr FROM ... WHERE ...`: the expression is a query
                 // (exec_eval_expr runs `SELECT expr`; round 2).
@@ -54026,6 +54033,32 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
+        /// nonstandardStringWarnings for a PL/pgSQL expression parsed to
+        /// run: SPI parses its text, so the position is one in the
+        /// expression (QUERY). PostgreSQL keeps the plan and warns at the
+        /// first run in a session; here once per client statement.
+        noinline fn expressionStringWarnings(self: *Self, source: []const u8, start: usize, end: usize) void {
+            if (self.context_len == 0 or self.context_items[self.context_len - 1].kind != .plpgsql) return;
+            const span = source[@min(start, source.len)..@min(end, source.len)];
+            if (std.mem.indexOfScalar(u8, span, '\\') == null) return;
+            const query = std.mem.trim(u8, span, " \t\r\n");
+            var hasher = std.hash.Wyhash.init(start);
+            hasher.update(source);
+            const key = hasher.final();
+            const known = @min(self.warned_count, self.warned_expressions.len);
+            for (self.warned_expressions[0..known]) |seen| if (seen == key) return;
+            if (!self.escapeStringWarning(null)) return;
+            self.warned_expressions[self.warned_count % self.warned_expressions.len] = key;
+            self.warned_count = if (self.warned_count == 2 * self.warned_expressions.len - 1) self.warned_expressions.len else self.warned_count + 1;
+            var tokens: lexer.Tokenizer = .{ .source = query, .text_limit = std.math.maxInt(usize), .dialect = self.dialect, .standard_strings = false };
+            while (true) {
+                const token = tokens.next() catch return;
+                if (token.kind == .end) return;
+                if (token.kind != .string or token.form != .backslash) continue;
+                self.sendStringWarning(self.notice(.warning).state("22P06").within(query, token.start - 1), query[token.start..token.end]);
+            }
+        }
+
         /// escape_string_warning is on.
         fn escapeStringWarning(self: *Self, slot: ?u16) bool {
             var setting: [16]u8 = undefined;
@@ -54073,12 +54106,14 @@ pub fn Database(comptime config: Config) type {
         /// scan.l's WARNING for one backslash '...' literal of `source`
         /// (which stands at `shift` in the statement).
         fn nonstandardStringWarning(self: *Self, source: []const u8, token: lexer.Token, shift: usize, parse_time: bool) void {
+            const at = self.notice(.warning).state("22P06").at(shift + token.start - 1);
+            self.sendStringWarning(if (parse_time) at.parseTime() else at, source[token.start..token.end]);
+        }
+
+        fn sendStringWarning(_: *Self, builder: NoticeBuilder, literal_body: []const u8) void {
             {
-                const literal_body = source[token.start..token.end];
                 const escape = std.mem.indexOfScalar(u8, literal_body, '\\') orelse return;
                 const after: u8 = if (escape + 1 < literal_body.len) literal_body[escape + 1] else 0;
-                const at = self.notice(.warning).state("22P06").at(shift + token.start - 1);
-                const builder = if (parse_time) at.parseTime() else at;
                 switch (after) {
                     '\\' => builder.message("nonstandard use of \\\\ in a string literal", .{}).hint("Use the escape string syntax for backslashes, e.g., E'\\\\'.", .{}).send(),
                     '\'' => builder.message("nonstandard use of \\' in a string literal", .{}).hint("Use '' to write quotes in strings, or use the escape string syntax (E'...').", .{}).send(),
@@ -54157,6 +54192,7 @@ pub fn Database(comptime config: Config) type {
         pub fn clearMessages(self: *Self) void {
             self.messages.reset();
             self.messages.positions = true;
+            self.warned_count = 0;
         }
 
         /// Build a notice and `send()` it to the session (dropped when the
@@ -54180,6 +54216,15 @@ pub fn Database(comptime config: Config) type {
                 var copy = self;
                 copy.position = @intCast(@min(offset, std.math.maxInt(u32) - 1) + 1);
                 return copy;
+            }
+
+            /// The position of byte `offset` in the internal query `text`.
+            pub fn within(self: NoticeBuilder, text: []const u8, offset: usize) NoticeBuilder {
+                var characters: u32 = 1;
+                for (text[0..@min(offset, text.len)]) |byte| characters += @intFromBool(byte & 0xc0 != 0x80);
+                self.db.notice_record.internal_position = characters;
+                _ = self.builder.field(.internal_query, text);
+                return self;
             }
 
             /// A notice of the parse (sent before a query's RowDescription).
@@ -54221,7 +54266,7 @@ pub fn Database(comptime config: Config) type {
                 const record = &self.db.notice_record;
                 var code = self.code;
                 if (self.level == .warning and std.mem.eql(u8, &code, "00000")) code = "01000".*;
-                self.db.emitNotice(&.{ .level = self.level, .state = code, .message = record.text(.message), .detail = record.text(.detail), .hint = record.text(.hint), .context = record.text(.context), .parse_time = self.parse_time, .position = self.position, .after_rows = self.db.after_phase });
+                self.db.emitNotice(&.{ .level = self.level, .state = code, .message = record.text(.message), .detail = record.text(.detail), .hint = record.text(.hint), .context = record.text(.context), .parse_time = self.parse_time, .position = self.position, .after_rows = self.db.after_phase, .internal_position = record.internal_position, .internal_query = record.text(.internal_query) });
             }
         };
 

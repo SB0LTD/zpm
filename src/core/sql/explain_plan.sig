@@ -283,6 +283,9 @@ pub fn Explain(comptime config: types.Config) type {
         snap: storage.Snapshot,
         params: planner.Params = .{},
         verbose: bool = false,
+        /// VERBOSE: the top node and the plan whose select list it returns.
+        verbose_node: u16 = none,
+        verbose_plan: u16 = none,
         /// User composite types (a named row type's fields decide its
         /// hashability for set operations).
         composite_types: ?*const catalog_objects.Objects(config) = null,
@@ -4184,6 +4187,7 @@ pub fn Explain(comptime config: types.Config) type {
             }
             try sink.line(sink.ptr, w.slice());
             const prop_indent = indent + @as(usize, if (arrow) 6 else 2);
+            if (self.verbose and id == self.verbose_node) try self.rootOutput(self.verbose_plan, prop_indent, sink);
             var subplans: [16]u16 = undefined;
             var subplan_count: usize = 0;
             for (o.props[0..o.prop_count]) |*prop| {
@@ -4288,6 +4292,9 @@ pub fn Explain(comptime config: types.Config) type {
                     w.add(if (o.setop & 3 == 1) " Intersect" else " Except");
                     if (o.setop & 4 != 0) w.add(" All");
                 },
+                // A trigger's REFERENCING table: the rows the statement
+                // kept for it, not a function call.
+                .function_scan => w.add(if (self.transitionScan(o)) "Named Tuplestore Scan" else kindName(o.kind)),
                 else => w.add(kindName(o.kind)),
             }
             switch (o.kind) {
@@ -4307,7 +4314,7 @@ pub fn Explain(comptime config: types.Config) type {
                     self.relationTitle(o, w);
                 },
                 .subquery_scan, .cte_scan, .function_scan, .values_scan => {
-                    if (o.name != 0xff) {
+                    if (o.name != 0xff and !self.transitionScan(o)) {
                         w.add(" on ");
                         const name = self.names[o.name].slice();
                         if (o.kind == .values_scan) {
@@ -4328,6 +4335,31 @@ pub fn Explain(comptime config: types.Config) type {
                 },
                 else => {},
             }
+        }
+
+        /// Whether a scan reads a trigger's transition table.
+        fn transitionScan(self: *const Self, o: *const Out) bool {
+            if (o.kind != .function_scan or o.item_plan == none or o.item_plan >= self.plans.len) return false;
+            const p = self.plan(o.item_plan);
+            if (o.item >= p.source_count) return false;
+            const id = p.sources[o.item].plan;
+            return id != none and id < self.plans.len and self.plan(id).series == .transition;
+        }
+
+        /// EXPLAIN VERBOSE's Output line of the statement's top node: the
+        /// select list (a set operation's comes from its inputs: none).
+        fn rootOutput(self: *Self, plan_id: u16, indent: usize, sink: Sink) Error!void {
+            const p = self.plan(plan_id);
+            if (p.set_op != .none or p.count == 0) return;
+            var buffer: [2048]u8 = undefined;
+            var w: Writer = .{ .buffer = &buffer };
+            for (0..indent) |_| w.add(" ");
+            w.add("Output: ");
+            for (p.targets[0..p.count], 0..) |target, index| {
+                if (index != 0) w.add(", ");
+                self.deparse(target, plan_id, p.source_count > 1, true, &w);
+            }
+            try sink.line(sink.ptr, w.slice());
         }
 
         /// The function a Function Scan calls (its FROM item's call).

@@ -1394,8 +1394,8 @@ pub fn Parser(comptime config: types.Config) type {
                 if (self.rawWord("materialized") and wordIs(self.source, try self.peek(), "view")) {
                     try self.advance();
                     try self.advance();
-                    // Its other forms (SET ACCESS METHOD, SET TABLESPACE,
-                    // ALL IN TABLESPACE, ...) stay outside the subset.
+                    // Its other forms (SET TABLESPACE, ALL IN TABLESPACE,
+                    // ...) stay outside the subset.
                     var out = self.alterView() catch |err| return if (err == error.Syntax) error.UnsupportedStatement else err;
                     out.view = false;
                     out.materialized = true;
