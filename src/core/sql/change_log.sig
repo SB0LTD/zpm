@@ -127,7 +127,9 @@
 //!   need it (older definitions stay byte-identical): column flags bit 5
 //!   VIRTUAL; constraint kinds 4 FOREIGN KEY (then ref_oid u32, one
 //!   referenced column u8 per key column, on_delete u8, on_update u8) and 5
-//!   EXCLUDE (one operator u8 per key column: 1 =, 2 &&), constraint flags
+//!   EXCLUDE (one operator u8 per key column: 1 =, 2 &&, 3 -|-; a key
+//!   column 0xff / 0xffff is an expression, and a non-empty text is the
+//!   index definition, S.Constraint.ExclusionParts), constraint flags
 //!   bit 1 DEFERRABLE, bit 2 INITIALLY DEFERRED; then relkind u8 ('r', 'v',
 //!   'm', 'p'), index_count u8 and per secondary index: oid u32, name, flags
 //!   u8 (1 unique, 2 nulls not distinct, 4 USING hash; an index without
@@ -957,7 +959,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 try writer.name(constraint.name.slice());
                 try writer.int(u8, @as(u8, @intFromBool(constraint.nulls_not_distinct)) | (@as(u8, @intFromBool(constraint.deferrable)) << 1) | (@as(u8, @intFromBool(constraint.initially_deferred)) << 2) | (@as(u8, @intFromBool(constraint.not_valid)) << 3) | (@as(u8, @intFromBool(constraint.not_enforced)) << 4) | (@as(u8, @intFromBool(constraint.match_full)) << 5));
                 try writer.number(wide, constraint.column_count);
-                for (constraint.keyColumns()) |column| try writer.number(wide, column);
+                // An EXCLUDE expression element (round 20) as an index's.
+                for (constraint.keyColumns()) |column| try writer.number(wide, if (column != S.expression_key) @as(usize, column) else if (wide) 0xffff else 0xff);
                 const text = constraint.expression.slice();
                 try writer.int(u16, try shortLength(text.len));
                 try writer.bytes(text);
@@ -2712,11 +2715,15 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 if ((constraint.not_valid or constraint.not_enforced) and constraint.kind != .check and constraint.kind != .foreign) return error.InvalidChangeRecord;
                 if (constraint.initially_deferred and !constraint.deferrable) return error.InvalidChangeRecord;
                 const key_count = try reader.number(wide);
-                if (key_count > out.count) return error.InvalidChangeRecord;
+                if (key_count > out.count and constraint.kind != .exclusion) return error.InvalidChangeRecord;
                 if (key_count > S.key_capacity) return error.ChangeRecordConflict;
                 constraint.column_count = @intCast(key_count);
                 for (0..key_count) |position| {
                     const column = try reader.number(wide);
+                    if (constraint.kind == .exclusion and column == @as(usize, if (wide) 0xffff else 0xff)) {
+                        constraint.columns[position] = S.expression_key;
+                        continue;
+                    }
                     if (column >= out.count) return error.InvalidChangeRecord;
                     for (constraint.columns[0..position]) |previous| if (previous == column) return error.InvalidChangeRecord;
                     constraint.columns[position] = @intCast(column);
@@ -2761,7 +2768,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         constraint.on_update = @enumFromInt(on_update);
                     },
                     .exclusion => {
-                        if (constraint.column_count == 0 or text_len != 0 or constraint.nulls_not_distinct) return error.InvalidChangeRecord;
+                        if (constraint.column_count == 0 or constraint.nulls_not_distinct) return error.InvalidChangeRecord;
                         for (constraint.operators[0..constraint.column_count], 0..) |*operator, position| {
                             var code = try reader.int(u8);
                             // WITHOUT OVERLAPS keys (tableddl lane).
@@ -2773,6 +2780,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
                             if (code < 1 or code > 3) return error.InvalidChangeRecord;
                             operator.* = @enumFromInt(code);
                         }
+                        // The index definition (round 20; older logs: none).
+                        if (!constraint.validExclusion(out.count)) return error.InvalidChangeRecord;
                     },
                     .primary => {
                         primary_entries += 1;

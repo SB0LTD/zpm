@@ -10650,6 +10650,10 @@ pub fn Database(comptime config: Config) type {
             for (parent.constraints[0..parent.constraint_count]) |*other| {
                 if (other.kind != kind or other.period != item.period or other.nulls_not_distinct != item.nulls_not_distinct) continue;
                 if (!sameKeyNames(table, own, parent, other.keyColumns())) continue;
+                if (kind == .exclusion) {
+                    const parts = item.exclusionParts();
+                    if (!parts.same(&other.exclusionParts())) continue;
+                }
                 if (kind == .exclusion and !std.mem.eql(S.ExclusionOperator, item.operators[0..item.column_count], other.operators[0..other.column_count])) continue;
                 const index = index_catalog.uniqueIndexOid(other.oid);
                 if (index == 0) continue;
@@ -10661,6 +10665,7 @@ pub fn Database(comptime config: Config) type {
         fn sameKeyNames(table: *const S.Table, keys: []const S.ColumnNumber, other: *const S.Table, other_keys: []const S.ColumnNumber) bool {
             if (keys.len == 0 or keys.len != other_keys.len) return false;
             for (keys, other_keys) |a, b| {
+                if (a == S.expression_key and b == S.expression_key) continue;
                 if (a >= table.column_count or b >= other.column_count) return false;
                 if (!std.mem.eql(u8, table.columns[a].name.slice(), other.columns[b].name.slice())) return false;
             }
@@ -12659,6 +12664,15 @@ pub fn Database(comptime config: Config) type {
                     for ([_][]const u8{ index.expressions.slice(), index.predicate.slice() }) |text| {
                         if (extensions_module.calledIn(extension, text)) |function| {
                             detail.len = if (std.fmt.bufPrint(&detail.bytes, "index {s} depends on function {s}()", .{ index.name.slice(), function })) |shown| shown.len else |_| 0;
+                            return true;
+                        }
+                    }
+                }
+                for (table.constraints[0..table.constraint_count]) |*constraint| {
+                    const parts = constraint.exclusionParts();
+                    for ([_][]const u8{ parts.expressions, parts.predicate }) |text| {
+                        if (extensions_module.calledIn(extension, text)) |function| {
+                            detail.len = if (std.fmt.bufPrint(&detail.bytes, "index {s} depends on function {s}()", .{ constraint.name.slice(), function })) |shown| shown.len else |_| 0;
                             return true;
                         }
                     }
@@ -19817,6 +19831,11 @@ pub fn Database(comptime config: Config) type {
                     }
                 }
                 for (table.constraints[0..table.constraint_count], 0..) |*constraint, position| {
+                    if (constraint.kind == .exclusion) {
+                        const parts = constraint.exclusionParts();
+                        if (try self.textUsesCollation(slot, parts.expressions, false, oid, snap) or
+                            try self.textUsesCollation(slot, parts.predicate, false, oid, snap)) return .{ .kind = .check, .table = found.slot, .item = position };
+                    }
                     if (constraint.kind != .check) continue;
                     if (try self.textUsesCollation(slot, constraint.expression.slice(), false, oid, snap)) return .{ .kind = .check, .table = found.slot, .item = position };
                 }
@@ -31666,7 +31685,7 @@ pub fn Database(comptime config: Config) type {
                             definition.add(" (");
                             for (constraint.keyColumns(), 0..) |column, position| {
                                 if (position != 0) definition.add(", ");
-                                definition.ident(table.columns[column].name.slice());
+                                if (column < table.column_count) definition.ident(table.columns[column].name.slice());
                             }
                             definition.add(")");
                             try sink.add(&.{ nameCell(schema_name), nameCell(name), nameCell(constraint.name.slice()), .null_value, nameCell(definition.slice()) });
@@ -31760,12 +31779,28 @@ pub fn Database(comptime config: Config) type {
             }
 
             fn hash(self: *const IndexEntry) bool {
+                if (self.exclusion()) return self.constraint.?.exclusionParts().hash;
                 return if (self.index) |index| index.hash else false;
+            }
+
+            /// The expression elements' texts (NUL-separated) and the
+            /// predicate's, of a CREATE INDEX or an EXCLUDE constraint.
+            fn expressions(self: *const IndexEntry) []const u8 {
+                if (self.index) |index| return index.expressions.slice();
+                return if (self.constraint) |constraint| constraint.exclusionParts().expressions else "";
+            }
+
+            fn predicate(self: *const IndexEntry) []const u8 {
+                if (self.index) |index| return index.predicate.slice();
+                return if (self.constraint) |constraint| constraint.exclusionParts().predicate else "";
             }
 
             /// pg_class.relam (0: btree; B11 wave 7 adds gin and the rest).
             fn accessMethod(self: *const IndexEntry) u32 {
-                if (self.exclusion()) return index_catalog.methodOid(.gist, false);
+                if (self.exclusion()) {
+                    const parts = self.constraint.?.exclusionParts();
+                    return index_catalog.methodOid(@enumFromInt(parts.method), parts.hash);
+                }
                 const index = self.index orelse return 0;
                 if (!index.hash and index.method == 0) return 0;
                 return index_catalog.methodOid(@enumFromInt(index.method), index.hash);
@@ -31773,7 +31808,7 @@ pub fn Database(comptime config: Config) type {
 
             /// The access method and operator class of key `position`.
             fn method(self: *const IndexEntry) index_catalog.Method {
-                if (self.exclusion()) return .gist;
+                if (self.exclusion()) return @enumFromInt(self.constraint.?.exclusionParts().method);
                 return if (self.index) |index| @enumFromInt(index.method) else .btree;
             }
 
@@ -31839,7 +31874,7 @@ pub fn Database(comptime config: Config) type {
                         if (oid == 0) continue;
                         // An EXCLUDE constraint's gist index; a WITHOUT
                         // OVERLAPS key's is unique (tableddl lane).
-                        if (constraint.kind == .exclusion) return .{ .oid = oid, .name = constraint.name.slice(), .keys = constraint.keyColumns(), .constraint = constraint, .primary = constraint.period == 'p', .unique = constraint.period != 0 };
+                        if (constraint.kind == .exclusion) return IndexEntry.withIncludes(.{ .oid = oid, .name = constraint.name.slice(), .keys = constraint.keyColumns(), .constraint = constraint, .primary = constraint.period == 'p', .unique = constraint.period != 0 });
                         return IndexEntry.withIncludes(.{ .oid = oid, .name = constraint.name.slice(), .keys = constraint.keyColumns(), .constraint = constraint });
                     }
                     const secondary = position - table.constraint_count;
@@ -31956,7 +31991,7 @@ pub fn Database(comptime config: Config) type {
             var collations: [config.columns]i64 = undefined;
             var classes: [config.columns]i64 = undefined;
             var options: [config.columns]i64 = undefined;
-            var expressions = if (entry.index) |index| index.expressions.slice() else &.{};
+            var expressions = entry.expressions();
             var expression_text: V.Text = .{};
             var expression_writer: CatalogTextWriter = .{ .out = &expression_text.bytes, .quote_all = scope.session.quote_all_identifiers };
             for (entry.keys, 0..) |column, position| {
@@ -31971,7 +32006,7 @@ pub fn Database(comptime config: Config) type {
             var expression_reference: [48]u8 = undefined;
             var predicate_reference: [48]u8 = undefined;
             const has_expressions = expression_writer.len != 0 or expression_writer.shortened;
-            const predicate = if (entry.index) |index| index.predicate.slice() else "";
+            const predicate = entry.predicate();
             var key_cell: V.Text = .{};
             var collation_cell: V.Text = .{};
             var class_cell: V.Text = .{};
@@ -32014,7 +32049,7 @@ pub fn Database(comptime config: Config) type {
         noinline fn indexAttributeRows(self: *const Self, scope: *const CatalogScope, sink: *X.RowSink, table: *const S.Table) Error!void {
             var entries = IndexEntries.init(table);
             while (entries.next()) |entry| {
-                var expressions = if (entry.index) |index| index.expressions.slice() else &.{};
+                var expressions = entry.expressions();
                 var names: [2 * config.columns]Name = undefined;
                 var attnum: usize = 0;
                 for (entry.keys, 0..) |column, position| {
@@ -32114,9 +32149,9 @@ pub fn Database(comptime config: Config) type {
             }
             text.ident(table.name.slice());
             text.add(" USING ");
-            text.ident(if (index) |secondary| index_catalog.methodName(@enumFromInt(secondary.method), secondary.hash) else if (entry.exclusion()) "gist" else "btree");
+            text.ident(index_catalog.methodName(entry.method(), entry.hash()));
             text.add(" (");
-            var expressions = if (index) |secondary| secondary.expressions.slice() else &.{};
+            var expressions = entry.expressions();
             for (keys, 0..) |column, position| {
                 if (position != 0) text.add(", ");
                 self.writeIndexKey(scope, table, column, &expressions, pretty, true, text);
@@ -32144,13 +32179,13 @@ pub fn Database(comptime config: Config) type {
                 text.add(")");
             }
             if (entry.nullsNotDistinct() and index == null) text.add(" NULLS NOT DISTINCT");
-            const secondary = index orelse return;
-            if (secondary.nulls_not_distinct) text.add(" NULLS NOT DISTINCT");
-            if (secondary.predicate.len != 0) {
+            if (index) |secondary| if (secondary.nulls_not_distinct) text.add(" NULLS NOT DISTINCT");
+            const predicate = entry.predicate();
+            if (predicate.len != 0) {
                 text.add(" WHERE ");
-                if (!self.writeDeparsed(scope, text, table, secondary.predicate.slice(), ruleutils_types.BOOL, false, pretty)) {
+                if (!self.writeDeparsed(scope, text, table, predicate, ruleutils_types.BOOL, false, pretty)) {
                     if (!pretty) text.add("(");
-                    text.add(secondary.predicate.slice());
+                    text.add(predicate);
                     if (!pretty) text.add(")");
                 }
             }
@@ -32379,15 +32414,16 @@ pub fn Database(comptime config: Config) type {
                     const entry = while (entries.next()) |candidate| {
                         if (candidate.oid == reference.id) break candidate;
                     } else return null;
-                    const index = entry.index orelse return null;
                     if (reference.kind == .predicate) {
-                        if (!self.writeDeparsed(scope, &text, table, index.predicate.slice(), ruleutils_types.BOOL, false, pretty)) {
+                        const predicate = entry.predicate();
+                        if (predicate.len == 0) return null;
+                        if (!self.writeDeparsed(scope, &text, table, predicate, ruleutils_types.BOOL, false, pretty)) {
                             text.add("(");
-                            text.add(index.predicate.slice());
+                            text.add(predicate);
                             text.add(")");
                         }
                     } else {
-                        var expressions = index.expressions.slice();
+                        var expressions = entry.expressions();
                         while (expressions.len != 0) {
                             const element = self.indexElement(scope, table, takeIndexExpression(&expressions));
                             if (element.attribute != null) continue;
@@ -32442,7 +32478,7 @@ pub fn Database(comptime config: Config) type {
             var shape: array_module.Shape = .{ .element = .smallint, .ndim = 1 };
             shape.dims[0] = @intCast(columns.len);
             var writer = try V.Arrays.Writer.begin(&out, &shape);
-            for (columns) |column| try writer.append(&intCell(@as(i64, column) + 1));
+            for (columns) |column| try writer.append(&intCell(if (column == S.expression_key) 0 else @as(i64, column) + 1));
             return .{ .array = out };
         }
 
@@ -32495,6 +32531,8 @@ pub fn Database(comptime config: Config) type {
             const keys: []const S.ColumnNumber = switch (kind) {
                 .primary => primaryColumns(table, &key_buffer),
                 .check => if (constraint) |item| checkColumns(table, item.expression.slice(), pool, &key_buffer) else key_buffer[0..0],
+                // conkey lists an EXCLUDE expression as 0.
+                .exclusion => constraint.?.keyColumns(),
                 else => if (constraint) |item| item.keyColumns() else key_buffer[0..0],
             };
             var reference: [48]u8 = undefined;
@@ -34374,8 +34412,7 @@ pub fn Database(comptime config: Config) type {
                         }
                     }
                 },
-                // WITHOUT OVERLAPS keys (tableddl lane); other EXCLUDE
-                // constraints as gist ones (the access method is not kept).
+                // WITHOUT OVERLAPS keys (tableddl lane), else EXCLUDE.
                 .exclusion => {
                     const item = constraint.?;
                     if (item.period != 0) {
@@ -34386,14 +34423,26 @@ pub fn Database(comptime config: Config) type {
                         }
                         text.add(" WITHOUT OVERLAPS)");
                     } else {
-                        text.add("EXCLUDE USING gist (");
+                        const parts = item.exclusionParts();
+                        text.add("EXCLUDE USING ");
+                        text.add(index_catalog.methodName(@enumFromInt(parts.method), parts.hash));
+                        text.add(" (");
+                        var expressions = parts.expressions;
                         for (item.keyColumns(), item.operators[0..item.column_count], 0..) |column, operator, position| {
                             if (position != 0) text.add(", ");
-                            text.ident(table.columns[column].name.slice());
+                            self.writeIndexKey(&scope, table, column, &expressions, pretty, true, &text);
                             text.add(" WITH ");
                             text.add(operator.text());
                         }
                         text.add(")");
+                        writeIncludeColumns(table, item, &text);
+                        // pg_get_indexdef_worker parenthesizes a
+                        // constraint's predicate itself.
+                        if (parts.predicate.len != 0) {
+                            text.add(" WHERE (");
+                            if (!self.writeDeparsed(&scope, &text, table, parts.predicate, ruleutils_types.BOOL, false, pretty)) text.add(parts.predicate);
+                            text.add(")");
+                        }
                     }
                 },
             }
@@ -34410,21 +34459,20 @@ pub fn Database(comptime config: Config) type {
             const scope = self.writerScope();
             var text: CatalogTextWriter = .{ .out = out, .quote_all = self.session.quote_all_identifiers };
             const keys = entry.keys;
-            const index = entry.index;
             if (column == 0) {
                 const schema = if (pretty and self.inRelationSearchPath(table.namespace, table.name.slice())) null else self.namespaceName(table.namespace);
                 self.writeIndexDefinition(&scope, table, schema, entry, pretty, &text);
             } else if (column > 0) {
                 const position: usize = @intCast(column - 1);
                 if (position < keys.len) {
-                    var expressions = if (index) |secondary| secondary.expressions.slice() else &.{};
+                    var expressions = entry.expressions();
                     for (keys[0..position]) |key| if (key == S.expression_key) {
                         _ = takeIndexExpression(&expressions);
                     };
                     self.writeIndexKey(&scope, table, keys[position], &expressions, pretty, false, &text);
-                } else if (index) |secondary| {
-                    const included = position - keys.len;
-                    if (included < secondary.include_count) text.ident(table.columns[secondary.includes[included]].name.slice());
+                } else {
+                    const included = entry.includes();
+                    if (position - keys.len < included.len) text.ident(table.columns[included[position - keys.len]].name.slice());
                 }
             }
             if (text.shortened) return error.TextCapacity;
@@ -36679,7 +36727,7 @@ pub fn Database(comptime config: Config) type {
                         if (range_eval_module.RangeEval(config, E).emptyValue(&cells[period]))
                             return self.raiseWith(error.CheckViolation).message("empty WITHOUT OVERLAPS value found in column \"{s}\" in relation \"{s}\"", .{ table.columns[period].name.slice(), table.name.slice() }).raise();
                     }
-                    switch (try exclusionCheck(table, constraint, cells, @intCast(row), snap)) {
+                    switch (try self.exclusionCheck(table, constraint, cells, @intCast(row), snap)) {
                         .free, .wait => {},
                         .taken => |other| return self.exclusionCreateViolation(table, constraint, cells, other),
                     }
@@ -36925,8 +36973,10 @@ pub fn Database(comptime config: Config) type {
                     for (leaf.constraints[0..leaf.constraint_count], 0..) |*candidate, index| {
                         if (candidate.kind != .exclusion or candidate.column_count != wanted.column_count) continue;
                         var same = true;
-                        for (candidate.keyColumns(), wanted.keyColumns(), candidate.operators[0..candidate.column_count], wanted.operators[0..wanted.column_count]) |a, b, x, y| same = same and columnIn(parent, b, leaf) == a and x == y;
-                        if (same) return .{ .exclusion = index };
+                        for (candidate.keyColumns(), wanted.keyColumns(), candidate.operators[0..candidate.column_count], wanted.operators[0..wanted.column_count]) |a, b, x, y|
+                            same = same and x == y and (if (b == S.expression_key) a == b else columnIn(parent, b, leaf) == a);
+                        const parts = candidate.exclusionParts();
+                        if (same and parts.same(&wanted.exclusionParts())) return .{ .exclusion = index };
                     }
                     return error.UnsupportedStatement;
                 },
@@ -37441,6 +37491,11 @@ pub fn Database(comptime config: Config) type {
                 _ = self.raiseWith(error.ExclusionViolation).message("could not create exclusion constraint \"{s}\"", .{constraint.name.slice()})
             else
                 _ = self.raiseWith(error.ExclusionViolation).message("conflicting key value violates exclusion constraint \"{s}\"", .{constraint.name.slice()});
+            if (constraint.exclusionParts().expressions.len != 0) {
+                self.exclusionTextDetail(table, constraint, cells, existing, creating);
+                _ = self.amendFailure(error.ExclusionViolation).schema(self.namespaceName(table.namespace)).table(table.name.slice()).constraint(constraint.name.slice());
+                return error.ExclusionViolation;
+            }
             self.messages.put(.detail, "Key ");
             self.appendKey(table, constraint.keyColumns(), cells, constraint.keyColumns());
             self.messages.append(.detail, if (creating) " conflicts with key (" else " conflicts with existing key (");
@@ -37457,6 +37512,51 @@ pub fn Database(comptime config: Config) type {
             self.messages.append(.detail, ").");
             _ = self.amendFailure(error.ExclusionViolation).schema(self.namespaceName(table.namespace)).table(table.name.slice()).constraint(constraint.name.slice());
             return error.ExclusionViolation;
+        }
+
+        /// exclusionReport's DETAIL over expression keys, each as
+        /// pg_get_indexdef_columns prints it (BuildIndexValueDescription).
+        noinline fn exclusionTextDetail(self: *Self, table: *const S.Table, constraint: *const S.Constraint, cells: *const E.Row, existing: u32, creating: bool) void {
+            const role = self.session.role;
+            if (self.catalog_objects.rowSecurity(role, table.oid, self.seq_snap)) return;
+            if (!self.catalog_objects.tablePrivileges(role, table.oid, CO.priv_select, self.seq_snap)) return;
+            const pool = self.workspace.pool();
+            const mark = markPool(pool);
+            defer resetPool(pool, mark);
+            const scope = self.writerScope();
+            var buffer: [512]u8 = undefined;
+            var names: CatalogTextWriter = .{ .out = &buffer, .quote_all = self.session.quote_all_identifiers };
+            var expressions = constraint.exclusionParts().expressions;
+            for (constraint.keyColumns(), 0..) |column, position| {
+                if (position != 0) names.add(", ");
+                self.writeIndexKey(&scope, table, column, &expressions, true, false, &names);
+            }
+            if (names.shortened) return;
+            const context = self.bindContext("", .standard, self.seq_snap);
+            var texts: ExclusionTexts = .{};
+            texts.predicate = B.bindExclusionParts(&context, self.tableSlotOf(table), constraint, &texts.sources, &texts.roots) catch return;
+            const ctx = self.evalContext("");
+            var row_scratch: S.VersionRowScratch = undefined;
+            const stored = S.borrowVersionRow(table, existing, &row_scratch);
+            const report = &self.messages;
+            for ([_]*const E.Row{ cells, stored }, 0..) |row, side| {
+                if (side == 0) report.put(.detail, "Key (") else report.append(.detail, if (creating) " conflicts with key (" else " conflicts with existing key (");
+                report.append(.detail, names.out[0..names.len]);
+                report.append(.detail, ")=(");
+                var ordinal: usize = 0;
+                for (constraint.keyColumns(), 0..) |column, position| {
+                    if (position != 0) report.append(.detail, ", ");
+                    if (column != S.expression_key) {
+                        self.appendCellText(&row[column]);
+                        continue;
+                    }
+                    const value = texts.value(&ctx, ordinal, row) catch V.Cell.null_value;
+                    ordinal += 1;
+                    self.appendCellText(&value);
+                }
+                report.append(.detail, ")");
+            }
+            report.append(.detail, ".");
         }
 
         /// ri_ReportViolation for a referencing row: `insert or update on
@@ -38153,7 +38253,8 @@ pub fn Database(comptime config: Config) type {
             const table = &self.tables[table_index];
             for (table.constraints[0..table.constraint_count]) |*constraint| {
                 if (constraint.kind != .exclusion) continue;
-                if (old) |previous| if (!S.keyChanged(constraint, previous, cells)) continue;
+                const parts = constraint.exclusionParts();
+                if (parts.plain()) if (old) |previous| if (!S.keyChanged(constraint, previous, cells)) continue;
                 // WITHOUT OVERLAPS keys refuse an empty period (PostgreSQL
                 // ExecWithoutOverlapsNotEmpty, 23514; tableddl lane).
                 if (constraint.period != 0) {
@@ -38165,7 +38266,7 @@ pub fn Database(comptime config: Config) type {
                     self.txs[slot].deferred_checks = true;
                     continue;
                 }
-                switch (try exclusionCheck(table, constraint, cells, own_slot, snap)) {
+                switch (try self.exclusionCheck(table, constraint, cells, own_slot, snap)) {
                     .free => {},
                     .taken => |version| return self.exclusionViolation(table, constraint, cells, version),
                     .wait => |owner| {
@@ -38177,7 +38278,86 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
-        fn exclusionCheck(table: *const S.Table, constraint: *const S.Constraint, cells: *const E.Row, own_slot: u32, snap: Snapshot) Error!S.KeyState {
+        /// The expression elements and predicate of an EXCLUDE constraint,
+        /// bound over `table` in the statement pool.
+        const ExclusionTexts = struct {
+            sources: [S.key_capacity][]const u8 = undefined,
+            roots: [S.key_capacity]u16 = undefined,
+            predicate: u16 = ast.none,
+
+            fn inPredicate(self: *const ExclusionTexts, ctx: *const E.Context, constraint: *const S.Constraint, cells: *const E.Row) Error!bool {
+                if (self.predicate == ast.none) return true;
+                var sub = ctx.*;
+                sub.source = constraint.exclusionParts().predicate;
+                sub.row = cells;
+                const verdict = try E.eval(&sub, self.predicate);
+                return verdict == .boolean and verdict.boolean;
+            }
+
+            fn value(self: *const ExclusionTexts, ctx: *const E.Context, ordinal: usize, cells: *const E.Row) Error!V.Cell {
+                var sub = ctx.*;
+                sub.source = self.sources[ordinal];
+                sub.row = cells;
+                return E.eval(&sub, self.roots[ordinal]);
+            }
+        };
+
+        /// exclusionCheck over expressions or a predicate: a row outside the
+        /// predicate neither conflicts nor is conflicted with
+        /// (ExecInsertIndexTuples, check_exclusion_or_unique_constraint).
+        noinline fn exclusionTextCheck(self: *Self, table: *const S.Table, constraint: *const S.Constraint, cells: *const E.Row, own_slot: u32, snap: Snapshot) Error!S.KeyState {
+            try stack_guard.check();
+            const pool = self.workspace.pool();
+            const mark = markPool(pool);
+            defer resetPool(pool, mark);
+            const context = self.bindContext("", .standard, snap);
+            var texts: ExclusionTexts = .{};
+            texts.predicate = try B.bindExclusionParts(&context, self.tableSlotOf(table), constraint, &texts.sources, &texts.roots);
+            const ctx = self.evalContext("");
+            if (!try texts.inPredicate(&ctx, constraint, cells)) return .free;
+            var keys: [S.key_capacity]V.Cell = undefined;
+            var ordinal: usize = 0;
+            for (constraint.keyColumns(), 0..) |column, position| {
+                if (column == S.expression_key) {
+                    keys[position] = try texts.value(&ctx, ordinal, cells);
+                    ordinal += 1;
+                } else keys[position] = cells[column];
+                if (keys[position] == .null_value) return .free;
+            }
+            var waiting: ?u16 = null;
+            var row_scratch: S.VersionRowScratch = undefined;
+            for (table.versions[0..table.version_high], 0..) |*version, index| {
+                if (version.rowLink() == 0 or version.rowSlot() == own_slot) continue;
+                // An aborted, deleted or invisible version is left alone:
+                // its expressions are not evaluated again.
+                var candidate = waiting;
+                const state = S.classify(version, index, snap, &candidate);
+                if (state == null and candidate == waiting and waiting == null) continue;
+                try self.session.checkpoint();
+                const stored = S.borrowVersionRow(table, @intCast(index), &row_scratch);
+                var all = true;
+                for (constraint.keyColumns(), constraint.operators[0..constraint.column_count], 0..) |column, operator, position| {
+                    if (!all) break;
+                    if (column != S.expression_key) all = try exclusionMatch(operator, &stored[column], &keys[position]);
+                }
+                ordinal = 0;
+                for (constraint.keyColumns(), constraint.operators[0..constraint.column_count], 0..) |column, operator, position| {
+                    if (!all) break;
+                    if (column != S.expression_key) continue;
+                    const value = try texts.value(&ctx, ordinal, stored);
+                    ordinal += 1;
+                    all = try exclusionMatch(operator, &value, &keys[position]);
+                }
+                if (!all or !try texts.inPredicate(&ctx, constraint, stored)) continue;
+                waiting = candidate;
+                if (state) |found| return found;
+            }
+            return if (waiting) |owner| .{ .wait = owner } else .free;
+        }
+
+        fn exclusionCheck(self: *Self, table: *const S.Table, constraint: *const S.Constraint, cells: *const E.Row, own_slot: u32, snap: Snapshot) Error!S.KeyState {
+            const parts = constraint.exclusionParts();
+            if (!parts.plain()) return self.exclusionTextCheck(table, constraint, cells, own_slot, snap);
             for (constraint.keyColumns()) |column| if (cells[column] == .null_value) return .free;
             var waiting: ?u16 = null;
             for (table.versions[0..table.version_high], 0..) |*version, index| {
@@ -39133,7 +39313,7 @@ pub fn Database(comptime config: Config) type {
                         .taken => return self.uniqueViolation(self.tableSlotOf(table), if (constraint.kind == .primary) .primary else .{ .constraint = position }, cells),
                         .free, .wait => {},
                     },
-                    .exclusion => switch (try exclusionCheck(table, constraint, cells, row, snap)) {
+                    .exclusion => switch (try self.exclusionCheck(table, constraint, cells, row, snap)) {
                         .taken => |version| return self.exclusionViolation(table, constraint, cells, version),
                         .free, .wait => {},
                     },
@@ -39480,7 +39660,7 @@ pub fn Database(comptime config: Config) type {
                     break :blk S.primaryKeyCheck(table, &cells[column], 0xffffffff, snap);
                 },
                 .constraint => |index| S.uniqueCheck(table, &table.constraints[index], cells, 0xffffffff, snap),
-                .exclusion => |index| try exclusionCheck(table, &table.constraints[index], cells, 0xffffffff, snap),
+                .exclusion => |index| try self.exclusionCheck(table, &table.constraints[index], cells, 0xffffffff, snap),
                 .index => |which| blk: {
                     if (S.hasIndexTree(table, which)) self.dml_index_walks += 1;
                     break :blk try S.indexUniqueCheck(table, which, cells, 0xffffffff, snap, self.session.control);
@@ -39501,7 +39681,7 @@ pub fn Database(comptime config: Config) type {
             // arbitrates DO NOTHING too (ExecCheckIndexConstraints).
             for (table.constraints[0..table.constraint_count]) |*constraint| {
                 if (constraint.kind != .exclusion or constraint.deferrable) continue;
-                switch (try exclusionCheck(table, constraint, cells, 0xffffffff, snap)) {
+                switch (try self.exclusionCheck(table, constraint, cells, 0xffffffff, snap)) {
                     .free => {},
                     .taken => |version| return version,
                     .wait => |owner| {

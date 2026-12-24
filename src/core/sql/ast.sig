@@ -1571,8 +1571,14 @@ pub fn Ast(comptime config: types.Config) type {
             /// KEY (..., PERIOD last) REFERENCES t (..., PERIOD last)
             /// (PostgreSQL 18 temporal keys; tableddl lane).
             without_overlaps: bool = false,
-            /// UNIQUE / PRIMARY KEY (...) INCLUDE (columns) (Pool.namesOf).
+            /// UNIQUE / PRIMARY KEY / EXCLUDE (...) INCLUDE (columns)
+            /// (Pool.namesOf).
             includes: Run = .{},
+            /// EXCLUDE's access method: index_catalog.Method + 1, 0x80 for
+            /// hash (0: none written). `expression` and `node` are its WHERE
+            /// predicate; a key whose name tag has bit 7 is an expression
+            /// (its Ident spans the text).
+            method: u8 = 0,
             period: bool = false,
             ref_period: bool = false,
 

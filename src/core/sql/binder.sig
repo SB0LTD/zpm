@@ -10387,7 +10387,16 @@ pub fn Binder(comptime config: types.Config) type {
         /// (CREATE / ALTER), before its transaction publishes.
         pub fn validateConstraints(context: *const Context, index: usize) Error!void {
             var checks: [config.table_constraints]u16 = @splat(none);
-            try bindChecks(context, index, &context.tables[index], &checks);
+            const entry = &context.tables[index];
+            try bindChecks(context, index, entry, &checks);
+            for (entry.constraints[0..entry.constraint_count]) |*constraint| {
+                if (constraint.kind != .exclusion) continue;
+                const parts = constraint.exclusionParts();
+                if (parts.plain()) continue;
+                var sources: [S.key_capacity][]const u8 = undefined;
+                var roots: [S.key_capacity]u16 = undefined;
+                _ = try bindExclusionParts(context, index, constraint, &sources, &roots);
+            }
         }
 
         fn bindDefaults(context: *const Context, index: usize, entry: *const S.Table, needed: *const [config.columns]bool, defaults: *[config.columns]u16, generated: *[config.columns]u16) Error!void {
@@ -27167,6 +27176,7 @@ pub fn Binder(comptime config: types.Config) type {
                 } else for (constraint.keyColumns()) |key| {
                     uses = uses or key == position;
                 }
+                uses = uses or try exclusionReads(context, constraint, out.columns[0..out.count], position);
                 if (constraint.kind == .foreign) for (constraint.keyColumns(), constraint.refColumns()) |key, referenced| {
                     if (key != position) continue;
                     // "foreign key constraint cannot be implemented" (42804).
@@ -27221,6 +27231,18 @@ pub fn Binder(comptime config: types.Config) type {
             const count = visibleTables(context, &slots);
             for (slots[0..count]) |slot| if (context.tables[slot].oid == oid) return slot;
             return null;
+        }
+
+        /// Whether an EXCLUDE constraint's expressions or predicate read
+        /// column `position`.
+        fn exclusionReads(context: *const Context, constraint: *const S.Constraint, columns: []const V.Column, position: usize) Error!bool {
+            const parts = constraint.exclusionParts();
+            for ([_][]const u8{ parts.expressions, parts.predicate }) |text| {
+                if (text.len == 0) continue;
+                var pieces = std_split(text);
+                while (pieces.next()) |piece| if ((try textColumns(context, piece, columns))[position]) return true;
+            }
+            return false;
         }
 
         /// DROP COLUMN of new column `first` (ddl-alter, wave 5: generated
@@ -27303,18 +27325,15 @@ pub fn Binder(comptime config: types.Config) type {
                 var included: [S.key_capacity]S.ColumnNumber = undefined;
                 const extra = constraint.includeColumns(&included);
                 for (extra) |key| uses = uses or key == position;
+                uses = uses or try exclusionReads(context, constraint, out.columns[0..out.count], position);
                 if (uses) {
                     removeConstraint(out, at);
                     continue;
                 }
                 for (constraint.columns[0..constraint.column_count]) |*key| {
-                    if (key.* > position) key.* -= 1;
+                    if (key.* != S.expression_key and key.* > position) key.* -= 1;
                 }
-                for (extra, 0..) |key, slot| if (key > position) {
-                    const number: u16 = @intCast(key - 1);
-                    constraint.expression.bytes[2 * slot] = @truncate(number);
-                    constraint.expression.bytes[2 * slot + 1] = @truncate(number >> 8);
-                };
+                for (extra, 0..) |key, slot| if (key > position) constraint.setIncludeColumn(slot, key - 1);
                 at += 1;
             }
             // A partitioned table's key columns after it move down (a key
@@ -28181,8 +28200,9 @@ pub fn Binder(comptime config: types.Config) type {
                         if (rowVolatileDefault(context, id)) {
                             // A volatile default takes a value per row: the
                             // table is rewritten (AT_REWRITE_DEFAULT_VAL),
-                            // as an added stored generated column is.
-                            if (context.dialect != .postgres or entry.parent != 0 or hasChildren(context, entry.oid) or context.family_target != null) return error.UnsupportedStatement;
+                            // as an added stored generated column is; each
+                            // member of a family rewrites its own rows.
+                            if (context.dialect != .postgres) return error.UnsupportedStatement;
                             var sub = context.*;
                             sub.source = text;
                             const parsed = try P.parseExpression(sub.source, context.pool);
@@ -28280,6 +28300,16 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     for (out.constraints[0..out.constraint_count]) |*constraint| {
                         if (constraint.kind == .check) constraint.expression = try renameReferences(constraint.expression.slice(), from.slice(), to.slice());
+                        if (constraint.kind == .exclusion) {
+                            var parts = constraint.exclusionParts();
+                            if (!parts.plain()) {
+                                const expressions = try renameParts(parts.expressions, from.slice(), to.slice());
+                                const predicate = try renameReferences(parts.predicate, from.slice(), to.slice());
+                                parts.expressions = expressions.slice();
+                                parts.predicate = predicate.slice();
+                                try constraint.setExclusion(&parts);
+                            }
+                        }
                     }
                     for (out.extras.indexes[0..out.extras.index_count]) |*candidate| {
                         candidate.expressions = try renameParts(candidate.expressions.slice(), from.slice(), to.slice());
@@ -28455,7 +28485,7 @@ pub fn Binder(comptime config: types.Config) type {
                         // A partitioned table's key: each partition attaches
                         // an equal key of its own or gets one named after it
                         // (DefineIndex recursing), checked over its rows.
-                        if ((definition.kind == .primary or definition.kind == .unique) and context.tables[found.slot].relkind == 'p') {
+                        if ((definition.kind == .primary or definition.kind == .unique or definition.kind == .exclusion) and context.tables[found.slot].relkind == 'p') {
                             try addMemberKey(context, definition, entry, out);
                             continue;
                         }
@@ -29860,7 +29890,7 @@ pub fn Binder(comptime config: types.Config) type {
             var keys: [config.table_constraints + 1]S.Constraint = undefined;
             var key_count: usize = 0;
             for (parent.constraints[0..parent.constraint_count]) |*constraint| {
-                if (constraint.kind != .primary and constraint.kind != .unique) continue;
+                if (constraint.kind != .primary and constraint.kind != .unique and constraint.kind != .exclusion) continue;
                 keys[key_count] = constraint.*;
                 key_count += 1;
             }
@@ -29872,17 +29902,23 @@ pub fn Binder(comptime config: types.Config) type {
             };
             // In the partition's own column numbering (matched by name).
             for (keys[0..key_count]) |*constraint| {
-                for (constraint.columns[0..constraint.column_count]) |*column| {
+                for (constraint.columns[0..constraint.column_count]) |*column| if (column.* != S.expression_key) {
                     column.* = @intCast(definitionColumn(out.columns[0..out.count], parent.columns[column.*].name.slice()) orelse column.*);
-                }
+                };
                 mapIncludes(constraint, parent.columns[0..parent.column_count], out.columns[0..out.count], 0);
                 // A partitioned table attached: the key covers its own
                 // partition key (DefineIndex on the clone, 42P16).
-                if (entry.relkind == 'p') try partitionedKeyCovers(context, entry.name.slice(), if (constraint.kind == .primary) "PRIMARY KEY" else "UNIQUE", out.columns[0..out.count], constraint.keyColumns(), &entry.partition);
+                if (entry.relkind == 'p' and constraint.kind == .exclusion) {
+                    try partitionedConstraints(context, entry.name.slice(), out.columns[0..out.count], constraint[0..1], &entry.partition);
+                } else if (entry.relkind == 'p') try partitionedKeyCovers(context, entry.name.slice(), if (constraint.kind == .primary) "PRIMARY KEY" else "UNIQUE", out.columns[0..out.count], constraint.keyColumns(), &entry.partition);
             }
             for (keys[0..key_count]) |*constraint| {
-                var present = constraint.column_count == 1 and out.columns[constraint.columns[0]].primary_key;
+                var present = constraint.kind != .exclusion and constraint.column_count == 1 and out.columns[constraint.columns[0]].primary_key;
                 for (out.constraints[0..out.constraint_count]) |*own| {
+                    if (constraint.kind == .exclusion) {
+                        if (sameExclusion(own, constraint)) present = true;
+                        continue;
+                    }
                     if ((own.kind == .primary or own.kind == .unique) and own.nulls_not_distinct == constraint.nulls_not_distinct and
                         std_eql(S.ColumnNumber, own.keyColumns(), constraint.keyColumns())) present = true;
                 }
@@ -29899,18 +29935,9 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                 } else {
                     var name2: [256]u8 = undefined;
-                    var name2_len: usize = 0;
-                    for (copy.keyColumns(), 0..) |column, position| {
-                        if (position != 0) {
-                            name2[name2_len] = '_';
-                            name2_len += 1;
-                        }
-                        const part = out.columns[column].name.slice();
-                        const take = @min(part.len, name2.len - name2_len);
-                        @memcpy(name2[name2_len..][0..take], part[0..take]);
-                        name2_len += take;
-                    }
-                    copy.name = chooseName(context, entry.namespace, out.name.slice(), name2[0..name2_len], "key", out.constraints[0..out.constraint_count], true);
+                    const name2_len = constraintKeyNames(context, out.columns[0..out.count], &copy, &name2);
+                    const label: []const u8 = if (copy.kind != .exclusion or copy.period == 'u') "key" else if (copy.period == 'p') "pkey" else "excl";
+                    copy.name = chooseName(context, entry.namespace, out.name.slice(), name2[0..if (copy.period == 'p') 0 else name2_len], label, out.constraints[0..out.constraint_count], true);
                 }
                 out.constraints[out.constraint_count] = copy;
                 out.check_constraint[out.constraint_count] = true;
@@ -30268,12 +30295,12 @@ pub fn Binder(comptime config: types.Config) type {
             if (definition.without_overlaps or definition.usingIndex(context.pool) != null) return error.UnsupportedStatement;
             var wanted: [S.key_capacity]S.ColumnNumber = undefined;
             var count: usize = 0;
-            for (context.pool.namesOf(definition.columns)) |ident| {
+            if (definition.kind != .exclusion) for (context.pool.namesOf(definition.columns)) |ident| {
                 if (count == wanted.len) return error.ColumnCapacity;
                 wanted[count] = @intCast(alterColumn(out, toName(context, ident).slice()) orelse return error.ColumnNotFound);
                 count += 1;
-            }
-            if (definition.includes.len == 0) {
+            };
+            if (definition.includes.len == 0 and definition.kind != .exclusion) {
                 if (definition.kind == .primary and count == 1 and out.columns[wanted[0]].primary_key) return;
                 for (out.constraints[0..out.constraint_count]) |*own| {
                     if ((own.kind == .primary or own.kind == .unique) and own.nulls_not_distinct == definition.nulls_not_distinct and
@@ -30288,6 +30315,11 @@ pub fn Binder(comptime config: types.Config) type {
             const draft: TableDraft = .{ .name = out.name, .namespace = entry.namespace, .columns = out.columns[0..out.count], .constraints = &out.constraints, .constraint_count = &out.constraint_count };
             try bindTableConstraints(context, (&copy)[0..1], &draft, true);
             if (out.constraint_count != added + 1) return error.UnsupportedStatement;
+            // An equal EXCLUDE constraint of the partition's own attaches.
+            if (definition.kind == .exclusion) for (out.constraints[0..added]) |*own| if (sameExclusion(own, &out.constraints[added])) {
+                out.constraint_count = added;
+                return;
+            };
             if (entry.relkind == 'p') try partitionedConstraints(context, out.name.slice(), out.columns[0..out.count], out.constraints[added .. added + 1], &entry.partition);
             for (out.columns[0..out.count], 0..) |*after, column| {
                 if (after.not_null and !was_not_null.isSet(column)) out.check_not_null[column] = true;
@@ -30605,10 +30637,22 @@ pub fn Binder(comptime config: types.Config) type {
                 const mine = self.constraint orelse return other.constraint == null or self.kind == .primary;
                 const theirs = other.constraint orelse return self.kind == .primary;
                 if (mine.period != theirs.period or mine.nulls_not_distinct != theirs.nulls_not_distinct) return false;
-                if (self.kind == .exclusion) return std.mem.eql(S.ExclusionOperator, mine.operators[0..mine.column_count], theirs.operators[0..theirs.column_count]);
+                if (self.kind == .exclusion) {
+                    const own = mine.exclusionParts();
+                    return own.same(&theirs.exclusionParts()) and std.mem.eql(S.ExclusionOperator, mine.operators[0..mine.column_count], theirs.operators[0..theirs.column_count]);
+                }
                 return true;
             }
         };
+
+        /// CompareIndexInfo over two EXCLUDE constraints whose key columns
+        /// are in one table's numbering.
+        fn sameExclusion(own: *const S.Constraint, other: *const S.Constraint) bool {
+            if (own.kind != .exclusion or other.kind != .exclusion or own.period != other.period) return false;
+            const parts = own.exclusionParts();
+            return parts.same(&other.exclusionParts()) and std_eql(S.ColumnNumber, own.keyColumns(), other.keyColumns()) and
+                std.mem.eql(S.ExclusionOperator, own.operators[0..own.column_count], other.operators[0..other.column_count]);
+        }
 
         fn namedKeyOf(table_name: V.Name, columns: []const V.Column, constraints: []const S.Constraint, name: []const u8) ?NamedKey {
             for (constraints) |*constraint| {
@@ -30955,12 +30999,8 @@ pub fn Binder(comptime config: types.Config) type {
         /// else moved by `offset` (S.Constraint.includeColumns).
         fn mapIncludes(constraint: *S.Constraint, from: []const V.Column, to: []const V.Column, offset: usize) void {
             var included: [S.key_capacity]S.ColumnNumber = undefined;
-            for (constraint.includeColumns(&included), 0..) |key, slot| {
-                const moved: usize = if (from.len != 0) definitionColumn(to, from[key].name.slice()) orelse key else key + offset;
-                const number: u16 = @intCast(moved);
-                constraint.expression.bytes[2 * slot] = @truncate(number);
-                constraint.expression.bytes[2 * slot + 1] = @truncate(number >> 8);
-            }
+            for (constraint.includeColumns(&included), 0..) |key, slot|
+                constraint.setIncludeColumn(slot, if (from.len != 0) definitionColumn(to, from[key].name.slice()) orelse key else key + offset);
         }
 
         /// ALTER TABLE ADD UNIQUE / PRIMARY KEY USING INDEX (transformIndexConstraint
@@ -31145,7 +31185,8 @@ pub fn Binder(comptime config: types.Config) type {
                     .foreign => .foreign,
                     .exclusion => .exclusion,
                 } };
-                for (context.pool.namesOf(definition.columns)) |ident| {
+                // An EXCLUDE constraint's elements: bindExclusion.
+                if (definition.kind != .exclusion) for (context.pool.namesOf(definition.columns)) |ident| {
                     const wanted = toName(context, ident);
                     const column = definitionColumn(columns, wanted.slice()) orelse switch (definition.kind) {
                         .foreign => if (context.dialect == .postgres and systemColumnName(wanted.slice()))
@@ -31168,9 +31209,9 @@ pub fn Binder(comptime config: types.Config) type {
                     if (entry.column_count == S.key_capacity) return error.ColumnCapacity;
                     entry.columns[entry.column_count] = column;
                     entry.column_count += 1;
-                }
+                };
                 // INCLUDE (columns): kept in `expression` (S.Constraint.includeColumns).
-                for (context.pool.namesOf(definition.includes)) |ident| {
+                if (definition.kind != .exclusion) for (context.pool.namesOf(definition.includes)) |ident| {
                     const wanted = toName(context, ident);
                     const column = definitionColumn(columns, wanted.slice()) orelse
                         return (if (creating) failAtConstraint(context, error.ColumnNotFound, definition) else fail(context, error.ColumnNotFound)).message("column \"{s}\" named in key does not exist", .{wanted.slice()}).raise();
@@ -31179,7 +31220,7 @@ pub fn Binder(comptime config: types.Config) type {
                     entry.expression.bytes[entry.expression.len] = @truncate(number);
                     entry.expression.bytes[entry.expression.len + 1] = @truncate(number >> 8);
                     entry.expression.len += 2;
-                }
+                };
                 var name2: [256]u8 = undefined;
                 var name2_len: usize = 0;
                 if (definition.without_overlaps) try bindWithoutOverlaps(context, definition, out, &entry);
@@ -31553,31 +31594,135 @@ pub fn Binder(comptime config: types.Config) type {
             }
         }
 
-        /// EXCLUDE [USING gist | btree | hash] (column WITH op, ...): `=` over
-        /// any comparable type, `&&` over range columns (42883 otherwise).
+        /// EXCLUDE [USING method] (element WITH op, ...) [INCLUDE (...)]
+        /// [WHERE (predicate)]: `=` over any comparable type, `&&` over range
+        /// and geometric ones, `-|-` over ranges (42883 otherwise). The
+        /// expressions and the predicate are kept as text and bound over the
+        /// stored table (bindExclusionParts).
         fn bindExclusion(context: *const Context, definition: *const Ast.ConstraintDef, out: *const TableDraft, entry: *S.Constraint, name2: *[256]u8, name2_len: *usize) Error!void {
-            for (entry.keyColumns(), context.pool.nameTagsOf(definition.columns), 0..) |column, operator, position| {
-                if (position != 0 and name2_len.* < name2.len) {
-                    name2[name2_len.*] = '_';
-                    name2_len.* += 1;
+            var expressions: V.Text = .{};
+            var ordered = true;
+            for (context.pool.namesOf(definition.columns), context.pool.nameTagsOf(definition.columns)) |ident, tag| {
+                if (entry.column_count == S.key_capacity) return error.ColumnCapacity;
+                const operator: S.ExclusionOperator = @enumFromInt(tag & 0x7f);
+                if (operator != .equal) ordered = false;
+                var column: S.ColumnNumber = S.expression_key;
+                if (tag & 0x80 != 0) {
+                    const text = ident.span.slice(context.source);
+                    if (entry.column_count != 0 and expressions.len != 0) {
+                        if (expressions.len == config.text_bytes) return error.TextCapacity;
+                        expressions.bytes[expressions.len] = 0;
+                        expressions.len += 1;
+                    }
+                    if (text.len > config.text_bytes - expressions.len) return error.TextCapacity;
+                    @memcpy(expressions.bytes[expressions.len..][0..text.len], text);
+                    expressions.len += text.len;
+                } else {
+                    column = try exclusionColumn(context, out, ident);
+                    for (entry.keyColumns()) |previous| if (previous == column) return error.DuplicateColumn;
+                    if (out.columns[column].virtual) return error.UnsupportedStatement;
+                    if (out.columns[column].data_type == .json) return error.UndefinedFunction;
+                    try exclusionOperand(types.typeOfData(out.columns[column].data_type), operator);
                 }
-                const column_name = out.columns[column].name.slice();
-                const take = @min(column_name.len, name2.len - name2_len.*);
-                @memcpy(name2[name2_len.*..][0..take], column_name[0..take]);
-                name2_len.* += take;
-                if (out.columns[column].virtual) return error.UnsupportedStatement;
-                if (operator == 2) {
-                    // A range, or a box / circle / polygon (gist's
-                    // geometric opclasses; round 13, ddl lane).
-                    const ty = types.typeOfData(out.columns[column].data_type);
-                    if (types.rangeSubtype(ty) == null and ty != .box and ty != .circle and ty != .polygon) return error.UndefinedFunction;
-                    entry.operators[position] = .overlap;
-                } else if (operator == 3) {
-                    // -|- over a range column (range_ops, gist).
-                    if (types.rangeSubtype(types.typeOfData(out.columns[column].data_type)) == null) return error.UndefinedFunction;
-                    entry.operators[position] = .adjacent;
-                } else entry.operators[position] = .equal;
+                entry.columns[entry.column_count] = column;
+                entry.operators[entry.column_count] = operator;
+                entry.column_count += 1;
             }
+            var includes: [2 * S.key_capacity]u8 = undefined;
+            var included: usize = 0;
+            for (context.pool.namesOf(definition.includes)) |ident| {
+                const column = try exclusionColumn(context, out, ident);
+                if (included + entry.column_count >= S.key_capacity) return error.ColumnCapacity;
+                const number: u16 = @intCast(column);
+                includes[2 * included] = @truncate(number);
+                includes[2 * included + 1] = @truncate(number >> 8);
+                included += 1;
+            }
+            // Without USING the method is btree (DEFAULT_INDEX_TYPE); an
+            // operator btree has no strategy for takes gist, which has.
+            const coded = definition.method;
+            const method: u8 = if (coded == 0) (if (ordered) 0 else @intFromEnum(IC.Method.gist)) else (coded & 0x7f) - 1;
+            const hash = coded & 0x80 != 0;
+            if (included != 0 and hash) return fail(context, error.UnsupportedStatement).message("access method \"hash\" does not support included columns", .{}).raise();
+            if (hash and entry.column_count > 1) return fail(context, error.UnsupportedStatement).message("access method \"hash\" does not support multicolumn indexes", .{}).raise();
+            try entry.setExclusion(&.{ .method = method, .hash = hash, .includes = includes[0 .. 2 * included], .expressions = expressions.slice(), .predicate = definition.expression.slice(context.source) });
+            name2_len.* = constraintKeyNames(context, out.columns, entry, name2);
+        }
+
+        fn exclusionColumn(context: *const Context, out: *const TableDraft, ident: ast.Ident) Error!S.ColumnNumber {
+            const wanted = toName(context, ident);
+            return definitionColumn(out.columns, wanted.slice()) orelse
+                fail(context, error.ColumnNotFound).message("column \"{s}\" named in key does not exist", .{wanted.slice()}).raise();
+        }
+
+        fn exclusionOperand(ty: ast.Type, operator: S.ExclusionOperator) Error!void {
+            switch (operator) {
+                .equal => {},
+                // A range, or a box / circle / polygon (gist's geometric
+                // opclasses; round 13, ddl lane).
+                .overlap => if (types.rangeSubtype(ty) == null and ty != .box and ty != .circle and ty != .polygon) return error.UndefinedFunction,
+                // -|- over ranges (range_ops, gist).
+                .adjacent => if (types.rangeSubtype(ty) == null) return error.UndefinedFunction,
+            }
+        }
+
+        /// An EXCLUDE constraint's expression elements and predicate bound
+        /// over the stored table: `roots[e]` from `sources[e]` in key order,
+        /// the predicate's root returned (`none`: none).
+        pub fn bindExclusionParts(context: *const Context, table: usize, constraint: *const S.Constraint, sources: *[S.key_capacity][]const u8, roots: *[S.key_capacity]u16) Error!u16 {
+            const parts = constraint.exclusionParts();
+            var texts = std_split(parts.expressions);
+            var count: usize = 0;
+            for (constraint.keyColumns(), constraint.operators[0..constraint.column_count]) |column, operator| {
+                if (column != S.expression_key) continue;
+                const text = texts.next() orelse return error.InvalidObjectDefinition;
+                sources[count] = text;
+                roots[count] = try bindIndexText(context, text, table, false);
+                const ty = context.node(roots[count]).ty;
+                if (ty == .json) return error.UndefinedFunction;
+                try exclusionOperand(ty, operator);
+                count += 1;
+            }
+            return if (parts.predicate.len == 0) none else bindIndexText(context, parts.predicate, table, true);
+        }
+
+        /// ChooseIndexColumnNames over a key constraint: its key columns
+        /// (an expression's FigureIndexColname, numbered when taken), then
+        /// its INCLUDE columns, joined with `_` into `out`.
+        fn constraintKeyNames(context: *const Context, columns: []const V.Column, constraint: *const S.Constraint, out: *[256]u8) usize {
+            var length: usize = 0;
+            var included: [S.key_capacity]S.ColumnNumber = undefined;
+            const extra = constraint.includeColumns(&included);
+            const parts_of = constraint.exclusionParts();
+            var parts = std_split(parts_of.expressions);
+            var names: [2 * S.key_capacity]V.Name = undefined;
+            for (0..constraint.column_count + extra.len) |position| {
+                const column = if (position < constraint.column_count) constraint.columns[position] else extra[position - constraint.column_count];
+                if (position != 0 and length < out.len) {
+                    out[length] = '_';
+                    length += 1;
+                }
+                const origin = if (column == S.expression_key) expressionColumnName(context, parts.next() orelse "") else columns[column].name;
+                var current = origin;
+                var suffix: usize = 1;
+                while (true) : (suffix += 1) {
+                    const clash = for (names[0..position]) |*previous| {
+                        if (types.same(previous.slice(), current.slice())) break true;
+                    } else false;
+                    if (!clash) break;
+                    var digits: [20]u8 = undefined;
+                    const text = std.fmt.bufPrint(&digits, "{d}", .{suffix}) catch break;
+                    current = origin;
+                    const room = @min(text.len, current.bytes.len - current.len);
+                    @memcpy(current.bytes[current.len..][0..room], text[0..room]);
+                    current.len += room;
+                }
+                names[position] = current;
+                const take = @min(current.len, out.len - length);
+                @memcpy(out[length..][0..take], current.slice()[0..take]);
+                length += take;
+            }
+            return length;
         }
 
         /// The view text with `schema.` before each relation recorded in
@@ -32050,22 +32195,14 @@ pub fn Binder(comptime config: types.Config) type {
                 // expandTableLikeClause: a copied CHECK is not NOT VALID
                 // (initially_valid = ccenforced; NOT ENFORCED shows alone).
                 if (constraint.kind == .check) copy.not_valid = false;
-                for (copy.columns[0..copy.column_count]) |*column| column.* += offset;
+                for (copy.columns[0..copy.column_count]) |*column| if (column.* != S.expression_key) {
+                    column.* += offset;
+                };
                 mapIncludes(&copy, &.{}, &.{}, offset);
                 // CHECK texts name columns, not positions: they keep theirs.
                 if (constraint.kind != .check) {
                     var name2: [256]u8 = undefined;
-                    var name2_len: usize = 0;
-                    for (copy.keyColumns(), 0..) |column, index| {
-                        if (index != 0) {
-                            name2[name2_len] = '_';
-                            name2_len += 1;
-                        }
-                        const part = out.columns[column].name.slice();
-                        const take = @min(part.len, name2.len - name2_len);
-                        @memcpy(name2[name2_len..][0..take], part[0..take]);
-                        name2_len += take;
-                    }
+                    const name2_len = constraintKeyNames(context, out.columns[0..out.count], &copy, &name2);
                     // A WITHOUT OVERLAPS key is named as the key it is.
                     const primary = constraint.kind == .primary or (constraint.kind == .exclusion and constraint.period == 'p');
                     const unique = constraint.kind == .unique or (constraint.kind == .exclusion and constraint.period == 'u');
