@@ -270,6 +270,10 @@ pub fn Ruleutils(comptime config: types.Config) type {
         /// (the column reads as it; near lane r13).
         pub const Domain = struct { oid: u32 = 0, typmod: i32 = -1 };
 
+        /// One step of an assignment target (`f4[1].if2`): an array's
+        /// element, a slice of it, or a composite's field.
+        pub const TargetStep = union(enum) { element, slice, field: Name };
+
         /// The engine side of a deparse: catalog lookups under the
         /// statement snapshot.
         pub const Env = struct {
@@ -284,6 +288,9 @@ pub fn Ruleutils(comptime config: types.Config) type {
             /// The domain an unqualified type name finds on the path
             /// (none: a domain-typed JSON_TABLE column stays outside).
             domain: ?*const fn (ptr: *const anyopaque, name: []const u8, out: *Domain) bool = null,
+            /// The type an assignment target's subscripts and fields reach
+            /// from column `index` (none: such targets stay outside).
+            target: ?*const fn (ptr: *const anyopaque, rel: *const Relation, index: usize, steps: []const TargetStep, out: *Column) bool = null,
             session: *const value_module.Session,
             quote_all: bool = false,
             /// The text is a stored definition (not shown): an alias
@@ -2232,6 +2239,17 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     // transformXmlExpr's IS_XMLCONCAT: the arguments as xml.
                     n.func = .xmlconcat;
                     return self.xmlExpr(scope, id);
+                } else if (n.b != none and n.qualifier.len == 0 and !n.name.quoted and !n.star and !n.distinct and n.c == none and n.window == none and
+                    types.same(self.ident(n.name).slice(), "grouping"))
+                {
+                    // GroupingFunc.
+                    n.func = .grouping;
+                    return self.function(scope, id);
+                },
+                .grouping => {
+                    var item = n.b;
+                    while (item != none) : (item = self.node(item).next) try self.expr(scope, item);
+                    return setType(n, R.INT4, -1);
                 },
                 .greatest, .least => return self.commonArgs(scope, id, n.b),
                 // transformContainerSubscripts over an array: int4
@@ -2328,7 +2346,8 @@ pub fn Ruleutils(comptime config: types.Config) type {
         /// subquery or CTE body).
         fn query(self: *Self, index: u16, parent: ?*const Scope, sealed: bool) Error!void {
             const block = &self.pool.queries[index];
-            if (block.lock.strength != .none or block.grouping_sets != none or block.window_defs != none or block.distinct_on_count != 0 or block.rollup)
+            if (block.lock.strength != .none or block.window_defs != none or block.distinct_on_count != 0 or
+                ((block.grouping_sets != none or block.rollup) and block.grouping_tree == none))
                 return error.UnsupportedStatement;
             // Count expressions are analyzed below for a plain SELECT only.
             if ((block.limit_expr != none or block.offset_expr != none) and (block.set_op != .none or block.values != none))
@@ -3290,6 +3309,49 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 try self.out.byte(')');
             }
 
+            /// printSubscripts: `[i]`, `[lo:hi]` ... over the bounds `first`
+            /// links, `word` their layout.
+            fn subscripts(self: *Printer, word: i64, first: u16) Error!void {
+                const layout = subscriptLayout(word);
+                var bound = first;
+                for (layout.flags[0..layout.count]) |flag| {
+                    try self.out.byte('[');
+                    if (flag & subscript_slice == 0) {
+                        // One subscript (in a slice access: 1:n).
+                        if (layout.slice) try self.add("1:");
+                        try self.expr(bound, false);
+                        bound = self.node(bound).next;
+                    } else {
+                        if (flag & subscript_lower != 0) {
+                            try self.expr(bound, false);
+                            bound = self.node(bound).next;
+                        }
+                        try self.out.byte(':');
+                        if (flag & subscript_upper != 0) {
+                            try self.expr(bound, false);
+                            bound = self.node(bound).next;
+                        }
+                    }
+                    try self.out.byte(']');
+                }
+            }
+
+            /// processIndirection: the fields and subscripts of an
+            /// assignment target after its column's name.
+            fn targetSteps(self: *Printer, tree: u16) Error!void {
+                const n = self.node(tree);
+                if (n.kind == .field_select) {
+                    try self.targetSteps(n.a);
+                    try self.out.byte('.');
+                    const field = self.rules.ident(n.name);
+                    return self.quote(field.slice());
+                }
+                if (n.kind != .function) return;
+                if (n.func == .array_set) return self.subscripts(n.integer, self.node(self.node(n.b).next).next);
+                try self.targetSteps(n.b);
+                try self.subscripts(n.integer, self.node(n.b).next);
+            }
+
             fn function(self: *Printer, id: u16) Error!void {
                 const n = self.node(id);
                 if (n.func == .json_query_function) return self.jsonFunctionText(id);
@@ -3328,6 +3390,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 switch (n.func) {
                     .greatest => return self.call("GREATEST", n.b),
                     .least => return self.call("LEAST", n.b),
+                    .grouping => return self.call("GROUPING", n.b),
                     // get_rule_expr's SubscriptingRef: the container
                     // parenthesized unless a Var or FieldSelect, then
                     // printSubscripts (a slice access gives every
@@ -3338,29 +3401,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                         if (parens) try self.out.byte('(');
                         try self.expr(n.b, false);
                         if (parens) try self.out.byte(')');
-                        const layout = subscriptLayout(n.integer);
-                        var bound = base.next;
-                        for (layout.flags[0..layout.count]) |flag| {
-                            try self.out.byte('[');
-                            if (flag & subscript_slice == 0) {
-                                // One subscript (in a slice access: 1:n).
-                                if (layout.slice) try self.add("1:");
-                                try self.expr(bound, false);
-                                bound = self.node(bound).next;
-                            } else {
-                                if (flag & subscript_lower != 0) {
-                                    try self.expr(bound, false);
-                                    bound = self.node(bound).next;
-                                }
-                                try self.out.byte(':');
-                                if (flag & subscript_upper != 0) {
-                                    try self.expr(bound, false);
-                                    bound = self.node(bound).next;
-                                }
-                            }
-                            try self.out.byte(']');
-                        }
-                        return;
+                        return self.subscripts(n.integer, base.next);
                     },
                     .array_constructor => {
                         try self.add("ARRAY[");
@@ -4247,7 +4288,15 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 try printer.keyword(" WHERE ", -indent_std, indent_std, 1);
                 try printer.expr(block.where, false);
             }
-            for (block.group[0..block.group_count], 0..) |key, position| {
+            if (block.grouping_tree != none) {
+                try printer.keyword(" GROUP BY ", -indent_std, indent_std, 1);
+                if (block.group_distinct) try printer.add("DISTINCT ");
+                var element = block.grouping_tree;
+                while (element != none) : (element = self.node(element).next) {
+                    if (element != block.grouping_tree) try printer.add(", ");
+                    try self.groupingSet(printer, block, element, result_names, true);
+                }
+            } else for (block.group[0..block.group_count], 0..) |key, position| {
                 if (position == 0) try printer.keyword(" GROUP BY ", -indent_std, indent_std, 1) else try printer.add(", ");
                 try self.sortExpression(printer, block, key, result_names, false);
             }
@@ -4255,6 +4304,29 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 try printer.keyword(" HAVING ", -indent_std, indent_std, 0);
                 try printer.expr(block.having, false);
             }
+        }
+
+        /// get_rule_groupingset over one node of Select.grouping_tree.
+        fn groupingSet(self: *const Self, printer: *Printer, block: *const Ast.Select, id: u16, result_names: ?*const ResultNames, omit_parens: bool) Error!void {
+            const n = self.node(id);
+            const kind: ast.GroupingNode = @enumFromInt(n.integer);
+            const lone = n.b != none and self.node(n.b).next == none;
+            const parens = kind != .simple or !omit_parens or !lone;
+            switch (kind) {
+                .empty => return printer.add("()"),
+                .simple => {},
+                .rollup => try printer.add("ROLLUP"),
+                .cube => try printer.add("CUBE"),
+                .sets => try printer.add("GROUPING SETS "),
+                .key => return self.sortExpression(printer, block, block.group[n.column], result_names, false),
+            }
+            if (parens) try printer.out.byte('(');
+            var item = n.b;
+            while (item != none) : (item = self.node(item).next) {
+                if (item != n.b) try printer.add(", ");
+                try self.groupingSet(printer, block, item, result_names, kind != .sets);
+            }
+            if (parens) try printer.out.byte(')');
         }
 
         fn valuesWidth(self: *const Self, index: u16) usize {
@@ -5056,7 +5128,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
             var self: Self = .{ .env = env, .pool = pool, .source = source };
             const selected = insert.source == .query;
             if (!(insert.source == .values and insert.rows != none) and !(selected and insert.query != none)) return error.UnsupportedStatement;
-            if (insert.overriding != .none or insert.indirection != none or insert.with != none) return error.UnsupportedStatement;
+            if (insert.overriding != .none or insert.with != none) return error.UnsupportedStatement;
             if (insert.returning.output or insert.returning.old_alias != null or insert.returning.new_alias != null) return error.UnsupportedStatement;
             var target: Relation = .{};
             const schema = if (insert.schema) |qualifier| self.ident(qualifier) else Name{};
@@ -5092,6 +5164,8 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 }
                 count += 1;
             }
+            var trees: [config.columns]u16 = @splat(none);
+            try self.insertTrees(&scope, insert, &trees);
             row = insert.rows;
             while (row != none) : (row = self.node(row).next) {
                 var slot: *u16 = &self.node(row).b;
@@ -5100,7 +5174,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     if (position == count) return error.UnsupportedStatement;
                     if (self.node(slot.*).kind != .default_value) {
                         try self.expr(&scope, slot.*);
-                        const column = env.column(env.ptr, &target, columns[position]);
+                        const column = try self.targetColumn(&target, columns[position], trees[position]);
                         try self.coerceAs(slot, column.oid, column.typmod, true);
                     }
                     slot = &self.node(slot.*).next;
@@ -5139,6 +5213,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
             for (columns[0..count], 0..) |column, index| {
                 if (index != 0) try out.add(", ");
                 try printer.quote(env.column(env.ptr, &target, column).name);
+                if (trees[index] != none) try printer.targetSteps(trees[index]);
             }
             try out.add(") ");
             if (rows > 1) {
@@ -5184,7 +5259,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
             try self.query(insert.query, scope, false);
             const block = self.outputBlock(insert.query);
             const count = block.count;
-            if (count == 0 or count > config.columns or count > target.width) return error.UnsupportedStatement;
+            if (count == 0 or count > config.columns or (!insert.explicit_columns and count > target.width)) return error.UnsupportedStatement;
             var columns: [config.columns]usize = undefined;
             if (insert.explicit_columns) {
                 if (insert.columns.len != count) return error.UnsupportedStatement;
@@ -5201,6 +5276,8 @@ pub fn Ruleutils(comptime config: types.Config) type {
             } else {
                 for (0..count) |index| columns[index] = index;
             }
+            var trees: [config.columns]u16 = @splat(none);
+            try self.insertTrees(scope, insert, &trees);
             var tail: RuleTail = .{};
             if (insert.conflict != null or insert.returning.targets.len != 0) {
                 for (scope.rtes[0..scope.count]) |*rte| rte.rel_visible = false;
@@ -5231,6 +5308,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
             for (columns[0..count], 0..) |column, index| {
                 if (index != 0) try out.add(", ");
                 try printer.quote(env.column(env.ptr, target, column).name);
+                if (trees[index] != none) try printer.targetSteps(trees[index]);
             }
             try out.add(") ");
             // The sub-select's OLD / NEW: the rule's entries, still named.
@@ -5240,6 +5318,62 @@ pub fn Ruleutils(comptime config: types.Config) type {
             try self.printQuery(&printer, insert.query, scope, false, null, true, printer.indent);
             if (insert.conflict) |*conflict| try self.printConflict(&printer, &tail, conflict);
             try self.printReturning(&printer, &tail);
+        }
+
+        /// The subscripts and fields of an INSERT's target positions
+        /// (`f3.if2[1]`; none: a plain column), the subscripts analyzed.
+        fn insertTrees(self: *Self, scope: *const Scope, insert: *const Ast.Insert, trees: *[config.columns]u16) Error!void {
+            var carrier = insert.indirection;
+            while (carrier != none) : (carrier = self.node(carrier).next) {
+                const position = self.node(carrier).integer;
+                if (position < 0 or position >= trees.len) return error.UnsupportedStatement;
+                trees[@intCast(position)] = self.node(carrier).a;
+                try self.targetSubscripts(scope, self.node(carrier).a);
+            }
+        }
+
+        /// Analyzes a target's subscripts (int4, transformContainerSubscripts).
+        fn targetSubscripts(self: *Self, scope: *const Scope, tree: u16) Error!void {
+            const n = self.node(tree);
+            if (n.kind == .field_select) return if (n.star) error.UnsupportedStatement else self.targetSubscripts(scope, n.a);
+            if (n.kind != .function) return;
+            var slot: *u16 = undefined;
+            if (n.func == .array_set) {
+                // array_set(column, value, bounds...): one target alone.
+                if (self.node(n.b).kind != .column) return error.UnsupportedStatement;
+                slot = &self.node(self.node(n.b).next).next;
+            } else {
+                if (n.func != .array_subscript) return error.UnsupportedStatement;
+                try self.targetSubscripts(scope, n.b);
+                slot = &self.node(n.b).next;
+            }
+            while (slot.* != none) {
+                try self.expr(scope, slot.*);
+                try self.coerce(slot, R.INT4, -1);
+                slot = &self.node(slot.*).next;
+            }
+        }
+
+        /// The type the value assigned to a target takes: the column's, or
+        /// what its subscripts and fields (`tree`) reach.
+        fn targetColumn(self: *const Self, relation: *const Relation, column: usize, tree: u16) Error!Column {
+            if (tree == none) return self.env.column(self.env.ptr, relation, column);
+            var steps: [16]TargetStep = undefined;
+            var count: usize = 0;
+            var at = tree;
+            while (true) {
+                const n = self.node(at);
+                const field = n.kind == .field_select;
+                if (!field and (n.kind != .function or (n.func != .array_subscript and n.func != .array_set))) break;
+                if (count == steps.len) return error.UnsupportedStatement;
+                count += 1;
+                steps[steps.len - count] = if (field) .{ .field = self.ident(n.name) } else if (subscriptLayout(n.integer).slice) .slice else .element;
+                at = if (field) n.a else n.b;
+            }
+            const resolve = self.env.target orelse return error.UnsupportedStatement;
+            var out: Column = .{};
+            if (!resolve(self.env.ptr, relation, column, steps[steps.len - count ..], &out) or out.oid == 0) return error.UnsupportedStatement;
+            return out;
         }
 
         /// A rule action's analyzed ON CONFLICT and RETURNING parts.
@@ -5439,8 +5573,10 @@ pub fn Ruleutils(comptime config: types.Config) type {
             const assignments = self.pool.assignmentsOf(update.assignments);
             var columns: [config.columns]usize = undefined;
             if (assignments.len > columns.len) return error.UnsupportedStatement;
+            // Each item's subscripts and fields (none: a plain column).
+            var trees: [config.columns]u16 = undefined;
             for (assignments, 0..) |*assignment, index| {
-                if (assignment.indirection != none or self.node(assignment.value).kind == .default_value) return error.UnsupportedStatement;
+                if (self.node(assignment.value).kind == .default_value) return error.UnsupportedStatement;
                 const wanted = self.ident(assignment.column);
                 var scratch: Name = .{};
                 var found: ?usize = null;
@@ -5448,9 +5584,28 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     if (types.same(self.rteColumn(target_rte, position, &scratch).name, wanted.slice())) found = position;
                 }
                 columns[index] = found orelse return error.UnsupportedStatement;
-                const value: *u16 = @constCast(&assignment.value);
+                var value: *u16 = @constCast(&assignment.value);
+                trees[index] = assignment.indirection;
+                const n = self.node(value.*);
+                if (n.kind == .function and n.func == .array_set) {
+                    // `c[i] = v`: the parser's array_set(c, v, i).
+                    trees[index] = value.*;
+                    if (self.node(n.b).kind != .column) return error.UnsupportedStatement;
+                    value = &self.node(n.b).next;
+                }
+                if (trees[index] != none) try self.targetSubscripts(&scope, trees[index]);
+                if (self.multiSource(value.*)) |source_node| {
+                    // `(a, b) = (SELECT ...)`: the sub-select once, its
+                    // columns assigned (hidden) to the targets.
+                    if (source_node.column != 0) continue;
+                    if (index + source_node.relation > assignments.len) return error.UnsupportedStatement;
+                    const block_index: u16 = @intCast(source_node.integer);
+                    try self.query(block_index, &scope, false);
+                    if (self.outputBlock(block_index).count != source_node.relation) return error.UnsupportedStatement;
+                    continue;
+                }
                 try self.expr(&scope, value.*);
-                const column = env.column(env.ptr, &target_rte.relation, columns[index]);
+                const column = try self.targetColumn(&target_rte.relation, columns[index], trees[index]);
                 try self.coerceAs(value, column.oid, column.typmod, true);
             }
             if (update.where != none) {
@@ -5477,17 +5632,49 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 try printer.quote(self.ident(alias).slice());
             }
             try out.add(" SET ");
+            // get_update_query_targetlist_def.
             for (assignments, 0..) |*assignment, index| {
+                var value = assignment.value;
+                if (self.node(value).kind == .function and self.node(value).func == .array_set) value = self.node(self.node(value).b).next;
+                const multiple = self.multiSource(value);
                 if (index != 0) try out.add(", ");
+                if (multiple) |source_node| if (source_node.column == 0) try out.byte('(');
                 try printer.quote(env.column(env.ptr, &target_rte.relation, columns[index]).name);
+                if (trees[index] != none) try printer.targetSteps(trees[index]);
+                if (multiple) |source_node| {
+                    if (@as(usize, source_node.column) + 1 != source_node.relation) continue;
+                    try out.add(") = (");
+                    try self.printQuery(&printer, @intCast(self.multiSource(self.multiFirst(assignments, index)).?.integer), &scope, false, null, false, printer.indent);
+                    try out.byte(')');
+                    continue;
+                }
                 try out.add(" = ");
-                try printer.expr(assignment.value, false);
+                try printer.expr(value, false);
             }
             if (update.where != none) {
                 try printer.keyword(" WHERE ", -indent_std, indent_std, 1);
                 try printer.expr(update.where, false);
             }
             try self.printReturning(&printer, &tail);
+        }
+
+        /// The sub-select an item of `(a, b) = (SELECT ...)` takes a
+        /// column of (its `column`, of `relation` ones); else null.
+        fn multiSource(self: *const Self, value: u16) ?*const ast.Node {
+            const n = self.node(value);
+            return if (n.kind == .scalar_subquery and n.boolean and n.relation != 0) n else null;
+        }
+
+        /// The value of the first item of the multiple assignment whose
+        /// last item is `last` (the analyzed copy of the sub-select).
+        fn multiFirst(self: *const Self, assignments: []const Ast.Assignment, last: usize) u16 {
+            var at = last;
+            while (true) : (at -= 1) {
+                var value = assignments[at].value;
+                if (self.node(value).kind == .function and self.node(value).func == .array_set) value = self.node(self.node(value).b).next;
+                const n = self.multiSource(value) orelse return value;
+                if (n.column == 0 or at == 0) return value;
+            }
         }
 
         /// The result type of expression `source` over `owner` (an index

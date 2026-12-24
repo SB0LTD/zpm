@@ -33074,7 +33074,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn deparseEnv(scope: *const CatalogScope) RU.Env {
-            return .{ .ptr = scope, .relation = &deparseRelation, .column = &deparseColumn, .function = &deparseFunction, .function_column = &deparseFunctionColumn, .domain = &deparseDomain, .session = scope.session, .quote_all = scope.session.quote_all_identifiers, .stored_form = scope.stored_form };
+            return .{ .ptr = scope, .relation = &deparseRelation, .column = &deparseColumn, .function = &deparseFunction, .function_column = &deparseFunctionColumn, .domain = &deparseDomain, .target = &deparseTarget, .session = scope.session, .quote_all = scope.session.quote_all_identifiers, .stored_form = scope.stored_form };
         }
 
         fn deparseRelationOf(self: *const Self, scope: *const CatalogScope, table: *const S.Table) RU.Relation {
@@ -33223,6 +33223,43 @@ pub fn Database(comptime config: Config) type {
                 return true;
             }
             return false;
+        }
+
+        /// The type an assignment target's steps reach from column `index`
+        /// of `rel`: array elements and composite fields, domains over them
+        /// read as their base types (transformAssignmentIndirection).
+        fn deparseTarget(ptr: *const anyopaque, rel: *const RU.Relation, index: usize, steps: []const RU.TargetStep, out: *RU.Column) bool {
+            const scope: *const CatalogScope = @ptrCast(@alignCast(ptr));
+            const table: *const S.Table = @ptrFromInt(rel.handle);
+            const field = row_types.columnField(&table.columns[index]);
+            var oid = field.oid;
+            var typmod = field.typmod;
+            for (steps) |*step| switch (step.*) {
+                .slice => {},
+                .element => if (oid == types.record_array_oid) {
+                    if (typmod <= 0) return false;
+                    oid = @intCast(typmod);
+                    typmod = -1;
+                } else if (types.typeFromOid(oid)) |data_type| {
+                    oid = types.typeOid(types.elementData(data_type) orelse return false);
+                } else {
+                    oid = row_types.elementOfArrayType(oid);
+                    typmod = -1;
+                },
+                .field => |*name| {
+                    const layout = compositeLayoutHook(@constCast(scope.db), oid) orelse return false;
+                    var fields: CO.CompositeFields = .{ .bytes = layout };
+                    while (fields.next()) |item| {
+                        if (!types.same(item.name, name.slice())) continue;
+                        oid = item.oid;
+                        typmod = item.typmod;
+                        break;
+                    } else return false;
+                },
+            };
+            if (types.typeFromOid(oid) == null) return false;
+            out.* = .{ .oid = oid, .typmod = typmod };
+            return true;
         }
 
         const DeparseMark = struct { len: usize, query_len: usize, window_len: usize, complex: bool, lists: A.Pool.ListMark };

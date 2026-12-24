@@ -6070,11 +6070,20 @@ pub fn Parser(comptime config: types.Config) type {
             var plain = true;
             var lone: GroupingKind = .expression;
             var lone_simple = true;
+            // The elements as written, once one is not a plain key.
+            var tree: u16 = none;
+            var tree_last: u16 = none;
             while (true) {
                 const kind = try self.groupingKind();
                 var simple = true;
-                const element = try self.groupingElement(out, kind, true, &simple);
-                if (kind != .expression) plain = false;
+                const first = out.group_count;
+                var written: u16 = none;
+                const element = try self.groupingElement(out, kind, true, &simple, if (kind == .expression) null else &written);
+                if (kind != .expression) {
+                    if (plain) try self.groupingKeys(&tree, &tree_last, 0, first);
+                    plain = false;
+                    self.linkNode(&tree, &tree_last, written);
+                } else if (!plain) try self.groupingKeys(&tree, &tree_last, first, out.group_count);
                 lone = kind;
                 lone_simple = simple;
                 sets = try self.productSets(sets, element);
@@ -6083,6 +6092,7 @@ pub fn Parser(comptime config: types.Config) type {
             }
             if (plain) return;
             if (out.group_count > 64) return self.over(.group_keys, error.StatementTooComplex);
+            out.grouping_tree = tree;
             if (elements == 1 and (lone == .empty or (lone == .rollup and lone_simple))) {
                 out.rollup = true;
                 return;
@@ -6123,6 +6133,34 @@ pub fn Parser(comptime config: types.Config) type {
             return @as(u64, 1) << @intCast(out.group_count - 1);
         }
 
+        /// Links one element of Select.grouping_tree per key of
+        /// `first..end` (flatten_grouping_sets: a top-level `(a, b)` is
+        /// `a, b`).
+        fn groupingKeys(self: *Self, head: *u16, last: *u16, first: usize, end: usize) Error!void {
+            for (first..end) |position| self.linkNode(head, last, try self.groupingSimple(position, position + 1));
+        }
+
+        /// The `.simple` node of the grouping keys `first..end`.
+        fn groupingSimple(self: *Self, first: usize, end: usize) Error!u16 {
+            var keys: u16 = none;
+            var last: u16 = none;
+            for (first..end) |position| {
+                const key = try self.groupingNode(.key, none);
+                self.pool.nodes[key].column = @intCast(position);
+                self.linkNode(&keys, &last, key);
+            }
+            return self.groupingNode(.simple, keys);
+        }
+
+        fn groupingNode(self: *Self, kind: ast.GroupingNode, content: u16) Error!u16 {
+            return self.pool.add(.{ .kind = .int_literal, .integer = @intFromEnum(kind), .b = content });
+        }
+
+        fn linkNode(self: *Self, head: *u16, last: *u16, id: u16) void {
+            if (head.* == none) head.* = id else self.pool.nodes[last.*].next = id;
+            last.* = id;
+        }
+
         /// One expression or, written as `(a, b, ...)`, a composite set.
         /// `simple` turns false for a composite.
         fn groupingItem(self: *Self, out: *Ast.Select, simple: *bool) Error!u64 {
@@ -6141,28 +6179,39 @@ pub fn Parser(comptime config: types.Config) type {
         }
 
         /// The grouping sets of one element as a mask list.
-        fn groupingElement(self: *Self, out: *Ast.Select, kind: GroupingKind, top: bool, simple: *bool) Error!u16 {
+        fn groupingElement(self: *Self, out: *Ast.Select, kind: GroupingKind, top: bool, simple: *bool, written: ?*u16) Error!u16 {
             try self.enter();
             defer self.leave();
             switch (kind) {
                 .empty => {
                     try self.advance();
                     try self.advance();
+                    if (written) |to| to.* = try self.groupingNode(.empty, none);
                     return self.maskNode(0);
                 },
-                .expression => return self.maskNode(try self.groupingItem(out, simple)),
+                .expression => {
+                    const first = out.group_count;
+                    const mask = try self.groupingItem(out, simple);
+                    if (written) |to| to.* = try self.groupingSimple(first, out.group_count);
+                    return self.maskNode(mask);
+                },
                 .rollup, .cube => {
                     try self.advance();
                     try self.expectSymbol(.lparen);
                     var items: [config.list_keys]u64 = undefined;
                     var count: usize = 0;
+                    var content: u16 = none;
+                    var content_last: u16 = none;
                     while (true) {
                         if (count == config.list_keys) return self.over(.list_keys, error.ColumnCapacity);
+                        const first = out.group_count;
                         items[count] = try self.groupingItem(out, simple);
+                        self.linkNode(&content, &content_last, try self.groupingSimple(first, out.group_count));
                         count += 1;
                         if (!try self.takeSymbol(.comma)) break;
                     }
                     try self.expectSymbol(.rparen);
+                    if (written) |to| to.* = try self.groupingNode(if (kind == .rollup) .rollup else .cube, content);
                     var head: u16 = none;
                     var last: u16 = none;
                     if (kind == .rollup) {
@@ -6195,9 +6244,20 @@ pub fn Parser(comptime config: types.Config) type {
                     var head: u16 = none;
                     var last: u16 = none;
                     var total: usize = 0;
+                    var content: u16 = none;
+                    var content_last: u16 = none;
                     while (true) {
                         const inner = try self.groupingKind();
-                        var nested = try self.groupingElement(out, inner, false, simple);
+                        var item: u16 = none;
+                        var nested = try self.groupingElement(out, inner, false, simple, &item);
+                        // GROUPING SETS inside GROUPING SETS is flattened.
+                        if (inner == .sets) item = self.pool.nodes[item].b;
+                        while (item != none) {
+                            const next = self.pool.nodes[item].next;
+                            self.pool.nodes[item].next = none;
+                            self.linkNode(&content, &content_last, item);
+                            item = next;
+                        }
                         while (nested != none) : (nested = self.pool.nodes[nested].next) {
                             total += 1;
                             if (total > max_grouping_sets) return self.over(.grouping_sets, error.StatementTooComplex);
@@ -6206,6 +6266,7 @@ pub fn Parser(comptime config: types.Config) type {
                         if (!try self.takeSymbol(.comma)) break;
                     }
                     try self.expectSymbol(.rparen);
+                    if (written) |to| to.* = try self.groupingNode(.sets, content);
                     _ = top;
                     return head;
                 },
