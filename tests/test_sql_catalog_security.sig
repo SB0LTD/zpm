@@ -1461,6 +1461,7 @@ fn rowSecurity() !void {
     try same(try renderResult(DB, &(try replicate("WITH d AS (DELETE FROM tdd_cte WHERE id < 3 RETURNING id) SELECT id FROM d"))), "1");
     try as("ramsql");
     try expect("SELECT id, owner FROM tdd_cte ORDER BY id", "2|bob;3|alice");
+    try run("DROP TABLE tdd_cte");
     // Relations in policy expressions are read with the querying role's
     // privileges and row security; a table reached again through its own
     // policies is infinite recursion (42P17).
