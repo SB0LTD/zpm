@@ -32063,8 +32063,7 @@ pub fn Binder(comptime config: types.Config) type {
             while (fields.next()) |field| : (added += 1) {
                 if (out.count == config.columns) return over(context, .columns, error.ColumnCapacity);
                 const typed = types.oidType(field.oid, field.typmod) orelse return error.UnsupportedStatement;
-                var column: V.Column = .{ .name = literalName(field.name), .data_type = dataType(typed.ty), .typmod = typed.typmod };
-                column.collation = field.collation;
+                var column: V.Column = .{ .name = literalName(field.name), .data_type = dataType(typed.ty), .typmod = typed.typmod, .domain = field.domain };
                 for (out.columns[0..out.count]) |*other| {
                     if (types.same(other.name.slice(), column.name.slice())) return fail(context, error.DuplicateColumn).message("column \"{s}\" specified more than once", .{column.name.slice()}).raise();
                 }
