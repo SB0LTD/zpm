@@ -1208,6 +1208,9 @@ pub fn Binder(comptime config: types.Config) type {
             /// transformExpr's EXPR_KIND_GENERATED_COLUMN refusals, with
             /// statement positions when the text is found in the statement.
             generation_check: bool = false,
+            /// The top block of a DECLARE CURSOR whose rows name their base
+            /// rows for WHERE CURRENT OF (carryCursorRows), or none.
+            cursor_query: u16 = none,
             /// Plan storage for general queries; null rejects subqueries.
             plans: ?*Plans = null,
             planning_plan:?*const Plan=null,
@@ -24540,6 +24543,7 @@ pub fn Binder(comptime config: types.Config) type {
                 };
             }
             if (q.lock.strength != .none) try bindLocking(context, q, &scope, id);
+            if (context.cursor_query != none and q == &context.pool.queries[context.cursor_query]) carryCursorRows(context, q, id);
             if (p.decor.count != 0) try decorOutputs(context, p, user_keys, &decor_inner);
             return id;
         }
@@ -24660,6 +24664,47 @@ pub fn Binder(comptime config: types.Config) type {
             if (count > lock_carry_capacity) return overList(context, "locked relations in one query block, twice the relations limit", lock_carry_capacity, error.StatementTooComplex);
             c.carry = true;
             c.carry_count = @intCast(count);
+        }
+
+        /// The most FROM items whose rows a cursor's rows name.
+        pub const cursor_carry_items = 8;
+
+        /// A cursor's rows carry the base rows WHERE CURRENT OF can reach
+        /// (execCurrentOf): those of the FROM items a locking clause locks,
+        /// or, without one, of its only item, a family or row-security
+        /// expansion of one table (search_plan_tree descends an Append),
+        /// unsorted. A plain table's cursor takes the simple path.
+        noinline fn carryCursorRows(context: *const Context, q: *const Ast.Select, id: u16) void {
+            const plans = plansOf(context);
+            var count: usize = 0;
+            if (q.lock.strength == .none) {
+                const p = &plans.items[id];
+                if (p.source_count != 1 or q.order_count != 0 or p.distinct != .none or p.key_count != 0 or p.grouping_sets != none or p.rollup or
+                    p.grouped or p.having != none or p.window_count != 0 or p.unnest_column != none or p.set_call_count != 0 or p.decor.count != 0) return;
+                const source = p.sources[0];
+                if (!source.expansion or source.plan == none) return;
+                carryLocks(context, source.plan, .key_share, true) catch return;
+                count = plans.items[source.plan].carry_count;
+                plans.items[id].carry_sources.set(0);
+            } else {
+                const p = &plans.items[id];
+                for (p.sources[0..p.source_count], 0..) |*source, index| {
+                    if (p.lock_strength[index] == .none) continue;
+                    if (source.table != null) {
+                        count += 1;
+                    } else if (source.expansion and source.plan != none and plans.items[source.plan].carry) {
+                        count += plans.items[source.plan].carry_count;
+                    } else continue;
+                    p.carry_sources.set(index);
+                }
+            }
+            const p = &plans.items[id];
+            if (count == 0 or count > cursor_carry_items) {
+                p.carry_sources = .empty;
+                return;
+            }
+            p.carry = true;
+            p.carry_count = @intCast(count);
         }
 
         /// Whether an outer join can NULL-extend FROM item `index`: the right

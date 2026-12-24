@@ -4394,6 +4394,8 @@ pub fn Database(comptime config: Config) type {
         /// Its text: the outermost statement's stack buffer
         /// (statementWithContext; empty between statements).
         context_bytes: []u8 = &.{},
+        /// The outermost statement's (expressionStringWarnings).
+        warned_expressions: ?*WarnedExpressions = null,
         context_bytes_len: usize = 0,
         /// Windows of the firing triggers with transition tables (B11
         /// wave 5), innermost last.
@@ -4500,10 +4502,6 @@ pub fn Database(comptime config: Config) type {
         messages: messages.Report = .{},
         message_storage: [config.message_bytes]u8 = undefined,
         notice_record: messages.Report = .{},
-        /// The PL/pgSQL expressions whose nonstandard string literals the
-        /// running client statement warned about (expressionStringWarnings).
-        warned_expressions: [8]u64 = @splat(0),
-        warned_count: u8 = 0,
         notice_storage: [config.message_bytes]u8 = undefined,
         /// A value's text output while a message describes it.
         message_scratch: [Io.format_bytes]u8 = undefined,
@@ -6631,6 +6629,20 @@ pub fn Database(comptime config: Config) type {
         /// The longest error context (CONTEXT, PG_EXCEPTION_CONTEXT) kept.
         const context_text_bytes = 2048;
 
+        /// The PL/pgSQL expressions whose nonstandard string literals a
+        /// client statement warned about (the last ones, past the room).
+        const WarnedExpressions = struct {
+            keys: [16]u64 = undefined,
+            count: usize = 0,
+
+            fn first(self: *WarnedExpressions, key: u64) bool {
+                for (self.keys[0..@min(self.count, self.keys.len)]) |seen| if (seen == key) return false;
+                self.keys[self.count % self.keys.len] = key;
+                self.count += 1;
+                return true;
+            }
+        };
+
         /// The outermost statement keeps the error context text on its
         /// own stack, not in the Database: nested statements, routines
         /// and their handlers all run inside it.
@@ -6638,7 +6650,10 @@ pub fn Database(comptime config: Config) type {
             var context_storage: [context_text_bytes]u8 = undefined;
             self.context_bytes = &context_storage;
             self.context_bytes_len = 0;
+            var warned: WarnedExpressions = .{};
+            self.warned_expressions = &warned;
             defer {
+                self.warned_expressions = null;
                 self.context_bytes = &.{};
                 self.context_bytes_len = 0;
             }
@@ -7064,6 +7079,8 @@ pub fn Database(comptime config: Config) type {
             }
             var context = self.bindContext(source, mode, snap);
             context.stored_source_start = original.len;
+            if (self.workspace.query.cursor_carry != null and self.nested_depth == 0 and self.routine_depth == 0 and statement_copy == .query)
+                context.cursor_query = statement_copy.query;
             if (!self.privilegedRole(snap)) context.column_reads = &self.workspace.column_reads;
             if (cte_security.len != 0) context.cte_security = &cte_security;
             context.view_qualifiers = self.workspace.view_qualifiers[0..self.workspace.view_qualifier_count];
@@ -40815,6 +40832,8 @@ pub fn Database(comptime config: Config) type {
             for (plans.items[0..plans.len]) |*plan| {
                 for (plan.sources[0..plan.source_count]) |*item| if (item.table) |table| try self.lockTable(slot, table, .access_share);
             }
+            // A plain cursor's rows name their base rows without locks.
+            if (!plansLock(plans)) return;
             // Tables whose rows a locking clause locks take ROW SHARE, as
             // PostgreSQL's FOR UPDATE / SHARE does (B12 wave 7).
             for (plans.items[0..plans.len]) |*plan| {
@@ -41184,6 +41203,7 @@ pub fn Database(comptime config: Config) type {
             const table_name = self.tables[table_index].name.slice();
             // execCurrentOf's 24000 texts.
             if (cursor.committed) return self.raiseWith(error.InvalidCursorState).message("cursor \"{s}\" is held from a previous transaction", .{portal}).raise();
+            if (cursor.carried != 0) return self.currentCarriedRow(cursor, portal, table_index);
             if (cursor.table == null or cursor.table_oid != self.tables[table_index].oid) {
                 if (cursor.locking) return self.raiseWith(error.InvalidCursorState).message("cursor \"{s}\" does not have a FOR UPDATE/SHARE reference to table \"{s}\"", .{ portal, table_name }).raise();
                 return self.raiseWith(error.InvalidCursorState).message("cursor \"{s}\" is not a simply updatable scan of table \"{s}\"", .{ portal, table_name }).raise();
@@ -41195,6 +41215,80 @@ pub fn Database(comptime config: Config) type {
             }
             if (cursor.position == 0 or cursor.position > cursor.count) return self.raiseWith(error.InvalidCursorState).message("cursor \"{s}\" is not positioned on a row", .{portal}).raise();
             return S.findRow(&self.tables[table_index], self.cursors.rowids[cursor.base + cursor.position - 1]);
+        }
+
+        /// execCurrentOf over a cursor whose rows name their base rows: the
+        /// one FROM item whose table is `table_index`'s family. Null when
+        /// the current row is another member's.
+        fn currentCarriedRow(self: *Self, cursor: *const Sess.Cursor, portal: []const u8, table_index: usize) Error!?u32 {
+            const table_name = self.tables[table_index].name.slice();
+            const width: usize = cursor.carried;
+            const ids = self.cursors.rowids[cursor.base..][0 .. (cursor.count + 1) * width];
+            const top = self.topAncestor(table_index);
+            var item: ?usize = null;
+            for (ids[0..width], 0..) |ancestor, index| {
+                if (ancestor != top) continue;
+                if (item != null) return self.raiseWith(error.InvalidCursorState).message("cursor \"{s}\" has multiple FOR UPDATE/SHARE references to table \"{s}\"", .{ portal, table_name }).raise();
+                item = index;
+            }
+            const found = item orelse {
+                if (cursor.locking) return self.raiseWith(error.InvalidCursorState).message("cursor \"{s}\" does not have a FOR UPDATE/SHARE reference to table \"{s}\"", .{ portal, table_name }).raise();
+                return self.raiseWith(error.InvalidCursorState).message("cursor \"{s}\" is not a simply updatable scan of table \"{s}\"", .{ portal, table_name }).raise();
+            };
+            if (cursor.position == 0 or cursor.position > cursor.count) return self.raiseWith(error.InvalidCursorState).message("cursor \"{s}\" is not positioned on a row", .{portal}).raise();
+            const id = ids[cursor.position * width + found];
+            if (id == 0 or id >> 48 != table_index) return null;
+            return S.findRow(&self.tables[table_index], id & 0xffff_ffff_ffff);
+        }
+
+        /// The OID of the topmost ancestor (first parents) of a table: one
+        /// per inheritance or partition family.
+        fn topAncestor(self: *const Self, table_index: usize) u32 {
+            var at = table_index;
+            var depth: usize = 0;
+            while (self.tables[at].parent != 0 and depth < 64) : (depth += 1) {
+                const parent = self.tables[at].parent;
+                at = for (self.tables[0..], 0..) |*table, index| {
+                    if (table.live and table.oid == parent) break index;
+                } else return parent;
+            }
+            return self.tables[at].oid;
+        }
+
+        /// A base table of FROM entry `item` of what plan `plan_id` carries.
+        fn carriedTable(self: *const Self, plan_id: u16, item: usize) ?usize {
+            const plans = &self.workspace.plans;
+            const p = &plans.items[plan_id];
+            if (p.set_op != .none) return self.carriedTable(p.left, item);
+            var left = item;
+            for (p.sources[0..p.source_count], 0..) |*source, index| {
+                if (!p.carry_sources.isSet(index)) continue;
+                if (source.table) |table| {
+                    if (left == 0) return table;
+                    left -= 1;
+                    continue;
+                }
+                const count: usize = plans.items[source.plan].carry_count;
+                if (left < count) return self.carriedTable(source.plan, left);
+                left -= count;
+            }
+            return null;
+        }
+
+        /// The carried codes of a cursor's rows as Cursors.rowids keeps
+        /// them (Cursor.carried); 0 entries: none kept.
+        fn keepCarried(self: *Self, carry: *const X.CursorCarry) u8 {
+            if (carry.width == 0 or carry.width > B.cursor_carry_items) return 0;
+            for (0..carry.width) |item| carry.codes[item] = self.topAncestor(self.carriedTable(carry.root, item) orelse return 0);
+            for (carry.codes[carry.width..][0 .. carry.rows * carry.width]) |*code| {
+                if (code.* == 0) continue;
+                const version = code.* - 1;
+                const table_index: usize = @intCast(version >> 32);
+                const table = &self.tables[table_index];
+                const rowid = table.rows[table.versions[@as(u32, @truncate(version))].rowSlot()].rowid;
+                code.* = if (rowid >> 48 != 0) 0 else @as(u64, table_index) << 48 | rowid;
+            }
+            return @intCast(carry.width);
         }
 
         /// Subqueries in the statement's own WHERE / SET / VALUES (B11 wave
@@ -44384,6 +44478,10 @@ pub fn Database(comptime config: Config) type {
             };
             if (updatable) self.cursor_capture = &capture;
             defer self.cursor_capture = null;
+            // A family's rows, and a locking query's, name their base rows.
+            var carry: X.CursorCarry = .{ .codes = capture.rowids };
+            if (!declare.hold and self.nested_depth == 0 and self.routine_depth == 0) self.workspace.query.cursor_carry = &carry;
+            defer self.workspace.query.cursor_carry = null;
             // A query a scan reads keeps a scan continuation instead of its
             // rows (CursorStream): not WITH HOLD, not inside a routine or a
             // nested statement, no parameter values outside its text.
@@ -44414,6 +44512,7 @@ pub fn Database(comptime config: Config) type {
             }
             const rows = result.row_count;
             if (capture.table != null and capture.count != rows) capture.table = null;
+            const carried: u8 = if (capture.table == null and carry.rows == rows) self.keepCarried(&carry) else 0;
             const columns = result.column_count;
             if (!self.cursors.admit(state.id, rows, columns)) return error.SessionCapacity;
             var values: types.ValueBytes = .{ .bytes = self.cursors.value_backing[0..], .used = self.cursors.value_used };
@@ -44439,6 +44538,7 @@ pub fn Database(comptime config: Config) type {
             self.cursors.occupy(index);
             cursor.* = .{ .used = true, .session = state.id, .hold = declare.hold, .scroll = declare.scroll orelse default_scroll, .epoch = tx.epoch, .slot = slot, .depth = tx.userSavepoints(), .column_count = columns, .base = self.cursors.used_rows, .cell_base = self.cursors.used_cells, .count = rows, .value_base = value_base, .value_len = values.used - value_base, .serial = self.cursors.takeSerial() };
             cursor.locking = locking;
+            cursor.carried = carried;
             cursor.binary = declare.binary;
             @memcpy(cursor.name.bytes[0..name.len], name.slice());
             cursor.name.len = name.len;
@@ -44454,7 +44554,7 @@ pub fn Database(comptime config: Config) type {
             cursor.statement_offset = statement_offset;
             cursor.statement_len = source.len;
             cursor.created_us = self.session.statement_us orelse if (self.session.clock) |clock| clock() else null;
-            self.cursors.used_rows += rows;
+            self.cursors.used_rows += if (carried == 0) rows else (rows + 1) * carried;
             self.cursors.used_cells += rows * columns;
             self.cursors.value_used = values.used;
             result.clear(0);
@@ -54045,11 +54145,8 @@ pub fn Database(comptime config: Config) type {
             var hasher = std.hash.Wyhash.init(start);
             hasher.update(source);
             const key = hasher.final();
-            const known = @min(self.warned_count, self.warned_expressions.len);
-            for (self.warned_expressions[0..known]) |seen| if (seen == key) return;
             if (!self.escapeStringWarning(null)) return;
-            self.warned_expressions[self.warned_count % self.warned_expressions.len] = key;
-            self.warned_count = if (self.warned_count == 2 * self.warned_expressions.len - 1) self.warned_expressions.len else self.warned_count + 1;
+            if (self.warned_expressions) |warned| if (!warned.first(key)) return;
             var tokens: lexer.Tokenizer = .{ .source = query, .text_limit = std.math.maxInt(usize), .dialect = self.dialect, .standard_strings = false };
             while (true) {
                 const token = tokens.next() catch return;
@@ -54192,7 +54289,6 @@ pub fn Database(comptime config: Config) type {
         pub fn clearMessages(self: *Self) void {
             self.messages.reset();
             self.messages.positions = true;
-            self.warned_count = 0;
         }
 
         /// Build a notice and `send()` it to the session (dropped when the
