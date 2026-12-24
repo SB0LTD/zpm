@@ -35104,7 +35104,7 @@ pub fn Database(comptime config: Config) type {
             if (alter.identity) |identity| try self.createSequence(slot, copy.namespace, identity.name, identity.spec, copy.oid, identity.column, copy.columns[identity.column].default_kind == .default, null, snap);
             // ADD COLUMN ... AS IDENTITY: the sequence continues after the
             // values the rows took.
-            if (alter.identity_fill) |column| if (identity_fill.count != 0) {
+            if (alter.identity_fill) |column| if (identity_fill.count != 0 and alter.identity != null) {
                 const position = self.ownedSequence(copy.oid, @intCast(column), snap) orelse return error.UndefinedObject;
                 const seq = &self.seqs[position];
                 try Q.set(seq, identity_fill.last, true);
@@ -35223,6 +35223,24 @@ pub fn Database(comptime config: Config) type {
         /// The values ADD COLUMN ... AS IDENTITY gave the rows.
         const IdentityFill = struct { count: usize = 0, last: i64 = 0 };
 
+        /// The identity sequence a partition's column `name` shares with its
+        /// partitioned ancestors (getIdentitySequence), as this transaction
+        /// sees them (the root added the column earlier in the statement).
+        fn partitionIdentitySequence(self: *const Self, slot: u16, partition: *const S.Table, name: []const u8, snap: Snapshot) Error!usize {
+            const own = self.ownWritesSnapshot(slot, snap);
+            var table = partition;
+            var guard: usize = 0;
+            while (guard < config.tables and table.parent != 0 and table.partition.bound != .none) : (guard += 1) {
+                const parent = &self.tables[self.visibleTableSlot(table.parent, own) orelse break];
+                const position = for (parent.columns[0..parent.column_count], 0..) |*candidate, at| {
+                    if (types.same(candidate.name.slice(), name)) break at;
+                } else break;
+                if (self.ownedSequence(parent.oid, @intCast(position), own)) |found| return found;
+                table = parent;
+            }
+            return error.UndefinedObject;
+        }
+
         noinline fn rewriteRows(self: *Self, slot: u16, copy: *S.Table, source: *const S.Table, alter: *const B.AlterTable, snap: Snapshot) Error!IdentityFill {
             var latest = snap;
             latest.csn = self.csn;
@@ -35233,6 +35251,9 @@ pub fn Database(comptime config: Config) type {
             var fill: IdentityFill = .{};
             var identity_next: i64 = 0;
             if (alter.identity) |identity| identity_next = identity.spec.start;
+            // A partition reached by the recursion takes nextval of the
+            // partitioned table's identity sequence row by row.
+            const shared_sequence: ?usize = if (alter.identity == null) if (alter.identity_fill) |column| try self.partitionIdentitySequence(slot, source, copy.columns[column].name.slice(), snap) else null else null;
             for (0..copy.row_high) |row| {
                 if (copy.rows[row].newest == 0) continue;
                 try self.session.checkpoint();
@@ -35240,7 +35261,16 @@ pub fn Database(comptime config: Config) type {
                 if (isolation_snapshot and S.visibleAt(source, row, snap) != kept) return error.SerializationFailure;
                 if (kept) |version| {
                     const old_cells = S.borrowVersionRow(source, version, &row_scratch);
-                    if (alter.identity_fill) |column| {
+                    if (alter.identity_fill) |column| if (shared_sequence) |position| {
+                        const seq = &self.seqs[position];
+                        const out = Q.next(seq) catch |err| return self.sequenceFailure(seq, err);
+                        if (out.logged) {
+                            self.txs[slot].seq_dirty.add(position);
+                            self.seq_carried.add(position);
+                        }
+                        const cell = try D.storeValue(&copy.columns[column], .{ .integer = out.value }, &self.session);
+                        S.setVersionCell(copy, version, column, try VS.ownedCell(self, cell));
+                    } else {
                         const spec = alter.identity.?.spec;
                         if (identity_next > spec.max or identity_next < spec.min)
                             return self.raiseWith(error.SequenceLimit).message("nextval: reached {s} value of sequence \"{s}\" ({d})", .{ if (spec.increment > 0) "maximum" else "minimum", alter.identity.?.name.slice(), if (spec.increment > 0) spec.max else spec.min }).raise();

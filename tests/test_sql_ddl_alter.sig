@@ -1221,6 +1221,23 @@ fn addComputedColumns() !void {
     try expect("SELECT b FROM itest13 WHERE a = 5", "5");
 }
 
+/// ADD COLUMN ... AS IDENTITY on a partitioned table (identity.sql
+/// pitest2): the partitions' rows fill from the one sequence, partition by
+/// partition (OID order), and later inserts continue it.
+fn addPartitionedIdentity() !void {
+    reset();
+    try run("CREATE TABLE pitest2 (f1 int NOT NULL, f2 text) PARTITION BY RANGE (f1)");
+    try run("CREATE TABLE pitest2_p1 PARTITION OF pitest2 FOR VALUES FROM (0) TO (10)");
+    try run("CREATE TABLE pitest2_p2 PARTITION OF pitest2 FOR VALUES FROM (10) TO (20)");
+    try run("INSERT INTO pitest2 VALUES (1, 'a'), (11, 'b')");
+    try run("ALTER TABLE pitest2 ADD COLUMN f3 int GENERATED ALWAYS AS IDENTITY");
+    try run("INSERT INTO pitest2_p2 (f1, f2) VALUES (12, 'c')");
+    try run("INSERT INTO pitest2 (f1, f2) VALUES (2, 'd')");
+    try expect("SELECT tableoid::regclass::text, f1, f3 FROM pitest2 ORDER BY f1", "pitest2_p1|1|1;pitest2_p1|2|4;pitest2_p2|11|2;pitest2_p2|12|3");
+    try expect("SELECT count(*) FROM pg_class WHERE relkind = 'S'", "1");
+    try sameState(&.{"SELECT tableoid::regclass::text, f1, f3 FROM pitest2 ORDER BY f1"});
+}
+
 /// ON DELETE SET NULL / SET DEFAULT (columns) (PostgreSQL 15).
 fn deleteSetColumns() !void {
     reset();
@@ -1838,6 +1855,7 @@ fn round17Ddl() !void {
 pub fn main() !void {
     try generatedAndRouting();
     try addComputedColumns();
+    try addPartitionedIdentity();
     try deleteSetColumns();
     try foreignKeyForms();
     try rowTypeInUse();

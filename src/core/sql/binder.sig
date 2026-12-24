@@ -26419,6 +26419,14 @@ pub fn Binder(comptime config: types.Config) type {
             }
         }
 
+        /// ADD COLUMN ... AS IDENTITY within a partition tree: the
+        /// partitioned root (its sequence) or a partition the recursion
+        /// reaches (rows filled from the root's sequence).
+        fn identityFamilyAdd(context: *const Context, entry: *const S.Table) bool {
+            if (context.family_target == null) return entry.relkind == 'p' and entry.parent == 0;
+            return entry.partition.bound != .none;
+        }
+
         /// A visible table that inherits from (or is a partition of) `oid`.
         fn hasChildren(context: *const Context, oid: u32) bool {
 
@@ -27703,7 +27711,12 @@ pub fn Binder(comptime config: types.Config) type {
                     switch (definition.default_kind) {
                         // Identity and generation take per-row values (a
                         // table rewrite) on a table outside a family.
-                        .identity_always, .identity_by_default, .generated => if (context.dialect != .postgres or
+                        // A partitioned table's identity column reaches its
+                        // partitions, which fill their rows from the one
+                        // sequence (ATExecAddColumn, getIdentitySequence).
+                        .identity_always, .identity_by_default => if (context.dialect != .postgres or
+                            !(identityFamilyAdd(context, entry) or (entry.parent == 0 and !hasChildren(context, entry.oid) and context.family_target == null))) return error.UnsupportedStatement,
+                        .generated => if (context.dialect != .postgres or
                             entry.parent != 0 or hasChildren(context, entry.oid) or context.family_target != null) return error.UnsupportedStatement,
                         .mysql_auto_increment => return error.UnsupportedStatement,
                         else => {},
@@ -27749,10 +27762,14 @@ pub fn Binder(comptime config: types.Config) type {
                             // One identity column per statement (its sequence).
                             if (out.identity != null) return error.UnsupportedStatement;
                             if (!integerColumn(column.data_type)) return fail(context, error.InvalidParameterValue).message("identity column type must be smallint, integer, or bigint", .{}).raise();
-                            const sequence_name = try chooseIdentityName(context, entry.namespace, entry.name, column.name);
-                            var options = definition.sequence;
-                            if (options.type_oid == 0) options.type_oid = types.typeOid(column.data_type);
-                            out.identity = .{ .column = @intCast(out.count), .name = sequence_name, .spec = try sequence.resolveDescribed(options, context.report, true) };
+                            // A partition reached by the recursion fills its
+                            // rows from the partitioned table's sequence.
+                            if (context.family_target == null) {
+                                const sequence_name = try chooseIdentityName(context, entry.namespace, entry.name, column.name);
+                                var options = definition.sequence;
+                                if (options.type_oid == 0) options.type_oid = types.typeOid(column.data_type);
+                                out.identity = .{ .column = @intCast(out.count), .name = sequence_name, .spec = try sequence.resolveDescribed(options, context.report, true) };
+                            }
                             column.not_null = true;
                             out.identity_fill = @intCast(out.count);
                         },
