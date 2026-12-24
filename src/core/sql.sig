@@ -26093,6 +26093,50 @@ pub fn Database(comptime config: Config) type {
             return builtin orelse user orelse self.raiseWith(error.UndefinedObject).message("type \"{s}\" does not exist", .{name}).raise();
         }
 
+        const AddressFamily = struct { oid: u32, name: []const u8 };
+
+        /// get_opfamily_oid of an address's family names under index
+        /// method `method`: pg_catalog's built-in btree families first on
+        /// the path, then the user families (schema-qualified or found
+        /// through the path); null when there is none.
+        fn addressOpFamily(self: *Self, names: []const []const u8, method: u32, snap: Snapshot) Error!?AddressFamily {
+            if (names.len == 0 or names.len > 2) return null;
+            const name = names[names.len - 1];
+            const catalog_schema = names.len == 1 or types.same(names[0], "pg_catalog");
+            if (catalog_schema and method == catalog_module.btree_access_method) {
+                for (index_operator_catalog.btree_families) |family| if (types.same(family.name, name)) return .{ .oid = family.oid, .name = family.name };
+            }
+            if (names.len == 2) {
+                const namespace = namespaceFor(&self.catalog, names[0], snap) orelse return self.raiseWith(error.UndefinedSchema).message("schema \"{s}\" does not exist", .{names[0]}).raise();
+                const index = self.ddlObjectIn(.opfamily, namespace, name, method, snap) orelse return null;
+                return .{ .oid = self.catalog_objects.items[index].oid, .name = self.catalog_objects.items[index].name.slice() };
+            }
+            var path: [routine_path_capacity]u32 = undefined;
+            const count = self.routinePath(snap, &path);
+            for (path[0..count]) |namespace| {
+                const index = self.ddlObjectIn(.opfamily, namespace, name, method, snap) orelse continue;
+                return .{ .oid = self.catalog_objects.items[index].oid, .name = self.catalog_objects.items[index].name.slice() };
+            }
+            return null;
+        }
+
+        /// atoi of an address's member number: leading digits after an
+        /// optional sign, 0 without any.
+        fn addressMemberNumber(text: []const u8) i32 {
+            var at: usize = 0;
+            while (at < text.len and (text[at] == ' ' or text[at] == '\t')) at += 1;
+            var negative = false;
+            if (at < text.len and (text[at] == '-' or text[at] == '+')) {
+                negative = text[at] == '-';
+                at += 1;
+            }
+            var value: i64 = 0;
+            while (at < text.len and text[at] >= '0' and text[at] <= '9') : (at += 1) {
+                value = @min(value * 10 + (text[at] - '0'), std.math.maxInt(i32));
+            }
+            return @intCast(if (negative) -value else value);
+        }
+
         /// The address kinds after the ones objectAddress resolves itself:
         /// text search objects, conversions and domain constraints are
         /// found; the others report PostgreSQL's lookup errors and are
@@ -26179,6 +26223,35 @@ pub fn Database(comptime config: Config) type {
                 }
                 if (!found) return self.raiseWith(error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ column, joinedNames(relation_names, &text) }).raise();
                 return false;
+            }
+            if (eq(t, "operator of access method") or eq(t, "function of access method")) {
+                // get_object_address_opf_member: the family (get_index_am_oid,
+                // get_opfamily_oid), the member number (atoi of the last
+                // name), both types, then the pg_amop / pg_amproc row.
+                const operator = eq(t, "operator of access method");
+                const method: u32 = for (catalog_module.access_methods) |am| {
+                    if (am.kind == 'i' and eq(am.name, names[0])) break am.oid;
+                } else return self.raiseWith(error.UndefinedObject).message("access method \"{s}\" does not exist", .{names[0]}).raise();
+                const family_names = names[1 .. names.len - 1];
+                const family = (try self.addressOpFamily(family_names, method, snap)) orelse
+                    return self.raiseWith(error.UndefinedObject).message("operator family \"{s}\" does not exist for access method \"{s}\"", .{ joinedNames(family_names, &text), names[0] }).raise();
+                const number = addressMemberNumber(names[names.len - 1]);
+                const left = try self.addressType(args[0]);
+                const right = try self.addressType(args[1]);
+                if (operator and method == catalog_module.btree_access_method) for (index_operator_catalog.btree_strategies) |entry| {
+                    if (entry.family != family.oid or entry.left != left or entry.right != right or entry.number != number) continue;
+                    classid.* = 2602;
+                    objid.* = entry.oid;
+                    return true;
+                };
+                const member_kind: CO.Kind = if (operator) .amop else .amproc;
+                for (&self.catalog_objects.items) |*o| {
+                    if (o.kind != member_kind or !O.visible(o, snap) or o.target != family.oid or o.grantee != left or @as(u32, @bitCast(o.sub)) != right or o.flags != @as(u32, @bitCast(number))) continue;
+                    classid.* = if (operator) 2602 else 2603;
+                    objid.* = o.oid;
+                    return true;
+                }
+                return self.raiseWith(error.UndefinedObject).message("{s} {d} ({s}, {s}) of operator family {s} for access method {s} does not exist", .{ if (operator) "operator" else "function", number, args[0], args[1], family.name, names[0] }).raise();
             }
             if (eq(t, "operator class") or eq(t, "operator family")) {
                 const methods = [_][]const u8{ "btree", "hash", "gist", "gin", "spgist", "brin" };

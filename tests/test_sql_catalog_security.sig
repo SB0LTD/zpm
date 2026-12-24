@@ -2576,6 +2576,12 @@ fn objectIdentities() !void {
     try failsMessage("SELECT pg_get_object_address('schema', '{one}', '{}')", error.UndefinedSchema, "schema \"one\" does not exist");
     try failsMessage("SELECT pg_get_object_address('large object', '{blargh}', '{}')", error.InvalidTextRepresentation, "invalid input syntax for type oid: \"blargh\"");
     try failsMessage("SELECT pg_get_object_address('trigger', '{oi_s,oi_t,nope}', '{}')", error.UndefinedObject, "trigger \"nope\" for table \"oi_s.oi_t\" does not exist");
+    // get_object_address_opf_member (object_address.sql).
+    try failsMessage("SELECT pg_get_object_address('operator of access method', '{btree,integer_ops,1}', '{int4,bool}')", error.UndefinedObject, "operator 1 (int4, bool) of operator family integer_ops for access method btree does not exist");
+    try failsMessage("SELECT pg_get_object_address('operator of access method', '{btree,integer_ops,99}', '{int4,int4}')", error.UndefinedObject, "operator 99 (int4, int4) of operator family integer_ops for access method btree does not exist");
+    try failsMessage("SELECT pg_get_object_address('function of access method', '{btree,integer_ops,99}', '{int4,int4}')", error.UndefinedObject, "function 99 (int4, int4) of operator family integer_ops for access method btree does not exist");
+    try failsMessage("SELECT pg_get_object_address('operator of access method', '{btree,nope_ops,1}', '{int4,int4}')", error.UndefinedObject, "operator family \"nope_ops\" does not exist for access method \"btree\"");
+    try expect("SELECT classid::regclass::text, objid = (SELECT oid FROM pg_amop WHERE amopfamily = 1976 AND amoplefttype = 23 AND amoprighttype = 23 AND amopstrategy = 1), objsubid FROM pg_get_object_address('operator of access method', '{btree,integer_ops,1}', '{integer,integer}')", "pg_amop|t|0");
     try run("DROP POLICY oi_pol ON oi_s.oi_t");
     try run("DROP ROLE oi_role");
     try run("DROP SCHEMA oi_s CASCADE");
