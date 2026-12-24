@@ -15675,9 +15675,9 @@ pub fn Exec(comptime config: types.Config) type {
                     const first = try before.compareFrom(a, b, 0);
                     if (first != 0) return first;
                     const key = self.rows.keys[self.image];
-                    const cells = self.rows.query.work.cells[0..];
-                    const x = &cells[a + key.column];
-                    const y = &cells[b + key.column];
+                    const work = self.rows.query.work;
+                    const x = &work.cells[a + key.column];
+                    const y = &work.cells[b + key.column];
                     if ((x.* == .null_value) != (y.* == .null_value)) return if ((x.* == .null_value) == key.nulls_first) -1 else 1;
                     const result = try imageOrder(x, y);
                     if (result != 0) return if (key.descending) -result else result;

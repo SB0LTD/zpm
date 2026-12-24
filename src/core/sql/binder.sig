@@ -17428,9 +17428,9 @@ pub fn Binder(comptime config: types.Config) type {
 
         fn shapeColumn(context: *const Context, rel: *const Relation, shown: usize) ?usize {
             const root = rel.shape orelse return shown;
-            const member = &context.tables[rel.table orelse return shown];
+            const child = &context.tables[rel.table orelse return shown];
             const name = context.tables[root].columns[shown].name;
-            return for (member.columns[0..member.column_count], 0..) |*column, position| {
+            return for (child.columns[0..child.column_count], 0..) |*column, position| {
                 if (types.same(column.name.slice(), name.slice())) break position;
             } else null;
         }
@@ -24363,8 +24363,8 @@ pub fn Binder(comptime config: types.Config) type {
                 while (group != 0) {
                     group -= 1;
                     if (q.items[group].group_end != index) continue;
-                    for (scope.rels[group .. index + 1]) |*member| if (nameConflict(member, scope.rels[enclosingGroup(q, group)..group]))
-                        return fail(context, error.DuplicateAlias).message("table name \"{s}\" specified more than once", .{member.name.slice()}).raise();
+                    for (scope.rels[group .. index + 1]) |*inside| if (nameConflict(inside, scope.rels[enclosingGroup(q, group)..group]))
+                        return fail(context, error.DuplicateAlias).message("table name \"{s}\" specified more than once", .{inside.name.slice()}).raise();
                     try bindJoinCondition(context, &scope, q, id, group, index);
                 }
             }
@@ -24642,7 +24642,7 @@ pub fn Binder(comptime config: types.Config) type {
             p.constant_source_safe=!q.distinct and q.order_count==0 and !q.limit_present and !q.offset_present;
             try lowerGroupSetCalls(context,id);
             try lowerWindows(context,id);
-            try lowerDistinctSets(context,id);
+            if (q.order_count != 0) try lowerDistinctSets(context,id);
             if (context.dialect == .tds and !p.grouped and p.window_count == 0) {
                 var direct: [config.relations]?Int4Source = @splat(null);
                 for (p.sources[0..p.source_count], 0..) |operand, index| {

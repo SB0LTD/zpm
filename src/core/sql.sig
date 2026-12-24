@@ -39554,12 +39554,12 @@ pub fn Database(comptime config: Config) type {
 
         /// ExecPartitionCheckEmitError: the message names partition `index`,
         /// the failing row is shown in the numbering (and under the
-        /// privileges) of `target`, the table the statement named. `cells`
-        /// are in `target`'s numbering.
-        noinline fn partitionViolationIn(self: *Self, index: usize, target: usize, cells: *const E.Row, modified: ?*const [config.columns]u16) Error {
+        /// privileges) of `named`, the table the statement named. `cells`
+        /// are in `named`'s numbering.
+        noinline fn partitionViolationIn(self: *Self, index: usize, named: usize, cells: *const E.Row, modified: ?*const [config.columns]u16) Error {
             const table = &self.tables[index];
             _ = self.raiseWith(error.CheckViolation).message("new row for relation \"{s}\" violates partition constraint", .{table.name.slice()});
-            D.failingRow(&self.messages, &self.session, &self.tables[target], cells, modified);
+            D.failingRow(&self.messages, &self.session, &self.tables[named], cells, modified);
             _ = self.amendFailure(error.CheckViolation).schema(self.namespaceName(table.namespace)).table(table.name.slice());
             return error.CheckViolation;
         }
@@ -47718,7 +47718,9 @@ pub fn Database(comptime config: Config) type {
                 if (built.default_count < old.default_count) return self.raiseWith(error.InvalidFunctionDefinition).message("cannot remove parameter defaults from existing function", .{}).hint("Use DROP {s} {s} first.", .{ drop_kind, self.procedureText(old, &drop_text) }).raise();
             }
             // A WINDOW function of these languages is not kept (prokind 'w').
-            if (definition.window) return error.UnsupportedStatement;
+            // WINDOW: only a built-in window function's symbol runs over a
+            // window; user-written window functions are not supported.
+            if (definition.window and (definition.language != R.internal_language or routine_catalog.windowSymbol(definition.body.slice()) == null)) return error.UnsupportedStatement;
             const owner = if (existing) |old| self.objects.routines[old].owner else self.session.role;
             try self.checkLargeAclRole(slot, owner, snap);
             var latest = snap;
