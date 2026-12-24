@@ -4535,8 +4535,15 @@ pub fn Storage(comptime config: types.Config) type {
         /// and the index runs it carves.
         pub const BankPlan = struct { rows: usize = 0, versions: usize = 0, runs: usize = 0 };
 
-        /// Blocks one statement may move tables out of before it ends.
-        pub const retire_capacity: usize = 64;
+        /// Blocks one statement retires inline; more spill into an arena
+        /// block (BankPool.spill), so a statement filling many tables (a
+        /// partitioned INSERT growing each leaf several times) is bounded
+        /// only by table memory.
+        pub const retire_capacity: usize = 63;
+
+        /// Words of one spilled retirement: block address, length, row
+        /// arenas address (0: the bank arena).
+        const spill_words: usize = 3;
 
         const Retired = struct {
             block: []u64 = &.{},
@@ -4552,7 +4559,11 @@ pub fn Storage(comptime config: types.Config) type {
             /// statement code may still read them until it ends
             /// (releaseRetired).
             retired: [retire_capacity]Retired = @splat(.{}),
+            /// Retired blocks, inline ones first, then spilled ones.
             retired_count: usize = 0,
+            /// Arena block holding the retirements past retire_capacity
+            /// (spill_words each), returned with them (releaseRetired).
+            spill: []u64 = &.{},
             /// Tables moved to a larger block, and moves refused for memory.
             grown: u64 = 0,
             refused: u64 = 0,
@@ -4560,15 +4571,51 @@ pub fn Storage(comptime config: types.Config) type {
             /// (contracts: a reader still holding one then sees garbage).
             poison_released: bool = false,
 
+            /// Room for `count` more retirements: past the inline array the
+            /// spill block grows (doubling) from the arena. False when the
+            /// arena cannot supply it; nothing then changes.
+            fn reserveRetired(pool: *BankPool, count: usize) bool {
+                const needed = pool.retired_count + count;
+                if (needed <= retire_capacity) return true;
+                const want = (needed - retire_capacity) * spill_words;
+                if (want <= pool.spill.len) return true;
+                const block = pool.arena.acquire(@max(want, pool.spill.len * 2, 16 * spill_words)) orelse return false;
+                const used = (pool.retired_count -| retire_capacity) * spill_words;
+                @memcpy(block[0..used], pool.spill[0..used]);
+                pool.arena.release(pool.spill);
+                pool.spill = block;
+                return true;
+            }
+
+            /// Records a moved-out block; room was reserved (reserveRetired).
             fn retire(pool: *BankPool, entry: Retired) void {
                 if (entry.block.len == 0) return;
-                pool.retired[pool.retired_count] = entry;
+                if (pool.retired_count < retire_capacity) {
+                    pool.retired[pool.retired_count] = entry;
+                } else {
+                    const at = (pool.retired_count - retire_capacity) * spill_words;
+                    pool.spill[at] = @intFromPtr(entry.block.ptr);
+                    pool.spill[at + 1] = entry.block.len;
+                    pool.spill[at + 2] = if (comptime integral_enabled) (if (entry.arenas) |arenas| @intFromPtr(arenas) else 0) else 0;
+                }
                 pool.retired_count += 1;
             }
 
             /// Returns the blocks tables moved out of (no statement runs).
             pub fn releaseRetired(pool: *BankPool) void {
-                for (pool.retired[0..pool.retired_count]) |entry| releaseMoved(pool, entry);
+                const inline_count = @min(pool.retired_count, retire_capacity);
+                for (pool.retired[0..inline_count]) |entry| releaseMoved(pool, entry);
+                for (0..pool.retired_count - inline_count) |index| {
+                    const at = index * spill_words;
+                    const start: [*]u64 = @ptrFromInt(pool.spill[at]);
+                    var entry: Retired = .{ .block = start[0..pool.spill[at + 1]] };
+                    if (comptime integral_enabled) if (pool.spill[at + 2] != 0) {
+                        entry.arenas = @ptrFromInt(pool.spill[at + 2]);
+                    };
+                    releaseMoved(pool, entry);
+                }
+                pool.arena.release(pool.spill);
+                pool.spill = &.{};
                 pool.retired_count = 0;
             }
 
@@ -4895,7 +4942,7 @@ pub fn Storage(comptime config: types.Config) type {
             const old_versions = table.versions.len;
             if (rows > @max(policy.max_rows, old_rows)) return error.RowCapacity;
             if (versions > 0x7fffffff) return error.VersionCapacity;
-            if (deferred and pool.retired_count + 3 > retire_capacity) {
+            if (deferred and !pool.reserveRetired(3)) {
                 pool.refused += 1;
                 return error.VersionCapacity;
             }
