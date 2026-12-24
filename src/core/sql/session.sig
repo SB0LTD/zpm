@@ -589,7 +589,7 @@ pub fn Sessions(comptime config: types.Config) type {
             /// cursor whose transaction committed has `committed` set.
             epoch: u32 = 0,
             slot: u16 = 0,
-            depth: usize = 0,
+            depth: u32 = 0,
             committed: bool = false,
             column_count: usize = 0,
             names: [config.columns]Name = @splat(.{}),

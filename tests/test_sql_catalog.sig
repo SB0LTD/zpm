@@ -369,6 +369,21 @@ fn accessMethodObjects() !void {
     try failsAt("CREATE TABLE i_am_a_failure() USING \"btree\"", error.WrongObjectType, "access method \"btree\" is not of type TABLE", 0);
     try failsAt("DROP ACCESS METHOD heap2", error.DependentObjects, "cannot drop access method heap2 because other objects depend on it", 0);
     try failsAt("DROP ACCESS METHOD heap", error.DependentObjects, "cannot drop access method heap because it is required by the database system", 0);
+    // ALTER ... SET ACCESS METHOD (ATPrepSetAccessMethod; create_am,
+    // event_trigger).
+    const relam = "SELECT a.amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE c.relname = ";
+    try run("ALTER TABLE am_heap SET ACCESS METHOD heap2");
+    try expect(relam ++ "'am_heap'", "heap2");
+    try run("ALTER TABLE am_heap SET ACCESS METHOD DEFAULT");
+    try expect(relam ++ "'am_heap'", "heap");
+    try run("CREATE MATERIALIZED VIEW am_mv AS SELECT f1 FROM am_heap2");
+    try run("ALTER MATERIALIZED VIEW am_mv SET ACCESS METHOD heap2");
+    try expect(relam ++ "'am_mv'", "heap2");
+    try expect("SELECT f1 FROM am_mv", "1");
+    try failsAt("ALTER TABLE am_heap SET ACCESS METHOD heap, SET ACCESS METHOD heap2", error.Syntax, "cannot have multiple SET ACCESS METHOD subcommands", 0);
+    try failsAt("ALTER TABLE am_heap SET ACCESS METHOD nope", error.UndefinedObject, "access method \"nope\" does not exist", 0);
+    try failsAt("ALTER TABLE am_heap SET ACCESS METHOD btree", error.WrongObjectType, "access method \"btree\" is not of type TABLE", 0);
+    try run("DROP MATERIALIZED VIEW am_mv");
     try run("DROP TABLE am_heap2");
     try run("DROP TABLE am_heap");
     try run("DROP ACCESS METHOD heap2");
@@ -379,7 +394,8 @@ fn accessMethodObjects() !void {
     primary = .{};
     replica = .{};
     try replicated("CREATE ACCESS METHOD heap3 TYPE TABLE HANDLER heap_tableam_handler");
-    try replicated("CREATE TABLE am_replayed(f1 int) USING heap3");
+    try replicated("CREATE TABLE am_replayed(f1 int)");
+    try replicated("ALTER TABLE am_replayed SET ACCESS METHOD heap3");
     try expectOn(&replica, "SELECT a.amname, a.amtype FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE c.relname = 'am_replayed'", "heap3|t");
     db = .{};
 }

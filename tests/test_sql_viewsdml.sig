@@ -184,6 +184,57 @@ fn txFails(source: []const u8, message: []const u8, hint: ?[]const u8) !void {
     }
 }
 
+/// WHERE CURRENT OF through an inheritance family, a self join and a
+/// locking join (execCurrentOf; portals.sql, PostgreSQL 18.7).
+fn familyCursors() !void {
+    try run("CREATE TABLE ucp (f1 int, f2 text)");
+    try run("CREATE TABLE ucc () INHERITS (ucp)");
+    try run("INSERT INTO ucp VALUES (1, 'one')");
+    try run("INSERT INTO ucc VALUES (8, 'eight'), (9, 'nine')");
+    for ([_][]const u8{ "DECLARE cf CURSOR FOR SELECT * FROM ucp", "DECLARE cf CURSOR FOR SELECT * FROM ucp FOR UPDATE" }) |declare| {
+        tx = try db.begin();
+        try txRun(declare);
+        try txFails("DELETE FROM ucp WHERE CURRENT OF cf", "cursor \"cf\" is not positioned on a row", null);
+        db.abort(tx);
+        tx = try db.begin();
+        try txRun(declare);
+        try txExpect("FETCH 1 FROM cf", "1|one");
+        try txRun("UPDATE ucp SET f1 = f1 + 10 WHERE CURRENT OF cf");
+        try txExpect("FETCH 1 FROM cf", "8|eight");
+        try txRun("UPDATE ucp SET f1 = f1 + 10 WHERE CURRENT OF cf");
+        try txExpect("FETCH 1 FROM cf", "9|nine");
+        try txRun("DELETE FROM ucp WHERE CURRENT OF cf");
+        try txExpect("SELECT f1, f2 FROM ucp ORDER BY f1", "11|one;18|eight");
+        try txExpect("SELECT f1 FROM ONLY ucp", "11");
+        db.abort(tx);
+    }
+    tx = try db.begin();
+    try txRun("DECLARE cj CURSOR FOR SELECT a.f1, b.f1 FROM uc a, uc b WHERE a.f1 = b.f1 + 1 ORDER BY a.f1");
+    try txExpect("FETCH 1 FROM cj", "2|1");
+    try txFails("DELETE FROM uc WHERE CURRENT OF cj", "cursor \"cj\" is not a simply updatable scan of table \"uc\"", null);
+    db.abort(tx);
+    tx = try db.begin();
+    try txRun("DECLARE cj CURSOR FOR SELECT a.f1, b.f1 FROM uc a, uc b WHERE a.f1 = b.f1 + 1 AND b.f1 = 1 FOR UPDATE");
+    try txExpect("FETCH 1 FROM cj", "2|1");
+    try txFails("DELETE FROM uc WHERE CURRENT OF cj", "cursor \"cj\" has multiple FOR UPDATE/SHARE references to table \"uc\"", null);
+    db.abort(tx);
+    tx = try db.begin();
+    try txRun("DECLARE cj CURSOR FOR SELECT a.f1, b.f1 FROM uc a, uc b WHERE a.f1 = b.f1 + 1 AND b.f1 = 1 FOR SHARE OF a");
+    try txExpect("FETCH 1 FROM cj", "2|1");
+    try txRun("DELETE FROM uc WHERE CURRENT OF cj");
+    try txExpect("SELECT f1 FROM uc ORDER BY f1", "1;3");
+    db.abort(tx);
+    // LIMIT with a SQL function that inlines to a LIMIT query of its own.
+    try run("CREATE FUNCTION uc_nochange(int) RETURNS int AS 'select $1 limit 1' LANGUAGE sql STABLE");
+    tx = try db.begin();
+    try txRun("DECLARE cl CURSOR FOR SELECT f1 FROM uc ORDER BY f1 LIMIT uc_nochange(2)");
+    try txExpect("FETCH ALL FROM cl", "1;2");
+    db.abort(tx);
+    try run("DROP FUNCTION uc_nochange(int)");
+    try run("DROP TABLE ucc");
+    try run("DROP TABLE ucp");
+}
+
 fn cursors() !void {
     try run("CREATE TABLE uc (f1 int, f2 text)");
     try run("INSERT INTO uc VALUES (1, 'one'), (2, 'two'), (3, 'three')");
@@ -227,6 +278,7 @@ fn cursors() !void {
     try txFails("DELETE FROM uc_ruled WHERE CURRENT OF c5r", "WHERE CURRENT OF on a view is not implemented", null);
     db.abort(tx);
     try run("DROP VIEW uc_ruled");
+    try familyCursors();
     tx = try db.begin();
     try txRun("DECLARE c6 BINARY CURSOR FOR SELECT * FROM uc");
     try txRun("DECLARE c7 CURSOR FOR SELECT 1");

@@ -659,7 +659,11 @@ const Files = struct {
         closes += 1;
     }
 
-    const access: sql.LargeObjectFiles = .{ .open = &open, .read = &read, .write = &write, .close = &close };
+    fn size(handle: usize) sql.Error!u64 {
+        return entries[handles[handle].entry].len;
+    }
+
+    const access: sql.LargeObjectFiles = .{ .open = &open, .read = &read, .write = &write, .close = &close, .size = &size };
 };
 
 /// The 'M' field of the first ErrorResponse.
@@ -688,6 +692,49 @@ fn errorField(bytes: []const u8, kind: u8) ?[]const u8 {
 fn noCopyMessages(bytes: []const u8) !void {
     var frames: Frames = .{ .bytes = bytes };
     while (try frames.next()) |item| try check(item.tag != 'H' and item.tag != 'G' and item.tag != 'd');
+}
+
+/// pg_stat_progress_copy (copy.sql's check_after_tab_progress_reporting):
+/// an AFTER STATEMENT trigger reads its own COPY's row.
+fn progress() !void {
+    const Watch = struct {
+        var client: *Client = undefined;
+        fn sessions(_: *anyopaque, visit: Raw.ActivityVisit) sql.Error!void {
+            var session: Raw.ActivitySession = .{};
+            client.connection.activitySession(&session);
+            try visit.each(visit.context, &session);
+        }
+        fn signal(_: *anyopaque, _: i32, _: Raw.ActivitySignal) bool {
+            return false;
+        }
+    };
+    const store = &struct { var static_fixture: Store = undefined; }.static_fixture;
+    store.* = .{};
+    store.database.setLargeObjectFiles(Files.access);
+    const a = &struct { var static_fixture: Client = undefined; }.static_fixture;
+    a.* = .{ .connection = .{ .store = store, .id = 1 } };
+    try a.startup();
+    Watch.client = a;
+    var anchor: u8 = 0;
+    store.database.activity_registry = .{ .ptr = &anchor, .sessions = &Watch.sessions, .signal = &Watch.signal };
+    defer store.database.activity_registry = null;
+    _ = try a.query("CREATE TABLE pr (id INTEGER, label TEXT)");
+    _ = try a.query("CREATE TABLE seen (line TEXT)");
+    _ = try a.query("CREATE FUNCTION look() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN INSERT INTO seen SELECT relid::regclass::text || ' ' || command || ' ' || type || ' ' || (bytes_processed > 0)::text || ' ' || bytes_total::text || ' ' || tuples_processed::text || ' ' || tuples_excluded::text || ' ' || tuples_skipped::text FROM pg_stat_progress_copy WHERE pid = pg_backend_pid(); RETURN NULL; END$$");
+    _ = try a.query("CREATE TRIGGER look AFTER INSERT ON pr FOR EACH STATEMENT EXECUTE FUNCTION look()");
+    _ = try copyIn(a, "COPY pr FROM STDIN WHERE id > 1", "1\tx\n2\ty\n3\tz\n");
+    _ = try copyIn(a, "COPY pr FROM STDIN (on_error ignore)", "1\tx\nq\ty\n");
+    Files.put("/data/pr.data", "7\tsix\n");
+    _ = try a.query("COPY pr FROM '/data/pr.data'");
+    _ = try a.query("SELECT line FROM seen");
+    for ([_][]const u8{ "pr COPY FROM PIPE true 0 2 1 0", "pr COPY FROM PIPE true 0 1 0 1", "pr COPY FROM FILE true 6 1 0 0" }, 0..) |wanted, row| {
+        const got = a.session.result.row(row)[0].text.slice();
+        if (!equal(got, wanted)) std.debug.print("  got  {s}\n  want {s}\n", .{ got, wanted });
+        try check(equal(got, wanted));
+    }
+    _ = try a.query("SELECT count(*) FROM pg_stat_progress_copy");
+    try check(a.session.result.row(0)[0].integer == 0);
+    try quiet(store);
 }
 
 /// COPY FROM / TO 'file' (PostgreSQL's server-side files): the same row
@@ -1336,6 +1383,7 @@ pub fn main(init: std.process.Init) !void {
     try formats();
     try protocol();
     try files();
+    try progress();
     try copyFramesStartClean();
     try wideSlots();
     try postgresSemantics();

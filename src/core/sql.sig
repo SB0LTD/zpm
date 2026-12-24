@@ -4400,7 +4400,7 @@ pub fn Database(comptime config: Config) type {
         /// Windows of the firing triggers with transition tables (B11
         /// wave 5), innermost last.
         transition_windows: [config.routine_depth]TransitionWindow = undefined,
-        transition_len: usize = 0,
+        transition_len: u16 = 0,
         /// COPY FROM (B11 wave 5): statement storage its triggers' SQL may
         /// use (copyStorage) and whether a BEFORE ROW trigger skipped the
         /// row copyBuild built.
@@ -4546,7 +4546,7 @@ pub fn Database(comptime config: Config) type {
         result_order_memory: ?*const ResultOrderMemory = null,
         /// Streamed SQL cursors, parallel to cursors.slots (CursorStream).
         cursor_streams: [config.cursors]CursorStream = @splat(.{}),
-        cursor_streams_open: usize = 0,
+        cursor_streams_open: u16 = 0,
         cursor_stream_serial: u64 = 0,
         /// DECLARE: the stream its query may start (runBoundSelect).
         cursor_stream_capture: ?*CursorStream = null,
@@ -5948,6 +5948,8 @@ pub fn Database(comptime config: Config) type {
                     .insert => .insert,
                     .update => .update,
                     .delete => .delete,
+                    // PREPARE fired the deferred triggers.
+                    .event_role => continue,
                     else => return error.UnsupportedStatement,
                 };
                 const table = &self.tables[entry.table];
@@ -7249,9 +7251,15 @@ pub fn Database(comptime config: Config) type {
                     // WITH ... (INSERT/UPDATE/DELETE ... RETURNING) INSERT ...
                     // SELECT: the WITH queries run first (query lane).
                     try self.insertSelectRules(insert.table, '3', snap);
-                    if (self.workspace.plans.dml_len != 0) try self.modifyingCtes(slot, source, snap);
-                    // Rules and triggers (B11 wave 3).
                     const upsert = insert.conflict.action == .update;
+                    const events: []const u8 = if (upsert) &.{ routine_catalog.tg_insert, routine_catalog.tg_update } else &.{routine_catalog.tg_insert};
+                    // The statement's own BEFORE STATEMENT triggers come
+                    // first (ExecModifyTable); its rule actions read the
+                    // entries' rows.
+                    const entries = self.workspace.plans.dml_len != 0;
+                    const ruled = entries and self.anyRule(insert.table, snap);
+                    if (ruled) try self.modifyingCtes(slot, source, insert.table, events, snap);
+                    // Rules and triggers (B11 wave 3).
                     if (insert.conflict.action != .none and (self.ruleKind(insert.table, '3', snap) != .none or self.anyRuleFor(insert.table, routine_catalog.tg_insert, snap) or
                         (upsert and self.anyRuleFor(insert.table, routine_catalog.tg_update, snap))))
                         return self.raiseWith(error.UnsupportedStatement).message("INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules", .{}).raise();
@@ -7263,14 +7271,15 @@ pub fn Database(comptime config: Config) type {
                         rule_returned = returning != null;
                         break :blk if (actions) try self.insertRuleActions(source, insert, snap, returning) else 0;
                     }
-                    const events: []const u8 = if (upsert) &.{ routine_catalog.tg_insert, routine_catalog.tg_update } else &.{routine_catalog.tg_insert};
                     try self.statementTriggers(insert.table, routine_catalog.tg_before, events, snap);
+                    if (entries and !ruled) try self.modifyingCtes(slot, source, insert.table, events, snap);
                     const affected = try self.insertRows(slot, source, insert, snap);
                     try self.afterTriggers(slot, self.statement_start, if (upsert) &insert.conflict.update.values else null, snap);
                     // fireASTriggers: AFTER UPDATE before AFTER INSERT.
                     const after_events: []const u8 = if (upsert) &.{ routine_catalog.tg_update, routine_catalog.tg_insert } else events;
+                    try self.modifyingCteStatements(insert.table, after_events, true, snap);
                     try self.statementTriggers(insert.table, 0, after_events, snap);
-                    try self.modifyingCteStatements(insert.table, after_events, snap);
+                    try self.modifyingCteStatements(insert.table, after_events, false, snap);
                     try self.cascadedStatements(snap, null);
                     if (actions) _ = try self.insertRuleActions(source, insert, snap, null);
                     break :blk affected;
@@ -7285,7 +7294,9 @@ pub fn Database(comptime config: Config) type {
                     // WITH (INSERT / UPDATE / DELETE ... RETURNING) UPDATE:
                     // the WITH entries run first, as for INSERT.
                     try self.insertSelectRules(update.table, '2', snap);
-                    if (self.workspace.plans.dml_len != 0) try self.modifyingCtes(slot, source, snap);
+                    const entries = self.workspace.plans.dml_len != 0;
+                    const ruled = entries and self.anyRule(update.table, snap);
+                    if (ruled) try self.modifyingCtes(slot, source, update.table, &.{routine_catalog.tg_update}, snap);
                     // Rule actions run before the original (B11 wave 4).
                     const actions = try self.ruleEnter(update.table, '2', snap);
                     defer if (actions) self.ruleLeave();
@@ -7299,9 +7310,10 @@ pub fn Database(comptime config: Config) type {
                     const original = self.afterRuleActions(slot, actions, snap);
                     ran_snap = original;
                     try self.statementTriggersOf(update.table, routine_catalog.tg_before, &.{routine_catalog.tg_update}, &update.values, original);
+                    if (entries and !ruled) try self.modifyingCtes(slot, source, update.table, &.{routine_catalog.tg_update}, snap);
                     const affected = try self.updateRows(slot, source, update, original);
                     try self.afterEvents(slot, update.table, &update.values, &.{routine_catalog.tg_update}, original);
-                    try self.modifyingCteStatements(update.table, &.{routine_catalog.tg_update}, original);
+                    try self.modifyingCteStatements(update.table, &.{routine_catalog.tg_update}, null, original);
                     break :blk affected;
                 },
                 .delete => |*delete| blk: {
@@ -7310,7 +7322,9 @@ pub fn Database(comptime config: Config) type {
                     try self.ssiRead(slot, delete.table);
                     try self.lockSources(slot);
                     try self.insertSelectRules(delete.table, '4', snap);
-                    if (self.workspace.plans.dml_len != 0) try self.modifyingCtes(slot, source, snap);
+                    const entries = self.workspace.plans.dml_len != 0;
+                    const ruled = entries and self.anyRule(delete.table, snap);
+                    if (ruled) try self.modifyingCtes(slot, source, delete.table, &.{routine_catalog.tg_delete}, snap);
                     const actions = try self.ruleEnter(delete.table, '4', snap);
                     defer if (actions) self.ruleLeave();
                     const delete_returns = delete.returning.count != 0 and self.ruleKind(delete.table, '4', snap) == .everything and self.ruleReturns(delete.table, '4', snap);
@@ -7323,9 +7337,10 @@ pub fn Database(comptime config: Config) type {
                     const original = self.afterRuleActions(slot, actions, snap);
                     ran_snap = original;
                     try self.statementTriggers(delete.table, routine_catalog.tg_before, &.{routine_catalog.tg_delete}, original);
+                    if (entries and !ruled) try self.modifyingCtes(slot, source, delete.table, &.{routine_catalog.tg_delete}, snap);
                     const affected = try self.deleteRows(slot, source, delete, original);
                     try self.afterEvents(slot, delete.table, null, &.{routine_catalog.tg_delete}, original);
-                    try self.modifyingCteStatements(delete.table, &.{routine_catalog.tg_delete}, original);
+                    try self.modifyingCteStatements(delete.table, &.{routine_catalog.tg_delete}, null, original);
                     break :blk affected;
                 },
                 .truncate => |*truncate| blk: {
@@ -7424,7 +7439,6 @@ pub fn Database(comptime config: Config) type {
                     // MERGE RETURNING list collects its own (0A000 together).
                     if (self.workspace.plans.dml_len != 0) {
                         if (merge.returning.count != 0) return error.UnsupportedStatement;
-                        try self.modifyingCtes(slot, source, snap);
                     }
                     var returned: MergeReturned = .{};
                     if (merge.returning.count != 0) {
@@ -7457,10 +7471,12 @@ pub fn Database(comptime config: Config) type {
                     };
                     for (0..event_count) |at| after_events[at] = before_events[event_count - 1 - at];
                     try self.statementTriggers(merge.table, routine_catalog.tg_before, before_events[0..event_count], snap);
+                    if (self.workspace.plans.dml_len != 0) try self.modifyingCtes(slot, source, merge.table, before_events[0..event_count], snap);
                     const affected = try self.mergeRows(slot, source, merge, snap);
                     try self.afterTriggers(slot, self.statement_start, null, snap);
+                    try self.modifyingCteStatements(merge.table, after_events[0..event_count], true, snap);
                     try self.statementTriggers(merge.table, 0, after_events[0..event_count], snap);
-                    try self.modifyingCteStatements(merge.table, after_events[0..event_count], snap);
+                    try self.modifyingCteStatements(merge.table, after_events[0..event_count], false, snap);
                     try self.cascadedStatements(snap, null);
                     if (returned.on) try self.mergeReturnedRows(merge, &returned, result.cells.len);
                     break :blk affected;
@@ -7800,7 +7816,6 @@ pub fn Database(comptime config: Config) type {
             if (self.workspace.plans.dml_len != 0) {
                 if (returns) return error.UnsupportedStatement;
                 try self.lockSources(slot);
-                try self.modifyingCtes(slot, root_source, snap);
             }
             var kinds = [3]bool{ false, false, false };
             for (bound.merge.whens[0..bound.merge.when_count]) |*when| switch (when.action) {
@@ -7818,6 +7833,7 @@ pub fn Database(comptime config: Config) type {
             };
             for (0..event_count) |at| after_events[at] = before_events[event_count - 1 - at];
             try self.statementTriggers(root, routine_catalog.tg_before, before_events[0..event_count], snap);
+            if (self.workspace.plans.dml_len != 0) try self.modifyingCtes(slot, root_source, root, before_events[0..event_count], snap);
             self.merge_rows = 0;
             var returned: MergeReturned = .{};
             if (returns) {
@@ -7844,7 +7860,9 @@ pub fn Database(comptime config: Config) type {
                 _ = try self.mergePass(slot, source, &bound.merge, snap, .inserts, &position);
             }
             try self.afterTriggers(slot, self.statement_start, null, snap);
+            try self.modifyingCteStatements(root, after_events[0..event_count], true, snap);
             try self.statementTriggers(root, 0, after_events[0..event_count], snap);
+            try self.modifyingCteStatements(root, after_events[0..event_count], false, snap);
             try self.cascadedStatements(snap, null);
             self.outcome = .{ .affected = self.txs[slot].progress_affected, .command = .merge };
             if (!returns) return;
@@ -7893,15 +7911,16 @@ pub fn Database(comptime config: Config) type {
             // WITH (INSERT / UPDATE / DELETE ... RETURNING) UPDATE / DELETE
             // of a family: the WITH entries run once, first, as for a plain
             // table; each member's binding reads their captured rows.
-            if (self.workspace.plans.dml_len != 0) {
-                try self.lockSources(slot);
-                try self.modifyingCtes(slot, root_source, snap);
-            }
+            const entries = self.workspace.plans.dml_len != 0;
+            const ruled = entries and self.anyRule(root, snap);
+            if (entries) try self.lockSources(slot);
+            if (ruled) try self.modifyingCtes(slot, root_source, root, &.{event}, snap);
             if (try self.insteadNothing(root, if (is_update) '2' else '4', returning != 0, snap)) {
                 self.outcome = .{ .affected = 0, .command = command };
                 return;
             }
             try self.statementTriggersOf(root, routine_catalog.tg_before, &.{event}, if (is_update) &root_assigned else null, snap);
+            if (entries and !ruled) try self.modifyingCtes(slot, root_source, root, &.{event}, snap);
             var affected: usize = 0;
             for (members[0..count]) |member| {
                 if (self.tables[member].relkind == 'p') continue;
@@ -7917,7 +7936,9 @@ pub fn Database(comptime config: Config) type {
                 };
             }
             try self.afterTriggersIn(slot, self.statement_start, if (is_update) &root_assigned else null, snap, .{ .assigned_table = root });
+            try self.modifyingCteStatements(root, &.{event}, true, snap);
             try self.statementTriggersOf(root, 0, &.{event}, if (is_update) &root_assigned else null, snap);
+            try self.modifyingCteStatements(root, &.{event}, false, snap);
             try self.cascadedStatements(snap, null);
             self.outcome = .{ .affected = affected, .command = command };
             if (returning == 0) return;
@@ -8978,22 +8999,31 @@ pub fn Database(comptime config: Config) type {
             affected: [config.ctes]usize = @splat(0),
         };
 
-        fn modifyingCtes(self: *Self, slot: u16, source: []const u8, snap: Snapshot) Error!void {
-            return self.modifyingCtesFiring(slot, source, snap, false);
+        /// `main_table` / `main_events`: the statement's own target, whose
+        /// BEFORE STATEMENT triggers fired already.
+        fn modifyingCtes(self: *Self, slot: u16, source: []const u8, main_table: usize, main_events: []const u8, snap: Snapshot) Error!void {
+            return self.modifyingCtesFiring(slot, source, snap, main_table, main_events);
         }
 
         /// The AFTER STATEMENT triggers of an INSERT / UPDATE / DELETE /
-        /// MERGE statement's data-modifying WITH entries: ExecPostprocessPlan
-        /// finishes them after the statement, so their AS events queue
-        /// behind its own (triggers.sql's wCTE transition tables). One per
+        /// MERGE statement's data-modifying WITH entries: one the statement
+        /// reads finishes before it, and ExecPostprocessPlan finishes the
+        /// others after it, their AS events queued behind its own
+        /// (`read`; null: both; triggers.sql's wCTE transition tables). One per
         /// table and event: the statement's own (`main_events` on
         /// `main_table`) or an earlier entry's covers it, its transition
         /// table holding every row (AfterTriggerSaveEvent's
         /// cancel_prior_stmt_triggers).
-        fn modifyingCteStatements(self: *Self, main_table: usize, main_events: []const u8, snap: Snapshot) Error!void {
+        fn modifyingCteStatements(self: *Self, main_table: usize, main_events: []const u8, read: ?bool, snap: Snapshot) Error!void {
             const plans = &self.workspace.plans;
             for (0..plans.dml_len) |k| {
                 const table, const event = cteEvent(&plans.dml[k]);
+                if (read) |wanted| {
+                    const reads = for (plans.ctes[0..plans.cte_len]) |*definition| {
+                        if (definition.dml == k) break definition.references != 0;
+                    } else false;
+                    if (reads != wanted) continue;
+                }
                 if (table == main_table and std.mem.indexOfScalar(u8, main_events, event) != null) continue;
                 const fired = for (plans.dml[0..k]) |*earlier| {
                     const earlier_table, const earlier_event = cteEvent(earlier);
@@ -9018,7 +9048,7 @@ pub fn Database(comptime config: Config) type {
         /// STATEMENT triggers (ExecModifyTable's fireBSTriggers and
         /// fireASTriggers, the AS events queued behind the row events).
         fn queryModifyingCtes(self: *Self, slot: u16, source: []const u8, snap: Snapshot) Error!void {
-            try self.modifyingCtesFiring(slot, source, snap, true);
+            try self.modifyingCtesFiring(slot, source, snap, 0, &.{});
             try self.afterTriggers(slot, self.statement_start, null, snap);
             const plans = &self.workspace.plans;
             for (plans.dml[0..plans.dml_len]) |*dml| switch (dml.*) {
@@ -9032,7 +9062,7 @@ pub fn Database(comptime config: Config) type {
             };
         }
 
-        fn modifyingCtesFiring(self: *Self, slot: u16, source: []const u8, snap: Snapshot, statement_triggers: bool) Error!void {
+        fn modifyingCtesFiring(self: *Self, slot: u16, source: []const u8, snap: Snapshot, main_table: usize, main_events: []const u8) Error!void {
             const plans = &self.workspace.plans;
             const work = &self.workspace.query;
             work.pinned_cells = 0;
@@ -9047,9 +9077,15 @@ pub fn Database(comptime config: Config) type {
             };
             for (plans.dml[0..plans.dml_len], 0..) |*dml, k| {
                 if (!state.started[k]) {
-                    // A query's entry fires its BEFORE STATEMENT triggers
-                    // as it starts (queryModifyingCtes).
-                    if (statement_triggers) switch (dml.*) {
+                    // An entry fires its BEFORE STATEMENT triggers as it
+                    // starts, once per table and event of the statement
+                    // (before_stmt_triggers_fired).
+                    const own_table, const own_event = cteEvent(dml);
+                    const fired = (own_table == main_table and std.mem.indexOfScalar(u8, main_events, own_event) != null) or for (plans.dml[0..k]) |*earlier| {
+                        const earlier_table, const earlier_event = cteEvent(earlier);
+                        if (earlier_table == own_table and earlier_event == own_event) break true;
+                    } else false;
+                    if (!fired) switch (dml.*) {
                         .insert => |*insert| {
                             const upsert = insert.conflict.action == .update;
                             const events: []const u8 = if (upsert) &.{ routine_catalog.tg_insert, routine_catalog.tg_update } else &.{routine_catalog.tg_insert};
@@ -9456,6 +9492,11 @@ pub fn Database(comptime config: Config) type {
             // Each streamed cursor reads at its DECLARE snapshot.
             if (self.cursor_streams_open != 0) for (&self.cursor_streams) |*stream| {
                 if (stream.active) points.add(stream.scan.snapshot.csn);
+            };
+            // A pending one runs its query there at its first FETCH (its
+            // DECLARE text is in the value pool).
+            if (self.cursors.value_used != 0) for (&self.cursors.slots, 0..) |*cursor, index| {
+                if (cursor.used and cursor.pending) points.add(self.cursor_streams[index].scan.snapshot.csn);
             };
         }
 
@@ -41677,7 +41718,7 @@ pub fn Database(comptime config: Config) type {
                         }
                         try C.encodeAlter(writer, table, alter.sources[0..table.column_count], alter.fills[0..table.column_count], self.rel_options.find(table.oid));
                     },
-                    .catalog_insert, .catalog_delete => {},
+                    .catalog_insert, .catalog_delete, .event_role => {},
                     .create_object, .drop_object => try self.encodeObject(writer, entry.kind == .create_object, @enumFromInt(entry.new), entry.table),
                     .object_insert => {
                         try writer.op(.object_create);
@@ -43381,7 +43422,7 @@ pub fn Database(comptime config: Config) type {
                 .create_object, .drop_object => self.temporaryRoutineObject(@enumFromInt(entry.new), entry.table),
                 .object_insert => self.temporaryObject(&self.catalog_objects.items[entry.new]),
                 .object_delete => self.temporaryObject(&self.catalog_objects.items[entry.old]),
-                .catalog_insert, .catalog_delete => true,
+                .catalog_insert, .catalog_delete, .event_role => true,
                 else => false,
             };
         }
@@ -44498,8 +44539,21 @@ pub fn Database(comptime config: Config) type {
             const saved_capture = self.result_scan_capture;
             self.result_scan_capture = null;
             defer self.result_scan_capture = saved_capture;
+            const writes = tx.write_len;
             self.body(slot, inner_source, &inner, snap, result, .{ .mode = mode }) catch |err| {
                 self.releaseCursorStream(stream);
+                // An error in a row the query computed belongs to the FETCH
+                // that reaches it: the query runs again at the first one.
+                if (rowFailure(err) and !declare.hold and !locking and tx.write_len == writes and self.nested_depth == 0 and self.routine_depth == 0 and
+                    self.active_params == null and self.session.params == null)
+                {
+                    self.cursor_capture = null;
+                    self.workspace.query.cursor_carry = null;
+                    self.cursor_stream_capture = null;
+                    self.clearMessages();
+                    result.clear(0);
+                    return self.declarePending(slot, index, source, declare, name.slice(), snap, result, mode, declare.scroll orelse default_scroll);
+                }
                 return err;
             };
             if (stream.scan.active) {
@@ -44536,7 +44590,7 @@ pub fn Database(comptime config: Config) type {
             _ = values.copy(source) catch return error.SessionCapacity;
             const cursor = &self.cursors.slots[index];
             self.cursors.occupy(index);
-            cursor.* = .{ .used = true, .session = state.id, .hold = declare.hold, .scroll = declare.scroll orelse default_scroll, .epoch = tx.epoch, .slot = slot, .depth = tx.userSavepoints(), .column_count = columns, .base = self.cursors.used_rows, .cell_base = self.cursors.used_cells, .count = rows, .value_base = value_base, .value_len = values.used - value_base, .serial = self.cursors.takeSerial() };
+            cursor.* = .{ .used = true, .session = state.id, .hold = declare.hold, .scroll = declare.scroll orelse default_scroll, .epoch = tx.epoch, .slot = slot, .depth = @intCast(tx.userSavepoints()), .column_count = columns, .base = self.cursors.used_rows, .cell_base = self.cursors.used_cells, .count = rows, .value_base = value_base, .value_len = values.used - value_base, .serial = self.cursors.takeSerial() };
             cursor.locking = locking;
             cursor.carried = carried;
             cursor.binary = declare.binary;
@@ -44559,6 +44613,15 @@ pub fn Database(comptime config: Config) type {
             self.cursors.value_used = values.used;
             result.clear(0);
             self.outcome = .{ .command = .declare_cursor };
+        }
+
+        /// An error the evaluation of a row raises (class 22).
+        fn rowFailure(err: Error) bool {
+            return switch (err) {
+                error.DivisionByZero, error.IntegerOverflow, error.NumericValueOutOfRange, error.DatetimeFieldOverflow, error.InvalidTextRepresentation,
+                error.InvalidArgumentForPowerFunction, error.InvalidArgumentForLogarithm, error.SubstringError => true,
+                else => false,
+            };
         }
 
         fn backwardScannable(pool: *const A.Pool, query: u16) bool {
@@ -44876,7 +44939,7 @@ pub fn Database(comptime config: Config) type {
             if (self.cursor_stream_serial == 0) self.cursor_stream_serial = 1;
             const cursor = &self.cursors.slots[index];
             self.cursors.occupy(index);
-            cursor.* = .{ .used = true, .session = state.id, .scroll = declare.scroll orelse true, .epoch = tx.epoch, .slot = slot, .depth = tx.userSavepoints(), .column_count = columns, .base = self.cursors.used_rows, .cell_base = self.cursors.used_cells, .count = 0, .value_base = value_base, .value_len = values.used - value_base, .serial = self.cursors.takeSerial(), .stream = self.cursor_stream_serial, .binary = declare.binary };
+            cursor.* = .{ .used = true, .session = state.id, .scroll = declare.scroll orelse true, .epoch = tx.epoch, .slot = slot, .depth = @intCast(tx.userSavepoints()), .column_count = columns, .base = self.cursors.used_rows, .cell_base = self.cursors.used_cells, .count = 0, .value_base = value_base, .value_len = values.used - value_base, .serial = self.cursors.takeSerial(), .stream = self.cursor_stream_serial, .binary = declare.binary };
             @memcpy(cursor.name.bytes[0..name.len], name);
             cursor.name.len = name.len;
             @memcpy(cursor.names[0..columns], result.column_names[0..columns]);
@@ -44920,7 +44983,7 @@ pub fn Database(comptime config: Config) type {
             _ = values.copy(source) catch return error.SessionCapacity;
             const cursor = &self.cursors.slots[index];
             self.cursors.occupy(index);
-            cursor.* = .{ .used = true, .session = state.id, .scroll = scroll, .epoch = tx.epoch, .slot = slot, .depth = tx.userSavepoints(), .column_count = columns, .base = self.cursors.used_rows, .cell_base = self.cursors.used_cells, .count = 0, .value_base = value_base, .value_len = values.used - value_base, .serial = self.cursors.takeSerial(), .binary = declare.binary, .pending = true };
+            cursor.* = .{ .used = true, .session = state.id, .scroll = scroll, .epoch = tx.epoch, .slot = slot, .depth = @intCast(tx.userSavepoints()), .column_count = columns, .base = self.cursors.used_rows, .cell_base = self.cursors.used_cells, .count = 0, .value_base = value_base, .value_len = values.used - value_base, .serial = self.cursors.takeSerial(), .binary = declare.binary, .pending = true };
             @memcpy(cursor.name.bytes[0..name.len], name);
             cursor.name.len = name.len;
             @memcpy(cursor.names[0..columns], result.column_names[0..columns]);
@@ -51838,6 +51901,7 @@ pub fn Database(comptime config: Config) type {
             // own AFTER triggers; writes of nested statements in between
             // (BEFORE triggers, functions) carry later command ids.
             const end = tx.write_len;
+            var deferred = false;
             var index = start;
             while (index < @min(end, tx.write_len)) : (index += 1) {
                 const entry = tx.writes[index];
@@ -51873,6 +51937,7 @@ pub fn Database(comptime config: Config) type {
                     if (self.triggerDeferred(slot, trigger)) {
                         if (self.security_restricted and self.updateOfFires(trigger, event, assigned, scope.assigned_table orelse entry.table, new, old, entry.table, snap) and
                             try self.triggerWhen(trigger, entry.table, new, old)) return self.raiseWith(error.InsufficientPrivilege).message("cannot fire deferred trigger within security-restricted operation", .{}).raise();
+                        deferred = true;
                         continue;
                     }
                     if (!self.updateOfFires(trigger, event, assigned, scope.assigned_table orelse entry.table, new, old, entry.table, snap)) continue;
@@ -51881,10 +51946,49 @@ pub fn Database(comptime config: Config) type {
                 }
             }
             if (scope.cascaded) try self.cascadedStatements(snap, null);
+            if (deferred) try self.queuedAs(slot, start);
             // The immediate constraint triggers handled everything so far.
             for (self.objects.triggers[0..self.objects.triggers_end], 0..) |*trigger, trigger_index| {
                 if (trigger.live and trigger.constraint and !self.triggerDeferred(slot, trigger)) tx.trigger_handled[trigger_index] = @intCast(tx.write_len);
             }
+        }
+
+        /// The deferred events of the writes from `start` on were queued by
+        /// the current role (AfterTriggerSaveEvent's ats_rolid). Those
+        /// without a mark are the login role's: only another role, or a
+        /// routine's statement (inside a range its caller may mark), adds
+        /// a write-log entry.
+        fn queuedAs(self: *Self, slot: u16, start: usize) Error!void {
+            if (self.session.role == self.sessionState().session_role and self.routine_depth == 0) return;
+            try self.reserveWrites(slot, 1);
+            self.txs[slot].push(.{ .kind = .event_role, .table = 0, .old = self.session.role, .new = @intCast(start) }) catch unreachable;
+        }
+
+        /// The role that queued the deferred events of write `position`:
+        /// the innermost range that covers it.
+        fn queuedRole(self: *Self, slot: u16, position: usize) u32 {
+            const tx = &self.txs[slot];
+            for (tx.writes[position..tx.write_len]) |entry| {
+                if (entry.kind == .event_role and entry.new <= position) return entry.old;
+            }
+            return self.sessionState().session_role;
+        }
+
+        /// Fires a deferred trigger as the role that queued its event
+        /// (AfterTriggerExecute); SECURITY DEFINER still overrides it.
+        fn callQueuedTrigger(self: *Self, slot: u16, position: usize, trigger: *const RC.Trigger, table_index: usize, event: u8, new: ?*E.Row, old: ?*E.Row, snap: Snapshot) Error!void {
+            const role = self.queuedRole(slot, position);
+            const saved = self.routine_definer;
+            const switched = role != self.session.role;
+            if (switched) {
+                self.routine_definer = role;
+                self.installRole();
+            }
+            defer if (switched) {
+                self.routine_definer = saved;
+                self.installRole();
+            };
+            _ = try self.callTrigger(trigger, table_index, 0, true, event, new, old, snap);
         }
 
         /// Whether a constraint trigger is deferred now in transaction
@@ -52003,7 +52107,7 @@ pub fn Database(comptime config: Config) type {
                         const old: ?*E.Row = if (entry.kind != .insert) &old_row else null;
                         if (!self.updateOfFires(trigger, event, null, entry.table, new, old, entry.table, snap)) continue;
                         if (!try self.triggerWhen(trigger, entry.table, new, old)) continue;
-                        _ = try self.callTrigger(trigger, entry.table, 0, true, event, new, old, snap);
+                        try self.callQueuedTrigger(slot, position, trigger, entry.table, event, new, old, snap);
                     }
                 }
             }
@@ -56375,7 +56479,7 @@ pub fn Database(comptime config: Config) type {
             self.cursors.next_sequence += 1;
             const cursor = &self.cursors.slots[index];
             self.cursors.occupy(index);
-            cursor.* = .{ .used = true, .session = state.id, .scroll = scroll, .epoch = tx.epoch, .slot = self.routine_slot, .depth = tx.userSavepoints(), .column_count = width, .base = self.cursors.used_rows, .cell_base = self.cursors.used_cells, .count = count, .value_base = value_base, .value_len = values.used - value_base, .sequence = sequence, .pinned = out.pinned, .serial = self.cursors.takeSerial() };
+            cursor.* = .{ .used = true, .session = state.id, .scroll = scroll, .epoch = tx.epoch, .slot = self.routine_slot, .depth = @intCast(tx.userSavepoints()), .column_count = width, .base = self.cursors.used_rows, .cell_base = self.cursors.used_cells, .count = count, .value_base = value_base, .value_len = values.used - value_base, .sequence = sequence, .pinned = out.pinned, .serial = self.cursors.takeSerial() };
             @memcpy(cursor.name.bytes[0..out.name.len], out.name);
             cursor.name.len = out.name.len;
             for (0..width) |column| {

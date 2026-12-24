@@ -19943,6 +19943,10 @@ pub fn Binder(comptime config: types.Config) type {
             var nested = context.*;
             nested.nested_dml = true;
             nested.dml_ctes = local;
+            // The member a family UPDATE / DELETE / MERGE is bound for is
+            // the statement's target, not the entry's.
+            nested.family_target = null;
+            nested.merge_inserts = true;
             var bound: Bound = undefined;
             try bindStatement(&nested, &statement, &bound);
             const k = plans.dml_len;
@@ -20328,7 +20332,10 @@ pub fn Binder(comptime config: types.Config) type {
             if (n.kind == .scalar_subquery or n.kind == .exists_subquery or n.kind == .in_subquery) {
                 if (rowBound(&plansOf(context).items[@intCast(n.integer)])) return true;
             }
-            if (correlatedSublink(context, n.a) or correlatedSublink(context, n.c)) return true;
+            if (correlatedSublink(context, n.a)) return true;
+            // An inlined SQL function's body (bindInlineBody) reads its
+            // call's parameters only, never this level's row.
+            if (!(n.kind == .function and n.func == .routine) and correlatedSublink(context, n.c)) return true;
             if (listOwner(n.kind)) {
                 var item = n.b;
                 while (item != none) : (item = context.node(item).next) if (correlatedSublink(context, item)) return true;
@@ -29217,13 +29224,13 @@ pub fn Binder(comptime config: types.Config) type {
                     if (method_set) return fail(context, error.Syntax).message("cannot have multiple SET ACCESS METHOD subcommands", .{}).raise();
                     method_set = true;
                     var name: V.Name = .{};
-                    var value: ?[]const u8 = if (entry.relkind == 'p') null else "heap";
+                    var wanted: ?[]const u8 = if (entry.relkind == 'p') null else "heap";
                     if (method) |ident| {
                         name = toName(context, ident);
-                        value = name.slice();
+                        wanted = name.slice();
                     }
                     var next = Step.swap(&lists, &which, &list);
-                    try RS.put(list.slice(), if (value == null) RS.access_method_key else RS.access_method_name_key, value, &next);
+                    try RS.put(list.slice(), if (wanted == null) RS.access_method_key else RS.access_method_name_key, wanted, &next);
                     list = next;
                 },
                 // ATExecSetStorage: attstorage (DEFAULT: the type's own).
@@ -31797,6 +31804,13 @@ pub fn Binder(comptime config: types.Config) type {
             const root = try bindPlan(&definition, create.query, null, null, false);
             try resolveUnknown(context, root);
             const plan = &plans.items[root];
+            // recordDependencyOnExpr: a stored query cannot read a firing
+            // trigger's transition table.
+            for (plans.items[0..plans.len]) |*item| if (item.series == .transition) {
+                const variables = context.variables.?;
+                const old = @mod(context.node(item.function).integer, 2) == 1;
+                return fail(context, error.InvalidObjectDefinition).message("transition table \"{s}\" cannot be referenced in a persistent object", .{if (old) variables.transition_old.slice() else variables.transition_new.slice()}).raise();
+            };
             // DefineQueryRewrite: check_usage_on_types over the query's
             // select list and WHERE (round 15, security lane).
             for (plan.targets[0..@min(plan.count, plan.targets.len)]) |target| try typeUsage(context, target, false, false);
