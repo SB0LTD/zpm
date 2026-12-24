@@ -1019,6 +1019,11 @@ fn roundEighteen() !void {
     try run("CREATE FUNCTION cast_inv18(integer) RETURNS date AS $$ BEGIN RETURN $1; END $$ LANGUAGE plpgsql");
     try returns("SELECT cast_inv18(5)::text", "2000-01-06");
     try run("CREATE FUNCTION cast_wrap18() RETURNS text AS $$ DECLARE c text; d date; BEGIN d := cast_inv18(-1); RETURN 'none'; EXCEPTION WHEN others THEN GET STACKED DIAGNOSTICS c = PG_EXCEPTION_CONTEXT; RETURN c; END $$ LANGUAGE plpgsql");
+    // Subscripted assignment whose subscripts and value read queries
+    // (plpgsql.sql nonsimple_expr_test).
+    try run("CREATE FUNCTION nonsimple18() RETURNS text AS $$ DECLARE arr text[]; lr text; i integer; s int[] := '{1,2,3,4}'; BEGIN arr := array[array['foo','bar'], array['baz','quux']]; lr := 'fool'; i := 1; " ++
+        "arr[(SELECT i)][(SELECT i+1)] := (SELECT lr); s[(SELECT 2):(SELECT 3)] := (SELECT '{9,8}'::int[]); RETURN arr::text || ' ' || s::text; END; $$ LANGUAGE plpgsql");
+    try returns("SELECT nonsimple18()", "{{foo,fool},{baz,quux}} {1,9,8,4}");
     try returns("SELECT cast_wrap18()", "SQL function \"int_to_d18\" statement 1\nPL/pgSQL function cast_inv18(integer) while casting return value to function's return type\nPL/pgSQL function cast_wrap18() line 1 at assignment");
 }
 

@@ -44334,8 +44334,17 @@ pub fn Database(comptime config: Config) type {
                     .function => n.func == .array_subquery,
                     else => false,
                 };
-                if (reads) return error.UnsupportedStatement;
+                if (!reads) continue;
+                poolRestore(pool, mark);
+                return self.routineAssignSubscriptQueries(frame, source, place, value);
             }
+            return self.routineArraySet(frame, source, tree, assigned, mark.len);
+        }
+
+        /// The subscripted assignment's array_set over parsed `tree` and
+        /// value `assigned`, bound and evaluated.
+        fn routineArraySet(self: *Self, frame: *R.Frame, source: []const u8, tree: u16, assigned: u16, low: usize) Error!V.Cell {
+            const pool = self.workspace.pool();
             const subscript = &pool.nodes[tree];
             if (subscript.kind != .function or subscript.func != .array_subscript) return error.UnsupportedStatement;
             const base = subscript.b;
@@ -44344,7 +44353,120 @@ pub fn Database(comptime config: Config) type {
             pool.nodes[assigned].next = pool.nodes[base].next;
             pool.nodes[base].next = assigned;
             try pool.raise(tree, assigned);
-            return self.routineValue(frame, source, tree, mark.len, null, null);
+            return self.routineValue(frame, source, tree, low, null, null);
+        }
+
+        /// `arr[(SELECT i)] := (SELECT v)`: PostgreSQL runs the assignment
+        /// as one query (exec_assign_expr over the PLPGSQL_ASSIGN parse),
+        /// so its subscripts and value may read tables. Each subscript
+        /// bound and the value are evaluated as PL/pgSQL expressions
+        /// (`SELECT expr` when they read), into frame cells past the
+        /// routine's variables, and the array_set reads them there.
+        noinline fn routineAssignSubscriptQueries(self: *Self, frame: *R.Frame, source: []const u8, place: R.Span, value: R.Span) Error!V.Cell {
+            var spans: [2 * array_module.max_dims]R.Span = undefined;
+            const bounds = try subscriptBoundSpans(source, place.start, place.end, &spans);
+            const first = frame.variables.count;
+            if (first + bounds + 1 > config.routine_variables) return error.ColumnCapacity;
+            var tys: [2 * array_module.max_dims + 1]types.Type = undefined;
+            const saved_count = frame.variables.count;
+            defer frame.variables.count = saved_count;
+            // The value first, then the subscripts (the assignment query's
+            // target list, then its subscript expressions).
+            for (0..bounds + 1) |k| {
+                const span = if (k == 0) value else spans[k - 1];
+                var ty: types.Type = .unknown;
+                const cell = try self.routineEvaluateTyped(frame, source, span.start, span.end, null, &ty);
+                frame.cells[first + k] = cell;
+                tys[k] = if (ty == .unknown) .text else ty;
+                frame.variables.items[first + k] = .{ .ty = tys[k] };
+            }
+            frame.variables.count = first + bounds + 1;
+            const pool = self.workspace.pool();
+            const mark = poolMark(pool);
+            defer poolRestore(pool, mark);
+            const tree = try self.routineParse(source, place.start, place.end, pool);
+            const assigned = try self.routineParse(source, value.start, value.end, pool);
+            const subscript = &pool.nodes[tree];
+            if (subscript.kind != .function or subscript.func != .array_subscript) return error.UnsupportedStatement;
+            // The bounds follow the base in the parser's order.
+            var bound = pool.nodes[subscript.b].next;
+            var k: usize = 1;
+            while (bound != ast.none) : (k += 1) {
+                if (k > bounds) return error.UnsupportedStatement;
+                frameCellNode(&pool.nodes[bound], first + k, tys[k]);
+                bound = pool.nodes[bound].next;
+            }
+            if (k != bounds + 1) return error.UnsupportedStatement;
+            frameCellNode(&pool.nodes[assigned], first, tys[0]);
+            return self.routineArraySet(frame, source, tree, assigned, mark.len);
+        }
+
+        /// A node made a reference to frame cell `index` (a bound routine
+        /// variable, as the binder's bindVariableNode), its links kept.
+        fn frameCellNode(n: *ast.Node, index: usize, ty: types.Type) void {
+            const next = n.next;
+            const depth = n.depth;
+            n.* = .{ .kind = .function, .func = .routine_param, .integer = @intCast(index), .ty = ty, .typmod = -1, .next = next, .depth = depth };
+        }
+
+        /// The source spans of a subscripted target's bound expressions in
+        /// order (each `[lower]`, `[lower:upper]`; an omitted slice bound
+        /// has none), as the parser's subscriptTail reads them.
+        fn subscriptBoundSpans(source: []const u8, start: usize, end: usize, out: []R.Span) Error!usize {
+            var at = start;
+            var count: usize = 0;
+            while (at < end and source[at] != '[') : (at += 1) {
+                if (source[at] == '"') {
+                    at += 1;
+                    while (at < end and source[at] != '"') at += 1;
+                }
+            }
+            while (at < end) {
+                if (source[at] != '[') {
+                    if (source[at] == ' ' or source[at] == '\t' or source[at] == '\n' or source[at] == '\r') {
+                        at += 1;
+                        continue;
+                    }
+                    return error.UnsupportedStatement;
+                }
+                at += 1;
+                var part = at;
+                var depth: usize = 0;
+                while (at < end) : (at += 1) {
+                    switch (source[at]) {
+                        '\'', '"' => |quote| {
+                            at += 1;
+                            while (at < end and source[at] != quote) at += 1;
+                        },
+                        '(', '[' => depth += 1,
+                        ')' => depth -|= 1,
+                        ']' => if (depth == 0) break else {
+                            depth -= 1;
+                        },
+                        ':' => if (depth == 0) {
+                            if (at + 1 < end and source[at + 1] == ':') {
+                                at += 1;
+                                continue;
+                            }
+                            if (std.mem.trim(u8, source[part..at], " \t\r\n").len != 0) {
+                                if (count == out.len) return error.UnsupportedStatement;
+                                out[count] = .{ .start = part, .end = at };
+                                count += 1;
+                            }
+                            part = at + 1;
+                        },
+                        else => {},
+                    }
+                }
+                if (at >= end) return error.Syntax;
+                if (std.mem.trim(u8, source[part..at], " \t\r\n").len != 0) {
+                    if (count == out.len) return error.UnsupportedStatement;
+                    out[count] = .{ .start = part, .end = at };
+                    count += 1;
+                }
+                at += 1;
+            }
+            return count;
         }
 
         /// `(left) = (right)` (simple CASE statement arms).
