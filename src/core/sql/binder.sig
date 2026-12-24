@@ -19280,7 +19280,14 @@ pub fn Binder(comptime config: types.Config) type {
                     if (left == .unknown) {
                         try coerce(context, n.a, right);
                     } else if (left != right and !(value.integral(left) and value.integral(right))) {
-                        const target = value.comparisonType(left, right) orelse return inSubqueryOperator(context, n, left, right);
+                        const target = value.comparisonType(left, right) orelse {
+                            if (try inUserOperator(context, scope, n, plan_id)) {
+                                n.ty = .boolean;
+                                n.constant = false;
+                                return;
+                            }
+                            return inSubqueryOperator(context, n, left, right);
+                        };
                         n.a = try convert(context, n.a, target, -1, .implicit);
                         try castColumn(context, plan_id, 0, target);
                     }
@@ -19289,6 +19296,38 @@ pub fn Binder(comptime config: types.Config) type {
                 else => unreachable,
             }
             n.constant = false;
+        }
+
+        /// `x IN (SELECT c ...)` over a user operator `=` (CREATE OPERATOR):
+        /// `true IN (SELECT x = c ...)`, the same three-valued result with
+        /// the operator's function evaluated on each of the block's rows.
+        /// False when no user operator is named `=`.
+        noinline fn inUserOperator(context: *const Context, scope: *const Scope, n: *ast.Node, plan_id: u16) Error!bool {
+            if (n.op != .eq) return false;
+            const objects = compositeCatalog(context) orelse return false;
+            for (&objects.items) |*o| {
+                if (o.kind == .operator and catalog_objects.Objects(config).visible(o, context.snapshot) and std.mem.eql(u8, o.name.slice(), "=")) break;
+            } else return false;
+            const p = &plansOf(context).items[plan_id];
+            // The column is replaced in place: only where no operator above
+            // the select list reads it.
+            if (context.node(n.a).kind != .column or p.set_op != .none or p.values != none or p.width != 1 or p.order_count != 0 or p.set_call_count != 0 or
+                p.distinct != .none or p.limit != 0xffffffffffffffff or p.offset != 0 or p.limit_expr != none or p.offset_expr != none or p.decor.count != 0) return false;
+            var outer = context.node(n.a).*;
+            const column: Param = .{ .level = outer.level + 1, .relation = @intCast(outer.relation), .column = @intCast(outer.column) };
+            outer.level += 1;
+            outer.next = none;
+            const left = try context.pool.add(outer);
+            const placed = n.text.start != 0 and n.text.end == n.text.start;
+            const comparison = try context.pool.add(.{ .kind = .binary, .op = .eq, .a = left, .b = p.targets[0], .text = .{ .start = if (placed) n.text.start + 1 else 0, .end = 0 } });
+            try selectUserOperator(context, scope, comparison, "=");
+            if (context.node(comparison).ty != .boolean) return false;
+            noteOuter(p, column);
+            p.targets[0] = comparison;
+            p.tys[0] = .boolean;
+            p.typmods[0] = -1;
+            n.a = try context.pool.add(.{ .kind = .bool_literal, .boolean = true, .ty = .boolean, .constant = true });
+            return true;
         }
 
         /// make_scalar_array_op's 42883 for `x IN (SELECT ...)` whose types
