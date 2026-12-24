@@ -653,6 +653,16 @@ fn queryLane17() !void {
     try db.execute("DROP TABLE xx1", &result);
 }
 
+fn queryLane18() !void {
+    try db.execute("CREATE TABLE ag18 (g int, v int, f float8)", &result);
+    try db.execute("INSERT INTO ag18 VALUES (1, 3, 1.5), (1, 1, 0.5), (2, NULL, NULL), (2, 2, 2.0)", &result);
+    // An ordinary aggregate with ORDER BY folds its argument's type
+    // (int4_avg_accum, int4_sum, float8_accum), not the sorted input's
+    // (aggregates.sql: avg(c1.f ORDER BY c1.x, c1.y)).
+    try rows("SELECT g, avg(v ORDER BY v), sum(v ORDER BY v DESC), avg(f ORDER BY g, v) FROM ag18 GROUP BY g ORDER BY g", &.{ "1|2.0000000000000000|4|1", "2|2.0000000000000000|2|2" });
+    try db.execute("DROP TABLE ag18", &result);
+}
+
 pub fn main() !void {
     db.session.clock = &fixedClock;
     try grouping();
@@ -674,6 +684,7 @@ pub fn main() !void {
     try queryLane15();
     try queryLane16();
     try queryLane17();
+    try queryLane18();
     try mergeSubPartitions();
     try mergeReturningCells();
     try mergeReturningSubqueries();
