@@ -27618,6 +27618,14 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
+        /// pg_available_extensions() (pg_available_extensions in
+        /// extension.c): every extension that can be installed, installed
+        /// or not, with its default version and comment.
+        noinline fn availableExtensionFunctionRows(sink: *X.RowSink) Error!void {
+            try sink.add(&.{ nameCell("plpgsql"), nameCell("1.0"), nameCell("PL/pgSQL procedural language") });
+            for (extensions_module.registry) |info| try sink.add(&.{ nameCell(info.name), nameCell(info.version), nameCell(info.comment) });
+        }
+
         /// .pg_tables rows (split out of catalogObjectRows: in Debug every
         /// row literal has its own wide slot, and the 4 MiB stack gate runs
         /// catalog-row queries under deep expression frames).
@@ -30681,6 +30689,7 @@ pub fn Database(comptime config: Config) type {
                 .pg_publication_namespace, .pg_statistic_ext, .pg_extension, .pg_tables, .pg_user_mapping, .pg_sequences, .pg_shdepend,
                 => self.catalogObjectRows(session_values, snapshot, view, sink),
                 .pg_available_extensions => self.objectRowsAvailableExtensions(snapshot, sink),
+                .available_extensions_function => availableExtensionFunctionRows(sink),
                 else => self.fillSchemaViewRows(session_values, snapshot, pool, view, sink),
             };
         }

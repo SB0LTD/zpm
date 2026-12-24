@@ -22709,11 +22709,22 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// FROM [pg_catalog.]pg_show_all_settings() with no arguments.
         fn showAllSettings(context: *const Context, item: *const Ast.FromItem) bool {
-            if (context.dialect != .postgres or item.ordinality or item.name.quoted) return false;
+            return catalogFunctionView(context, item) != null;
+        }
+
+        /// A catalog function in FROM with no arguments that reads a
+        /// catalog view's rows: pg_show_all_settings() (pg_settings) and
+        /// pg_available_extensions() (its own three columns).
+        fn catalogFunctionView(context: *const Context, item: *const Ast.FromItem) ?catalog.View {
+            if (context.dialect != .postgres or item.ordinality or item.name.quoted) return null;
+            if (item.function == none) return null;
             const call = context.node(item.function);
-            if (call.kind != .function or call.b != none or call.star or call.distinct) return false;
-            if (item.schema) |schema| if (!types.same(toName(context, schema).slice(), "pg_catalog")) return false;
-            return types.same(toName(context, item.name).slice(), "pg_show_all_settings");
+            if (call.kind != .function or call.b != none or call.star or call.distinct) return null;
+            if (item.schema) |schema| if (!types.same(toName(context, schema).slice(), "pg_catalog")) return null;
+            const name = toName(context, item.name);
+            if (types.same(name.slice(), "pg_show_all_settings")) return .pg_settings;
+            if (types.same(name.slice(), "pg_available_extensions")) return .available_extensions_function;
+            return null;
         }
 
         /// A function in FROM (B11) as a plan of its own: generate_series
@@ -23928,11 +23939,13 @@ pub fn Binder(comptime config: types.Config) type {
                 var source: Source = .{ .join = item.join, .group_end = item.group_end };
                 if (item.function != none and showAllSettings(context, item)) {
                     // pg_show_all_settings(): the function the pg_settings
-                    // view selects from, with the view's rows.
-                    rel.view = .pg_settings;
-                    rel.catalog_oid = catalog.bootstrapRelationOid(.pg_settings) orelse 0;
+                    // view selects from, with the view's rows; likewise
+                    // pg_available_extensions().
+                    const view = catalogFunctionView(context, item).?;
+                    rel.view = view;
+                    rel.catalog_oid = catalog.bootstrapRelationOid(view) orelse 0;
                     rel.name = toName(context, item.name);
-                    source.view = .pg_settings;
+                    source.view = view;
                 } else if (item.function != none) {
                     // A function in FROM is implicitly LATERAL (B11).
                     // transformFromClauseItem: the left side of every
