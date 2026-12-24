@@ -7983,10 +7983,17 @@ pub fn Database(comptime config: Config) type {
                 if (!try self.beforeRow(update.table, routine_catalog.tg_delete, null, old_cells, null, snap)) return false;
             }
             var inserted = true;
-            if (self.beforeRowTriggers(destination, routine_catalog.tg_insert, snap)) {
-                inserted = try self.beforeRow(destination, routine_catalog.tg_insert, cells, null, null, snap);
-                if (inserted) try self.checkPartitionBound(destination, cells, snap);
+            const triggered = self.beforeRowTriggers(destination, routine_catalog.tg_insert, snap);
+            if (triggered) inserted = try self.beforeRow(destination, routine_catalog.tg_insert, cells, null, null, snap);
+            // ExecInsert: the moved row meets the UPDATE's WITH CHECK
+            // options (WCO_RLS_UPDATE_CHECK) after the destination's BEFORE
+            // INSERT triggers, before its constraints and partition check.
+            if (inserted and self.securedTarget(update.table)) {
+                var member_cells: E.Row = undefined;
+                remapRow(&self.tables[destination], &self.tables[update.table], cells, &member_cells);
+                try self.securityCheck(ctx, update.table, &member_cells);
             }
+            if (inserted and triggered) try self.checkPartitionBound(destination, cells, snap);
             const target_table = &self.tables[destination];
             if (inserted) {
                 // The destination's own generation expressions
@@ -24510,7 +24517,9 @@ pub fn Database(comptime config: Config) type {
             if (self.workspace.security_part_count == security_part_capacity) return error.ProgramLimitExceeded;
             const text = self.workspace.expansion[start..end];
             const context = self.bindContext(text, .standard, snap);
-            const id = try B.bindPolicyText(&context, text, table_slot);
+            // A family member's rows meet the named root's policies.
+            const named = if (self.family_root) |root| (if (root < config.tables and self.tables[root].live) root else table_slot) else table_slot;
+            const id = try B.bindPolicyTextAs(&context, text, table_slot, named);
             self.workspace.security_parts[self.workspace.security_part_count] = .{ .id = id, .start = @intCast(start), .len = @intCast(end - start), .policy = policy, .kind = kind };
             self.workspace.security_part_count += 1;
         }
@@ -40958,7 +40967,15 @@ pub fn Database(comptime config: Config) type {
             }
             if (secured_row) {
                 try D.generatedRow(ctx, table, unchecked, &cells);
-                try self.securityCheck(ctx, update.table, &cells);
+                // ExecUpdateAct: a row leaving its partition skips the
+                // WITH CHECK options here; moveRow checks them after the
+                // destination's BEFORE INSERT triggers (ExecInsert).
+                var leaving = false;
+                if (movable) self.partitionBound(update.table, &cells, snap) catch |err| {
+                    if (err != error.CheckViolation) return err;
+                    leaving = true;
+                };
+                if (!leaving) try self.securityCheck(ctx, update.table, &cells);
                 try D.constrainRow(ctx, table, unchecked, &cells);
             }
             if (movable) {

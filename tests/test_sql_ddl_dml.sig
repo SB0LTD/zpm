@@ -1127,6 +1127,34 @@ fn rowSecurity() !void {
     try sameState(&.{all});
 }
 
+// A row an UPDATE moves to another partition meets the root's policies,
+// named as the root (update.sql, RLS policies with update-row-movement):
+// PERMISSIVE first, then each RESTRICTIVE one by name.
+fn movedRowSecurity() !void {
+    reset();
+    try run("CREATE TABLE mp (a TEXT, c INT) PARTITION BY LIST (a)");
+    try run("CREATE TABLE mp_a PARTITION OF mp FOR VALUES IN ('a')");
+    try run("CREATE TABLE mp_b (c INT, a TEXT)");
+    try run("ALTER TABLE mp ATTACH PARTITION mp_b FOR VALUES IN ('b')");
+    try run("CREATE TABLE lim (c1 INT)");
+    try run("INSERT INTO lim VALUES (120)");
+    try run("CREATE ROLE mu");
+    try run("GRANT ALL ON mp, lim TO mu");
+    try run("ALTER TABLE mp ENABLE ROW LEVEL SECURITY");
+    try run("CREATE POLICY mp_all ON mp FOR SELECT USING (true)");
+    try run("CREATE POLICY mp_upd ON mp FOR UPDATE USING (true) WITH CHECK (c % 2 = 0)");
+    try run("CREATE POLICY mp_sub ON mp AS RESTRICTIVE FOR UPDATE USING (true) WITH CHECK ((SELECT mp.c <= c1 FROM lim))");
+    try run("INSERT INTO mp VALUES ('a', 200), ('a', 10)");
+    try run("SET ROLE mu");
+    const moved = "SELECT COUNT(*) FROM mp WHERE a = 'b'";
+    try rejectsSaying("UPDATE mp SET a = 'b', c = 122 WHERE c = 200", error.InsufficientPrivilege, "new row violates row-level security policy \"mp_sub\" for table \"mp\"", null, moved, "0");
+    try rejectsSaying("UPDATE mp SET a = 'b', c = 119 WHERE c = 200", error.InsufficientPrivilege, "new row violates row-level security policy for table \"mp\"", null, moved, "0");
+    try affects("UPDATE mp SET a = 'b', c = 120 WHERE c = 200", 1, "");
+    try run("RESET ROLE");
+    try expect("SELECT a, c FROM mp_b", "b|120");
+    try sameState(&.{"SELECT a, c FROM mp ORDER BY c"});
+}
+
 pub fn main() !void {
     try truncateOnly();
     try familyWrites();
@@ -1142,6 +1170,7 @@ pub fn main() !void {
     try constraintCommands();
     try rowLockStrength();
     try rowSecurity();
+    try movedRowSecurity();
     try columnCommands();
     try searchPath();
     try regressDml();

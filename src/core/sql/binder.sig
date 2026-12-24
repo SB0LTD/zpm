@@ -8571,6 +8571,20 @@ pub fn Binder(comptime config: types.Config) type {
                     var right = context.node(left).next;
                     // `v @@ ANY / ALL (tsquery[])` (and tsquery @@ tsvector[]).
                     if (n.symmetric) {
+                        // record_image_* over a record array's elements
+                        // (make_scalar_array_op: the operator yields boolean).
+                        switch (n.op) {
+                            .image_eq, .image_ne, .image_lt, .image_le, .image_gt, .image_ge => {
+                                if (context.node(right).ty == .unknown) try coerce(context, right, types.arrayType(.record) orelse return error.UndefinedFunction);
+                                if (context.node(right).ty != (types.arrayType(.record) orelse return error.UndefinedFunction)) return error.UndefinedFunction;
+                                if (context.node(left).ty == .unknown) try coerce(context, left, .record);
+                                if (context.node(left).ty != .record) return error.UndefinedFunction;
+                                n.ty = .boolean;
+                                n.constant = isConstant(context, left) and isConstant(context, right);
+                                return;
+                            },
+                            else => {},
+                        }
                         if (n.op != .path_match) return error.UndefinedFunction;
                         const left_ty = context.node(left).ty;
                         const element_ty: ast.Type = if (left_ty == .tsquery) .tsvector else .tsquery;
@@ -10216,13 +10230,23 @@ pub fn Binder(comptime config: types.Config) type {
         /// Subqueries are allowed (PostgreSQL's policies may read other
         /// tables); they bind against the table's row as correlated scope.
         pub fn bindPolicyText(context: *const Context, text: []const u8, table: usize) Error!u16 {
+            return bindPolicyTextAs(context, text, table, table);
+        }
+
+        /// bindPolicyText over a member of table `named`'s family: the
+        /// expression names the relation its policy is on (a partition's
+        /// new row meets the named root's policies, ExecInitPartitionInfo
+        /// mapping the root's WITH CHECK options), its columns the member's.
+        pub fn bindPolicyTextAs(context: *const Context, text: []const u8, table: usize, named: usize) Error!u16 {
             var sub = context.*;
             sub.column_reads = null;
             sub.source = text;
             sub.policy_views = true;
             const id = try P.parseExpression(text, context.pool);
             try policyCalls(&sub, id);
-            const scope = tableScope(&sub, table);
+            var scope = tableScope(&sub, table);
+            scope.rels[0].name = context.tables[named].name;
+            scope.rels[0].namespace = context.tables[named].namespace;
             try typeExpr(&sub, &scope, id);
             try booleanArgument(&sub, id);
             markStoredSources(&sub, id, -1);

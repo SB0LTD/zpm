@@ -7644,7 +7644,12 @@ pub fn Parser(comptime config: types.Config) type {
                 try self.advance();
                 if (qualified) try self.expectSymbol(.rparen);
                 // `a @@ ANY (array)`: a quantified non-comparison operator.
-                if (comparison_op == null and symbol == .at_at and self.hasQuantifier()) {
+                // `a *= ANY (array)` and the other record_image operators.
+                const image = switch (symbol) {
+                    .star_eq, .star_ne, .star_lt, .star_le, .star_gt, .star_ge => true,
+                    else => false,
+                };
+                if (comparison_op == null and (symbol == .at_at or image) and self.hasQuantifier()) {
                     const after = try self.peek();
                     if (after.kind == .symbol and after.symbol == .lparen) {
                         left = try self.quantified(left, op, op_at);
