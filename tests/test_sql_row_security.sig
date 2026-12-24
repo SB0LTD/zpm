@@ -394,6 +394,10 @@ fn schemaRename() !void {
     try run("DROP TABLE plain");
     try run("DROP SCHEMA ns_renamed CASCADE");
     try both("SELECT count(*) FROM pg_namespace WHERE nspname LIKE 'ns%'", "0");
+    // The end of namespace.sql's first schema: what goes with it.
+    try run("CREATE SCHEMA nd CREATE VIEW abc_view AS SELECT a + 1 AS a FROM abc CREATE TABLE abc (a serial, b int UNIQUE)");
+    try run("ALTER SCHEMA nd RENAME TO nd2");
+    try notes("DROP SCHEMA nd2 CASCADE", "drop cascades to 2 other objects");
 }
 
 /// Index expressions run over the rows, as the table's owner, under
