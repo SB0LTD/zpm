@@ -6916,8 +6916,12 @@ pub fn Database(comptime config: Config) type {
                         self.outcome = .{ .affected = 0, .command = .merge };
                         return;
                     }
-                    // Trigger-updatable MERGE is outside the subset.
-                    if (all_triggers) return error.UnsupportedStatement;
+                    // view_has_instead_trigger: the view's INSTEAD OF
+                    // triggers carry out every action.
+                    if (all_triggers) {
+                        if (explain) |options| return self.explainViewTarget(slot, view, parsed, result, options);
+                        return self.viewMerge(slot, original, parsed, snap, mode, view, null);
+                    }
                 } else {
                     const event = eventOf(parsed);
                     const rule_event: u8 = switch (event) {
@@ -51195,6 +51199,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn viewModifyAt(self: *Self, slot: u16, original: []const u8, parsed: *const A.Statement, snap: Snapshot, mode: ParseMode, view: usize, also_only: bool, below: ?ViewBelow) Error!void {
+            if (parsed.* == .merge) return self.viewMerge(slot, original, parsed, snap, mode, view, below);
             const event = eventOf(parsed);
             try self.lockTable(slot, view, .row_exclusive);
             const rule_event: u8 = switch (event) {
@@ -51293,6 +51298,218 @@ pub fn Database(comptime config: Config) type {
                 @memcpy(returned.typmods[0..list.count], list.typmods[0..list.count]);
                 self.outcome.returning = returned;
             };
+        }
+
+        /// MERGE on a view whose INSTEAD OF triggers carry out every action
+        /// (view_has_instead_trigger; ExecMergeMatched / ExecMergeNotMatched
+        /// on a view): each source row joins the view's rows on ON, and the
+        /// first WHEN that applies fires the view's INSTEAD OF trigger for
+        /// its action, OLD the view row and NEW the row the action builds.
+        /// The view's statement triggers fire around it (BEFORE INSERT,
+        /// UPDATE, DELETE; AFTER the reverse). `below`: rewritten onto this
+        /// view from an automatically updatable view above, whose WITH
+        /// CHECK OPTION conditions apply to the rows the triggers return.
+        noinline fn viewMerge(self: *Self, slot: u16, original: []const u8, parsed: *const A.Statement, snap: Snapshot, mode: ParseMode, view: usize, below: ?ViewBelow) Error!void {
+            try self.lockTable(slot, view, .row_exclusive);
+            // matchLocks: rules refuse MERGE (0A000).
+            if (self.anyRule(view, snap)) return self.mergeRules(view);
+            var kinds = [3]bool{ false, false, false };
+            for (parsed.merge.whens[0..parsed.merge.when_count]) |*when| {
+                const action_event = mergeEvent(when.action) orelse continue;
+                if (!self.insteadTriggers(view, action_event, snap)) return error.UnsupportedStatement;
+                switch (when.action) {
+                    .insert => kinds[0] = true,
+                    .update => kinds[1] = true,
+                    .delete => kinds[2] = true,
+                    .nothing => {},
+                }
+            }
+            var before_events: [3]u8 = undefined;
+            var after_events: [3]u8 = undefined;
+            var event_count: usize = 0;
+            for ([_]u8{ tg.tg_insert, tg.tg_update, tg.tg_delete }, kinds) |event, present| if (present) {
+                before_events[event_count] = event;
+                event_count += 1;
+            };
+            for (0..event_count) |at| after_events[at] = before_events[event_count - 1 - at];
+            try self.statementTriggers(view, tg.tg_before, before_events[0..event_count], snap);
+            const work = &self.workspace.query;
+            const bounds = viewBounds(work);
+            defer restoreBounds(work, bounds);
+            const rows = try self.viewRowList(slot, view, snap);
+            // The statement binds over the view's columns.
+            const top = try P.parseTopWithOptions(original, self.workspace.pool(), .{ .mode = mode, .dialect = self.dialect });
+            var statement_copy = top.command;
+            var text = original;
+            if (below) |path| {
+                var role: ?u32 = null;
+                var stop: ?usize = null;
+                text = try self.rewriteViewTarget(slot, original, &statement_copy, path.view, snap, &role, &stop);
+                if (stop != path.inner) return error.UnsupportedStatement;
+            }
+            const source = try expandRelations(self, &self.workspace, text, snap, &statement_copy, self.session.role, &self.session);
+            var context = self.bindContext(source, mode, snap);
+            context.stored_source_start = original.len;
+            context.view_target = true;
+            const ddl_mark = self.ddl.len;
+            defer self.ddl.len = ddl_mark;
+            var bound: B.Bound = undefined;
+            try B.bindInto(&context, &statement_copy, &bound);
+            if (below != null and self.workspace.view_check_count != 0) try self.bindViewChecks(&context, &bound);
+            if (self.txs[slot].read_only) try readOnlyCheck(&bound, &self.workspace.plans);
+            if (below) |path| {
+                const invoker = self.session.role;
+                defer self.session.role = invoker;
+                self.session.role = path.role;
+                try self.checkPrivileges(&bound, snap);
+            } else try self.checkPrivileges(&bound, snap);
+            try self.lockSources(slot);
+            const merge = switch (bound) {
+                .merge => |*merge| merge,
+                else => return error.UnsupportedStatement,
+            };
+            var staged: ViewStaging = .{};
+            const affected = try self.viewMergeRows(source, merge, view, rows, &staged, snap);
+            try self.statementTriggers(view, 0, after_events[0..event_count], snap);
+            self.outcome = .{ .affected = affected, .command = .merge };
+            const list = &merge.returning;
+            if (list.count != 0) {
+                if (list.output) return error.UnsupportedStatement;
+                var returned: Returned = .{ .count = list.count, .rows = staged.rows, .base = staged.base, .non_null_columns = list.non_null_columns };
+                @memcpy(returned.names[0..list.count], list.names[0..list.count]);
+                @memcpy(returned.types[0..list.count], list.types[0..list.count]);
+                @memcpy(returned.typmods[0..list.count], list.typmods[0..list.count]);
+                self.outcome.returning = returned;
+            }
+        }
+
+        /// The joined source rows against the view's rows (`rows`, the
+        /// statement snapshot's): MATCHED and NOT MATCHED actions per
+        /// source row, then NOT MATCHED BY SOURCE per view row no source
+        /// row met.
+        noinline fn viewMergeRows(self: *Self, source: []const u8, merge: *const B.Merge, view: usize, rows: X.List, staged: *ViewStaging, snap: Snapshot) Error!usize {
+            const table = &self.tables[view];
+            var ctx = self.evalContext(source);
+            var count: RuleCount = .{};
+            const out: MergeStage = .{ .staged = staged, .capacity = self.routine_result.?.cells.len };
+            const joined = (try self.joinedRows(source, merge.source, &merge.offsets, snap)) orelse return 0;
+            // Subqueries run above the joined source rows (as mergePass').
+            var queries: X.StatementQueries = .{};
+            self.statementQueries(&queries, source, snap, false, &ctx);
+            const work = &self.workspace.query;
+            var affected: usize = 0;
+            for (0..joined.list.count) |index| {
+                try self.session.checkpoint();
+                const row = X.rowAt(work, joined.list, index);
+                for (1..config.relations) |relation| ctx.tuple[relation] = row + joined.offsets[relation];
+                var matched = false;
+                for (0..rows.count) |at| {
+                    var old: E.Row = @splat(.null_value);
+                    const cells = X.rowAt(work, rows, at);
+                    for (0..table.column_count) |column| old[column] = cells[column];
+                    if (merge.target_where != ast.none and !try X.keep(&ctx, merge.target_where, &old)) continue;
+                    if (!try X.keep(&ctx, merge.on, &old)) continue;
+                    matched = true;
+                    if (try self.viewMergeAction(&ctx, merge, view, &old, false, &count, out, snap)) affected += 1;
+                }
+                if (!matched and try self.viewMergeAction(&ctx, merge, view, null, false, &count, out, snap)) affected += 1;
+            }
+            var by_source = false;
+            for (merge.whens[0..merge.when_count]) |*when| by_source = by_source or when.by_source;
+            if (by_source) for (0..rows.count) |at| {
+                try self.session.checkpoint();
+                var old: E.Row = @splat(.null_value);
+                const cells = X.rowAt(work, rows, at);
+                for (0..table.column_count) |column| old[column] = cells[column];
+                if (merge.target_where != ast.none and !try X.keep(&ctx, merge.target_where, &old)) continue;
+                var matched = false;
+                for (0..joined.list.count) |index| {
+                    const row = X.rowAt(work, joined.list, index);
+                    for (1..config.relations) |relation| ctx.tuple[relation] = row + joined.offsets[relation];
+                    if (try X.keep(&ctx, merge.on, &old)) {
+                        matched = true;
+                        break;
+                    }
+                }
+                if (matched) continue;
+                for (1..config.relations) |relation| ctx.tuple[relation] = null;
+                if (try self.viewMergeAction(&ctx, merge, view, &old, true, &count, out, snap)) affected += 1;
+            };
+            return affected;
+        }
+
+        /// The first WHEN of its kind whose condition holds, carried out by
+        /// the view's INSTEAD OF trigger (`old` null: NOT MATCHED); true
+        /// when the trigger processed the row.
+        const MergeStage = struct { staged: *ViewStaging, capacity: usize };
+
+        fn viewMergeAction(self: *Self, ctx: *E.Context, merge: *const B.Merge, view: usize, old: ?*E.Row, by_source: bool, count: *RuleCount, out: MergeStage, snap: Snapshot) Error!bool {
+            const table = &self.tables[view];
+            const nulls: E.Row = @splat(.null_value);
+            const target: *const E.Row = if (old) |row| row else &nulls;
+            const matched = old != null;
+            for (merge.whens[0..merge.when_count]) |*when| {
+                if (when.matched != matched or (matched and when.by_source != by_source)) continue;
+                if (when.condition != ast.none and !try X.keep(ctx, when.condition, target)) continue;
+                const event = mergeEvent(when.action) orelse return false;
+                const plan: ViewPlan = .{ .triggers = true, .rules = .none, .rule_event = ruleEventOf(event) };
+                const derived: D.Derived = .{ .defaults = &when.defaults, .generated = &when.generated, .checks = &merge.checks };
+                switch (when.action) {
+                    .insert => {
+                        var cells: E.Row = undefined;
+                        try D.insertedRow(ctx, table, &when.values, derived, &cells);
+                        if (!try self.viewRow(view, tg.tg_insert, &cells, null, plan, count, snap, null)) return false;
+                        try self.viewChecks(ctx, view, &cells);
+                        try self.viewMergeReturn(ctx, merge, "INSERT", null, &cells, out);
+                    },
+                    .update => {
+                        var new: E.Row = undefined;
+                        try D.updatedRow(ctx, table, &when.values, derived, old.?, &new);
+                        const before = old.?.*;
+                        if (!try self.viewRow(view, tg.tg_update, &new, old.?, plan, count, snap, null)) return false;
+                        try self.viewChecks(ctx, view, &new);
+                        try self.viewMergeReturn(ctx, merge, "UPDATE", &before, &new, out);
+                    },
+                    .delete => {
+                        var kept = old.?.*;
+                        if (!try self.viewRow(view, tg.tg_delete, null, &kept, plan, count, snap, null)) return false;
+                        try self.viewMergeReturn(ctx, merge, "DELETE", old.?, null, out);
+                    },
+                    .nothing => return false,
+                }
+                return true;
+            }
+            return false;
+        }
+
+        /// One MERGE ... RETURNING row of a view action, staged as a view
+        /// statement's (stageReturning): relation 0 the action's image of
+        /// the view row (new, or old for DELETE), the sources as bound,
+        /// then OLD, NEW and merge_action()'s row (B.Merge.images).
+        fn viewMergeReturn(self: *Self, ctx: *E.Context, merge: *const B.Merge, action: []const u8, old: ?*const E.Row, new: ?*const E.Row, out: MergeStage) Error!void {
+            const list = &merge.returning;
+            if (list.count == 0) return;
+            const staged = out.staged;
+            if (staged.rows >= out.capacity / @max(list.count, 1)) return error.RowCapacity;
+            const work = &self.workspace.query;
+            const at = try X.stageCells(work, list.count);
+            if (staged.rows == 0) staged.base = at else if (at != staged.base + staged.rows * list.count) return error.WorkspaceCapacity;
+            const action_row = [1]Cell{try E.textCell(action)};
+            const images: usize = merge.images;
+            const saved_row = ctx.row;
+            const saved = .{ ctx.tuple[images], ctx.tuple[images + 1], ctx.tuple[images + 2] };
+            defer {
+                ctx.row = saved_row;
+                ctx.tuple[images], ctx.tuple[images + 1], ctx.tuple[images + 2] = saved;
+            }
+            const old_cells: ?[*]const Cell = if (old) |row| row else null;
+            const new_cells: ?[*]const Cell = if (new) |row| row else null;
+            ctx.row = new_cells orelse old_cells;
+            ctx.tuple[images] = old_cells;
+            ctx.tuple[images + 1] = new_cells;
+            ctx.tuple[images + 2] = &action_row;
+            for (list.targets[0..list.count], 0..) |id, column| work.cells[at + column] = try E.eval(ctx, id);
+            staged.rows += 1;
         }
 
         /// Every row of a view under the statement snapshot, materialized in
@@ -53417,11 +53634,17 @@ pub fn Database(comptime config: Config) type {
                     // RewriteQuery on the view below: matchLocks refuses
                     // MERGE on a relation with rules (0A000).
                     if (self.anyRule(base, snap)) return self.mergeRules(base);
-                    // A MERGE carried out by the INSTEAD OF triggers of the
-                    // view below is outside the subset; with a trigger for
-                    // only some actions the view below is rewritten in turn
-                    // (and refused, as RewriteQuery does).
-                    if (self.mergeUntriggered(base, &rewritten.merge, snap) == null) return error.UnsupportedStatement;
+                    // The INSTEAD OF triggers of the view below carry out
+                    // the rewritten MERGE (viewMerge over it, `below`);
+                    // with a trigger for only some actions the view below
+                    // is rewritten in turn (and refused, as RewriteQuery
+                    // does).
+                    if (self.mergeUntriggered(base, &rewritten.merge, snap) == null) {
+                        const out = below orelse return error.UnsupportedStatement;
+                        try self.restrictedView(base);
+                        out.* = base;
+                        break;
+                    }
                 } else if (self.insteadTriggers(base, event, snap) or self.ruleKind(base, ruleEventOf(event), snap) != .none) {
                     // RewriteQuery on the view below: its INSTEAD OF
                     // triggers or INSTEAD rules carry out the rewritten

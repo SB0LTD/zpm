@@ -1007,6 +1007,24 @@ fn round18Views() !void {
     try run("DROP VIEW r18_tv");
     try run("DROP FUNCTION r18_trg()");
     try run("DROP TABLE r18_b CASCADE");
+    // MERGE carried out by a view's INSTEAD OF triggers (updatable_views.sql
+    // rw_view1 with a trigger per action): OLD the view row, NEW the row
+    // the trigger returned.
+    try run("CREATE TABLE r18_mb (a int PRIMARY KEY, b text)");
+    try run("INSERT INTO r18_mb VALUES (1, 'Row 1'), (2, 'Row 2')");
+    try run("CREATE VIEW r18_mv AS SELECT a, b FROM r18_mb");
+    try run("CREATE FUNCTION r18_mv_fn() RETURNS trigger AS $$ BEGIN IF TG_OP = 'INSERT' THEN INSERT INTO r18_mb VALUES (NEW.a, NEW.b); NEW.b := 'T ' || NEW.b; RETURN NEW; " ++
+        "ELSIF TG_OP = 'UPDATE' THEN UPDATE r18_mb SET b = NEW.b WHERE a = OLD.a; RETURN NEW; ELSE DELETE FROM r18_mb WHERE a = OLD.a; RETURN OLD; END IF; END $$ LANGUAGE plpgsql");
+    try run("CREATE TRIGGER r18_mv_trig INSTEAD OF INSERT OR UPDATE OR DELETE ON r18_mv FOR EACH ROW EXECUTE FUNCTION r18_mv_fn()");
+    try expect("MERGE INTO r18_mv t USING (SELECT x, 'R' || x FROM generate_series(0, 3) x) AS s(a, b) ON t.a = s.a WHEN MATCHED AND t.a <= 1 THEN DELETE " ++
+        "WHEN MATCHED THEN UPDATE SET b = s.b WHEN NOT MATCHED AND s.a > 0 THEN INSERT VALUES (s.a, s.b) RETURNING merge_action(), s.*, old, new, t.*",
+        "DELETE|1|R1|(1,\"Row 1\")|NULL|1|Row 1;UPDATE|2|R2|(2,\"Row 2\")|(2,R2)|2|R2;INSERT|3|R3|NULL|(3,\"T R3\")|3|T R3");
+    try expect("SELECT * FROM r18_mb ORDER BY a", "2|R2;3|R3");
+    try run("MERGE INTO r18_mv t USING (VALUES (2, 'x')) AS s(a, b) ON t.a = s.a WHEN MATCHED THEN UPDATE SET b = s.b WHEN NOT MATCHED BY SOURCE THEN DELETE");
+    try expect("SELECT * FROM r18_mb ORDER BY a", "2|x");
+    try run("DROP VIEW r18_mv");
+    try run("DROP FUNCTION r18_mv_fn()");
+    try run("DROP TABLE r18_mb");
 }
 
 /// Round 17 (views lane): sublinks over VALUES with a row operand, a
