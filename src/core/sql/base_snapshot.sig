@@ -443,7 +443,7 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
             var schema_count: u32 = 0;
             for (&db.schemas) |*schema| {
                 if (!schema.live or schema.dead_csn != 0) continue;
-                if (schema.pending_create or schema.pending_drop or schema.owner != objects.bootstrap_role)
+                if (schema.pending_create or schema.pending_drop or schema.pending_rename or schema.owner != objects.bootstrap_role)
                     return error.SnapshotUnsupportedState;
                 schema_count += 1;
             }

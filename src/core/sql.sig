@@ -1561,6 +1561,8 @@ pub fn Database(comptime config: Config) type {
             live: bool = false,
             pending_create: bool = false,
             pending_drop: bool = false,
+            /// `creator` renamed it (ALTER SCHEMA ... RENAME TO).
+            pending_rename: bool = false,
             creator: u16 = 0,
             dead_csn: u64 = 0,
             oid: u32 = 0,
@@ -2654,10 +2656,10 @@ pub fn Database(comptime config: Config) type {
         /// with `role`'s privileges and their own row security, and one
         /// that reaches the policy's table again is 42P17. `first`: the
         /// first query block the expression brought in.
-        fn expandPolicy(self: *Self, original: []const u8, statement: *A.Statement, first: usize, start: usize, oid: u32, length: *usize, snap: Snapshot) Error!void {
+        fn expandPolicy(self: *Self, original: []const u8, parsed: *A.Statement, first: usize, start: usize, oid: u32, length: *usize, snap: Snapshot) Error!void {
             if (self.workspace.pool().query_len == first) return;
             const role = self.session.role;
-            const grown = try expandBlocks(self, &self.workspace, original, snap, statement, role, &self.session, .{ .first = first, .start = start, .length = length.*, .oid = oid, .role = role });
+            const grown = try expandBlocks(self, &self.workspace, original, snap, parsed, role, &self.session, .{ .first = first, .start = start, .length = length.*, .oid = oid, .role = role });
             length.* = grown.len;
         }
 
@@ -5596,6 +5598,7 @@ pub fn Database(comptime config: Config) type {
             for (&self.schemas) |*schema| {
                 schema.pending_create = false;
                 schema.pending_drop = false;
+                schema.pending_rename = false;
             }
             self.seq_carried = source.seq_carried;
             self.objects = source.objects;
@@ -10148,6 +10151,7 @@ pub fn Database(comptime config: Config) type {
             // including catalog rows newer than the user's data snapshot.
             var current = snap;
             current.csn = self.csn;
+            if (schema.pending_rename and schema.creator != slot) return self.objectPark(slot, schema.creator);
             const namespace = self.catalog.findSchema(schema.name.slice(), current) orelse return self.missingSchema(schema.name.slice());
             if (namespace.oid != drop.oid or namespace.slot != drop.slot) return error.SerializationFailure;
             if (!self.ownsNamespace(drop.oid, current)) return error.InsufficientPrivilege;
@@ -12546,6 +12550,10 @@ pub fn Database(comptime config: Config) type {
                 },
                 .alter_schema_owner => |change| blk: {
                     try self.alterSchemaOwner(slot, source, change.name, change.owner, snap);
+                    break :blk .alter_schema;
+                },
+                .alter_schema_rename => |change| blk: {
+                    try self.renameSchema(slot, objectName(source, change.name), objectName(source, change.new_name), snap);
                     break :blk .alter_schema;
                 },
                 .alter_large_object_owner => |change| blk: {
@@ -20787,7 +20795,7 @@ pub fn Database(comptime config: Config) type {
         /// grants follow (aclnewowner).
         fn schemaOwnerTo(self: *Self, slot: u16, schema_index: usize, old_owner: u32, new_owner: u32, snap: Snapshot) Error!void {
             const schema = &self.schemas[schema_index];
-            if (schema.pending_drop and schema.creator != slot) return self.objectPark(slot, schema.creator);
+            if ((schema.pending_drop or schema.pending_rename) and schema.creator != slot) return self.objectPark(slot, schema.creator);
             if (self.catalog_objects.pendingReference(schema.oid, snap)) |other| return self.objectPark(slot, other);
             var owner_entry: O.Object = .{ .kind = .schema_owner, .target = schema.oid, .owner = new_owner };
             const previous = self.catalog_objects.findKey(&owner_entry, snap);
@@ -20886,6 +20894,14 @@ pub fn Database(comptime config: Config) type {
                     if (self.visibleTableSlot(table.oid, s) != found.slot) continue;
                     _ = try self.dropTable(slot, found.slot, true, s);
                 }
+            }
+            // Operators before the functions they call.
+            for (&self.catalog_objects.items, 0..) |*o, index| {
+                if (o.kind != .operator or std.mem.indexOfScalar(u32, roles, o.owner) == null) continue;
+                s = self.routineSnapshot(slot, true);
+                if (!O.visible(o, s) or o.xmax.epoch != 0) continue;
+                if (self.catalog_objects.pendingConflict(o, s)) |other| return self.objectPark(slot, other);
+                try self.removeOperator(slot, index, &.{}, 0, s);
             }
             for (self.objects.routines[0..self.objects.routines_end], 0..) |*routine, index| {
                 s = self.routineSnapshot(slot, true);
@@ -21877,7 +21893,7 @@ pub fn Database(comptime config: Config) type {
             const visible = self.catalog.findSchema(name.slice(), snap) orelse return self.missingSchema(name.slice());
             const schema = &self.schemas[visible.slot];
             if (!schema.private_usage) return error.UnsupportedStatement;
-            if (schema.pending_drop and schema.creator != slot) return self.objectPark(slot, schema.creator);
+            if ((schema.pending_drop or schema.pending_rename) and schema.creator != slot) return self.objectPark(slot, schema.creator);
             if (self.catalog_objects.pendingReference(schema.oid, snap)) |other| return self.objectPark(slot, other);
             var latest = snap;
             latest.csn = self.csn;
@@ -22251,7 +22267,7 @@ pub fn Database(comptime config: Config) type {
             const visible = self.catalog.findSchema(name.slice(), snap) orelse return self.missingSchema(name.slice());
             const schema = &self.schemas[visible.slot];
             if (!schema.private_usage) return error.UnsupportedStatement;
-            if (schema.pending_drop and schema.creator != slot) return self.objectPark(slot, schema.creator);
+            if ((schema.pending_drop or schema.pending_rename) and schema.creator != slot) return self.objectPark(slot, schema.creator);
             if (self.catalog_objects.pendingReference(schema.oid, snap)) |other| return self.objectPark(slot, other);
             var latest = snap;
             latest.csn = self.csn;
@@ -22287,6 +22303,312 @@ pub fn Database(comptime config: Config) type {
                 _ = try self.objectInsert(slot, &next, false, latest);
             }
             try self.changeAclOwner(slot, .schema_acl, schema.oid, old_owner, new_owner, snap);
+        }
+
+        // -- ALTER SCHEMA RENAME (round 20, security lane) ----------------------
+
+        const schema_renamed_before: u32 = 1 << 31;
+
+        /// ALTER SCHEMA name RENAME TO new_name (RenameSchema). The objects
+        /// of the schema name it by OID; stored texts name it, so every
+        /// stored expression (defaults, CHECK constraints, index elements,
+        /// policies, triggers, rules, SQL-standard bodies) is written with
+        /// the new name in place, and back when the rename is undone, as a
+        /// sequence's rename does; views store their query anew (ALTER).
+        /// The tables whose texts change are locked first: other sessions
+        /// wait rather than read a name they cannot see yet. A quoted
+        /// function body keeps its text, as in PostgreSQL.
+        noinline fn renameSchema(self: *Self, slot: u16, from: Name, to: Name, snap: Snapshot) Error!void {
+            if (self.dialect != .postgres) return error.UnsupportedStatement;
+            for (catalog_module.namespaces) |namespace| if (types.same(namespace.name, from.slice())) return error.UnsupportedStatement;
+            const visible = self.catalog.findSchema(from.slice(), snap) orelse {
+                // Another transaction's rename of it may be what hides it.
+                return self.missingSchema(from.slice());
+            };
+            const schema = &self.schemas[visible.slot];
+            if ((schema.pending_drop or schema.pending_rename) and schema.creator != slot) return self.objectPark(slot, schema.creator);
+            var latest = snap;
+            latest.csn = self.csn;
+            const current = self.catalog.findSchema(from.slice(), latest) orelse return error.SerializationFailure;
+            if (current.oid != visible.oid) return error.SerializationFailure;
+            var exists = self.catalog.findSchema(to.slice(), latest) != null;
+            for (catalog_module.namespaces) |namespace| exists = exists or types.same(namespace.name, to.slice());
+            if (exists) return self.raiseWith(error.DuplicateSchema).message("schema \"{s}\" already exists", .{to.slice()}).raise();
+            if (!self.ownsNamespace(schema.oid, latest)) return self.denied("must be owner of schema {s}", .{from.slice()});
+            if (!self.privilegedRole(latest) and self.databasePrivileges(self.session.role, latest) & CO.priv_create == 0)
+                return self.denied("permission denied for database {s}", .{self.session.database});
+            if (std.mem.startsWith(u8, to.slice(), "pg_"))
+                return self.raiseWith(error.ReservedName).message("unacceptable schema name \"{s}\"", .{to.slice()}).detail("The prefix \"pg_\" is reserved for system schemas.", .{}).raise();
+            if (self.catalog.creator(to.slice(), snap)) |other| return self.objectPark(slot, other);
+
+            // Every text is checked before the first one changes.
+            var changed: std.StaticBitSet(config.tables) = .empty;
+            try self.schemaTexts(&from, &to, &changed);
+            var relations: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(latest, &relations);
+            for (relations[0..count]) |found| {
+                if (found.kind == 'S' or !changed.isSet(found.slot) or self.tables[found.slot].pending_drop) continue;
+                try self.lockTable(slot, found.slot, .access_exclusive);
+            }
+            try self.reserveWrites(slot, 3);
+            const tx = &self.txs[slot];
+            const before = schema.pending_rename;
+            var changes: [K.max_changes]K.Change = undefined;
+            if (self.catalog.dropSchema(visible.slot, latest, tx.ref(slot), snap.cid, 0, &changes) != 1) return error.SerializationFailure;
+            const old_version = changes[0].version;
+            tx.push(.{ .kind = .catalog_delete, .table = @intFromEnum(changes[0].relation), .old = old_version }) catch unreachable;
+            _ = try self.catalog.createSchema(visible.slot, schema.oid, to.slice(), tx.ref(slot), snap.cid, 0, self.horizon(), &changes);
+            tx.push(.{ .kind = .catalog_insert, .table = @intFromEnum(changes[0].relation), .new = changes[0].version }) catch unreachable;
+            tx.push(.{ .kind = .rename_schema, .table = @intCast(visible.slot), .old = old_version, .new = changes[0].version | (if (before) schema_renamed_before else 0) }) catch unreachable;
+            schema.pending_rename = true;
+            schema.creator = slot;
+            schema.name = to;
+            try self.schemaTexts(&from, &to, null);
+            for (relations[0..count]) |found| {
+                if (found.kind == 'S') continue;
+                const view = &self.tables[found.slot];
+                if (!changed.isSet(found.slot) or view.pending_drop or view.query.len == 0) continue;
+                if (self.ddl.len == self.ddl.slots.len) return error.StackDepthExceeded;
+                const ddl_mark = self.ddl.len;
+                self.ddl.len += 1;
+                defer self.ddl.len = ddl_mark;
+                const rewrite = self.ddl.slots[ddl_mark].alter();
+                const context = self.bindContext("", .standard, snap);
+                rewrite.* = B.identityAlter(&context, found.slot);
+                rewrite.command = .create_view;
+                const buffer = &rewrite.extras.query.bytes;
+                rewrite.extras.query.len = (try renamedSchema(view.query.slice(), &from, &to, buffer)) orelse continue;
+                try self.alterTable(slot, rewrite, snap);
+            }
+        }
+
+        /// A rolled-back ALTER SCHEMA RENAME: the old name comes back, in
+        /// the stored texts too.
+        pub fn undoSchemaRename(self: *Self, index: usize, old: u32, new: u32) void {
+            const schema = &self.schemas[index];
+            const from = schema.name;
+            const old_name = self.catalog.schemaVersionName(old);
+            var to: Name = .{ .len = @min(old_name.len, config.name_bytes) };
+            @memcpy(to.bytes[0..to.len], old_name.bytes[0..to.len]);
+            // The old texts fitted, and nothing else could name `from`.
+            self.schemaTexts(&from, &to, null) catch {};
+            schema.name = to;
+            schema.pending_rename = new & schema_renamed_before != 0;
+        }
+
+        const schema_text_bytes = @max(@max(config.text_bytes, config.routine_bytes), O.text_capacity);
+
+        /// Every stored text that names schema `from`, written with `to`.
+        /// With `changed` nothing is written: the tables whose texts (a
+        /// view's query included) would change are marked, and a text the
+        /// rename could not keep apart from other uses of either name is
+        /// 0A000.
+        noinline fn schemaTexts(self: *Self, from: *const Name, to: *const Name, changed: ?*std.StaticBitSet(config.tables)) Error!void {
+            const check = changed != null;
+            for (self.tables[0..], 0..) |*table, index| {
+                if (!table.live) continue;
+                var hit = false;
+                for (table.columns[0..table.column_count]) |*column| hit = try schemaText(&column.expression, from, to, check) or hit;
+                for (table.constraints[0..table.constraint_count]) |*constraint| hit = try schemaText(&constraint.expression, from, to, check) or hit;
+                for (table.indexes[0..table.index_count]) |*entry| {
+                    hit = try schemaText(&entry.expressions, from, to, check) or hit;
+                    hit = try schemaText(&entry.predicate, from, to, check) or hit;
+                }
+                hit = try schemaText(&table.partition.expressions, from, to, check) or hit;
+                if (changed) |marks| {
+                    if (table.query.len != 0) hit = try schemaNamed(table.query.slice(), from, to) or hit;
+                    if (hit) marks.set(index);
+                }
+            }
+            for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
+                if (!routine.live) continue;
+                if (routine.sql_form != 0) _ = try schemaText(&routine.body, from, to, check);
+                _ = try schemaPart(&routine.defaults, &routine.defaults_len, 0, from, to, check);
+            }
+            for (self.objects.triggers[0..self.objects.triggers_end]) |*trigger| {
+                if (trigger.live) _ = try schemaText(&trigger.when, from, to, check);
+            }
+            for (self.objects.rules[0..self.objects.rules_end]) |*rule| {
+                if (!rule.live) continue;
+                _ = try schemaText(&rule.where, from, to, check);
+                _ = try schemaText(&rule.action, from, to, check);
+            }
+            for (&self.catalog_objects.items) |*object| {
+                if (!object.used) continue;
+                switch (object.kind) {
+                    .policy => {
+                        if (check) {
+                            _ = try schemaNamed(object.textSlice(), from, to);
+                            var out: [O.text_capacity]u8 = undefined;
+                            const using = (try renamedSchema(object.usingText(), from, to, &out)) orelse object.usingText().len;
+                            const checked = (try renamedSchema(object.checkText(), from, to, &out)) orelse object.checkText().len;
+                            if (using + checked > O.text_capacity) return error.TextCapacity;
+                            continue;
+                        }
+                        var using: [O.text_capacity]u8 = undefined;
+                        var checked: [O.text_capacity]u8 = undefined;
+                        const first = try renamedSchema(object.usingText(), from, to, &using);
+                        const second = try renamedSchema(object.checkText(), from, to, &checked);
+                        if (first == null and second == null) continue;
+                        const using_len = first orelse object.usingText().len;
+                        if (first == null) @memcpy(using[0..using_len], object.usingText());
+                        const checked_len = second orelse object.checkText().len;
+                        if (second == null) @memcpy(checked[0..checked_len], object.checkText());
+                        try object.setText(using[0..using_len], checked[0..checked_len]);
+                    },
+                    .domain, .domain_constraint => {
+                        if (object.kind == .domain and object.domain.version == 1) continue;
+                        var length: usize = object.text_len;
+                        _ = try schemaPart(&object.text, &length, object.split, from, to, check);
+                        object.text_len = @intCast(length);
+                    },
+                    else => {},
+                }
+            }
+        }
+
+        fn schemaText(text: anytype, from: *const Name, to: *const Name, check: bool) Error!bool {
+            if (text.len == 0) return false;
+            return schemaPart(&text.bytes, &text.len, 0, from, to, check);
+        }
+
+        /// One stored text (`bytes[first..length]`); true when it names the
+        /// schema.
+        noinline fn schemaPart(bytes: []u8, length: *usize, first: usize, from: *const Name, to: *const Name, check: bool) Error!bool {
+            const text = bytes[first..length.*];
+            if (text.len == 0) return false;
+            if (check) _ = try schemaNamed(text, from, to);
+            var out: [schema_text_bytes]u8 = undefined;
+            const renamed = (try renamedSchema(text, from, to, out[0..@min(out.len, bytes.len - first)])) orelse return false;
+            if (check) return true;
+            @memcpy(bytes[first..][0..renamed], out[0..renamed]);
+            length.* = first + renamed;
+            return true;
+        }
+
+        /// Whether `text` names schema `from`. A text that also uses that
+        /// word as another name, or `to` as a qualifier, is 0A000: the
+        /// rename (or undoing it) could not tell them apart.
+        fn schemaNamed(text: []const u8, from: *const Name, to: *const Name) Error!bool {
+            const old = schemaUses(text, from.slice());
+            if (old.qualifies and old.other) return error.UnsupportedStatement;
+            if (schemaUses(text, to.slice()).qualifies) return error.UnsupportedStatement;
+            return old.qualifies;
+        }
+
+        const SchemaUses = struct { qualifies: bool = false, other: bool = false };
+
+        fn schemaUses(text: []const u8, name: []const u8) SchemaUses {
+            var uses: SchemaUses = .{};
+            var parts = std.mem.splitScalar(u8, text, 0);
+            while (parts.next()) |part| {
+                var words: SchemaWords = .{ .text = part, .name = name };
+                while (words.next()) |found| {
+                    if (found.qualifies) uses.qualifies = true else uses.other = true;
+                }
+            }
+            return uses;
+        }
+
+        /// The uses of one identifier in a stored text: as the first part of
+        /// a qualified name (in a `'schema.name'::regclass` constant too),
+        /// or as any other name.
+        const SchemaWords = struct {
+            text: []const u8,
+            name: []const u8,
+            at: usize = 0,
+            dotted: bool = false,
+
+            const Found = struct { start: usize, end: usize, qualifies: bool, literal: bool = false };
+
+            fn next(self: *SchemaWords) ?Found {
+                var tokens: lexer.Tokenizer = .{ .source = self.text, .position = self.at, .text_limit = self.text.len };
+                while (true) {
+                    const token = tokens.next() catch return null;
+                    self.at = tokens.position;
+                    const after_dot = self.dotted;
+                    self.dotted = token.kind == .symbol and token.symbol == .dot;
+                    switch (token.kind) {
+                        .end => return null,
+                        .word, .quoted_word => {
+                            if (!self.names(token)) continue;
+                            var ahead = tokens;
+                            const following = ahead.next() catch return null;
+                            const start = if (token.kind == .quoted_word) token.start - 1 else token.start;
+                            const end = if (token.kind == .quoted_word) token.end + 1 else token.end;
+                            return .{ .start = start, .end = end, .qualifies = !after_dot and following.kind == .symbol and following.symbol == .dot };
+                        },
+                        .string => {
+                            if (token.form != .standard) continue;
+                            var ahead = tokens;
+                            const cast = ahead.next() catch return null;
+                            if (cast.kind != .symbol or cast.symbol != .cast) continue;
+                            const cast_type = ahead.next() catch return null;
+                            if (cast_type.kind != .word) continue;
+                            const type_name = cast_type.raw(self.text);
+                            if (type_name.len < 3 or !types.same(type_name[0..3], "reg")) continue;
+                            var inner: lexer.Tokenizer = .{ .source = self.text[token.start..token.end], .text_limit = self.text.len };
+                            const first = inner.next() catch continue;
+                            if (first.kind != .word and first.kind != .quoted_word) continue;
+                            const dot = inner.next() catch continue;
+                            if (dot.kind != .symbol or dot.symbol != .dot) continue;
+                            const nested: SchemaWords = .{ .text = inner.source, .name = self.name };
+                            if (!nested.names(first)) continue;
+                            const quoted: usize = @intFromBool(first.kind == .quoted_word);
+                            return .{ .start = token.start + first.start - quoted, .end = token.start + first.end + quoted, .qualifies = true, .literal = true };
+                        },
+                        else => {},
+                    }
+                }
+            }
+
+            fn names(self: *const SchemaWords, token: lexer.Token) bool {
+                if (token.len != self.name.len) return false;
+                if (token.kind == .word) {
+                    for (token.raw(self.text), self.name) |byte, wanted| if (types.lower(byte) != wanted) return false;
+                    return true;
+                }
+                var decoded: [config.name_bytes]u8 = undefined;
+                if (token.len > decoded.len) return false;
+                lexer.decodeQuotedWith(self.text, token.quoted(), '"', &decoded);
+                return types.same(decoded[0..token.len], self.name);
+            }
+        };
+
+        /// `text` with schema `from` written as `to` wherever it qualifies a
+        /// name, into `out`: its length, or null when it names none.
+        fn renamedSchema(text: []const u8, from: *const Name, to: *const Name, out: []u8) Error!?usize {
+            var used: usize = 0;
+            var hit = false;
+            var parts = std.mem.splitScalar(u8, text, 0);
+            var first = true;
+            while (parts.next()) |part| {
+                if (!first) try schemaAppend(out, &used, "\x00");
+                first = false;
+                var words: SchemaWords = .{ .text = part, .name = from.slice() };
+                var copied: usize = 0;
+                while (words.next()) |found| {
+                    if (!found.qualifies) continue;
+                    hit = true;
+                    try schemaAppend(out, &used, part[copied..found.start]);
+                    var quoted: [2 * @as(usize, config.name_bytes) + 2]u8 = undefined;
+                    const name = quoted[0..quoteIdentifier(to.slice(), &quoted, false)];
+                    // Inside a string constant its quotes are doubled.
+                    for (name) |*byte| {
+                        if (found.literal and byte.* == '\'') try schemaAppend(out, &used, "'");
+                        try schemaAppend(out, &used, byte[0..1]);
+                    }
+                    copied = found.end;
+                }
+                try schemaAppend(out, &used, part[copied..]);
+            }
+            return if (hit) used else null;
+        }
+
+        fn schemaAppend(out: []u8, used: *usize, bytes: []const u8) Error!void {
+            if (bytes.len > out.len - used.*) return error.TextCapacity;
+            @memcpy(out[used.*..][0..bytes.len], bytes);
+            used.* += bytes.len;
         }
 
         // -- row-level security ------------------------------------------------
@@ -22326,7 +22648,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// Whether a stored expression text holds a qualified name.
-        fn qualifiedText(text: []const u8) bool {
+        fn holdsQualifiedName(text: []const u8) bool {
             for (text, 0..) |byte, at| {
                 if (byte != '.' or at == 0) continue;
                 const before = text[at - 1];
@@ -22341,7 +22663,7 @@ pub fn Database(comptime config: Config) type {
         /// stored.
         fn policyDisplay(self: *const Self, scope: *const CatalogScope, table_slot: ?usize, text: []const u8, buffer: *[O.text_capacity]u8) Error![]const u8 {
             const slot = table_slot orelse return text;
-            if (std.mem.indexOf(u8, text, "SELECT") == null and !qualifiedText(text)) return text;
+            if (std.mem.indexOf(u8, text, "SELECT") == null and !holdsQualifiedName(text)) return text;
             const length = (self.deparseExpression(scope, &self.tables[slot], text, ruleutils_types.BOOL, -1, false, false, buffer) catch return text) orelse return text;
             return buffer[0..length];
         }
@@ -24805,8 +25127,8 @@ pub fn Database(comptime config: Config) type {
             const parsed = try P.parseExpressionAt(self.workspace.expansion[0..length.*], start, length.*, pool);
             // Its spans are places in the whole expansion, where the texts
             // its subqueries' relations expand to follow.
-            var statement: A.Statement = .{ .query = @intCast(first) };
-            try self.expandPolicy(self.workspace.expansion[0..start], &statement, first, start, oid, length, snap);
+            var holder: A.Statement = .{ .query = @intCast(first) };
+            try self.expandPolicy(self.workspace.expansion[0..start], &holder, first, start, oid, length, snap);
             const text = self.workspace.expansion[0..length.*];
             var context = self.bindContext(text, .standard, snap);
             if (pool.query_len != first) context.stored_source_start = start + 1;
@@ -31179,7 +31501,10 @@ pub fn Database(comptime config: Config) type {
                     for (schemas[0..schema_count]) |found| {
                         const schema = &self.schemas[found.slot];
                         const owner = self.schemaOwner(schema, snapshot);
-                        try sink.add(&.{ intCell(found.oid), nameCell(schema.name.slice()), intCell(owner),
+                        // The name this snapshot sees (ALTER SCHEMA RENAME).
+                        var seen: Name = .{};
+                        const shown = self.catalog.schemaName(found.oid, snapshot, &seen.bytes) orelse schema.name.slice();
+                        try sink.add(&.{ intCell(found.oid), nameCell(shown), intCell(owner),
                             if (include_acl) try self.namespaceAcl(found.oid, owner, snapshot, sink.valueBytes()) else .null_value });
                     }
                     // Temporary schemas (F531), kept once claimed like
@@ -41637,6 +41962,10 @@ pub fn Database(comptime config: Config) type {
                     },
                     .create_schema => try C.encodeCreateSchema(writer, &self.schemas[entry.table]),
                     .drop_schema => try C.encodeDropSchema(writer, self.schemas[entry.table].oid),
+                    .rename_schema => {
+                        const name = self.catalog.schemaVersionName(entry.new & ~schema_renamed_before);
+                        try C.encodeRenameSchema(writer, self.schemas[entry.table].oid, name.slice());
+                    },
                     .alter_table => {
                         const alter = &self.alters[entry.table];
                         if (alter.fold_created_primary) continue;
@@ -58639,6 +58968,18 @@ pub fn Database(comptime config: Config) type {
             var changes: [K.max_changes]K.Change = undefined;
             const schema = &self.schemas[index];
             _ = try self.catalog.createSchema(index, schema.oid, schema.name.slice(), .{ .epoch = self.epoch }, self.cid, csn, csn, &changes);
+        }
+
+        /// Replay hook: a committed ALTER SCHEMA ... RENAME TO.
+        pub fn replayRenameSchema(self: *Self, index: usize, name: []const u8, csn: u64) Error!void {
+            const schema = &self.schemas[index];
+            const old = schema.name;
+            var new: Name = .{ .len = name.len };
+            @memcpy(new.bytes[0..name.len], name);
+            self.replayDropSchema(index, csn);
+            schema.name = new;
+            try self.schemaTexts(&old, &new, null);
+            try self.replayCreateSchema(index, csn);
         }
 
         /// Replay hook: a committed DROP SCHEMA.

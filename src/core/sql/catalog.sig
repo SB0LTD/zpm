@@ -2063,6 +2063,18 @@ pub fn Catalog(comptime config: types.Config) type {
             return 1;
         }
 
+        /// The name a schema's row version holds (ALTER SCHEMA RENAME puts
+        /// the old one back when it is undone).
+        pub fn schemaVersionName(self: *const Self, version: u32) CV.Name {
+            var row_scratch: SC.VersionRowScratch = undefined;
+            const cells = SC.borrowVersionRow(self.relationConst(.relations), version, &row_scratch);
+            const value = cells[1].text.slice();
+            var out: CV.Name = .{};
+            out.len = @min(value.len, out.bytes.len);
+            @memcpy(out.bytes[0..out.len], value[0..out.len]);
+            return out;
+        }
+
         pub const SchemaFound = struct { oid: u32, slot: usize };
 
         /// A user schema named `name` visible to `snap`.
