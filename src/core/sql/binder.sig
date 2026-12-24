@@ -32892,6 +32892,12 @@ pub fn Binder(comptime config: types.Config) type {
                     for (seen[0..entry.column_count]) |*flag| flag.* = true;
                     return;
                 }
+                // A field of a bound whole-row reference (`gtest1 IS NULL`
+                // binds to a row of the table's columns): no name of its own.
+                if (name.len == 0 and n.column < entry.column_count) {
+                    seen[n.column] = true;
+                    return;
+                }
             }
             copyWhereColumns(context, n.a, entry, seen);
             copyWhereColumns(context, n.c, entry, seen);
