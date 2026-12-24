@@ -2043,6 +2043,61 @@ fn round17Ddl() !void {
     try run("ALTER TABLE test_type_diff2 ALTER COLUMN int_four TYPE int8 USING int_four::int8");
 }
 
+/// indexing.sql / create_index.sql / psql.sql (round 19): partition keys
+/// attach to the parent's key (pg_inherits, conislocal, coninhcount,
+/// conparentid) and cannot be dropped alone; ATTACH refuses a lower
+/// partition with another primary key; EXCLUDE WITH -|-; REPLICA IDENTITY
+/// on a partitioned table; an index column's type is its operator class's
+/// storage type; a dropped no-op cast keeps its COLLATE;
+/// pg_available_extensions() in FROM.
+fn round19Near() !void {
+    reset();
+    const keys = "SELECT c.conrelid::regclass::text, c.conname, c.conislocal, c.coninhcount, coalesce(p.conname, '-'), coalesce(i.inhparent::regclass::text, '-') " ++
+        "FROM pg_constraint c LEFT JOIN pg_constraint p ON p.oid = c.conparentid LEFT JOIN pg_inherits i ON i.inhrelid = c.conindid " ++
+        "WHERE c.contype = 'p' AND c.conrelid::regclass::text LIKE 'kp%' ORDER BY 1";
+    try run("CREATE TABLE kp (i int) PARTITION BY HASH (i)");
+    try run("CREATE TABLE kp0 PARTITION OF kp FOR VALUES WITH (MODULUS 2, REMAINDER 0)");
+    try run("CREATE TABLE kp1 PARTITION OF kp FOR VALUES WITH (MODULUS 2, REMAINDER 1)");
+    try run("ALTER TABLE kp0 ADD PRIMARY KEY (i)");
+    try run("ALTER TABLE kp ADD PRIMARY KEY (i)");
+    const attached = "kp|kp_pkey|t|0|-|-;kp0|kp0_pkey|f|1|kp_pkey|kp_pkey;kp1|kp1_pkey|f|1|kp_pkey|kp_pkey";
+    try expect(keys, attached);
+    try expect("SELECT connoinherit FROM pg_constraint WHERE conname IN ('kp_pkey', 'kp1_pkey') ORDER BY conname", "f;t");
+    try rejectsSaying("DROP INDEX kp1_pkey", error.DependentObjects, "cannot drop index kp1_pkey because index kp_pkey requires it", "You can drop index kp_pkey instead.", keys, attached);
+    try rejectsSaying("ALTER TABLE kp0 DROP CONSTRAINT kp0_pkey", error.InvalidTableDefinition, "cannot drop inherited constraint \"kp0_pkey\" of relation \"kp0\"", null, keys, attached);
+    try run("ALTER TABLE kp DROP CONSTRAINT kp_pkey");
+    try expect(keys, "");
+    try sameState(&.{ keys, "SELECT count(*) FROM pg_inherits" });
+    // A lower partition's other primary key refuses the attach.
+    try run("CREATE TABLE ka (a int, b int, PRIMARY KEY (a)) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE ka1 (a int NOT NULL, b int) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE ka11 (a int NOT NULL, b int PRIMARY KEY)");
+    try run("ALTER TABLE ka1 ATTACH PARTITION ka11 FOR VALUES FROM (0) TO (1000)");
+    try rejectsSaying("ALTER TABLE ka ATTACH PARTITION ka1 FOR VALUES FROM (0) TO (10000)", error.InvalidTableDefinition, "multiple primary keys for table \"ka11\" are not allowed", null,
+        "SELECT count(*) FROM pg_inherits WHERE inhrelid = 'ka1'::regclass", "0");
+    // EXCLUDE WITH -|-: adjacent ranges conflict; no partition key match.
+    try rejectsSaying("CREATE TABLE kx (a int4range, EXCLUDE USING gist (a WITH -|-)) PARTITION BY RANGE (a)", error.UnsupportedStatement,
+        "cannot match partition key to index on column \"a\" using non-equal operator \"-|-\"", null, "SELECT count(*) FROM pg_class WHERE relname = 'kx'", "0");
+    try run("CREATE TABLE ky (a int4range, EXCLUDE USING gist (a WITH -|-))");
+    try run("INSERT INTO ky VALUES ('[1,2)'), ('[5,6)')");
+    try rejects("INSERT INTO ky VALUES ('[2,3)')", error.ExclusionViolation, "SELECT count(*) FROM ky", "2");
+    try expect("SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'ky'::regclass", "EXCLUDE USING gist (a WITH -|-)");
+    // REPLICA IDENTITY on a partitioned table (never recurses).
+    try run("CREATE TABLE kr (a int) PARTITION BY LIST (a)");
+    try run("CREATE TABLE kr1 PARTITION OF kr FOR VALUES IN (1)");
+    try run("ALTER TABLE kr REPLICA IDENTITY FULL");
+    try expect("SELECT relname, relreplident FROM pg_class WHERE relname IN ('kr', 'kr1') ORDER BY 1", "kr|f;kr1|d");
+    // gin array_ops stores the element type.
+    try run("CREATE TABLE kg (arr int[])");
+    try run("CREATE INDEX kg_idx ON kg USING gin (arr)");
+    try expect("SELECT atttypid::regtype::text FROM pg_attribute WHERE attrelid = 'kg_idx'::regclass", "integer");
+    // A no-op cast dropped from the deparse keeps its COLLATE.
+    try run("CREATE TABLE kc (c1 int, c2 text)");
+    try run("CREATE INDEX kc_idx ON kc (c1) WHERE ('-H') >= (c2::text) COLLATE \"C\"");
+    try expect("SELECT pg_get_indexdef('kc_idx'::regclass)", "CREATE INDEX kc_idx ON public.kc USING btree (c1) WHERE ('-H'::text >= (c2 COLLATE \"C\"))");
+    try expect("SELECT name, default_version FROM pg_available_extensions() WHERE name = 'plpgsql'", "plpgsql|1.0");
+}
+
 pub fn main() !void {
     try generatedAndRouting();
     try addComputedColumns();
@@ -2085,5 +2140,6 @@ pub fn main() !void {
     try addColumnSerialAndKeys();
     try round16Partitions();
     try round17Ddl();
+    try round19Near();
     std.debug.print("contract-sql-ddl-alter: {d} assertions, {d} records replayed\n", .{ assertions, records_applied });
 }
