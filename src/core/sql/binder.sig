@@ -3137,6 +3137,26 @@ pub fn Binder(comptime config: types.Config) type {
             }
         }
 
+        /// array_in of a literal assigned to a column of a domain's array
+        /// type (`domain`, the column's type OID): each element goes
+        /// through the domain's input (domain_in), so its constraints hold
+        /// at the literal's position (round 18, types lane; a domain over
+        /// an array keeps its own check for CoerceToDomain).
+        noinline fn arrayDomainLiteral(context: *const Context, n: *const ast.Node, target: ast.Type, typmod: i32, domain: u32) Error!void {
+            if (domain == 0 or context.describe_only or context.session.domains == null or E.longLiteral(n.text)) return;
+            if (!types.isArray(target) or !domainArrayType(context, domain)) return;
+            const text = E.literalText(context.source, n.text);
+            const cell = try Io.parse(target, typmod, text.slice(), context.session);
+            value.checkDomain(context.session, domain, &cell) catch |err| {
+                const report = context.report orelse return err;
+                if (report.active and report.err == err) {
+                    const quote = quotedStart(context.source, n.text);
+                    if (context.stored_source_start == 0 or quote < context.stored_source_start) report.at(quote);
+                }
+                return err;
+            };
+        }
+
         /// An untyped INTERVAL literal reads a bare number in the unit of
         /// its typmod's last field (interval_in(text, typmod)): the literal
         /// keeps the target typmod for coercion and evaluation.
@@ -13458,6 +13478,7 @@ pub fn Binder(comptime config: types.Config) type {
                 const literal = context.node(id).kind == .text_literal;
                 try coerce(context, id, target);
                 if (literal) try rangeDomainLiteral(context, context.node(id), target, column.typmod);
+                if (literal) try arrayDomainLiteral(context, context.node(id), target, column.typmod, column.domain);
                 return id;
             }
             if (target == .boolean and value.integral(ty) and context.booleanIntegers()) return id;

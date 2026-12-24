@@ -462,7 +462,12 @@ fn arrays() !void {
     try expect("SELECT a, m, m[1] FROM t", "{1,2}|{happy,sad}|happy");
     try expect("SELECT pg_typeof(a), pg_typeof(a[1]), pg_typeof(m), pg_typeof(m[1]) FROM t", "pos[]|pos|mood[]|mood");
     try rejects("INSERT INTO t VALUES (ARRAY[0]::pos[], NULL)", error.CheckViolation);
+    // ExecEvalCoerceToDomain at run time: no position; a literal reads its
+    // elements through domain_in (array_in), at the literal (domain.out).
+    try check(db.messages.position == 0);
     try rejects("INSERT INTO t VALUES ('{3,-1}', NULL)", error.CheckViolation);
+    try check(std.mem.eql(u8, db.messages.text(.message), "value for domain pos violates check constraint \"pos_check\""));
+    try check(db.messages.position == "INSERT INTO t VALUES (".len + 1);
     try expect("SELECT '{3,4}'::pos[], unnest('{5}'::pos[])", "{3,4}|5");
     try rejects("SELECT '{x}'::mood[]", error.InvalidTextRepresentation);
     try run("CREATE DOMAIN posarr AS pos[] CHECK (array_length(VALUE, 1) < 3)");
