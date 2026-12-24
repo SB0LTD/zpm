@@ -955,7 +955,7 @@ fn baseTypeComposites() !void {
     try run("INSERT INTO base_rows VALUES ('(abc,7)')");
     try run("CREATE TYPE base_outer AS (i default_test_row, n int)");
     try run("CREATE TABLE base_nested (o base_outer)");
-    try run("INSERT INTO base_nested VALUES (ROW(ROW('xyz', 9)::default_test_row, 3))");
+    try run("INSERT INTO base_nested VALUES (ROW('(xyz,9)'::default_test_row, 3))");
     try expect("SELECT r FROM base_rows", "(abc,7)");
     try expect("SELECT o FROM base_nested", "(\"(xyz,9)\",3)");
     try sameState(&.{ "SELECT r FROM base_rows", "SELECT o FROM base_nested" });
