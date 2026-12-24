@@ -1657,6 +1657,13 @@ pub fn Eval(comptime config: types.Config) type {
 
         /// record_eq / record_cmp over a column type without the operator.
 
+        /// record_eq / record_cmp's checks of two record values: column
+        /// counts, types (42804) and the fields' operators (42883).
+        pub fn recordsComparable(ctx: *const Context, op: ast.Op, left: *const V.Cell, right: *const V.Cell) Error!void {
+            try V.Records.comparable(left.record.slice(), right.record.slice());
+            try recordOperators(ctx, op, left.record.slice(), right.record.slice());
+        }
+
         noinline fn recordOperators(ctx: *const Context, op: ast.Op, a: []const u8, b: []const u8) Error!void {
             const equality = op == .eq or op == .ne or op == .is_distinct or op == .is_not_distinct;
             const missing = V.Records.missingOperator(a, b, equality) orelse return;
@@ -1835,8 +1842,7 @@ pub fn Eval(comptime config: types.Config) type {
                         // record_eq / record_cmp check the column counts and
                         // types of two record values (42804; records lane).
                         if (left.* == .record and right.* == .record) {
-                            try V.Records.comparable(left.record.slice(), right.record.slice());
-                            try recordOperators(ctx, n.op, left.record.slice(), right.record.slice());
+                            try recordsComparable(ctx, n.op, left, right);
                         }
                         return compareOp(n.op, left, right);
 

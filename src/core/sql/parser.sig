@@ -9206,7 +9206,7 @@ pub fn Parser(comptime config: types.Config) type {
             inline for (.{ "current_user", "current_role", "session_user", "user", "current_catalog", "current_schema" }) |word| if (wordIs(self.source, token, word)) return !lparen;
             if (wordIs(self.source, token, "collation")) return wordIs(self.source, try self.peek(), "for");
             if (!lparen) return false;
-            inline for (.{ "cast", "trim", "substring", "position", "overlay", "extract", "normalize" }) |word| if (wordIs(self.source, token, word)) return true;
+            inline for (.{ "cast", "trim", "substring", "position", "overlay", "extract", "normalize", "coalesce", "nullif", "greatest", "least" }) |word| if (wordIs(self.source, token, word)) return true;
             return false;
         }
 

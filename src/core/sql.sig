@@ -52691,6 +52691,14 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
+        /// transformRuleStmt: an INSERT has no OLD row, a DELETE no NEW.
+        fn ruleRowUnavailable(self: *Self, event: u8) Error {
+            return if (event == '3')
+                self.raiseWith(error.InvalidObjectDefinition).message("ON INSERT rule cannot use OLD", .{}).raise()
+            else
+                self.raiseWith(error.InvalidObjectDefinition).message("ON DELETE rule cannot use NEW", .{}).raise();
+        }
+
         fn validateRuleAction(self: *Self, action: []const u8, event: u8) Error!void {
             var statements: R.Statements = .{ .source = action };
             while (try statements.next()) |span| {
@@ -52700,8 +52708,8 @@ pub fn Database(comptime config: Config) type {
                 for (pool.nodes[0..pool.len]) |*n| {
                     if (n.kind != .column or n.qualifier.len == 0) continue;
                     const qualifier = identName(text, n.qualifier);
-                    if (event == '3' and types.same(qualifier.slice(), "old")) return error.InvalidObjectDefinition;
-                    if (event == '4' and types.same(qualifier.slice(), "new")) return error.InvalidObjectDefinition;
+                    if (event == '3' and types.same(qualifier.slice(), "old")) return self.ruleRowUnavailable(event);
+                    if (event == '4' and types.same(qualifier.slice(), "new")) return self.ruleRowUnavailable(event);
                 }
             }
         }
@@ -52728,11 +52736,11 @@ pub fn Database(comptime config: Config) type {
                     const name = identName(text, n.name);
                     // OLD / NEW alone: the whole row of the event's relation.
                     if (std.mem.eql(u8, name.slice(), "old")) {
-                        if (event == '3') return error.InvalidObjectDefinition;
+                        if (event == '3') return self.ruleRowUnavailable(event);
                         continue;
                     }
                     if (std.mem.eql(u8, name.slice(), "new")) {
-                        if (event == '4') return error.InvalidObjectDefinition;
+                        if (event == '4') return self.ruleRowUnavailable(event);
                         continue;
                     }
                     const start = base + span.start + (if (n.name.quoted and n.name.span.start != 0) n.name.span.start - 1 else n.name.span.start);
