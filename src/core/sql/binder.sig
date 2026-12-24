@@ -11844,6 +11844,13 @@ pub fn Binder(comptime config: types.Config) type {
                         values = @intCast(context.node(item).integer & 31);
                         item = context.node(item).b;
                     }
+                    // assign_ordered_set_collations: a single aggregated
+                    // argument (the WITHIN GROUP key) of a non-variadic
+                    // ordered-set aggregate merges too (percentile_disc,
+                    // mode: the result is the sorted input's).
+                    const ordered_set = ast.orderedSetAggregate(n.agg) and @intFromEnum(n.agg) < @intFromEnum(ast.Agg.hypothetical_rank) and
+                        values != std.math.maxInt(usize) and ast.AggregateInput.decode(context.node(n.a).integer).keys == 1;
+                    if (ordered_set) values += 1;
                     var index: usize = 0;
                     while (item != none and index < values) : (index += 1) {
                         try Collations.add(context, item, &merged);
