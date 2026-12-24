@@ -420,11 +420,11 @@ pub fn main() !void {
     _ = try db.statement(tx, "DECLARE lazy CURSOR FOR SELECT 1 / (random() * 0)::int", &result, .{});
     try check(db.sessionUsage().cursor_rows == 0);
     _ = try db.statement(tx, "DECLARE two CURSOR FOR SELECT 7, 'x'", &result, .{});
-    _ = try db.statement(tx, "SAVEPOINT s", &result, .{});
+    try db.savepoint(tx, "s");
     try fails("FETCH lazy", error.DivisionByZero);
-    _ = try db.statement(tx, "ROLLBACK TO SAVEPOINT s", &result, .{});
+    _ = try db.rollbackTo(tx, "s");
     try fails("FETCH lazy", error.ObjectNotInPrerequisiteState);
-    _ = try db.statement(tx, "ROLLBACK TO SAVEPOINT s", &result, .{});
+    _ = try db.rollbackTo(tx, "s");
     _ = try db.statement(tx, "FETCH ALL FROM two", &result, .{});
     try check(result.row_count == 1 and result.column_count == 2 and result.row(0)[0] == .integer and result.row(0)[0].integer == 7);
     db.abort(tx);
