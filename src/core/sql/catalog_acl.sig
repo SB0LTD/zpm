@@ -182,6 +182,15 @@ pub fn Acl(comptime V: type) type {
             return .{ .array = out };
         }
 
+        /// The owner's entry, then one role's (granted by the owner).
+        pub fn ownerAndRole(owner: []const u8, privileges: []const u8, role: []const u8, role_privileges: []const u8) types.Error!V.Cell {
+            var out: V.Text = .{};
+            var writer = try begin(&out, 2);
+            try append(&writer, owner, privileges, owner);
+            try append(&writer, role, role_privileges, owner);
+            return .{ .array = out };
+        }
+
         pub fn ownerAndPublic(owner: []const u8, privileges: []const u8, public: []const u8) types.Error!V.Cell {
             var out: V.Text = .{};
             var writer = try begin(&out, 2);

@@ -3224,7 +3224,7 @@ pub fn Database(comptime config: Config) type {
                     // database hooks (ACLs, routines, transition tables) or
                     // its XML scratch region.
                     switch (block.series) {
-                        .acl_explode, .routine, .transition, .xml_table, .heap_rows => return error.UnsupportedStatement,
+                        .acl_explode, .routine, .transition, .xml_table, .heap_rows, .server_files => return error.UnsupportedStatement,
                         // ts_stat runs its query through the xml_query hook.
                         .text_search => if (self.workspace.nodes.nodes[block.function].integer == @intFromEnum(text_search_module.SetFunction.stat)) return error.UnsupportedStatement,
                         else => {},
@@ -25049,11 +25049,15 @@ pub fn Database(comptime config: Config) type {
 
         /// EXECUTE on a restricted built-in routine through its ACL rows.
         fn builtinExecute(self: *const Self, oid: u32, role: u32, snap: Snapshot) bool {
+            var stored = false;
             for (&self.catalog_objects.items) |*entry| {
-                if (entry.kind != .builtin_routine_acl or entry.target != oid or entry.flags & CO.priv_execute == 0 or !O.visible(entry, snap)) continue;
+                if (entry.kind != .builtin_routine_acl or entry.target != oid or !O.visible(entry, snap)) continue;
+                stored = true;
+                if (entry.flags & CO.priv_execute == 0) continue;
                 if (entry.grantee == CO.public_role or self.catalog_objects.memberOf(role, entry.grantee, true, snap)) return true;
             }
-            return false;
+            // An ACL never changed: initdb's pg_monitor grant.
+            return !stored and CO.monitorRoutine(oid) and self.catalog_objects.memberOf(role, CO.role_pg_monitor, true, snap);
         }
 
         const InquiryFunction = union(enum) { routine: usize, builtin: u32 };
@@ -30919,10 +30923,11 @@ pub fn Database(comptime config: Config) type {
                     try sink.add(&.{ intCell(namespace.oid), intCell(class), intCell(0), .{ .pg_internal_char = 'i' }, acl });
                 }
                 const function_acl = try @import("sql/catalog_acl.sig").Acl(V).ownerOnly(CO.bootstrap_name, "X");
+                const monitor_acl = try @import("sql/catalog_acl.sig").Acl(V).ownerAndRole(CO.bootstrap_name, "X", "pg_monitor", "X");
                 const function_class = catalog_module.bootstrapRelationOid(.pg_proc).?;
                 for (catalog_module.builtin_callbacks) |callback| {
                     if (!callback.owner_execute_only) continue;
-                    try sink.add(&.{ intCell(callback.oid), intCell(function_class), intCell(0), .{ .pg_internal_char = 'i' }, function_acl });
+                    try sink.add(&.{ intCell(callback.oid), intCell(function_class), intCell(0), .{ .pg_internal_char = 'i' }, if (CO.monitorRoutine(callback.oid)) monitor_acl else function_acl });
                 }
                 return true;
             }
@@ -44868,7 +44873,118 @@ pub fn Database(comptime config: Config) type {
                     return .{};
                 },
                 .row_description => return self.rowDescription(@intCast(@max(x, 0)), a, out),
+                .tablespace_database => {
+                    // Every database lives in pg_default here.
+                    const provider = self.catalog.databases orelse return .{ .null_value = true };
+                    if (x < 0 or @as(u64, @intCast(x)) >= provider.capacity) return .{ .null_value = true };
+                    const entry = catalog_module.databaseEntry(provider, @intCast(x), a) orelse return .{ .integer = -1 };
+                    return .{ .integer = entry.row.oid };
+                },
+                .builtin_execute => {
+                    // has_function_privilege's rule for a built-in row.
+                    var current = self.seq_snap;
+                    current.csn = @max(current.csn, self.csn);
+                    if (x < 0 or x > 0xffff_ffff) return error.UndefinedFunction;
+                    const oid: u32 = @intCast(x);
+                    if (!CO.restrictedRoutine(oid) or self.privilegedRole(current) or
+                        self.catalog_objects.memberOf(self.session.role, CO.bootstrap_role, true, current) or
+                        self.builtinExecute(oid, self.session.role, current)) return .{};
+                    return self.denied("permission denied for function {s}", .{a});
+                },
+                .read_server_file => return self.readServerFile(a, x, y, flags & 1 != 0, out),
             }
+        }
+
+        /// genfile.c's convert_and_check_filename, then read_binary_file
+        /// through the server's file streams (setLargeObjectFiles): `path`
+        /// from byte `offset` (negative: from the end) for `length` bytes
+        /// (negative: to the end) into `out`. Without pg_read_server_files
+        /// a path must be relative and stay below the server's directory
+        /// (42501). A missing file is null_value with `missing_ok`.
+        noinline fn readServerFile(self: *Self, path: []const u8, offset: i64, length: i64, missing_ok: bool, out: []u8) Error!value_module.SessionReply {
+            var current = self.seq_snap;
+            current.csn = @max(current.csn, self.csn);
+            if (!self.privilegedRole(current) and !self.catalog_objects.memberOf(self.session.role, CO.role_pg_read_server_files, true, current)) {
+                const absolute = (path.len != 0 and path[0] == '/') or
+                    (@import("builtin").os.tag == .windows and ((path.len >= 3 and path[1] == ':' and (path[2] == '\\' or path[2] == '/')) or (path.len != 0 and path[0] == '\\')));
+                if (absolute) return self.raiseWith(error.InsufficientPrivilege).message("absolute path not allowed", .{}).raise();
+                // path_contains_parent_reference.
+                const parent = std.mem.eql(u8, path, "..") or std.mem.startsWith(u8, path, "../") or
+                    std.mem.indexOf(u8, path, "/../") != null or std.mem.endsWith(u8, path, "/..");
+                if (parent) return self.raiseWith(error.InsufficientPrivilege).message("path must be in or below the data directory", .{}).raise();
+            }
+            // MaxAllocSize - VARHDRSZ.
+            if (length > 0x3fff_fffb) return self.raiseWith(error.InvalidParameterValue).message("requested length too large", .{}).raise();
+            const files = self.large_object_files orelse
+                return self.raiseWith(error.UnsupportedStatement).message("reading server files is not supported by this server", .{}).raise();
+            var start: u64 = if (offset >= 0) @intCast(offset) else 0;
+            var chunk: [4096]u8 = undefined;
+            if (offset < 0) {
+                // fseeko(SEEK_END): the file's length first.
+                const probe = (try self.openServerFile(files, path, missing_ok)) orelse return .{ .null_value = true };
+                var total: u64 = 0;
+                while (true) {
+                    try self.session.checkpoint();
+                    const count = files.read(probe, &chunk) catch {
+                        files.close(probe) catch {};
+                        return self.raiseWith(error.FileAccessFailure).message("could not read file \"{s}\": Input/output error", .{path}).raise();
+                    };
+                    if (count == 0) break;
+                    total += count;
+                }
+                files.close(probe) catch {};
+                const back: u64 = @abs(offset);
+                if (back > total) return self.raiseWith(error.FileAccessFailure).message("could not seek in file \"{s}\": Invalid argument", .{path}).raise();
+                start = total - back;
+            }
+            const handle = (try self.openServerFile(files, path, missing_ok)) orelse return .{ .null_value = true };
+            defer files.close(handle) catch {};
+            var skipped: u64 = 0;
+            while (skipped < start) {
+                try self.session.checkpoint();
+                const want: usize = @intCast(@min(start - skipped, chunk.len));
+                const count = files.read(handle, chunk[0..want]) catch
+                    return self.raiseWith(error.FileAccessFailure).message("could not read file \"{s}\": Input/output error", .{path}).raise();
+                if (count == 0) break;
+                skipped += count;
+            }
+            const limit: u64 = if (length >= 0) @intCast(length) else std.math.maxInt(u64);
+            var used: usize = 0;
+            while (used < limit) {
+                try self.session.checkpoint();
+                if (used == out.len) {
+                    // More to read than a value of this server holds.
+                    const more = files.read(handle, chunk[0..1]) catch 0;
+                    if (more == 0) break;
+                    return error.WorkspaceCapacity;
+                }
+                const want: usize = @intCast(@min(limit - used, out.len - used));
+                const count = files.read(handle, out[used..][0..want]) catch
+                    return self.raiseWith(error.FileAccessFailure).message("could not read file \"{s}\": Input/output error", .{path}).raise();
+                if (count == 0) break;
+                used += count;
+            }
+            return .{ .len = used };
+        }
+
+        /// AllocateFile for read_binary_file: null for a missing file with
+        /// `missing_ok`, else errcode_for_file_access's code and message.
+        fn openServerFile(self: *Self, files: LargeObjectFiles, path: []const u8, missing_ok: bool) Error!?usize {
+            return files.open(path, false) catch |err| {
+                if (missing_ok and err == error.UndefinedFile) return null;
+                const reason = switch (err) {
+                    error.UndefinedFile => "No such file or directory",
+                    error.InsufficientPrivilege => "Permission denied",
+                    error.WrongObjectType => "Is a directory",
+                    error.NameCapacity => "File name too long",
+                    else => "Input/output error",
+                };
+                const code: Error = switch (err) {
+                    error.UndefinedFile, error.InsufficientPrivilege, error.WrongObjectType => err,
+                    else => error.FileAccessFailure,
+                };
+                return self.raiseWith(code).message("could not open file \"{s}\" for reading: {s}", .{ path, reason }).raise();
+            };
         }
 
         /// ExecBuildSlotValueDescription's choices for a failing row of the
@@ -46778,6 +46894,17 @@ pub fn Database(comptime config: Config) type {
                 resolved.return_typmod = -1;
                 resolved.return_user = .{};
             }
+            // `internal` (pg_type 2281) is a pseudo-type of pg_catalog: a C
+            // or internal function may return it (a planner support
+            // function), never a shell type of that name.
+            if (resolved.return_user.named() and !resolved.return_user.array and !resolved.return_user.typmod and types.same(resolved.return_user.name.slice(), "internal") and
+                (!resolved.return_user.has_schema or types.same(resolved.return_user.schema.slice(), "pg_catalog")) and
+                (resolved.language == R.internal_language or resolved.language == R.c_language or regressNative(resolved.language)))
+            {
+                resolved.return_oid = 2281;
+                resolved.return_typmod = -1;
+                resolved.return_user = .{};
+            }
             if (resolved.return_user.named() and !resolved.has_setof_table and !resolved.return_user.array and !resolved.return_user.typmod and
                 (resolved.language == R.internal_language or resolved.language == R.c_language or regressNative(resolved.language)) and
                 (try self.signatureUserOid(&resolved.return_user, snap, true)) == null)
@@ -47805,7 +47932,12 @@ pub fn Database(comptime config: Config) type {
                 graph.add(.{ .grantor = entry.owner, .grantee = entry.grantee, .flags = entry.flags, .options = entry.grant_flags, .original = index });
                 owner_present = owner_present or (entry.owner == graph.owner and entry.grantee == graph.owner);
             }
-            if (!owner_present) graph.add(.{ .grantor = graph.owner, .grantee = graph.owner, .flags = CO.priv_execute, .options = 0 });
+            if (!owner_present) {
+                graph.add(.{ .grantor = graph.owner, .grantee = graph.owner, .flags = CO.priv_execute, .options = 0 });
+                // initdb's GRANT EXECUTE ... TO pg_monitor, until the ACL
+                // is first changed (the change stores it as a row).
+                if (CO.monitorRoutine(oid)) graph.add(.{ .grantor = graph.owner, .grantee = CO.role_pg_monitor, .flags = CO.priv_execute, .options = 0 });
+            }
             return graph;
         }
 

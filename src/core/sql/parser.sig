@@ -9705,7 +9705,8 @@ pub fn Parser(comptime config: types.Config) type {
                 if (types.same(name, "generate_series") or types.same(name, "unnest") or types.same(name, "generate_subscripts") or
                     types.same(name, "regexp_matches") or types.same(name, "regexp_split_to_table") or types.same(name, "jsonb_path_query") or
                     types.same(name, "_pg_expandarray") or types.same(name, "aclexplode") or @import("json_sets.sig").lookup(name) != null or
-                    types.same(name, "pg_snapshot_xip") or types.same(name, "txid_snapshot_xip") or types.same(name, "pg_listening_channels")) return true;
+                    types.same(name, "pg_snapshot_xip") or types.same(name, "txid_snapshot_xip") or types.same(name, "pg_listening_channels") or
+                    types.same(name, "pg_tablespace_databases")) return true;
             }
             return false;
         }

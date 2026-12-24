@@ -534,6 +534,35 @@ fn fileTransfers() !void {
     try file_db.execute("SELECT COUNT(*) FROM pg_largeobject_metadata WHERE oid=56001", &result);
     try expect(result.row(0)[0].integer == 0);
     try expect(FileFixture.opens == FileFixture.closes);
+    try readFiles(&result);
+}
+
+/// pg_read_file / pg_read_binary_file through the same streams (genfile.c;
+/// round 19, types lane; misc_functions.sql): an offset from the start or
+/// the end, missing_ok, the negative length check before any open, EXECUTE
+/// (PUBLIC revoked) and the path rules without pg_read_server_files.
+fn readFiles(result: *DB.Result) !void {
+    try file_db.execute("SELECT pg_read_binary_file('source', 3, 5), pg_read_binary_file('source', -10, 4)", result);
+    try expect(std.mem.eql(u8, result.row(0)[0].bytea.slice(), FileFixture.input[3..8]));
+    try expect(std.mem.eql(u8, result.row(0)[1].bytea.slice(), FileFixture.input[2991..2995]));
+    try file_db.execute("SELECT length(pg_read_binary_file('source', 2990, 100)), pg_read_file('absent', true) IS NULL, pg_read_binary_file('absent', 0, 4, true) IS NULL", result);
+    try expect(result.row(0)[0].integer == 11 and result.row(0)[1].boolean and result.row(0)[2].boolean);
+    if (file_db.execute("SELECT pg_read_file('absent')", result)) |_| return error.MissingFileRead else |err| try expect(err == error.UndefinedFile);
+    const before = FileFixture.opens;
+    if (file_db.execute("SELECT pg_read_file('absent', 0, -1)", result)) |_| return error.NegativeLengthRead else |err| try expect(err == error.InvalidParameterValue);
+    if (file_db.execute("SELECT pg_read_binary_file('absent', 0, -1, true)", result)) |_| return error.NegativeLengthRead else |err| try expect(err == error.InvalidParameterValue);
+    try file_db.execute("SET ROLE file_reader", result);
+    if (file_db.execute("SELECT pg_read_binary_file('source')", result)) |_| return error.UnprivilegedFileRead else |err| try expect(err == error.InsufficientPrivilege);
+    try file_db.execute("RESET ROLE", result);
+    try file_db.execute("GRANT EXECUTE ON FUNCTION pg_read_binary_file(text, bigint, bigint) TO file_reader", result);
+    try file_db.execute("SET ROLE file_reader", result);
+    if (file_db.execute("SELECT pg_read_binary_file('/source', 0, 1)", result)) |_| return error.AbsolutePathRead else |err| try expect(err == error.InsufficientPrivilege);
+    if (file_db.execute("SELECT pg_read_binary_file('a/../../source', 0, 1)", result)) |_| return error.ParentPathRead else |err| try expect(err == error.InsufficientPrivilege);
+    try file_db.execute("SELECT length(pg_read_binary_file('source', 0, 1))", result);
+    try expect(result.row(0)[0].integer == 1);
+    try file_db.execute("RESET ROLE", result);
+    try expect(FileFixture.opens == before + 1);
+    try expect(FileFixture.opens == FileFixture.closes);
 }
 
 var grant_db: DB = .{};

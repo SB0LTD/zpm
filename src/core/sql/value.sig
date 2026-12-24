@@ -630,7 +630,22 @@ pub const SessionCall = enum { current_setting, set_config, advisory_lock, advis
     // columns listed in `out`; 2: values only of the columns listed in
     // `out` (a family member described in its root's column order).
     // `out` lists column numbers of `x` as u16 little-endian (`len` bytes).
-    row_description };
+    row_description,
+    // pg_tablespace_databases (round 19, types lane): the OID of the
+    // pg_database entry at index `x` (`a`: the session's database name);
+    // integer -1 for an index with no visible entry, null_value past the
+    // last index.
+    tablespace_database,
+    // EXECUTE on restricted built-in routine `x` (`a`: its name) for the
+    // current role: 42501 "permission denied for function" when not held
+    // (round 19, types lane).
+    builtin_execute,
+    // pg_read_file / pg_read_binary_file (genfile.c; round 19, types
+    // lane): file `a` from byte `x` (negative: from its end) for `y` bytes
+    // (negative: to its end) into `out`; flags 1 missing_ok (null_value
+    // for a missing file). The Database checks the path for roles without
+    // pg_read_server_files and reads through its server file streams.
+    read_server_file };
 
 /// regprocin (`strict`) / to_regproc: `-` and digits are an OID as
 /// parseDashOrOid reads them (oidin's errors; NULL for to_regproc), any

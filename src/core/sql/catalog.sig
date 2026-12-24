@@ -1147,7 +1147,30 @@ pub const builtin_callbacks = [_]BuiltinCallback{
     .{ .oid = 3459, .name = "lo_get", .args = &.{ 26, 20, 23 }, .result = 17, .volatility = 'v', .source = "be_lo_get_fragment" },
     .{ .oid = 6177, .name = "date_bin", .args = &.{ 1186, 1114, 1114 }, .result = 1114, .source = "timestamp_bin" },
     .{ .oid = 6178, .name = "date_bin", .args = &.{ 1186, 1184, 1184 }, .result = 1184, .source = "timestamptz_bin" },
-} ++ psql_described_callbacks ++ overlap_callbacks ++ wave7_callbacks ++ aggregate_support_callbacks ++ operator_support_callbacks ++ btree_support_callbacks ++ foreign_key_trigger_callbacks ++ index_support_callbacks;
+} ++ monitor_callbacks ++ psql_described_callbacks ++ overlap_callbacks ++ wave7_callbacks ++ aggregate_support_callbacks ++ operator_support_callbacks ++ btree_support_callbacks ++ foreign_key_trigger_callbacks ++ index_support_callbacks;
+
+/// Server-file built-ins PUBLIC may not execute and pg_monitor may
+/// (catalog_objects.monitorRoutine; system_functions.sql). Round 19,
+/// types lane: PostgreSQL 18.7's OIDs and signatures.
+const monitor_callbacks = [_]BuiltinCallback{
+    .{ .oid = 3800, .name = "pg_current_logfile", .args = &.{}, .result = 25, .volatility = 'v', .strict = false, .owner_execute_only = true },
+    .{ .oid = 3801, .name = "pg_current_logfile", .args = &.{25}, .result = 25, .volatility = 'v', .strict = false, .source = "pg_current_logfile_1arg", .owner_execute_only = true },
+    .{ .oid = 5031, .name = "pg_ls_archive_statusdir", .args = &.{}, .outs = &.{ 25, 20, 1184 }, .names = &.{ "name", "size", "modification" }, .result = 2249, .volatility = 'v', .retset = true, .owner_execute_only = true },
+    .{ .oid = 6400, .name = "pg_ls_summariesdir", .args = &.{}, .outs = &.{ 25, 20, 1184 }, .names = &.{ "name", "size", "modification" }, .result = 2249, .volatility = 'v', .retset = true, .owner_execute_only = true },
+    .{ .oid = 6270, .name = "pg_ls_logicalsnapdir", .args = &.{}, .outs = &.{ 25, 20, 1184 }, .names = &.{ "name", "size", "modification" }, .result = 2249, .volatility = 'v', .retset = true, .owner_execute_only = true },
+    .{ .oid = 6271, .name = "pg_ls_logicalmapdir", .args = &.{}, .outs = &.{ 25, 20, 1184 }, .names = &.{ "name", "size", "modification" }, .result = 2249, .volatility = 'v', .retset = true, .owner_execute_only = true },
+    .{ .oid = 6272, .name = "pg_ls_replslotdir", .args = &.{25}, .outs = &.{ 25, 20, 1184 }, .names = &.{ "slot_name", "name", "size", "modification" }, .result = 2249, .volatility = 'v', .retset = true, .owner_execute_only = true },
+    // pg_read_file / pg_read_binary_file: PUBLIC may not execute them
+    // (catalog_objects.readFileRoutine).
+    .{ .oid = 2624, .name = "pg_read_file", .args = &.{ 25, 20, 20 }, .result = 25, .volatility = 'v', .source = "pg_read_file_off_len", .owner_execute_only = true },
+    .{ .oid = 3293, .name = "pg_read_file", .args = &.{ 25, 20, 20, 16 }, .result = 25, .volatility = 'v', .source = "pg_read_file_off_len_missing", .owner_execute_only = true },
+    .{ .oid = 3826, .name = "pg_read_file", .args = &.{25}, .result = 25, .volatility = 'v', .source = "pg_read_file_all", .owner_execute_only = true },
+    .{ .oid = 6208, .name = "pg_read_file", .args = &.{ 25, 16 }, .result = 25, .volatility = 'v', .source = "pg_read_file_all_missing", .owner_execute_only = true },
+    .{ .oid = 3827, .name = "pg_read_binary_file", .args = &.{ 25, 20, 20 }, .result = 17, .volatility = 'v', .source = "pg_read_binary_file_off_len", .owner_execute_only = true },
+    .{ .oid = 3295, .name = "pg_read_binary_file", .args = &.{ 25, 20, 20, 16 }, .result = 17, .volatility = 'v', .source = "pg_read_binary_file_off_len_missing", .owner_execute_only = true },
+    .{ .oid = 3828, .name = "pg_read_binary_file", .args = &.{25}, .result = 17, .volatility = 'v', .source = "pg_read_binary_file_all", .owner_execute_only = true },
+    .{ .oid = 6209, .name = "pg_read_binary_file", .args = &.{ 25, 16 }, .result = 17, .volatility = 'v', .source = "pg_read_binary_file_all_missing", .owner_execute_only = true },
+};
 
 /// The trigger functions of foreign keys' internal triggers (pg_trigger
 /// tgfoid; round 13, ddl lane). Catalog rows only: the engine checks
