@@ -653,6 +653,32 @@ fn queryLane17() !void {
     try db.execute("DROP TABLE xx1", &result);
 }
 
+// SQL/JSON constructors and IS JSON in views (sqljson.sql \sv): the
+// deparser prints PostgreSQL's get_json_constructor / JsonIsPredicate text,
+// JSON_ARRAY(query) as the sub-select transformJsonArrayQueryConstructor
+// builds. Views one at a time (the database has few free table slots).
+fn viewsLane18() !void {
+    const cases = [_]struct { create: []const u8, text: []const u8 }{
+        .{ .create = "CREATE VIEW jv18 AS SELECT JSON_OBJECT('foo' : '1' FORMAT JSON, 'bar' : 'baz' RETURNING json)",
+            .text = " SELECT JSON_OBJECT('foo' : '1'::text FORMAT JSON, 'bar' : 'baz'::text RETURNING json) AS \"json_object\";" },
+        .{ .create = "CREATE VIEW jv18 AS SELECT JSON_ARRAY('1' FORMAT JSON, 2 RETURNING json)",
+            .text = " SELECT JSON_ARRAY('1'::text FORMAT JSON, 2 RETURNING json) AS \"json_array\";" },
+        .{ .create = "CREATE VIEW jv18 AS SELECT JSON_OBJECTAGG(i: ('111' || i)::bytea FORMAT JSON WITH UNIQUE RETURNING text) FILTER (WHERE i > 3) FROM generate_series(1,5) i",
+            .text = " SELECT JSON_OBJECTAGG(i : ('111'::text || i)::bytea FORMAT JSON WITH UNIQUE KEYS RETURNING text) FILTER (WHERE i > 3) AS \"json_objectagg\"\n   FROM generate_series(1, 5) i(i);" },
+        .{ .create = "CREATE VIEW jv18 AS SELECT JSON_ARRAYAGG(('111' || i)::bytea FORMAT JSON NULL ON NULL RETURNING text) FILTER (WHERE i > 3) FROM generate_series(1,5) i",
+            .text = " SELECT JSON_ARRAYAGG(('111'::text || i)::bytea FORMAT JSON NULL ON NULL RETURNING text) FILTER (WHERE i > 3) AS \"json_arrayagg\"\n   FROM generate_series(1, 5) i(i);" },
+        .{ .create = "CREATE VIEW jv18 AS SELECT JSON_ARRAY(SELECT i FROM (VALUES (1), (2), (NULL), (4)) foo(i) RETURNING jsonb)",
+            .text = " SELECT ( SELECT JSON_ARRAYAGG(q.a RETURNING jsonb) AS \"json_arrayagg\"\n           FROM ( SELECT foo.i\n                   FROM ( VALUES (1), (2), (NULL::integer), (4)) foo(i)) q(a)) AS \"json_array\";" },
+        .{ .create = "CREATE VIEW jv18 AS SELECT '1' IS JSON AS \"any\", ('1' || i) IS JSON SCALAR AS \"scalar\", '[]' IS NOT JSON ARRAY AS \"array\", '{}' IS JSON OBJECT WITH UNIQUE AS \"object\" FROM generate_series(1, 3) i",
+            .text = " SELECT '1'::text IS JSON AS \"any\",\n    ('1'::text || i) IS JSON SCALAR AS scalar,\n    NOT '[]'::text IS JSON ARRAY AS \"array\",\n    '{}'::text IS JSON OBJECT WITH UNIQUE KEYS AS object\n   FROM generate_series(1, 3) i(i);" },
+    };
+    for (cases) |case| {
+        try db.execute(case.create, &result);
+        try rows("SELECT pg_get_viewdef('jv18', true)", &.{case.text});
+        try db.execute("DROP VIEW jv18", &result);
+    }
+}
+
 pub fn main() !void {
     db.session.clock = &fixedClock;
     try grouping();
@@ -677,5 +703,6 @@ pub fn main() !void {
     try mergeSubPartitions();
     try mergeReturningCells();
     try mergeReturningSubqueries();
+    try viewsLane18();
     std.debug.print("{{\"suite\":\"query-lane\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }
