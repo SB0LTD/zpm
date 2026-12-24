@@ -34156,9 +34156,22 @@ pub fn Database(comptime config: Config) type {
                 created.oid = change_log.first_oid + self.oid_counter;
                 self.oid_counter += 1;
             };
-            if (create.plan != ast.none) return self.fillFromPlan(slot, index, source, create.plan, snap);
-            return 0;
+            if (create.plan == ast.none) return 0;
+            // CREATE MATERIALIZED VIEW runs its query under RestrictSearchPath
+            // (ExecCreateTableAs, PostgreSQL 17+); CREATE TABLE AS does not.
+            if (table.relkind == 'm') {
+                const state = self.sessionState();
+                const saved_path = state.values.search_path;
+                defer state.values.search_path = saved_path;
+                try state.values.search_path.set(restricted_search_path);
+                return self.fillFromPlan(slot, index, source, create.plan, snap);
+            }
+            return self.fillFromPlan(slot, index, source, create.plan, snap);
         }
+
+        /// RestrictSearchPath: the search_path of maintenance operations
+        /// running user code (materialized view population and refresh).
+        const restricted_search_path = "pg_catalog, pg_temp";
 
         /// check_default_partition_contents for CREATE TABLE ... PARTITION
         /// OF: no row of the parent's DEFAULT partition (or its own
@@ -34331,7 +34344,12 @@ pub fn Database(comptime config: Config) type {
             const saved_restricted = self.security_restricted;
             self.session.role = self.catalog_objects.owner(self.tables[index].oid, snap);
             self.security_restricted = true;
+            // ... with RestrictSearchPath (PostgreSQL 17+).
+            const state = self.sessionState();
+            const saved_path = state.values.search_path;
+            try state.values.search_path.set(restricted_search_path);
             const filled = self.fillFromPlan(slot, index, source, refresh.plan, snap);
+            state.values.search_path = saved_path;
             self.session.role = saved_role;
             self.security_restricted = saved_restricted;
             const count = try filled;
