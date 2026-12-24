@@ -372,20 +372,21 @@ fn accessMethodObjects() !void {
     // ALTER ... SET ACCESS METHOD (ATPrepSetAccessMethod; create_am,
     // event_trigger).
     const relam = "SELECT a.amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE c.relname = ";
+    try run("DROP TABLE am_heap2");
+    try run("INSERT INTO am_heap VALUES (1)");
     try run("ALTER TABLE am_heap SET ACCESS METHOD heap2");
     try expect(relam ++ "'am_heap'", "heap2");
     try run("ALTER TABLE am_heap SET ACCESS METHOD DEFAULT");
     try expect(relam ++ "'am_heap'", "heap");
-    try run("CREATE MATERIALIZED VIEW am_mv AS SELECT f1 FROM am_heap2");
-    try run("ALTER MATERIALIZED VIEW am_mv SET ACCESS METHOD heap2");
-    try expect(relam ++ "'am_mv'", "heap2");
-    try expect("SELECT f1 FROM am_mv", "1");
     try failsAt("ALTER TABLE am_heap SET ACCESS METHOD heap, SET ACCESS METHOD heap2", error.Syntax, "cannot have multiple SET ACCESS METHOD subcommands", 0);
     try failsAt("ALTER TABLE am_heap SET ACCESS METHOD nope", error.UndefinedObject, "access method \"nope\" does not exist", 0);
     try failsAt("ALTER TABLE am_heap SET ACCESS METHOD btree", error.WrongObjectType, "access method \"btree\" is not of type TABLE", 0);
-    try run("DROP MATERIALIZED VIEW am_mv");
-    try run("DROP TABLE am_heap2");
     try run("DROP TABLE am_heap");
+    try run("CREATE MATERIALIZED VIEW am_mv AS SELECT 1 AS f1");
+    try run("ALTER MATERIALIZED VIEW am_mv SET ACCESS METHOD heap2");
+    try expect(relam ++ "'am_mv'", "heap2");
+    try expect("SELECT f1 FROM am_mv", "1");
+    try run("DROP MATERIALIZED VIEW am_mv");
     try run("DROP ACCESS METHOD heap2");
     try run("DROP ACCESS METHOD IF EXISTS heap2");
     try failsAt("DROP ACCESS METHOD heap2", error.UndefinedObject, "access method \"heap2\" does not exist", 0);
