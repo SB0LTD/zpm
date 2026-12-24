@@ -53919,7 +53919,10 @@ pub fn Database(comptime config: Config) type {
                 if (range.len == 0) continue;
                 for (names) |name| if (sameIdent(text, range, name)) return;
             }
-            for (q.targets[0..q.count]) |item_target| try self.substituteViewAt(text, view, shape, names, item_target.expr, true);
+            if (q.values != ast.none) {
+                var row = q.values;
+                while (row != ast.none) : (row = pool.nodes[row].next) try self.substituteViewAt(text, view, shape, names, row, true);
+            } else for (q.targets[0..q.count]) |item_target| try self.substituteViewAt(text, view, shape, names, item_target.expr, true);
             for (q.items[0..q.item_count]) |*item| {
                 try self.substituteViewAt(text, view, shape, names, item.on, true);
                 if (item.query != ast.none and item.query < pool.query_len) try self.substituteViewBlock(text, view, shape, names, item.query, depth + 1);
@@ -54118,7 +54121,12 @@ pub fn Database(comptime config: Config) type {
             if (depth == config.subqueries) return error.StackDepthExceeded;
             const pool = self.workspace.pool();
             const q = &pool.queries[root];
-            for (q.targets[0..q.count]) |*item_target| {
+            // A VALUES block has no select list (its `count` is its width):
+            // its rows hold the expressions.
+            if (q.values != ast.none) {
+                var row = q.values;
+                while (row != ast.none) : (row = pool.nodes[row].next) try self.substituteImages(text, view, shape, list, row, null, depth);
+            } else for (q.targets[0..q.count]) |*item_target| {
                 if (item_target.star) continue;
                 try self.substituteImages(text, view, shape, list, item_target.expr, if (item_target.alias == null) &item_target.alias else null, depth);
             }

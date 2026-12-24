@@ -999,6 +999,18 @@ fn round18Views() !void {
     try expect("UPDATE r18_v2 SET bbb = 'x' WHERE aaa = 4 RETURNING old.*, new.*", "4|R4|Const1|Const2|4|x|Const1|Const2");
     try expect("INSERT INTO r18_v2 (aaa) VALUES (6) RETURNING old.*, new.*", "NULL|NULL|NULL|NULL|6|Unspecified|Const1|Const2");
     try expect("DELETE FROM r18_v2 WHERE aaa = 6 RETURNING old, new, new.c2", "(6,Unspecified,Const1,Const2)|NULL|NULL");
+    // A VALUES derived table in a RETURNING sub-select: its block has no
+    // select list (the view rewrite walks its rows; this crashed the
+    // server in the round 18 merge). PostgreSQL returns the NOT MATCHED BY
+    // SOURCE row first (its join order); RamSQL returns it last.
+    try expect("MERGE INTO r18_v2 t USING (VALUES (4, 'r4'), (5, 'r5'), (6, 'r6')) AS v(a, b) ON aaa = v.a WHEN MATCHED AND aaa = 4 THEN DELETE " ++
+        "WHEN MATCHED THEN UPDATE SET bbb = v.b WHEN NOT MATCHED THEN INSERT (aaa) VALUES (v.a) WHEN NOT MATCHED BY SOURCE THEN UPDATE SET bbb = 'Not matched by source' " ++
+        "RETURNING merge_action(), v.*, old, (SELECT new FROM (VALUES ((SELECT new)))), t.*",
+        "DELETE|4|r4|(4,x,Const1,Const2)|NULL|4|x|Const1|Const2;" ++
+        "UPDATE|5|r5|(5,Unspecified,Const1,Const2)|(5,r5,Const1,Const2)|5|r5|Const1|Const2;" ++
+        "INSERT|6|r6|NULL|(6,Unspecified,Const1,Const2)|6|Unspecified|Const1|Const2;" ++
+        "UPDATE|NULL|NULL|(1,\"Row 1\",Const1,Const2)|(1,\"Not matched by source\",Const1,Const2)|1|Not matched by source|Const1|Const2");
+    try run("UPDATE r18_b SET b = 'Row 1' WHERE a = 1");
     // An INSTEAD OF trigger view: NEW is the row the trigger returned.
     try run("CREATE VIEW r18_tv AS SELECT a, b FROM r18_b");
     try run("CREATE FUNCTION r18_trg() RETURNS trigger AS $$ BEGIN UPDATE r18_b SET b = NEW.b WHERE a = OLD.a; NEW.b := 'T ' || NEW.b; RETURN NEW; END $$ LANGUAGE plpgsql");
