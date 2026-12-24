@@ -2308,6 +2308,9 @@ pub fn Database(comptime config: Config) type {
             // recursion (42P17) is found first.
             var denied_slot: ?usize = null;
             var length: usize = 0;
+            // Bytes merged policy WHEREs appended (secureItem's merge): a
+            // statement expanded by those alone stays a simple SELECT.
+            var merged_bytes: usize = 0;
             // REFRESH MATERIALIZED VIEW reads the stored query the same way.
             if (bound_statement.* == .refresh_view) {
                 const refresh = &bound_statement.refresh_view;
@@ -2417,7 +2420,17 @@ pub fn Database(comptime config: Config) type {
                             }
                         }
                         const first_secured = pool.query_len;
-                        const secured = try secureItem(db, workspace, &length, source, item_role, session.row_security, found, item.only, own, &denied_slot, snap);
+                        // A lone plain item of a block without WHERE takes
+                        // its policies as that WHERE (secureItem). A WHERE
+                        // that reads no column (nor a subquery) leaks no row
+                        // data: PostgreSQL runs it first (contain_leaked_vars
+                        // is false), then the policies.
+                        const leakproof_where = q.where == ast.none or (!containsKind(pool, q.where, .column) and !whereHasSubquery(pool, q.where));
+                        const merge = q.item_count == 1 and leakproof_where and item.alias == null and item.column_aliases == ast.none and
+                            item.sample_method == 0 and q.lock.strength == .none and !locked;
+                        var merged = false;
+                        const merge_base = if (length == 0) source.len else length;
+                        const secured = try secureItem(db, workspace, &length, source, item_role, session.row_security, found, item.only, own, &denied_slot, merge, &merged, snap);
                         if (secured != ast.none) {
                             const oid = tables[found.slot].oid;
                             var ancestor: u16 = @intCast(block);
@@ -2425,6 +2438,24 @@ pub fn Database(comptime config: Config) type {
                                 if (policy_origins[ancestor] != oid) continue;
                                 if (session.report) |report| _ = report.begin(error.InvalidObjectDefinition).message("infinite recursion detected in policy for relation \"{s}\"", .{tables[found.slot].name.slice()});
                                 return error.InvalidObjectDefinition;
+                            }
+                            if (merged) {
+                                // The policies' queries read with the role
+                                // they apply for, under this block.
+                                for (policy_tracked..pool.query_len) |untracked| {
+                                    policy_origins[untracked] = 0;
+                                    policy_parents[untracked] = ast.none;
+                                    block_roles[untracked] = 0;
+                                }
+                                policy_tracked = pool.query_len;
+                                for (first_secured..pool.query_len) |introduced| {
+                                    policy_origins[introduced] = oid;
+                                    policy_parents[introduced] = @intCast(block);
+                                    block_roles[introduced] = item_role;
+                                }
+                                q.where = if (q.where == ast.none) secured else try pool.add(.{ .kind = .and_op, .a = q.where, .b = secured });
+                                merged_bytes += length - merge_base;
+                                continue;
                             }
                             // The wrapper reads the table itself; the
                             // policy expressions' queries come after it.
@@ -2547,7 +2578,10 @@ pub fn Database(comptime config: Config) type {
                 bound_statement.* = .{ .query = top };
             }
             if (length == 0) return source;
-            if (bound_statement.* == .select) {
+            // Only merged policy WHEREs (no subquery, aggregate or other
+            // general-engine form among them): still a simple SELECT.
+            const merged_only = merged_bytes != 0 and length == source.len + merged_bytes and !pool.complex;
+            if (bound_statement.* == .select and !merged_only) {
                 const top = bound_statement.select;
                 bound_statement.* = .{ .query = top };
             }
@@ -24611,7 +24645,7 @@ pub fn Database(comptime config: Config) type {
         /// names (not one a view or an expansion introduced: those run with
         /// the view owner's rights, the bootstrap superuser). Returns the
         /// derived query replacing it under row security, or none.
-        fn secureItem(db: *const Self, workspace: *Workspace, length: *usize, source: []const u8, role: u32, row_security: bool, found: K.Found, only: bool, columns: bool, denied_slot: *?usize, snap: Snapshot) Error!u16 {
+        fn secureItem(db: *const Self, workspace: *Workspace, length: *usize, source: []const u8, role: u32, row_security: bool, found: K.Found, only: bool, columns: bool, denied_slot: *?usize, merge: bool, merged: *bool, snap: Snapshot) Error!u16 {
             if (found.kind == 'S') {
                 // SELECT on the sequence (privileges lane).
                 if (db.sequencePrivileges(found.slot, role, snap) & CO.priv_select == 0) return db.denied("permission denied for sequence {s}", .{db.seqs[found.slot].name.slice()});
@@ -24641,6 +24675,18 @@ pub fn Database(comptime config: Config) type {
             // A family read through the named table: its policies filter
             // every member's rows (the expansion reads the members).
             const family = !only and (table.relkind == 'p' or db.hasChildren(table.oid, snap));
+            // The only item of a block with no WHERE of its own (or one
+            // that reads no column): the policies become (join) that WHERE
+            // (the planner pulls the security subquery up; no leaky user
+            // qual to order around them), so the
+            // block stays a simple scan of the table (a cursor over it is
+            // simply updatable). Policy quals need no SELECT: only with
+            // the table's own SELECT, whose column reads they cannot fail.
+            if (merge and !family and table.relkind == 'r' and db.catalog_objects.tablePrivileges(role, table.oid, CO.priv_select, snap)) {
+                try db.catalog_objects.securityText(role, table.oid, .select, false, snap, &workspace.expansion, length);
+                merged.* = true;
+                return P.parseExpressionAt(workspace.expansion[0..length.*], start, length.*, workspace.pool());
+            }
             // A family's rows carry their member's tableoid as a hidden
             // last column (FromItem.family's form).
             try text.add(if (family) "SELECT *, tableoid FROM " else "SELECT * FROM ONLY ");
@@ -25534,6 +25580,15 @@ pub fn Database(comptime config: Config) type {
                             break :blk null;
                         },
                         .name => |name| blk: {
+                            // A schema-qualified or quoted name: regtypein's
+                            // type (namedTypeOid), not a search-path name.
+                            if (std.mem.indexOfAny(u8, name, ".\"") != null) {
+                                const oid = (try self.namedTypeOid(std.mem.trim(u8, name, " \t\r\n"))) orelse break :blk null;
+                                for ([_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type, .base_type }) |kind| {
+                                    if (self.catalog_objects.byOid(kind, oid, snap)) |index| break :blk index;
+                                }
+                                break :blk null;
+                            }
                             var path: [routine_path_capacity]u32 = undefined;
                             const count = self.routinePath(snap, &path);
                             for (path[0..count]) |namespace| for ([_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type, .base_type }) |kind| {
@@ -35174,7 +35229,7 @@ pub fn Database(comptime config: Config) type {
         /// findDependentObjects visits each object once.
         fn dropTableIn(self: *Self, slot: u16, index: usize, cascade: bool, snap: Snapshot, chain: ?*const DropChain) Error!usize {
             var link: DropChain = .{ .index = index, .outer = chain, .planned = if (chain) |outer| outer.planned else false };
-            try self.checkNotInUse(index, "DROP TABLE");
+            try self.checkNotInUse(index, "DROP TABLE", snap);
             try checkPendingLatePrimary(&self.tables[index]);
             try self.fenceBankPlacement(slot, false);
             try self.lockTable(slot, index, .access_exclusive);
@@ -35313,7 +35368,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         noinline fn truncateTables(self: *Self, slot: u16, truncate: *const B.Truncate, snap: Snapshot) Error!void {
-            for (truncate.tables[0..truncate.count]) |index| try self.checkNotInUse(index, "TRUNCATE");
+            for (truncate.tables[0..truncate.count]) |index| try self.checkNotInUse(index, "TRUNCATE", snap);
             for (truncate.tables[0..truncate.count]) |index| try self.lockTable(slot, index, .access_exclusive);
             var current = snap;
             current.csn = self.csn;
@@ -35367,7 +35422,7 @@ pub fn Database(comptime config: Config) type {
             // bank-aware copy and a record of the destination slot) and says so.
             if (S.heterogeneousBanks(self.tables[0..])) return self.raiseWith(error.UnsupportedStatement)
                 .message("ALTER TABLE is not supported while integral version banks are configured", .{}).raise();
-            if (alter.command != .create_view) try self.checkNotInUse(alter.table, if (alter.command == .create_index) "CREATE INDEX" else "ALTER TABLE");
+            if (alter.command != .create_view) try self.checkNotInUse(alter.table, if (alter.command == .create_index) "CREATE INDEX" else "ALTER TABLE", snap);
             const source = &self.tables[alter.table];
             try checkPendingLatePrimary(source);
             if (alter.command == .alter_table) try self.tableRewriteEvent(slot, alter, source, snap);
@@ -56418,7 +56473,7 @@ pub fn Database(comptime config: Config) type {
         /// DDL on a table a suspended statement uses (55006, PostgreSQL's
         /// "cannot DROP TABLE ... because it is being used by active
         /// queries in this session").
-        fn checkNotInUse(self: *Self, index: usize, verb: []const u8) Error!void {
+        fn checkNotInUse(self: *Self, index: usize, verb: []const u8, snap: Snapshot) Error!void {
             if (index >= config.tables) return;
             // An open streamed cursor of this session reads it (another
             // session's waits for the table lock its transaction holds).
@@ -56427,13 +56482,61 @@ pub fn Database(comptime config: Config) type {
             // An open cursor keeping its rows still holds its scan of the
             // table (the portal's executor state keeps the relation
             // referenced until CLOSE); a held cursor whose transaction
-            // committed was materialized and holds none.
+            // committed was materialized and holds none. One that is not a
+            // simply updatable scan names the relations it reads in its
+            // query (a join, system columns, a routine's cursor).
             for (self.cursors.slots[0..self.cursors.slot_end]) |*cursor| {
-                const scanned = cursor.table orelse continue;
-                if (cursor.used and !cursor.committed and cursor.session == session_id and scanned == index) return self.inUse(index, verb);
+                if (!cursor.used or cursor.committed or cursor.session != session_id) continue;
+                if (cursor.table) |scanned| {
+                    if (scanned == index) return self.inUse(index, verb);
+                    continue;
+                }
+                if (self.cursorReads(cursor, index, snap)) return self.inUse(index, verb);
             }
             if (self.nested_depth == 0) return;
             if (self.nested_use[index / 64] & (@as(u64, 1) << @intCast(index % 64)) != 0) return self.inUse(index, verb);
+        }
+
+        /// Whether an open cursor's query names table `index` as a FROM
+        /// item: its DECLARE text (or a routine cursor's query) parsed
+        /// again into the pool's free end, off every read path (DDL only).
+        fn cursorReads(self: *Self, cursor: anytype, index: usize, snap: Snapshot) bool {
+            const declared = self.cursors.value_backing[cursor.value_base + cursor.statement_offset ..][0..cursor.statement_len];
+            var end = declared.len;
+            while (end != 0 and (declared[end - 1] == ';' or std.ascii.isWhitespace(declared[end - 1]))) end -= 1;
+            var probe = R.Cursor.init(declared[0..end], 0) catch return false;
+            var start: usize = 0;
+            if (probe.is("declare")) {
+                // DECLARE name [options] CURSOR [WITH[OUT] HOLD] FOR query.
+                while (true) {
+                    if (probe.atEnd()) return false;
+                    if (probe.is("for")) {
+                        probe.advance() catch return false;
+                        start = probe.current.start;
+                        break;
+                    }
+                    probe.advance() catch return false;
+                }
+            }
+            const pool = self.workspace.pool();
+            const mark = markPool(pool);
+            defer resetPool(pool, mark);
+            _ = P.parseQueryAt(declared[0..end], start, end, pool) catch return false;
+            const wanted = self.tables[index].name.slice();
+            for (pool.queries[mark.query_len..pool.query_len]) |*query| {
+                for (query.items[0..query.item_count]) |*item| {
+                    if (item.query != ast.none or item.name.len == 0) continue;
+                    const name = identName(declared, item.name);
+                    if (!types.same(name.slice(), wanted)) continue;
+                    const namespace = if (item.schema) |schema| blk: {
+                        const schema_name = identName(declared, schema);
+                        break :blk (self.tempQualifier(schema_name.slice()) catch null) orelse namespaceFor(&self.catalog, schema_name.slice(), snap);
+                    } else self.pathRelation(self.session.role, name.slice(), snap) catch null;
+                    const found = self.catalog.findIn(namespace orelse continue, name.slice(), snap) orelse continue;
+                    if (found.kind != 'S' and found.slot == index) return true;
+                }
+            }
+            return false;
         }
 
         /// CheckTableNotInUse's words (55006).

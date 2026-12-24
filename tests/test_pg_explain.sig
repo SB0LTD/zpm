@@ -133,8 +133,9 @@ pub fn main() !void {
     try admin.execute("GRANT SELECT ON explain_test TO explainer", &result);
     try admin.execute("ALTER TABLE explain_test ENABLE ROW LEVEL SECURITY", &result);
     try admin.execute("CREATE POLICY explain_visible ON explain_test USING (id > 1)", &result);
+    // The policies are the lone table's WHERE (no wrapper): a table scan.
     try report(reader, "EXPLAIN (FORMAT JSON, ANALYZE) SELECT id FROM explain_test",
-        "[{\"Plan\":{\"Node Type\":\"Query Plan\",\"Actual Rows\":2,\"Actual Loops\":1}}]");
+        "[{\"Plan\":{\"Node Type\":\"Table Scan\",\"Actual Rows\":2,\"Actual Loops\":1}}]");
 
     var control: Raw.ExecutionControl = .{ .poll = &canceled };
     store.database.session.control = &control;
