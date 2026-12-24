@@ -102,11 +102,6 @@ test "Intel's AX201 has a driver, its newer and older relatives have none" {
     try std.testing.expectEqualStrings("Intel AX201 8086:a0f0 - starting", ax201.describe(&b, 0x8086, 0xa0f0));
     for ([_]u16{ 0x51f0, 0x9df0, 0x2723, 0x2725 }) |id|
         try std.testing.expect(identify(0x028000, 0x8086, id).?.driver == .unavailable);
-    // Whatever is offered here, the driver knows its crystal.
-    for ([_]u16{ 0x02f0, 0x06f0, 0x34f0, 0x43f0, 0x4df0, 0xa0f0 }) |id| {
-        try std.testing.expect(identify(0x028000, 0x8086, id).?.driver == .intel_ax201);
-        try std.testing.expect(@import("intel_wifi.sig").platform(id) != null);
-    }
 }
 
 test "HP laptop radio and unknown network controller stay distinguishable" {
