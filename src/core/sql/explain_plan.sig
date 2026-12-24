@@ -1012,7 +1012,7 @@ pub fn Explain(comptime config: types.Config) type {
             const table = &self.tables[t];
             if (table.primary_column) |pk| if (pk == column) return true;
             for (table.indexes[0..table.index_count]) |*index| {
-                if (index.unique and index.key_count == 1 and index.keys[0] == column and index.expressions.len == 0 and index.predicate.len == 0) return true;
+                if (index.enforced() and index.key_count == 1 and index.keys[0] == column and index.expressions.len == 0 and index.predicate.len == 0) return true;
             }
             return false;
         }

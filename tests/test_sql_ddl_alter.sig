@@ -678,6 +678,20 @@ fn partitionedIndexesNested() !void {
     const tree = "SELECT c.relname, coalesce(i.inhparent::regclass::text, '') FROM pg_class c LEFT JOIN pg_inherits i ON i.inhrelid = c.oid WHERE c.relkind IN ('i', 'I') AND c.relname LIKE 'xp%' ORDER BY c.relname COLLATE \"C\"";
     try expect(tree, "xp1_a_idx|xp_a_idx;xp22_a_idx|;xp2_a_idx|xp_a_idx;xp_a_idx|");
     try expect("SELECT c.relname, i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname IN ('xp_a_idx', 'xp2_a_idx') ORDER BY 1", "xp2_a_idx|f;xp_a_idx|f");
+    // ATTACH PARTITION takes no invalid index: a new one goes to every
+    // level below (parted_inval_tab, round 20).
+    reset();
+    try run("CREATE TABLE pi (a int) PARTITION BY RANGE (a)");
+    try run("CREATE INDEX pi_idx ON pi (a)");
+    try run("CREATE TABLE pi_1 (a int) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE pi_1_1 PARTITION OF pi_1 FOR VALUES FROM (0) TO (10)");
+    try run("CREATE TABLE pi_1_2 PARTITION OF pi_1 FOR VALUES FROM (10) TO (20)");
+    try run("CREATE INDEX pi_ixd_1 ON ONLY pi_1 (a)");
+    try run("ALTER TABLE pi ATTACH PARTITION pi_1 FOR VALUES FROM (1) TO (100)");
+    const levels = "SELECT indexrelid::regclass::text, indisvalid, indrelid::regclass::text, coalesce(inhparent::regclass::text, '') FROM pg_index idx LEFT JOIN pg_inherits inh ON (idx.indexrelid = inh.inhrelid) " ++
+        "WHERE indexrelid::regclass::text LIKE 'pi%' ORDER BY indexrelid::regclass::text COLLATE \"C\"";
+    try expect(levels, "pi_1_1_a_idx|t|pi_1_1|pi_1_a_idx;pi_1_2_a_idx|t|pi_1_2|pi_1_a_idx;pi_1_a_idx|t|pi_1|pi_idx;pi_idx|t|pi|;pi_ixd_1|f|pi_1|");
+    try sameState(&.{levels});
 }
 
 /// ALTER INDEX on a temporary table's index (constraints.sql): the
@@ -2098,6 +2112,204 @@ fn round19Near() !void {
     try expect("SELECT name, default_version FROM pg_available_extensions() WHERE name = 'plpgsql'", "plpgsql|1.0");
 }
 
+/// constraints.sql / index_including.sql / alter_table.sql (round 20):
+/// EXCLUDE with expressions, a WHERE predicate, INCLUDE and USING btree;
+/// ADD COLUMN with a volatile default through an inheritance tree.
+fn round20Near() !void {
+    reset();
+    const circles = "SELECT count(*) FROM circles";
+    const definitions = "SELECT conname, pg_get_constraintdef(oid), conkey FROM pg_constraint WHERE contype = 'x' ORDER BY conname";
+    try run("CREATE TABLE circles (c1 circle, c2 text, EXCLUDE USING gist (c1 WITH &&, (c2::circle) WITH &&) WHERE (circle_center(c1) <> '(0,0)'))");
+    try run("INSERT INTO circles VALUES ('<(0,0), 5>', '<(0,0), 5>')");
+    try run("INSERT INTO circles VALUES ('<(0,0), 5>', '<(0,0), 4>')");
+    try run("INSERT INTO circles VALUES ('<(10,10), 10>', '<(0,0), 5>')");
+    try rejectsSaying("INSERT INTO circles VALUES ('<(20,20), 10>', '<(0,0), 4>')", error.ExclusionViolation, "conflicting key value violates exclusion constraint \"circles_c1_c2_excl\"",
+        "Key (c1, (c2::circle))=(<(20,20),10>, <(0,0),4>) conflicts with existing key (c1, (c2::circle))=(<(10,10),10>, <(0,0),5>).", circles, "3");
+    try run("INSERT INTO circles VALUES ('<(20,20), 10>', '<(0,0), 4>') ON CONFLICT ON CONSTRAINT circles_c1_c2_excl DO NOTHING");
+    try expect(circles, "3");
+    try rejectsSaying("INSERT INTO circles VALUES ('<(20,20), 10>', '<(0,0), 4>') ON CONFLICT ON CONSTRAINT circles_c1_c2_excl DO UPDATE SET c2 = EXCLUDED.c2", error.WrongObjectType,
+        "ON CONFLICT DO UPDATE not supported with exclusion constraints", null, circles, "3");
+    try run("INSERT INTO circles VALUES ('<(20,20), 1>', '<(0,0), 5>')");
+    try run("INSERT INTO circles VALUES ('<(20,20), 10>', '<(10,10), 5>')");
+    try rejectsSaying("ALTER TABLE circles ADD EXCLUDE USING gist (c1 WITH &&, (c2::circle) WITH &&)", error.ExclusionViolation, "could not create exclusion constraint \"circles_c1_c2_excl1\"",
+        "Key (c1, (c2::circle))=(<(0,0),5>, <(0,0),5>) conflicts with key (c1, (c2::circle))=(<(0,0),5>, <(0,0),4>).", circles, "5");
+    try run("REINDEX INDEX circles_c1_c2_excl");
+    try expect("SELECT indkey, indnatts, indnkeyatts, indisexclusion, indpred IS NOT NULL, indexprs IS NOT NULL FROM pg_index WHERE indexrelid = 'circles_c1_c2_excl'::regclass", "1 0|2|2|t|t|t");
+    try expect("SELECT conkey FROM pg_constraint WHERE conname = 'circles_c1_c2_excl'", "{1,0}");
+    // An update into the predicate is checked too.
+    try rejects("UPDATE circles SET c1 = '<(11,11), 5>' WHERE c2 = '<(0,0), 4>'", error.ExclusionViolation, circles, "5");
+    // The refused ADD EXCLUDE used an OID; the next DDL record carries it.
+    try run("CREATE TABLE circles_after (a int)");
+    try sameState(&.{ definitions, circles });
+    // Replay keeps the expression and the predicate enforced.
+    var result: DB.Result = .{};
+    try check(if (replica.execute("INSERT INTO circles VALUES ('<(20,20), 10>', '<(0,0), 4>')", &result)) |_| false else |err| err == error.ExclusionViolation);
+    try run("DROP TABLE circles");
+
+    // index_including.sql: EXCLUDE USING btree ... INCLUDE.
+    try run("CREATE TABLE tbl (c1 int, c2 int, c3 int, c4 box, EXCLUDE USING btree (c1 WITH =) INCLUDE (c3, c4))");
+    try expect("SELECT indexrelid::regclass::text, indnatts, indnkeyatts, indisunique, indisprimary, indkey, indclass FROM pg_index WHERE indrelid = 'tbl'::regclass", "tbl_c1_c3_c4_excl|3|1|f|f|1 3 4|1978");
+    try expect(definitions, "tbl_c1_c3_c4_excl|EXCLUDE USING btree (c1 WITH =) INCLUDE (c3, c4)|{1}");
+    try rejectsSaying("INSERT INTO tbl SELECT 1, 2, 3*x, box('4,4,4,4') FROM generate_series(1,10) AS x", error.ExclusionViolation,
+        "conflicting key value violates exclusion constraint \"tbl_c1_c3_c4_excl\"", "Key (c1)=(1) conflicts with existing key (c1)=(1).", "SELECT count(*) FROM tbl", "0");
+    try run("INSERT INTO tbl SELECT x, 2*x, NULL, NULL FROM generate_series(1,10) AS x");
+    try sameState(&.{definitions});
+    // Dropping an included column drops the index.
+    try run("ALTER TABLE tbl DROP COLUMN c3");
+    try expect(definitions, "");
+    try run("DROP TABLE tbl");
+
+    // alter_table.sql: anothertab's predicates survive type changes.
+    try run("CREATE TABLE anothertab (f1 int PRIMARY KEY, f3 int, f4 int, f5 int)");
+    try run("ALTER TABLE anothertab ADD EXCLUDE USING btree (f3 WITH =)");
+    try run("ALTER TABLE anothertab ADD EXCLUDE USING btree (f4 WITH =) WHERE (f4 IS NOT NULL)");
+    try run("ALTER TABLE anothertab ADD EXCLUDE USING btree (f4 WITH =) WHERE (f5 > 0)");
+    const another = "anothertab_f3_excl|EXCLUDE USING btree (f3 WITH =)|{2};anothertab_f4_excl|EXCLUDE USING btree (f4 WITH =) WHERE ((f4 IS NOT NULL))|{3};anothertab_f4_excl1|EXCLUDE USING btree (f4 WITH =) WHERE ((f5 > 0))|{3}";
+    try expect(definitions, another);
+    try run("ALTER TABLE anothertab ALTER COLUMN f3 TYPE bigint, ALTER COLUMN f4 TYPE bigint");
+    try run("ALTER TABLE anothertab ALTER COLUMN f5 TYPE bigint");
+    try expect(definitions, another);
+    try run("ALTER TABLE anothertab RENAME COLUMN f5 TO f6");
+    try expect("SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'anothertab_f4_excl1'", "EXCLUDE USING btree (f4 WITH =) WHERE ((f6 > 0))");
+    try sameState(&.{definitions});
+    // A column only the predicate reads takes the constraint with it.
+    try run("ALTER TABLE anothertab DROP COLUMN f6");
+    try expect("SELECT count(*) FROM pg_constraint WHERE conname = 'anothertab_f4_excl1'", "0");
+    try run("DROP TABLE anothertab");
+    try run("CREATE TABLE ataddindex (f1 varchar(10))");
+    try run("INSERT INTO ataddindex (f1) VALUES ('foo'), ('a')");
+    try run("ALTER TABLE ataddindex ALTER f1 SET DATA TYPE text, ADD EXCLUDE ((f1 LIKE 'a') WITH =)");
+    try expect("SELECT pg_get_indexdef('ataddindex_expr_excl'::regclass), pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'ataddindex_expr_excl'",
+        "CREATE INDEX ataddindex_expr_excl ON public.ataddindex USING btree (((f1 ~~ 'a'::text)))|EXCLUDE USING btree (((f1 ~~ 'a'::text)) WITH =)");
+    try rejects("INSERT INTO ataddindex VALUES ('bar')", error.ExclusionViolation, "SELECT count(*) FROM ataddindex", "2");
+    try sameState(&.{definitions});
+    try run("DROP TABLE ataddindex");
+
+    // A partition attached or created carries the parent's constraint.
+    try run("CREATE TABLE ep (a int, b int, EXCLUDE USING btree (a WITH =) WHERE (b > 0)) PARTITION BY LIST (a)");
+    try run("CREATE TABLE ep1 PARTITION OF ep FOR VALUES IN (1)");
+    try run("CREATE TABLE ep2 (a int, b int)");
+    try run("ALTER TABLE ep ATTACH PARTITION ep2 FOR VALUES IN (2)");
+    try run("INSERT INTO ep VALUES (1, 0), (1, 0), (1, 1), (2, 0), (2, 1)");
+    try rejects("INSERT INTO ep VALUES (1, 2)", error.ExclusionViolation, "SELECT count(*) FROM ep", "5");
+    try rejects("INSERT INTO ep VALUES (2, 2)", error.ExclusionViolation, "SELECT count(*) FROM ep", "5");
+    try expect("SELECT conrelid::regclass::text, conislocal, coninhcount, conparentid <> 0 FROM pg_constraint WHERE contype = 'x' ORDER BY 1", "ep|t|0|f;ep1|f|1|t;ep2|f|1|t");
+    try sameState(&.{definitions});
+    try run("DROP TABLE ep");
+
+    // index_including.sql: a rolled-back INSERT into an empty table does
+    // not put a later row before the first one.
+    try run("CREATE TABLE ro (a int PRIMARY KEY)");
+    try rejects("INSERT INTO ro SELECT 1 FROM generate_series(1, 10)", error.PrimaryKeyViolation, "SELECT count(*) FROM ro", "0");
+    try run("INSERT INTO ro SELECT x FROM generate_series(1, 32) AS x");
+    try expect("SELECT a FROM ro LIMIT 1", "1");
+    try sameState(&.{"SELECT a FROM ro LIMIT 1"});
+    try run("DROP TABLE ro");
+
+    // constraints.sql: a volatile default fills every member's rows.
+    try run("CREATE TABLE vp (a int)");
+    try run("CREATE TABLE vc () INHERITS (vp)");
+    try run("INSERT INTO vp VALUES (1), (2)");
+    try run("INSERT INTO vc VALUES (3), (4)");
+    try run("ALTER TABLE vp ADD COLUMN d float8 DEFAULT random()");
+    try expect("SELECT count(*), count(d), count(DISTINCT d) FROM vp", "4|4|4");
+    try sameState(&.{"SELECT a, d FROM vp ORDER BY a"});
+}
+
+/// indexing.sql (round 20): a key added to a partitioned table with ONLY is
+/// not valid until ALTER INDEX ... ATTACH PARTITION gives it every
+/// partition's constraint, as pg_dump writes it.
+fn onlyPartitionKeys() !void {
+    reset();
+    const keys = "SELECT indrelid::regclass::text, indexrelid::regclass::text, inhparent::regclass::text, indisvalid, conislocal, coninhcount FROM pg_index idx " ++
+        "LEFT JOIN pg_inherits inh ON (idx.indexrelid = inh.inhrelid) LEFT JOIN pg_constraint con ON (idx.indexrelid = con.conindid) WHERE indrelid::regclass::text NOT LIKE 'pg_toast%' ORDER BY 2";
+    try run("CREATE TABLE idxpart (a int) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE idxpart0 (LIKE idxpart)");
+    try run("ALTER TABLE idxpart0 ADD PRIMARY KEY (a)");
+    try run("ALTER TABLE idxpart ATTACH PARTITION idxpart0 FOR VALUES FROM (0) TO (1000)");
+    try run("ALTER TABLE ONLY idxpart ADD PRIMARY KEY (a)");
+    try expect(keys, "idxpart0|idxpart0_pkey|NULL|t|t|0;idxpart|idxpart_pkey|NULL|f|t|0");
+    // An invalid index is no arbiter and no foreign key target.
+    try rejects("INSERT INTO idxpart VALUES (1) ON CONFLICT (a) DO NOTHING", error.InvalidColumnReference, "SELECT count(*) FROM idxpart", "0");
+    try rejects("CREATE TABLE fkref (a int REFERENCES idxpart)", error.InvalidForeignKey, "SELECT count(*) FROM pg_class WHERE relname = 'fkref'", "0");
+    try run("ALTER INDEX idxpart_pkey ATTACH PARTITION idxpart0_pkey");
+    const attached = "idxpart0|idxpart0_pkey|idxpart_pkey|t|f|1;idxpart|idxpart_pkey|NULL|t|t|0";
+    try expect(keys, attached);
+    try quiet("ALTER INDEX idxpart_pkey ATTACH PARTITION idxpart0_pkey");
+    try sameState(&.{keys});
+    try run("INSERT INTO idxpart VALUES (1) ON CONFLICT (a) DO NOTHING");
+    try run("INSERT INTO idxpart VALUES (1) ON CONFLICT (a) DO NOTHING");
+    try expect("SELECT count(*) FROM idxpart", "1");
+    try rejectsSaying("ALTER TABLE idxpart0 DROP CONSTRAINT idxpart0_pkey", error.InvalidTableDefinition, "cannot drop inherited constraint \"idxpart0_pkey\" of relation \"idxpart0\"", null, keys, attached);
+    // New partitions take the key, attached.
+    try run("CREATE TABLE idxpart1 PARTITION OF idxpart FOR VALUES FROM (1000) TO (2000)");
+    try run("CREATE TABLE idxpart2 (a int NOT NULL)");
+    try run("ALTER TABLE idxpart ATTACH PARTITION idxpart2 FOR VALUES FROM (2000) TO (3000)");
+    try run("CREATE TABLE idxpart3 (a int PRIMARY KEY)");
+    try run("ALTER TABLE idxpart ATTACH PARTITION idxpart3 FOR VALUES FROM (3000) TO (4000)");
+    try expect(keys, "idxpart0|idxpart0_pkey|idxpart_pkey|t|f|1;idxpart1|idxpart1_pkey|idxpart_pkey|t|f|1;idxpart2|idxpart2_pkey|idxpart_pkey|t|f|1;idxpart3|idxpart3_pkey|idxpart_pkey|t|f|1;idxpart|idxpart_pkey|NULL|t|t|0");
+    try sameState(&.{keys});
+    // Detached, the key is the table's own; the parent's takes the rest along.
+    try run("ALTER TABLE idxpart DETACH PARTITION idxpart3");
+    try run("ALTER TABLE idxpart DROP CONSTRAINT idxpart_pkey");
+    try expect(keys, "idxpart3|idxpart3_pkey|NULL|t|t|0");
+    try run("DROP TABLE idxpart, idxpart3");
+
+    // The children's columns must be NOT NULL; a UNIQUE constraint attaches.
+    try run("CREATE TABLE idxpart (a int) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE idxpart0 (LIKE idxpart)");
+    try run("ALTER TABLE idxpart0 ADD UNIQUE (a)");
+    try run("ALTER TABLE idxpart ATTACH PARTITION idxpart0 DEFAULT");
+    try rejectsSaying("ALTER TABLE ONLY idxpart ADD PRIMARY KEY (a)", error.InternalError, "column \"a\" of table \"idxpart0\" is not marked NOT NULL", null, keys, "idxpart0|idxpart0_a_key|NULL|t|t|0");
+    try run("ALTER TABLE idxpart0 ALTER COLUMN a SET NOT NULL");
+    try run("ALTER TABLE ONLY idxpart ADD PRIMARY KEY (a)");
+    try run("ALTER INDEX idxpart_pkey ATTACH PARTITION idxpart0_a_key");
+    try expect(keys, "idxpart0|idxpart0_a_key|idxpart_pkey|t|f|1;idxpart|idxpart_pkey|NULL|t|t|0");
+    try sameState(&.{keys});
+    try run("DROP TABLE idxpart");
+    try expect(keys, "");
+
+    // An index without a constraint cannot be attached; until one is, the
+    // partition's duplicates are all read.
+    try run("CREATE TABLE idxpart (a int, b int) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE idxpart1 (a int NOT NULL, b int)");
+    try run("ALTER TABLE idxpart ATTACH PARTITION idxpart1 FOR VALUES FROM (1) TO (1000)");
+    try run("ALTER TABLE ONLY idxpart ADD PRIMARY KEY (a)");
+    try run("INSERT INTO idxpart VALUES (1, 1), (1, 2), (2, 3)");
+    try expect("SELECT a, b FROM idxpart WHERE a = 1 ORDER BY b", "1|1;1|2");
+    try expect("SELECT x.a, count(*) FROM idxpart x JOIN idxpart y ON x.a = y.a GROUP BY x.a ORDER BY 1", "1|4;2|1");
+    try run("DELETE FROM idxpart WHERE b = 2");
+    try run("CREATE UNIQUE INDEX ON idxpart1 (a)");
+    const unattached = "idxpart1|idxpart1_a_idx|NULL|t|NULL|NULL;idxpart|idxpart_pkey|NULL|f|t|0";
+    try rejectsSaying("ALTER INDEX idxpart_pkey ATTACH PARTITION idxpart1_a_idx", error.InvalidObjectDefinition, "cannot attach index \"idxpart1_a_idx\" as a partition of index \"idxpart_pkey\"",
+        "The index \"idxpart_pkey\" belongs to a constraint in table \"idxpart\" but no constraint exists for index \"idxpart1_a_idx\".", keys, unattached);
+    try run("DROP TABLE idxpart");
+
+    // Exclusion constraints attach when their operators match.
+    try run("CREATE TABLE idx_excl_part (a int4range, b int4range) PARTITION BY LIST (a)");
+    try run("CREATE TABLE idx_excl_part_1 (a int4range, b int4range)");
+    try run("ALTER TABLE ONLY idx_excl_part ATTACH PARTITION idx_excl_part_1 FOR VALUES IN ('[0,1)'::int4range)");
+    try run("ALTER TABLE ONLY idx_excl_part ADD CONSTRAINT idxpart_id_data_excl EXCLUDE USING gist (a WITH =, b WITH &&)");
+    try run("ALTER TABLE idx_excl_part_1 ADD CONSTRAINT idxpart_1_id_data_excl EXCLUDE USING gist (a WITH &&, b WITH &&)");
+    const apart = "idx_excl_part_1|idxpart_1_id_data_excl|NULL|t|t|0;idx_excl_part|idxpart_id_data_excl|NULL|f|t|0";
+    try rejectsSaying("ALTER INDEX idxpart_id_data_excl ATTACH PARTITION idxpart_1_id_data_excl", error.InvalidObjectDefinition,
+        "cannot attach index \"idxpart_1_id_data_excl\" as a partition of index \"idxpart_id_data_excl\"", "The index definitions do not match.", keys, apart);
+    try run("ALTER TABLE idx_excl_part_1 DROP CONSTRAINT idxpart_1_id_data_excl");
+    try run("ALTER TABLE idx_excl_part_1 ADD CONSTRAINT idxpart_1_id_data_excl EXCLUDE USING gist (a WITH =, b WITH &&)");
+    try run("ALTER INDEX idxpart_id_data_excl ATTACH PARTITION idxpart_1_id_data_excl");
+    try expect(keys, "idx_excl_part_1|idxpart_1_id_data_excl|idxpart_id_data_excl|t|f|1;idx_excl_part|idxpart_id_data_excl|NULL|t|t|0");
+    try sameState(&.{keys});
+
+    // Without ONLY an EXCLUDE constraint reaches the partitions.
+    try run("DROP TABLE idx_excl_part");
+    try run("CREATE TABLE xp (a int, b int) PARTITION BY LIST (a)");
+    try run("CREATE TABLE xp1 PARTITION OF xp FOR VALUES IN (1)");
+    try run("ALTER TABLE xp ADD EXCLUDE USING btree (a WITH =)");
+    try expect(keys, "xp1|xp1_a_excl|xp_a_excl|t|f|1;xp|xp_a_excl|NULL|t|t|0");
+    try run("INSERT INTO xp VALUES (1, 1)");
+    try rejects("INSERT INTO xp VALUES (1, 2)", error.ExclusionViolation, "SELECT count(*) FROM xp", "1");
+}
+
 pub fn main() !void {
     try generatedAndRouting();
     try addComputedColumns();
@@ -2141,5 +2353,7 @@ pub fn main() !void {
     try round16Partitions();
     try round17Ddl();
     try round19Near();
+    try round20Near();
+    try onlyPartitionKeys();
     std.debug.print("contract-sql-ddl-alter: {d} assertions, {d} records replayed\n", .{ assertions, records_applied });
 }

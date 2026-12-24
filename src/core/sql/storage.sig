@@ -1036,9 +1036,29 @@ pub fn Storage(comptime config: types.Config) type {
             /// (index_catalog.Opclass; 0: the type's default).
             opclasses: [key_capacity]u8 = @splat(0),
 
-            /// A catalog-only index (gin, gist, brin, spgist).
+            /// `method` bit of an index a failed CREATE INDEX / REINDEX
+            /// CONCURRENTLY left behind (indisvalid and indisready false):
+            /// a definition without entries, neither planned nor enforced,
+            /// until REINDEX builds it.
+            pub const invalid_bit: u8 = 8;
+
+            /// A catalog-only index (gin, gist, brin, spgist, or invalid).
             pub fn catalogOnly(self: *const Index) bool {
                 return self.method != 0;
+            }
+
+            pub fn invalid(self: *const Index) bool {
+                return self.method & invalid_bit != 0;
+            }
+
+            /// The access method alone (index_catalog.Method).
+            pub fn accessMethod(self: *const Index) u8 {
+                return self.method & ~invalid_bit;
+            }
+
+            /// A unique index writes are checked against.
+            pub fn enforced(self: *const Index) bool {
+                return self.unique and !self.invalid();
             }
 
             pub fn keyColumns(self: *const Index) []const ColumnNumber {
@@ -1647,7 +1667,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// columns by name with their options and classes, INCLUDE
         /// columns, expressions and predicate.
         pub fn sameIndex(at: []const V.Column, a: *const Index, bt: []const V.Column, b: *const Index) bool {
-            if (a.unique != b.unique or a.nulls_not_distinct != b.nulls_not_distinct or a.hash != b.hash or a.method != b.method) return false;
+            if (a.unique != b.unique or a.nulls_not_distinct != b.nulls_not_distinct or a.hash != b.hash or a.accessMethod() != b.accessMethod()) return false;
             if (a.key_count != b.key_count or a.include_count != b.include_count) return false;
             for (a.keyColumns(), b.keyColumns(), a.options[0..a.key_count], b.options[0..b.key_count], a.opclasses[0..a.key_count], b.opclasses[0..b.key_count]) |ak, bk, ao, bo, ac, bc| {
                 if (ao != bo or ac != bc) return false;
@@ -1994,7 +2014,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// Whether every allocated version of `table` fits an ordered
         /// index entry of `index` (CREATE INDEX over existing rows).
         pub fn keysFit(table: *const Table, index: *const Index) bool {
-            if (index.hash) return true;
+            if (index.hash or index.invalid()) return true;
             var row_scratch: VersionRowScratch = undefined;
             for (0..table.version_high) |version| {
                 if (table.versions[version].rowLink() == 0) continue;
@@ -6235,7 +6255,15 @@ pub fn Storage(comptime config: types.Config) type {
             table.version_used -= 1;
         }
 
+        /// A row slot past the high-water mark, a freed one once the
+        /// directory is full. An empty directory restarts at slot 0 (the
+        /// slots of a rolled-back INSERT), so rows keep insertion order; a
+        /// table with published scan slots keeps them.
         pub fn allocRow(table: *Table, rowid: u64) u32 {
+            if (table.row_used == 0 and table.row_high != 0 and table.scan_high == 0) {
+                table.row_free = 0;
+                exclusive.publishWord(usize, &table.row_high, 0);
+            }
             var slot: u32 = @intCast(table.row_high);
             const fresh = !(table.row_high == table.rows.len and table.row_free != 0);
             if (!fresh) {

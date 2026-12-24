@@ -992,7 +992,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 // Flag 8 (B11 wave 7, functions lane): an operator class
                 // byte per key element follows the options; bits 4-6 hold
                 // the access method (index_catalog.Method). Definitions
-                // without either keep their earlier bytes.
+                // without either keep their earlier bytes. Bit 7 marks an
+                // invalid index (S.Index.invalid_bit; round 20).
                 var classes = false;
                 for (index.opclasses[0..index.key_count]) |code| classes = classes or code != 0;
                 try writer.int(u8, @as(u8, @intFromBool(index.unique)) | (@as(u8, @intFromBool(index.nulls_not_distinct)) << 1) | (@as(u8, @intFromBool(index.hash)) << 2) |
@@ -2848,12 +2849,12 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     if (previous.oid == index.oid or types.same(previous.name.slice(), index.name.slice())) return error.InvalidChangeRecord;
                 }
                 const flags = try reader.int(u8);
-                if (flags > 127) return error.InvalidChangeRecord;
                 index.unique = flags & 1 != 0;
                 index.nulls_not_distinct = flags & 2 != 0;
                 index.hash = flags & 4 != 0;
                 index.method = flags >> 4;
-                if (index.method >= index_catalog.method_count or (index.hash and index.method != 0)) return error.InvalidChangeRecord;
+                const method = index.accessMethod();
+                if (method >= index_catalog.method_count or (index.hash and method != 0)) return error.InvalidChangeRecord;
                 const key_count = try reader.number(wide);
                 if (key_count == 0 or key_count > config.columns) return error.InvalidChangeRecord;
                 if (key_count > S.key_capacity) return error.ChangeRecordConflict;
@@ -2870,14 +2871,14 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     var named = false;
                     for (index.opclasses[0..index.key_count]) |code| {
                         if (code >= index_catalog.opclass_count) return error.InvalidChangeRecord;
-                        if (!index_catalog.opclassMethod(@enumFromInt(code), @enumFromInt(index.method), index.hash)) return error.InvalidChangeRecord;
+                        if (!index_catalog.opclassMethod(@enumFromInt(code), @enumFromInt(method), index.hash)) return error.InvalidChangeRecord;
                         named = named or code != 0;
                     }
                     if (!named) return error.InvalidChangeRecord;
                 }
                 // A catalog-only method: never unique, no ordering options,
                 // no INCLUDE columns (checked below with the columns).
-                if (index.method != 0) {
+                if (method != 0) {
                     if (index.unique) return error.InvalidChangeRecord;
                     for (index.options[0..index.key_count]) |option| if (option != 0) return error.InvalidChangeRecord;
                 }
@@ -2890,7 +2891,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 if (include_count > config.columns) return error.InvalidChangeRecord;
                 if (include_count > S.key_capacity) return error.ChangeRecordConflict;
                 index.include_count = @intCast(include_count);
-                if (index.method != 0 and index.include_count != 0) return error.InvalidChangeRecord;
+                if (method != 0 and index.include_count != 0) return error.InvalidChangeRecord;
                 for (index.includes[0..include_count]) |*include| {
                     const column = try reader.number(wide);
                     if (column >= out.count) return error.InvalidChangeRecord;

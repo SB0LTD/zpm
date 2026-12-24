@@ -773,7 +773,87 @@ fn crash() !void {
     try sameOnReplica(rows_probe);
 }
 
+/// create_index.sql / indexing.sql (round 20): CREATE INDEX / REINDEX
+/// CONCURRENTLY commit their index as invalid before building it, so a
+/// failed build leaves it: listed, never enforced, fixed by REINDEX.
+fn concurrentIndexes() !void {
+    try reset();
+    const indexes = "SELECT indexrelid::regclass, indisunique, indisvalid, indisready FROM pg_index WHERE indrelid = 'ci'::regclass ORDER BY 1";
+    const row = "T:indexrelid,indisunique,indisvalid,indisready";
+    try steps(0, &.{
+        .{ "CREATE TABLE ci (c1 int)", "C:CREATE TABLE" },
+        .{ "INSERT INTO ci VALUES (1), (1), (2)", "C:INSERT 0 3" },
+    });
+    probe = "SELECT c.relname, i.indisunique, i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname LIKE 'ci%' ORDER BY 1";
+    try steps(0, &.{
+        .{ "CREATE UNIQUE INDEX ci_ind5 ON ci (c1)", "E:23505" },
+        .{ indexes, row ++ " C:SELECT 0" },
+        .{ "CREATE UNIQUE INDEX CONCURRENTLY ci_ind5 ON ci (c1)", "E:23505" },
+        .{ indexes, row ++ ";ci_ind5|t|f|f C:SELECT 1" },
+        .{ "SELECT pg_get_indexdef('ci_ind5'::regclass)", "T:pg_get_indexdef;CREATE UNIQUE INDEX ci_ind5 ON public.ci USING btree (c1) C:SELECT 1" },
+        // Not enforced, no arbiter, no foreign key target, no constraint.
+        .{ "INSERT INTO ci VALUES (2)", "C:INSERT 0 1" },
+        .{ "DELETE FROM ci WHERE c1 = 2", "C:DELETE 2" },
+        .{ "INSERT INTO ci VALUES (1) ON CONFLICT (c1) DO NOTHING", "E:42P10" },
+        .{ "CREATE TABLE ci_ref (a int REFERENCES ci (c1))", "E:42830" },
+        .{ "ALTER TABLE ci ADD UNIQUE USING INDEX ci_ind5", "E:55000" },
+        // The same failure leaves an extra index next to it.
+        .{ "REINDEX INDEX CONCURRENTLY ci_ind5", "E:23505" },
+        .{ indexes, row ++ ";ci_ind5|t|f|f;ci_ind5_ccnew|t|f|f C:SELECT 2" },
+        .{ "DROP INDEX ci_ind5_ccnew", "C:DROP INDEX" },
+        .{ "REINDEX TABLE ci", "E:23505" },
+        .{ "DELETE FROM ci WHERE c1 = 1", "C:DELETE 2" },
+        .{ "INSERT INTO ci VALUES (1), (3)", "C:INSERT 0 2" },
+        // REINDEX TABLE CONCURRENTLY skips it (WARNING); REINDEX INDEX fixes it.
+        .{ "REINDEX TABLE CONCURRENTLY ci", "C:REINDEX" },
+        .{ indexes, row ++ ";ci_ind5|t|f|f C:SELECT 1" },
+        .{ "REINDEX INDEX CONCURRENTLY ci_ind5", "C:REINDEX" },
+        .{ indexes, row ++ ";ci_ind5|t|t|t C:SELECT 1" },
+        .{ "INSERT INTO ci VALUES (1)", "E:23505" },
+        .{ "SELECT c1 FROM ci WHERE c1 = 3", "T:c1;3 C:SELECT 1" },
+        .{ "INSERT INTO ci VALUES (1) ON CONFLICT (c1) DO NOTHING", "C:INSERT 0 0" },
+        .{ "DROP INDEX ci_ind5", "C:DROP INDEX" },
+        // REINDEX TABLE rebuilds an invalid index too.
+        .{ "INSERT INTO ci VALUES (3)", "C:INSERT 0 1" },
+        .{ "CREATE UNIQUE INDEX CONCURRENTLY ci_ind6 ON ci (c1)", "E:23505" },
+        .{ "DELETE FROM ci WHERE c1 = 3", "C:DELETE 2" },
+        .{ "REINDEX TABLE ci", "C:REINDEX" },
+        .{ indexes, row ++ ";ci_ind6|t|t|t C:SELECT 1" },
+        // LIKE INCLUDING INDEXES builds a valid copy; a block refuses.
+        .{ "BEGIN", "C:BEGIN" },
+        .{ "CREATE INDEX CONCURRENTLY ci_ind7 ON ci (c1)", "E:25001" },
+        .{ "ROLLBACK", "C:ROLLBACK" },
+        .{ "DROP TABLE ci", "C:DROP TABLE" },
+    });
+    // indexing.sql: an invalid leaf index keeps its ancestors invalid.
+    probe = "SELECT c.relname, i.indisvalid, coalesce(h.inhparent, 0) <> 0 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid LEFT JOIN pg_inherits h ON h.inhrelid = c.oid WHERE c.relname LIKE 'cp%' ORDER BY 1";
+    const tree = "SELECT indexrelid::regclass, indisvalid, inhparent::regclass FROM pg_index LEFT JOIN pg_inherits ON indexrelid = inhrelid WHERE indexrelid::regclass::text LIKE 'cp%' ORDER BY indexrelid::regclass::text COLLATE \"C\"";
+    const head = "T:indexrelid,indisvalid,inhparent";
+    try steps(0, &.{
+        .{ "CREATE TABLE cp (a int, b int) PARTITION BY RANGE (a)", "C:CREATE TABLE" },
+        .{ "CREATE TABLE cp_1 PARTITION OF cp FOR VALUES FROM (1) TO (10) PARTITION BY RANGE (a)", "C:CREATE TABLE" },
+        .{ "CREATE TABLE cp_2 PARTITION OF cp FOR VALUES FROM (10) TO (20) PARTITION BY RANGE (a)", "C:CREATE TABLE" },
+        .{ "CREATE TABLE cp_11 PARTITION OF cp_1 FOR VALUES FROM (1) TO (5)", "C:CREATE TABLE" },
+        .{ "CREATE TABLE cp_12 PARTITION OF cp_1 FOR VALUES FROM (5) TO (10)", "C:CREATE TABLE" },
+        .{ "INSERT INTO cp_11 VALUES (1, 0)", "C:INSERT 0 1" },
+        .{ "CREATE INDEX CONCURRENTLY cp_idx_11 ON cp_11 ((a/b))", "E:22012" },
+        .{ "CREATE INDEX cp_idx ON cp ((a/b))", "C:CREATE INDEX" },
+        .{ tree, head ++ ";cp_12_expr_idx|t|cp_1_expr_idx;cp_1_expr_idx|f|cp_idx;cp_2_expr_idx|t|cp_idx;cp_idx|f|\\N;cp_idx_11|f|cp_1_expr_idx C:SELECT 5" },
+        // Its expression is not evaluated by writes while it is invalid.
+        .{ "INSERT INTO cp VALUES (2, 0)", "C:INSERT 0 1" },
+        .{ "DELETE FROM cp WHERE b = 0", "C:DELETE 2" },
+        .{ "REINDEX INDEX CONCURRENTLY cp_idx_11", "C:REINDEX" },
+    });
+    // Attached already: accepted (the wire's ALTER INDEX tag is not checked).
+    try check(std.mem.startsWith(u8, try run(0, "ALTER INDEX cp_1_expr_idx ATTACH PARTITION cp_idx_11"), "C:ALTER "));
+    try steps(0, &.{
+        .{ tree, head ++ ";cp_12_expr_idx|t|cp_1_expr_idx;cp_1_expr_idx|t|cp_idx;cp_2_expr_idx|t|cp_idx;cp_idx|t|\\N;cp_idx_11|t|cp_1_expr_idx C:SELECT 5" },
+        .{ "INSERT INTO cp VALUES (2, 0)", "E:22012" },
+    });
+}
+
 pub fn main() !void {
+    try concurrentIndexes();
     try basics();
     try nesting();
     try atomicContexts();

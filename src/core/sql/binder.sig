@@ -759,16 +759,17 @@ pub fn Binder(comptime config: types.Config) type {
             if (entry.primary_column) |primary| {
                 var exact = true;
                 for (used, 0..) |flag, column| exact = exact and flag == (column == primary);
-                if (exact) return .primary;
+                if (exact and !(entry.relkind == 'p' and contextKeyIncomplete(context, entry, (try primaryKeyName(entry)).slice()))) return .primary;
             }
             for (entry.constraints[0..entry.constraint_count], 0..) |*constraint, index| {
                 if (!S.scannedUnique(entry, constraint)) continue;
                 if (!sameColumnSet(constraint.keyColumns(), used)) continue;
+                if (entry.relkind == 'p' and contextKeyIncomplete(context, entry, constraint.name.slice())) continue;
                 if (constraint.deferrable) return error.WrongObjectType;
                 return .{ .constraint = index };
             }
             for (entry.indexes[0..entry.index_count], 0..) |*index, which| {
-                if (!index.unique) continue;
+                if (!index.enforced()) continue;
                 // infer_arbiter_indexes skips an index that is not valid.
                 if (!arbiterIndexValid(context, entry, index.oid)) continue;
                 if (!sameColumnSet(index.keyColumns(), used) and !collatedColumnSet(context, table, index, used)) continue;
@@ -892,7 +893,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// infer_arbiter_indexes over index expressions; 42P10 otherwise).
         fn inferExpressionArbiter(context: *const Context, table: usize, entry: *const S.Table, used: *const [config.columns]bool, expressions: []const u16) Error!Arbiter {
             for (entry.indexes[0..entry.index_count], 0..) |*index, which| {
-                if (!index.unique or !index.ordersExpressions()) continue;
+                if (!index.enforced() or !index.ordersExpressions()) continue;
                 // A partial expression index is not inferred without its
                 // WHERE (B11 wave 7).
                 if (index.predicate.len != 0) continue;
@@ -1049,6 +1050,13 @@ pub fn Binder(comptime config: types.Config) type {
             command: types.CommandTag = .alter_table,
             /// CREATE UNIQUE INDEX: existing rows are checked for this index.
             check_index: ?usize = null,
+            /// How many indexes at the end of `extras.indexes` this
+            /// statement builds over the existing rows (ATTACH PARTITION's
+            /// clones, REINDEX of invalid ones); the unique ones are checked.
+            built: usize = 0,
+            /// CREATE INDEX / REINDEX CONCURRENTLY: a failed build leaves
+            /// the index behind, invalid.
+            concurrently: bool = false,
             /// ATTACH / DETACH PARTITION (ddl-dml, wave 4): the partitioned
             /// table, locked as PostgreSQL does (SHARE UPDATE EXCLUSIVE for
             /// ATTACH, ACCESS EXCLUSIVE for DETACH); ATTACH checks every row
@@ -10522,6 +10530,7 @@ pub fn Binder(comptime config: types.Config) type {
                     // resolves ON CONSTRAINT through pg_constraint only (42704).
                     return fail(context, error.UndefinedObject).message("constraint \"{s}\" for table \"{s}\" does not exist", .{ wanted.slice(), entry.name.slice() }).raise();
                 };
+                if (entry.relkind == 'p' and contextKeyIncomplete(context, entry, wanted.slice())) unmatched.* = true;
                 // transformOnConflictArbiter: the constrained columns need
                 // SELECT, as an inference list naming them would.
                 if (context.column_reads) |reads| switch (out.arbiter) {
@@ -14539,6 +14548,7 @@ pub fn Binder(comptime config: types.Config) type {
             alterOfInto(context, index, .create_index, out);
             out.extras.indexes[out.extras.index_count] = definition;
             if (create.unique) out.check_index = out.extras.index_count;
+            out.concurrently = create.concurrently;
             out.extras.index_count += 1;
             if (entry.relkind == 'p' and !family_member and !create.only and hasChildren(context, entry.oid)) out.family_type = true;
             return;
@@ -27598,7 +27608,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// a partitioned index with a bound is transformPartitionCmd's
         /// 42P16.
         fn bindIndexAttach(context: *const Context, alter: *const Ast.AlterTable, namespace: u32, name: []const u8, child_ref: Ast.TableRef, bound: *Bound) Error!bool {
-            const parent = secondaryIndexNamed(context, namespace, name) orelse return false;
+            const parent = secondaryIndexNamed(context, namespace, name) orelse return bindKeyAttach(context, alter, namespace, name, child_ref, bound);
             const parent_table = &context.tables[parent.slot];
             if (alter.attach_bound.kind != .none) {
                 if (parent_table.relkind == 'p') return fail(context, error.InvalidTableDefinition).message("\"{s}\" is not a partitioned table", .{name}).raise();
@@ -27630,6 +27640,93 @@ pub fn Binder(comptime config: types.Config) type {
             bound.* = .{ .alter_table = out };
             alterOfInto(context, child.slot, .alter_table, out);
             out.attach_index = .{ context.tables[child.slot].indexes[child.position].oid, parent_table.indexes[parent.position].oid };
+            return true;
+        }
+
+        /// The table in `namespace` with key constraint `name`.
+        fn keyConstraintNamed(context: *const Context, namespace: u32, name: []const u8) ?struct { slot: usize, key: NamedKey } {
+            var slots: [K.relation_rows]usize = undefined;
+            const count = visibleTables(context, &slots);
+            for (slots[0..count]) |slot| {
+                const entry = &context.tables[slot];
+                if (entry.namespace != namespace or (entry.relkind != 'r' and entry.relkind != 'p')) continue;
+                if (namedKeyOf(entry.name, entry.columns[0..entry.column_count], entry.constraints[0..entry.constraint_count], name)) |key| return .{ .slot = slot, .key = key };
+            }
+            return null;
+        }
+
+        /// ALTER INDEX parent ATTACH PARTITION child over a partitioned
+        /// table's key constraint index (ATExecAttachPartitionIdx's checks
+        /// in order; ConstraintSetParentConstraint): the partition's
+        /// constraint is marked attached.
+        fn bindKeyAttach(context: *const Context, alter: *const Ast.AlterTable, namespace: u32, name: []const u8, child_ref: Ast.TableRef, bound: *Bound) Error!bool {
+            const parent = keyConstraintNamed(context, namespace, name) orelse return false;
+            const parent_table = &context.tables[parent.slot];
+            if (parent_table.relkind != 'p') return false;
+            if (alter.attach_bound.kind != .none) return fail(context, error.InvalidTableDefinition).message("\"{s}\" is not a partitioned table", .{name}).raise();
+            const wanted = toName(context, child_ref.name);
+            const child_namespace = indexPathNamespace(context, child_ref.schema, child_ref.name) catch |err| {
+                if (err == error.UndefinedSchema) return relationMissing(context, child_ref.schema, child_ref.name);
+                return err;
+            };
+            const failure = "cannot attach index \"{s}\" as a partition of index \"{s}\"";
+            const names = .{ wanted.slice(), parent.key.name.slice() };
+            const child_key = keyConstraintNamed(context, child_namespace, wanted.slice());
+            const plain = if (child_key == null) secondaryIndexNamed(context, child_namespace, wanted.slice()) else null;
+            if (child_key == null and plain == null) {
+                if (context.catalog.findIn(child_namespace, wanted.slice(), context.snapshot) != null)
+                    return fail(context, error.WrongObjectType).message("\"{s}\" is not an index", .{wanted.slice()}).raise();
+                return relationMissingPlain(context, child_ref.schema, child_ref.name);
+            }
+            const slot = if (child_key) |found| found.slot else plain.?.slot;
+            const child_table = &context.tables[slot];
+            const partition = child_table.parent == parent_table.oid and child_table.partition.bound != .none;
+            if (partition) {
+                var at: usize = 0;
+                while (keyAt(child_table.name, child_table.columns[0..child_table.column_count], child_table.constraints[0..child_table.constraint_count], at)) |other| : (at += 1) {
+                    if (other.kind == .check or !keyAttached(&parent.key, &other)) continue;
+                    if (child_key != null and types.same(other.name.slice(), wanted.slice())) {
+                        bound.* = .{ .noop = .alter_table };
+                        return true;
+                    }
+                    return fail(context, error.ObjectNotInPrerequisiteState).message(failure, names).detail("Another index is already attached for partition \"{s}\".", .{child_table.name.slice()}).raise();
+                }
+            }
+            const linked = if (child_key) |*found| attachedKeyParent(context, child_table, &found.key) != null else blk: {
+                const objects = context.composite_types orelse context.user_type_catalog orelse break :blk false;
+                const Objects = catalog_objects.Objects(config);
+                const oid = child_table.indexes[plain.?.position].oid;
+                for (&objects.items) |*o| if (o.kind == .index_inherits and o.target == oid and Objects.visible(o, context.snapshot)) break :blk true;
+                break :blk false;
+            };
+            if (linked) return fail(context, error.ObjectNotInPrerequisiteState).message(failure, names).detail("Index \"{s}\" is already attached to another index.", .{wanted.slice()}).raise();
+            if (!partition) return fail(context, error.ObjectNotInPrerequisiteState).message(failure, names)
+                .detail("Index \"{s}\" is not an index on any partition of table \"{s}\".", .{ wanted.slice(), parent_table.name.slice() }).raise();
+            const same = if (child_key) |*found| sameIndexKey(&parent.key, &found.key) else blk: {
+                const index = &child_table.indexes[plain.?.position];
+                if (!index.unique or parent.key.kind == .exclusion or index.predicate.len != 0 or index.key_count != parent.key.count) break :blk false;
+                for (index.keyColumns(), parent.key.keys[0..parent.key.count]) |column, wanted_column| {
+                    if (column == S.expression_key or !types.same(child_table.columns[column].name.slice(), wanted_column.slice())) break :blk false;
+                }
+                break :blk true;
+            };
+            if (!same) return fail(context, error.InvalidObjectDefinition).message(failure, names).detail("The index definitions do not match.", .{}).raise();
+            const key = if (child_key) |*found| &found.key else return fail(context, error.InvalidObjectDefinition).message(failure, names)
+                .detail("The index \"{s}\" belongs to a constraint in table \"{s}\" but no constraint exists for index \"{s}\".", .{ parent.key.name.slice(), parent_table.name.slice(), wanted.slice() }).raise();
+            // verifyPartitionIndexNotNull.
+            if (parent.key.kind == .primary) for (key.keys[0..key.count]) |column| {
+                const at = findColumnIndex(child_table, column.slice()) orelse continue;
+                if (!child_table.columns[at].not_null) return fail(context, error.InvalidTableDefinition).message("invalid primary key definition", .{})
+                    .detail("Column \"{s}\" of relation \"{s}\" is not marked NOT NULL.", .{ column.slice(), child_table.name.slice() }).raise();
+            };
+            const out = (try ddlSlot(context)).alter();
+            bound.* = .{ .alter_table = out };
+            alterOfInto(context, slot, .alter_table, out);
+            if (key.constraint == null) {
+                (plainPrimary(out) orelse return over(context, .table_constraints, error.ColumnCapacity)).inherited = true;
+            } else for (out.constraints[0..out.constraint_count]) |*constraint| {
+                if (types.same(constraint.name.slice(), wanted.slice())) constraint.inherited = true;
+            }
             return true;
         }
 
@@ -27827,8 +27924,8 @@ pub fn Binder(comptime config: types.Config) type {
                 // partitioned table without partitions (DefineIndex).
                 .add_constraint => |constraint_index| switch (alter.constraints[constraint_index].kind) {
                     .check, .foreign => true,
-                    .primary, .unique => !alter.only or !hasChildren(context, context.tables[index].oid),
-                    .exclusion => !hasChildren(context, context.tables[index].oid),
+                    // ONLY leaves the partitions' keys to be attached.
+                    .primary, .unique, .exclusion => true,
                 },
                 // Foreign keys only (42809 for other kinds when bound).
                 .alter_enforced, .alter_deferrable => true,
@@ -27968,7 +28065,7 @@ pub fn Binder(comptime config: types.Config) type {
                     // A PRIMARY KEY's NOT NULL reaches the children; a
                     // partitioned table's key reaches its partitions.
                     if (definition.kind == .primary and entry.relkind == 'r' and !alter.only and hasChildren(context, entry.oid)) out.family_type = true;
-                    if ((definition.kind == .primary or definition.kind == .unique) and entry.relkind == 'p' and !alter.only and hasChildren(context, entry.oid)) out.family_type = true;
+                    if ((definition.kind == .primary or definition.kind == .unique or definition.kind == .exclusion) and entry.relkind == 'p' and !alter.only and hasChildren(context, entry.oid)) out.family_type = true;
                     // A partitioned table's foreign key goes to every
                     // partition (ONLY is refused when bound).
                     if (definition.kind == .foreign and entry.relkind == 'p' and !alter.only and hasChildren(context, entry.oid)) out.family_type = true;
@@ -28567,8 +28664,7 @@ pub fn Binder(comptime config: types.Config) type {
                             .drop_constraint => |*drop| !S.keyed(entry) and notNullColumn(entry.name, entry.columns[0..entry.column_count], toName(context, drop.name).slice()) == null,
                             else => !S.keyed(entry),
                         };
-                        if (context.dialect != .postgres or retyped or
-                            (entry.relkind == 'p' and alter.only and hasChildren(context, entry.oid))) return error.UnsupportedStatement;
+                        if (context.dialect != .postgres or retyped) return error.UnsupportedStatement;
                         if (definition.usingIndex(context.pool) == null) if (definition.name) |ident| if (indexNameTaken(context, entry.namespace, toName(context, ident).slice())) return error.TableExists;
                         // index_check_primary_key (42P16).
                         for (out.columns[0..out.count]) |*column| if (column.primary_key) return fail(context, error.InvalidTableDefinition).message("multiple primary keys for table \"{s}\" are not allowed", .{out.name.slice()}).raise();
@@ -28639,7 +28735,12 @@ pub fn Binder(comptime config: types.Config) type {
                     // DefineIndex on a partitioned table: the key covers the
                     // partition key, compared with `=` (42P16 / 0A000).
                     if (entry.relkind == 'p') switch (definition.kind) {
-                        .primary, .unique, .exclusion => try partitionedConstraints(context, out.name.slice(), out.columns[0..out.count], out.constraints[added .. added + 1], &entry.partition),
+                        .primary, .unique, .exclusion => {
+                            try partitionedConstraints(context, out.name.slice(), out.columns[0..out.count], out.constraints[added .. added + 1], &entry.partition);
+                            // ONLY: not valid until every partition's key
+                            // is attached (ALTER INDEX ... ATTACH PARTITION).
+                            out.constraints[added].no_inherit = alter.only and hasChildren(context, entry.oid);
+                        },
                         .check, .foreign => {},
                     };
                     for (out.columns[0..out.count], 0..) |*after, column| {
@@ -29915,18 +30016,23 @@ pub fn Binder(comptime config: types.Config) type {
             for (keys[0..key_count]) |*constraint| {
                 var present = constraint.kind != .exclusion and constraint.column_count == 1 and out.columns[constraint.columns[0]].primary_key;
                 for (out.constraints[0..out.constraint_count]) |*own| {
-                    if (constraint.kind == .exclusion) {
-                        if (sameExclusion(own, constraint)) present = true;
-                        continue;
-                    }
-                    if ((own.kind == .primary or own.kind == .unique) and own.nulls_not_distinct == constraint.nulls_not_distinct and
-                        std_eql(S.ColumnNumber, own.keyColumns(), constraint.keyColumns())) present = true;
+                    const same = if (constraint.kind == .exclusion) sameExclusion(own, constraint) else (own.kind == .primary or own.kind == .unique) and
+                        own.nulls_not_distinct == constraint.nulls_not_distinct and std_eql(S.ColumnNumber, own.keyColumns(), constraint.keyColumns());
+                    if (!same) continue;
+                    present = true;
+                    // Attached to a key added with ONLY.
+                    if (constraint.no_inherit and own.kind == constraint.kind) own.inherited = true;
                 }
+                if (constraint.no_inherit and constraint.kind == .primary and constraint.column_count == 1) if (plainPrimary(out)) |own| {
+                    own.inherited = true;
+                };
                 if (present) continue;
                 if (out.constraint_count == config.table_constraints) return over(context, .table_constraints, error.ColumnCapacity);
                 if (constraint.kind == .primary) for (out.constraints[0..out.constraint_count]) |*own| if (own.kind == .primary) return multiplePrimaryKeys(context, out.name.slice());
                 var copy = constraint.*;
                 copy.oid = 0;
+                copy.inherited = constraint.no_inherit;
+                copy.no_inherit = false;
                 if (constraint.kind == .primary) {
                     copy.name = objectName(out.name.slice(), "", "pkey");
                     if (copy.column_count == 1) {
@@ -29961,7 +30067,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (entry.relkind == 'p' and hasChildren(context, entry.oid)) for (parent.constraints[0..parent.constraint_count]) |*constraint| {
                 if (constraint.kind == .foreign) out.family_type = true;
             };
-            try attachIndexes(context, parent, out);
+            try attachIndexes(context, parent, null, out);
             out.extras.parent = parent.oid;
             out.extras.partition.setBound(&bound);
             for (out.columns[0..out.count]) |*column| {
@@ -29989,10 +30095,15 @@ pub fn Binder(comptime config: types.Config) type {
         /// ATTACH PARTITION (AttachPartitionEnsureIndexes): every index of
         /// the partitioned table needs an equal one on the partition; a
         /// missing one is created, named after the partition (the engine
-        /// attaches them all).
-        fn attachIndexes(context: *const Context, parent: *const S.Table, out: *AlterTable) Error!void {
+        /// attaches them all). An invalid index of the partition is not
+        /// equal. `before` (the partitioned table before the statement):
+        /// only the indexes made since.
+        fn attachIndexes(context: *const Context, parent: *const S.Table, before: ?*const S.Table, out: *AlterTable) Error!void {
             const columns = out.columns[0..out.count];
             for (parent.indexes[0..parent.index_count]) |*wanted| {
+                if (before) |old| if (for (old.indexes[0..old.index_count]) |*index| {
+                    if (index.oid == wanted.oid) break true;
+                } else false) continue;
                 var copy = wanted.*;
                 copy.oid = 0;
                 copy.program = .{};
@@ -30002,14 +30113,60 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 for (copy.includes[0..copy.include_count]) |*column| column.* = definitionColumn(columns, parent.columns[column.*].name.slice()) orelse return error.ColumnNotFound;
                 var present = false;
-                for (out.extras.indexes[0..out.extras.index_count]) |*own| present = present or S.sameIndex(columns, own, columns, &copy);
+                for (out.extras.indexes[0..out.extras.index_count]) |*own| present = present or
+                    (S.sameIndex(columns, own, columns, &copy) and !own.invalid() and (own.oid == 0 or arbiterIndexValid(context, &context.tables[out.table], own.oid)));
                 if (present) continue;
                 if (out.extras.index_count == S.index_capacity or !S.index_storage) return overList(context, "indexes on one table", if (S.index_storage) S.index_capacity else 0, error.IndexCapacity);
                 copy.name = chooseIndexName(context, out.name.slice(), context.tables[out.table].namespace, columns, copy.keyColumns(), copy.includes[0..copy.include_count], copy.expressions.slice(), out.extras.indexes[0..out.extras.index_count]);
-                if (copy.unique and out.check_index == null) out.check_index = out.extras.index_count;
                 out.extras.indexes[out.extras.index_count] = copy;
                 out.extras.index_count += 1;
+                out.built += 1;
             }
+        }
+
+        /// The indexes `parent` got from the running ATTACH PARTITION
+        /// (`before`: the definition it replaced) that its own partition
+        /// `slot` lacks (DefineIndex's recursion); null when it has them.
+        pub fn partitionIndexes(context: *const Context, slot: usize, parent: usize, before: usize) Error!?*AlterTable {
+            const out = (try ddlSlot(context)).alter();
+            alterOfInto(context, slot, .create_index, out);
+            try attachIndexes(context, &context.tables[parent], &context.tables[before], out);
+            return if (out.built == 0) null else out;
+        }
+
+        /// REINDEX of table `slot`'s invalid indexes (`name`: that one),
+        /// moved behind the others and built like new ones, keeping their
+        /// OIDs; null when there is none.
+        pub fn rebuildInvalid(context: *const Context, slot: usize, name: ?[]const u8) Error!?*AlterTable {
+            const entry = &context.tables[slot];
+            const out = (try ddlSlot(context)).alter();
+            alterOfInto(context, slot, .create_index, out);
+            for ([_]bool{ false, true }) |building| {
+                if (!building) out.extras.index_count = 0;
+                for (entry.indexes[0..entry.index_count]) |*index| {
+                    if ((index.invalid() and (name == null or types.same(name.?, index.name.slice()))) != building) continue;
+                    var copy = index.*;
+                    if (building) {
+                        copy.method = index.accessMethod();
+                        out.built += 1;
+                    }
+                    out.extras.indexes[out.extras.index_count] = copy;
+                    out.extras.index_count += 1;
+                }
+            }
+            return if (out.built == 0) null else out;
+        }
+
+        /// ChooseRelationName(index, NULL, "ccnew"): the extra index a
+        /// failed REINDEX INDEX CONCURRENTLY leaves behind.
+        pub fn concurrentIndexName(context: *const Context, namespace: u32, name: []const u8) V.Name {
+            var out = objectName(name, "", "ccnew");
+            var pass: usize = 1;
+            while (relationNameTaken(context, namespace, out.slice())) : (pass += 1) {
+                var label: [16]u8 = undefined;
+                out = objectName(name, "", std.fmt.bufPrint(&label, "ccnew{d}", .{pass}) catch return out);
+            }
+            return out;
         }
 
         /// ALTER TABLE parent DETACH PARTITION table: the partition becomes
@@ -30243,7 +30400,8 @@ pub fn Binder(comptime config: types.Config) type {
                         const child = &context.tables[slot];
                         if (!S.inheritsFrom(child, table.oid)) continue;
                         const at = findColumnIndex(child, name.slice()) orelse continue;
-                        if (child.columns[at].not_null) try notNullPrimaryCompatible(context, child, &child.columns[at]);
+                        if (!child.columns[at].not_null) return fail(context, error.InternalError).message("column \"{s}\" of table \"{s}\" is not marked NOT NULL", .{ name.slice(), child.name.slice() }).raise();
+                        try notNullPrimaryCompatible(context, child, &child.columns[at]);
                     }
                 }
             }
@@ -30517,7 +30675,7 @@ pub fn Binder(comptime config: types.Config) type {
             // keys stay, as the table's own.
             // RemoveInheritance: inherited CHECKs become local again.
             for (out.constraints[0..out.constraint_count]) |*constraint| {
-                if (constraint.kind == .foreign or constraint.kind == .check) constraint.inherited = false;
+                constraint.inherited = false;
             }
             out.partition_parent = parent_index;
             return;
@@ -30645,6 +30803,81 @@ pub fn Binder(comptime config: types.Config) type {
             }
         };
 
+        /// Whether a partition's key `child` is attached to its partitioned
+        /// table's key `parent`: an equal one is, but a key added with ONLY
+        /// takes only the constraints ALTER INDEX ... ATTACH PARTITION (or
+        /// attaching the partition) marked. A UNIQUE constraint can be
+        /// attached to a PRIMARY KEY that way.
+        fn keyAttached(parent: *const NamedKey, child: *const NamedKey) bool {
+            const root = parent.constraint orelse return parent.same(child);
+            if (!root.no_inherit) return parent.same(child);
+            const own = child.constraint orelse return false;
+            return own.inherited and sameIndexKey(parent, child);
+        }
+
+        /// CompareIndexInfo: the same key whatever constraint it backs.
+        fn sameIndexKey(parent: *const NamedKey, child: *const NamedKey) bool {
+            var other = child.*;
+            if (parent.kind == .primary and child.kind == .unique) {
+                other.kind = .primary;
+                if (other.constraint) |*own| own.kind = .primary;
+            }
+            return parent.same(&other);
+        }
+
+        /// The constraint entry of a single-column primary key, made when
+        /// the table keeps only the column's flag.
+        fn plainPrimary(out: *AlterTable) ?*S.Constraint {
+            for (out.constraints[0..out.constraint_count]) |*constraint| if (constraint.kind == .primary) return constraint;
+            for (out.columns[0..out.count], 0..) |*column, at| {
+                if (!column.primary_key or out.constraint_count == config.table_constraints) continue;
+                var constraint: S.Constraint = .{ .kind = .primary, .name = objectName(out.name.slice(), "", "pkey"), .column_count = 1 };
+                constraint.columns[0] = @intCast(at);
+                out.constraints[out.constraint_count] = constraint;
+                out.constraint_count += 1;
+                return &out.constraints[out.constraint_count - 1];
+            }
+            return null;
+        }
+
+        /// indisvalid of a partitioned table's key index `name` is false: a
+        /// key added with ONLY waits for a valid attached key in every
+        /// partition (validatePartitionedIndex).
+        pub fn keyIncomplete(relation_catalog: *const K, tables: []const S.Table, snapshot: anytype, entry: *const S.Table, name: []const u8) bool {
+            if (entry.relkind != 'p') return false;
+            const key = namedKeyOf(entry.name, entry.columns[0..entry.column_count], entry.constraints[0..entry.constraint_count], name) orelse return false;
+            var relations: [K.relation_rows]K.Found = undefined;
+            const count = relation_catalog.visibleRelations(snapshot, &relations);
+            return keyIncompleteIn(relations[0..count], tables, entry, &key, 0);
+        }
+
+        fn keyIncompleteIn(relations: []const K.Found, tables: []const S.Table, entry: *const S.Table, key: *const NamedKey, depth: usize) bool {
+            if (depth > 32) return true;
+            const only = if (key.constraint) |constraint| constraint.no_inherit else false;
+            for (relations) |found| {
+                if (found.kind == 'S') continue;
+                const child = &tables[found.slot];
+                if (child.parent != entry.oid or child.partition.bound == .none) continue;
+                var attached: ?NamedKey = null;
+                var at: usize = 0;
+                while (keyAt(child.name, child.columns[0..child.column_count], child.constraints[0..child.constraint_count], at)) |candidate| : (at += 1) {
+                    if (candidate.kind == .check or !keyAttached(key, &candidate)) continue;
+                    attached = candidate;
+                    break;
+                }
+                const own = attached orelse {
+                    if (only) return true;
+                    continue;
+                };
+                if (child.relkind == 'p' and keyIncompleteIn(relations, tables, child, &own, depth + 1)) return true;
+            }
+            return false;
+        }
+
+        fn contextKeyIncomplete(context: *const Context, entry: *const S.Table, name: []const u8) bool {
+            return keyIncomplete(context.catalog, context.tables, context.snapshot, entry, name);
+        }
+
         /// CompareIndexInfo over two EXCLUDE constraints whose key columns
         /// are in one table's numbering.
         fn sameExclusion(own: *const S.Constraint, other: *const S.Constraint) bool {
@@ -30689,7 +30922,7 @@ pub fn Binder(comptime config: types.Config) type {
             var at: usize = 0;
             while (keyAt(table.name, table.columns[0..table.column_count], table.constraints[0..table.constraint_count], at)) |candidate| : (at += 1) {
                 if (candidate.kind == .check) continue;
-                if (key.same(&candidate)) return candidate;
+                if (keyAttached(&candidate, key)) return candidate;
             }
             return null;
         }
@@ -30708,7 +30941,7 @@ pub fn Binder(comptime config: types.Config) type {
         fn dropMemberKey(out: *AlterTable, root_key: *const NamedKey) void {
             var at: usize = 0;
             while (keyAt(out.name, out.columns[0..out.count], out.constraints[0..out.constraint_count], at)) |candidate| : (at += 1) {
-                if (candidate.kind == .check or !root_key.same(&candidate)) continue;
+                if (candidate.kind == .check or !keyAttached(root_key, &candidate)) continue;
                 if (candidate.kind == .primary) {
                     for (out.columns[0..out.count]) |*column| column.primary_key = false;
                     out.dropped_primary = candidate.name;
@@ -31030,6 +31263,7 @@ pub fn Binder(comptime config: types.Config) type {
             };
             const index = &out.extras.indexes[position];
             const detail = "Cannot create a primary key or unique constraint using such an index.";
+            if (index.invalid()) return failAtConstraint(context, error.ObjectNotInPrerequisiteState, definition).message("index \"{s}\" is not valid", .{wanted}).raise();
             if (!index.unique) return failAtConstraint(context, error.WrongObjectType, definition).message("\"{s}\" is not a unique index", .{wanted}).detail(detail, .{}).raise();
             // A column with a COLLATE clause is kept as an expression
             // element; PostgreSQL's is a plain column with a collation of
@@ -31435,10 +31669,15 @@ pub fn Binder(comptime config: types.Config) type {
                 entry.ref_oid = table.oid;
             }
             var used: [config.columns]bool = @splat(false);
+            // transformFkeyGetPrimaryKey skips an index that is not valid.
+            var primary_incomplete = false;
+            if (parent) |table| if (table.relkind == 'p' and S.keyed(table)) {
+                primary_incomplete = contextKeyIncomplete(context, table, (try primaryKeyName(table)).slice());
+            };
             if (definition.ref_columns.len == 0) {
                 // The referenced table's primary key.
                 var found = false;
-                for (parent_columns, 0..) |*column, index| if (column.primary_key) {
+                if (!primary_incomplete) for (parent_columns, 0..) |*column, index| if (column.primary_key) {
                     entry.ref_columns[0] = @intCast(index);
                     used[index] = true;
                     found = true;
@@ -31467,6 +31706,7 @@ pub fn Binder(comptime config: types.Config) type {
                         keys = later_keys[0..count];
                         break;
                     };
+                    if (primary_incomplete) keys = &.{};
                     if (keys.len == 0) return fail(context, error.InvalidForeignKey).message("there is no primary key for referenced table \"{s}\"", .{referenced_name.slice()}).raise();
                     // transformFkeyGetPrimaryKey: a WITHOUT OVERLAPS key
                     // needs PERIOD on the referencing side, before the counts.
@@ -31501,15 +31741,16 @@ pub fn Binder(comptime config: types.Config) type {
                 if (table.primary_column) |primary| {
                     var exact = true;
                     for (used, 0..) |flag, column| exact = exact and flag == (column == primary);
-                    unique = exact;
+                    unique = exact and !primary_incomplete;
                 }
                 for (table.constraints[0..table.constraint_count]) |*constraint| {
-                    if (S.scannedUnique(table, constraint) and !constraint.deferrable and sameColumnSet(constraint.keyColumns(), &used)) unique = true;
+                    if (S.scannedUnique(table, constraint) and !constraint.deferrable and sameColumnSet(constraint.keyColumns(), &used) and
+                        !contextKeyIncomplete(context, table, constraint.name.slice())) unique = true;
                     // A temporal key matches a PERIOD reference (tableddl lane).
                     if (constraint.kind == .exclusion and constraint.period != 0 and entry.period != 0 and !constraint.deferrable and sameColumnSet(constraint.keyColumns(), &used)) unique = true;
                 }
                 for (table.indexes[0..table.index_count]) |*index| {
-                    if (index.unique and sameColumnSet(index.keyColumns(), &used)) unique = true;
+                    if (index.enforced() and sameColumnSet(index.keyColumns(), &used)) unique = true;
                 }
             } else {
                 for (columns, 0..) |*column, index| {
@@ -32201,6 +32442,8 @@ pub fn Binder(comptime config: types.Config) type {
                 mapIncludes(&copy, &.{}, &.{}, offset);
                 // CHECK texts name columns, not positions: they keep theirs.
                 if (constraint.kind != .check) {
+                    copy.no_inherit = false;
+                    copy.inherited = false;
                     var name2: [256]u8 = undefined;
                     const name2_len = constraintKeyNames(context, out.columns[0..out.count], &copy, &name2);
                     // A WITHOUT OVERLAPS key is named as the key it is.
@@ -32219,6 +32462,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (out.extras.index_count == S.index_capacity) return overList(context, "indexes on one table", S.index_capacity, error.IndexCapacity);
                 var copy = index.*;
                 copy.oid = 0;
+                copy.method = index.accessMethod();
                 for (copy.keys[0..copy.key_count]) |*key| if (key.* != S.expression_key) {
                     key.* += offset;
                 };
@@ -32583,6 +32827,10 @@ pub fn Binder(comptime config: types.Config) type {
             }
             for (out.constraints[0..out.constraint_count]) |*constraint| {
                 if (constraint.kind == .check) constraint.inherited = true;
+                // A key the parent added with ONLY: this copy is attached.
+                for (entry.constraints[0..entry.constraint_count]) |*own| {
+                    if (own.kind != .check and own.no_inherit and own.kind == constraint.kind and std_eql(S.ColumnNumber, own.keyColumns(), constraint.keyColumns())) constraint.inherited = true;
+                }
             }
             try clonePartitionForeignKeys(context, entry, out);
             try partitionColumnOptions(context, create, out);
