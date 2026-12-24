@@ -7284,10 +7284,13 @@ pub fn Database(comptime config: Config) type {
                     if (definition.attach) if (definition.partition_parent) |parent| try self.attachTriggerConflicts(definition.table, parent, snap);
                     try self.alterTable(slot, definition, snap);
                     for (attached_drops[0..attached_count]) |oid| try self.dropAttachedIndex(slot, oid, snap);
-                    if (definition.family_type) try self.familyAlterType(slot, source, definition.table, snap);
+                    // CREATE INDEX: the partitions that kept an equivalent
+                    // index of their own (round 18).
+                    var kept: KeptIndexes = .{};
+                    if (definition.family_type) try self.familyAlterType(slot, source, definition.table, snap, if (definition.command == .create_index) &kept else null);
                     // The partitioned index hierarchy (round 7, ddl lane).
                     if (definition.command == .create_index and definition.family_type and definition.extras.index_count != 0)
-                        try self.attachFamilyIndex(slot, altered_oid, definition.extras.indexes[definition.extras.index_count - 1].name.slice(), snap);
+                        try self.attachFamilyIndex(slot, altered_oid, definition.extras.indexes[definition.extras.index_count - 1].name.slice(), snap, &kept);
                     if (definition.partition_parent != null) {
                         if (definition.attach) try self.attachPartitionIndexes(slot, altered_oid, null, snap) else try self.detachPartitionIndexes(slot, &self.tables[definition.table], snap);
                     }
@@ -7518,7 +7521,35 @@ pub fn Database(comptime config: Config) type {
         /// descendant is bound again with the statement (USING over the
         /// member's own columns; members share the root's column prefix)
         /// and rewritten the same way, inside the statement.
-        noinline fn familyAlterType(self: *Self, slot: u16, source: []const u8, root: usize, snap: Snapshot) Error!void {
+        /// CREATE INDEX on a partitioned table: the partitions that kept an
+        /// equivalent index of their own. DefineIndex attaches such an
+        /// index and does not recurse below it.
+        const KeptIndexes = struct {
+            // Past 64 such partitions the rest are recursed into as before.
+            oids: [64]u32 = undefined,
+            count: usize = 0,
+
+            fn note(self: *KeptIndexes, oid: u32) void {
+                if (self.count == self.oids.len) return;
+                self.oids[self.count] = oid;
+                self.count += 1;
+            }
+        };
+
+        /// Whether a strict ancestor of table `member` kept its own index.
+        fn belowKeptIndex(self: *const Self, kept: *const KeptIndexes, member: usize, snap: Snapshot) bool {
+            if (kept.count == 0) return false;
+            var parent = self.tables[member].parent;
+            var depth: usize = 0;
+            while (parent != 0 and depth < 32) : (depth += 1) {
+                for (kept.oids[0..kept.count]) |oid| if (oid == parent) return true;
+                const at = self.visibleTableSlot(parent, snap) orelse return false;
+                parent = self.tables[at].parent;
+            }
+            return false;
+        }
+
+        noinline fn familyAlterType(self: *Self, slot: u16, source: []const u8, root: usize, snap: Snapshot, kept: ?*KeptIndexes) Error!void {
             var members: [config.tables]usize = undefined;
             // ADD COLUMN visits a child once per inheritance path, depth
             // first (later visits merge, ATExecAddColumn); other actions
@@ -7547,6 +7578,7 @@ pub fn Database(comptime config: Config) type {
             var pruned_below: ?u8 = null;
             var visited: [config.tables]bool = @splat(false);
             for (members[1..count], 1..) |member, at| {
+                if (kept) |list| if (self.belowKeptIndex(list, member, snap)) continue;
                 if (adds_only and columns_only) {
                     if (pruned_below) |depth| {
                         if (depths[at] > depth) continue;
@@ -7589,8 +7621,12 @@ pub fn Database(comptime config: Config) type {
                 // recursion sends them column by column (one recursion per
                 // action in PostgreSQL).
                 if (!adds_only) self.flushPendingNotices();
-                // CREATE INDEX: a partition with an equivalent index keeps it.
-                if (bound == .noop) continue;
+                // CREATE INDEX: a partition with an equivalent index keeps it,
+                // and its own partitions are left as they are.
+                if (bound == .noop) {
+                    if (kept) |list| list.note(self.tables[member].oid);
+                    continue;
+                }
                 if (bound != .alter_table) return error.UnsupportedStatement;
                 if (revisit) continue;
                 try self.checkPrivileges(&bound, snap);
@@ -10511,16 +10547,23 @@ pub fn Database(comptime config: Config) type {
             if (table.relkind != 'p') return true;
             var relations: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.visibleRelations(snap, &relations);
-            for (relations[0..count]) |found| {
+            return self.partitionedIndexValidIn(relations[0..count], table, oid, snap, 0);
+        }
+
+        /// An attached index of a partitioned partition counts only when
+        /// it is valid itself (an invalid child keeps its ancestors
+        /// invalid: DefineIndex, validatePartitionedIndex).
+        fn partitionedIndexValidIn(self: *const Self, relations: []const K.Found, table: *const S.Table, oid: u32, snap: Snapshot, depth: usize) bool {
+            if (table.relkind != 'p') return true;
+            if (depth > 32) return false;
+            for (relations) |found| {
                 if (found.kind == 'S') continue;
                 const child = &self.tables[found.slot];
                 if (child.parent != table.oid or child.partition.bound == .none) continue;
                 var attached = false;
                 for (child.indexes[0..child.index_count]) |*index| {
                     if (self.indexParent(index.oid, snap) != oid) continue;
-                    // One level down only: deeper levels were checked when
-                    // their own index was attached.
-                    attached = true;
+                    attached = self.partitionedIndexValidIn(relations, child, index.oid, snap, depth + 1);
                     break;
                 }
                 if (!attached) return false;
@@ -10558,7 +10601,7 @@ pub fn Database(comptime config: Config) type {
         /// CREATE INDEX on a partitioned table (not ONLY): after every
         /// partition took its index, each level attaches its index to the
         /// one above, parents first.
-        fn attachFamilyIndex(self: *Self, slot: u16, root_oid: u32, name: []const u8, snap: Snapshot) Error!void {
+        fn attachFamilyIndex(self: *Self, slot: u16, root_oid: u32, name: []const u8, snap: Snapshot, kept: *const KeptIndexes) Error!void {
             const after = self.ownWritesSnapshot(slot, snap);
             const root_slot = self.visibleTableSlot(root_oid, after) orelse return;
             var root_index: u32 = 0;
@@ -10571,6 +10614,7 @@ pub fn Database(comptime config: Config) type {
             for (members[1..count]) |member| {
                 const table = &self.tables[member];
                 if (table.partition.bound == .none) continue;
+                if (self.belowKeptIndex(kept, member, after)) continue;
                 const parent_slot = self.visibleTableSlot(table.parent, self.ownWritesSnapshot(slot, snap)) orelse continue;
                 const parent = &self.tables[parent_slot];
                 // The parent's index on the chain to the root's new one.
