@@ -35993,13 +35993,10 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// DO UPDATE of a row a partitioned table's INSERT routed to a
-        /// partition: the bound SET list over the partition (same column
-        /// layout) with the partition's CHECK constraints. A new row that
-        /// would leave the partition is 0A000, as in PostgreSQL.
+        /// partition: the bound SET list over the partition with the
+        /// partition's CHECK constraints. A new row that would leave the
+        /// partition is 0A000, as in PostgreSQL.
         noinline fn routedConflictUpdate(self: *Self, slot: u16, ctx: *E.Context, table_index: usize, update: *const B.Update, version: u32, proposed: *const E.Row, snap: Snapshot) Error!usize {
-            // SET and its EXCLUDED reads are bound in the target's column
-            // numbering: a partition ordering them otherwise is outside.
-            if (!sameLayout(&self.tables[update.table], &self.tables[table_index])) return error.UnsupportedStatement;
             var routed = update.*;
             routed.table = table_index;
             routed.checks = @splat(ast.none);
@@ -36008,7 +36005,76 @@ pub fn Database(comptime config: Config) type {
             try B.bindFlaggedChecks(&context, table_index, &flags, &routed.checks);
             self.conflict_routed = true;
             defer self.conflict_routed = false;
-            return self.conflictUpdate(slot, ctx, table_index, &routed, version, proposed, snap);
+            if (sameLayout(&self.tables[update.table], &self.tables[table_index])) return self.conflictUpdate(slot, ctx, table_index, &routed, version, proposed, snap);
+            return self.remappedConflictUpdate(slot, ctx, table_index, update, &routed, version, proposed, snap);
+        }
+
+        /// routedConflictUpdate into a partition numbering its columns
+        /// otherwise (ExecInitPartitionInfo's map_variable_attnos): the SET
+        /// list, its WHERE and EXCLUDED, bound in the target's numbering,
+        /// read the rows converted to it; the new row is converted back and
+        /// written in the partition's. BEFORE ROW triggers, conditional
+        /// rules, row security and generated columns of such a partition
+        /// stay outside (0A000).
+        noinline fn remappedConflictUpdate(self: *Self, slot: u16, ctx: *E.Context, table_index: usize, update: *const B.Update, routed: *B.Update, version: u32, proposed: *const E.Row, snap: Snapshot) Error!usize {
+            const root = &self.tables[update.table];
+            const table = &self.tables[table_index];
+            if (self.rowHooks(table_index, routine_catalog.tg_update, '2', snap) or self.securedTarget(table_index)) return error.UnsupportedStatement;
+            for (table.columns[0..table.column_count]) |*column| if (column.default_kind == .generated) return error.UnsupportedStatement;
+            // The partition's SET columns (only which are set is read).
+            for (table.columns[0..table.column_count], 0..) |*column, position| {
+                routed.values[position] = ast.none;
+                for (root.columns[0..root.column_count], 0..) |*source, at| {
+                    if (types.same(source.name.slice(), column.name.slice())) {
+                        routed.values[position] = update.values[at];
+                        break;
+                    }
+                }
+            }
+            const entry = &table.versions[version];
+            if (entry.pendingCreation()) |creation| {
+                if (snap.own(creation.tx) and creation.cid == snap.cid) return self.conflictTwice();
+            }
+            var waits: L.Set = .{};
+            const goal = switch (try self.target(slot, table_index, version, snap, .write, &waits)) {
+                .wait => return self.parkRow(slot, waits, table_index, version, .write),
+                .ready => |newest| newest,
+                .skip, .authored => return self.conflictTwice(),
+            };
+            if (transactionSnapshot(self.txs[slot].isolation) and table.versions[goal].creationAfter(snap)) return error.SerializationFailure;
+            const row = table.versions[goal].rowSlot();
+            const previous_row = ctx.row;
+            const previous_excluded = ctx.tuple[1];
+            defer {
+                ctx.row = previous_row;
+                ctx.tuple[1] = previous_excluded;
+            }
+            var row_scratch: S.VersionRowScratch = undefined;
+            const old = S.borrowVersionRow(table, goal, &row_scratch);
+            try self.viewConflictChecks(ctx, table_index, old);
+            try self.securityCheckKind(ctx, table_index, old, .conflict);
+            var old_root: E.Row = undefined;
+            var proposed_root: E.Row = undefined;
+            remapRow(table, root, old, &old_root);
+            remapRow(table, root, proposed, &proposed_root);
+            ctx.tuple[1] = &proposed_root;
+            if (!try X.keep(ctx, update.where, &old_root)) {
+                try self.rowLockRoom(slot, table_index, table.rows[row].rowid);
+                if (try self.locks.grantRow(table_index, table.rows[row].rowid, slot, .update)) |granted| try M.recordLock(self, slot, granted);
+                return 0;
+            }
+            var new_root: E.Row = undefined;
+            try D.updatedRow(ctx, root, &update.values, .{ .defaults = &update.defaults, .generated = &update.generated }, &old_root, &new_root);
+            var cells: E.Row = undefined;
+            remapRow(root, table, &new_root, &cells);
+            ctx.modified_columns = &routed.values;
+            for (table.columns[0..table.column_count], 0..) |*column, index| {
+                if (cells[index] == .null_value and column.not_null) return error.NotNullViolation;
+            }
+            try D.checkRow(ctx, table, &routed.checks, &cells);
+            self.conflict_updating = true;
+            defer self.conflict_updating = false;
+            return @intFromBool(try self.updateOneWith(slot, ctx, routed, row, goal, old, &cells, snap));
         }
 
         /// A primary-key replacement is one real delete and one insert. More
@@ -39887,6 +39953,12 @@ pub fn Database(comptime config: Config) type {
 
         /// Returns false when a BEFORE ROW trigger or a rule skipped the row.
         fn updateOne(self: *Self, slot: u16, ctx: *E.Context, update: *const B.Update, row: u32, old: u32, old_cells: *const E.Row, snap: Snapshot) Error!bool {
+            return self.updateOneWith(slot, ctx, update, row, old, old_cells, null, snap);
+        }
+
+        /// updateOne; `computed`: the new row, already evaluated and checked
+        /// (remappedConflictUpdate), with no BEFORE ROW hooks or row security.
+        fn updateOneWith(self: *Self, slot: u16, ctx: *E.Context, update: *const B.Update, row: u32, old: u32, old_cells: *const E.Row, computed: ?*const E.Row, snap: Snapshot) Error!bool {
             const tx = &self.txs[slot];
             const table = &self.tables[update.table];
             const derived: D.Derived = .{ .defaults = &update.defaults, .generated = &update.generated, .checks = &update.checks };
@@ -39900,7 +39972,10 @@ pub fn Database(comptime config: Config) type {
             // constraints (ddl-dml, wave 4).
             const secured_row = self.securedTarget(update.table);
             var cells: E.Row = undefined;
-            if (hooked or secured_row) try D.updatedRowDeferred(ctx, table, &update.values, unchecked, old_cells, &cells) else try D.updatedRow(ctx, table, &update.values, unchecked, old_cells, &cells);
+            if (computed) |given| {
+                if (hooked or secured_row) return error.UnsupportedStatement;
+                cells = given.*;
+            } else if (hooked or secured_row) try D.updatedRowDeferred(ctx, table, &update.values, unchecked, old_cells, &cells) else try D.updatedRow(ctx, table, &update.values, unchecked, old_cells, &cells);
             if (hooked) {
                 if (try self.ruleSkips(update.table, '2', &cells, old_cells, snap)) return false;
                 const settled = table.versions[old].hasDeletion();

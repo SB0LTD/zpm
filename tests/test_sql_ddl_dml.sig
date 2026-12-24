@@ -766,6 +766,28 @@ fn partitionKeys() !void {
     try sameState(&.{ all, names, "SELECT k, v FROM pks ORDER BY k", "SELECT id, k FROM pk5 ORDER BY id" });
 }
 
+/// insert_conflict.out: ON CONFLICT DO UPDATE routed to a partition that
+/// numbers its columns otherwise: the SET list, its WHERE, EXCLUDED and the
+/// target's whole row read the partitioned table's numbering
+/// (map_variable_attnos); the row is written in the partition's.
+fn conflictRemapped() !void {
+    reset();
+    try run("CREATE TABLE pr (a INT, b TEXT, c INT) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE pr1 (c INT, a INT, b TEXT)");
+    try run("CREATE UNIQUE INDEX ON pr (a, b)");
+    try run("ALTER TABLE pr ATTACH PARTITION pr1 FOR VALUES FROM (0) TO (1000)");
+    try run("INSERT INTO pr VALUES (50, 'x', 1)");
+    try run("INSERT INTO pr VALUES (50, 'x', 2) ON CONFLICT (a, b) DO UPDATE SET (a, b, c) = ROW(excluded.*) WHERE pr = (50, 'x', 1) AND excluded = (50, 'x', 2)");
+    try expect("SELECT a, b, c FROM pr", "50|x|2");
+    try expect("SELECT c, a, b FROM pr1", "2|50|x");
+    try run("INSERT INTO pr VALUES (50, 'x', 3) ON CONFLICT (a, b) DO UPDATE SET c = excluded.c WHERE pr.c = 9");
+    try expect("SELECT a, b, c FROM pr", "50|x|2");
+    try run("INSERT INTO pr VALUES (50, 'x', 4) ON CONFLICT (a, b) DO UPDATE SET c = pr.c + excluded.c");
+    try expect("SELECT a, b, c FROM pr", "50|x|6");
+    // DO UPDATE still never moves the row out of its partition (0A000).
+    try rejects("INSERT INTO pr VALUES (50, 'x', 5) ON CONFLICT (a, b) DO UPDATE SET a = 5000", error.UnsupportedStatement, "SELECT a, b, c FROM pr", "50|x|6");
+}
+
 // ---- foreign keys checked as the statement ends ----------------------------
 
 fn foreignKeyTiming() !void {
@@ -1109,6 +1131,7 @@ pub fn main() !void {
     try notNullInheritance();
     try attachDetach();
     try partitionKeys();
+    try conflictRemapped();
     try foreignKeyTiming();
     try replicationRole();
     try constraintCommands();
