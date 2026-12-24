@@ -19726,11 +19726,11 @@ pub fn Binder(comptime config: types.Config) type {
             const plans = plansOf(context);
             if (plans.dml_len == config.ctes) return fail(context, error.StatementTooComplex).message("the statement has more than {d} data-modifying WITH queries (the ctes limit)", .{config.ctes}).raise();
             var statement = try P.parseNestedWithDialect(context.source, cte.dml_start, context.pool, context.dialect);
-            if (context.cte_security) |security| for (security.starts[0..security.len], security.ids[0..security.len]) |start, id| {
+            if (context.cte_security) |security| for (security.starts[0..security.len], security.ids[0..security.len]) |start, security_id| {
                 if (start != cte.dml_start) continue;
                 switch (statement) {
-                    .update => |*update| update.security = id,
-                    .delete => |*delete| delete.security = id,
+                    .update => |*update| update.security = security_id,
+                    .delete => |*delete| delete.security = security_id,
                     else => {},
                 }
             };
