@@ -717,9 +717,22 @@ pub fn Storage(comptime config: types.Config) type {
         pub const ConstraintKind = enum(u8) { check = 1, unique = 2, primary = 3, foreign = 4, exclusion = 5 };
         /// FOREIGN KEY referential actions (pg_constraint confdeltype letters).
         pub const ForeignAction = enum(u8) { no_action = 0, restrict = 1, cascade = 2, set_null = 3, set_default = 4 };
-        /// EXCLUDE element operators: `=` (btree/hash equality) and `&&`
-        /// (overlap; ranges once a range type exists).
-        pub const ExclusionOperator = enum(u8) { equal = 1, overlap = 2 };
+        /// EXCLUDE element operators: `=` (btree/hash equality), `&&`
+        /// (overlap; ranges once a range type exists) and `-|-` (range
+        /// adjacency; change-log code 3, round 19).
+        pub const ExclusionOperator = enum(u8) {
+            equal = 1,
+            overlap = 2,
+            adjacent = 3,
+
+            pub fn text(self: ExclusionOperator) []const u8 {
+                return switch (self) {
+                    .equal => "=",
+                    .overlap => "&&",
+                    .adjacent => "-|-",
+                };
+            }
+        };
         pub const Constraint = struct {
             kind: ConstraintKind = .check,
             name: V.Name = .{},

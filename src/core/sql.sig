@@ -10565,6 +10565,78 @@ pub fn Database(comptime config: Config) type {
             return false;
         }
 
+        /// A partition's PRIMARY KEY / UNIQUE / EXCLUDE index is attached
+        /// to its partitioned table's index of the same kind over the same
+        /// columns (by name, in order): DefineIndex and
+        /// AttachPartitionEnsureIndexes attach it, DETACH PARTITION makes
+        /// it the partition's own again. Nothing else is stored: its
+        /// pg_inherits row, relispartition, conislocal, coninhcount and
+        /// conparentid follow from the parent's constraint.
+        const KeyParent = struct { constraint: u32, index: u32, table: usize };
+
+        fn keyConstraintParent(self: *const Self, table: *const S.Table, kind: S.ConstraintKind, constraint: ?*const S.Constraint, snap: Snapshot) ?KeyParent {
+            if (table.parent == 0 or table.partition.bound == .none) return null;
+            if (kind != .primary and kind != .unique and kind != .exclusion) return null;
+            const slot = self.visibleTableSlot(table.parent, snap) orelse return null;
+            const parent = &self.tables[slot];
+            var own_buffer: [config.columns]S.ColumnNumber = undefined;
+            const own: []const S.ColumnNumber = if (kind == .primary) primaryColumns(table, &own_buffer) else (constraint orelse return null).keyColumns();
+            if (kind == .primary) {
+                if (!S.keyed(parent) or parent.primary_constraint_oid == 0) return null;
+                var buffer: [config.columns]S.ColumnNumber = undefined;
+                if (!sameKeyNames(table, own, parent, primaryColumns(parent, &buffer))) return null;
+                return .{ .constraint = parent.primary_constraint_oid, .index = S.primaryIndexOid(parent), .table = slot };
+            }
+            const item = constraint.?;
+            for (parent.constraints[0..parent.constraint_count]) |*other| {
+                if (other.kind != kind or other.period != item.period or other.nulls_not_distinct != item.nulls_not_distinct) continue;
+                if (!sameKeyNames(table, own, parent, other.keyColumns())) continue;
+                if (kind == .exclusion and !std.mem.eql(S.ExclusionOperator, item.operators[0..item.column_count], other.operators[0..other.column_count])) continue;
+                const index = index_catalog.uniqueIndexOid(other.oid);
+                if (index == 0) continue;
+                return .{ .constraint = other.oid, .index = index, .table = slot };
+            }
+            return null;
+        }
+
+        fn sameKeyNames(table: *const S.Table, keys: []const S.ColumnNumber, other: *const S.Table, other_keys: []const S.ColumnNumber) bool {
+            if (keys.len == 0 or keys.len != other_keys.len) return false;
+            for (keys, other_keys) |a, b| {
+                if (a >= table.column_count or b >= other.column_count) return false;
+                if (!std.mem.eql(u8, table.columns[a].name.slice(), other.columns[b].name.slice())) return false;
+            }
+            return true;
+        }
+
+        /// The index an index entry of `table` is attached to: a secondary
+        /// index's index_inherits link, a key constraint's derived one.
+        fn entryIndexParent(self: *const Self, table: *const S.Table, entry: *const IndexEntry, snap: Snapshot) ?u32 {
+            if (entry.index != null) return self.indexParent(entry.oid, snap);
+            const kind: S.ConstraintKind = if (entry.constraint) |constraint| constraint.kind else .primary;
+            const found = self.keyConstraintParent(table, if (entry.primary and kind != .exclusion) .primary else kind, entry.constraint, snap) orelse return null;
+            return found.index;
+        }
+
+        /// Whether a partition's index is attached to index entry `entry`
+        /// of partitioned table `table` (relhassubclass).
+        fn entryHasPartitions(self: *const Self, table: *const S.Table, entry: *const IndexEntry, snap: Snapshot) bool {
+            if (entry.index != null) return self.indexHasPartitions(entry.oid, snap);
+            if (table.relkind != 'p') return false;
+            var relations: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(snap, &relations);
+            for (relations[0..count]) |found| {
+                if (found.kind == 'S') continue;
+                const child = &self.tables[found.slot];
+                if (child.parent != table.oid or child.partition.bound == .none) continue;
+                var entries = IndexEntries.init(child);
+                while (entries.next()) |own| {
+                    if (own.index != null) continue;
+                    if (self.entryIndexParent(child, &own, snap) == entry.oid) return true;
+                }
+            }
+            return false;
+        }
+
         /// The statement's snapshot that sees its own writes so far.
         fn ownWritesSnapshot(self: *const Self, slot: u16, snap: Snapshot) Snapshot {
             const tx = &self.txs[slot];
@@ -31246,8 +31318,8 @@ pub fn Database(comptime config: Config) type {
                             const linked = table.relkind == 'p' or (table.parent != 0 and table.partition.bound != .none);
                             try classRow(sink, entry.oid, entry.name, table.namespace, if (table.relkind == 'p') 'I' else 'i', entry.width(), .{
                                 .owner = self.catalog_objects.owner(table.oid, snapshot), .access = entry.accessMethod(), .temporary = self.temporaryNamespace(table.namespace), .unlogged = self.unloggedTable(table.oid),
-                                .has_subclass = linked and self.indexHasPartitions(entry.oid, snapshot),
-                                .partition = linked and self.indexParent(entry.oid, snapshot) != null,
+                                .has_subclass = linked and self.entryHasPartitions(table, &entry, snapshot),
+                                .partition = linked and self.entryIndexParent(table, &entry, snapshot) != null,
                             });
                         }
                     },
@@ -31313,7 +31385,8 @@ pub fn Database(comptime config: Config) type {
                         for (S.parentsOf(table, &parents), 0..) |parent, position| try sink.add(&.{ intCell(oid), intCell(parent), intCell(S.parentSeqno(&table.parent_seqnos, position)), boolCell(false) });
                         // Partition indexes attached to their parents' (round 7).
                         if (table.relkind == 'p' or (table.parent != 0 and table.partition.bound != .none)) {
-                            for (table.indexes[0..table.index_count]) |*own| if (self.indexParent(own.oid, snapshot)) |parent| {
+                            var entries = IndexEntries.init(table);
+                            while (entries.next()) |own| if (self.entryIndexParent(table, &own, snapshot)) |parent| {
                                 try sink.add(&.{ intCell(own.oid), intCell(parent), intCell(1), boolCell(false) });
                             };
                         }
@@ -32112,17 +32185,22 @@ pub fn Database(comptime config: Config) type {
             var pf: V.Text = .{};
             var pp: V.Text = .{};
             var ff: V.Text = .{};
-            const local = clone_parent == 0 and ((kind != .check and kind != .foreign) or constraint == null or !constraint.?.inherited);
+            // A partition's key constraint attached to its parent's
+            // (ConstraintSetParentConstraint): not local, one inheritance.
+            const key_parent: ?KeyParent = if (clone_parent == 0 and (kind == .primary or kind == .unique or kind == .exclusion)) self.keyConstraintParent(table, kind, constraint, snapshot) else null;
+            const local = key_parent == null and clone_parent == 0 and ((kind != .check and kind != .foreign) or constraint == null or !constraint.?.inherited);
             // A partition's clone of its parent's foreign key: conparentid
             // the parent's, one inheritance (CloneFkReferencing).
-            const parent_constraint: u32 = if (clone_parent != 0) clone_parent else if (foreign) |item| self.parentForeignKey(table, item, snapshot) else 0;
+            const parent_constraint: u32 = if (key_parent) |found| found.constraint else if (clone_parent != 0) clone_parent else if (foreign) |item| self.parentForeignKey(table, item, snapshot) else 0;
             const inherited_count: u16 = if (kind == .check) self.inheritedConstraintCount(table, name, snapshot) else if (parent_constraint != 0) 1 else 0;
             // Index constraints and foreign keys never reach inheritance
             // children (index_constraint_create, addFkConstraint); a
-            // partition's come from its parent's.
+            // partition's come from its parent's. index_constraint_create
+            // sets connoinherit for a constraint made without a parent
+            // one, and attaching it later keeps that.
             const no_inherit = switch (kind) {
                 .check => constraint != null and constraint.?.no_inherit,
-                .primary, .unique, .exclusion => table.partition.bound == .none,
+                .primary, .unique, .exclusion => key_parent == null,
                 .foreign => clone_parent == 0 and table.partition.bound == .none and table.relkind != 'p',
             };
             try sink.add(&.{
@@ -33941,7 +34019,8 @@ pub fn Database(comptime config: Config) type {
                         for (item.keyColumns(), item.operators[0..item.column_count], 0..) |column, operator, position| {
                             if (position != 0) text.add(", ");
                             text.ident(table.columns[column].name.slice());
-                            text.add(if (operator == .overlap) " WITH &&" else " WITH =");
+                            text.add(" WITH ");
+                            text.add(operator.text());
                         }
                         text.add(")");
                     }
@@ -37668,6 +37747,7 @@ pub fn Database(comptime config: Config) type {
             if (left.* == .null_value or right.* == .null_value) return false;
             return switch (operator) {
                 .equal => V.compare(left, right) == 0,
+                .adjacent => left.* == .range and right.* == .range and try range_eval_module.RangeEval(config, E).predicate(.adjacent, left, right),
                 .overlap => blk: {
                     // A box, circle or polygon column: its && (geo_ops.c;
                     // gist's default opclasses; round 13, ddl lane).

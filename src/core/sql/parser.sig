@@ -4531,7 +4531,7 @@ pub fn Parser(comptime config: types.Config) type {
                     if (out.columns.len == config.columns) return self.over(.columns, error.ColumnCapacity);
                     const column = try self.identifier();
                     try self.expectWord("WITH");
-                    const operator: u8 = if (try self.takeSymbol(.eq)) 1 else if (try self.takeSymbol(.overlap)) 2 else return error.UnsupportedStatement;
+                    const operator: u8 = if (try self.takeSymbol(.eq)) 1 else if (try self.takeSymbol(.overlap)) 2 else if (try self.takeSymbol(.adjacent)) 3 else return error.UnsupportedStatement;
                     try self.pool.pushName(&out.columns, column, operator);
                     if (!try self.takeSymbol(.comma)) break;
                 }

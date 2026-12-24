@@ -2770,7 +2770,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                                 constraint.period = if (code & 0x10 != 0) 'p' else 'u';
                                 code &= 0x0f;
                             }
-                            if (code < 1 or code > 2) return error.InvalidChangeRecord;
+                            if (code < 1 or code > 3) return error.InvalidChangeRecord;
                             operator.* = @enumFromInt(code);
                         }
                     },
