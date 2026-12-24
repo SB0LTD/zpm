@@ -2260,7 +2260,31 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
+        /// Query blocks from `first` on that came with the row-security
+        /// expression appended at `start` of the expansion (`length` bytes
+        /// in use): a policy of table `oid` applied for `role`.
+        const PolicySeed = struct { first: usize, start: usize, length: usize, oid: u32, role: u32 };
+
         fn expandRelations(db: *const Self, workspace: *Workspace, source: []const u8, snap: Snapshot, bound_statement: *A.Statement, role: u32, session: *const value_module.Session) Error![]const u8 {
+            return expandBlocks(db, workspace, source, snap, bound_statement, role, session, null);
+        }
+
+        /// Whether two names were written in the same text of an expanded
+        /// statement (the statement itself, or one stored text appended to
+        /// it): a WITH name is visible within its own text only.
+        fn sameText(workspace: *const Workspace, starts: []const u32, a: usize, b: usize) bool {
+            const low = @min(a, b);
+            const high = @max(a, b);
+            for (starts) |start| if (start > low and start <= high) return false;
+            for (workspace.inline_text[0..workspace.inline_count]) |range| if (range[0] > low and range[0] <= high) return false;
+            return true;
+        }
+
+        /// The relations of a statement's query blocks expanded (views,
+        /// families, row security, SQL routine bodies); with `seed` only
+        /// those a target's row-security expression brought in
+        /// (fireRIRrules walks securityQuals and withCheckOptions too).
+        fn expandBlocks(db: *const Self, workspace: *Workspace, source: []const u8, snap: Snapshot, bound_statement: *A.Statement, role: u32, session: *const value_module.Session, seed: ?PolicySeed) Error![]const u8 {
             // Privileges and row security apply to roles other than superusers (B11 wave 3).
             const privileged = role == CO.bootstrap_role or db.catalog_objects.superuser(role, snap);
             // Analyzing a view definition or an unpopulated materialized
@@ -2273,10 +2297,12 @@ pub fn Database(comptime config: Config) type {
             };
             const tables = db.tables[0..];
             const catalog = &db.catalog;
-            workspace.expanded_count = 0;
-            workspace.column_reads.reset();
-            workspace.view_qualifier_count = 0;
-            workspace.temp_view_count = 0;
+            if (seed == null) {
+                workspace.expanded_count = 0;
+                workspace.column_reads.reset();
+                workspace.view_qualifier_count = 0;
+                workspace.temp_view_count = 0;
+            }
             const temp_namespace = db.ownTempNamespace();
             const pool = workspace.pool();
             if (bound_statement.* == .create_view) try db.viewRoutineQualifiers(workspace, source, temp_namespace, snap);
@@ -2323,12 +2349,30 @@ pub fn Database(comptime config: Config) type {
                 }
             }
             var block: usize = 0;
-            workspace.inline_count = 0;
-            workspace.inline_source_len = 0;
             var scanned: usize = 0;
+            // Where each stored text with query blocks of its own starts.
+            var text_starts: [types.queryBlocks(config)]u32 = undefined;
+            var text_count: usize = 0;
+            if (seed) |policy| {
+                length = policy.length;
+                block = policy.first;
+                tracked_queries = policy.first;
+                policy_tracked = pool.query_len;
+                for (policy.first..pool.query_len) |introduced| {
+                    policy_origins[introduced] = policy.oid;
+                    policy_parents[introduced] = ast.none;
+                    block_roles[introduced] = policy.role;
+                }
+                text_starts[0] = @intCast(policy.start);
+                text_count = 1;
+            } else {
+                workspace.inline_count = 0;
+                workspace.inline_source_len = 0;
+            }
             while (true) : (block += 1) {
-                // SQL routine calls of every block expanded so far (B11 wave 4).
-                try inlineBodies(db, workspace, &length, source, snap, &scanned);
+                // SQL routine calls of every block expanded so far (B11 wave
+                // 4); a target's policy expression calls them as they are.
+                if (seed == null) try inlineBodies(db, workspace, &length, source, snap, &scanned);
                 if (block >= pool.query_len) break;
                 const q = &pool.queries[block];
                 for (policy_tracked..pool.query_len) |untracked| {
@@ -2339,17 +2383,24 @@ pub fn Database(comptime config: Config) type {
                 policy_tracked = pool.query_len;
                 for (q.items[0..q.item_count]) |*item| {
                     if (item.query != ast.none) continue;
+                    const blocks_before = pool.query_len;
+                    const text_before = @max(length, source.len);
+                    defer if (pool.query_len > blocks_before and text_count < text_starts.len) {
+                        text_starts[text_count] = @intCast(text_before);
+                        text_count += 1;
+                    };
                     const text = if (length == 0) source else workspace.expansion[0..length];
                     const name = identName(text, item.name);
-                    const in_policy = policy_origins[block] != 0;
-                    const own = item.name.span.start < source.len or inlineSpan(workspace, item.name.span.start);
-                    // Policy texts resolve names like the statement's own.
-                    const direct = own or in_policy;
+                    const own = seed == null and (item.name.span.start < source.len or inlineSpan(workspace, item.name.span.start));
+                    // A policy's queries are stored texts: names outside
+                    // public are qualified, and their schemas need no USAGE.
+                    const direct = own;
                     const item_role: u32 = if (own) role else block_roles[block];
                     if (item.schema == null) {
                         var cte = false;
                         for (pool.queries[0..pool.query_len]) |*other| for (other.ctes[0..other.cte_count]) |*definition| {
-                            if (types.same(identName(text, definition.name).slice(), name.slice())) cte = true;
+                            if (types.same(identName(text, definition.name).slice(), name.slice()) and
+                                sameText(workspace, text_starts[0..text_count], definition.name.span.start, item.name.span.start)) cte = true;
                         };
                         if (cte) continue;
                     }
@@ -2427,7 +2478,7 @@ pub fn Database(comptime config: Config) type {
                         // is false), then the policies.
                         const leakproof_where = q.where == ast.none or (!containsKind(pool, q.where, .column) and !whereHasSubquery(pool, q.where));
                         const merge = q.item_count == 1 and leakproof_where and item.alias == null and item.column_aliases == ast.none and
-                            item.sample_method == 0 and q.lock.strength == .none and !locked;
+                            item.sample_method == 0 and q.lock.strength == .none and !locked and !withQueries(pool);
                         var merged = false;
                         const merge_base = if (length == 0) source.len else length;
                         const secured = try secureItem(db, workspace, &length, source, item_role, session.row_security, found, item.only, own, &denied_slot, merge, &merged, snap);
@@ -2572,6 +2623,7 @@ pub fn Database(comptime config: Config) type {
             }
             if (denied_slot) |slot| return db.relationDenied(slot);
             workspace.expansion_used = length;
+            if (seed != null) return workspace.expansion[0..length];
             // A user aggregate call (round 2) needs the general engine.
             if (length == 0 and pool.complex and bound_statement.* == .select) {
                 const top = bound_statement.select;
@@ -2587,6 +2639,26 @@ pub fn Database(comptime config: Config) type {
             }
             if (workspace.inline_count != 0) workspace.inline_source_len = length;
             return workspace.expansion[0..length];
+        }
+
+        /// Whether any query block has a WITH list. A policy merged into a
+        /// block's own WHERE would see its names; in a wrapping subquery it
+        /// sees none (a stored text's relations are never WITH queries).
+        fn withQueries(pool: *const A.Pool) bool {
+            for (pool.queries[0..pool.query_len]) |*block| if (block.cte_count != 0) return true;
+            return false;
+        }
+
+        /// The relations read by the subqueries of the row-security
+        /// expression appended at `start`, expanded in turn: they are read
+        /// with `role`'s privileges and their own row security, and one
+        /// that reaches the policy's table again is 42P17. `first`: the
+        /// first query block the expression brought in.
+        fn expandPolicy(self: *Self, original: []const u8, statement: *A.Statement, first: usize, start: usize, oid: u32, length: *usize, snap: Snapshot) Error!void {
+            if (self.workspace.pool().query_len == first) return;
+            const role = self.session.role;
+            const grown = try expandBlocks(self, &self.workspace, original, snap, statement, role, &self.session, .{ .first = first, .start = start, .length = length.*, .oid = oid, .role = role });
+            length.* = grown.len;
         }
 
         /// Whether a block's locking clauses reach FROM item `item`: a
@@ -7076,6 +7148,14 @@ pub fn Database(comptime config: Config) type {
             self.flushPendingNotices();
             if (self.workspace.view_check_count != 0) try self.bindViewChecks(&context, &bound);
             if (self.txs[slot].read_only and (explain == null or explain.?.analyze) and !self.temporaryTarget(&bound)) readOnlyCheck(&bound, &self.workspace.plans) catch return self.readOnlyFailure(parsed);
+            self.noteScans(&bound);
+            // The rewriter expands the policies (42P17 for a recursion)
+            // before the executor checks any privilege; the target's own
+            // refusal comes before one of a table its policies read.
+            const policy_denied: ?Error = if (self.secureNewRowsWith(&bound, source, snap, cte_security.len != 0)) |_| null else |err| blk: {
+                if (err != error.InsufficientPrivilege) return err;
+                break :blk err;
+            };
             if (view_owner) |owner| {
                 // The view's owner needs the privileges on the base relation.
                 const role = self.session.role;
@@ -7083,8 +7163,7 @@ pub fn Database(comptime config: Config) type {
                 self.session.role = owner;
                 try self.checkPrivileges(&bound, snap);
             } else try self.checkPrivileges(&bound, snap);
-            self.noteScans(&bound);
-            try self.secureNewRowsWith(&bound, source, snap, cte_security.len != 0);
+            if (policy_denied) |err| return err;
             // Expanded plans read base tables, but the view definition itself
             // must also survive until this transaction ends. Otherwise a view
             // replacement can publish while an earlier reader still uses it.
@@ -22216,7 +22295,7 @@ pub fn Database(comptime config: Config) type {
             const id = try B.bindPolicyText(&context, text, table_slot);
             // CreatePolicy / AlterPolicy: check_usage_on_types (round 15).
             try B.typeUsage(&context, id, false, false);
-            if (!B.hasSubquery(&context, id)) {
+            if (!B.hasSubquery(&context, id) and !self.callsOutsidePublic()) {
                 var plain: Text = .{};
                 // Past a cell's text_bytes the ruleutils form below takes
                 // it: a policy's text is a catalog object's (O.text_capacity).
@@ -22233,12 +22312,33 @@ pub fn Database(comptime config: Config) type {
             return (try self.deparseExpression(&scope, &self.tables[table_slot], text, ruleutils_types.BOOL, -1, false, false, out)) orelse return error.UnsupportedStatement;
         }
 
+        /// Whether the parsed statement calls a routine outside public: the
+        /// plain deparser writes names without their schema.
+        fn callsOutsidePublic(self: *Self) bool {
+            const pool = self.workspace.pool();
+            for (pool.nodes[0..pool.len]) |*n| {
+                if (n.kind == .function and n.func == .routine and self.objects.routines[@intCast(n.integer)].namespace != catalog_module.public_namespace) return true;
+            }
+            return false;
+        }
+
+        /// Whether a stored expression text holds a qualified name.
+        fn qualifiedText(text: []const u8) bool {
+            for (text, 0..) |byte, at| {
+                if (byte != '.' or at == 0) continue;
+                const before = text[at - 1];
+                if (before == '"' or before == '_' or std.ascii.isAlphabetic(before)) return true;
+            }
+            return false;
+        }
+
         /// pg_get_expr of a stored policy expression: a text with queries
-        /// (stored with relations outside public qualified) deparsed again
-        /// against the reader's search path; others as stored.
+        /// (stored with relations outside public qualified) or a qualified
+        /// name deparsed again against the reader's search path; others as
+        /// stored.
         fn policyDisplay(self: *const Self, scope: *const CatalogScope, table_slot: ?usize, text: []const u8, buffer: *[O.text_capacity]u8) Error![]const u8 {
             const slot = table_slot orelse return text;
-            if (std.mem.indexOf(u8, text, "SELECT") == null) return text;
+            if (std.mem.indexOf(u8, text, "SELECT") == null and !qualifiedText(text)) return text;
             const length = (self.deparseExpression(scope, &self.tables[slot], text, ruleutils_types.BOOL, -1, false, false, buffer) catch return text) orelse return text;
             return buffer[0..length];
         }
@@ -24449,7 +24549,9 @@ pub fn Database(comptime config: Config) type {
                 try self.catalog_objects.securityText(role, table.oid, .select, false, snap, &self.workspace.expansion, &length);
             }
             self.workspace.expansion_used = length;
+            const first = self.workspace.pool().query_len;
             const id = try P.parseExpressionAt(self.workspace.expansion[0..length], start, length, self.workspace.pool());
+            try self.expandPolicy(original, statement_copy, first, start, table.oid, &length, snap);
             goal.where.* = if (goal.where.* == ast.none) id else try self.workspace.pool().add(.{ .kind = .and_op, .a = id, .b = goal.where.* });
             return self.workspace.expansion[0..length];
         }
@@ -24459,7 +24561,7 @@ pub fn Database(comptime config: Config) type {
         /// as secureTarget, their USING expressions (and SELECT's when the
         /// entry reads its rows) become the entry's security quals, which
         /// the binder ANDs before its WHERE (B.Context.cte_security).
-        fn secureCteTargets(self: *Self, statement_copy: *const A.Statement, source: []const u8, original: []const u8, snap: Snapshot, out: *B.CteSecurity) Error![]const u8 {
+        fn secureCteTargets(self: *Self, statement_copy: *A.Statement, source: []const u8, original: []const u8, snap: Snapshot, out: *B.CteSecurity) Error![]const u8 {
             out.len = 0;
             const top = switch (statement_copy.*) {
                 .query, .select => |query| query,
@@ -24514,7 +24616,9 @@ pub fn Database(comptime config: Config) type {
                 }
                 self.workspace.expansion_used = length;
                 out.starts[out.len] = cte.dml_start;
+                const first = pool.query_len;
                 out.ids[out.len] = try P.parseExpressionAt(self.workspace.expansion[0..length], start, length, pool);
+                try self.expandPolicy(original, statement_copy, first, start, table.oid, &length, snap);
                 out.len += 1;
                 text_source = self.workspace.expansion[0..length];
             }
@@ -24676,7 +24780,7 @@ pub fn Database(comptime config: Config) type {
             const role = self.session.role;
             const start = length.*;
             const permissive = try self.catalog_objects.permissiveText(role, oid, command, !force_using, snap, &self.workspace.expansion, length);
-            try self.addSecurityPart(table_slot, start, length.*, 0, kind, snap);
+            try self.addSecurityPart(oid, table_slot, start, length, 0, kind, snap);
             if (permissive == 0) return;
             var restrictive: [security_part_capacity]usize = undefined;
             const count = try self.catalog_objects.restrictivePolicies(role, oid, command, !force_using, snap, &restrictive);
@@ -24687,18 +24791,26 @@ pub fn Database(comptime config: Config) type {
                 try appender.add("(");
                 try appender.add(text);
                 try appender.add(")");
-                try self.addSecurityPart(table_slot, at, length.*, @intCast(index + 1), kind, snap);
+                try self.addSecurityPart(oid, table_slot, at, length, @intCast(index + 1), kind, snap);
             }
         }
 
-        fn addSecurityPart(self: *Self, table_slot: usize, start: usize, end: usize, policy: u32, kind: SecurityKind, snap: Snapshot) Error!void {
+        fn addSecurityPart(self: *Self, oid: u32, table_slot: usize, start: usize, length: *usize, policy: u32, kind: SecurityKind, snap: Snapshot) Error!void {
             if (self.workspace.security_part_count == security_part_capacity) return error.ProgramLimitExceeded;
-            const text = self.workspace.expansion[start..end];
-            const context = self.bindContext(text, .standard, snap);
+            const pool = self.workspace.pool();
+            const first = pool.query_len;
+            const parsed = try P.parseExpressionAt(self.workspace.expansion[0..length.*], start, length.*, pool);
+            // Its spans are places in the whole expansion, where the texts
+            // its subqueries' relations expand to follow.
+            var statement: A.Statement = .{ .query = @intCast(first) };
+            try self.expandPolicy(self.workspace.expansion[0..start], &statement, first, start, oid, length, snap);
+            const text = self.workspace.expansion[0..length.*];
+            var context = self.bindContext(text, .standard, snap);
+            if (pool.query_len != first) context.stored_source_start = start + 1;
             // A family member's rows meet the named root's policies.
             const named = if (self.family_root) |root| (if (root < config.tables and self.tables[root].live) root else table_slot) else table_slot;
-            const id = try B.bindPolicyTextAs(&context, text, table_slot, named);
-            self.workspace.security_parts[self.workspace.security_part_count] = .{ .id = id, .start = @intCast(start), .len = @intCast(end - start), .policy = policy, .kind = kind };
+            const id = try B.bindPolicyNode(&context, parsed, table_slot, named);
+            self.workspace.security_parts[self.workspace.security_part_count] = .{ .id = id, .start = 0, .len = @intCast(length.*), .policy = policy, .kind = kind };
             self.workspace.security_part_count += 1;
         }
 
@@ -36882,10 +36994,11 @@ pub fn Database(comptime config: Config) type {
             defer ctx.row = previous_row;
             var row_scratch: S.VersionRowScratch = undefined;
             const old = S.borrowVersionRow(table, goal, &row_scratch);
-            try self.viewConflictChecks(ctx, table_index, old);
             // Row security: the conflicting row meets the UPDATE (and
-            // SELECT) USING expressions (WCO_RLS_CONFLICT_CHECK).
+            // SELECT) USING expressions (WCO_RLS_CONFLICT_CHECK), before the
+            // quals of a view the statement writes through.
             try self.securityCheckKind(ctx, table_index, old, .conflict);
+            try self.viewConflictChecks(ctx, table_index, old);
             ctx.tuple[1] = proposed;
             if (!try X.keep(ctx, update.where, old)) {
                 try self.rowLockRoom(slot, table_index, table.rows[row].rowid);
@@ -37005,8 +37118,8 @@ pub fn Database(comptime config: Config) type {
             }
             var row_scratch: S.VersionRowScratch = undefined;
             const old = S.borrowVersionRow(table, goal, &row_scratch);
-            try self.viewConflictChecks(ctx, table_index, old);
             try self.securityCheckKind(ctx, table_index, old, .conflict);
+            try self.viewConflictChecks(ctx, table_index, old);
             var old_root: E.Row = undefined;
             var proposed_root: E.Row = undefined;
             remapRow(table, root, old, &old_root);

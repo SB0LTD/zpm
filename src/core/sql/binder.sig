@@ -10247,7 +10247,15 @@ pub fn Binder(comptime config: types.Config) type {
             sub.column_reads = null;
             sub.source = text;
             sub.policy_views = true;
-            const id = try P.parseExpression(text, context.pool);
+            return bindPolicyNode(&sub, try P.parseExpression(text, context.pool), table, named);
+        }
+
+        /// bindPolicyTextAs of an expression parsed already (its spans in
+        /// context.source, its subqueries' relations expanded).
+        pub fn bindPolicyNode(context: *const Context, id: u16, table: usize, named: usize) Error!u16 {
+            var sub = context.*;
+            sub.column_reads = null;
+            sub.policy_views = true;
             try policyCalls(&sub, id);
             var scope = tableScope(&sub, table);
             scope.rels[0].name = context.tables[named].name;
@@ -18118,9 +18126,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (routine.out_count == 0 and compositeOid(context, routine.return_oid)) {
                 // A composite result in FROM (records lane): one record
                 // column (spread by the scan), or one column per field.
-                if (plan.count == 1 and plan.tys[0] == .record) {
-                    if (plan.typmods[0] > 0 and plan.typmods[0] != @as(i64, routine.return_oid)) return error.InvalidFunctionDefinition;
-                } else {
+                if (plan.count == 1 and plan.tys[0] == .record and (plan.typmods[0] <= 0 or plan.typmods[0] == @as(i64, routine.return_oid))) {} else {
                     var fields = rowFields(context, routine.return_oid) orelse return error.UndefinedObject;
                     var column: usize = 0;
                     while (fields.next()) |field| : (column += 1) {
@@ -25709,17 +25715,28 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// Row-security quals of an UPDATE / DELETE target: bound without
         /// recording column reads (PostgreSQL's security quals need no
-        /// SELECT), then AND-ed before the statement's WHERE.
-        fn withSecurity(context: *const Context, scope: *Scope, where: u16, security: u16) Error!u16 {
+        /// SELECT), then AND-ed before the statement's WHERE. They are
+        /// stored expressions: they name the target by its own name (not
+        /// the statement's alias) and see none of its WITH queries.
+        fn withSecurity(context: *const Context, scope: *Scope, where: u16, security: u16, target: ast.Ident) Error!u16 {
             if (security == none) return where;
             var exempt = context.*;
             exempt.column_reads = null;
             // The target's policies read the target only: an UPDATE FROM /
             // DELETE USING item sharing a column name is out of their reach.
             const saved = scope.rel_count;
+            const ctes = scope.ctes;
+            const name = scope.rels[0].name;
+            const aliased = scope.rels[0].aliased;
             scope.rel_count = 1;
+            scope.ctes = null;
+            scope.rels[0].name = toName(context, target);
+            scope.rels[0].aliased = false;
             const quals = bindWhere(&exempt, scope, security);
             scope.rel_count = saved;
+            scope.ctes = ctes;
+            scope.rels[0].name = name;
+            scope.rels[0].aliased = aliased;
             const bound = try quals;
             if (where == none) return bound;
             return context.pool.add(.{ .kind = .and_op, .a = bound, .b = where, .ty = .boolean });
@@ -26252,7 +26269,7 @@ pub fn Binder(comptime config: types.Config) type {
                             return err;
                         };
                     }
-                    out.where = try withSecurity(context, &scope, try bindWhere(context, &scope, update.where), update.security);
+                    out.where = try withSecurity(context, &scope, try bindWhere(context, &scope, update.where), update.security, update.table);
                     out.current_of = update.current_of;
                     // The key probe reads relation 0 only: no probe with FROM.
                     out.key = if (out.from != none) none else primaryKey(context, entry, out.where);
@@ -26284,7 +26301,7 @@ pub fn Binder(comptime config: types.Config) type {
                         try bindSources(context, delete.using, &scope, &out.using, &out.offsets);
                         try targetNameConflict(context, delete.using, &scope);
                     }
-                    out.where = try withSecurity(context, &scope, try bindWhere(context, &scope, delete.where), delete.security);
+                    out.where = try withSecurity(context, &scope, try bindWhere(context, &scope, delete.where), delete.security, delete.table);
                     out.current_of = delete.current_of;
                     if (delete.returning.output and out.using != none) return error.UnsupportedStatement;
                     out.returning = try bindReturning(context, index, &delete.returning, if (family) delete.alias orelse delete.table else delete.alias, .delete, &scope);
