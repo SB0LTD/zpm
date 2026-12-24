@@ -983,6 +983,30 @@ fn round18Views() !void {
     try expect("SELECT n, c FROM r18_sh ORDER BY n", "a|1;c|6");
     try run("DROP VIEW r18_shv");
     try run("DROP TABLE r18_sh, r18_cand");
+    // RETURNING old / new through automatically updatable views
+    // (updatable_views.sql rw_view2, PostgreSQL 18.7's rows): a view
+    // column that is no base column is NULL in the image an action lacks.
+    try run("CREATE TABLE r18_b (a int PRIMARY KEY, b text DEFAULT 'Unspecified')");
+    try run("INSERT INTO r18_b VALUES (1, 'Row 1'), (3, 'Row 3'), (4, 'Row 4')");
+    try run("CREATE VIEW r18_v1 AS SELECT b AS bb, a AS aa, 'Const1' AS c FROM r18_b WHERE a > 0");
+    try run("CREATE VIEW r18_v2 AS SELECT aa AS aaa, bb AS bbb, c AS c1, 'Const2' AS c2 FROM r18_v1 WHERE aa < 10");
+    try expect("MERGE INTO r18_v2 t USING (VALUES (3, 'R3'), (4, 'R4'), (5, 'R5')) AS v(a, b) ON aaa = v.a WHEN MATCHED AND aaa = 3 THEN DELETE " ++
+        "WHEN MATCHED THEN UPDATE SET bbb = v.b WHEN NOT MATCHED THEN INSERT (aaa) VALUES (v.a) RETURNING merge_action(), v.*, (SELECT old), (SELECT (SELECT new)), t.*",
+        "DELETE|3|R3|(3,\"Row 3\",Const1,Const2)|NULL|3|Row 3|Const1|Const2;" ++
+        "UPDATE|4|R4|(4,\"Row 4\",Const1,Const2)|(4,R4,Const1,Const2)|4|R4|Const1|Const2;" ++
+        "INSERT|5|R5|NULL|(5,Unspecified,Const1,Const2)|5|Unspecified|Const1|Const2");
+    try expect("SELECT * FROM r18_v2 ORDER BY aaa", "1|Row 1|Const1|Const2;4|R4|Const1|Const2;5|Unspecified|Const1|Const2");
+    try expect("UPDATE r18_v2 SET bbb = 'x' WHERE aaa = 4 RETURNING old.*, new.*", "4|R4|Const1|Const2|4|x|Const1|Const2");
+    try expect("INSERT INTO r18_v2 (aaa) VALUES (6) RETURNING old.*, new.*", "NULL|NULL|NULL|NULL|6|Unspecified|Const1|Const2");
+    try expect("DELETE FROM r18_v2 WHERE aaa = 6 RETURNING old, new, new.c2", "(6,Unspecified,Const1,Const2)|NULL|NULL");
+    // An INSTEAD OF trigger view: NEW is the row the trigger returned.
+    try run("CREATE VIEW r18_tv AS SELECT a, b FROM r18_b");
+    try run("CREATE FUNCTION r18_trg() RETURNS trigger AS $$ BEGIN UPDATE r18_b SET b = NEW.b WHERE a = OLD.a; NEW.b := 'T ' || NEW.b; RETURN NEW; END $$ LANGUAGE plpgsql");
+    try run("CREATE TRIGGER r18_tv_upd INSTEAD OF UPDATE ON r18_tv FOR EACH ROW EXECUTE FUNCTION r18_trg()");
+    try expect("UPDATE r18_tv SET b = 'y' WHERE a = 1 RETURNING old.*, new.*, b", "1|Row 1|1|T y|T y");
+    try run("DROP VIEW r18_tv");
+    try run("DROP FUNCTION r18_trg()");
+    try run("DROP TABLE r18_b CASCADE");
 }
 
 /// Round 17 (views lane): sublinks over VALUES with a row operand, a
