@@ -27634,6 +27634,9 @@ pub fn Binder(comptime config: types.Config) type {
                 .add_identity, .drop_identity, .set_generated, .identity_options, .restart_identity => true,
                 // Column defaults recurse too (ATSimpleRecursion).
                 .set_default, .drop_default => true,
+                // REPLICA IDENTITY takes partitioned tables and never
+                // recurses (ATSimplePermissions ATT_PARTITIONED_TABLE).
+                .replica_identity => true,
                 .validate_constraint => |ident| blk: {
                     const keyed = &context.tables[index];
                     const name = toName(context, ident);
