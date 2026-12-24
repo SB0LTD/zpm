@@ -661,6 +661,20 @@ fn partitionedIndexes() !void {
     try sameState(&.{ index_tree, "SELECT relname FROM pg_class WHERE relname LIKE 'ip%' ORDER BY relname COLLATE \"C\"" });
 }
 
+/// ALTER INDEX on a temporary table's index (constraints.sql): the
+/// unqualified name is found in pg_temp; attaching the partition's index
+/// CREATE INDEX already attached does nothing.
+fn temporaryIndexAttach() !void {
+    reset();
+    try run("CREATE TEMP TABLE t (a integer, b integer) PARTITION BY HASH (a, b)");
+    try run("CREATE TEMP TABLE tp (a integer, b integer, UNIQUE (b, a))");
+    try run("ALTER TABLE t ATTACH PARTITION tp FOR VALUES WITH (MODULUS 1, REMAINDER 0)");
+    try run("CREATE UNIQUE INDEX t_b_idx ON t (b, a)");
+    try run("ALTER INDEX t_b_idx ATTACH PARTITION tp_b_a_key");
+    try run("ALTER INDEX t_b_idx RENAME TO t_b_idx2");
+    try expect("SELECT count(*) FROM pg_class WHERE relname = 't_b_idx2'", "1");
+}
+
 // ---- several actions with identity / PRIMARY KEY in a family (round 7) -------
 
 fn multiActionKeys() !void {
@@ -1856,6 +1870,7 @@ pub fn main() !void {
     try generatedAndRouting();
     try addComputedColumns();
     try addPartitionedIdentity();
+    try temporaryIndexAttach();
     try deleteSetColumns();
     try foreignKeyForms();
     try rowTypeInUse();

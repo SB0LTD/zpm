@@ -27337,20 +27337,23 @@ pub fn Binder(comptime config: types.Config) type {
                 return err;
             };
             const found = context.catalog.findIn(namespace, wanted.slice(), context.snapshot) orelse {
-                // An index's RENAME TO (ALTER INDEX or ALTER TABLE).
+                // An index's RENAME TO (ALTER INDEX or ALTER TABLE). An
+                // unqualified index name is searched along the path (a
+                // temporary table's index lives in pg_temp).
+                const index_namespace = indexPathNamespace(context, alter.table.schema, alter.table.name) catch namespace;
                 if (alter.actions.len == 1 and context.family_target == null) switch (context.pool.actionsOf(alter.actions)[0]) {
-                    .rename_table => |ident| if (try bindIndexRename(context, namespace, wanted.slice(), toName(context, ident), bound)) return,
-                    .attach_partition => |attach| if (try bindIndexAttach(context, alter, namespace, wanted.slice(), attach.table, bound)) return,
+                    .rename_table => |ident| if (try bindIndexRename(context, index_namespace, wanted.slice(), toName(context, ident), bound)) return,
+                    .attach_partition => |attach| if (try bindIndexAttach(context, alter, index_namespace, wanted.slice(), attach.table, bound)) return,
                     .column_option => |*option| if (option.option == .index_statistics) {
-                        if (try bindIndexStatistics(context, namespace, wanted.slice(), option, bound)) return;
+                        if (try bindIndexStatistics(context, index_namespace, wanted.slice(), option, bound)) return;
                     },
-                    .detach_partition => if (secondaryIndexNamed(context, namespace, wanted.slice())) |at| {
+                    .detach_partition => if (secondaryIndexNamed(context, index_namespace, wanted.slice())) |at| {
                         return fail(context, error.WrongObjectType).message("ALTER action DETACH PARTITION cannot be performed on relation \"{s}\"", .{wanted.slice()})
                             .detail("This operation is not supported for {s}.", .{if (context.tables[at.slot].relkind == 'p') "partitioned indexes" else "indexes"}).raise();
                     },
                     // AT_SetOptions / AT_ResetOptions: tables, materialized
                     // views and foreign tables only (ATSimplePermissions).
-                    .column_settings => |settings| if (secondaryIndexNamed(context, namespace, wanted.slice())) |at| {
+                    .column_settings => |settings| if (secondaryIndexNamed(context, index_namespace, wanted.slice())) |at| {
                         return fail(context, error.WrongObjectType).message("ALTER action ALTER COLUMN ... {s} cannot be performed on relation \"{s}\"", .{ if (settings.reset) "RESET" else "SET", wanted.slice() })
                             .detail("This operation is not supported for {s}.", .{if (context.tables[at.slot].relkind == 'p') "partitioned indexes" else "indexes"}).raise();
                     },
