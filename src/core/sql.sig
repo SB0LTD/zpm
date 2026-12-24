@@ -44146,8 +44146,28 @@ pub fn Database(comptime config: Config) type {
             var args: [3]V.Cell = .{ value, .{ .integer = typmod }, .{ .boolean = false } };
             const count: usize = @min(routine.arg_count, 3);
             var out: V.Cell = .null_value;
-            try routineHookCall(self, routine_index, &args, count, &out);
+            // fmgr_sql's error context: a one-statement SQL body evaluated
+            // in place (sqlFunctionExpression) has no statement frame of
+            // its own, so the call names its statement 1 (cast_invoker's
+            // `SQL function "sql_to_date" statement 1`).
+            const one_statement = routine.language == 0 and oneStatement(routineText(routine));
+            if (one_statement) try self.routineContextEnter(.{ .kind = .sql_function, .routine = routine_index, .number = 1, .source = cast_statement_marker });
+            defer if (one_statement) self.routineContextLeave();
+            routineHookCall(self, routine_index, &args, count, &out) catch |err| {
+                if (one_statement) self.routineContextCapture(err);
+                return err;
+            };
             return out;
+        }
+
+        /// Marks the statement frame routineUserCast enters for a SQL cast
+        /// function: sqlFunctionStatement runs that statement in it.
+        const cast_statement_marker: []const u8 = "cast";
+
+        fn oneStatement(text_body: []const u8) bool {
+            var statements: R.Statements = .{ .source = text_body };
+            _ = (statements.next() catch return false) orelse return false;
+            return (statements.next() catch return false) == null;
         }
 
         /// Parses, binds (names read `frame`'s variables) and evaluates an
@@ -48248,8 +48268,13 @@ pub fn Database(comptime config: Config) type {
         /// Statement `number` of SQL routine `routine` ('SQL function "f"
         /// statement N' in the error context).
         fn sqlFunctionStatement(self: *Self, frame: *R.Frame, text: []const u8, capture: ?*R.Capture, routine: ?usize, number: usize) Error!usize {
-            try self.routineContextEnter(.{ .kind = .sql_function, .routine = routine, .number = number });
-            defer self.routineContextLeave();
+            // routineUserCast entered this statement's frame already.
+            const entered = self.context_len != 0 and blk: {
+                const top = &self.context_items[self.context_len - 1];
+                break :blk top.kind == .sql_function and top.source.ptr == cast_statement_marker.ptr and top.number == number and top.routine != null and routine != null and top.routine.? == routine.?;
+            };
+            if (!entered) try self.routineContextEnter(.{ .kind = .sql_function, .routine = routine, .number = number });
+            defer if (!entered) self.routineContextLeave();
             return self.routineStatement(frame, text, capture) catch |err| {
                 self.routineContextCapture(err);
                 return err;
