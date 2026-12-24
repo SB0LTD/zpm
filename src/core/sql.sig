@@ -54627,7 +54627,16 @@ pub fn Database(comptime config: Config) type {
             if (index >= config.tables) return;
             // An open streamed cursor of this session reads it (another
             // session's waits for the table lock its transaction holds).
-            if (self.cursorStreamOn(index, self.sessionState().id)) return self.inUse(index, verb);
+            const session_id = self.sessionState().id;
+            if (self.cursorStreamOn(index, session_id)) return self.inUse(index, verb);
+            // An open cursor keeping its rows still holds its scan of the
+            // table (the portal's executor state keeps the relation
+            // referenced until CLOSE); a held cursor whose transaction
+            // committed was materialized and holds none.
+            for (self.cursors.slots[0..self.cursors.slot_end]) |*cursor| {
+                const scanned = cursor.table orelse continue;
+                if (cursor.used and !cursor.committed and cursor.session == session_id and scanned == index) return self.inUse(index, verb);
+            }
             if (self.nested_depth == 0) return;
             if (self.nested_use[index / 64] & (@as(u64, 1) << @intCast(index % 64)) != 0) return self.inUse(index, verb);
         }
