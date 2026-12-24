@@ -3897,7 +3897,7 @@ pub const Cursor = struct {
 /// Kinds whose objects own an OID (allocated from the database counter).
 pub fn ownsOid(kind: Kind) bool {
     return kind == .role or kind == .member or kind == .policy or kind == .fdw or kind == .server or kind == .publication or kind == .statistics or publicationMembership(kind) or userType(kind) or kind == .collation or
-        kind == .user_mapping or kind == .domain_constraint or kind == .extension or ddlKind(kind) or kind == .event_trigger or kind == .operator or kind == .amop or kind == .amproc;
+        kind == .user_mapping or kind == .domain_constraint or kind == .extension or ddlKind(kind) or kind == .event_trigger or kind == .operator or kind == .amop or kind == .amproc or kind == .fk_clone;
 }
 
 /// Kinds whose objects carry a unique name.
