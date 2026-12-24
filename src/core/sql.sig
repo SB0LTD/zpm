@@ -36035,8 +36035,6 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
-        /// Binds view `view`'s stored query as a nested statement, recording
-        /// which columns of `usage.table` it references.
         /// A live routine returns `table`'s row type (its columns are a
         /// function RTE's in a view reading it; process_function_rte_ref).
         fn rowTypeRoutine(self: *const Self, table: *const S.Table, snap: Snapshot) bool {
@@ -36048,6 +36046,8 @@ pub fn Database(comptime config: Config) type {
             return false;
         }
 
+        /// Binds view `view`'s stored query as a nested statement, recording
+        /// which columns of `usage.table` it references.
         noinline fn viewColumnUsage(self: *Self, slot: u16, view: usize, columns_used: *B.ColumnUsage, snap: Snapshot) Error!void {
             const mark = try self.nestedEnter(slot);
             defer self.nestedLeave(slot, mark);
