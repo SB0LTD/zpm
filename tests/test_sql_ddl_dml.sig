@@ -261,6 +261,11 @@ fn familyWrites() !void {
     // A function in FROM is named by its function (returning.sql's foo_f).
     try affects("UPDATE fa SET v = fa.v + generate_series.generate_series - 1 FROM generate_series(1, 1) WHERE fa.id = 4 AND generate_series.generate_series = 1", 1, "");
     try expect(family_probes[0], "1|0;2|0;3|62;4|7;5|8");
+    // A family in FROM / USING reads every member (its tableoid stays
+    // outside *).
+    try affects("UPDATE ONLY fa SET v = fa.v FROM fb f WHERE f.id = fa.id + 4 RETURNING fa.id, f.id, f.w", 1, "1|5|3");
+    try affects("DELETE FROM ONLY fa USING fb f WHERE f.id = fa.id + 10", 0, "");
+    try expect(family_probes[0], "1|0;2|0;3|62;4|7;5|8");
     // A member's own CHECK fails the whole statement (23514), as does an
     // inherited one; nothing changes in any member.
     try run("ALTER TABLE fb ADD CONSTRAINT fb_v CHECK (v <> 99)");

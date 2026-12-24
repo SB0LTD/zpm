@@ -546,6 +546,15 @@ pub fn Binder(comptime config: types.Config) type {
                 // (returning.sql: UPDATE foo ... FROM foo_f() WHERE foo_f.f1 = ...).
                 if (item.function != none) rel.name = toName(context, item.name);
                 if (item.alias) |alias| rel.name = toName(context, alias);
+                // A family's (or a row-security expansion of one) hidden
+                // tableoid stays outside * and the width, as bindPlan's
+                // relation keeps it.
+                if (rel.table == null and rel.plan != none and rel.cte == no_cte) {
+                    const child_plan = &plans.items[rel.plan];
+                    const last_tableoid = child_plan.count != 0 and types.same(child_plan.names[child_plan.count - 1].slice(), "tableoid");
+                    if (item.family) rel.family_tableoid = last_tableoid;
+                    if (item.secured_table != none and child_plan.count == context.tables[item.secured_table].column_count + 1 and last_tableoid) rel.family_tableoid = true;
+                }
                 scope.rels[position + 1] = rel;
                 // The star output lists each item's columns in order; a
                 // USING merge would break the layout (0A000).
