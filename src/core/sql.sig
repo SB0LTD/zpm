@@ -151,6 +151,7 @@ const role_password = @import("sql/role_password.sig");
 const AclRules = @import("sql/acl_update.sig");
 const operator_catalog = @import("sql/operator_catalog.sig");
 const index_operator_catalog = @import("sql/index_operator_catalog.sig");
+const index_operator_data = @import("sql/index_operator_data.sig");
 const array_module = @import("sql/array.sig");
 const rel_settings = @import("sql/rel_settings.sig");
 const text_search_module = @import("sql/text_search.sig");
@@ -29090,8 +29091,14 @@ pub fn Database(comptime config: Config) type {
             const self: *const Self = @ptrCast(@alignCast(ptr));
             const ops = @import("sql/index_operator_catalog.sig");
             switch (kind) {
-                .opfamily => for (ops.btree_families) |family| if (family.oid == oid) return true,
-                .opclass => for (ops.btree_families) |family| for (family.classes) |class| if (class.oid == oid) return true,
+                .opfamily => {
+                    for (ops.btree_families) |family| if (family.oid == oid) return true;
+                    for (index_operator_data.families) |family| if (family.oid == oid) return true;
+                },
+                .opclass => {
+                    for (ops.btree_families) |family| for (family.classes) |class| if (class.oid == oid) return true;
+                    for (index_operator_data.classes) |class| if (class.oid == oid) return true;
+                },
                 .operator => {
                     for (operator_catalog.operators) |op| if (op.oid == oid) return true;
                     return null;
@@ -29127,16 +29134,28 @@ pub fn Database(comptime config: Config) type {
                     if (types.same(other.name.slice(), object.name.slice())) return false;
                 }
                 // A built-in of that name in pg_catalog hides it too.
-                if (namespace == catalog_module.catalog_namespace and builtinObjectNamed(kind, object.name.slice())) return false;
+                if (namespace == catalog_module.catalog_namespace and builtinObjectNamed(kind, object.name.slice(), object.grantee)) return false;
             }
             return false;
         }
 
-        fn builtinObjectNamed(kind: value_module.VisibleKind, name: []const u8) bool {
+        /// A built-in object of `kind` named `name` (an operator class or
+        /// family: of access method `method`).
+        fn builtinObjectNamed(kind: value_module.VisibleKind, name: []const u8, method: u32) bool {
             const ops = @import("sql/index_operator_catalog.sig");
             switch (kind) {
-                .opfamily => for (ops.btree_families) |family| if (types.same(family.name, name)) return true,
-                .opclass => for (ops.btree_families) |family| for (family.classes) |class| if (types.same(class.name, name)) return true,
+                .opfamily => {
+                    if (method == catalog_module.btree_access_method) {
+                        for (ops.btree_families) |family| if (types.same(family.name, name)) return true;
+                    }
+                    for (index_operator_data.families) |family| if (family.method == method and types.same(family.name, name)) return true;
+                },
+                .opclass => {
+                    if (method == catalog_module.btree_access_method) {
+                        for (ops.btree_families) |family| for (family.classes) |class| if (types.same(class.name, name)) return true;
+                    }
+                    for (index_operator_data.classes) |class| if (class.method == method and types.same(class.name, name)) return true;
+                },
                 .ts_config => return types.same(catalog_module.simple_configuration.name, name),
                 .ts_dict => return types.same(catalog_module.simple_dictionary.name, name),
                 .ts_parser => return types.same(catalog_module.text_parser.name, name),
@@ -30391,6 +30410,10 @@ pub fn Database(comptime config: Config) type {
             // separately registered support-procedure routines.
             // User families' members (ALTER OPERATOR FAMILY ... ADD).
             if (view == .pg_amproc) {
+                // The built-in btree and hash families' support functions.
+                for (index_operator_data.procedures) |entry| {
+                    try sink.add(&.{ intCell(entry.oid), intCell(entry.family), intCell(entry.left), intCell(entry.right), intCell(entry.number), .{ .regproc = entry.target } });
+                }
                 for (&self.catalog_objects.items) |*o| {
                     if (o.kind != .amproc or !O.visible(o, snapshot)) continue;
                     try sink.add(&.{ intCell(o.oid), intCell(o.target), intCell(o.grantee), intCell(@as(u32, @bitCast(o.sub))), intCell(o.flags), .{ .regproc = CO.memberWord(o.textSlice(), 0) } });
@@ -30403,6 +30426,14 @@ pub fn Database(comptime config: Config) type {
                         intCell(entry.oid), intCell(entry.family), intCell(entry.left), intCell(entry.right),
                         intCell(entry.number), .{ .pg_internal_char = 's' }, intCell(entry.operator),
                         intCell(catalog_module.btree_access_method), intCell(0),
+                    });
+                }
+                // The other access methods' built-in families.
+                for (index_operator_data.operators) |entry| {
+                    try sink.add(&.{
+                        intCell(entry.oid), intCell(entry.family), intCell(entry.left), intCell(entry.right),
+                        intCell(entry.number), .{ .pg_internal_char = entry.purpose }, intCell(entry.target),
+                        intCell(entry.method), intCell(entry.sort_family),
                     });
                 }
                 for (&self.catalog_objects.items) |*o| {
@@ -30503,6 +30534,13 @@ pub fn Database(comptime config: Config) type {
                         try sink.add(&.{ intCell(class.oid), method, nameCell(class.name), namespace, owner,
                             intCell(family.oid), intCell(types.typeOid(class.input)), boolCell(true), intCell(0) });
                     }
+                }
+                // The other access methods' built-in classes and families.
+                if (view == .pg_opfamily) {
+                    for (index_operator_data.families) |family| try sink.add(&.{ intCell(family.oid), intCell(family.method), nameCell(family.name), namespace, owner });
+                } else for (index_operator_data.classes) |class| {
+                    try sink.add(&.{ intCell(class.oid), intCell(class.method), nameCell(class.name), namespace, owner,
+                        intCell(class.family), intCell(class.input), boolCell(class.default), intCell(class.key) });
                 }
                 try self.ddlCatalogRows(view, snapshot, sink);
                 return true;

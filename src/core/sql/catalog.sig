@@ -1147,7 +1147,7 @@ pub const builtin_callbacks = [_]BuiltinCallback{
     .{ .oid = 3459, .name = "lo_get", .args = &.{ 26, 20, 23 }, .result = 17, .volatility = 'v', .source = "be_lo_get_fragment" },
     .{ .oid = 6177, .name = "date_bin", .args = &.{ 1186, 1114, 1114 }, .result = 1114, .source = "timestamp_bin" },
     .{ .oid = 6178, .name = "date_bin", .args = &.{ 1186, 1184, 1184 }, .result = 1184, .source = "timestamptz_bin" },
-} ++ psql_described_callbacks ++ overlap_callbacks ++ wave7_callbacks ++ aggregate_support_callbacks ++ operator_support_callbacks ++ btree_support_callbacks ++ foreign_key_trigger_callbacks;
+} ++ psql_described_callbacks ++ overlap_callbacks ++ wave7_callbacks ++ aggregate_support_callbacks ++ operator_support_callbacks ++ btree_support_callbacks ++ foreign_key_trigger_callbacks ++ index_support_callbacks;
 
 /// The trigger functions of foreign keys' internal triggers (pg_trigger
 /// tgfoid; round 13, ddl lane). Catalog rows only: the engine checks
@@ -1205,6 +1205,16 @@ const btree_support_callbacks = [_]BuiltinCallback{
     .{ .oid = 2191, .name = "btint42cmp", .args = &.{ 23, 21 }, .result = 23 },
     .{ .oid = 5051, .name = "btequalimage", .args = &.{26}, .result = 16 },
     .{ .oid = 6403, .name = "btint4skipsupport", .args = &.{internal_type_oid}, .result = 2278 },
+};
+
+/// The support functions of the built-in btree and hash families
+/// (pg_amproc; round 18, near lane): index_operator_data.sig. Catalog rows
+/// only: indexes compare and hash with the store's typed functions.
+const index_support_callbacks = blk: {
+    const data = @import("index_operator_data.sig");
+    var out: [data.support_functions.len]BuiltinCallback = undefined;
+    for (data.support_functions, 0..) |f, index| out[index] = .{ .oid = f.oid, .name = f.name, .args = f.args, .result = f.result, .source = f.source, .volatility = f.volatility, .strict = f.strict };
+    break :blk out;
 };
 
 /// pg_proc rows CREATE OPERATOR may name (round 2, routines lane):
