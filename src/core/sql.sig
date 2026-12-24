@@ -9283,7 +9283,17 @@ pub fn Database(comptime config: Config) type {
                     if (!layout_same) remapImages(&ctx, table, bound_table, &mapped);
                     ctx.row_tableoid = table.oid;
                     ctx.old_tableoid = 0;
-                    if (list.system_columns) systemImages(&ctx, table, bound_table, entry, &system_rows);
+                    if (list.system_columns) {
+                        systemImages(&ctx, table, bound_table, entry, &system_rows);
+                        // ExecOnConflictUpdate locks the row before it
+                        // updates it: the new version keeps the locker, this
+                        // transaction, in xmax.
+                        if (kinds == .upsert and entry.kind == .update) {
+                            const at = bound_table.column_count;
+                            system_rows[0][at + 3] = system_rows[0][at + 1];
+                            if (comptime config.relations >= 3) system_rows[2][at + 3] = system_rows[2][at + 1];
+                        }
+                    }
                     // A row an UPDATE moved to another partition (moveRow:
                     // the delete right before its insert) keeps its OLD,
                     // with the old partition's tableoid and ctid.

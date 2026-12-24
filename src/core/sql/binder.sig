@@ -5405,6 +5405,12 @@ pub fn Binder(comptime config: types.Config) type {
                     try typeExpr(context, inner, key.expr);
                     if (context.node(key.expr).ty == .unknown) try coerce(context, key.expr, .text);
                     try orderableType(context.node(key.expr).ty);
+                    try usingOperator(context, key, context.node(key.expr).ty);
+                    if (key.using != 0 and Ast.using_operators[key.using - 1][0] == '*') {
+                        // The layout names one such key among the first seven.
+                        if (layout.image_key != 0 or index >= 7) return error.UnsupportedStatement;
+                        layout.image_key = index + 1;
+                    }
                     try keyCollation(context, key.expr, true);
                     if (n.distinct) {
                         // findTargetlistEntrySQL99: the argument with its
@@ -18711,6 +18717,10 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     for (s.rels[s.rel_first..s.rel_count], s.rel_first..) |*rel, index| {
                         if (!types.same(rel.name.slice(), q.slice())) continue;
+                        // scanNameSpaceForRefname: two items of one block by
+                        // that name.
+                        if (s.plan != none) for (s.rels[index + 1 .. s.rel_count]) |*other| if (types.same(other.name.slice(), q.slice()))
+                            return failAt(context, error.AmbiguousAlias, identStart(n.qualifier)).message("table reference \"{s}\" is ambiguous", .{q.slice()}).raise();
                         const column = selectableColumn(context, rel, wanted.slice(), true) orelse return missingColumn(context, scope, n);
                         if (repeatedColumn(context, rel, wanted.slice(), column)) return failAt(context, error.AmbiguousColumn, identStart(n.name)).message("column reference \"{s}\" is ambiguous", .{wanted.slice()}).raise();
                         try opaqueColumn(context, scope, rel, column);
@@ -18950,17 +18960,25 @@ pub fn Binder(comptime config: types.Config) type {
                     if (rel.using_alias.len == 0 or !types.same(toName(context, rel.using_alias).slice(), wanted.slice())) continue;
                     var head: u16 = none;
                     var last: u16 = none;
+                    // The row keeps the merged columns' names: a plan that
+                    // never runs holds them (as bindWholeRow's derived table).
+                    var names: u16 = none;
                     for (s.using[0..s.using_count]) |*entry| {
                         if (entry.item != index) continue;
                         const id = try context.pool.add(.{ .kind = .column });
                         try bindUsing(context, scope, context.node(id), s, level, entry);
+                        if (context.plans != null) {
+                            if (names == none) names = try newPlan(context);
+                            const shown = try context.pool.add(.{ .kind = .null_literal, .ty = context.node(id).ty, .constant = true });
+                            try addTarget(context, &plansOf(context).items[names], shown, entry.name);
+                        }
                         if (last == none) head = id else context.node(last).next = id;
                         last = id;
                     }
                     if (head == none) return error.TableNotFound;
                     const next = n.next;
                     const name = n.name;
-                    n.* = .{ .kind = .row_constructor, .b = head, .next = next, .name = name };
+                    n.* = .{ .kind = .row_constructor, .b = head, .next = next, .name = name, .integer = if (names == none) 0 else @as(i64, names) + 1 };
                     return bindRecordValue(context, scope, nodeIndex(context, n));
                 }
             }
@@ -20320,9 +20338,9 @@ pub fn Binder(comptime config: types.Config) type {
         /// checkNameSpaceConflicts (parse_relation.c, B12 wave 7, RB-35): two
         /// FROM items of one query level with the same name are 42712, unless
         /// both are unaliased relations of different schemas.
-        fn nameConflict(scope: *const Scope, rel: *const Relation, index: usize) bool {
+        fn nameConflict(rel: *const Relation, others: []const Relation) bool {
             if (rel.name.len == 0) return false;
-            for (scope.rels[0..index]) |*other| {
+            for (others) |*other| {
                 if (!std.mem.eql(u8, other.name.slice(), rel.name.slice())) continue;
                 const relations = !rel.aliased and !other.aliased and rel.namespace != 0 and other.namespace != 0 and
                     (rel.table != null or rel.view != null or rel.plan != none) and (other.table != null or other.view != null or other.plan != none);
@@ -24261,7 +24279,11 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 if (item.column_aliases != none) try applyColumnAliases(context, item, &rel, &source);
                 if (item.using_alias) |alias| rel.using_alias = alias;
-                if (nameConflict(&scope, &rel, index)) return fail(context, error.DuplicateAlias).message("table name \"{s}\" specified more than once", .{rel.name.slice()}).raise();
+                // Items before the parenthesized operand this one is in are
+                // compared once that operand ends (transformFromClauseItem):
+                // a LATERAL item inside finds a shared name ambiguous first.
+                const operand = if (item.group_end != none) index else enclosingGroup(q, index);
+                if (nameConflict(&rel, scope.rels[operand..index])) return fail(context, error.DuplicateAlias).message("table name \"{s}\" specified more than once", .{rel.name.slice()}).raise();
                 // A JOIN ... USING alias shares the FROM namespace with the
                 // relation names (checkNameSpaceConflicts).
                 if (usingAliasConflict(context, &scope, &rel, index)) |name| return fail(context, error.DuplicateAlias).message("table name \"{s}\" specified more than once", .{name.slice()}).raise();
@@ -24275,7 +24297,10 @@ pub fn Binder(comptime config: types.Config) type {
                 var group = index;
                 while (group != 0) {
                     group -= 1;
-                    if (q.items[group].group_end == index) try bindJoinCondition(context, &scope, q, id, group, index);
+                    if (q.items[group].group_end != index) continue;
+                    for (scope.rels[group .. index + 1]) |*member| if (nameConflict(member, scope.rels[enclosingGroup(q, group)..group]))
+                        return fail(context, error.DuplicateAlias).message("table name \"{s}\" specified more than once", .{member.name.slice()}).raise();
+                    try bindJoinCondition(context, &scope, q, id, group, index);
                 }
             }
             const p = &plans.items[id];
@@ -31405,6 +31430,12 @@ pub fn Binder(comptime config: types.Config) type {
         /// key or non-deferrable UNIQUE constraint or index of it (42830);
         /// the column types must match (42804). A reference to the table
         /// being created keeps ref_oid 0 until CREATE assigns its OID.
+        /// transformFkeyCheckAttrs: a unique index a foreign key may
+        /// reference has neither a predicate nor expression elements.
+        fn referencedIndex(index: *const S.Index) bool {
+            return index.unique and index.predicate.slice().len == 0 and index.expressions.slice().len == 0;
+        }
+
         fn bindForeignKey(context: *const Context, definition: *const Ast.ConstraintDef, out: *const TableDraft, entry: *S.Constraint, name2: *[256]u8, name2_len: *usize, later: []const Ast.ConstraintDef) Error!void {
             const columns = out.columns;
             // Temporal foreign keys (PostgreSQL 18; tableddl lane): the last
@@ -31541,9 +31572,23 @@ pub fn Binder(comptime config: types.Config) type {
                     if (constraint.kind == .exclusion and constraint.period != 0 and entry.period != 0 and !constraint.deferrable and sameColumnSet(constraint.keyColumns(), &used)) unique = true;
                 }
                 for (table.indexes[0..table.index_count]) |*index| {
-                    if (index.unique and sameColumnSet(index.keyColumns(), &used)) unique = true;
+                    if (referencedIndex(index) and sameColumnSet(index.keyColumns(), &used)) unique = true;
                 }
             } else {
+                // ALTER TABLE ... ADD FOREIGN KEY onto the table itself: its
+                // unique indexes (by column name, as the same statement may
+                // have changed the numbering).
+                if (context.catalog.findIn(out.namespace, out.name.slice(), context.snapshot)) |slot| {
+                    const existing = &context.tables[slot];
+                    for (existing.indexes[0..existing.index_count]) |*index| {
+                        if (!referencedIndex(index)) continue;
+                        var key_used: [config.columns]bool = @splat(false);
+                        const complete = for (index.keyColumns()) |key| {
+                            key_used[definitionColumn(columns, existing.columns[key].name.slice()) orelse break false] = true;
+                        } else true;
+                        if (complete and std.mem.eql(bool, &key_used, &used)) unique = true;
+                    }
+                }
                 for (columns, 0..) |*column, index| {
                     if (column.primary_key) {
                         var exact = true;
