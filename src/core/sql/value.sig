@@ -1545,15 +1545,85 @@ pub fn Io(comptime config: types.Config) type {
         /// multirange(range) and the range -> multirange cast.
         /// `multirange_type`: the result type (a user range shares its
         /// subtype with a built-in one, so the cell cannot name it).
-        pub fn multirangeOf(range_cell: *const V.Cell, multirange_type: Type) Error!V.Cell {
-            var set: V.Text = .{};
-            var scratch: V.Text = .{};
+        pub fn multirangeOf(range_cell: *const V.Cell, multirange_type: Type, session: *const Session) Error!V.Cell {
             const range = V.Ranges.decode(range_cell.range.slice());
             const range_data = multirange.rangeOf(types.dataTypeOf(multirange_type)) orelse types.rangeOfData(range.subtype) orelse return error.UndefinedFunction;
-            V.Multiranges.empty(range_data, &set);
-            try V.Multiranges.add(&set, &range, &scratch);
-            return .{ .multirange = set };
+            var builder = MultirangeBuilder.init(range_data);
+            errdefer builder.discard();
+            try builder.add(&range, session);
+            return .{ .multirange = try builder.finish(session) };
         }
+
+        /// A range's cell bytes: inline, else (round 18, types lane: a
+        /// bound longer than a cell) written out of line in the statement
+        /// value region; TextCapacity without one.
+        pub fn rangeTextIn(range: *const V.Ranges.Range, session: *const Session) Error!V.Text {
+            var out: V.Text = .{};
+            V.Ranges.encode(range, &out) catch |err| {
+                if (err != error.TextCapacity) return err;
+                if (comptime config.text_bytes < @sizeOf(usize)) return err;
+                const region = spillRegion(session) orelse return err;
+                var sink: V.Arrays.Out = .{ .bytes = region.available(), .wide = true };
+                try V.Ranges.encodeOut(range, &sink);
+                if (sink.len > outOfLineLimit(session)) return error.ProgramLimitExceeded;
+                region.used += sink.len;
+                return V.Text.fromValueBytes(sink.slice());
+            };
+            return out;
+        }
+
+        /// A multirange built range by range (Multiranges.add): in a cell
+        /// while it fits, then (round 18, types lane) in two halves of a
+        /// claim on the top of the statement value region, so ranges and
+        /// bounds the caller spills meanwhile stay below it. finish()
+        /// copies a longer result out of line and gives the claim back.
+        pub const MultirangeBuilder = struct {
+            set: V.Text = .{},
+            scratch: V.Text = .{},
+            claim: TopClaim = .{},
+            wide_set: V.Arrays.Out = undefined,
+            wide_scratch: V.Arrays.Out = undefined,
+            wide: bool = false,
+
+            pub fn init(range_type: types.DataType) MultirangeBuilder {
+                var builder: MultirangeBuilder = .{};
+                V.Multiranges.empty(range_type, &builder.set);
+                return builder;
+            }
+
+            pub fn add(self: *MultirangeBuilder, range: *const V.Ranges.Range, session: *const Session) Error!void {
+                if (self.wide) return V.Multiranges.addOut(&self.wide_set, range, &self.wide_scratch);
+                // add() leaves `set` as it was when the result outgrows it.
+                V.Multiranges.add(&self.set, range, &self.scratch) catch |err| {
+                    if (err != error.TextCapacity) return err;
+                    try self.widen(session);
+                    return V.Multiranges.addOut(&self.wide_set, range, &self.wide_scratch);
+                };
+            }
+
+            fn widen(self: *MultirangeBuilder, session: *const Session) Error!void {
+                const bytes = self.claim.take(session, 2);
+                if (bytes.len == 0) return error.TextCapacity;
+                const half = bytes.len / 2;
+                self.wide = true;
+                self.wide_set = .{ .bytes = bytes[0..half], .wide = true };
+                self.wide_scratch = .{ .bytes = bytes[half..], .wide = true };
+                try V.Arrays.putBytesOut(&self.wide_set, self.set.slice());
+            }
+
+            /// The multirange's Text (out of line when longer than a cell).
+            pub fn finish(self: *MultirangeBuilder, session: *const Session) Error!V.Text {
+                if (!self.wide) return self.set;
+                defer self.claim.release();
+                self.wide = false;
+                return textIn(self.wide_set.slice(), session);
+            }
+
+            /// Gives the claim back (a failed build).
+            pub fn discard(self: *const MultirangeBuilder) void {
+                if (self.wide) self.claim.release();
+            }
+        };
 
         fn geometryKind(ty: Type) geometry.Kind {
             return switch (ty) {
@@ -3275,7 +3345,7 @@ pub fn Io(comptime config: types.Config) type {
                 },
                 .int4multirange, .int8multirange, .nummultirange, .datemultirange, .tsmultirange, .tstzmultirange, .umr_int2, .umr_int4, .umr_int8, .umr_numeric, .umr_float4, .umr_float8, .umr_text, .umr_varchar, .umr_bpchar, .umr_name, .umr_oid, .umr_date, .umr_timestamp, .umr_timestamptz, .umr_time, .umr_timetz, .umr_interval, .umr_uuid, .umr_inet, .umr_bit, .umr_varbit, .umr_bytea, .umr_money, .umr_macaddr, .umr_record, .umr_int4array => switch (cell) {
                     .multirange => cell,
-                    .range => try multirangeOf(&cell, to),
+                    .range => try multirangeOf(&cell, to, session),
                     .text => |*value| try parse(to, -1, value.slice(), session),
                     else => return error.CannotCoerce,
                 },

@@ -1790,7 +1790,7 @@ pub fn Exec(comptime config: types.Config) type {
                     const slot = try self.cells(1);
                     self.work.cells[slot] = try E.eval(ctx, arg);
                     arg = self.pool.nodes[arg].next;
-                    if (self.work.cells[slot] == .multirange) self.work.cells[slot] = try types_ext_eval.TypesExt(config, E).rangesArray(&self.work.cells[slot]);
+                    if (self.work.cells[slot] == .multirange) self.work.cells[slot] = try types_ext_eval.TypesExt(config, E).rangesArray(&self.work.cells[slot], ctx.session);
                     const value = &self.work.cells[slot];
                     readers[column] = if (value.* == .null_value) .{ .bytes = &.{}, .element = .integer, .at = 0, .total = 0 } else V.Arrays.Reader.init(value.array.slice());
                     longest = @max(longest, readers[column].total);
@@ -1970,7 +1970,7 @@ pub fn Exec(comptime config: types.Config) type {
                 var value = try E.eval(ctx, call.b);
                 if (value == .null_value) return;
                 if (value == .tsvector) return tsvectorSetRows(ctx, &value, sink);
-                if (value == .multirange) value = try types_ext_eval.TypesExt(config, E).rangesArray(&value);
+                if (value == .multirange) value = try types_ext_eval.TypesExt(config, E).rangesArray(&value, ctx.session);
                 var reader = V.Arrays.Reader.init(value.array.slice());
                 var element: V.Cell = undefined;
                 while (reader.next(&element)) {
