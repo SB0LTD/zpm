@@ -2308,6 +2308,9 @@ pub fn Database(comptime config: Config) type {
             // recursion (42P17) is found first.
             var denied_slot: ?usize = null;
             var length: usize = 0;
+            // Bytes merged policy WHEREs appended (secureItem's merge): a
+            // statement expanded by those alone stays a simple SELECT.
+            var merged_bytes: usize = 0;
             // REFRESH MATERIALIZED VIEW reads the stored query the same way.
             if (bound_statement.* == .refresh_view) {
                 const refresh = &bound_statement.refresh_view;
@@ -2417,7 +2420,13 @@ pub fn Database(comptime config: Config) type {
                             }
                         }
                         const first_secured = pool.query_len;
-                        const secured = try secureItem(db, workspace, &length, source, item_role, session.row_security, found, item.only, own, &denied_slot, snap);
+                        // A lone plain item of a block without WHERE takes
+                        // its policies as that WHERE (secureItem).
+                        const merge = q.item_count == 1 and q.where == ast.none and item.alias == null and item.column_aliases == ast.none and
+                            item.sample_method == 0 and q.lock.strength == .none and !locked;
+                        var merged = false;
+                        const merge_base = if (length == 0) source.len else length;
+                        const secured = try secureItem(db, workspace, &length, source, item_role, session.row_security, found, item.only, own, &denied_slot, merge, &merged, snap);
                         if (secured != ast.none) {
                             const oid = tables[found.slot].oid;
                             var ancestor: u16 = @intCast(block);
@@ -2425,6 +2434,24 @@ pub fn Database(comptime config: Config) type {
                                 if (policy_origins[ancestor] != oid) continue;
                                 if (session.report) |report| _ = report.begin(error.InvalidObjectDefinition).message("infinite recursion detected in policy for relation \"{s}\"", .{tables[found.slot].name.slice()});
                                 return error.InvalidObjectDefinition;
+                            }
+                            if (merged) {
+                                // The policies' queries read with the role
+                                // they apply for, under this block.
+                                for (policy_tracked..pool.query_len) |untracked| {
+                                    policy_origins[untracked] = 0;
+                                    policy_parents[untracked] = ast.none;
+                                    block_roles[untracked] = 0;
+                                }
+                                policy_tracked = pool.query_len;
+                                for (first_secured..pool.query_len) |introduced| {
+                                    policy_origins[introduced] = oid;
+                                    policy_parents[introduced] = @intCast(block);
+                                    block_roles[introduced] = item_role;
+                                }
+                                q.where = secured;
+                                merged_bytes += length - merge_base;
+                                continue;
                             }
                             // The wrapper reads the table itself; the
                             // policy expressions' queries come after it.
@@ -2547,7 +2574,10 @@ pub fn Database(comptime config: Config) type {
                 bound_statement.* = .{ .query = top };
             }
             if (length == 0) return source;
-            if (bound_statement.* == .select) {
+            // Only merged policy WHEREs (no subquery, aggregate or other
+            // general-engine form among them): still a simple SELECT.
+            const merged_only = merged_bytes != 0 and length == source.len + merged_bytes and !pool.complex;
+            if (bound_statement.* == .select and !merged_only) {
                 const top = bound_statement.select;
                 bound_statement.* = .{ .query = top };
             }
@@ -24508,7 +24538,7 @@ pub fn Database(comptime config: Config) type {
         /// names (not one a view or an expansion introduced: those run with
         /// the view owner's rights, the bootstrap superuser). Returns the
         /// derived query replacing it under row security, or none.
-        fn secureItem(db: *const Self, workspace: *Workspace, length: *usize, source: []const u8, role: u32, row_security: bool, found: K.Found, only: bool, columns: bool, denied_slot: *?usize, snap: Snapshot) Error!u16 {
+        fn secureItem(db: *const Self, workspace: *Workspace, length: *usize, source: []const u8, role: u32, row_security: bool, found: K.Found, only: bool, columns: bool, denied_slot: *?usize, merge: bool, merged: *bool, snap: Snapshot) Error!u16 {
             if (found.kind == 'S') {
                 // SELECT on the sequence (privileges lane).
                 if (db.sequencePrivileges(found.slot, role, snap) & CO.priv_select == 0) return db.denied("permission denied for sequence {s}", .{db.seqs[found.slot].name.slice()});
@@ -24538,6 +24568,17 @@ pub fn Database(comptime config: Config) type {
             // A family read through the named table: its policies filter
             // every member's rows (the expansion reads the members).
             const family = !only and (table.relkind == 'p' or db.hasChildren(table.oid, snap));
+            // The only item of a block with no WHERE of its own: the
+            // policies become that WHERE (the planner pulls the security
+            // subquery up; no user qual to order around them), so the
+            // block stays a simple scan of the table (a cursor over it is
+            // simply updatable). Policy quals need no SELECT: only with
+            // the table's own SELECT, whose column reads they cannot fail.
+            if (merge and !family and table.relkind == 'r' and db.catalog_objects.tablePrivileges(role, table.oid, CO.priv_select, snap)) {
+                try db.catalog_objects.securityText(role, table.oid, .select, false, snap, &workspace.expansion, length);
+                merged.* = true;
+                return P.parseExpressionAt(workspace.expansion[0..length.*], start, length.*, workspace.pool());
+            }
             // A family's rows carry their member's tableoid as a hidden
             // last column (FromItem.family's form).
             try text.add(if (family) "SELECT *, tableoid FROM " else "SELECT * FROM ONLY ");
